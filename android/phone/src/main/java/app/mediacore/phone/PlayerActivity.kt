@@ -39,8 +39,12 @@ import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.Renderer
+import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
+import androidx.media3.exoplayer.video.MediaCodecVideoRenderer
+import androidx.media3.exoplayer.video.VideoRendererEventListener
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
@@ -217,15 +221,15 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
     private fun commitScrub() {
         ui.removeCallbacks(commit)
         val to = st.scrub ?: return
-        seekExact(to)
+        seekSync(to)
         st.scrub = null
         refresh()
         poke()
     }
 
-    /** Lands on the exact frame asked for: the decoder runs up to it from the keyframe before, unseen. */
-    private fun seekExact(to: Long) {
-        player.setSeekParameters(SeekParameters.EXACT)
+    /** Lands on the nearest keyframe: instant on long-GOP 4K files instead of decoding forward from the prior keyframe. */
+    private fun seekSync(to: Long) {
+        player.setSeekParameters(SeekParameters.CLOSEST_SYNC)
         player.seekTo(to)
     }
 
@@ -266,7 +270,7 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         st.scrub = null
         when (st.offer?.kind) {
             "slow" -> switchToLight()
-            "intro" -> current?.optJSONObject("intro")?.let { seekExact((it.optDouble("end") * 1000).toLong()) }
+            "intro" -> current?.optJSONObject("intro")?.let { seekSync((it.optDouble("end") * 1000).toLong()) }
             "next" -> {
                 send(currentId, 0, 0, ended = true)
                 finishedCurrent = true
@@ -397,15 +401,38 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
     }
 
     private fun newPlayer(): ExoPlayer {
-        val renderers = DefaultRenderersFactory(this)
+        val renderers = object : DefaultRenderersFactory(this) {
+            override fun buildVideoRenderers(
+                context: Context,
+                extensionRendererMode: Int,
+                mediaCodecSelector: MediaCodecSelector,
+                enableDecoderFallback: Boolean,
+                eventHandler: Handler,
+                eventListener: VideoRendererEventListener,
+                allowedVideoJoiningTimeMs: Long,
+                out: ArrayList<Renderer>,
+            ) {
+                val builder = MediaCodecVideoRenderer.Builder(context)
+                    .setMediaCodecSelector(mediaCodecSelector)
+                    .setCodecAdapterFactory(getCodecAdapterFactory())
+                    .setAllowedJoiningTimeMs(allowedVideoJoiningTimeMs)
+                    .setEnableDecoderFallback(enableDecoderFallback)
+                    .setEventHandler(eventHandler)
+                    .setEventListener(eventListener)
+                    .setMaxDroppedFramesToNotify(MAX_DROPPED_VIDEO_FRAME_COUNT_TO_NOTIFY)
+                out.add(object : MediaCodecVideoRenderer(builder) {
+                    override fun shouldDropBuffersToKeyframe(earlyUs: Long, elapsedRealtimeUs: Long, isLastBuffer: Boolean): Boolean =
+                        earlyUs < -2_500_000L && super.shouldDropBuffersToKeyframe(earlyUs, elapsedRealtimeUs, isLastBuffer)
+                })
+            }
+        }
             // the phone's own decoders first; FFmpeg only for what they can't do (DTS, TrueHD etc.)
             .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
             .setEnableDecoderFallback(true)
         val bufferMb = ((getSystemService(ACTIVITY_SERVICE) as ActivityManager).largeMemoryClass / 4).coerceIn(64, 192)
         val load = DefaultLoadControl.Builder()
-            // guarantee at least 8 s ahead even on high-bitrate 4K so the back buffer can never starve forward
-            // loading into a deadlock, while capping extra buffer at ~25% of largeHeap.
-            .setBufferDurationsMs(8_000, 50_000, if (Api.away) 2_500 else 500, if (Api.away) 6_000 else 2_000)
+            // buffer 1.5 s before starting/resuming after a seek (2.5 s away) and keep at least 15 s (>1 full GOP) ahead.
+            .setBufferDurationsMs(15_000, 50_000, if (Api.away) 2_500 else 1_500, if (Api.away) 6_000 else 3_000)
             .setBackBuffer(if (bufferMb <= 64) 0 else 8_000, false)
             .setTargetBufferBytes(bufferMb * 1024 * 1024)
             .setPrioritizeTimeOverSizeThresholds(true)

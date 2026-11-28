@@ -11,6 +11,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.view.KeyEvent
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -44,8 +45,12 @@ import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.Renderer
+import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
+import androidx.media3.exoplayer.video.MediaCodecVideoRenderer
+import androidx.media3.exoplayer.video.VideoRendererEventListener
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
@@ -108,6 +113,8 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
     private var bufferSince = 0L // when buffering or a silent freeze began
     private var lastPosSeen = -1L
     private var lastPosAt = 0L
+    @Volatile private var lastVideoFrameAt = 0L // SystemClock.elapsedRealtime() of last rendered video frame
+    private var lastVideoRecoverAt = 0L
     private var lastPingAt = 0L
     private var pinging = false
     private var autoRetries = 0
@@ -192,7 +199,9 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
             rawPos
         }
 
-        // Silent-freeze watchdog: ExoPlayer says READY + playWhenReady, but the clock stopped moving
+        // Silent-freeze watchdog: ExoPlayer says READY + playWhenReady, but either the clock stopped moving
+        // or audio kept advancing while video frames stopped rendering (MediaTek 4K/DV post-seek stall).
+        val nowEl = SystemClock.elapsedRealtime()
         var silentFreeze = false
         if (st.firstFrame && wantPlay && ready && st.mode != Mode.Scrub && st.error == null) {
             if (rawPos != lastPosSeen) {
@@ -203,9 +212,20 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
             } else if (lastPosAt > 0 && now - lastPosAt > 1500L) {
                 silentFreeze = true
             }
+            if (lastVideoFrameAt == 0L) {
+                lastVideoFrameAt = nowEl
+            } else if (nowEl - lastVideoFrameAt > 3_500L && player.currentTracks.isTypeSupported(C.TRACK_TYPE_VIDEO)) {
+                silentFreeze = true
+                if (nowEl - lastVideoRecoverAt > 6_000L) {
+                    lastVideoRecoverAt = nowEl
+                    lastVideoFrameAt = nowEl
+                    seekSync(rawPos.coerceAtLeast(0L))
+                }
+            }
         } else {
             lastPosSeen = rawPos
             lastPosAt = now
+            lastVideoFrameAt = nowEl
         }
 
         val stuck = exoBuffering || silentFreeze
@@ -675,15 +695,42 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
     private var switchedRate = false
 
     private fun newPlayer(): ExoPlayer {
-        val renderers = DefaultRenderersFactory(this)
+        val renderers = object : DefaultRenderersFactory(this) {
+            override fun buildVideoRenderers(
+                context: Context,
+                extensionRendererMode: Int,
+                mediaCodecSelector: MediaCodecSelector,
+                enableDecoderFallback: Boolean,
+                eventHandler: Handler,
+                eventListener: VideoRendererEventListener,
+                allowedVideoJoiningTimeMs: Long,
+                out: ArrayList<Renderer>,
+            ) {
+                val builder = MediaCodecVideoRenderer.Builder(context)
+                    .setMediaCodecSelector(mediaCodecSelector)
+                    .setCodecAdapterFactory(getCodecAdapterFactory())
+                    .setAllowedJoiningTimeMs(allowedVideoJoiningTimeMs)
+                    .setEnableDecoderFallback(enableDecoderFallback)
+                    .setEventHandler(eventHandler)
+                    .setEventListener(eventListener)
+                    .setMaxDroppedFramesToNotify(MAX_DROPPED_VIDEO_FRAME_COUNT_TO_NOTIFY)
+                // Long-GOP 4K/DV files (e.g. 10 s between keyframes) freeze video while audio keeps playing
+                // if a brief post-seek decoder hiccup (>500 ms) drops the entire GOP to the next keyframe.
+                // Let individual late frames drop smoothly and only skip to the next keyframe past 2.5 s late.
+                out.add(object : MediaCodecVideoRenderer(builder) {
+                    override fun shouldDropBuffersToKeyframe(earlyUs: Long, elapsedRealtimeUs: Long, isLastBuffer: Boolean): Boolean =
+                        earlyUs < -2_500_000L && super.shouldDropBuffersToKeyframe(earlyUs, elapsedRealtimeUs, isLastBuffer)
+                })
+            }
+        }
             // the TV's own decoders first (DTS, DD+, Atmos...); FFmpeg only for what it can't do (TrueHD etc.)
             .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
             .setEnableDecoderFallback(true)
         val bufferMb = ((getSystemService(ACTIVITY_SERVICE) as ActivityManager).largeMemoryClass / 4).coerceIn(64, 192)
         val load = DefaultLoadControl.Builder()
-            // start (and resume after a seek) at 0.5 s buffered; guarantee at least 8 s ahead even on high-bitrate 4K
-            // so the back buffer can never starve forward loading into a deadlock, while capping extra buffer at ~25% of largeHeap.
-            .setBufferDurationsMs(8_000, 50_000, 500, 2_000)
+            // buffer 1.5 s before starting/resuming after a seek (gives 4K DV decoders a real cushion so audio
+            // doesn't outrun video and trigger a 10 s keyframe drop), and keep at least 15 s (>1 full GOP) ahead.
+            .setBufferDurationsMs(15_000, 50_000, 1_500, 3_000)
             .setBackBuffer(if (bufferMb <= 64) 0 else 8_000, false)
             .setTargetBufferBytes(bufferMb * 1024 * 1024)
             .setPrioritizeTimeOverSizeThresholds(true)
@@ -703,6 +750,7 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         // land on the nearest keyframe: seeks are instant instead of decoding up to the exact frame
         p.setSeekParameters(SeekParameters.CLOSEST_SYNC)
         if (switchedRate) p.videoChangeFrameRateStrategy = C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_OFF
+        p.setVideoFrameMetadataListener { _, _, _, _ -> lastVideoFrameAt = SystemClock.elapsedRealtime() }
         p.addListener(listener)
         return p
     }
@@ -960,6 +1008,8 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
                 autoRetries = 0
                 cleanSince = 0L
                 pendingSeekTo = null
+                lastVideoFrameAt = 0L
+                lastVideoRecoverAt = 0L
                 autoPickedAudioFor = ""
                 ui.removeCallbacks(retryRun)
                 st.firstFrame = false
@@ -977,6 +1027,7 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
 
         override fun onRenderedFirstFrame() {
             st.firstFrame = true
+            lastVideoFrameAt = SystemClock.elapsedRealtime()
             st.thumbs?.ensure() // warm up the 5-frame filmstrip right after the first frame lands
             if (::shade.isInitialized && shade.alpha > 0f) shade.animate().alpha(0f).setDuration(if (Move.reduced) 100 else 300).setInterpolator(ease).start()
         }
@@ -988,6 +1039,7 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
                 st.stallNote = null
                 lastPosSeen = newPosition.positionMs
                 lastPosAt = System.currentTimeMillis()
+                lastVideoFrameAt = SystemClock.elapsedRealtime()
             }
         }
 
