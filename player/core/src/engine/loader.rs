@@ -26,6 +26,8 @@ impl Roles {
 #[derive(Default)]
 struct Pending {
     seek: Option<(u64, Us)>,
+    /// A seek served from the queues: carry on reading, under this generation.
+    regen: Option<u64>,
     roles: Option<Roles>,
 }
 
@@ -41,6 +43,10 @@ impl LoaderControl {
         lock(&self.m).seek = Some((gen, to));
         self.cv.notify_all();
     }
+    pub fn regen(&self, gen: u64) {
+        lock(&self.m).regen = Some(gen);
+        self.cv.notify_all();
+    }
     /// Takes effect at the next seek, which always follows.
     pub fn roles(&self, r: Roles) {
         lock(&self.m).roles = Some(r);
@@ -51,7 +57,7 @@ impl LoaderControl {
     }
     fn wait(&self, d: Duration) {
         let g = lock(&self.m);
-        if g.seek.is_none() && g.roles.is_none() {
+        if g.seek.is_none() && g.roles.is_none() && g.regen.is_none() {
             let _ = self.cv.wait_timeout(g, d);
         }
     }
@@ -65,10 +71,13 @@ pub(super) fn run(core: Arc<Core>, mut demux: Box<dyn Demuxer>, ctl: Arc<LoaderC
         if core.stopping() {
             return;
         }
-        let (seek, new_roles) = {
+        let (seek, new_roles, regen) = {
             let mut p = lock(&ctl.m);
-            (p.seek.take(), p.roles.take())
+            (p.seek.take(), p.roles.take(), p.regen.take())
         };
+        if let Some(g) = regen {
+            gen = g;
+        }
         if let Some(r) = new_roles {
             roles = r;
             demux.select(&roles.ids());

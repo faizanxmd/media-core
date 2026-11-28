@@ -43,6 +43,9 @@ pub struct Options {
     pub buffer_ahead: Us,
     /// Never hold more than this many bytes of packets (the TV has 3 GB of RAM).
     pub buffer_bytes: usize,
+    /// Packets kept after playing, so skipping back needs no network.
+    pub history: Us,
+    pub history_bytes: usize,
     /// Start or resume once this much is loaded (or the file ends).
     pub start_after: Us,
     pub resume_after: Us,
@@ -53,10 +56,13 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         Options {
-            http: HttpOptions::default(),
+            // The packet history is the back buffer, so the byte cache only needs read-ahead.
+            http: HttpOptions { cache: 40 << 20, read_ahead: 16 << 20, ..HttpOptions::default() },
             prefs: Prefs::default(),
             buffer_ahead: Us::from_secs(40),
             buffer_bytes: 160 << 20,
+            history: Us::from_secs(30),
+            history_bytes: 72 << 20,
             start_after: Us::from_ms(800),
             resume_after: Us::from_ms(2500),
             start_at: Us::ZERO,

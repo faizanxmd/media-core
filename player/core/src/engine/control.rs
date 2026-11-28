@@ -222,7 +222,9 @@ impl Ctl {
             }
             Msg::Seek(to, mode) => {
                 self.seek_at = Instant::now();
-                self.seek(to, mode)
+                if !self.seek_in_buffer(to, mode) {
+                    self.seek(to, mode)
+                }
             }
             Msg::Audio(id) => self.switch_audio(id),
             Msg::Subtitle(id) => self.switch_subtitle(id),
@@ -245,7 +247,8 @@ impl Ctl {
                 Kind::Video => self.video_ended = true,
                 _ => self.audio_ended = true,
             },
-            Msg::LoaderEnded { gen } if gen == self.gen => self.loader_ended = true,
+            // After an in-buffer seek the loader may still report under the generation before.
+            Msg::LoaderEnded { gen } if gen + 1 >= self.gen => self.loader_ended = true,
             Msg::VideoStall { gen } if gen == self.gen => {
                 // The decoder froze (seen on MediaTek after 4K seeks): restart it right here.
                 let at = self.position();
@@ -268,12 +271,66 @@ impl Ctl {
         self.core.clock.now(self.core.now_ns())
     }
 
-    /// The one way the pipeline restarts.
-    fn seek(&mut self, to: Us, mode: SeekMode) {
-        let to = match self.info.duration {
+    fn clamp(&self, to: Us) -> Us {
+        match self.info.duration {
             Some(d) => to.min(d - Us::from_ms(500)).max(Us::ZERO),
             None => to.max(Us::ZERO),
+        }
+    }
+
+    /// A seek served from what is already loaded or kept: no file read, no network.
+    /// False when the target is outside the queues (then `seek` goes to the file).
+    fn seek_in_buffer(&mut self, to: Us, mode: SeekMode) -> bool {
+        if !matches!(self.phase, Phase::Ready | Phase::Buffering) || self.retry_at.is_some() || !self.has_video() {
+            return false;
+        }
+        let to = self.clamp(to);
+        let old = self.gen;
+        // The keyframe to decode from, and enough loaded past the target to play on.
+        let Some(Some(kf)) = self.core.video.scan(old, |it| it.filter(|p| p.key && p.pts <= to).map(|p| p.pts).last()) else {
+            return false;
         };
+        let loaded = self.core.video.last().unwrap_or(Us::ZERO);
+        if loaded < to + Us::from_secs(1) && !self.loader_ended {
+            return false;
+        }
+        let audio_from = if mode == SeekMode::Exact { to } else { kf };
+        if self.has_audio() {
+            let covered = self.core.audio.scan(old, |it| it.take(1).any(|p| p.pts <= audio_from)).unwrap_or(false);
+            if !covered {
+                return false;
+            }
+        }
+        let new = old + 1;
+        if !self.core.video.rebase(old, new, |p| p.key && p.pts == kf) {
+            return false;
+        }
+        self.core.audio.rebase(old, new, |p| p.pts + p.duration.unwrap_or(Us::ZERO) > audio_from || p.pts >= audio_from);
+        if !self.core.subs.rebase(old, new, |p| p.pts >= kf) {
+            self.core.subs.reset(new);
+        }
+        self.gen = new;
+        let now = self.core.now_ns();
+        self.core.audio_run.store(false, Ordering::Release);
+        self.core.clock.set(to, now);
+        self.core.set_seek(SeekTarget { gen: new, to, mode, keyframe: Some(kf) });
+        self.core.gen.store(new, Ordering::Release);
+        self.loader.regen(new);
+        self.target = to;
+        self.mode = mode;
+        self.rebuffering = false;
+        self.video_ready = None;
+        self.audio_ready = !self.has_audio();
+        self.video_ended = false;
+        self.audio_ended = false;
+        self.started_at = None;
+        self.enter(Phase::Buffering);
+        true
+    }
+
+    /// The one way the pipeline restarts from the file.
+    fn seek(&mut self, to: Us, mode: SeekMode) {
+        let to = self.clamp(to);
         self.gen += 1;
         let gen = self.gen;
         let now = self.core.now_ns();

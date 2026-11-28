@@ -67,6 +67,7 @@ pub fn options(t: &Track) -> Result<Vec<DecoderConfig>> {
         audio: Some(a.clone()),
         max_input: 1 << 16,
         filters: Vec::new(),
+        refs: None,
         label: format!("{label} {}", channels(a.channels)),
     };
     let private = t.private.to_vec();

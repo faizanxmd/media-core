@@ -29,8 +29,45 @@ pub struct DecoderConfig {
     /// Largest input packet expected, so the decoder allocates once.
     pub max_input: usize,
     pub filters: Vec<FilterKind>,
+    /// How to tell pictures nothing else refers to (they can be skipped on the way to a seek target).
+    pub refs: Option<RefCheck>,
     /// What this option is, for stats ("Dolby Vision 8.1", "HEVC Main 10").
     pub label: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RefCheck {
+    H264,
+    Hevc,
+}
+
+impl RefCheck {
+    /// True when this start-code access unit is a picture no other picture uses as a reference:
+    /// decoding it only matters if it is shown.
+    pub fn droppable(self, au: &[u8]) -> bool {
+        for (s, e) in nal::split_annexb(au) {
+            if s >= e {
+                continue;
+            }
+            let h = au[s];
+            match self {
+                RefCheck::H264 => {
+                    let kind = h & 0x1F;
+                    if kind == 1 || kind == 5 {
+                        return kind == 1 && (h >> 5) & 3 == 0;
+                    }
+                }
+                RefCheck::Hevc => {
+                    let kind = (h >> 1) & 0x3F;
+                    if kind <= 31 {
+                        // VCL: even types below 16 are sub-layer non-reference pictures.
+                        return kind < 16 && kind % 2 == 0;
+                    }
+                }
+            }
+        }
+        false
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,6 +119,11 @@ const DV_PROFILE_DVAV_SE: i32 = 0x200; // profile 9
 fn video(t: &Track) -> Result<Vec<DecoderConfig>> {
     let v = t.video.clone().unwrap_or_default();
     let max_input = (v.width.max(1920) as usize * v.height.max(1080) as usize * 3 / 4).max(1 << 20);
+    let refs = match t.codec {
+        Codec::H264 => Some(RefCheck::H264),
+        Codec::Hevc => Some(RefCheck::Hevc),
+        _ => None,
+    };
     let base = |mime, csd, profile, label: String, filters| DecoderConfig {
         mime,
         csd,
@@ -91,6 +133,7 @@ fn video(t: &Track) -> Result<Vec<DecoderConfig>> {
         audio: None,
         max_input,
         filters,
+        refs,
         label,
     };
     match &t.codec {
@@ -107,7 +150,8 @@ fn video(t: &Track) -> Result<Vec<DecoderConfig>> {
             let name = if h.profile == 2 { "HEVC Main 10" } else { "HEVC" };
             let mut out = Vec::new();
             if let Some(d) = v.dovi {
-                if let Some(c) = dolby_vision(&d, csd.clone(), filters.clone(), &v, max_input) {
+                if let Some(mut c) = dolby_vision(&d, csd.clone(), filters.clone(), &v, max_input) {
+                    c.refs = refs;
                     out.push(c);
                 }
             }
@@ -160,6 +204,7 @@ fn dolby_vision(d: &Dovi, csd: Vec<Vec<u8>>, filters: Vec<FilterKind>, v: &Video
         audio: None,
         max_input,
         filters,
+        refs: None,
         label: format!("Dolby Vision {}", d.label()),
     })
 }
@@ -193,6 +238,17 @@ fn hevc_level(idc: u8, high_tier: bool) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_non_reference_pictures() {
+        // HEVC TRAIL_N (type 0) is droppable, TRAIL_R (type 1) is not; a leading SEI is skipped.
+        let au = |t: u8| vec![0, 0, 0, 1, 39 << 1, 1, 0xAA, 0, 0, 0, 1, t << 1, 1, 0xBB];
+        assert!(RefCheck::Hevc.droppable(&au(0)));
+        assert!(!RefCheck::Hevc.droppable(&au(1)));
+        // H.264: non-IDR slice with nal_ref_idc 0 is droppable.
+        assert!(RefCheck::H264.droppable(&[0, 0, 0, 1, 0x01, 0x88]));
+        assert!(!RefCheck::H264.droppable(&[0, 0, 0, 1, 0x41, 0x88]));
+    }
 
     #[test]
     fn hevc_levels() {

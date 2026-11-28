@@ -139,6 +139,13 @@ impl Lane {
                     for f in self.s.filters.iter_mut() {
                         f.apply(&mut p)?;
                     }
+                    // On the way to an exact target, pictures nothing refers to need not be decoded.
+                    if let (Some(k), Some(r)) = (self.keep_from, self.s.refs) {
+                        if p.pts < k && !p.key && r.droppable(&p.data) {
+                            self.core.stats().frames_skipped += 1;
+                            continue;
+                        }
+                    }
                     p
                 }
             };

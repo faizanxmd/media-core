@@ -57,7 +57,6 @@ impl Url {
 
 /// A response whose body is being read from the socket.
 pub struct Response {
-    pub status: u16,
     /// Offset of the body's first byte in the whole file.
     pub start: u64,
     /// Body length in bytes.
@@ -196,7 +195,7 @@ impl Request<'_> {
             (206, None) => return Err(Error::Http("206 without Content-Range".into())),
             _ => (0, Some(length)),
         };
-        Ok(Response { status, start, length, total, body, left: length })
+        Ok(Response { start, length, total, body, left: length })
     }
 }
 

@@ -37,6 +37,7 @@ pub(super) struct VideoSetup {
     pub track: TrackId,
     pub decoder: Box<dyn VideoDecoder>,
     pub filters: Vec<Box<dyn Filter>>,
+    pub refs: Option<codec::RefCheck>,
     pub label: String,
 }
 
@@ -52,7 +53,13 @@ pub(super) fn video(info: &MediaInfo, p: &dyn Platform) -> Option<Result<VideoSe
             continue;
         }
         if let Some(decoder) = p.video_decoder(&cfg) {
-            return Some(Ok(VideoSetup { track: t.id, decoder, filters: build_filters(&cfg.filters), label: cfg.label }));
+            return Some(Ok(VideoSetup {
+                track: t.id,
+                decoder,
+                filters: build_filters(&cfg.filters),
+                refs: cfg.refs,
+                label: cfg.label,
+            }));
         }
     }
     Some(Err(Error::unsupported(format!("no decoder on this device for {}", t.codec.label()))))

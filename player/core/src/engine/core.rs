@@ -1,7 +1,7 @@
 //! State shared by the player's threads.
 
 use super::clock::Clock;
-use super::queue::Queue;
+use super::queue::{History, Queue};
 use super::subs::Store;
 use super::{Cue, Event, Listener, Options, Phase, SeekMode, Snapshot, Stats};
 use crate::error::Error;
@@ -75,6 +75,10 @@ pub(super) struct Core {
 
 impl Core {
     pub fn new(platform: Arc<dyn Platform>, listener: Arc<dyn Listener>, opts: Options, tx: Sender<Msg>) -> Core {
+        let video = Queue::new(History { time: opts.history, bytes: opts.history_bytes });
+        // DTS-HD runs near 4 Mbit/s: 16 MB keeps 30 s of it.
+        let audio = Queue::new(History { time: opts.history, bytes: 16 << 20 });
+        let subs = Queue::new(History { time: opts.history, bytes: 1 << 20 });
         Core {
             platform,
             listener,
@@ -83,9 +87,9 @@ impl Core {
             clock: Clock::default(),
             gen: AtomicU64::new(0),
             seek: Mutex::new(SeekTarget { gen: 0, to: Us::ZERO, mode: SeekMode::Exact, keyframe: None }),
-            video: Queue::default(),
-            audio: Queue::default(),
-            subs: Queue::default(),
+            video,
+            audio,
+            subs,
             stop: AtomicBool::new(false),
             audio_run: AtomicBool::new(false),
             volume: Mutex::new(1.0),
@@ -117,10 +121,6 @@ impl Core {
 
     pub fn stopping(&self) -> bool {
         self.stop.load(Ordering::Acquire)
-    }
-
-    pub fn seek_target(&self) -> SeekTarget {
-        *lock(&self.seek)
     }
 
     pub fn set_seek(&self, t: SeekTarget) {
