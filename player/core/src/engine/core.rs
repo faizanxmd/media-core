@@ -1,0 +1,203 @@
+//! State shared by the player's threads.
+
+use super::clock::Clock;
+use super::queue::Queue;
+use super::subs::Store;
+use super::{Cue, Event, Listener, Options, Phase, SeekMode, Snapshot, Stats};
+use crate::error::Error;
+use crate::io::Source;
+use crate::media::{Kind, TrackId};
+use crate::platform::{AudioDecoder, AudioFormat, Platform};
+use crate::time::Us;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+/// Messages to the control thread: commands from the app and reports from the other threads.
+pub(super) enum Msg {
+    Play(bool),
+    Seek(Us, SeekMode),
+    Audio(TrackId),
+    Subtitle(Option<TrackId>),
+    Stop,
+    /// The first frame at or after the target is decoded (and shown).
+    VideoReady { gen: u64, pts: Us },
+    /// Audio for the target is written and waiting.
+    AudioReady { gen: u64 },
+    /// A lane has played out the end of the file.
+    LaneEnded { kind: Kind, gen: u64 },
+    /// Frames stopped coming out of the video decoder while it had input.
+    VideoStall { gen: u64 },
+    LoaderEnded { gen: u64 },
+    LoaderError { gen: u64, error: Error },
+    LaneError { kind: Kind, error: Error },
+}
+
+/// How the current audio track reaches the speakers.
+pub(super) enum AudioPath {
+    Passthrough { format: AudioFormat, label: String },
+    Decode { decoder: Box<dyn AudioDecoder>, label: String },
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct SeekTarget {
+    pub gen: u64,
+    pub to: Us,
+    pub mode: SeekMode,
+    /// Set by the loader once it knows: the keyframe the file will be read from.
+    pub keyframe: Option<Us>,
+}
+
+pub(super) struct Core {
+    pub platform: Arc<dyn Platform>,
+    listener: Arc<dyn Listener>,
+    pub opts: Options,
+    tx: Mutex<Sender<Msg>>,
+    pub clock: Clock,
+    pub gen: AtomicU64,
+    seek: Mutex<SeekTarget>,
+    pub video: Queue,
+    pub audio: Queue,
+    pub subs: Queue,
+    pub stop: AtomicBool,
+    /// Control's word to the audio lane: the output should be playing.
+    pub audio_run: AtomicBool,
+    pub volume: Mutex<f32>,
+    /// A new audio path for the audio lane to pick up at the next generation.
+    pub audio_next: Mutex<Option<AudioPath>>,
+    pub stats: Mutex<Stats>,
+    pub phase: Mutex<Option<Phase>>,
+    pub playing: AtomicBool,
+    pub duration: Mutex<Option<Us>>,
+    pub cues: Mutex<Store>,
+    pub source: Mutex<Option<Source>>,
+}
+
+impl Core {
+    pub fn new(platform: Arc<dyn Platform>, listener: Arc<dyn Listener>, opts: Options, tx: Sender<Msg>) -> Core {
+        Core {
+            platform,
+            listener,
+            opts,
+            tx: Mutex::new(tx),
+            clock: Clock::default(),
+            gen: AtomicU64::new(0),
+            seek: Mutex::new(SeekTarget { gen: 0, to: Us::ZERO, mode: SeekMode::Exact, keyframe: None }),
+            video: Queue::default(),
+            audio: Queue::default(),
+            subs: Queue::default(),
+            stop: AtomicBool::new(false),
+            audio_run: AtomicBool::new(false),
+            volume: Mutex::new(1.0),
+            audio_next: Mutex::new(None),
+            stats: Mutex::new(Stats::default()),
+            phase: Mutex::new(Some(Phase::Opening)),
+            playing: AtomicBool::new(true),
+            duration: Mutex::new(None),
+            cues: Mutex::new(Store::default()),
+            source: Mutex::new(None),
+        }
+    }
+
+    pub fn send(&self, m: Msg) {
+        let _ = lock(&self.tx).send(m);
+    }
+
+    pub fn emit(&self, e: Event) {
+        self.listener.event(e);
+    }
+
+    pub fn now_ns(&self) -> i64 {
+        self.platform.now_ns()
+    }
+
+    pub fn gen(&self) -> u64 {
+        self.gen.load(Ordering::Acquire)
+    }
+
+    pub fn stopping(&self) -> bool {
+        self.stop.load(Ordering::Acquire)
+    }
+
+    pub fn seek_target(&self) -> SeekTarget {
+        *lock(&self.seek)
+    }
+
+    pub fn set_seek(&self, t: SeekTarget) {
+        *lock(&self.seek) = t;
+    }
+
+    /// The loader found the keyframe for `gen`.
+    pub fn set_keyframe(&self, gen: u64, at: Us) {
+        let mut s = lock(&self.seek);
+        if s.gen == gen {
+            s.keyframe = Some(at);
+        }
+    }
+
+    /// Where lanes start keeping output for `gen`: the exact target, or the keyframe.
+    pub fn keep_from(&self, gen: u64) -> Option<Us> {
+        let s = lock(&self.seek);
+        if s.gen != gen {
+            return None;
+        }
+        Some(match s.mode {
+            SeekMode::Exact => s.to,
+            SeekMode::Keyframe => s.keyframe.unwrap_or(s.to).min(s.to),
+        })
+    }
+
+    pub fn stats(&self) -> MutexGuard<'_, Stats> {
+        lock(&self.stats)
+    }
+
+    pub fn set_volume(&self, v: f32) {
+        *lock(&self.volume) = v.clamp(0.0, 1.0);
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        let now = self.now_ns();
+        let duration = *lock(&self.duration);
+        let mut position = self.clock.now(now).max(Us::ZERO);
+        if let Some(d) = duration {
+            position = position.min(d);
+        }
+        let buffered = self.video.last().into_iter().chain(self.audio.last()).min().unwrap_or(position).max(position);
+        let mut stats = self.stats().clone();
+        stats.buffer_bytes = (self.video.bytes() + self.audio.bytes() + self.subs.bytes()) as u64;
+        stats.buffer_ahead_ms = (buffered - position).ms();
+        if let Some(src) = lock(&self.source).as_ref() {
+            let s = src.stats();
+            stats.network_rate = s.rate;
+            stats.reconnects = s.reconnects;
+        }
+        Snapshot {
+            phase: *lock(&self.phase),
+            playing: self.playing.load(Ordering::Relaxed),
+            position,
+            duration,
+            buffered,
+            stats,
+        }
+    }
+
+    pub fn cues_now(&self) -> Vec<Cue> {
+        let t = self.clock.now(self.now_ns());
+        lock(&self.cues).at(t)
+    }
+
+    pub fn shutdown(&self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(src) = lock(&self.source).as_ref() {
+            src.cancel();
+        }
+        self.video.wake();
+        self.audio.wake();
+        self.subs.wake();
+        self.send(Msg::Stop);
+    }
+}
+
+pub(super) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}

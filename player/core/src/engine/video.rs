@@ -1,0 +1,253 @@
+//! The video lane: feeds the decoder in file order and hands each decoded frame to the screen
+//! at the exact moment the clock says it is due.
+//!
+//! Frames are released about two refreshes early with their due time attached
+//! (`releaseOutputBufferAtTime`), so the display composes them on the right vsync and the
+//! lane's own timing jitter never shows. Late frames are dropped one by one, never "to the next
+//! keyframe": a short hiccup costs a few frames, not seconds of picture.
+
+use super::core::{Core, Msg};
+use super::queue::Pop;
+use super::select::VideoSetup;
+use super::Event;
+use crate::error::Result;
+use crate::media::{Kind, Packet};
+use crate::platform::VideoOut;
+use crate::time::Us;
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// A frame later than this is dropped instead of shown.
+const DROP_LATE: Us = Us::from_ms(45);
+/// Never drop more than this many in a row: a late picture beats a frozen one.
+const MAX_DROPS_IN_ROW: u32 = 6;
+/// Decoded frames waiting to be shown; more would starve the decoder of output buffers.
+const MAX_HELD: usize = 6;
+/// Running clock, input waiting, and nothing out of the decoder for this long: stalled.
+const STALL: Duration = Duration::from_millis(2500);
+
+struct Lane {
+    core: Arc<Core>,
+    s: VideoSetup,
+    aspect: f32,
+    gen: u64,
+    keep_from: Option<Us>,
+    waiting_key: bool,
+    pending: Option<Packet>,
+    held: VecDeque<(usize, Us)>,
+    ready_sent: bool,
+    input_ended: bool,
+    end_sent: bool,
+    drops_in_row: u32,
+    last_out_ns: i64,
+    stall_sent: bool,
+    lateness_sum: f64,
+    lateness_n: u32,
+}
+
+pub(super) fn run(core: Arc<Core>, setup: VideoSetup, aspect: f32) {
+    let mut lane = Lane {
+        core,
+        s: setup,
+        aspect,
+        gen: 0,
+        keep_from: None,
+        waiting_key: true,
+        pending: None,
+        held: VecDeque::new(),
+        ready_sent: false,
+        input_ended: false,
+        end_sent: false,
+        drops_in_row: 0,
+        last_out_ns: 0,
+        stall_sent: false,
+        lateness_sum: 0.0,
+        lateness_n: 0,
+    };
+    while !lane.core.stopping() {
+        if let Err(e) = lane.step() {
+            lane.core.send(Msg::LaneError { kind: Kind::Video, error: e });
+            // Wait for control to seek (new generation) before trying again.
+            let g = lane.gen;
+            while lane.core.gen() == g && !lane.core.stopping() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+}
+
+impl Lane {
+    fn reset(&mut self, gen: u64) -> Result<()> {
+        self.held.clear();
+        self.s.decoder.flush()?;
+        self.gen = gen;
+        self.keep_from = None;
+        self.waiting_key = true;
+        self.pending = None;
+        self.ready_sent = false;
+        self.input_ended = false;
+        self.end_sent = false;
+        self.drops_in_row = 0;
+        self.last_out_ns = self.core.now_ns();
+        self.stall_sent = false;
+        Ok(())
+    }
+
+    fn step(&mut self) -> Result<()> {
+        let g = self.core.gen();
+        if g != self.gen {
+            self.reset(g)?;
+        }
+        let fed = self.feed()?;
+        let got = self.drain()?;
+        let shown = self.release()?;
+        self.watch();
+        if !fed && !got && !shown {
+            // Nothing to do: wait a little (input or output will come).
+            let wait = if self.held.is_empty() { 4 } else { 2 };
+            std::thread::sleep(Duration::from_millis(wait));
+        }
+        Ok(())
+    }
+
+    /// Hands queued packets to the decoder until it is full. True if anything moved.
+    fn feed(&mut self) -> Result<bool> {
+        let mut moved = false;
+        for _ in 0..8 {
+            // `pending` already went through the filters; fresh packets go through them once.
+            let p = match self.pending.take() {
+                Some(p) => p,
+                None => {
+                    let mut p = match self.core.video.pop(self.gen, Duration::ZERO) {
+                        Pop::Packet(p) => p,
+                        Pop::Ended => {
+                            if !self.input_ended && self.s.decoder.queue_end()? {
+                                self.input_ended = true;
+                            }
+                            return Ok(moved);
+                        }
+                        Pop::Empty | Pop::Stale => return Ok(moved),
+                    };
+                    if self.keep_from.is_none() {
+                        self.keep_from = self.core.keep_from(self.gen);
+                    }
+                    if self.waiting_key && !p.key {
+                        continue;
+                    }
+                    self.waiting_key = false;
+                    for f in self.s.filters.iter_mut() {
+                        f.apply(&mut p)?;
+                    }
+                    p
+                }
+            };
+            if self.s.decoder.queue(&p.data, p.pts, p.key)? {
+                moved = true;
+            } else {
+                self.pending = Some(p);
+                return Ok(moved);
+            }
+        }
+        Ok(moved)
+    }
+
+    /// Takes decoded frames out. True if anything came.
+    fn drain(&mut self) -> Result<bool> {
+        let mut got = false;
+        while self.held.len() < MAX_HELD {
+            let wait = if got || !self.held.is_empty() { Duration::ZERO } else { Duration::from_millis(2) };
+            match self.s.decoder.dequeue(wait)? {
+                None => break,
+                Some(VideoOut::Frame { index, pts }) => {
+                    got = true;
+                    self.last_out_ns = self.core.now_ns();
+                    if self.keep_from.is_some_and(|k| pts < k) {
+                        // Decoded only to reach the target: never shown.
+                        self.s.decoder.release(index, None)?;
+                        self.core.stats().frames_skipped += 1;
+                        continue;
+                    }
+                    self.held.push_back((index, pts));
+                }
+                Some(VideoOut::Format { width, height }) => {
+                    {
+                        let mut st = self.core.stats();
+                        st.width = width;
+                        st.height = height;
+                    }
+                    self.core.emit(Event::VideoSize { width, height, aspect: self.aspect });
+                }
+                Some(VideoOut::End) => {
+                    if !self.end_sent {
+                        self.end_sent = true;
+                        self.core.send(Msg::LaneEnded { kind: Kind::Video, gen: self.gen });
+                    }
+                    break;
+                }
+            }
+        }
+        Ok(got)
+    }
+
+    /// Releases frames that are due. True if any went out.
+    fn release(&mut self) -> Result<bool> {
+        let mut any = false;
+        let vsync = self.core.platform.vsync().as_nanos() as i64;
+        while let Some(&(index, pts)) = self.held.front() {
+            let now = self.core.now_ns();
+            if !self.ready_sent {
+                // The first picture after a seek shows at once, playing or paused.
+                self.held.pop_front();
+                self.s.decoder.release(index, Some(now))?;
+                self.ready_sent = true;
+                self.core.stats().frames_shown += 1;
+                self.core.send(Msg::VideoReady { gen: self.gen, pts });
+                any = true;
+                continue;
+            }
+            let Some(due) = self.core.clock.due_ns(pts) else { break };
+            if due - now > 2 * vsync {
+                break; // not yet
+            }
+            self.held.pop_front();
+            any = true;
+            let late = Us((now - due) / 1000);
+            if late > DROP_LATE && self.drops_in_row < MAX_DROPS_IN_ROW {
+                self.s.decoder.release(index, None)?;
+                self.drops_in_row += 1;
+                self.core.stats().frames_dropped += 1;
+                continue;
+            }
+            self.drops_in_row = 0;
+            self.s.decoder.release(index, Some(due.max(now)))?;
+            self.lateness_sum += late.0 as f64 / 1000.0;
+            self.lateness_n += 1;
+            let mut st = self.core.stats();
+            st.frames_shown += 1;
+            if self.lateness_n >= 48 {
+                st.avg_lateness_ms = (self.lateness_sum / self.lateness_n as f64) as f32;
+                self.lateness_sum = 0.0;
+                self.lateness_n = 0;
+            }
+        }
+        Ok(any)
+    }
+
+    /// Reports a decoder that has gone quiet while it should be producing.
+    fn watch(&mut self) {
+        if self.stall_sent || self.input_ended || !self.core.clock.running() {
+            if !self.core.clock.running() {
+                self.last_out_ns = self.core.now_ns();
+            }
+            return;
+        }
+        let starving = self.held.is_empty() && (self.pending.is_some() || !self.core.video.is_empty());
+        let quiet = self.core.now_ns() - self.last_out_ns > STALL.as_nanos() as i64;
+        if starving && quiet {
+            self.stall_sent = true;
+            self.core.stats().video_stalls += 1;
+            self.core.send(Msg::VideoStall { gen: self.gen });
+        }
+    }
+}

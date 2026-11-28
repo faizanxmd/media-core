@@ -1,1 +1,233 @@
-//! (being written)
+//! The engine: one player, its threads, and the API the app uses.
+//!
+//! ```text
+//!             ┌──────────── control (state machine, owns decisions) ◀── commands from the app
+//!             │   events ▲           ▲            ▲
+//!   loader ───┼─▶ video queue ─▶ video lane ─▶ decoder ─▶ screen   (frames released on the clock)
+//!   (demuxer) ├─▶ audio queue ─▶ audio lane ─▶ decoder/passthrough ─▶ speakers ─▶ clock
+//!             └─▶ subs queue  ─▶ subtitle lane ─▶ cues for the app
+//! ```
+//!
+//! Each arrow is a queue tagged with a seek generation. A seek is: bump the generation, clear the
+//! queues, point the loader at the keyframe. Lanes see the new generation, flush, and drop what
+//! comes before the target. Control starts the clock when every lane has its first output.
+
+mod audio;
+mod clock;
+mod control;
+mod core;
+mod loader;
+mod queue;
+mod select;
+mod subs;
+mod video;
+
+pub use self::clock::Clock;
+pub use self::select::Prefs;
+pub use crate::subtitle::Cue;
+
+use self::core::{Core, Msg};
+use crate::io::HttpOptions;
+use crate::media::{Chapter, Kind, TrackId};
+use crate::platform::Platform;
+use crate::time::Us;
+use std::sync::mpsc;
+use std::sync::Arc;
+use std::thread::JoinHandle;
+
+#[derive(Clone, Debug)]
+pub struct Options {
+    pub http: HttpOptions,
+    pub prefs: Prefs,
+    /// Read ahead this much media time.
+    pub buffer_ahead: Us,
+    /// Never hold more than this many bytes of packets (the TV has 3 GB of RAM).
+    pub buffer_bytes: usize,
+    /// Start or resume once this much is loaded (or the file ends).
+    pub start_after: Us,
+    pub resume_after: Us,
+    /// Where to begin.
+    pub start_at: Us,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options {
+            http: HttpOptions::default(),
+            prefs: Prefs::default(),
+            buffer_ahead: Us::from_secs(40),
+            buffer_bytes: 160 << 20,
+            start_after: Us::from_ms(800),
+            resume_after: Us::from_ms(2500),
+            start_at: Us::ZERO,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SeekMode {
+    /// Land on the exact time: decode from the keyframe before it, showing nothing in between.
+    Exact,
+    /// Land on the keyframe at or before the time: instant, can be up to a GOP early.
+    Keyframe,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    /// Opening the file and choosing decoders.
+    Opening,
+    /// Filling the buffer (after opening, a seek, or running dry).
+    Buffering,
+    /// Ready: playing or paused, depending on `Snapshot::playing`.
+    Ready,
+    Ended,
+    Failed,
+}
+
+/// A track as the app shows it.
+#[derive(Clone, Debug)]
+pub struct TrackInfo {
+    pub id: TrackId,
+    pub kind: Kind,
+    pub language: String,
+    pub name: String,
+    /// "DD+ 5.1", "PGS", "HEVC Main 10 HDR10".
+    pub codec: String,
+    pub default: bool,
+    pub forced: bool,
+    pub hearing_impaired: bool,
+    pub commentary: bool,
+    /// False when this device cannot play it.
+    pub playable: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Opened {
+    pub duration: Option<Us>,
+    pub tracks: Vec<TrackInfo>,
+    pub chapters: Vec<Chapter>,
+    pub video: Option<TrackId>,
+    pub audio: Option<TrackId>,
+    pub subtitle: Option<TrackId>,
+    pub keyframes: Vec<Us>,
+}
+
+#[derive(Clone, Debug)]
+pub enum Event {
+    Opened(Opened),
+    Phase(Phase),
+    /// The picture's size and pixel aspect, for the layout.
+    VideoSize { width: u32, height: u32, aspect: f32 },
+    /// The first picture after opening or a seek is on screen.
+    FirstFrame,
+    /// Subtitles to show changed.
+    Cues(Vec<Cue>),
+    /// The network is struggling; playback continues when it recovers.
+    Network { trouble: bool },
+    Error { kind: &'static str, message: String },
+    /// The audio or subtitle choice took effect.
+    TracksChanged { audio: Option<TrackId>, subtitle: Option<TrackId> },
+}
+
+pub trait Listener: Send + Sync {
+    fn event(&self, e: Event);
+}
+
+impl<F: Fn(Event) + Send + Sync> Listener for F {
+    fn event(&self, e: Event) {
+        self(e)
+    }
+}
+
+/// Live numbers for the app's stats panel and progress bar.
+#[derive(Clone, Debug, Default)]
+pub struct Snapshot {
+    pub phase: Option<Phase>,
+    pub playing: bool,
+    pub position: Us,
+    pub duration: Option<Us>,
+    /// Loaded up to here.
+    pub buffered: Us,
+    pub stats: Stats,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Stats {
+    pub video_decoder: String,
+    pub video_codec: String,
+    pub audio_path: String,
+    pub width: u32,
+    pub height: u32,
+    pub frames_shown: u64,
+    pub frames_dropped: u64,
+    /// Frames decoded only to reach an exact seek target.
+    pub frames_skipped: u64,
+    /// How late shown frames were handed over, on average (negative: early, as intended).
+    pub avg_lateness_ms: f32,
+    /// The last correction the audio clock made to the system clock.
+    pub audio_drift_ms: f32,
+    pub buffer_bytes: u64,
+    pub buffer_ahead_ms: i64,
+    pub network_rate: u64,
+    pub reconnects: u32,
+    /// Time from open (or seek) to first frame.
+    pub startup_ms: u32,
+    pub last_seek_ms: u32,
+    pub video_stalls: u32,
+}
+
+pub struct Player {
+    core: Arc<Core>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl Player {
+    /// Opens `uri` and starts loading. Events arrive on `listener` from the player's threads.
+    pub fn open(uri: &str, platform: Arc<dyn Platform>, listener: Arc<dyn Listener>, opts: Options) -> Player {
+        let (tx, rx) = mpsc::channel();
+        let core = Arc::new(Core::new(platform, listener, opts, tx));
+        let c = core.clone();
+        let uri = uri.to_string();
+        let control = std::thread::Builder::new()
+            .name("cp-control".into())
+            .spawn(move || control::run(c, rx, uri))
+            .expect("spawn control thread");
+        Player { core, threads: vec![control] }
+    }
+
+    pub fn play(&self) {
+        self.core.send(Msg::Play(true));
+    }
+    pub fn pause(&self) {
+        self.core.send(Msg::Play(false));
+    }
+    pub fn seek(&self, to: Us, mode: SeekMode) {
+        self.core.send(Msg::Seek(to, mode));
+    }
+    pub fn select_audio(&self, id: TrackId) {
+        self.core.send(Msg::Audio(id));
+    }
+    pub fn select_subtitle(&self, id: Option<TrackId>) {
+        self.core.send(Msg::Subtitle(id));
+    }
+    pub fn set_volume(&self, v: f32) {
+        self.core.set_volume(v);
+    }
+    /// Current position and stats; cheap, call it every frame if needed.
+    pub fn snapshot(&self) -> Snapshot {
+        self.core.snapshot()
+    }
+    /// Subtitles showing at the current position.
+    pub fn cues(&self) -> Vec<Cue> {
+        self.core.cues_now()
+    }
+}
+
+impl Drop for Player {
+    fn drop(&mut self) {
+        self.core.shutdown();
+        for t in self.threads.drain(..) {
+            let _ = t.join();
+        }
+    }
+}

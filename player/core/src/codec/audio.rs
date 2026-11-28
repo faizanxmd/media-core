@@ -1,0 +1,153 @@
+//! Audio tracks: decode to PCM, or pass the compressed stream to the TV untouched.
+//!
+//! Passing through is best when the device can do it: the TV's own Dolby or DTS decoder does
+//! the work, with its own processing (Atmos, dialogue enhancement) and no CPU cost here.
+
+use super::DecoderConfig;
+use crate::error::{Error, Result};
+use crate::media::{Codec, Track};
+
+/// AudioFormat.ENCODING_* constants for compressed output.
+pub mod encoding {
+    pub const PCM_16: i32 = 2;
+    pub const PCM_FLOAT: i32 = 4;
+    pub const AC3: i32 = 5;
+    pub const E_AC3: i32 = 6;
+    pub const DTS: i32 = 7;
+    pub const DTS_HD: i32 = 8;
+    pub const DOLBY_TRUEHD: i32 = 14;
+}
+
+/// One way to play an audio track, best first.
+#[derive(Clone, Debug)]
+pub enum AudioOption {
+    /// Hand the compressed frames to the audio output as `encoding`.
+    Passthrough { encoding: i32, label: String },
+    /// Decode with this config, output PCM.
+    Decode(DecoderConfig),
+}
+
+impl AudioOption {
+    pub fn label(&self) -> &str {
+        match self {
+            AudioOption::Passthrough { label, .. } => label,
+            AudioOption::Decode(c) => &c.label,
+        }
+    }
+}
+
+pub fn audio_options(t: &Track) -> Result<Vec<AudioOption>> {
+    let mut out = Vec::new();
+    let pass = |encoding, what: &str| AudioOption::Passthrough { encoding, label: format!("{what} (to the TV)") };
+    match t.codec {
+        Codec::Eac3 => out.push(pass(encoding::E_AC3, "DD+")),
+        Codec::Ac3 => out.push(pass(encoding::AC3, "DD")),
+        Codec::Dts => {
+            out.push(pass(encoding::DTS_HD, "DTS-HD"));
+            out.push(pass(encoding::DTS, "DTS"));
+        }
+        Codec::TrueHd => out.push(pass(encoding::DOLBY_TRUEHD, "TrueHD")),
+        _ => {}
+    }
+    for c in options(t)? {
+        out.push(AudioOption::Decode(c));
+    }
+    Ok(out)
+}
+
+/// Decoder configs for `t` (PCM output).
+pub fn options(t: &Track) -> Result<Vec<DecoderConfig>> {
+    let a = t.audio.clone().unwrap_or_default();
+    let cfg = |mime, csd: Vec<Vec<u8>>, label: &str| DecoderConfig {
+        mime,
+        csd,
+        profile: None,
+        level: None,
+        video: None,
+        audio: Some(a.clone()),
+        max_input: 1 << 16,
+        filters: Vec::new(),
+        label: format!("{label} {}", channels(a.channels)),
+    };
+    let private = t.private.to_vec();
+    Ok(match &t.codec {
+        Codec::Aac => {
+            let csd = if private.is_empty() { vec![aac_config(t.audio.as_ref())] } else { vec![private] };
+            vec![cfg("audio/mp4a-latm", csd, "AAC")]
+        }
+        Codec::Ac3 => vec![cfg("audio/ac3", vec![], "DD")],
+        Codec::Eac3 => vec![cfg("audio/eac3-joc", vec![], "DD+ Atmos"), cfg("audio/eac3", vec![], "DD+")],
+        Codec::Dts => vec![cfg("audio/vnd.dts.hd", vec![], "DTS-HD"), cfg("audio/vnd.dts", vec![], "DTS")],
+        Codec::TrueHd => vec![cfg("audio/true-hd", vec![], "TrueHD")],
+        Codec::Flac => vec![cfg("audio/flac", vec![private], "FLAC")],
+        Codec::Opus => {
+            // csd-1 and csd-2: pre-skip and seek pre-roll, in nanoseconds, little-endian.
+            let pre_skip = if private.len() >= 12 { u16::from_le_bytes([private[10], private[11]]) as u64 } else { 0 };
+            let pre_skip_ns = pre_skip * 1_000_000_000 / 48_000;
+            vec![cfg(
+                "audio/opus",
+                vec![private, pre_skip_ns.to_le_bytes().to_vec(), 80_000_000u64.to_le_bytes().to_vec()],
+                "Opus",
+            )]
+        }
+        Codec::Vorbis => vec![cfg("audio/vorbis", xiph_headers(&private)?, "Vorbis")],
+        Codec::Mp3 => vec![cfg("audio/mpeg", vec![], "MP3")],
+        Codec::Pcm { .. } => vec![cfg("audio/raw", vec![], "PCM")],
+        c => return Err(Error::unsupported(format!("audio codec {}", c.label()))),
+    })
+}
+
+fn channels(n: u16) -> String {
+    match n {
+        1 => "mono".into(),
+        2 => "stereo".into(),
+        6 => "5.1".into(),
+        8 => "7.1".into(),
+        n => format!("{n} ch"),
+    }
+}
+
+/// A two-byte AAC-LC AudioSpecificConfig, for files that leave it out.
+fn aac_config(a: Option<&crate::media::AudioParams>) -> Vec<u8> {
+    let (rate, ch) = a.map_or((48_000, 2), |a| (a.sample_rate, a.channels));
+    const RATES: [u32; 13] = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350];
+    let idx = RATES.iter().position(|r| *r == rate).unwrap_or(3) as u8;
+    let obj = 2u8; // AAC LC
+    vec![(obj << 3) | (idx >> 1), ((idx & 1) << 7) | ((ch as u8 & 0xF) << 3)]
+}
+
+/// Vorbis CodecPrivate: Xiph-laced identification, comment and setup headers.
+/// MediaCodec wants identification as csd-0 and setup as csd-1.
+fn xiph_headers(p: &[u8]) -> Result<Vec<Vec<u8>>> {
+    let bad = || Error::malformed("bad Vorbis headers");
+    if p.first() != Some(&2) {
+        return Err(bad());
+    }
+    let mut i = 1;
+    let mut sizes = [0usize; 2];
+    for s in sizes.iter_mut() {
+        loop {
+            let b = *p.get(i).ok_or_else(bad)?;
+            i += 1;
+            *s += b as usize;
+            if b != 255 {
+                break;
+            }
+        }
+    }
+    let id = p.get(i..i + sizes[0]).ok_or_else(bad)?.to_vec();
+    let setup_at = i + sizes[0] + sizes[1];
+    let setup = p.get(setup_at..).ok_or_else(bad)?.to_vec();
+    Ok(vec![id, setup])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aac_lc_stereo_48k() {
+        let a = crate::media::AudioParams { sample_rate: 48000, channels: 2, bits: 0 };
+        assert_eq!(aac_config(Some(&a)), vec![0x11, 0x90]);
+    }
+}

@@ -1,0 +1,435 @@
+//! The control thread: opens the file, starts the other threads, and runs the state machine.
+//!
+//! Phases: Opening → Buffering → Ready ⇄ Buffering … → Ended (or Failed). Within Ready the
+//! clock runs only while the app wants to play. Every seek, track change and recovery goes
+//! through `seek`, so there is exactly one way the pipeline restarts.
+
+use super::core::{lock, Core, Msg, SeekTarget};
+use super::loader::{self, LoaderControl, Roles};
+use super::select::{self, VideoSetup};
+use super::{audio, subs, video, Event, Opened, Phase, SeekMode};
+use crate::container;
+use crate::error::{Error, Result};
+use crate::io;
+use crate::media::{Kind, MediaInfo};
+use crate::time::Us;
+use std::sync::atomic::Ordering;
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+/// Without word from the audio hardware this long after starting, run on system time.
+const AUDIO_START_GRACE: Duration = Duration::from_millis(800);
+/// Below this much loaded ahead while playing, stop and rebuffer.
+const UNDERRUN: Us = Us::from_ms(150);
+/// Give up on a network problem after this many quiet retries.
+const MAX_RETRIES: u32 = 6;
+
+struct Ctl {
+    core: Arc<Core>,
+    info: Arc<MediaInfo>,
+    loader: Arc<LoaderControl>,
+    roles: Roles,
+    threads: Vec<JoinHandle<()>>,
+    phase: Phase,
+    gen: u64,
+    target: Us,
+    mode: SeekMode,
+    rebuffering: bool,
+    video_ready: Option<Us>,
+    audio_ready: bool,
+    loader_ended: bool,
+    video_ended: bool,
+    audio_ended: bool,
+    /// The audio lane failed: carry on without sound rather than stop.
+    audio_broken: bool,
+    started_at: Option<Instant>,
+    seek_at: Instant,
+    first_frame_done: bool,
+    retries: u32,
+    retry_at: Option<Instant>,
+}
+
+pub(super) fn run(core: Arc<Core>, rx: Receiver<Msg>, uri: String) {
+    let opened_at = Instant::now();
+    let mut ctl = match open(&core, &uri) {
+        Ok(c) => c,
+        Err(e) => {
+            set_phase(&core, Phase::Failed);
+            core.emit(Event::Error { kind: e.kind(), message: e.to_string() });
+            // Stay alive until told to stop, so the app's handle stays valid.
+            while !matches!(rx.recv(), Ok(Msg::Stop) | Err(_)) {}
+            return;
+        }
+    };
+    ctl.seek_at = opened_at;
+    let start = core.opts.start_at;
+    ctl.seek(start, SeekMode::Exact);
+    loop {
+        match rx.recv_timeout(Duration::from_millis(15)) {
+            Ok(Msg::Stop) | Err(RecvTimeoutError::Disconnected) => break,
+            Ok(m) => ctl.handle(m),
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+        if core.stopping() {
+            break;
+        }
+        ctl.tick();
+    }
+    core.stop.store(true, Ordering::Release);
+    ctl.loader.wake();
+    for t in ctl.threads.drain(..) {
+        let _ = t.join();
+    }
+}
+
+fn set_phase(core: &Core, p: Phase) {
+    let mut cur = lock(&core.phase);
+    if *cur != Some(p) {
+        *cur = Some(p);
+        drop(cur);
+        core.emit(Event::Phase(p));
+    }
+}
+
+fn open(core: &Arc<Core>, uri: &str) -> Result<Ctl> {
+    let source = io::open(uri, core.opts.http.clone())?;
+    *lock(&core.source) = Some(source.clone());
+    let demux = container::open(source)?;
+    let info = Arc::new(demux.info().clone());
+    *lock(&core.duration) = info.duration;
+    let p = core.platform.as_ref();
+    let prefs = &core.opts.prefs;
+
+    let video: Option<VideoSetup> = match select::video(&info, p) {
+        Some(Ok(v)) => Some(v),
+        Some(Err(e)) if info.of_kind(Kind::Audio).next().is_none() => return Err(e),
+        Some(Err(e)) => {
+            // Sound without picture beats nothing, but say why.
+            core.emit(Event::Error { kind: e.kind(), message: e.to_string() });
+            None
+        }
+        None => None,
+    };
+    let audio_id = select::pick_audio(&info, p, prefs);
+    let audio_path = match audio_id.and_then(|id| info.track(id)) {
+        Some(t) => Some(select::audio_path(t, p, prefs)?),
+        None => None,
+    };
+    if video.is_none() && audio_path.is_none() {
+        return Err(Error::unsupported("nothing in this file can play here"));
+    }
+    let audio_lang = audio_id.and_then(|id| info.track(id)).map(|t| t.language.clone());
+    let subtitle = select::pick_subtitle(&info, prefs, audio_lang.as_deref());
+    lock(&core.cues).reset(subtitle);
+
+    let roles = Roles { video: video.as_ref().map(|v| v.track), audio: audio_id, subtitle };
+    {
+        let mut st = core.stats();
+        if let Some(v) = &video {
+            st.video_decoder = v.decoder.name();
+            st.video_codec = v.label.clone();
+        }
+    }
+    core.emit(Event::Opened(Opened {
+        duration: info.duration,
+        tracks: select::track_infos(&info, p, prefs),
+        chapters: info.chapters.clone(),
+        video: roles.video,
+        audio: roles.audio,
+        subtitle,
+        keyframes: demux.keyframes().to_vec(),
+    }));
+
+    let loader = Arc::new(LoaderControl::default());
+    let mut threads = Vec::new();
+    let spawn = |name: &str, f: Box<dyn FnOnce() + Send>| {
+        std::thread::Builder::new().name(name.into()).spawn(f).map_err(Error::Io)
+    };
+    {
+        let (c, l) = (core.clone(), loader.clone());
+        threads.push(spawn("cp-loader", Box::new(move || loader::run(c, demux, l, roles)))?);
+    }
+    if let Some(v) = video {
+        let aspect = info.track(v.track).and_then(|t| t.video.as_ref()).map_or(1.0, display_aspect);
+        let c = core.clone();
+        threads.push(spawn("cp-video", Box::new(move || video::run(c, v, aspect)))?);
+    }
+    if let Some(a) = audio_path {
+        let c = core.clone();
+        threads.push(spawn("cp-audio", Box::new(move || audio::run(c, a)))?);
+    }
+    {
+        let (c, i) = (core.clone(), info.clone());
+        threads.push(spawn("cp-subs", Box::new(move || subs::run(c, i)))?);
+    }
+    Ok(Ctl {
+        core: core.clone(),
+        info,
+        loader,
+        roles,
+        threads,
+        phase: Phase::Opening,
+        gen: 0,
+        target: Us::ZERO,
+        mode: SeekMode::Exact,
+        rebuffering: false,
+        video_ready: None,
+        audio_ready: false,
+        loader_ended: false,
+        video_ended: false,
+        audio_ended: false,
+        audio_broken: false,
+        started_at: None,
+        seek_at: Instant::now(),
+        first_frame_done: false,
+        retries: 0,
+        retry_at: None,
+    })
+}
+
+/// Pixel aspect ratio of the picture as it should be shown.
+fn display_aspect(v: &crate::media::VideoParams) -> f32 {
+    match v.display {
+        Some((dw, dh)) if v.width > 0 && v.height > 0 => (dw as f32 / dh as f32) / (v.width as f32 / v.height as f32),
+        _ => 1.0,
+    }
+}
+
+impl Ctl {
+    fn has_video(&self) -> bool {
+        self.roles.video.is_some()
+    }
+    fn has_audio(&self) -> bool {
+        self.roles.audio.is_some() && !self.audio_broken
+    }
+
+    fn handle(&mut self, m: Msg) {
+        match m {
+            Msg::Play(on) => {
+                self.core.playing.store(on, Ordering::Relaxed);
+                if self.phase == Phase::Ready {
+                    if on {
+                        self.start_clock();
+                    } else {
+                        self.stop_clock();
+                    }
+                }
+                if on && self.phase == Phase::Ended {
+                    self.seek(Us::ZERO, SeekMode::Exact);
+                }
+            }
+            Msg::Seek(to, mode) => {
+                self.seek_at = Instant::now();
+                self.seek(to, mode)
+            }
+            Msg::Audio(id) => self.switch_audio(id),
+            Msg::Subtitle(id) => self.switch_subtitle(id),
+            Msg::Stop => {}
+            Msg::VideoReady { gen, pts } if gen == self.gen => {
+                self.video_ready = Some(pts);
+                let ms = self.seek_at.elapsed().as_millis() as u32;
+                let mut st = self.core.stats();
+                if self.first_frame_done {
+                    st.last_seek_ms = ms;
+                } else {
+                    st.startup_ms = ms;
+                }
+                drop(st);
+                self.first_frame_done = true;
+                self.core.emit(Event::FirstFrame);
+            }
+            Msg::AudioReady { gen } if gen == self.gen => self.audio_ready = true,
+            Msg::LaneEnded { kind, gen } if gen == self.gen => match kind {
+                Kind::Video => self.video_ended = true,
+                _ => self.audio_ended = true,
+            },
+            Msg::LoaderEnded { gen } if gen == self.gen => self.loader_ended = true,
+            Msg::VideoStall { gen } if gen == self.gen => {
+                // The decoder froze (seen on MediaTek after 4K seeks): restart it right here.
+                let at = self.position();
+                self.seek(at, SeekMode::Exact);
+            }
+            Msg::LoaderError { gen, error } if gen == self.gen => self.loader_failed(error),
+            Msg::LaneError { kind, error } => match kind {
+                Kind::Audio if self.has_video() => {
+                    self.core.emit(Event::Error { kind: error.kind(), message: format!("sound: {error}") });
+                    self.audio_broken = true;
+                    self.audio_ready = true;
+                }
+                _ => self.fail(error),
+            },
+            _ => {} // a report from an older generation
+        }
+    }
+
+    fn position(&self) -> Us {
+        self.core.clock.now(self.core.now_ns())
+    }
+
+    /// The one way the pipeline restarts.
+    fn seek(&mut self, to: Us, mode: SeekMode) {
+        let to = match self.info.duration {
+            Some(d) => to.min(d - Us::from_ms(500)).max(Us::ZERO),
+            None => to.max(Us::ZERO),
+        };
+        self.gen += 1;
+        let gen = self.gen;
+        let now = self.core.now_ns();
+        self.core.audio_run.store(false, Ordering::Release);
+        self.core.clock.set(to, now);
+        self.core.set_seek(SeekTarget { gen, to, mode, keyframe: None });
+        self.core.video.reset(gen);
+        self.core.audio.reset(gen);
+        self.core.subs.reset(gen);
+        self.core.gen.store(gen, Ordering::Release);
+        self.loader.seek(gen, to);
+        self.target = to;
+        self.mode = mode;
+        self.rebuffering = false;
+        self.video_ready = None;
+        self.audio_ready = !self.has_audio();
+        self.loader_ended = false;
+        self.video_ended = false;
+        self.audio_ended = false;
+        self.started_at = None;
+        self.enter(Phase::Buffering);
+    }
+
+    fn enter(&mut self, p: Phase) {
+        self.phase = p;
+        set_phase(&self.core, p);
+    }
+
+    fn start_clock(&mut self) {
+        let now = self.core.now_ns();
+        self.core.clock.start(now, self.has_audio());
+        self.core.audio_run.store(true, Ordering::Release);
+        self.started_at = Some(Instant::now());
+    }
+
+    fn stop_clock(&mut self) {
+        self.core.audio_run.store(false, Ordering::Release);
+        self.core.clock.stop(self.core.now_ns());
+        self.started_at = None;
+    }
+
+    fn ahead(&self) -> Us {
+        let last = if self.has_video() { self.core.video.last() } else { self.core.audio.last() };
+        last.map_or(Us::ZERO, |l| l - self.position())
+    }
+
+    fn tick(&mut self) {
+        if let Some(at) = self.retry_at {
+            if Instant::now() >= at {
+                self.retry_at = None;
+                let pos = self.position();
+                self.seek(pos, SeekMode::Exact);
+            }
+            return;
+        }
+        let playing = self.core.playing.load(Ordering::Relaxed);
+        match self.phase {
+            Phase::Buffering => {
+                let lanes = (!self.has_video() || self.video_ready.is_some()) && self.audio_ready;
+                let need = if self.rebuffering { self.core.opts.resume_after } else { self.core.opts.start_after };
+                let enough = self.loader_ended || self.ahead() >= need;
+                if lanes && enough {
+                    if self.retries > 0 {
+                        self.retries = 0;
+                        self.core.emit(Event::Network { trouble: false });
+                    }
+                    if !self.rebuffering && self.mode == SeekMode::Keyframe {
+                        // Start exactly on the picture the seek landed on.
+                        if let Some(pts) = self.video_ready {
+                            self.core.clock.set(pts, self.core.now_ns());
+                        }
+                    }
+                    self.rebuffering = false;
+                    self.enter(Phase::Ready);
+                    if playing {
+                        self.start_clock();
+                    }
+                }
+            }
+            Phase::Ready => {
+                if let Some(t) = self.started_at {
+                    if self.core.clock.mode() == super::clock::Mode::AwaitingAudio && t.elapsed() > AUDIO_START_GRACE {
+                        self.core.clock.force_run(self.core.now_ns());
+                    }
+                }
+                let video_done = !self.has_video() || self.video_ended;
+                let audio_done = !self.has_audio() || self.audio_ended;
+                if self.loader_ended && video_done && audio_done {
+                    self.stop_clock();
+                    self.enter(Phase::Ended);
+                } else if playing && !self.loader_ended && self.ahead() < UNDERRUN {
+                    self.stop_clock();
+                    self.rebuffering = true;
+                    self.enter(Phase::Buffering);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn loader_failed(&mut self, e: Error) {
+        if e.is_transient() && self.retries < MAX_RETRIES {
+            self.retries += 1;
+            self.core.emit(Event::Network { trouble: true });
+            self.stop_clock();
+            self.enter(Phase::Buffering);
+            let wait = Duration::from_millis(500 * self.retries as u64);
+            self.retry_at = Some(Instant::now() + wait);
+        } else {
+            self.fail(e);
+        }
+    }
+
+    fn fail(&mut self, e: Error) {
+        self.stop_clock();
+        self.core.emit(Event::Error { kind: e.kind(), message: e.to_string() });
+        self.enter(Phase::Failed);
+    }
+
+    fn switch_audio(&mut self, id: crate::media::TrackId) {
+        let Some(t) = self.info.track(id).filter(|t| t.kind == Kind::Audio) else { return };
+        if self.roles.audio == Some(id) && !self.audio_broken {
+            return;
+        }
+        if self.roles.audio.is_none() {
+            return; // no audio lane was started; switching needs one (rare: file had none playable)
+        }
+        match select::audio_path(t, self.core.platform.as_ref(), &self.core.opts.prefs) {
+            Ok(path) => {
+                *lock(&self.core.audio_next) = Some(path);
+                self.roles.audio = Some(id);
+                self.audio_broken = false;
+                self.loader.roles(self.roles);
+                let at = self.position();
+                self.seek(at, SeekMode::Exact);
+                self.core.emit(Event::TracksChanged { audio: self.roles.audio, subtitle: self.roles.subtitle });
+            }
+            Err(e) => self.core.emit(Event::Error { kind: e.kind(), message: e.to_string() }),
+        }
+    }
+
+    fn switch_subtitle(&mut self, id: Option<crate::media::TrackId>) {
+        if self.roles.subtitle == id {
+            return;
+        }
+        if let Some(i) = id {
+            if !self.info.track(i).is_some_and(|t| t.kind == Kind::Subtitle && crate::subtitle::supported(&t.codec)) {
+                return;
+            }
+        }
+        self.roles.subtitle = id;
+        lock(&self.core.cues).reset(id);
+        self.loader.roles(self.roles);
+        // Re-read from the keyframe before now so the line on screen right now is found too.
+        let at = self.position();
+        self.seek(at, SeekMode::Exact);
+        self.core.emit(Event::TracksChanged { audio: self.roles.audio, subtitle: id });
+    }
+}
