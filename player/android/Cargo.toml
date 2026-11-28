@@ -1,0 +1,13 @@
+[package]
+name = "coreplayer-android"
+description = "Core Player's Android binding: NDK MediaCodec, AudioTrack and JNI"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "coreplayer"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+coreplayer = { path = "../core" }

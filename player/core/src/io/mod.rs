@@ -1,0 +1,62 @@
+//! Where bytes come from.
+//!
+//! A `ByteSource` is a random-access byte array that may be slow: a local file, or a file on
+//! the engine read over HTTP. Demuxers read it through a `Reader`, which adds a cursor and
+//! a small buffer so parsing many tiny fields costs nothing.
+//!
+//! Sources keep the player's *back* buffer (bytes already read, kept for skipping back) and a
+//! short read-ahead. The forward buffer is the engine's packet queues, measured in time.
+
+mod cache;
+mod file;
+mod http;
+mod net;
+mod reader;
+
+pub use cache::BlockCache;
+pub use file::FileSource;
+pub use http::Url;
+pub use net::{HttpOptions, HttpSource};
+pub use reader::Reader;
+
+use crate::error::Result;
+use std::sync::Arc;
+
+pub trait ByteSource: Send + Sync {
+    /// Total size, when known.
+    fn len(&self) -> Option<u64>;
+    /// Reads up to `buf.len()` bytes at `offset`, blocking until at least one byte is there.
+    /// Returns 0 only at the end of the source.
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize>;
+    /// Says reading will continue in order from `offset` (after opening or a seek), so a
+    /// network source can point its stream there before the first read asks.
+    fn will_read(&self, _offset: u64) {}
+    /// Wakes every blocked read with `Error::Cancelled`; the source is unusable afterwards.
+    fn cancel(&self) {}
+    fn stats(&self) -> SourceStats {
+        SourceStats::default()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SourceStats {
+    /// Bytes received from the network or disk so far.
+    pub bytes_in: u64,
+    /// Recent throughput, bytes per second (0 when idle or unknown).
+    pub rate: u64,
+    /// Bytes held in memory.
+    pub cached: u64,
+    pub reconnects: u32,
+}
+
+pub type Source = Arc<dyn ByteSource>;
+
+/// Opens `uri`: `http://…` goes to the network, anything else is a file path.
+pub fn open(uri: &str, opts: HttpOptions) -> Result<Source> {
+    if uri.starts_with("http://") || uri.starts_with("https://") {
+        Ok(Arc::new(HttpSource::open(uri, opts)?))
+    } else {
+        let path = uri.strip_prefix("file://").unwrap_or(uri);
+        Ok(Arc::new(FileSource::open(path)?))
+    }
+}

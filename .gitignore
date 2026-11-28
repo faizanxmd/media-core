@@ -37,3 +37,6 @@ __pycache__/
 .vscode/
 *.swp
 .DS_Store
+
+# Core Player (Rust)
+/player/target/

@@ -1,0 +1,354 @@
+//! Matroska `Tracks`: one `TrackEntry` per stream, turned into the player's `Track`.
+
+use super::ebml::{self, children, Element};
+use super::ids::*;
+use crate::error::Result;
+use crate::io::Reader;
+use crate::media::*;
+use crate::time::Us;
+use std::sync::Arc;
+
+/// What the demuxer needs per track beyond the public `Track`.
+#[derive(Clone, Debug, Default)]
+pub struct Extra {
+    /// The number blocks use to name this track.
+    pub number: u64,
+    /// Bytes stripped from every frame ("header stripping"), to put back in front.
+    pub strip: Option<Vec<u8>>,
+    /// Every frame is zlib-compressed (mkvmerge does this to subtitle tracks).
+    pub zlib: bool,
+    /// Frame duration, for laced audio.
+    pub default_duration: Option<Us>,
+    pub encrypted: bool,
+}
+
+#[derive(Default)]
+struct Raw {
+    number: u64,
+    kind: u64,
+    enabled: bool,
+    default: bool,
+    forced: bool,
+    hearing_impaired: bool,
+    commentary: bool,
+    name: String,
+    language: String,
+    language_bcp47: String,
+    codec_id: String,
+    private: Vec<u8>,
+    codec_delay_ns: u64,
+    default_duration_ns: u64,
+    video: Option<VideoParams>,
+    audio: Option<AudioParams>,
+    strip: Option<Vec<u8>>,
+    zlib: bool,
+    encrypted: bool,
+    dovi: Option<Dovi>,
+}
+
+pub fn parse(r: &mut Reader, tracks: &Element) -> Result<Vec<(Track, Extra)>> {
+    let mut out = Vec::new();
+    children(r, tracks, |r, e| {
+        if e.id == TRACK_ENTRY {
+            let raw = entry(r, e)?;
+            if let Some(t) = build(raw, out.len() as TrackId) {
+                out.push(t);
+            }
+        }
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+fn entry(r: &mut Reader, te: &Element) -> Result<Raw> {
+    let mut t = Raw { enabled: true, default: true, language: "eng".into(), ..Default::default() };
+    children(r, te, |r, e| {
+        match e.id {
+            TRACK_NUMBER => t.number = ebml::uint(r, e)?,
+            TRACK_TYPE => t.kind = ebml::uint(r, e)?,
+            FLAG_ENABLED => t.enabled = ebml::uint(r, e)? != 0,
+            FLAG_DEFAULT => t.default = ebml::uint(r, e)? != 0,
+            FLAG_FORCED => t.forced = ebml::uint(r, e)? != 0,
+            FLAG_HEARING_IMPAIRED => t.hearing_impaired = ebml::uint(r, e)? != 0,
+            FLAG_COMMENTARY => t.commentary = ebml::uint(r, e)? != 0,
+            NAME => t.name = ebml::string(r, e)?,
+            LANGUAGE => t.language = ebml::string(r, e)?,
+            LANGUAGE_BCP47 => t.language_bcp47 = ebml::string(r, e)?,
+            CODEC_ID => t.codec_id = ebml::string(r, e)?,
+            CODEC_PRIVATE => t.private = ebml::bytes(r, e)?,
+            CODEC_DELAY => t.codec_delay_ns = ebml::uint(r, e)?,
+            DEFAULT_DURATION => t.default_duration_ns = ebml::uint(r, e)?,
+            VIDEO => t.video = Some(video(r, e)?),
+            AUDIO => t.audio = Some(audio(r, e)?),
+            CONTENT_ENCODINGS => encodings(r, e, &mut t)?,
+            BLOCK_ADDITION_MAPPING => {
+                let mut kind = 0u64;
+                let mut extra = Vec::new();
+                children(r, e, |r, e| {
+                    match e.id {
+                        BLOCK_ADD_ID_TYPE => kind = ebml::uint(r, e)?,
+                        BLOCK_ADD_ID_EXTRA_DATA => extra = ebml::bytes(r, e)?,
+                        _ => {}
+                    }
+                    Ok(())
+                })?;
+                // 'dvcC' (profiles ≤ 7) or 'dvvC' (profile 8 and up).
+                if kind == 0x6476_6343 || kind == 0x6476_7643 {
+                    t.dovi = Dovi::parse(&extra);
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    })?;
+    Ok(t)
+}
+
+fn video(r: &mut Reader, ve: &Element) -> Result<VideoParams> {
+    let mut v = VideoParams::default();
+    let (mut dw, mut dh, mut unit) = (0u64, 0u64, 0u64);
+    children(r, ve, |r, e| {
+        match e.id {
+            PIXEL_WIDTH => v.width = ebml::uint(r, e)? as u32,
+            PIXEL_HEIGHT => v.height = ebml::uint(r, e)? as u32,
+            DISPLAY_WIDTH => dw = ebml::uint(r, e)?,
+            DISPLAY_HEIGHT => dh = ebml::uint(r, e)?,
+            DISPLAY_UNIT => unit = ebml::uint(r, e)?,
+            COLOUR => colour(r, e, &mut v)?,
+            _ => {}
+        }
+        Ok(())
+    })?;
+    // DisplayUnit 0 is pixels; only then do the numbers mean an aspect we can use.
+    if unit == 0 && dw > 0 && dh > 0 && (dw as u32, dh as u32) != (v.width, v.height) {
+        v.display = Some((dw as u32, dh as u32));
+    }
+    Ok(v)
+}
+
+fn colour(r: &mut Reader, ce: &Element, v: &mut VideoParams) -> Result<()> {
+    let mut hdr = HdrStatic::default();
+    let mut has_hdr = false;
+    children(r, ce, |r, e| {
+        match e.id {
+            MATRIX_COEFFICIENTS => v.color.matrix = ebml::uint(r, e)? as u8,
+            RANGE => v.color.range = ebml::uint(r, e)? as u8,
+            TRANSFER_CHARACTERISTICS => v.color.transfer = ebml::uint(r, e)? as u8,
+            PRIMARIES => v.color.primaries = ebml::uint(r, e)? as u8,
+            MAX_CLL => {
+                hdr.max_cll = ebml::uint(r, e)? as u16;
+                has_hdr = true
+            }
+            MAX_FALL => {
+                hdr.max_fall = ebml::uint(r, e)? as u16;
+                has_hdr = true
+            }
+            MASTERING_METADATA => {
+                has_hdr = true;
+                children(r, e, |r, e| {
+                    let f = ebml::float(r, e).unwrap_or(0.0) as f32;
+                    match e.id {
+                        PRIMARY_R_X => hdr.primaries[0].0 = f,
+                        PRIMARY_R_Y => hdr.primaries[0].1 = f,
+                        PRIMARY_G_X => hdr.primaries[1].0 = f,
+                        PRIMARY_G_Y => hdr.primaries[1].1 = f,
+                        PRIMARY_B_X => hdr.primaries[2].0 = f,
+                        PRIMARY_B_Y => hdr.primaries[2].1 = f,
+                        WHITE_X => hdr.white.0 = f,
+                        WHITE_Y => hdr.white.1 = f,
+                        LUMINANCE_MAX => hdr.max_luminance = f,
+                        LUMINANCE_MIN => hdr.min_luminance = f,
+                        _ => {}
+                    }
+                    Ok(())
+                })?;
+            }
+            _ => {}
+        }
+        Ok(())
+    })?;
+    if has_hdr {
+        v.hdr = Some(hdr);
+    }
+    Ok(())
+}
+
+fn audio(r: &mut Reader, ae: &Element) -> Result<AudioParams> {
+    let mut a = AudioParams { sample_rate: 8000, channels: 1, bits: 0 };
+    let mut out_rate = 0.0;
+    children(r, ae, |r, e| {
+        match e.id {
+            SAMPLING_FREQUENCY => a.sample_rate = ebml::float(r, e)? as u32,
+            OUTPUT_SAMPLING_FREQUENCY => out_rate = ebml::float(r, e)?,
+            CHANNELS => a.channels = ebml::uint(r, e)? as u16,
+            BIT_DEPTH => a.bits = ebml::uint(r, e)? as u16,
+            _ => {}
+        }
+        Ok(())
+    })?;
+    // HE-AAC (SBR) stores the core rate and the real one separately.
+    if out_rate > 0.0 {
+        a.sample_rate = out_rate as u32;
+    }
+    Ok(a)
+}
+
+fn encodings(r: &mut Reader, ee: &Element, t: &mut Raw) -> Result<()> {
+    children(r, ee, |r, e| {
+        if e.id != CONTENT_ENCODING {
+            return Ok(());
+        }
+        children(r, e, |r, e| {
+            match e.id {
+                CONTENT_COMPRESSION => {
+                    let (mut algo, mut settings) = (0u64, Vec::new());
+                    children(r, e, |r, e| {
+                        match e.id {
+                            CONTENT_COMP_ALGO => algo = ebml::uint(r, e)?,
+                            CONTENT_COMP_SETTINGS => settings = ebml::bytes(r, e)?,
+                            _ => {}
+                        }
+                        Ok(())
+                    })?;
+                    match algo {
+                        0 => t.zlib = true,
+                        3 => t.strip = Some(settings),
+                        // bzlib and lzo1x: deprecated and never seen in real files.
+                        _ => t.encrypted = true,
+                    }
+                }
+                CONTENT_ENCRYPTION => t.encrypted = true,
+                _ => {}
+            }
+            Ok(())
+        })
+    })
+}
+
+pub fn codec_for(id: &str, private: &[u8], audio: Option<&AudioParams>) -> Codec {
+    let bits = audio.map(|a| a.bits as u8).unwrap_or(16);
+    match id {
+        "V_MPEG4/ISO/AVC" => Codec::H264,
+        "V_MPEGH/ISO/HEVC" => Codec::Hevc,
+        "V_AV1" => Codec::Av1,
+        "V_VP9" => Codec::Vp9,
+        "V_MPEG2" | "V_MPEG1" => Codec::Mpeg2,
+        "A_AC3" | "A_AC3/BSID9" | "A_AC3/BSID10" => Codec::Ac3,
+        "A_EAC3" => Codec::Eac3,
+        "A_TRUEHD" | "A_MLP" => Codec::TrueHd,
+        "A_FLAC" => Codec::Flac,
+        "A_OPUS" => Codec::Opus,
+        "A_VORBIS" => Codec::Vorbis,
+        "A_MPEG/L3" | "A_MPEG/L2" => Codec::Mp3,
+        "A_PCM/INT/LIT" => Codec::Pcm { bits, big_endian: false, float: false },
+        "A_PCM/INT/BIG" => Codec::Pcm { bits, big_endian: true, float: false },
+        "A_PCM/FLOAT/IEEE" => Codec::Pcm { bits, big_endian: false, float: true },
+        "S_TEXT/UTF8" | "S_TEXT/ASCII" => Codec::Srt,
+        "S_TEXT/ASS" | "S_TEXT/SSA" | "S_ASS" | "S_SSA" => Codec::Ass,
+        "S_TEXT/WEBVTT" => Codec::WebVtt,
+        "S_HDMV/PGS" => Codec::Pgs,
+        "S_VOBSUB" => Codec::VobSub,
+        s if s.starts_with("A_AAC") => Codec::Aac,
+        s if s.starts_with("A_DTS") => Codec::Dts,
+        "V_MS/VFW/FOURCC" if private.len() >= 20 => match &private[16..20] {
+            b"H264" | b"h264" | b"AVC1" | b"avc1" => Codec::H264,
+            b"HEVC" | b"hevc" | b"HVC1" | b"hvc1" => Codec::Hevc,
+            f => Codec::Other(format!("VFW {}", String::from_utf8_lossy(f))),
+        },
+        s => Codec::Other(s.to_string()),
+    }
+}
+
+fn build(t: Raw, id: TrackId) -> Option<(Track, Extra)> {
+    let kind = match t.kind {
+        1 => Kind::Video,
+        2 => Kind::Audio,
+        17 => Kind::Subtitle,
+        _ => return None,
+    };
+    if !t.enabled || t.number == 0 {
+        return None;
+    }
+    let codec = codec_for(&t.codec_id, &t.private, t.audio.as_ref());
+    let mut video = t.video;
+    if let Some(v) = video.as_mut() {
+        v.dovi = t.dovi;
+        if t.default_duration_ns > 0 {
+            v.fps = Some(1e9 / t.default_duration_ns as f64);
+        }
+    }
+    let language = if !t.language_bcp47.is_empty() { t.language_bcp47 } else { t.language };
+    let commentary = t.commentary || t.name.to_lowercase().contains("comment");
+    let hearing_impaired = t.hearing_impaired || {
+        let n = t.name.to_lowercase();
+        n.contains("sdh") || n.contains("hearing")
+    };
+    let forced = t.forced || t.name.to_lowercase().contains("forced");
+    let track = Track {
+        id,
+        kind,
+        codec,
+        codec_id: t.codec_id,
+        private: Arc::from(t.private),
+        language: normalise_language(&language),
+        name: t.name,
+        default: t.default,
+        forced,
+        hearing_impaired,
+        commentary,
+        delay: Us(-((t.codec_delay_ns / 1000) as i64)),
+        video,
+        audio: t.audio,
+    };
+    let extra = Extra {
+        number: t.number,
+        strip: t.strip,
+        zlib: t.zlib,
+        default_duration: (t.default_duration_ns > 0).then(|| Us((t.default_duration_ns / 1000) as i64)),
+        encrypted: t.encrypted,
+    };
+    Some((track, extra))
+}
+
+/// Matroska stores ISO 639-2 ("eng", "hin", "und"); the app wants two letters where they exist.
+pub fn normalise_language(l: &str) -> String {
+    let l = l.trim().to_ascii_lowercase();
+    // BCP 47 ("en-US"): the primary language is what the app matches on.
+    let l = l.split('-').next().unwrap_or("").to_string();
+    let two = match l.as_str() {
+        "eng" => "en",
+        "hin" => "hi",
+        "spa" => "es",
+        "fre" | "fra" => "fr",
+        "ger" | "deu" => "de",
+        "ita" => "it",
+        "jpn" => "ja",
+        "kor" => "ko",
+        "chi" | "zho" => "zh",
+        "por" => "pt",
+        "rus" => "ru",
+        "ara" => "ar",
+        "tam" => "ta",
+        "tel" => "te",
+        "mal" => "ml",
+        "kan" => "kn",
+        "ben" => "bn",
+        "mar" => "mr",
+        "urd" => "ur",
+        "tur" => "tr",
+        "pol" => "pl",
+        "dut" | "nld" => "nl",
+        "swe" => "sv",
+        "dan" => "da",
+        "nor" => "no",
+        "fin" => "fi",
+        "tha" => "th",
+        "ind" => "id",
+        "vie" => "vi",
+        "heb" => "he",
+        "gre" | "ell" => "el",
+        "und" | "" => "",
+        other => return other.to_string(),
+    };
+    two.to_string()
+}

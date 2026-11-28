@@ -1,0 +1,399 @@
+//! A file on the engine, read over HTTP.
+//!
+//! One background "pump" keeps a single long response open and pours it into the block cache,
+//! staying `read_ahead` bytes ahead of the reader. That is the fastest way to move a film over a
+//! LAN: one TCP stream, no request per chunk. Reads that land far from the pump (an MKV's index
+//! at the end of the file) are fetched directly as one short range, without moving the pump.
+//! A seek moves the pump (`will_read`). When the network drops, the pump reconnects where it was
+//! with a short backoff; readers simply wait, so a blip never reaches the screen.
+
+use super::cache::BlockCache;
+use super::http::{abort, Request, Response, Url};
+use super::{ByteSource, SourceStats};
+use crate::error::{Error, Result};
+use std::net::TcpStream;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread;
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Debug)]
+pub struct HttpOptions {
+    /// Sent with every request (the device key: `Authorization: Bearer …`).
+    pub headers: Vec<(String, String)>,
+    /// Bytes kept in memory: read-ahead plus what was read recently (the back buffer).
+    pub cache: usize,
+    /// How far ahead of the reader the pump runs.
+    pub read_ahead: usize,
+    pub block: usize,
+    pub connect_timeout: Duration,
+    /// How long a read waits for data before failing with a (transient) error.
+    pub read_timeout: Duration,
+}
+
+impl Default for HttpOptions {
+    fn default() -> Self {
+        HttpOptions {
+            headers: Vec::new(),
+            cache: 64 << 20,
+            read_ahead: 24 << 20,
+            block: 256 << 10,
+            connect_timeout: Duration::from_secs(4),
+            read_timeout: Duration::from_secs(20),
+        }
+    }
+}
+
+pub struct HttpSource {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    url: Url,
+    opts: HttpOptions,
+    len: u64,
+    state: Mutex<State>,
+    /// Signalled when a block lands, the pump fails, or the source is cancelled.
+    data: Condvar,
+    /// Signalled when the reader moves (the pump may run again) or the pump is redirected.
+    wake: Condvar,
+}
+
+struct State {
+    cache: BlockCache,
+    /// Where the pump writes next.
+    pump_at: u64,
+    /// Bumped to redirect the pump to `pump_from`.
+    gen: u64,
+    pump_from: u64,
+    /// Socket of the response being pumped, to abort it on redirect or cancel.
+    pump_sock: Option<TcpStream>,
+    /// The furthest point the reader has asked for.
+    read_pos: u64,
+    /// Last block fetched directly; a read of the next one means a new sequential run.
+    last_direct: Option<u64>,
+    cancelled: bool,
+    error: Option<String>,
+    stats: SourceStats,
+    rate_at: Instant,
+    rate_bytes: u64,
+}
+
+impl HttpSource {
+    pub fn open(url: &str, opts: HttpOptions) -> Result<HttpSource> {
+        let url = Url::parse(url)?;
+        // The first response tells the size and proves ranges work; the pump keeps reading it.
+        let first = Request {
+            url: &url,
+            headers: &opts.headers,
+            from: 0,
+            to: None,
+            connect_timeout: opts.connect_timeout,
+            read_timeout: opts.read_timeout,
+        }
+        .send()?;
+        let len = first.total.ok_or_else(|| Error::Http("server did not say the file size".into()))?;
+        let inner = Arc::new(Inner {
+            state: Mutex::new(State {
+                cache: BlockCache::new(opts.block, opts.cache),
+                pump_at: 0,
+                gen: 0,
+                pump_from: 0,
+                pump_sock: first.aborter().ok(),
+                read_pos: 0,
+                last_direct: None,
+                cancelled: false,
+                error: None,
+                stats: SourceStats::default(),
+                rate_at: Instant::now(),
+                rate_bytes: 0,
+            }),
+            url,
+            opts,
+            len,
+            data: Condvar::new(),
+            wake: Condvar::new(),
+        });
+        let pump = inner.clone();
+        thread::Builder::new()
+            .name("cp-http".into())
+            .spawn(move || pump.pump(Some(first)))
+            .map_err(Error::Io)?;
+        Ok(HttpSource { inner })
+    }
+}
+
+impl Drop for HttpSource {
+    fn drop(&mut self) {
+        self.inner.cancel();
+    }
+}
+
+impl ByteSource for HttpSource {
+    fn len(&self) -> Option<u64> {
+        Some(self.inner.len)
+    }
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+        self.inner.read_at(offset, buf)
+    }
+    fn will_read(&self, offset: u64) {
+        let mut s = self.inner.lock();
+        self.inner.redirect(&mut s, offset);
+    }
+    fn cancel(&self) {
+        self.inner.cancel();
+    }
+    fn stats(&self) -> SourceStats {
+        let s = self.inner.lock();
+        SourceStats { cached: s.cache.used() as u64, ..s.stats }
+    }
+}
+
+impl Inner {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn block(&self) -> u64 {
+        self.opts.block as u64
+    }
+
+    fn cancel(&self) {
+        let mut s = self.lock();
+        s.cancelled = true;
+        if let Some(sock) = s.pump_sock.take() {
+            abort(&sock);
+        }
+        self.data.notify_all();
+        self.wake.notify_all();
+    }
+
+    /// Points the pump at `offset`, unless it is already there or the bytes are cached.
+    fn redirect(&self, s: &mut State, offset: u64) {
+        let idx = offset / self.block();
+        let pump_block = s.pump_at / self.block();
+        let near = (self.opts.read_ahead as u64 / 4).max(self.block() * 4);
+        let pumping_here = offset >= s.pump_at.saturating_sub(self.block()) && offset < s.pump_at + near;
+        s.read_pos = offset;
+        if s.cache.has(idx) && (s.cache.has(idx + 1) || idx + 1 >= pump_block) || pumping_here {
+            self.wake.notify_all();
+            return;
+        }
+        s.gen += 1;
+        s.pump_from = idx * self.block();
+        if let Some(sock) = s.pump_sock.take() {
+            abort(&sock);
+        }
+        self.wake.notify_all();
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+        if offset >= self.len || buf.is_empty() {
+            return Ok(0);
+        }
+        let want = buf.len().min((self.len - offset) as usize);
+        let buf = &mut buf[..want];
+        let deadline = Instant::now() + self.opts.read_timeout;
+        let mut s = self.lock();
+        loop {
+            if s.cancelled {
+                return Err(Error::Cancelled);
+            }
+            let n = s.cache.read(offset, buf);
+            if n > 0 {
+                if offset + n as u64 > s.read_pos {
+                    s.read_pos = offset + n as u64;
+                    self.wake.notify_all();
+                }
+                return Ok(n);
+            }
+            let idx = offset / self.block();
+            let near = (self.opts.read_ahead as u64 / 2).max(self.block() * 8);
+            let pump_will_get_it = offset >= s.pump_at.saturating_sub(self.block()) && offset < s.pump_at + near;
+            if pump_will_get_it {
+                if offset > s.read_pos {
+                    s.read_pos = offset;
+                }
+                self.wake.notify_all();
+                let now = Instant::now();
+                if now >= deadline {
+                    let why = s.error.clone().unwrap_or_else(|| "no data from the server".into());
+                    return Err(Error::Io(std::io::Error::new(std::io::ErrorKind::TimedOut, why)));
+                }
+                s = self.data.wait_timeout(s, (deadline - now).min(Duration::from_millis(500))).unwrap().0;
+                continue;
+            }
+            if s.last_direct == Some(idx.wrapping_sub(1)) {
+                // Reading on in order past a direct fetch: that is a new sequential run.
+                s.last_direct = None;
+                self.redirect(&mut s, offset);
+                continue;
+            }
+            // A far, one-off read: fetch just this block, the pump stays where it is.
+            s.last_direct = Some(idx);
+            drop(s);
+            let block = self.fetch_block(idx)?;
+            s = self.lock();
+            let keep = s.read_pos / self.block();
+            s.cache.put(idx, block, keep);
+        }
+    }
+
+    fn fetch_block(&self, idx: u64) -> Result<Arc<[u8]>> {
+        let from = idx * self.block();
+        let to = (from + self.block()).min(self.len) - 1;
+        let mut tries = 0;
+        loop {
+            let res = Request {
+                url: &self.url,
+                headers: &self.opts.headers,
+                from,
+                to: Some(to),
+                connect_timeout: self.opts.connect_timeout,
+                read_timeout: self.opts.read_timeout,
+            }
+            .send()
+            .and_then(|mut r| {
+                let mut v = vec![0u8; (to - from + 1) as usize];
+                let n = r.read_full(&mut v)?;
+                if n != v.len() {
+                    return Err(Error::Http("short range response".into()));
+                }
+                Ok(v)
+            });
+            match res {
+                Ok(v) => {
+                    let mut s = self.lock();
+                    s.stats.bytes_in += v.len() as u64;
+                    return Ok(Arc::from(v));
+                }
+                Err(e) if e.is_transient() && tries < 3 => {
+                    tries += 1;
+                    thread::sleep(Duration::from_millis(150 * tries));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// The pump thread: keeps one response flowing into the cache.
+    fn pump(self: Arc<Self>, mut first: Option<Response>) {
+        let mut failures = 0u32;
+        let mut seen = 0u64;
+        loop {
+            // Decide where to read from, and wait while far enough ahead.
+            let (gen, from) = {
+                let mut s = self.lock();
+                loop {
+                    if s.cancelled {
+                        return;
+                    }
+                    if s.gen != seen {
+                        // Redirected: start over at the new place, no backoff.
+                        seen = s.gen;
+                        s.pump_at = s.pump_from;
+                        first = None;
+                        failures = 0;
+                    }
+                    let ahead_ok = s.pump_at < s.read_pos + self.opts.read_ahead as u64;
+                    if s.pump_at < self.len && ahead_ok {
+                        break;
+                    }
+                    s = self.wake.wait_timeout(s, Duration::from_secs(1)).unwrap().0;
+                }
+                (s.gen, s.pump_at)
+            };
+            let resp = match first.take() {
+                Some(r) => Ok(r),
+                None => Request {
+                    url: &self.url,
+                    headers: &self.opts.headers,
+                    from,
+                    to: None,
+                    connect_timeout: self.opts.connect_timeout,
+                    read_timeout: self.opts.read_timeout,
+                }
+                .send(),
+            };
+            let result = resp.and_then(|r| self.drain(r, gen));
+            let mut s = self.lock();
+            if s.cancelled {
+                return;
+            }
+            if s.gen != gen {
+                continue;
+            }
+            match result {
+                Ok(()) => failures = 0,
+                Err(e) => {
+                    failures += 1;
+                    s.stats.reconnects += 1;
+                    s.error = Some(e.to_string());
+                    self.data.notify_all();
+                    let wait = Duration::from_millis((100u64 << failures.min(5)).min(3000));
+                    drop(s);
+                    thread::sleep(wait);
+                }
+            }
+        }
+    }
+
+    /// Reads `r` into the cache block by block until it ends, the reader is far behind,
+    /// or the pump is redirected (generation changed).
+    fn drain(&self, mut r: Response, gen: u64) -> Result<()> {
+        {
+            let mut s = self.lock();
+            if s.gen != gen {
+                return Ok(());
+            }
+            s.pump_sock = r.aborter().ok();
+            s.error = None;
+        }
+        let bs = self.block();
+        loop {
+            let at = r.start + (r.length - r.remaining());
+            if r.remaining() == 0 {
+                return Ok(());
+            }
+            // Fill up to the next block boundary.
+            let end = ((at / bs + 1) * bs).min(r.start + r.length);
+            let mut v = vec![0u8; (end - at) as usize];
+            let n = r.read_full(&mut v)?;
+            v.truncate(n);
+            let mut s = self.lock();
+            if s.gen != gen || s.cancelled {
+                return Ok(());
+            }
+            let idx = at / bs;
+            if at % bs == 0 {
+                let keep = s.read_pos / bs;
+                s.cache.put(idx, Arc::from(v), keep);
+            }
+            // (A response that starts mid-block only happens on the first request at 0, which is aligned.)
+            s.pump_at = at + n as u64;
+            s.stats.bytes_in += n as u64;
+            s.rate_bytes += n as u64;
+            let dt = s.rate_at.elapsed();
+            if dt >= Duration::from_millis(500) {
+                let inst = (s.rate_bytes as f64 / dt.as_secs_f64()) as u64;
+                s.stats.rate = if s.stats.rate == 0 { inst } else { (s.stats.rate * 3 + inst) / 4 };
+                s.rate_at = Instant::now();
+                s.rate_bytes = 0;
+            }
+            self.data.notify_all();
+            // Far enough ahead: hold the connection open, idle, until the reader catches up.
+            let since = Instant::now();
+            while s.pump_at >= s.read_pos + self.opts.read_ahead as u64 {
+                if s.gen != gen || s.cancelled {
+                    return Ok(());
+                }
+                if since.elapsed() > Duration::from_secs(30) {
+                    // Paused a long time: let the socket go, reopen when needed.
+                    s.pump_sock = None;
+                    return Ok(());
+                }
+                s.stats.rate = 0;
+                s = self.wake.wait_timeout(s, Duration::from_millis(500)).unwrap().0;
+            }
+        }
+    }
+}
