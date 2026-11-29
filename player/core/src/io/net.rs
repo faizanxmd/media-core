@@ -62,9 +62,8 @@ struct State {
     cache: BlockCache,
     /// Where the pump writes next.
     pump_at: u64,
-    /// Bumped to redirect the pump to `pump_from`.
+    /// Bumped to redirect the pump (to the `pump_at` set with it).
     gen: u64,
-    pump_from: u64,
     /// Socket of the response being pumped, to abort it on redirect or cancel.
     pump_sock: Option<TcpStream>,
     /// The start of the block the pump was filling when its connection dropped, and the bytes
@@ -114,7 +113,6 @@ impl HttpSource {
                 cache: BlockCache::new(opts.block, opts.cache),
                 pump_at: 0,
                 gen: 0,
-                pump_from: 0,
                 pump_sock: first.aborter().ok(),
                 partial: None,
                 read_pos: 0,
@@ -203,12 +201,16 @@ impl Inner {
         let near = (self.opts.read_ahead as u64 / 4).max(self.block() * 4);
         let pumping_here = self.pump_reaches(s, offset, near);
         s.read_pos = offset;
-        if s.cache.has(idx) && (s.cache.has(idx + 1) || idx + 1 >= pump_block) || pumping_here {
+        // Cached here and on to where the pump already is: nothing to move it for.
+        if s.cache.has(idx) && (s.cache.has(idx + 1) || idx + 1 == pump_block) || pumping_here {
             self.wake.notify_all();
             return;
         }
         s.gen += 1;
-        s.pump_from = idx * self.block();
+        // Moved here at once, not when the pump wakes: a read that follows straight away must
+        // see the pump coming, or it fetches the block itself as well.
+        s.pump_at = idx * self.block();
+        s.partial = None;
         if let Some(sock) = s.pump_sock.take() {
             abort(&sock);
         }
@@ -342,8 +344,6 @@ impl Inner {
                     if s.gen != seen {
                         // Redirected: start over at the new place, no backoff.
                         seen = s.gen;
-                        s.pump_at = s.pump_from;
-                        s.partial = None;
                         first = None;
                         failures = 0;
                     }
@@ -425,7 +425,10 @@ impl Inner {
                 _ if at == first => Vec::new(),
                 // Mid-block with nothing in hand (never expected): restart at the block.
                 _ => {
-                    self.lock().pump_at = first;
+                    let mut s = self.lock();
+                    if s.gen == gen {
+                        s.pump_at = first;
+                    }
                     return Err(Error::Http("pump lost its place".into()));
                 }
             };
