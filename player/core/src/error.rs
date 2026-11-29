@@ -9,6 +9,8 @@ pub enum Error {
     Io(std::io::Error),
     /// The server answered, but not with what we asked for (status code, missing range support).
     Http(String),
+    /// The server said no for good: the file is gone, or this device isn't allowed.
+    Refused(String),
     /// The file's structure is broken or not what its header promised.
     Malformed(String),
     /// Valid, but something we don't handle (container, codec or feature).
@@ -43,7 +45,7 @@ impl Error {
     pub fn kind(&self) -> &'static str {
         match self {
             Error::Io(_) => "io",
-            Error::Http(_) => "http",
+            Error::Http(_) | Error::Refused(_) => "http",
             Error::Malformed(_) => "malformed",
             Error::Unsupported(_) => "unsupported",
             Error::Platform(_) => "platform",
@@ -58,7 +60,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::Io(e) => write!(f, "read failed: {e}"),
-            Error::Http(m) => write!(f, "server: {m}"),
+            Error::Http(m) | Error::Refused(m) => write!(f, "server: {m}"),
             Error::Malformed(m) => write!(f, "broken file: {m}"),
             Error::Unsupported(m) => write!(f, "not supported: {m}"),
             Error::Platform(m) => write!(f, "device: {m}"),

@@ -75,6 +75,8 @@ struct State {
     last_direct: Option<u64>,
     cancelled: bool,
     error: Option<String>,
+    /// The server refused for good: every read fails at once with this, no more retries.
+    refused: Option<String>,
     stats: SourceStats,
     rate_at: Instant,
     rate_bytes: u64,
@@ -119,6 +121,7 @@ impl HttpSource {
                 last_direct: None,
                 cancelled: false,
                 error: None,
+                refused: None,
                 stats: SourceStats::default(),
                 rate_at: Instant::now(),
                 rate_bytes: 0,
@@ -236,6 +239,10 @@ impl Inner {
                     self.wake.notify_all();
                 }
                 return Ok(n);
+            }
+            // What's cached still plays; nothing more will come.
+            if let Some(m) = &s.refused {
+                return Err(Error::Refused(m.clone()));
             }
             let idx = offset / self.block();
             let near = (self.opts.read_ahead as u64 / 2).max(self.block() * 8);
@@ -381,6 +388,11 @@ impl Inner {
             }
             match result {
                 Ok(()) => failures = 0,
+                Err(Error::Refused(m)) => {
+                    s.refused = Some(m);
+                    self.data.notify_all();
+                    return;
+                }
                 Err(e) => {
                     // A connection that delivered before dropping is a blip, not a dead server:
                     // back off only while nothing gets through.

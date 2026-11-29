@@ -17,6 +17,8 @@ enum Mood {
     Drops(usize),
     /// Accepts, reads the request, and never answers.
     Silent,
+    /// Serves this many requests, then says 404 to every one after.
+    GoneAfter(usize),
 }
 
 /// Serves `data` at http://127.0.0.1:<port>/clip with byte ranges.
@@ -24,8 +26,13 @@ fn serve(data: Arc<Vec<u8>>, mood: Mood) -> String {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/clip", l.local_addr().unwrap());
     std::thread::spawn(move || {
-        for s in l.incoming().flatten() {
+        for (i, s) in l.incoming().flatten().enumerate() {
             let d = data.clone();
+            let mood = match mood {
+                Mood::GoneAfter(n) if i >= n => Mood::GoneAfter(0),
+                Mood::GoneAfter(_) => Mood::Good,
+                m => m,
+            };
             std::thread::spawn(move || answer(s, &d, mood));
         }
     });
@@ -53,6 +60,10 @@ fn answer(s: TcpStream, data: &[u8], mood: Mood) {
     }
     if let Mood::Silent = mood {
         std::thread::sleep(Duration::from_secs(30));
+        return;
+    }
+    if let Mood::GoneAfter(_) = mood {
+        let _ = (&s).write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
         return;
     }
     let (a, b) = range.unwrap_or((0, data.len() - 1));
@@ -211,4 +222,17 @@ fn follows_a_redirect() {
     let mut buf = vec![0u8; 1000];
     let n = src.read_at(500_000, &mut buf).unwrap();
     assert_eq!(&buf[..n], &data[500_000..500_000 + n]);
+}
+
+#[test]
+fn a_file_gone_mid_play_fails_at_once() {
+    let data = Arc::new(pattern(4 << 20));
+    let url = serve(data.clone(), Mood::GoneAfter(1));
+    let src = io::open(&url, small_cache()).unwrap();
+    let mut buf = vec![0u8; 1000];
+    let t = Instant::now();
+    // Far past what the first response brought: every new request gets a 404.
+    let r = src.read_at(3 << 20, &mut buf);
+    assert!(matches!(r, Err(coreplayer::Error::Refused(_))), "{r:?}");
+    assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
 }

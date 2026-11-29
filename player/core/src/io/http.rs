@@ -254,8 +254,12 @@ impl Request<'_> {
                     .map(Reply::Moved)
                     .ok_or_else(|| Error::Http(format!("{status} without Location")));
             }
-            401 | 403 => return Err(Error::Http(format!("{status}: this device is not allowed"))),
-            404 => return Err(Error::Http("404: the file is gone".into())),
+            401 | 403 => {
+                return Err(Error::Refused(format!(
+                    "{status}: this device is not allowed"
+                )))
+            }
+            404 | 410 => return Err(Error::Refused(format!("{status}: the file is gone"))),
             s => return Err(Error::Http(format!("status {s}"))),
         }
         if chunked {
