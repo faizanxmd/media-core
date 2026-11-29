@@ -81,11 +81,13 @@ pub fn clean_html(s: &str) -> String {
         .replace("&nbsp;", " ")
 }
 
-/// ASS text: `{\i1}` / `{\i0}` become `<i>` / `</i>`, `\N` a new line, other overrides go.
+/// ASS text: `{\i1}` / `{\i0}` become `<i>` / `</i>`, `\N` a new line, other overrides go,
+/// and so do vector drawings (`{\p1}m 0 0 l 100 0 …{\p0}`: shapes, not words).
 pub fn clean_ass(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars().peekable();
     let mut italic = false;
+    let mut drawing = false;
     while let Some(c) = chars.next() {
         match c {
             '{' => {
@@ -103,9 +105,13 @@ pub fn clean_ass(s: &str) -> String {
                     } else if tag == "i0" && italic {
                         out.push_str("</i>");
                         italic = false;
+                    } else if let Some(n) = tag.strip_prefix('p').and_then(|n| n.parse::<u8>().ok())
+                    {
+                        drawing = n > 0;
                     }
                 }
             }
+            _ if drawing => {}
             '\\' => match chars.peek() {
                 Some('N') | Some('n') => {
                     chars.next();
@@ -129,6 +135,11 @@ pub fn clean_ass(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drops_ass_drawings() {
+        assert_eq!(clean_ass("{\\p1}m 0 0 l 100 0 100 100{\\p0}Hello"), "Hello");
+    }
 
     #[test]
     fn cleans_srt_markup() {

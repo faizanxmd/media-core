@@ -64,8 +64,13 @@ fn clock(s: &str) -> Option<Us> {
 /// SRT and WebVTT share a shape: blank-line separated blocks with a "start --> end" line.
 fn blocks(text: &str) -> Vec<Cue> {
     let mut out = Vec::new();
-    for block in text.split("\n\n") {
-        let mut lines = block.lines().skip_while(|l| l.trim().is_empty());
+    // Blocks end at a blank line, spaces on it or not.
+    let lines: Vec<&str> = text.lines().collect();
+    for block in lines
+        .split(|l| l.trim().is_empty())
+        .filter(|b| !b.is_empty())
+    {
+        let mut lines = block.iter().copied();
         // The timing line is the first or (after a number or WebVTT cue id) the second.
         let (timing, rest): (&str, Vec<&str>) = loop {
             let Some(l) = lines.next() else {
@@ -84,7 +89,7 @@ fn blocks(text: &str) -> Vec<Cue> {
             continue;
         };
         let top = b.any(|s| s == "line:0" || s.starts_with("line:0%") || s.starts_with("line:1%"))
-            || block.contains("{\\an8}");
+            || block.iter().any(|l| l.contains("{\\an8}"));
         let body = clean_html(&rest.join("\n"));
         let body = body.trim();
         if !body.is_empty() && end > start {
@@ -167,6 +172,14 @@ fn ass(text: &str) -> Vec<Cue> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn srt_blocks_split_on_lines_with_spaces() {
+        let cues = blocks(
+            "1\n00:00:01,000 --> 00:00:02,000\nOne\n \n2\n00:00:03,000 --> 00:00:04,000\nTwo\n",
+        );
+        assert_eq!(cues.len(), 2);
+    }
 
     fn texts(c: &[Cue]) -> Vec<(i64, i64, String, bool)> {
         c.iter()
