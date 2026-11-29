@@ -63,7 +63,9 @@ object DeviceCaps {
     private fun Array<String>.withVsync(context: Context): Array<String> {
         val d = context.getSystemService(DisplayManager::class.java)?.getDisplay(Display.DEFAULT_DISPLAY)
         val hz = d?.refreshRate?.takeIf { it > 1f } ?: 60f
-        return this + "vsync|${(1e9 / hz).toLong()}"
+        val mem = android.app.ActivityManager.MemoryInfo()
+        context.getSystemService(android.app.ActivityManager::class.java)?.getMemoryInfo(mem)
+        return this + "vsync|${(1e9 / hz).toLong()}" + "memory|${mem.totalMem}"
     }
 
     /** Human-readable summary for the stats panel and bug reports. */

@@ -28,11 +28,14 @@ pub struct Caps {
     /// (AudioFormat encoding, most channels) the output takes compressed.
     pub passthrough: Vec<(i32, u16)>,
     pub vsync_ns: u64,
+    /// The device's RAM in bytes, when Kotlin said.
+    pub ram: Option<u64>,
 }
 
 impl Caps {
     /// Lines from Kotlin, one per fact:
-    /// `video|mime|name|maxW|maxH|p:l;p:l`, `audio|mime|name`, `pass|encoding|channels`, `vsync|ns`.
+    /// `video|mime|name|maxW|maxH|p:l;p:l`, `audio|mime|name`, `pass|encoding|channels`, `vsync|ns`,
+    /// `memory|bytes`.
     pub fn parse(lines: &[String]) -> Caps {
         let mut c = Caps {
             vsync_ns: 16_683_333,
@@ -62,6 +65,7 @@ impl Caps {
                     }
                 }
                 ["vsync", ns] => c.vsync_ns = ns.parse().unwrap_or(16_683_333),
+                ["memory", b] => c.ram = b.parse().ok(),
                 _ => {}
             }
         }

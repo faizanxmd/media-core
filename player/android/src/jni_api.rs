@@ -162,6 +162,7 @@ pub extern "system" fn Java_app_mediacore_player_NativePlayer_open<'l>(
         let uri: String = env.get_string(&uri).ok()?.into();
         let hdr = strings(&mut env, &headers);
         let caps = Caps::parse(&strings(&mut env, &caps));
+        let ram = caps.ram;
         let prefs = prefs(&strings(&mut env, &prefs_arr));
         let sidecars = strings(&mut env, &sidecar_arr)
             .iter()
@@ -189,6 +190,9 @@ pub extern "system" fn Java_app_mediacore_player_NativePlayer_open<'l>(
             start_at: Us(start_us.max(0)),
             ..Default::default()
         };
+        if let Some(r) = ram {
+            opts.fit_memory(r);
+        }
         for h in hdr {
             if let Some((k, v)) = h.split_once(':') {
                 opts.http

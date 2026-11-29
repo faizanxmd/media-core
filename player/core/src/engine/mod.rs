@@ -77,6 +77,20 @@ impl Default for Options {
     }
 }
 
+impl Options {
+    /// Fits the packet buffers and byte cache to a device with `ram` bytes: a tenth of it, at
+    /// least 96 MB, never more than set. A 3 GB TV keeps them; a 1 GB stick gets about 100 MB.
+    pub fn fit_memory(&mut self, ram: u64) {
+        let full = (self.buffer_bytes + self.history_bytes + self.http.cache) as u64;
+        let budget = (ram / 10).max(96 << 20).min(full);
+        let scale = |x: usize| (x as u64 * budget / full.max(1)) as usize;
+        self.buffer_bytes = scale(self.buffer_bytes);
+        self.history_bytes = scale(self.history_bytes);
+        self.http.cache = scale(self.http.cache);
+        self.http.read_ahead = self.http.read_ahead.min(self.http.cache / 2);
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SeekMode {
     /// Land on the exact time: decode from the keyframe before it, showing nothing in between.
@@ -281,5 +295,23 @@ impl Drop for Player {
                 let _ = t.join();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Options;
+
+    #[test]
+    fn buffers_fit_the_device() {
+        let total = |o: &Options| o.buffer_bytes + o.history_bytes + o.http.cache;
+        let full = total(&Options::default());
+        let mut tv = Options::default();
+        tv.fit_memory(3 << 30);
+        assert_eq!(total(&tv), full);
+        let mut stick = Options::default();
+        stick.fit_memory(512 << 20);
+        assert!((total(&stick) as i64 - (96 << 20)).abs() < 1 << 20);
+        assert!(stick.http.read_ahead <= stick.http.cache / 2);
     }
 }
