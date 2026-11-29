@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Core Player's gates, in one run, without a TV or an emulator:
 #   1. format and lint (core, and the Android crate for both TV and phone ABIs)
-#   2. every test, 64-bit (release) and 32-bit (debug: overflow checks on, as the TV's ARM is 32-bit)
+#   2. every test, 64-bit (release) and 32-bit (debug: overflow checks on, as the TV's ARM is 32-bit),
+#      the Android crate's too: its decoders run over a strict fake MediaCodec
 #   3. the Android library built for both ABIs, its imports checked against Android 8 (API 26),
 #      the oldest the apps install on: a newer NDK call would crash there at load time.
 #   scripts/test-player.sh [--quick]   (--quick: 64-bit tests only)
@@ -23,10 +24,10 @@ step "format"
 cargo fmt --all -- --check || bad "cargo fmt (run: cd player && cargo fmt --all)"
 
 step "lint"
-"${cargo[@]}" clippy "${jobs[@]}" -p coreplayer --all-targets -q -- -D warnings || bad "clippy core"
+"${cargo[@]}" clippy "${jobs[@]}" -p coreplayer -p coreplayer-android --all-targets -q -- -D warnings || bad "clippy"
 
 step "tests, 64-bit"
-out="$("${cargo[@]}" test "${jobs[@]}" -p coreplayer --release -q 2>&1)" || bad "64-bit tests"
+out="$("${cargo[@]}" test "${jobs[@]}" -p coreplayer -p coreplayer-android --release -q 2>&1)" || bad "64-bit tests"
 grep -E "test result|FAILED|panicked" <<<"$out" || true
 
 if [ $quick = 1 ]; then
@@ -35,7 +36,7 @@ if [ $quick = 1 ]; then
 fi
 
 step "tests, 32-bit"
-"${cargo[@]}" test "${jobs[@]}" -p coreplayer --target i686-unknown-linux-gnu -q >/dev/null 2>&1 \
+"${cargo[@]}" test "${jobs[@]}" -p coreplayer -p coreplayer-android --target i686-unknown-linux-gnu -q >/dev/null 2>&1 \
   && echo "32-bit tests passed" || bad "32-bit tests"
 
 # The NDK, as player/android/build.sh finds it.

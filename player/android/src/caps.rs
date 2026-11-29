@@ -1,0 +1,172 @@
+//! What the device can decode and pass through, as Kotlin lists it (`DeviceCaps.kt`).
+
+use coreplayer::codec::DecoderConfig;
+
+#[derive(Clone, Debug, Default)]
+pub struct DecoderInfo {
+    pub mime: String,
+    pub name: String,
+    pub max_width: u32,
+    pub max_height: u32,
+    /// (profile, highest level) pairs, MediaCodecInfo.CodecProfileLevel constants.
+    pub profiles: Vec<(i32, i32)>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Caps {
+    pub decoders: Vec<DecoderInfo>,
+    /// (AudioFormat encoding, most channels) the output takes compressed.
+    pub passthrough: Vec<(i32, u16)>,
+    pub vsync_ns: u64,
+    /// The device's RAM in bytes, when Kotlin said.
+    pub ram: Option<u64>,
+}
+
+impl Caps {
+    /// Lines from Kotlin, one per fact:
+    /// `video|mime|name|maxW|maxH|p:l;p:l`, `audio|mime|name`, `pass|encoding|channels`, `vsync|ns`,
+    /// `memory|bytes`.
+    pub fn parse(lines: &[String]) -> Caps {
+        let mut c = Caps {
+            vsync_ns: 16_683_333,
+            ..Default::default()
+        };
+        for l in lines {
+            let f: Vec<&str> = l.split('|').collect();
+            match f.as_slice() {
+                ["video", mime, name, w, h, profiles] | ["audio", mime, name, w, h, profiles] => {
+                    c.decoders.push(DecoderInfo {
+                        mime: mime.to_string(),
+                        name: name.to_string(),
+                        max_width: w.parse().unwrap_or(0),
+                        max_height: h.parse().unwrap_or(0),
+                        profiles: profiles
+                            .split(';')
+                            .filter_map(|pl| {
+                                let (p, l) = pl.split_once(':')?;
+                                Some((p.parse().ok()?, l.parse().ok()?))
+                            })
+                            .collect(),
+                    });
+                }
+                ["pass", enc, ch] => {
+                    if let (Ok(e), Ok(n)) = (enc.parse(), ch.parse()) {
+                        c.passthrough.push((e, n));
+                    }
+                }
+                ["vsync", ns] => c.vsync_ns = ns.parse().unwrap_or(16_683_333),
+                ["memory", b] => c.ram = b.parse().ok(),
+                _ => {}
+            }
+        }
+        c
+    }
+
+    /// Decoders that can take `cfg`, best first (the order Kotlin listed: hardware first).
+    pub fn candidates<'a>(
+        &'a self,
+        cfg: &'a DecoderConfig,
+    ) -> impl Iterator<Item = &'a DecoderInfo> + 'a {
+        self.decoders
+            .iter()
+            .filter(move |d| d.mime == cfg.mime && fits(d, cfg))
+    }
+}
+
+fn fits(d: &DecoderInfo, cfg: &DecoderConfig) -> bool {
+    if let Some(v) = &cfg.video {
+        // Width and height may be swapped (portrait video); compare the long and short sides.
+        let (long, short) = (v.width.max(v.height), v.width.min(v.height));
+        let (dl, ds) = (d.max_width.max(d.max_height), d.max_width.min(d.max_height));
+        if dl > 0 && (long > dl || short > ds) {
+            return false;
+        }
+    }
+    let Some(p) = cfg.profile else { return true };
+    if d.profiles.is_empty() {
+        return true;
+    }
+    let dolby = cfg.mime == "video/dolby-vision";
+    d.profiles.iter().any(|(dp, _)| {
+        *dp == p
+            // HEVC Main 10 decoders play HDR10 even when they don't list the HDR10 profile.
+            || (!dolby && p == 0x1000 && *dp == 0x2)
+            // Every H.264 decoder plays 8-bit High, listed or not.
+            || (cfg.mime == "video/avc" && p == 0x08)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use coreplayer::media::VideoParams;
+
+    fn hevc(w: u32, h: u32, profile: Option<i32>, mime: &'static str) -> DecoderConfig {
+        DecoderConfig {
+            mime,
+            csd: Vec::new(),
+            profile,
+            video: Some(VideoParams {
+                width: w,
+                height: h,
+                ..Default::default()
+            }),
+            audio: None,
+            max_input: 0,
+            filters: Vec::new(),
+            refs: None,
+            label: String::new(),
+        }
+    }
+
+    fn caps() -> Caps {
+        let lines = [
+            "video|video/hevc|c2.hw.hevc|3840|2160|1:183;2:183",
+            "video|video/hevc|c2.sw.hevc|1920|1080|",
+            "video|video/dolby-vision|c2.hw.dv|3840|2160|256:1",
+            "audio|audio/eac3|c2.eac3|0|0|",
+            "pass|18|8",
+            "pass|x|8",
+            "vsync|16666666",
+            "memory|2147483648",
+            "nonsense",
+        ];
+        Caps::parse(&lines.map(String::from))
+    }
+
+    fn names(c: &Caps, cfg: &DecoderConfig) -> Vec<String> {
+        c.candidates(cfg).map(|d| d.name.clone()).collect()
+    }
+
+    #[test]
+    fn kotlins_lines_parse() {
+        let c = caps();
+        assert_eq!(c.decoders.len(), 4);
+        assert_eq!(c.decoders[0].profiles, [(1, 183), (2, 183)]);
+        assert_eq!(c.passthrough, [(18, 8)]);
+        assert_eq!((c.vsync_ns, c.ram), (16_666_666, Some(2 << 30)));
+        assert_eq!(Caps::parse(&[]).vsync_ns, 16_683_333);
+    }
+
+    #[test]
+    fn a_picture_too_big_skips_the_decoder() {
+        let c = caps();
+        let uhd = hevc(3840, 2160, None, "video/hevc");
+        assert_eq!(names(&c, &uhd), ["c2.hw.hevc"]);
+        // Portrait: the long side is what counts.
+        let tall = hevc(1080, 1920, None, "video/hevc");
+        assert_eq!(names(&c, &tall), ["c2.hw.hevc", "c2.sw.hevc"]);
+    }
+
+    #[test]
+    fn hdr10_plays_on_main_10_and_dolby_vision_needs_its_profile() {
+        let c = caps();
+        // HDR10 (0x1000) on a decoder listing only Main 10; the unlisted one takes anything.
+        let hdr10 = hevc(1920, 1080, Some(0x1000), "video/hevc");
+        assert_eq!(names(&c, &hdr10), ["c2.hw.hevc", "c2.sw.hevc"]);
+        let p8 = hevc(3840, 2160, Some(256), "video/dolby-vision");
+        assert_eq!(names(&c, &p8), ["c2.hw.dv"]);
+        let p5 = hevc(3840, 2160, Some(32), "video/dolby-vision");
+        assert!(names(&c, &p5).is_empty());
+    }
+}

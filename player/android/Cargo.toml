@@ -14,4 +14,6 @@ doctest = false
 
 [dependencies]
 coreplayer = { path = "../core" }
+
+[target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21"

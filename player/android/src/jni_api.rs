@@ -1,6 +1,7 @@
 //! `app.mediacore.player.NativePlayer`'s native methods.
 
-use crate::device::{Caps, Device, Window};
+use crate::caps::Caps;
+use crate::device::{Device, Window};
 use crate::json;
 use crate::ndk;
 use coreplayer::engine::{Event, Listener, Options, Phase, Player, Prefs, SeekMode};

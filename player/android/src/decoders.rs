@@ -1,7 +1,8 @@
 //! The engine's decoder traits on top of MediaCodec.
 
-use crate::mediacodec::{Codec, Output};
-use crate::ndk::{ANativeWindow, BUFFER_FLAG_CODEC_CONFIG, BUFFER_FLAG_END_OF_STREAM};
+use crate::codec::{
+    log, BufferInfo, Output, RawCodec, BUFFER_FLAG_CODEC_CONFIG, BUFFER_FLAG_END_OF_STREAM,
+};
 use coreplayer::codec::DecoderConfig;
 use coreplayer::platform::{AudioDecoder, AudioFormat, Pcm, VideoDecoder, VideoOut};
 use coreplayer::{Result, Us};
@@ -34,7 +35,7 @@ impl Setup {
     }
 
     /// Queues what's owed; false while the codec has no free input buffer for it.
-    fn repay(&mut self, codec: &mut Codec) -> Result<bool> {
+    fn repay(&mut self, codec: &mut impl RawCodec) -> Result<bool> {
         while self.owed > 0 {
             let i = self.csd.len() - self.owed;
             if !codec.queue(&self.csd[i], 0, BUFFER_FLAG_CODEC_CONFIG)? {
@@ -45,7 +46,7 @@ impl Setup {
         Ok(true)
     }
 
-    fn flush(&mut self, codec: &mut Codec) -> Result<()> {
+    fn flush(&mut self, codec: &mut impl RawCodec) -> Result<()> {
         if !self.fed {
             return Ok(());
         }
@@ -56,26 +57,36 @@ impl Setup {
     }
 }
 
-pub struct Video {
-    codec: Codec,
+pub struct Video<C> {
+    codec: C,
     setup: Setup,
     /// A frame came out since start or the last flush (logged once each time, for debugging).
     out: bool,
 }
 
-impl Video {
-    pub fn open(name: &str, cfg: &DecoderConfig, window: *mut ANativeWindow) -> Result<Video> {
-        Ok(Video {
-            codec: Codec::open(name, cfg, window)?,
+impl<C: RawCodec> Video<C> {
+    /// Over a configured, started codec.
+    pub fn new(codec: C, cfg: &DecoderConfig) -> Video<C> {
+        Video {
+            codec,
             setup: Setup::new(cfg),
             out: false,
-        })
+        }
+    }
+
+    fn frame(&mut self, index: usize, info: &BufferInfo) -> VideoOut {
+        let pts = Us(info.pts_us - PTS_BASE);
+        if !self.out {
+            self.out = true;
+            log(&format!("video: first frame {pts}"));
+        }
+        VideoOut::Frame { index, pts }
     }
 }
 
-impl VideoDecoder for Video {
+impl<C: RawCodec> VideoDecoder for Video<C> {
     fn name(&self) -> String {
-        self.codec.name.clone()
+        self.codec.name()
     }
     fn queue(&mut self, data: &[u8], pts: Us, key: bool) -> Result<bool> {
         if !self.setup.repay(&mut self.codec)? {
@@ -89,7 +100,7 @@ impl VideoDecoder for Video {
                 "video: first sample {} bytes, key {key}, at {pts}",
                 data.len()
             );
-            crate::ndk::log(crate::ndk::LOG_INFO, &msg);
+            log(&msg);
         }
         self.setup.fed |= ok;
         Ok(ok)
@@ -106,32 +117,24 @@ impl VideoDecoder for Video {
                     self.codec.release(index, None)?;
                     return Ok(Some(VideoOut::End));
                 }
-                if !self.out {
-                    self.out = true;
-                    let pts = Us(info.presentation_time_us - PTS_BASE);
-                    crate::ndk::log(crate::ndk::LOG_INFO, &format!("video: first frame {pts}"));
-                }
-                Ok(Some(VideoOut::Frame {
-                    index,
-                    pts: Us(info.presentation_time_us - PTS_BASE),
-                }))
+                Ok(Some(self.frame(index, &info)))
             }
             Output::FormatChanged => {
-                let f = self.codec.output_format();
-                let w = f.get_int("width").unwrap_or(0);
-                let h = f.get_int("height").unwrap_or(0);
+                let f = &self.codec;
+                let w = f.output_int("width").unwrap_or(0);
+                let h = f.output_int("height").unwrap_or(0);
                 // The visible part, when the decoder reports a crop.
                 let (cl, cr, ct, cb) = (
-                    f.get_int("crop-left"),
-                    f.get_int("crop-right"),
-                    f.get_int("crop-top"),
-                    f.get_int("crop-bottom"),
+                    f.output_int("crop-left"),
+                    f.output_int("crop-right"),
+                    f.output_int("crop-top"),
+                    f.output_int("crop-bottom"),
                 );
                 let (w, h) = match (cl, cr, ct, cb) {
                     (Some(l), Some(r), Some(t), Some(b)) => (r - l + 1, b - t + 1),
                     _ => (w, h),
                 };
-                crate::ndk::log(crate::ndk::LOG_INFO, &format!("video: output {w}x{h}"));
+                log(&format!("video: output {w}x{h}"));
                 Ok(Some(VideoOut::Format {
                     width: w.max(0) as u32,
                     height: h.max(0) as u32,
@@ -149,25 +152,26 @@ impl VideoDecoder for Video {
     }
 }
 
-pub struct Audio {
-    codec: Codec,
+pub struct Audio<C> {
+    codec: C,
     setup: Setup,
     format: Option<AudioFormat>,
 }
 
-impl Audio {
-    pub fn open(name: &str, cfg: &DecoderConfig) -> Result<Audio> {
-        Ok(Audio {
-            codec: Codec::open(name, cfg, std::ptr::null_mut())?,
+impl<C: RawCodec> Audio<C> {
+    /// Over a configured, started codec.
+    pub fn new(codec: C, cfg: &DecoderConfig) -> Audio<C> {
+        Audio {
+            codec,
             setup: Setup::new(cfg),
             format: None,
-        })
+        }
     }
 }
 
-impl AudioDecoder for Audio {
+impl<C: RawCodec> AudioDecoder for Audio<C> {
     fn name(&self) -> String {
-        self.codec.name.clone()
+        self.codec.name()
     }
     fn queue(&mut self, data: &[u8], pts: Us) -> Result<bool> {
         if !self.setup.repay(&mut self.codec)? {
@@ -190,7 +194,7 @@ impl AudioDecoder for Audio {
                         self.read_format();
                     }
                     return Ok(Some(Pcm {
-                        pts: Us(info.presentation_time_us - PTS_BASE),
+                        pts: Us(info.pts_us - PTS_BASE),
                         data,
                     }));
                 }
@@ -210,14 +214,175 @@ impl AudioDecoder for Audio {
     }
 }
 
-impl Audio {
+impl<C: RawCodec> Audio<C> {
     fn read_format(&mut self) {
-        let f = self.codec.output_format();
+        let f = &self.codec;
         self.format = Some(AudioFormat {
             // pcm-encoding is absent for 16-bit on older decoders.
-            encoding: f.get_int("pcm-encoding").unwrap_or(2),
-            sample_rate: f.get_int("sample-rate").unwrap_or(48_000) as u32,
-            channels: f.get_int("channel-count").unwrap_or(2) as u16,
+            encoding: f.output_int("pcm-encoding").unwrap_or(2),
+            sample_rate: f.output_int("sample-rate").unwrap_or(48_000) as u32,
+            channels: f.output_int("channel-count").unwrap_or(2) as u16,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codec::fake::Fake;
+
+    fn cfg(csd: bool) -> DecoderConfig {
+        DecoderConfig {
+            mime: "video/hevc",
+            csd: if csd { vec![vec![1, 2, 3]] } else { Vec::new() },
+            profile: None,
+            video: None,
+            audio: None,
+            max_input: 1 << 16,
+            filters: Vec::new(),
+            refs: None,
+            label: String::new(),
+        }
+    }
+
+    const W: Duration = Duration::ZERO;
+
+    /// Everything the decoder gives until it has nothing more, releasing frames as it goes.
+    fn drain(v: &mut Video<Fake>) -> Vec<VideoOut> {
+        let mut out = Vec::new();
+        while let Some(o) = v.dequeue(W).unwrap() {
+            if let VideoOut::Frame { index, .. } = o {
+                v.release(index, None).unwrap();
+            }
+            let end = o == VideoOut::End;
+            out.push(o);
+            if end {
+                break;
+            }
+        }
+        out
+    }
+
+    fn frames(out: &[VideoOut]) -> Vec<i64> {
+        out.iter()
+            .filter_map(|o| match o {
+                VideoOut::Frame { pts, .. } => Some(pts.0),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn times_at_and_before_zero_survive_the_decoder() {
+        let mut v = Video::new(Fake::new(true), &cfg(true));
+        for t in [-40_000, 0, 40_000] {
+            assert!(v.queue(&[0], Us(t), true).unwrap());
+        }
+        assert_eq!(frames(&drain(&mut v)), [-40_000, 0, 40_000]);
+        assert_eq!(v.codec.swallowed, 0);
+    }
+
+    #[test]
+    fn the_picture_size_is_the_crop_when_there_is_one() {
+        let mut fake = Fake::new(false);
+        fake.format.extend([
+            ("crop-left", 0),
+            ("crop-right", 1919),
+            ("crop-top", 0),
+            ("crop-bottom", 1079),
+        ]);
+        fake.format[1].1 = 1088;
+        let mut v = Video::new(fake, &cfg(false));
+        v.queue(&[0], Us(0), true).unwrap();
+        let out = drain(&mut v);
+        assert_eq!(
+            out[0],
+            VideoOut::Format {
+                width: 1920,
+                height: 1080
+            }
+        );
+    }
+
+    #[test]
+    fn after_a_flush_the_setup_bytes_go_in_again_first() {
+        let mut v = Video::new(Fake::new(true), &cfg(true));
+        v.queue(&[0], Us(0), true).unwrap();
+        drain(&mut v);
+        v.flush().unwrap();
+        v.queue(&[0], Us(5_000_000), true).unwrap();
+        assert_eq!(frames(&drain(&mut v)), [5_000_000]);
+        assert_eq!(v.codec.swallowed, 0);
+        let last: Vec<u32> = v.codec.log.iter().rev().take(2).map(|e| e.0).collect();
+        assert_eq!(last, [0, BUFFER_FLAG_CODEC_CONFIG]);
+    }
+
+    #[test]
+    fn a_flush_with_nothing_fed_since_is_skipped() {
+        let mut v = Video::new(Fake::new(true), &cfg(true));
+        v.flush().unwrap();
+        v.flush().unwrap();
+        assert_eq!(v.codec.flushes, 0);
+        v.queue(&[0], Us(0), true).unwrap();
+        v.flush().unwrap();
+        v.flush().unwrap();
+        assert_eq!(v.codec.flushes, 1);
+    }
+
+    #[test]
+    fn setup_bytes_wait_for_a_free_input_and_keep_their_place() {
+        let mut fake = Fake::new(true);
+        fake.inputs = 1;
+        let mut v = Video::new(fake, &cfg(true));
+        v.queue(&[0], Us(0), true).unwrap();
+        drain(&mut v);
+        v.flush().unwrap();
+        v.codec.inputs = 0;
+        assert!(!v.queue(&[0], Us(1), true).unwrap());
+        v.codec.inputs = 1;
+        // The setup bytes take the one free input; the picture waits.
+        assert!(!v.queue(&[0], Us(1), true).unwrap());
+        drain(&mut v);
+        assert!(v.queue(&[0], Us(1), true).unwrap());
+        assert_eq!(frames(&drain(&mut v)), [1]);
+    }
+
+    #[test]
+    fn an_empty_end_buffer_is_given_back() {
+        let mut v = Video::new(Fake::new(false), &cfg(false));
+        v.queue(&[0], Us(0), true).unwrap();
+        v.queue_end().unwrap();
+        assert_eq!(drain(&mut v).last(), Some(&VideoOut::End));
+        // All three output buffers are free again: three pictures come out unreleased.
+        v.flush().unwrap();
+        for t in 1..=3 {
+            v.queue(&[0], Us(t), true).unwrap();
+        }
+        for _ in 1..=3 {
+            assert!(matches!(
+                v.dequeue(W).unwrap(),
+                Some(VideoOut::Frame { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn audio_without_an_encoding_is_16_bit() {
+        let mut fake = Fake::new(false);
+        fake.format = vec![("sample-rate", 44_100), ("channel-count", 6)];
+        let mut a = Audio::new(fake, &cfg(false));
+        assert!(a.queue(&[1, 2, 3, 4], Us(0)).unwrap());
+        let pcm = a.dequeue(W).unwrap().unwrap();
+        assert_eq!((pcm.pts, pcm.data), (Us(0), vec![1, 2, 3, 4]));
+        assert_eq!(
+            a.format(),
+            Some(AudioFormat {
+                encoding: 2,
+                sample_rate: 44_100,
+                channels: 6
+            })
+        );
+        // The buffer went back: the fake would refuse it a second time.
+        assert!(a.codec.release(0, None).is_err());
     }
 }

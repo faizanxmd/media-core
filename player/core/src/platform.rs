@@ -33,7 +33,7 @@ pub trait Platform: Send + Sync {
     fn log(&self, _line: &str) {}
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VideoOut {
     /// A decoded picture, waiting to be shown or dropped.
     Frame { index: usize, pts: Us },
