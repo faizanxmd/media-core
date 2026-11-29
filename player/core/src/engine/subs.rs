@@ -138,8 +138,17 @@ pub(super) fn run(core: Arc<Core>, info: Arc<MediaInfo>) {
     let mut track: Option<TrackId> = None;
     let mut dec: Option<Box<dyn Decoder>> = None;
     let mut showing: Vec<Cue> = Vec::new();
+    let mut seen_gen = 0;
     while !core.stopping() {
         let gen = core.gen();
+        if gen != seen_gen {
+            // After a seek the packets pick up somewhere else: a picture decoder must not mix
+            // what it held from before (objects, palettes, half an image) into the new place.
+            seen_gen = gen;
+            if let Some(id) = track.filter(|&id| id < SIDECAR_BASE) {
+                dec = info.track(id).and_then(subtitle::decoder);
+            }
+        }
         {
             // Checked every turn: a switch to a sidecar doesn't restart the pipeline.
             let t = lock(&core.cues).track;
@@ -187,7 +196,10 @@ pub(super) fn run(core: Arc<Core>, info: Arc<MediaInfo>) {
                 }
             }
             Pop::Packet(_) => {}
-            Pop::Stale | Pop::Empty | Pop::Ended => {}
+            Pop::Empty => {} // waited in pop
+            // Nothing to wait on: the file's end (the last 40 s are all loaded), or a seek on
+            // its way. Pace the screen updates instead of spinning.
+            Pop::Stale | Pop::Ended => std::thread::sleep(Duration::from_millis(40)),
         }
         let now = core.clock.now(core.now_ns());
         let cues = lock(&core.cues).at(now);
