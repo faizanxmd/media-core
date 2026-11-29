@@ -233,16 +233,18 @@ impl Core {
         }
     }
 
-    /// Where lanes start keeping output for `gen`: the exact target, or the keyframe.
+    /// Where lanes start keeping output for `gen`: the exact target, or the keyframe. None
+    /// until known: a keyframe seek learns its keyframe from the loader, and a lane that asked
+    /// early and kept the target instead would throw away everything from the keyframe on.
     pub fn keep_from(&self, gen: u64) -> Option<Us> {
         let s = lock(&self.seek);
         if s.gen != gen {
             return None;
         }
-        Some(match s.mode {
-            SeekMode::Exact => s.to,
-            SeekMode::Keyframe => s.keyframe.unwrap_or(s.to).min(s.to),
-        })
+        match s.mode {
+            SeekMode::Exact => Some(s.to),
+            SeekMode::Keyframe => s.keyframe.map(|k| k.min(s.to)),
+        }
     }
 
     pub fn stats(&self) -> MutexGuard<'_, Stats> {

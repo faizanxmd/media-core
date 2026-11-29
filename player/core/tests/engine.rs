@@ -434,3 +434,27 @@ fn resuming_after_a_pause_keeps_the_time() {
     );
     r.close();
 }
+
+#[test]
+fn a_keyframe_seek_keeps_decoded_sound_in_sync() {
+    // Nothing passes through: the AC-3 is decoded, and the lane asks where to keep from
+    // before the loader has found the keyframe.
+    let cfg = SimConfig {
+        passthrough: Vec::new(),
+        ..Default::default()
+    };
+    let mut r = start_on(MKV, Options::default(), cfg);
+    r.wait(5.0, "ready", |r| r.phase() == Some(Phase::Ready));
+    r.p().seek(Us::from_ms(9_500), SeekMode::Keyframe);
+    r.wait(6.0, "playing past the target", |r| {
+        r.p().snapshot().position > Us::from_ms(10_500)
+    });
+    let w = r.world.lock().unwrap();
+    let worst = worst_sync(&w, Us::from_ms(8_300), Us::from_ms(10_500));
+    drop(w);
+    assert!(
+        worst.is_some_and(|w| w < Us::from_ms(40)),
+        "worst sync {worst:?}"
+    );
+    r.close();
+}
