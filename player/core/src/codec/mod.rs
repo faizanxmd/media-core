@@ -140,14 +140,21 @@ fn video(t: &Track) -> Result<Vec<DecoderConfig>> {
         Codec::Hevc => {
             let h = nal::parse_hvcc(&t.private)?;
             let csd = vec![nal::annexb(&h.nals)];
-            let filters = vec![FilterKind::AnnexB { length_size: h.length_size }];
-            let hdr = v.color.is_hdr() || v.hdr.is_some() || v.dovi.is_some_and(|d| d.bl_compat_id == 1);
+            let filters = vec![FilterKind::AnnexB {
+                length_size: h.length_size,
+            }];
+            let hdr =
+                v.color.is_hdr() || v.hdr.is_some() || v.dovi.is_some_and(|d| d.bl_compat_id == 1);
             let profile = match (h.profile, hdr) {
                 (2, true) => HEVC_PROFILE_MAIN10_HDR10,
                 (2, false) => HEVC_PROFILE_MAIN10,
                 _ => HEVC_PROFILE_MAIN,
             };
-            let name = if h.profile == 2 { "HEVC Main 10" } else { "HEVC" };
+            let name = if h.profile == 2 {
+                "HEVC Main 10"
+            } else {
+                "HEVC"
+            };
             let mut out = Vec::new();
             if let Some(d) = v.dovi {
                 if let Some(mut c) = dolby_vision(&d, csd.clone(), filters.clone(), &v, max_input) {
@@ -159,7 +166,11 @@ fn video(t: &Track) -> Result<Vec<DecoderConfig>> {
             if v.dovi.is_some_and(|d| d.profile == 5) {
                 return Ok(out);
             }
-            let label = if hdr { format!("{name} HDR10") } else { name.to_string() };
+            let label = if hdr {
+                format!("{name} HDR10")
+            } else {
+                name.to_string()
+            };
             let mut c = base("video/hevc", csd, Some(profile), label, filters);
             c.level = Some(hevc_level(h.level, h.tier));
             out.push(c);
@@ -168,25 +179,69 @@ fn video(t: &Track) -> Result<Vec<DecoderConfig>> {
         Codec::H264 => {
             let a = nal::parse_avcc(&t.private)?;
             let csd = vec![nal::annexb(&a.sps), nal::annexb(&a.pps)];
-            let filters = vec![FilterKind::AnnexB { length_size: a.length_size }];
-            let profile = if a.profile >= 100 { Some(AVC_PROFILE_HIGH) } else { None };
-            Ok(vec![base("video/avc", csd, profile, "H.264".into(), filters)])
+            let filters = vec![FilterKind::AnnexB {
+                length_size: a.length_size,
+            }];
+            let profile = if a.profile >= 100 {
+                Some(AVC_PROFILE_HIGH)
+            } else {
+                None
+            };
+            Ok(vec![base(
+                "video/avc",
+                csd,
+                profile,
+                "H.264".into(),
+                filters,
+            )])
         }
         Codec::Av1 => {
             // CodecPrivate is the av1C record, which MediaCodec takes whole as csd-0.
-            let csd = if t.private.is_empty() { Vec::new() } else { vec![t.private.to_vec()] };
-            Ok(vec![base("video/av01", csd, None, "AV1".into(), Vec::new())])
+            let csd = if t.private.is_empty() {
+                Vec::new()
+            } else {
+                vec![t.private.to_vec()]
+            };
+            Ok(vec![base(
+                "video/av01",
+                csd,
+                None,
+                "AV1".into(),
+                Vec::new(),
+            )])
         }
-        Codec::Vp9 => Ok(vec![base("video/x-vnd.on2.vp9", Vec::new(), None, "VP9".into(), Vec::new())]),
+        Codec::Vp9 => Ok(vec![base(
+            "video/x-vnd.on2.vp9",
+            Vec::new(),
+            None,
+            "VP9".into(),
+            Vec::new(),
+        )]),
         Codec::Mpeg2 => {
-            let csd = if t.private.is_empty() { Vec::new() } else { vec![t.private.to_vec()] };
-            Ok(vec![base("video/mpeg2", csd, None, "MPEG-2".into(), Vec::new())])
+            let csd = if t.private.is_empty() {
+                Vec::new()
+            } else {
+                vec![t.private.to_vec()]
+            };
+            Ok(vec![base(
+                "video/mpeg2",
+                csd,
+                None,
+                "MPEG-2".into(),
+                Vec::new(),
+            )])
         }
         c => Err(Error::unsupported(format!("video codec {}", c.label()))),
     }
 }
 
-fn dolby_vision(d: &Dovi, csd: Vec<Vec<u8>>, filters: Vec<FilterKind>, v: &VideoParams, max_input: usize) -> Option<DecoderConfig> {
+fn dolby_vision(
+    d: &Dovi,
+    csd: Vec<Vec<u8>>,
+    filters: Vec<FilterKind>,
+    v: &VideoParams,
+    max_input: usize,
+) -> Option<DecoderConfig> {
     let profile = match d.profile {
         5 => DV_PROFILE_DVHE_STN,
         7 => DV_PROFILE_DVHE_DTB,

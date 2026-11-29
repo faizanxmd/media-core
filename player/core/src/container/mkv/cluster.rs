@@ -1,6 +1,6 @@
 //! Reading clusters: blocks, lacing, and recovering from damage.
 
-use super::ebml::{self, header, vint, svint, Element};
+use super::ebml::{self, header, svint, vint, Element};
 use super::ids::{self, *};
 use super::Mkv;
 use crate::error::{Error, Result};
@@ -42,7 +42,10 @@ impl Mkv {
                 return Ok(());
             }
             let Some(end) = e.end() else {
-                return Err(Error::malformed(format!("block element {:#x} of unknown size", e.id)));
+                return Err(Error::malformed(format!(
+                    "block element {:#x} of unknown size",
+                    e.id
+                )));
             };
             if self.cluster_end.is_some_and(|ce| end > ce) {
                 return Err(Error::malformed("block runs past its cluster"));
@@ -71,7 +74,10 @@ impl Mkv {
                 self.r.seek(end);
                 Ok(())
             }
-            None => Err(Error::malformed(format!("top-level {:#x} of unknown size", e.id))),
+            None => Err(Error::malformed(format!(
+                "top-level {:#x} of unknown size",
+                e.id
+            ))),
         }
     }
 
@@ -82,7 +88,9 @@ impl Mkv {
         let mut referenced = false;
         while self.r.pos() < end {
             let e = header(&mut self.r)?;
-            let next = e.end().ok_or_else(|| Error::malformed("unknown size in BlockGroup"))?;
+            let next = e
+                .end()
+                .ok_or_else(|| Error::malformed("unknown size in BlockGroup"))?;
             match e.id {
                 BLOCK => block = Some(e),
                 BLOCK_DURATION => duration = Some(ebml::uint(&mut self.r, &e)? as i64),
@@ -112,7 +120,9 @@ impl Mkv {
         head[0] = first;
         self.r.read_exact(&mut head[1..tlen + 3])?;
         let (number, _) = vint(&head[..tlen]).ok_or_else(|| Error::malformed("bad block track"))?;
-        let Some(track) = self.track_for_number(number) else { return Ok(()) };
+        let Some(track) = self.track_for_number(number) else {
+            return Ok(());
+        };
         if !self.selected[track as usize] {
             return Ok(()); // the caller skips to the element's end
         }
@@ -258,7 +268,10 @@ fn lace_sizes(raw: &[u8], lacing: u8) -> Result<Laces> {
     let used: usize = sizes.iter().sum();
     let rest = raw.len().checked_sub(p + used).ok_or_else(bad)?;
     sizes.push(rest);
-    Ok(Laces { header: p - 1, sizes })
+    Ok(Laces {
+        header: p - 1,
+        sizes,
+    })
 }
 
 /// Scans forward from `from` for a Cluster id that parses as a cluster header, within `limit` bytes.

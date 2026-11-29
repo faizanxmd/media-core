@@ -33,7 +33,14 @@ pub struct Clock {
 
 impl Default for Clock {
     fn default() -> Self {
-        Clock { s: Mutex::new(State { mode: Mode::Stopped, media: Us::ZERO, at_ns: 0, from_audio: false }) }
+        Clock {
+            s: Mutex::new(State {
+                mode: Mode::Stopped,
+                media: Us::ZERO,
+                at_ns: 0,
+                from_audio: false,
+            }),
+        }
     }
 }
 
@@ -79,7 +86,12 @@ impl Clock {
     /// Jumps to `media` and stops there (a seek).
     pub fn set(&self, media: Us, now_ns: i64) {
         let mut s = self.lock();
-        *s = State { mode: Mode::Stopped, media, at_ns: now_ns, from_audio: false };
+        *s = State {
+            mode: Mode::Stopped,
+            media,
+            at_ns: now_ns,
+            from_audio: false,
+        };
     }
 
     /// Starts from where it stands. With `wait_audio`, holds until audio reports in.
@@ -88,7 +100,11 @@ impl Clock {
         if s.mode == Mode::Running {
             return;
         }
-        s.mode = if wait_audio { Mode::AwaitingAudio } else { Mode::Running };
+        s.mode = if wait_audio {
+            Mode::AwaitingAudio
+        } else {
+            Mode::Running
+        };
         s.at_ns = now_ns;
     }
 

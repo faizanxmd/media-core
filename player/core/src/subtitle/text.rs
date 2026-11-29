@@ -13,7 +13,11 @@ fn cue(p: &Packet, text: String, top: bool) -> Vec<Item> {
         return Vec::new();
     }
     let end = p.pts + p.duration.filter(|d| d.0 > 0).unwrap_or(DEFAULT_LEN);
-    vec![Item::Cue(Cue { start: p.pts, end, body: Body::Text { text, top } })]
+    vec![Item::Cue(Cue {
+        start: p.pts,
+        end,
+        body: Body::Text { text, top },
+    })]
 }
 
 pub struct Plain;
@@ -71,7 +75,10 @@ pub fn clean_html(s: &str) -> String {
             _ => out.push(c),
         }
     }
-    out.replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">").replace("&nbsp;", " ")
+    out.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&nbsp;", " ")
 }
 
 /// ASS text: `{\i1}` / `{\i0}` become `<i>` / `</i>`, `\N` a new line, other overrides go.
@@ -125,12 +132,18 @@ mod tests {
 
     #[test]
     fn cleans_srt_markup() {
-        assert_eq!(clean_html("{\\an8}<font color=\"#fff\"><i>Hello</i></font>\r\nthere &amp; back"), "<i>Hello</i>\nthere & back");
+        assert_eq!(
+            clean_html("{\\an8}<font color=\"#fff\"><i>Hello</i></font>\r\nthere &amp; back"),
+            "<i>Hello</i>\nthere & back"
+        );
     }
 
     #[test]
     fn cleans_ass() {
-        assert_eq!(clean_ass("{\\pos(10,10)\\i1}Hi\\Nthere{\\i0}!"), "<i>Hi\nthere</i>!");
+        assert_eq!(
+            clean_ass("{\\pos(10,10)\\i1}Hi\\Nthere{\\i0}!"),
+            "<i>Hi\nthere</i>!"
+        );
         assert_eq!(clean_ass("plain"), "plain");
     }
 }

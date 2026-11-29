@@ -54,13 +54,20 @@ pub struct Queue {
 
 impl Default for Queue {
     fn default() -> Self {
-        Queue::new(History { time: Us::ZERO, bytes: 0 })
+        Queue::new(History {
+            time: Us::ZERO,
+            bytes: 0,
+        })
     }
 }
 
 impl Queue {
     pub fn new(history: History) -> Queue {
-        Queue { q: Mutex::new(Q::default()), cv: Condvar::new(), history }
+        Queue {
+            q: Mutex::new(Q::default()),
+            cv: Condvar::new(),
+            history,
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, Q> {
@@ -70,7 +77,10 @@ impl Queue {
     /// Empties the queue (history too) and moves it to `gen`: a seek outside the buffer.
     pub fn reset(&self, gen: u64) {
         let mut q = self.lock();
-        *q = Q { gen, ..Q::default() };
+        *q = Q {
+            gen,
+            ..Q::default()
+        };
         self.cv.notify_all();
     }
 
@@ -101,7 +111,11 @@ impl Queue {
             return Pop::Stale;
         }
         if q.next >= q.items.len() && !q.ended && !wait.is_zero() {
-            q = self.cv.wait_timeout(q, wait).unwrap_or_else(|p| p.into_inner()).0;
+            q = self
+                .cv
+                .wait_timeout(q, wait)
+                .unwrap_or_else(|p| p.into_inner())
+                .0;
             if q.gen != gen {
                 return Pop::Stale;
             }
@@ -143,12 +157,19 @@ impl Queue {
 
     /// Moves the read point to the first packet (history or ahead) for which `start` is true,
     /// and the queue to `new_gen`. False (and nothing changed) when no packet qualifies.
-    pub fn rebase(&self, from_gen: u64, new_gen: u64, mut start: impl FnMut(&Packet) -> bool) -> bool {
+    pub fn rebase(
+        &self,
+        from_gen: u64,
+        new_gen: u64,
+        mut start: impl FnMut(&Packet) -> bool,
+    ) -> bool {
         let mut q = self.lock();
         if q.gen != from_gen {
             return false;
         }
-        let Some(i) = q.items.iter().position(|p| start(p)) else { return false };
+        let Some(i) = q.items.iter().position(|p| start(p)) else {
+            return false;
+        };
         // Recount bytes on both sides of the new read point.
         let behind: usize = q.items.iter().take(i).map(|p| p.data.len()).sum();
         let total = q.ahead_bytes + q.behind_bytes;
@@ -162,7 +183,11 @@ impl Queue {
     }
 
     /// Runs `f` over every packet held (history and ahead), in order, for `gen`.
-    pub fn scan<T>(&self, gen: u64, f: impl FnOnce(&mut dyn Iterator<Item = &Packet>) -> T) -> Option<T> {
+    pub fn scan<T>(
+        &self,
+        gen: u64,
+        f: impl FnOnce(&mut dyn Iterator<Item = &Packet>) -> T,
+    ) -> Option<T> {
         let q = self.lock();
         if q.gen != gen {
             return None;
@@ -198,12 +223,23 @@ mod tests {
     use super::*;
 
     fn pkt(ms: i64, key: bool) -> Packet {
-        Packet { track: 0, pts: Us::from_ms(ms), dts: None, duration: None, key, data: vec![0; 10], pos: 0 }
+        Packet {
+            track: 0,
+            pts: Us::from_ms(ms),
+            dts: None,
+            duration: None,
+            key,
+            data: vec![0; 10],
+            pos: 0,
+        }
     }
 
     #[test]
     fn rebases_backwards_into_history() {
-        let q = Queue::new(History { time: Us::from_secs(60), bytes: 1 << 20 });
+        let q = Queue::new(History {
+            time: Us::from_secs(60),
+            bytes: 1 << 20,
+        });
         q.reset(1);
         for i in 0..10 {
             q.push(pkt(i * 100, i % 4 == 0), 1);
@@ -226,7 +262,10 @@ mod tests {
 
     #[test]
     fn history_is_trimmed_by_time() {
-        let q = Queue::new(History { time: Us::from_ms(250), bytes: 1 << 20 });
+        let q = Queue::new(History {
+            time: Us::from_ms(250),
+            bytes: 1 << 20,
+        });
         q.reset(1);
         for i in 0..10 {
             q.push(pkt(i * 100, false), 1);

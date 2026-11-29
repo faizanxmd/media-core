@@ -23,7 +23,14 @@ impl Reader {
 
     /// `chunk` is how much one refill asks the source for.
     pub fn with_chunk(src: Source, chunk: usize) -> Reader {
-        Reader { src, pos: 0, buf: vec![0; chunk], buf_at: 0, buf_len: 0, chunk }
+        Reader {
+            src,
+            pos: 0,
+            buf: vec![0; chunk],
+            buf_at: 0,
+            buf_len: 0,
+            chunk,
+        }
     }
 
     pub fn source(&self) -> &Source {

@@ -19,7 +19,10 @@ pub(super) struct Roles {
 
 impl Roles {
     pub fn ids(&self) -> Vec<TrackId> {
-        [self.video, self.audio, self.subtitle].into_iter().flatten().collect()
+        [self.video, self.audio, self.subtitle]
+            .into_iter()
+            .flatten()
+            .collect()
     }
 }
 
@@ -63,7 +66,12 @@ impl LoaderControl {
     }
 }
 
-pub(super) fn run(core: Arc<Core>, mut demux: Box<dyn Demuxer>, ctl: Arc<LoaderControl>, mut roles: Roles) {
+pub(super) fn run(
+    core: Arc<Core>,
+    mut demux: Box<dyn Demuxer>,
+    ctl: Arc<LoaderControl>,
+    mut roles: Roles,
+) {
     let mut gen = 0u64;
     let mut done = true;
     demux.select(&roles.ids());
@@ -146,7 +154,11 @@ fn full(core: &Core, roles: &Roles) -> bool {
     if bytes >= core.opts.buffer_bytes {
         return true;
     }
-    let lead = if roles.video.is_some() { core.video.last() } else { core.audio.last() };
+    let lead = if roles.video.is_some() {
+        core.video.last()
+    } else {
+        core.audio.last()
+    };
     let Some(last) = lead else { return false };
     let now = core.clock.now(core.now_ns());
     last - now >= core.opts.buffer_ahead

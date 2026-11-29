@@ -96,7 +96,10 @@ mod tests {
     #[test]
     fn ticks_convert_exactly() {
         // Matroska's default scale: 1 tick = 1 ms.
-        assert_eq!(Us::from_ticks(1500, 1_000_000, 1_000_000_000), Us(1_500_000));
+        assert_eq!(
+            Us::from_ticks(1500, 1_000_000, 1_000_000_000),
+            Us(1_500_000)
+        );
         // MP4 at 90 kHz.
         assert_eq!(Us::from_ticks(90_000, 1, 90_000), Us::from_secs(1));
     }

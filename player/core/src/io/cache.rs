@@ -20,7 +20,13 @@ struct Entry {
 impl BlockCache {
     /// `block` bytes per block, at most `cap` bytes held.
     pub fn new(block: usize, cap: usize) -> BlockCache {
-        BlockCache { block, cap: cap.max(block * 4), used: 0, tick: 0, blocks: HashMap::new() }
+        BlockCache {
+            block,
+            cap: cap.max(block * 4),
+            used: 0,
+            tick: 0,
+            blocks: HashMap::new(),
+        }
     }
 
     pub fn block_size(&self) -> usize {
@@ -44,7 +50,9 @@ impl BlockCache {
         let idx = self.index(off);
         self.tick += 1;
         let tick = self.tick;
-        let Some(e) = self.blocks.get_mut(&idx) else { return 0 };
+        let Some(e) = self.blocks.get_mut(&idx) else {
+            return 0;
+        };
         e.used_at = tick;
         let start = (off - idx * self.block as u64) as usize;
         if start >= e.data.len() {
@@ -59,7 +67,13 @@ impl BlockCache {
     /// `keep` is a block index that must survive eviction (the one being read now).
     pub fn put(&mut self, idx: u64, data: Arc<[u8]>, keep: u64) {
         self.tick += 1;
-        if let Some(old) = self.blocks.insert(idx, Entry { data: data.clone(), used_at: self.tick }) {
+        if let Some(old) = self.blocks.insert(
+            idx,
+            Entry {
+                data: data.clone(),
+                used_at: self.tick,
+            },
+        ) {
             self.used -= old.data.len();
         }
         self.used += data.len();

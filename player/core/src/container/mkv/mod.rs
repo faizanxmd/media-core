@@ -99,7 +99,10 @@ impl Mkv {
             return Err(Error::malformed("no Segment"));
         }
         let mut m = Mkv {
-            info: MediaInfo { container: "matroska", ..Default::default() },
+            info: MediaInfo {
+                container: "matroska",
+                ..Default::default()
+            },
             extra: Vec::new(),
             selected: Vec::new(),
             scale_ns: 1_000_000,
@@ -155,14 +158,24 @@ impl Mkv {
             self.element(&e)?;
             match e.end() {
                 Some(end) => self.r.seek(end),
-                None => return Err(Error::malformed(format!("top-level {:#x} of unknown size", e.id))),
+                None => {
+                    return Err(Error::malformed(format!(
+                        "top-level {:#x} of unknown size",
+                        e.id
+                    )))
+                }
             }
         }
         if self.first_cluster == 0 {
             return Err(Error::malformed("no clusters"));
         }
         // Whatever the SeekHead points to that wasn't before the first cluster (Cues, often).
-        for (want, got) in [(found.info, seen.info), (found.tracks, seen.tracks), (found.chapters, seen.chapters), (found.cues, seen.cues)] {
+        for (want, got) in [
+            (found.info, seen.info),
+            (found.tracks, seen.tracks),
+            (found.chapters, seen.chapters),
+            (found.cues, seen.cues),
+        ] {
             if let (Some(pos), None) = (want, got) {
                 self.r.seek(self.segment + pos);
                 if let Ok(e) = header(&mut self.r) {
@@ -253,7 +266,10 @@ impl Mkv {
                 Ok(())
             })?;
             if let Some(p) = pos {
-                cues.push(Cue { time: Us::from_ticks(time as i64, scale, 1_000_000_000), cluster: seg + p });
+                cues.push(Cue {
+                    time: Us::from_ticks(time as i64, scale, 1_000_000_000),
+                    cluster: seg + p,
+                });
             }
             Ok(())
         })?;
@@ -289,7 +305,10 @@ impl Mkv {
                     Ok(())
                 })?;
                 if !hidden {
-                    out.push(Chapter { start: Us((start / 1000) as i64), title });
+                    out.push(Chapter {
+                        start: Us((start / 1000) as i64),
+                        title,
+                    });
                 }
                 Ok(())
             })
@@ -299,7 +318,10 @@ impl Mkv {
     }
 
     fn track_for_number(&self, number: u64) -> Option<TrackId> {
-        self.extra.iter().position(|x| x.number == number).map(|i| i as TrackId)
+        self.extra
+            .iter()
+            .position(|x| x.number == number)
+            .map(|i| i as TrackId)
     }
 
     fn ticks(&self, t: i64) -> Us {
@@ -329,7 +351,9 @@ impl Mkv {
 
     /// The first cluster starting at or after `from`, with its timestamp.
     fn cluster_at_or_after(&mut self, from: u64) -> Result<Option<(u64, Us)>> {
-        let Some(pos) = cluster::find_cluster(&mut self.r, from, 16 << 20)? else { return Ok(None) };
+        let Some(pos) = cluster::find_cluster(&mut self.r, from, 16 << 20)? else {
+            return Ok(None);
+        };
         self.r.seek(pos);
         let e = header(&mut self.r)?;
         let ts_el = header(&mut self.r)?;
@@ -350,7 +374,11 @@ fn seek_head(r: &mut Reader, e: &Element, _segment: u64, found: &mut Found) -> R
         let (mut id, mut pos) = (0u32, None);
         children(r, e, |r, e| {
             match e.id {
-                SEEK_ID => id = ebml::bytes(r, e)?.iter().fold(0u32, |a, b| (a << 8) | *b as u32),
+                SEEK_ID => {
+                    id = ebml::bytes(r, e)?
+                        .iter()
+                        .fold(0u32, |a, b| (a << 8) | *b as u32)
+                }
                 SEEK_POSITION => pos = Some(ebml::uint(r, e)?),
                 _ => {}
             }
@@ -382,7 +410,10 @@ impl Demuxer for Mkv {
         let (pos, time) = if self.cues.is_empty() {
             self.bisect(to)?
         } else {
-            let i = self.cues.partition_point(|c| c.time <= to).saturating_sub(1);
+            let i = self
+                .cues
+                .partition_point(|c| c.time <= to)
+                .saturating_sub(1);
             (self.cues[i].cluster, self.cues[i].time)
         };
         self.r.jump(pos);

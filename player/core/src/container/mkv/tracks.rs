@@ -61,7 +61,12 @@ pub fn parse(r: &mut Reader, tracks: &Element) -> Result<Vec<(Track, Extra)>> {
 }
 
 fn entry(r: &mut Reader, te: &Element) -> Result<Raw> {
-    let mut t = Raw { enabled: true, default: true, language: "eng".into(), ..Default::default() };
+    let mut t = Raw {
+        enabled: true,
+        default: true,
+        language: "eng".into(),
+        ..Default::default()
+    };
     children(r, te, |r, e| {
         match e.id {
             TRACK_NUMBER => t.number = ebml::uint(r, e)?,
@@ -174,7 +179,11 @@ fn colour(r: &mut Reader, ce: &Element, v: &mut VideoParams) -> Result<()> {
 }
 
 fn audio(r: &mut Reader, ae: &Element) -> Result<AudioParams> {
-    let mut a = AudioParams { sample_rate: 8000, channels: 1, bits: 0 };
+    let mut a = AudioParams {
+        sample_rate: 8000,
+        channels: 1,
+        bits: 0,
+    };
     let mut out_rate = 0.0;
     children(r, ae, |r, e| {
         match e.id {
@@ -240,9 +249,21 @@ pub fn codec_for(id: &str, private: &[u8], audio: Option<&AudioParams>) -> Codec
         "A_OPUS" => Codec::Opus,
         "A_VORBIS" => Codec::Vorbis,
         "A_MPEG/L3" | "A_MPEG/L2" => Codec::Mp3,
-        "A_PCM/INT/LIT" => Codec::Pcm { bits, big_endian: false, float: false },
-        "A_PCM/INT/BIG" => Codec::Pcm { bits, big_endian: true, float: false },
-        "A_PCM/FLOAT/IEEE" => Codec::Pcm { bits, big_endian: false, float: true },
+        "A_PCM/INT/LIT" => Codec::Pcm {
+            bits,
+            big_endian: false,
+            float: false,
+        },
+        "A_PCM/INT/BIG" => Codec::Pcm {
+            bits,
+            big_endian: true,
+            float: false,
+        },
+        "A_PCM/FLOAT/IEEE" => Codec::Pcm {
+            bits,
+            big_endian: false,
+            float: true,
+        },
         "S_TEXT/UTF8" | "S_TEXT/ASCII" => Codec::Srt,
         "S_TEXT/ASS" | "S_TEXT/SSA" | "S_ASS" | "S_SSA" => Codec::Ass,
         "S_TEXT/WEBVTT" => Codec::WebVtt,
@@ -277,7 +298,11 @@ fn build(t: Raw, id: TrackId) -> Option<(Track, Extra)> {
             v.fps = Some(1e9 / t.default_duration_ns as f64);
         }
     }
-    let language = if !t.language_bcp47.is_empty() { t.language_bcp47 } else { t.language };
+    let language = if !t.language_bcp47.is_empty() {
+        t.language_bcp47
+    } else {
+        t.language
+    };
     let commentary = t.commentary || t.name.to_lowercase().contains("comment");
     let hearing_impaired = t.hearing_impaired || {
         let n = t.name.to_lowercase();
@@ -304,7 +329,8 @@ fn build(t: Raw, id: TrackId) -> Option<(Track, Extra)> {
         number: t.number,
         strip: t.strip,
         zlib: t.zlib,
-        default_duration: (t.default_duration_ns > 0).then(|| Us((t.default_duration_ns / 1000) as i64)),
+        default_duration: (t.default_duration_ns > 0)
+            .then(|| Us((t.default_duration_ns / 1000) as i64)),
         encrypted: t.encrypted,
     };
     Some((track, extra))

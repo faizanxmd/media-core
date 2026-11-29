@@ -26,7 +26,10 @@ pub fn read_id(r: &mut Reader) -> Result<u32> {
     let b = r.u8()?;
     let len = b.leading_zeros() as usize + 1;
     if len > 4 {
-        return Err(Error::malformed(format!("bad element id byte {b:#04x} at {}", r.pos() - 1)));
+        return Err(Error::malformed(format!(
+            "bad element id byte {b:#04x} at {}",
+            r.pos() - 1
+        )));
     }
     let mut v = b as u32;
     for _ in 1..len {
@@ -39,7 +42,10 @@ pub fn read_id(r: &mut Reader) -> Result<u32> {
 pub fn read_size(r: &mut Reader) -> Result<Option<u64>> {
     let b = r.u8()?;
     if b == 0 {
-        return Err(Error::malformed(format!("bad size byte at {}", r.pos() - 1)));
+        return Err(Error::malformed(format!(
+            "bad size byte at {}",
+            r.pos() - 1
+        )));
     }
     let len = b.leading_zeros() as usize + 1;
     let mask = 0xFFu8 >> len;
@@ -80,14 +86,24 @@ pub fn svint(b: &[u8]) -> Option<(i64, usize)> {
 pub fn header(r: &mut Reader) -> Result<Element> {
     let id = read_id(r)?;
     let size = read_size(r)?;
-    Ok(Element { id, size, data: r.pos() })
+    Ok(Element {
+        id,
+        size,
+        data: r.pos(),
+    })
 }
 
 fn need(e: &Element, max: u64) -> Result<u64> {
     match e.size {
         Some(s) if s <= max => Ok(s),
-        Some(s) => Err(Error::malformed(format!("element {:#x} is {s} bytes, expected at most {max}", e.id))),
-        None => Err(Error::malformed(format!("element {:#x} has unknown size", e.id))),
+        Some(s) => Err(Error::malformed(format!(
+            "element {:#x} is {s} bytes, expected at most {max}",
+            e.id
+        ))),
+        None => Err(Error::malformed(format!(
+            "element {:#x} has unknown size",
+            e.id
+        ))),
     }
 }
 
@@ -135,7 +151,9 @@ pub fn children(
     parent: &Element,
     mut f: impl FnMut(&mut Reader, &Element) -> Result<()>,
 ) -> Result<()> {
-    let end = parent.end().ok_or_else(|| Error::malformed(format!("master {:#x} of unknown size", parent.id)))?;
+    let end = parent
+        .end()
+        .ok_or_else(|| Error::malformed(format!("master {:#x} of unknown size", parent.id)))?;
     r.seek(parent.data);
     while r.pos() < end {
         let e = header(r)?;
@@ -143,12 +161,20 @@ pub fn children(
         f(r, &e)?;
         let next = match e.end() {
             Some(x) => x,
-            None => return Err(Error::malformed(format!("child {:#x} of unknown size", e.id))),
+            None => {
+                return Err(Error::malformed(format!(
+                    "child {:#x} of unknown size",
+                    e.id
+                )))
+            }
         };
         if r.pos() != next {
             if r.pos() < start || r.pos() > next {
                 // The callback over-read: the element lied about its size.
-                return Err(Error::malformed(format!("element {:#x} overran its size", e.id)));
+                return Err(Error::malformed(format!(
+                    "element {:#x} overran its size",
+                    e.id
+                )));
             }
             r.seek(next);
         }

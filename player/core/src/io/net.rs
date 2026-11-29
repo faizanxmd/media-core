@@ -91,7 +91,9 @@ impl HttpSource {
             read_timeout: opts.read_timeout,
         }
         .send()?;
-        let len = first.total.ok_or_else(|| Error::Http("server did not say the file size".into()))?;
+        let len = first
+            .total
+            .ok_or_else(|| Error::Http("server did not say the file size".into()))?;
         let inner = Arc::new(Inner {
             state: Mutex::new(State {
                 cache: BlockCache::new(opts.block, opts.cache),
@@ -144,7 +146,10 @@ impl ByteSource for HttpSource {
     }
     fn stats(&self) -> SourceStats {
         let s = self.inner.lock();
-        SourceStats { cached: s.cache.used() as u64, ..s.stats }
+        SourceStats {
+            cached: s.cache.used() as u64,
+            ..s.stats
+        }
     }
 }
 
@@ -172,7 +177,8 @@ impl Inner {
         let idx = offset / self.block();
         let pump_block = s.pump_at / self.block();
         let near = (self.opts.read_ahead as u64 / 4).max(self.block() * 4);
-        let pumping_here = offset >= s.pump_at.saturating_sub(self.block()) && offset < s.pump_at + near;
+        let pumping_here =
+            offset >= s.pump_at.saturating_sub(self.block()) && offset < s.pump_at + near;
         s.read_pos = offset;
         if s.cache.has(idx) && (s.cache.has(idx + 1) || idx + 1 >= pump_block) || pumping_here {
             self.wake.notify_all();
@@ -208,7 +214,8 @@ impl Inner {
             }
             let idx = offset / self.block();
             let near = (self.opts.read_ahead as u64 / 2).max(self.block() * 8);
-            let pump_will_get_it = offset >= s.pump_at.saturating_sub(self.block()) && offset < s.pump_at + near;
+            let pump_will_get_it =
+                offset >= s.pump_at.saturating_sub(self.block()) && offset < s.pump_at + near;
             if pump_will_get_it {
                 if offset > s.read_pos {
                     s.read_pos = offset;
@@ -216,10 +223,20 @@ impl Inner {
                 self.wake.notify_all();
                 let now = Instant::now();
                 if now >= deadline {
-                    let why = s.error.clone().unwrap_or_else(|| "no data from the server".into());
-                    return Err(Error::Io(std::io::Error::new(std::io::ErrorKind::TimedOut, why)));
+                    let why = s
+                        .error
+                        .clone()
+                        .unwrap_or_else(|| "no data from the server".into());
+                    return Err(Error::Io(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        why,
+                    )));
                 }
-                s = self.data.wait_timeout(s, (deadline - now).min(Duration::from_millis(500))).unwrap().0;
+                s = self
+                    .data
+                    .wait_timeout(s, (deadline - now).min(Duration::from_millis(500)))
+                    .unwrap()
+                    .0;
                 continue;
             }
             if s.last_direct == Some(idx.wrapping_sub(1)) {
@@ -375,7 +392,11 @@ impl Inner {
             let dt = s.rate_at.elapsed();
             if dt >= Duration::from_millis(500) {
                 let inst = (s.rate_bytes as f64 / dt.as_secs_f64()) as u64;
-                s.stats.rate = if s.stats.rate == 0 { inst } else { (s.stats.rate * 3 + inst) / 4 };
+                s.stats.rate = if s.stats.rate == 0 {
+                    inst
+                } else {
+                    (s.stats.rate * 3 + inst) / 4
+                };
                 s.rate_at = Instant::now();
                 s.rate_bytes = 0;
             }
@@ -392,7 +413,11 @@ impl Inner {
                     return Ok(());
                 }
                 s.stats.rate = 0;
-                s = self.wake.wait_timeout(s, Duration::from_millis(500)).unwrap().0;
+                s = self
+                    .wake
+                    .wait_timeout(s, Duration::from_millis(500))
+                    .unwrap()
+                    .0;
             }
         }
     }

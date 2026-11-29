@@ -24,7 +24,9 @@ pub fn parse_avcc(b: &[u8]) -> Result<Avc> {
     let list = |count: usize, p: &mut usize| -> Result<Vec<Vec<u8>>> {
         let mut v = Vec::new();
         for _ in 0..count {
-            let n = u16::from_be_bytes([*b.get(*p).ok_or_else(bad)?, *b.get(*p + 1).ok_or_else(bad)?]) as usize;
+            let n =
+                u16::from_be_bytes([*b.get(*p).ok_or_else(bad)?, *b.get(*p + 1).ok_or_else(bad)?])
+                    as usize;
             *p += 2;
             v.push(b.get(*p..*p + n).ok_or_else(bad)?.to_vec());
             *p += n;
@@ -37,7 +39,13 @@ pub fn parse_avcc(b: &[u8]) -> Result<Avc> {
     let npps = *b.get(p).ok_or_else(bad)? as usize;
     p += 1;
     let pps = list(npps, &mut p)?;
-    Ok(Avc { length_size, sps, pps, profile: b[1], level: b[3] })
+    Ok(Avc {
+        length_size,
+        sps,
+        pps,
+        profile: b[1],
+        level: b[3],
+    })
 }
 
 /// Parameter sets from an hvcC record.
@@ -64,16 +72,26 @@ pub fn parse_hvcc(b: &[u8]) -> Result<Hvc> {
     let mut nals = Vec::new();
     for _ in 0..arrays {
         let _kind = *b.get(p).ok_or_else(bad)? & 0x3F;
-        let count = u16::from_be_bytes([*b.get(p + 1).ok_or_else(bad)?, *b.get(p + 2).ok_or_else(bad)?]) as usize;
+        let count = u16::from_be_bytes([
+            *b.get(p + 1).ok_or_else(bad)?,
+            *b.get(p + 2).ok_or_else(bad)?,
+        ]) as usize;
         p += 3;
         for _ in 0..count {
-            let n = u16::from_be_bytes([*b.get(p).ok_or_else(bad)?, *b.get(p + 1).ok_or_else(bad)?]) as usize;
+            let n = u16::from_be_bytes([*b.get(p).ok_or_else(bad)?, *b.get(p + 1).ok_or_else(bad)?])
+                as usize;
             p += 2;
             nals.push(b.get(p..p + n).ok_or_else(bad)?.to_vec());
             p += n;
         }
     }
-    Ok(Hvc { length_size, nals, profile, tier, level })
+    Ok(Hvc {
+        length_size,
+        nals,
+        profile,
+        tier,
+        level,
+    })
 }
 
 /// NAL units joined with start codes, as MediaCodec's csd buffers take them.

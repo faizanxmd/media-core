@@ -100,5 +100,8 @@ pub const ATTACHMENTS: u32 = 0x1941A469;
 
 /// Elements that live directly under Segment: seeing one ends an unknown-size cluster.
 pub fn is_top_level(id: u32) -> bool {
-    matches!(id, SEEK_HEAD | INFO | TRACKS | CUES | CHAPTERS | CLUSTER | TAGS | ATTACHMENTS)
+    matches!(
+        id,
+        SEEK_HEAD | INFO | TRACKS | CUES | CHAPTERS | CLUSTER | TAGS | ATTACHMENTS
+    )
 }

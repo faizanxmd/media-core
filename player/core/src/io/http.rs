@@ -20,7 +20,9 @@ impl Url {
         let rest = if let Some(r) = s.strip_prefix("http://") {
             r
         } else if s.starts_with("https://") {
-            return Err(Error::unsupported("https (use the platform source for TLS)"));
+            return Err(Error::unsupported(
+                "https (use the platform source for TLS)",
+            ));
         } else {
             return Err(Error::unsupported(format!("not an http url: {s}")));
         };
@@ -30,23 +32,43 @@ impl Url {
         };
         let (host, port) = if let Some(h) = hostport.strip_prefix('[') {
             // [v6]:port
-            let end = h.find(']').ok_or_else(|| Error::malformed("bad ipv6 host"))?;
-            let port = h[end + 1..].strip_prefix(':').map(|p| p.parse()).transpose();
-            (h[..end].to_string(), port.map_err(|_| Error::malformed("bad port"))?.unwrap_or(80))
+            let end = h
+                .find(']')
+                .ok_or_else(|| Error::malformed("bad ipv6 host"))?;
+            let port = h[end + 1..]
+                .strip_prefix(':')
+                .map(|p| p.parse())
+                .transpose();
+            (
+                h[..end].to_string(),
+                port.map_err(|_| Error::malformed("bad port"))?
+                    .unwrap_or(80),
+            )
         } else {
             match hostport.rsplit_once(':') {
-                Some((h, p)) => (h.to_string(), p.parse().map_err(|_| Error::malformed("bad port"))?),
+                Some((h, p)) => (
+                    h.to_string(),
+                    p.parse().map_err(|_| Error::malformed("bad port"))?,
+                ),
                 None => (hostport.to_string(), 80),
             }
         };
         if host.is_empty() {
             return Err(Error::malformed("empty host"));
         }
-        Ok(Url { host, port, path: path.to_string() })
+        Ok(Url {
+            host,
+            port,
+            path: path.to_string(),
+        })
     }
 
     fn host_header(&self) -> String {
-        let h = if self.host.contains(':') { format!("[{}]", self.host) } else { self.host.clone() };
+        let h = if self.host.contains(':') {
+            format!("[{}]", self.host)
+        } else {
+            self.host.clone()
+        };
         if self.port == 80 {
             h
         } else {
@@ -76,7 +98,10 @@ impl Response {
         let want = buf.len().min(self.left as usize);
         let n = self.body.read(&mut buf[..want])?;
         if n == 0 {
-            return Err(Error::Io(std::io::Error::new(std::io::ErrorKind::ConnectionAborted, "body ended early")));
+            return Err(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::ConnectionAborted,
+                "body ended early",
+            )));
         }
         self.left -= n as u64;
         Ok(n)
@@ -167,7 +192,9 @@ impl Request<'_> {
             if l.is_empty() {
                 break;
             }
-            let Some((k, v)) = l.split_once(':') else { continue };
+            let Some((k, v)) = l.split_once(':') else {
+                continue;
+            };
             let v = v.trim();
             match k.to_ascii_lowercase().as_str() {
                 "content-length" => length = v.parse::<u64>().ok(),
@@ -195,7 +222,13 @@ impl Request<'_> {
             (206, None) => return Err(Error::Http("206 without Content-Range".into())),
             _ => (0, Some(length)),
         };
-        Ok(Response { start, length, total, body, left: length })
+        Ok(Response {
+            start,
+            length,
+            total,
+            body,
+            left: length,
+        })
     }
 }
 
@@ -204,7 +237,11 @@ fn parse_content_range(v: &str) -> Option<(u64, u64, Option<u64>)> {
     let v = v.strip_prefix("bytes")?.trim();
     let (range, total) = v.split_once('/')?;
     let (a, b) = range.split_once('-')?;
-    Some((a.trim().parse().ok()?, b.trim().parse().ok()?, total.trim().parse().ok()))
+    Some((
+        a.trim().parse().ok()?,
+        b.trim().parse().ok()?,
+        total.trim().parse().ok(),
+    ))
 }
 
 /// Aborts a blocked read on another thread.
@@ -219,7 +256,10 @@ mod tests {
     #[test]
     fn parses_urls() {
         let u = Url::parse("http://10.0.0.5:8780/api/v1/stream/abc?v=light").unwrap();
-        assert_eq!((u.host.as_str(), u.port, u.path.as_str()), ("10.0.0.5", 8780, "/api/v1/stream/abc?v=light"));
+        assert_eq!(
+            (u.host.as_str(), u.port, u.path.as_str()),
+            ("10.0.0.5", 8780, "/api/v1/stream/abc?v=light")
+        );
         let u = Url::parse("http://media.local").unwrap();
         assert_eq!((u.port, u.path.as_str()), (80, "/"));
         let u = Url::parse("http://[fd00::1]:81/x").unwrap();
@@ -229,7 +269,10 @@ mod tests {
 
     #[test]
     fn parses_content_range() {
-        assert_eq!(parse_content_range("bytes 10-19/100"), Some((10, 19, Some(100))));
+        assert_eq!(
+            parse_content_range("bytes 10-19/100"),
+            Some((10, 19, Some(100)))
+        );
         assert_eq!(parse_content_range("bytes 10-19/*"), Some((10, 19, None)));
     }
 }

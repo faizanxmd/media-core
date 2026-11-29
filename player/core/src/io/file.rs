@@ -15,7 +15,11 @@ impl FileSource {
     pub fn open(path: &str) -> Result<FileSource> {
         let file = File::open(path)?;
         let len = file.metadata()?.len();
-        Ok(FileSource { file, len, read: AtomicU64::new(0) })
+        Ok(FileSource {
+            file,
+            len,
+            read: AtomicU64::new(0),
+        })
     }
 }
 
@@ -32,6 +36,9 @@ impl ByteSource for FileSource {
         Ok(n)
     }
     fn stats(&self) -> SourceStats {
-        SourceStats { bytes_in: self.read.load(Ordering::Relaxed), ..Default::default() }
+        SourceStats {
+            bytes_in: self.read.load(Ordering::Relaxed),
+            ..Default::default()
+        }
     }
 }

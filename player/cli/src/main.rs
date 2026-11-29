@@ -55,8 +55,15 @@ fn probe(a: &[String]) -> coreplayer::Result<()> {
     let d = open(a.first())?;
     let opened = t0.elapsed();
     let i = d.info();
-    println!("container  {}  opened in {:.1} ms", i.container, opened.as_secs_f64() * 1e3);
-    println!("duration   {}", i.duration.map_or("?".into(), |d| d.to_string()));
+    println!(
+        "container  {}  opened in {:.1} ms",
+        i.container,
+        opened.as_secs_f64() * 1e3
+    );
+    println!(
+        "duration   {}",
+        i.duration.map_or("?".into(), |d| d.to_string())
+    );
     if let Some(t) = &i.title {
         println!("title      {t}");
     }
@@ -124,7 +131,13 @@ fn packets(a: &[String]) -> coreplayer::Result<()> {
     while n < count {
         match d.read() {
             Ok(p) => {
-                println!("{} {} {} {}", p.track, p.pts.0, p.data.len(), if p.key { "K" } else { "_" });
+                println!(
+                    "{} {} {} {}",
+                    p.track,
+                    p.pts.0,
+                    p.data.len(),
+                    if p.key { "K" } else { "_" }
+                );
                 n += 1;
             }
             Err(Error::Eof) => break,

@@ -67,7 +67,10 @@ pub(super) fn run(core: Arc<Core>, setup: VideoSetup, aspect: f32) {
     };
     while !lane.core.stopping() {
         if let Err(e) = lane.step() {
-            lane.core.send(Msg::LaneError { kind: Kind::Video, error: e });
+            lane.core.send(Msg::LaneError {
+                kind: Kind::Video,
+                error: e,
+            });
             // Wait for control to seek (new generation) before trying again.
             let g = lane.gen;
             while lane.core.gen() == g && !lane.core.stopping() {
@@ -163,7 +166,11 @@ impl Lane {
     fn drain(&mut self) -> Result<bool> {
         let mut got = false;
         while self.held.len() < MAX_HELD {
-            let wait = if got || !self.held.is_empty() { Duration::ZERO } else { Duration::from_millis(2) };
+            let wait = if got || !self.held.is_empty() {
+                Duration::ZERO
+            } else {
+                Duration::from_millis(2)
+            };
             match self.s.decoder.dequeue(wait)? {
                 None => break,
                 Some(VideoOut::Frame { index, pts }) => {
@@ -183,12 +190,19 @@ impl Lane {
                         st.width = width;
                         st.height = height;
                     }
-                    self.core.emit(Event::VideoSize { width, height, aspect: self.aspect });
+                    self.core.emit(Event::VideoSize {
+                        width,
+                        height,
+                        aspect: self.aspect,
+                    });
                 }
                 Some(VideoOut::End) => {
                     if !self.end_sent {
                         self.end_sent = true;
-                        self.core.send(Msg::LaneEnded { kind: Kind::Video, gen: self.gen });
+                        self.core.send(Msg::LaneEnded {
+                            kind: Kind::Video,
+                            gen: self.gen,
+                        });
                     }
                     break;
                 }
@@ -213,7 +227,9 @@ impl Lane {
                 any = true;
                 continue;
             }
-            let Some(due) = self.core.clock.due_ns(pts) else { break };
+            let Some(due) = self.core.clock.due_ns(pts) else {
+                break;
+            };
             if due - now > 2 * vsync {
                 break; // not yet
             }
@@ -249,7 +265,8 @@ impl Lane {
             }
             return;
         }
-        let starving = self.held.is_empty() && (self.pending.is_some() || !self.core.video.is_empty());
+        let starving =
+            self.held.is_empty() && (self.pending.is_some() || !self.core.video.is_empty());
         let quiet = self.core.now_ns() - self.last_out_ns > STALL.as_nanos() as i64;
         if starving && quiet {
             self.stall_sent = true;
