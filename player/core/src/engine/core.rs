@@ -11,7 +11,8 @@ use crate::platform::{AudioDecoder, AudioFormat, Platform};
 use crate::time::Us;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 /// Messages to the control thread: commands from the app and reports from the other threads.
 pub(super) enum Msg {
@@ -84,6 +85,10 @@ pub(super) struct Core {
     pub audio: Queue,
     pub subs: Queue,
     pub stop: AtomicBool,
+    /// Whether decoders exist (they draw on the app's surface) and whether new ones are still
+    /// allowed. Closing waits only for these, not for network threads, so it is quick.
+    hw: Mutex<Hw>,
+    hw_cv: Condvar,
     /// Control's word to the audio lane: the output should be playing.
     pub audio_run: AtomicBool,
     pub volume: Mutex<f32>,
@@ -137,6 +142,8 @@ impl Core {
             audio,
             subs,
             stop: AtomicBool::new(false),
+            hw: Mutex::new(Hw::default()),
+            hw_cv: Condvar::new(),
             audio_run: AtomicBool::new(false),
             volume: Mutex::new(1.0),
             audio_next: Mutex::new(None),
@@ -164,6 +171,40 @@ impl Core {
 
     pub fn gen(&self) -> u64 {
         self.gen.load(Ordering::Acquire)
+    }
+
+    /// Claims the right to create decoders; false once closing has begun.
+    pub fn take_hw(&self) -> bool {
+        let mut h = lock(&self.hw);
+        if h.closed {
+            return false;
+        }
+        h.held = true;
+        true
+    }
+
+    /// Every decoder is gone.
+    pub fn release_hw(&self) {
+        lock(&self.hw).held = false;
+        self.hw_cv.notify_all();
+    }
+
+    /// Forbids new decoders and waits (at most `max`) until the existing ones are gone.
+    pub fn close_hw(&self, max: Duration) {
+        let mut h = lock(&self.hw);
+        h.closed = true;
+        let deadline = Instant::now() + max;
+        while h.held {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            h = self
+                .hw_cv
+                .wait_timeout(h, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
     }
 
     pub fn stopping(&self) -> bool {
@@ -256,4 +297,10 @@ impl Core {
 
 pub(super) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+#[derive(Default)]
+struct Hw {
+    closed: bool,
+    held: bool,
 }

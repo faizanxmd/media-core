@@ -31,7 +31,10 @@ struct Ctl {
     info: Arc<MediaInfo>,
     loader: Arc<LoaderControl>,
     roles: Roles,
-    threads: Vec<JoinHandle<()>>,
+    /// The video and audio lanes: they own the decoders.
+    lanes: Vec<JoinHandle<()>>,
+    /// Loader and subtitles: they may sit in a network read for a while.
+    others: Vec<JoinHandle<()>>,
     phase: Phase,
     gen: u64,
     target: Us,
@@ -56,6 +59,11 @@ pub(super) fn run(core: Arc<Core>, rx: Receiver<Msg>, uri: String) {
     let mut ctl = match open(&core, &uri) {
         Ok(c) => c,
         Err(e) => {
+            // Whatever decoders open() made were dropped on the way out.
+            core.release_hw();
+            if matches!(e, Error::Cancelled) {
+                return;
+            }
             set_phase(&core, Phase::Failed);
             core.emit(Event::Error {
                 kind: e.kind(),
@@ -82,7 +90,12 @@ pub(super) fn run(core: Arc<Core>, rx: Receiver<Msg>, uri: String) {
     }
     core.stop.store(true, Ordering::Release);
     ctl.loader.wake();
-    for t in ctl.threads.drain(..) {
+    // Decoders first: closing the player waits for exactly this.
+    for t in ctl.lanes.drain(..) {
+        let _ = t.join();
+    }
+    core.release_hw();
+    for t in ctl.others.drain(..) {
         let _ = t.join();
     }
 }
@@ -109,6 +122,10 @@ fn open(core: &Arc<Core>, uri: &str) -> Result<Ctl> {
     *lock(&core.duration) = info.duration;
     let p = core.platform.as_ref();
     let prefs = &core.opts.prefs;
+    // Closed while the file was opening: make no decoders for a surface that may be gone.
+    if !core.take_hw() {
+        return Err(Error::Cancelled);
+    }
 
     let video: Option<VideoSetup> = match select::video(&info, p) {
         Some(Ok(v)) => Some(v),
@@ -160,7 +177,7 @@ fn open(core: &Arc<Core>, uri: &str) -> Result<Ctl> {
     }));
 
     let loader = Arc::new(LoaderControl::default());
-    let mut threads = Vec::new();
+    let (mut lanes, mut others) = (Vec::new(), Vec::new());
     let spawn = |name: &str, f: Box<dyn FnOnce() + Send>| {
         std::thread::Builder::new()
             .name(name.into())
@@ -169,7 +186,7 @@ fn open(core: &Arc<Core>, uri: &str) -> Result<Ctl> {
     };
     {
         let (c, l) = (core.clone(), loader.clone());
-        threads.push(spawn(
+        others.push(spawn(
             "cp-loader",
             Box::new(move || loader::run(c, demux, l, roles)),
         )?);
@@ -180,25 +197,26 @@ fn open(core: &Arc<Core>, uri: &str) -> Result<Ctl> {
             .and_then(|t| t.video.as_ref())
             .map_or(1.0, display_aspect);
         let c = core.clone();
-        threads.push(spawn(
+        lanes.push(spawn(
             "cp-video",
             Box::new(move || video::run(c, v, aspect)),
         )?);
     }
     if let Some(a) = audio_path {
         let c = core.clone();
-        threads.push(spawn("cp-audio", Box::new(move || audio::run(c, a)))?);
+        lanes.push(spawn("cp-audio", Box::new(move || audio::run(c, a)))?);
     }
     {
         let (c, i) = (core.clone(), info.clone());
-        threads.push(spawn("cp-subs", Box::new(move || subs::run(c, i)))?);
+        others.push(spawn("cp-subs", Box::new(move || subs::run(c, i)))?);
     }
     Ok(Ctl {
         core: core.clone(),
         info,
         loader,
         roles,
-        threads,
+        lanes,
+        others,
         phase: Phase::Opening,
         gen: 0,
         target: Us::ZERO,

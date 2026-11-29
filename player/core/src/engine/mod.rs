@@ -262,11 +262,19 @@ impl Player {
     }
 }
 
+/// The longest closing waits for the decoders to let go of the app's surface.
+const CLOSE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
 impl Drop for Player {
+    /// Returns as soon as no decoder is left; it never waits on the network. A thread still
+    /// inside a network read finishes on its own when the read gives up (it was cancelled).
     fn drop(&mut self) {
         self.core.shutdown();
+        self.core.close_hw(CLOSE_WAIT);
         for t in self.threads.drain(..) {
-            let _ = t.join();
+            if t.is_finished() {
+                let _ = t.join();
+            }
         }
     }
 }
