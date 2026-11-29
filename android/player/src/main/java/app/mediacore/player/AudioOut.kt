@@ -21,6 +21,8 @@ class AudioOut private constructor(
     private val ts = AudioTimestamp()
     /** Frames counted by the track before our last flush; positions are relative to it. */
     private var base = 0L
+    /** When we last flushed: a timestamp from before it describes the old stream. */
+    private var flushedAt = 0L
     @Volatile private var at = 0L
 
     fun buffer(): ByteBuffer = buf
@@ -48,6 +50,7 @@ class AudioOut private constructor(
         val after = track.playbackHeadPosition.toLong() and 0xFFFFFFFFL
         // Most devices reset the head to 0 on flush; some keep counting.
         base = if (after == 0L) 0L else maxOf(before, after)
+        flushedAt = System.nanoTime()
     }
 
     /**
@@ -56,7 +59,10 @@ class AudioOut private constructor(
      */
     fun playedUs(): Long {
         val frames: Long
-        if (track.getTimestamp(ts)) {
+        // Some TVs keep returning the timestamp from before a flush until the new sound is
+        // playing; taken as is, it would make the clock jump by everything played before.
+        // (The 32-bit head wraps after 24 h at 48 kHz: never within one session.)
+        if (track.getTimestamp(ts) && ts.nanoTime > flushedAt) {
             frames = ts.framePosition - base
             at = ts.nanoTime
         } else {
