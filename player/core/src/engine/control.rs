@@ -45,6 +45,9 @@ struct Ctl {
     rebuffering: bool,
     video_ready: Option<Us>,
     audio_ready: bool,
+    /// No sound here (a track that ends before the picture, or starts after it): the clock
+    /// runs without waiting for the speakers.
+    audio_absent: bool,
     loader_ended: bool,
     video_ended: bool,
     audio_ended: bool,
@@ -283,6 +286,7 @@ fn open(core: &Arc<Core>, uri: &str) -> Result<Ctl> {
         rebuffering: false,
         video_ready: None,
         audio_ready: false,
+        audio_absent: false,
         loader_ended: false,
         video_ended: false,
         audio_ended: false,
@@ -528,6 +532,7 @@ impl Ctl {
         self.rebuffering = false;
         self.video_ready = None;
         self.audio_ready = !self.has_audio();
+        self.audio_absent = false;
         self.video_ended = false;
         self.audio_ended = false;
         self.started_at = None;
@@ -565,6 +570,7 @@ impl Ctl {
         self.rebuffering = false;
         self.video_ready = None;
         self.audio_ready = !self.has_audio();
+        self.audio_absent = false;
         self.loader_ended = false;
         self.video_ended = false;
         self.audio_ended = false;
@@ -579,7 +585,9 @@ impl Ctl {
 
     fn start_clock(&mut self) {
         let now = self.core.now_ns();
-        self.core.clock.start(now, self.has_audio());
+        self.core
+            .clock
+            .start(now, self.has_audio() && !self.audio_absent);
         self.core.audio_run.store(true, Ordering::Release);
         self.started_at = Some(Instant::now());
     }
@@ -611,6 +619,7 @@ impl Ctl {
         let playing = self.core.playing.load(Ordering::Relaxed);
         match self.phase {
             Phase::Buffering => {
+                self.check_sound_here();
                 // A lane that ended without a frame past the target (a seek into the last
                 // moments) has nothing to wait for.
                 let video = !self.has_video() || self.video_ready.is_some() || self.video_ended;
@@ -670,6 +679,28 @@ impl Ctl {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// After a seek from the file, the picture loaded well past the target with not one
+    /// packet of sound: the sound track doesn't cover this part (it ended, or starts later).
+    /// Waiting for it would wait for the end of the file.
+    fn check_sound_here(&mut self) {
+        if self.audio_ready || !self.has_audio() || self.core.audio.last().is_some() {
+            return;
+        }
+        let lead = Us::from_secs(2).min(Us(self.core.opts.buffer_ahead.0 / 2));
+        let far = self.loader_ended
+            || self.core.buffer_full()
+            || self
+                .core
+                .video
+                .last()
+                .is_some_and(|l| l >= self.target + lead);
+        if far {
+            self.core.log("no sound here: playing the picture alone");
+            self.audio_absent = true;
+            self.audio_ready = true;
         }
     }
 

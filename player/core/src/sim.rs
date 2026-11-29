@@ -90,7 +90,7 @@ impl Default for SimConfig {
             dead_after_death: 0,
             audio_panics: Vec::new(),
             hiccups: None,
-            report_holdback: Duration::ZERO,
+            report_holdback: Duration::from_millis(60),
             max_write: 4096,
             max_video_decoders: 1,
             max_audio_decoders: 1,

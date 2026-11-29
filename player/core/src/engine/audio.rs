@@ -18,6 +18,10 @@ use std::time::Instant;
 const READY_AT: Us = Us::from_ms(120);
 /// A jump in the audio's timestamps bigger than this is a gap (or overlap) in the file.
 const GAP: Us = Us::from_ms(200);
+/// Once everything is written, the sound has ended this long after what was buffered has had
+/// time to play: TVs stop reporting short of the end (Android's last timestamp lags the last
+/// sample), so the reports alone would never say so.
+const DRAIN_SLACK: Duration = Duration::from_millis(250);
 
 struct Chunk {
     data: Vec<u8>,
@@ -48,6 +52,8 @@ struct Lane {
     ready_sent: bool,
     input_ended: bool,
     end_sent: bool,
+    /// Everything is written: by then the speakers have played it all.
+    drained_by: Option<Instant>,
     written_since_flush: bool,
     /// What the hardware last said it had played since the flush.
     played: Us,
@@ -80,6 +86,7 @@ pub(super) fn run(core: Arc<Core>, path: AudioPath) {
         ready_sent: false,
         input_ended: false,
         end_sent: false,
+        drained_by: None,
         written_since_flush: false,
         played: Us::ZERO,
         out_worked: false,
@@ -133,6 +140,7 @@ impl Lane {
         self.ready_sent = false;
         self.input_ended = false;
         self.end_sent = false;
+        self.drained_by = None;
         self.written_since_flush = false;
         self.played = Us::ZERO;
         let label = match &self.path {
@@ -337,6 +345,15 @@ impl Lane {
         let Some(chunk) = self.chunk.as_mut() else {
             return Ok(false);
         };
+        // The picture is playing on its own (the sound starts later than it): the first sound
+        // waits until it is due, or the clock would jump to it.
+        let clock = &self.core.clock;
+        if self.anchor.is_none() && clock.running() && !clock.from_audio() {
+            let now = clock.now(self.core.now_ns());
+            if chunk.pts > now + Us::from_ms(40) {
+                return Ok(false);
+            }
+        }
         let format = match &self.path {
             AudioPath::Passthrough { format, .. } => *format,
             AudioPath::Decode { decoder, .. } => decoder
@@ -387,6 +404,7 @@ impl Lane {
             if self.anchor.is_none() {
                 self.anchor = Some(pts);
             }
+            self.drained_by = None;
             self.written_since_flush = true;
             self.out_worked = true;
         }
@@ -421,6 +439,12 @@ impl Lane {
             return;
         };
         if let Some((played, at)) = out.played() {
+            // A report that no more sound was heard (the sound ran out, or the TV repeats its
+            // last timestamp) says nothing about the time: following it would hold the
+            // picture still.
+            if played <= self.played && self.played > Us::ZERO {
+                return;
+            }
             self.played = played;
             let mut anchor = anchor;
             while let Some(&(heard_at, gap)) = self.gaps.front() {
@@ -446,12 +470,22 @@ impl Lane {
             self.ready_sent = true;
             self.core.send(Msg::AudioReady { gen: self.gen });
         }
-        let drained = self.chunk.is_none() && self.pending.is_none() && buffered <= Us::ZERO;
-        if self.input_ended
-            && drained
-            && !self.end_sent
-            && (self.running || !self.written_since_flush)
-        {
+        if !self.input_ended || self.chunk.is_some() || self.pending.is_some() || self.end_sent {
+            return;
+        }
+        let done = if !self.written_since_flush {
+            true
+        } else if self.running {
+            let by = *self.drained_by.get_or_insert_with(|| {
+                Instant::now() + Duration::from_micros(buffered.0.max(0) as u64) + DRAIN_SLACK
+            });
+            buffered <= Us::ZERO || Instant::now() >= by
+        } else {
+            // Paused: what is left plays after the pause.
+            self.drained_by = None;
+            false
+        };
+        if done {
             self.end_sent = true;
             self.core.send(Msg::LaneEnded {
                 kind: Kind::Audio,

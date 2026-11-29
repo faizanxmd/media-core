@@ -38,6 +38,8 @@ struct Lane {
     held: VecDeque<(usize, Us)>,
     ready_sent: bool,
     input_ended: bool,
+    /// The decoder gave its last picture; the lane has ended once those held are shown too.
+    decoder_ended: bool,
     end_sent: bool,
     drops_in_row: u32,
     last_out_ns: i64,
@@ -63,6 +65,7 @@ pub(super) fn run(core: Arc<Core>, setup: VideoSetup, aspect: f32) {
         held: VecDeque::new(),
         ready_sent: false,
         input_ended: false,
+        decoder_ended: false,
         end_sent: false,
         drops_in_row: 0,
         last_out_ns: now,
@@ -155,6 +158,7 @@ impl Lane {
         self.pending = None;
         self.ready_sent = false;
         self.input_ended = false;
+        self.decoder_ended = false;
         self.end_sent = false;
         self.drops_in_row = 0;
         self.last_out_ns = self.core.now_ns();
@@ -170,6 +174,13 @@ impl Lane {
         let fed = self.feed()?;
         let got = self.drain()?;
         let shown = self.release()?;
+        if self.decoder_ended && self.held.is_empty() && !self.end_sent {
+            self.end_sent = true;
+            self.core.send(Msg::LaneEnded {
+                kind: Kind::Video,
+                gen: self.gen,
+            });
+        }
         self.watch();
         if !fed && !got && !shown {
             // Nothing to do: wait a little (input or output will come).
@@ -275,13 +286,7 @@ impl Lane {
                 }
                 Some(VideoOut::Format { .. }) => {}
                 Some(VideoOut::End) => {
-                    if !self.end_sent {
-                        self.end_sent = true;
-                        self.core.send(Msg::LaneEnded {
-                            kind: Kind::Video,
-                            gen: self.gen,
-                        });
-                    }
+                    self.decoder_ended = true;
                     break;
                 }
             }

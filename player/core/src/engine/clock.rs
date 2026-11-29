@@ -31,6 +31,9 @@ struct State {
     /// When the clock last started: an audio report from before then is from before a pause
     /// (some TVs repeat it after resuming), and taken as is it would jump the clock by the pause.
     started_ns: i64,
+    /// When the last audio report taken was made: the same report again is no news (taken
+    /// twice, the smoothing would move the clock twice for one report).
+    report_ns: i64,
 }
 
 pub struct Clock {
@@ -46,6 +49,7 @@ impl Default for Clock {
                 at_ns: 0,
                 from_audio: false,
                 started_ns: 0,
+                report_ns: i64::MIN,
             }),
         }
     }
@@ -99,6 +103,7 @@ impl Clock {
             at_ns: now_ns,
             from_audio: false,
             started_ns: now_ns,
+            report_ns: i64::MIN,
         };
     }
 
@@ -131,8 +136,11 @@ impl Clock {
     /// (the report is stale). Returns the correction applied, for stats.
     pub fn sync_audio(&self, media: Us, at_ns: i64) -> Option<Us> {
         let mut s = self.lock();
-        if at_ns < s.started_ns {
+        if at_ns < s.started_ns || at_ns <= s.report_ns {
             return None;
+        }
+        if s.mode != Mode::Stopped {
+            s.report_ns = at_ns;
         }
         match s.mode {
             Mode::Stopped => None,
@@ -183,8 +191,8 @@ mod tests {
         assert_eq!(fix, Us::from_ms(-8));
         assert_eq!(c.now(2_000_000_000), Us::from_ms(10_999));
         // A jump is followed at once.
-        c.sync_audio(Us::from_ms(10_500), 2_000_000_000);
-        assert_eq!(c.now(2_000_000_000), Us::from_ms(10_500));
+        c.sync_audio(Us::from_ms(10_600), 2_100_000_000);
+        assert_eq!(c.now(2_100_000_000), Us::from_ms(10_600));
         c.stop(3_000_000_000);
         assert_eq!(c.now(9_000_000_000), Us::from_ms(11_500));
         assert_eq!(c.due_ns(Us::ZERO), None);
@@ -213,6 +221,19 @@ mod tests {
         assert_eq!(c.now(61_500_000_000), Us::from_secs(601));
         c.sync_audio(Us::from_secs(601), 61_100_000_000);
         assert_eq!(c.now(61_600_000_000), Us::from_ms(601_500));
+    }
+
+    #[test]
+    fn a_report_is_taken_once() {
+        let c = Clock::default();
+        c.set(Us::ZERO, 0);
+        c.start(0, false);
+        // 8 ms behind, reported once and then read again and again before the next report.
+        assert!(c.sync_audio(Us::from_ms(992), 1_000_000_000).is_some());
+        for _ in 0..20 {
+            assert_eq!(c.sync_audio(Us::from_ms(992), 1_000_000_000), None);
+        }
+        assert_eq!(c.now(1_000_000_000), Us::from_ms(999));
     }
 
     #[test]
