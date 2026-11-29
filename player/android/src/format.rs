@@ -76,10 +76,12 @@ impl Spec {
             }
             if v.color.transfer != 0 {
                 // From the primaries, as ExoPlayer does; the matrix when they're unset.
+                // BT.601 comes in two: 625-line (PAL, BT.470BG) and 525-line (NTSC, SMPTE 170M).
                 let standard = match (v.color.primaries, v.color.matrix) {
-                    (1, _) | (0 | 2, 1) => 1,         // BT.709
-                    (9, _) | (0 | 2, 9 | 10) => 6,    // BT.2020
-                    (4..=7, _) | (0 | 2, 4..=6) => 4, // BT.601
+                    (1, _) | (0 | 2, 1) => 1,             // BT.709
+                    (9, _) | (0 | 2, 9 | 10) => 6,        // BT.2020
+                    (5, _) | (0 | 2, 5) => 2,             // BT.601 PAL
+                    (4 | 6 | 7, _) | (0 | 2, 4 | 6) => 4, // BT.601 NTSC
                     _ => 0,
                 };
                 let transfer = match v.color.transfer {
@@ -207,6 +209,28 @@ mod tests {
         assert_eq!((u16_at(13), u16_at(15)), (15_635, 16_450));
         assert_eq!((u16_at(17), u16_at(19)), (1000, 50));
         assert_eq!((u16_at(21), u16_at(23)), (1000, 400));
+    }
+
+    #[test]
+    fn pal_and_ntsc_are_told_apart() {
+        let sd = |primaries, matrix| {
+            let v = VideoParams {
+                width: 720,
+                height: 576,
+                color: Color {
+                    primaries,
+                    transfer: 6,
+                    matrix,
+                    range: 1,
+                },
+                ..Default::default()
+            };
+            Spec::for_config(&cfg("video/avc", None, Some(v))).get_int("color-standard")
+        };
+        assert_eq!(sd(5, 5), Some(2)); // a European DVD
+        assert_eq!(sd(6, 6), Some(4)); // an American one
+        assert_eq!(sd(2, 5), Some(2)); // primaries unset: from the matrix
+        assert_eq!(sd(1, 1), Some(1));
     }
 
     #[test]
