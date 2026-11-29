@@ -27,6 +27,10 @@ pub struct SimConfig {
     /// The video decoder freezes (takes input, never outputs) after these flushes, counting
     /// from 1, like a MediaTek decoder after some 4K seeks.
     pub freeze_after_flush: Vec<u32>,
+    /// The output turns compressed sound down when opened (a soundbar switched off).
+    pub refuse_passthrough: bool,
+    /// For 300 ms after a pause, reports repeat the last one from before it, as some TVs do.
+    pub stale_report_after_pause: bool,
 }
 
 impl Default for SimConfig {
@@ -38,6 +42,8 @@ impl Default for SimConfig {
             audio_report_delay: Duration::from_millis(0),
             reorder: 3,
             freeze_after_flush: Vec::new(),
+            refuse_passthrough: false,
+            stale_report_after_pause: false,
         }
     }
 }
@@ -105,6 +111,10 @@ impl Platform for SimPlatform {
         self.cfg.passthrough.contains(&encoding)
     }
     fn audio_output(&self, format: &AudioFormat) -> Result<Box<dyn AudioOutput>> {
+        let pcm = [encoding::PCM_16, encoding::PCM_FLOAT].contains(&format.encoding);
+        if self.cfg.refuse_passthrough && !pcm {
+            return Err(Error::platform("the output refused compressed sound"));
+        }
         Ok(Box::new(SimAudioOut {
             format: *format,
             cfg: self.cfg.clone(),
@@ -113,6 +123,9 @@ impl Platform for SimPlatform {
             played_before: Us::ZERO,
             playing_since: None,
             writes: Vec::new(),
+            last_report: None,
+            paused: false,
+            repeat_until: 0,
         }))
     }
 }
@@ -293,6 +306,10 @@ struct SimAudioOut {
     playing_since: Option<i64>,
     /// (written before it, pts) of every write since the flush: what is heard when.
     writes: Vec<(Us, Us)>,
+    last_report: Option<(Us, i64)>,
+    paused: bool,
+    /// Until then (ns), reports repeat `last_report`.
+    repeat_until: i64,
 }
 
 impl SimAudioOut {
@@ -319,13 +336,18 @@ impl AudioOutput for SimAudioOut {
     }
     fn play(&mut self) {
         if self.playing_since.is_none() {
-            self.playing_since = Some(mono_ns());
+            let now = mono_ns();
+            self.playing_since = Some(now);
+            if std::mem::take(&mut self.paused) && self.cfg.stale_report_after_pause {
+                self.repeat_until = now + 300_000_000;
+            }
         }
     }
     fn pause(&mut self) {
         let now = mono_ns();
         self.played_before = self.played_now(now);
         self.playing_since = None;
+        self.paused = true;
     }
     fn flush(&mut self) {
         self.written = Us::ZERO;
@@ -337,6 +359,11 @@ impl AudioOutput for SimAudioOut {
     }
     fn played(&mut self) -> Option<(Us, i64)> {
         let since = self.playing_since?;
+        if mono_ns() < self.repeat_until {
+            if let Some(r) = self.last_report {
+                return Some(r);
+            }
+        }
         let now = mono_ns();
         if now - since < self.cfg.audio_report_delay.as_nanos() as i64
             && self.played_before == Us::ZERO
@@ -354,6 +381,7 @@ impl AudioOutput for SimAudioOut {
                 .heard
                 .push((now, pts + (played - before)));
         }
+        self.last_report = Some((played, now));
         Some((played, now))
     }
     fn buffered(&self) -> Us {

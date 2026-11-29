@@ -154,8 +154,7 @@ pub(super) fn run(
 
 /// Is the buffer at its target (media time ahead) or its byte budget?
 fn full(core: &Core, roles: &Roles) -> bool {
-    let bytes = core.video.bytes() + core.audio.bytes() + core.subs.bytes();
-    if bytes >= core.opts.buffer_bytes {
+    if core.buffer_full() {
         return true;
     }
     let lead = if roles.video.is_some() {

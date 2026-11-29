@@ -286,6 +286,11 @@ impl Core {
         }
     }
 
+    /// The loaded packets are at the byte budget: the loader waits for playing to take some.
+    pub fn buffer_full(&self) -> bool {
+        self.video.bytes() + self.audio.bytes() + self.subs.bytes() >= self.opts.buffer_bytes
+    }
+
     pub fn cues_now(&self) -> Vec<Cue> {
         let t = self.clock.now(self.now_ns());
         lock(&self.cues).at(t)
@@ -297,12 +302,12 @@ impl Core {
         self.video.wake();
         self.audio.wake();
         self.subs.wake();
-        *lock(&self.phase) = Some(Phase::Failed);
-        self.emit(Event::Phase(Phase::Failed));
         self.emit(Event::Error {
             kind: e.kind(),
             message: e.to_string(),
         });
+        *lock(&self.phase) = Some(Phase::Failed);
+        self.emit(Event::Phase(Phase::Failed));
     }
 
     pub fn shutdown(&self) {

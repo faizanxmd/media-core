@@ -305,7 +305,12 @@ impl Lane {
                 .ok_or_else(|| Error::platform("no PCM format"))?,
         };
         if self.out_format != Some(format) {
+            // A new output (the stream changed format) counts from zero: so does the clock's
+            // anchor, from the first byte written to it.
             self.out = None;
+            self.anchor = None;
+            self.played = Us::ZERO;
+            self.gaps.clear();
         }
         if self.out.is_none() {
             let mut o = self.core.platform.audio_output(&format)?;

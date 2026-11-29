@@ -165,19 +165,30 @@ impl Queue {
 
     /// Moves the read point to the first packet (history or ahead) for which `start` is true,
     /// and the queue to `new_gen`. False (and nothing changed) when no packet qualifies.
-    pub fn rebase(
-        &self,
-        from_gen: u64,
-        new_gen: u64,
-        mut start: impl FnMut(&Packet) -> bool,
-    ) -> bool {
+    pub fn rebase(&self, from_gen: u64, new_gen: u64, start: impl FnMut(&Packet) -> bool) -> bool {
         let mut q = self.lock();
         if q.gen != from_gen {
             return false;
         }
-        let Some(i) = q.items.iter().position(&mut start) else {
+        let Some(i) = q.items.iter().position(start) else {
             return false;
         };
+        self.read_from(&mut q, i, new_gen);
+        true
+    }
+
+    /// Like `rebase`, but with no packet qualifying the read point goes past everything held:
+    /// the queue still moves to `new_gen` and keeps taking the loader's stream (a reset would
+    /// drop what the loader pushes before it hears of the new generation).
+    pub fn rebase_or_end(&self, from_gen: u64, new_gen: u64, start: impl FnMut(&Packet) -> bool) {
+        let mut q = self.lock();
+        if q.gen == from_gen {
+            let i = q.items.iter().position(start).unwrap_or(q.items.len());
+            self.read_from(&mut q, i, new_gen);
+        }
+    }
+
+    fn read_from(&self, q: &mut Q, i: usize, new_gen: u64) {
         // Recount bytes on both sides of the new read point.
         let behind: usize = q.items.iter().take(i).map(|p| p.data.len()).sum();
         let total = q.ahead_bytes + q.behind_bytes;
@@ -186,7 +197,6 @@ impl Queue {
         q.ahead_bytes = total - behind;
         q.gen = new_gen;
         self.cv.notify_all();
-        true
     }
 
     /// Runs `f` over every packet held (history and ahead), in order, for `gen`.

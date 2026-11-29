@@ -330,6 +330,8 @@ fn switching_subtitles_is_instant() {
 }
 
 const GAP: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/gap.mkv");
+/// 18 s of picture with one keyframe every 12.5 s, and 20 s of sound.
+const LONG_GOP: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/longgop.mkv");
 
 /// How far apart picture and sound were for frames shown with pts in `from..to`: the worst
 /// difference between a frame's pts and the media time heard when it was on screen.
@@ -365,5 +367,70 @@ fn a_hole_in_the_sound_keeps_sync() {
     drop(w);
     assert!(before < Us::from_ms(20), "before the hole: {before}");
     assert!(after < Us::from_ms(20), "after the hole: {after}");
+    r.close();
+}
+
+#[test]
+fn a_skip_forward_inside_a_long_gop_moves_forward() {
+    let mut r = start(LONG_GOP, Options::default());
+    r.wait(5.0, "playing a while", |r| {
+        r.p().snapshot().position > Us::from_ms(1_000)
+    });
+    let at = r.p().snapshot().position;
+    // The keyframe before at + 10 s is the one at 0: a plain keyframe seek would go back.
+    r.p().seek(at + Us::from_secs(10), SeekMode::Keyframe);
+    r.wait(5.0, "ready again", |r| {
+        r.phase() == Some(Phase::Ready) && r.p().snapshot().position > at + Us::from_secs(9)
+    });
+    assert!(r.errors().is_empty(), "{:?}", r.errors());
+    r.close();
+}
+
+#[test]
+fn a_seek_past_the_last_picture_ends() {
+    // The sound runs 2 s past the picture: an exact seek there finds no frame to stop on.
+    let mut r = start(LONG_GOP, Options::default());
+    r.wait(5.0, "ready", |r| r.phase() == Some(Phase::Ready));
+    r.p().seek(Us::from_ms(19_000), SeekMode::Exact);
+    r.wait(5.0, "ended", |r| r.phase() == Some(Phase::Ended));
+    r.close();
+}
+
+#[test]
+fn refused_passthrough_decodes_instead() {
+    let cfg = SimConfig {
+        refuse_passthrough: true,
+        ..Default::default()
+    };
+    let mut r = start_on(MKV, Options::default(), cfg);
+    r.wait(5.0, "sound", |r| r.world.lock().unwrap().heard.len() > 20);
+    let s = r.p().snapshot();
+    assert_eq!(s.phase, Some(Phase::Ready));
+    assert!(!s.stats.audio_path.contains("TV"), "{}", s.stats.audio_path);
+    r.close();
+}
+
+#[test]
+fn resuming_after_a_pause_keeps_the_time() {
+    let cfg = SimConfig {
+        stale_report_after_pause: true,
+        ..Default::default()
+    };
+    let mut r = start_on(MKV, Options::default(), cfg);
+    r.wait(5.0, "playing a while", |r| {
+        r.p().snapshot().position > Us::from_ms(1_000)
+    });
+    r.p().pause();
+    r.wait(2.0, "paused", |r| !r.p().snapshot().playing);
+    let at = r.p().snapshot().position;
+    std::thread::sleep(Duration::from_millis(1_500));
+    r.p().play();
+    std::thread::sleep(Duration::from_millis(200));
+    // Taken at its word, the repeated report would put the clock 1.5 s ahead.
+    let now = r.p().snapshot().position;
+    assert!(
+        now < at + Us::from_ms(400),
+        "paused at {at}, 200 ms after resuming {now}"
+    );
     r.close();
 }

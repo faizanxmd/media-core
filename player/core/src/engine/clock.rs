@@ -28,6 +28,9 @@ struct State {
     at_ns: i64,
     /// True while the anchor comes from the audio hardware.
     from_audio: bool,
+    /// When the clock last started: an audio report from before then is from before a pause
+    /// (some TVs repeat it after resuming), and taken as is it would jump the clock by the pause.
+    started_ns: i64,
 }
 
 pub struct Clock {
@@ -42,6 +45,7 @@ impl Default for Clock {
                 media: Us::ZERO,
                 at_ns: 0,
                 from_audio: false,
+                started_ns: 0,
             }),
         }
     }
@@ -94,6 +98,7 @@ impl Clock {
             media,
             at_ns: now_ns,
             from_audio: false,
+            started_ns: now_ns,
         };
     }
 
@@ -109,6 +114,7 @@ impl Clock {
             Mode::Running
         };
         s.at_ns = now_ns;
+        s.started_ns = now_ns;
     }
 
     /// Gives up waiting for audio and runs on system time.
@@ -121,10 +127,13 @@ impl Clock {
     }
 
     /// The audio hardware says `media` was heard at `at_ns`. Starts a waiting clock; keeps a
-    /// running one on the audio's time. Ignored while stopped (the report is stale).
-    /// Returns the correction applied, for stats.
+    /// running one on the audio's time. Ignored while stopped, or from before the clock started
+    /// (the report is stale). Returns the correction applied, for stats.
     pub fn sync_audio(&self, media: Us, at_ns: i64) -> Option<Us> {
         let mut s = self.lock();
+        if at_ns < s.started_ns {
+            return None;
+        }
         match s.mode {
             Mode::Stopped => None,
             Mode::AwaitingAudio => {
@@ -189,6 +198,21 @@ mod tests {
         assert_eq!(c.now(1_000_000_000), Us::from_secs(5));
         c.sync_audio(Us::from_secs(5), 1_000_000_000);
         assert_eq!(c.now(2_000_000_000), Us::from_secs(6));
+    }
+
+    #[test]
+    fn a_report_from_before_a_pause_is_ignored() {
+        let c = Clock::default();
+        c.set(Us::from_secs(600), 0);
+        c.start(0, true);
+        c.sync_audio(Us::from_secs(600), 0);
+        c.stop(1_000_000_000);
+        // A minute's pause; then the TV repeats its last report from before it.
+        c.start(61_000_000_000, true);
+        assert_eq!(c.sync_audio(Us::from_secs(601), 1_000_000_000), None);
+        assert_eq!(c.now(61_500_000_000), Us::from_secs(601));
+        c.sync_audio(Us::from_secs(601), 61_100_000_000);
+        assert_eq!(c.now(61_600_000_000), Us::from_ms(601_500));
     }
 
     #[test]

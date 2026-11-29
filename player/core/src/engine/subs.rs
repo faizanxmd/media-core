@@ -16,14 +16,46 @@ use std::time::Duration;
 pub struct Store {
     track: Option<TrackId>,
     cues: Vec<Cue>,
+    /// Picture bytes held by bitmap cues (a Blu-ray line is up to a few MB unpacked).
+    bitmap_bytes: usize,
 }
 
 const MAX_CUES: usize = 4000;
+/// Bitmap cues kept at most; the oldest go first (a seek back reads them again).
+const MAX_BITMAP_BYTES: usize = 48 << 20;
+
+fn bitmap_bytes(c: &Cue) -> usize {
+    match &c.body {
+        Body::Bitmap(b) => b.argb.len() * 4,
+        _ => 0,
+    }
+}
 
 impl Store {
     pub fn reset(&mut self, track: Option<TrackId>) {
         self.track = track;
         self.cues.clear();
+        self.bitmap_bytes = 0;
+    }
+
+    /// A seek skips the packets in between, the one that would end a picture line among them:
+    /// a line still open would stay on screen until the next. Dropped; read again if it's
+    /// still current.
+    pub fn seeked(&mut self) {
+        self.cues
+            .retain(|c| !(matches!(c.body, Body::Bitmap(_)) && c.end == Us::MAX));
+        self.bitmap_bytes = self.cues.iter().map(bitmap_bytes).sum();
+    }
+
+    /// Drops the oldest cues while over either limit.
+    fn trim(&mut self) {
+        let (mut n, mut bytes) = (0, self.bitmap_bytes);
+        while n < self.cues.len() && (self.cues.len() - n > MAX_CUES || bytes > MAX_BITMAP_BYTES) {
+            bytes -= bitmap_bytes(&self.cues[n]);
+            n += 1;
+        }
+        self.cues.drain(..n);
+        self.bitmap_bytes = bytes;
     }
 
     fn add(&mut self, item: Item) {
@@ -44,10 +76,9 @@ impl Store {
                     return; // read twice (a seek back over it)
                 }
                 let at = self.cues.partition_point(|x| x.start <= c.start);
+                self.bitmap_bytes += bitmap_bytes(&c);
                 self.cues.insert(at, c);
-                if self.cues.len() > MAX_CUES {
-                    self.cues.drain(..MAX_CUES / 4);
-                }
+                self.trim();
             }
         }
     }
@@ -56,6 +87,7 @@ impl Store {
     fn fill(&mut self, track: TrackId, cues: Vec<Cue>) {
         if self.track == Some(track) {
             self.cues = cues;
+            self.bitmap_bytes = self.cues.iter().map(bitmap_bytes).sum();
         }
     }
 
@@ -143,17 +175,18 @@ pub(super) fn run(core: Arc<Core>, info: Arc<MediaInfo>) {
             }
         }
         match core.subs.pop(gen, Duration::from_millis(40)) {
-            Pop::Packet(p) => {
+            // Every subtitle track is loaded; only the chosen one goes through its decoder
+            // (a picture decoder keeps state, and another track's segments would garble it).
+            Pop::Packet(p) if Some(p.track) == track => {
                 if let Some(d) = dec.as_mut() {
                     let items = d.decode(&p);
                     let mut s = lock(&core.cues);
-                    if Some(p.track) == s.track {
-                        for i in items {
-                            s.add(i);
-                        }
+                    if s.track == track {
+                        items.into_iter().for_each(|i| s.add(i));
                     }
                 }
             }
+            Pop::Packet(_) => {}
             Pop::Stale | Pop::Empty | Pop::Ended => {}
         }
         let now = core.clock.now(core.now_ns());

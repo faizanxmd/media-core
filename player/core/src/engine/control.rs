@@ -4,7 +4,7 @@
 //! clock runs only while the app wants to play. Every seek, track change and recovery goes
 //! through `seek`, so there is exactly one way the pipeline restarts.
 
-use super::core::{lock, Core, Msg, SeekTarget};
+use super::core::{lock, AudioPath, Core, Msg, SeekTarget};
 use super::loader::{self, LoaderControl, Roles};
 use super::select::{self, VideoSetup};
 use super::{audio, subs, video, Event, Opened, Phase, SeekMode};
@@ -50,6 +50,10 @@ struct Ctl {
     audio_ended: bool,
     /// The audio lane failed: carry on without sound rather than stop.
     audio_broken: bool,
+    /// The sound goes to the TV compressed; if the TV turns it down, decode it here instead.
+    passthrough: bool,
+    /// The file's keyframe times, when it has an index.
+    keyframes: Vec<Us>,
     started_at: Option<Instant>,
     seek_at: Instant,
     first_frame_done: bool,
@@ -72,11 +76,12 @@ pub(super) fn run(core: Arc<Core>, rx: Receiver<Msg>, uri: String) {
             if matches!(e, Error::Cancelled) {
                 return;
             }
-            set_phase(&core, Phase::Failed);
+            // The reason first: an app acts on Failed and would miss what came after.
             core.emit(Event::Error {
                 kind: e.kind(),
                 message: e.to_string(),
             });
+            set_phase(&core, Phase::Failed);
             // Stay alive until told to stop, so the app's handle stays valid.
             while !matches!(rx.recv(), Ok(Msg::Stop) | Err(_)) {}
             return;
@@ -183,6 +188,8 @@ fn open(core: &Arc<Core>, uri: &str) -> Result<Ctl> {
         subtitle,
         keyframes: demux.keyframes().to_vec(),
     }));
+    let keyframes = demux.keyframes().to_vec();
+    let passthrough = matches!(audio_path, Some(AudioPath::Passthrough { .. }));
 
     let loader = Arc::new(LoaderControl::default());
     let (mut lanes, mut others) = (Vec::new(), Vec::new());
@@ -268,6 +275,8 @@ fn open(core: &Arc<Core>, uri: &str) -> Result<Ctl> {
         video_ended: false,
         audio_ended: false,
         audio_broken: false,
+        passthrough,
+        keyframes,
         started_at: None,
         seek_at: Instant::now(),
         first_frame_done: false,
@@ -312,6 +321,7 @@ impl Ctl {
             }
             Msg::Seek(to, mode) => {
                 self.seek_at = Instant::now();
+                let mode = self.mode_for(to, mode);
                 if self.seek_in_buffer(to, mode) {
                     self.core.log(&format!("seek to {to}: in the buffer"));
                 } else {
@@ -367,6 +377,7 @@ impl Ctl {
             }
             Msg::LoaderError { gen, error } if gen >= self.stream => self.loader_failed(error),
             Msg::LaneError { kind, error } => match kind {
+                Kind::Audio if self.passthrough => self.decode_instead(error),
                 Kind::Audio if self.has_video() => {
                     self.core.emit(Event::Error {
                         kind: error.kind(),
@@ -389,6 +400,40 @@ impl Ctl {
 
     fn position(&self) -> Us {
         self.core.clock.now(self.core.now_ns())
+    }
+
+    /// A keyframe seek lands on the keyframe before the target. Skipping forward inside a long
+    /// group of pictures (x264's default is over 10 s) that would be at or behind where we are:
+    /// the skip would go nowhere, over and over. Those seeks go exact instead.
+    fn mode_for(&self, to: Us, mode: SeekMode) -> SeekMode {
+        let at = self.position();
+        let i = self.keyframes.partition_point(|&k| k <= to);
+        match (mode, i.checked_sub(1).map(|i| self.keyframes[i])) {
+            (SeekMode::Keyframe, Some(kf)) if to > at && kf <= at => SeekMode::Exact,
+            _ => mode,
+        }
+    }
+
+    /// The TV turned the compressed sound down (or stopped taking it): decode it here, from
+    /// where we are, rather than play on silent.
+    fn decode_instead(&mut self, e: Error) {
+        self.passthrough = false;
+        let mut prefs = self.core.opts.prefs.clone();
+        prefs.passthrough = false;
+        let track = self.roles.audio.and_then(|id| self.info.track(id));
+        match track.map(|t| select::audio_path(t, self.core.platform.as_ref(), &prefs)) {
+            Some(Ok(path)) => {
+                self.core
+                    .log(&format!("passthrough failed ({e}): decoding instead"));
+                *lock(&self.core.audio_next) = Some(path);
+                let at = self.position();
+                self.seek(at, SeekMode::Exact);
+            }
+            _ => self.handle(Msg::LaneError {
+                kind: Kind::Audio,
+                error: e,
+            }),
+        }
     }
 
     fn clamp(&self, to: Us) -> Us {
@@ -415,16 +460,29 @@ impl Ctl {
         }) else {
             return false;
         };
+        let at = self.position();
+        let mode = if mode == SeekMode::Keyframe && to > at && kf <= at {
+            SeekMode::Exact // as in mode_for, for files without an index
+        } else {
+            mode
+        };
         let loaded = self.core.video.last().unwrap_or(Us::ZERO);
         if loaded < to + Us::from_secs(1) && !self.loader_ended {
             return false;
         }
         let audio_from = if mode == SeekMode::Exact { to } else { kf };
+        let audio_start = |p: &crate::media::Packet| {
+            p.pts + p.duration.unwrap_or(Us::ZERO) > audio_from || p.pts >= audio_from
+        };
         if self.has_audio() {
+            // The sound must cover the target from both sides, or the lanes would part ways.
             let covered = self
                 .core
                 .audio
-                .scan(old, |it| it.take(1).any(|p| p.pts <= audio_from))
+                .scan(old, |it| {
+                    let mut it = it.peekable();
+                    it.peek().is_some_and(|p| p.pts <= audio_from) && it.any(audio_start)
+                })
                 .unwrap_or(false);
             if !covered {
                 return false;
@@ -434,12 +492,13 @@ impl Ctl {
         if !self.core.video.rebase(old, new, |p| p.key && p.pts == kf) {
             return false;
         }
-        self.core.audio.rebase(old, new, |p| {
-            p.pts + p.duration.unwrap_or(Us::ZERO) > audio_from || p.pts >= audio_from
-        });
-        if !self.core.subs.rebase(old, new, |p| p.pts >= kf) {
-            self.core.subs.reset(new);
+        // Checked just above under the same generation; false only if history was trimmed in
+        // between: the file seek that follows resets every queue.
+        if self.has_audio() && !self.core.audio.rebase(old, new, audio_start) {
+            return false;
         }
+        self.core.subs.rebase_or_end(old, new, |p| p.pts >= kf);
+        lock(&self.core.cues).seeked();
         self.gen = new;
         let now = self.core.now_ns();
         self.core.audio_run.store(false, Ordering::Release);
@@ -482,6 +541,7 @@ impl Ctl {
         self.core.video.reset(gen);
         self.core.audio.reset(gen);
         self.core.subs.reset(gen);
+        lock(&self.core.cues).seeked();
         self.core.gen.store(gen, Ordering::Release);
         self.loader.seek(gen, to);
         self.target = to;
@@ -535,13 +595,18 @@ impl Ctl {
         let playing = self.core.playing.load(Ordering::Relaxed);
         match self.phase {
             Phase::Buffering => {
-                let lanes = (!self.has_video() || self.video_ready.is_some()) && self.audio_ready;
+                // A lane that ended without a frame past the target (a seek into the last
+                // moments) has nothing to wait for.
+                let video = !self.has_video() || self.video_ready.is_some() || self.video_ended;
+                let lanes = video && (self.audio_ready || self.audio_ended);
                 let need = if self.rebuffering {
                     self.core.opts.resume_after
                 } else {
                     self.core.opts.start_after
                 };
-                let enough = self.loader_ended || self.ahead() >= need;
+                // A full byte budget also counts: the loader won't read more until playing
+                // takes some (a high-bitrate scene can fill it short of `need`).
+                let enough = self.loader_ended || self.ahead() >= need || self.core.buffer_full();
                 if lanes && enough {
                     if self.retries > 0 {
                         self.retries = 0;
@@ -626,6 +691,7 @@ impl Ctl {
         }
         match select::audio_path(t, self.core.platform.as_ref(), &self.core.opts.prefs) {
             Ok(path) => {
+                self.passthrough = matches!(path, AudioPath::Passthrough { .. });
                 *lock(&self.core.audio_next) = Some(path);
                 self.roles.audio = Some(id);
                 self.audio_broken = false;
