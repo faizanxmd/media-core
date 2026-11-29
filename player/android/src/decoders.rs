@@ -1,0 +1,142 @@
+//! The engine's decoder traits on top of MediaCodec.
+
+use crate::mediacodec::{Codec, Output};
+use crate::ndk::{ANativeWindow, BUFFER_FLAG_END_OF_STREAM, BUFFER_FLAG_KEY_FRAME};
+use coreplayer::codec::DecoderConfig;
+use coreplayer::platform::{AudioDecoder, AudioFormat, Pcm, VideoDecoder, VideoOut};
+use coreplayer::{Result, Us};
+use std::time::Duration;
+
+pub struct Video {
+    codec: Codec,
+}
+
+impl Video {
+    pub fn open(name: &str, cfg: &DecoderConfig, window: *mut ANativeWindow) -> Result<Video> {
+        Ok(Video {
+            codec: Codec::open(name, cfg, window)?,
+        })
+    }
+}
+
+impl VideoDecoder for Video {
+    fn name(&self) -> String {
+        self.codec.name.clone()
+    }
+    fn queue(&mut self, data: &[u8], pts: Us, key: bool) -> Result<bool> {
+        self.codec
+            .queue(data, pts.0, if key { BUFFER_FLAG_KEY_FRAME } else { 0 })
+    }
+    fn queue_end(&mut self) -> Result<bool> {
+        self.codec.queue(&[], 0, BUFFER_FLAG_END_OF_STREAM)
+    }
+    fn dequeue(&mut self, wait: Duration) -> Result<Option<VideoOut>> {
+        match self.codec.dequeue(wait.as_micros() as i64)? {
+            Output::Buffer { index, info } => {
+                if info.flags & BUFFER_FLAG_END_OF_STREAM != 0 {
+                    self.codec.release(index, None)?;
+                    return Ok(Some(VideoOut::End));
+                }
+                Ok(Some(VideoOut::Frame {
+                    index,
+                    pts: Us(info.presentation_time_us),
+                }))
+            }
+            Output::FormatChanged => {
+                let f = self.codec.output_format();
+                let w = f.get_int("width").unwrap_or(0);
+                let h = f.get_int("height").unwrap_or(0);
+                // The visible part, when the decoder reports a crop.
+                let (cl, cr, ct, cb) = (
+                    f.get_int("crop-left"),
+                    f.get_int("crop-right"),
+                    f.get_int("crop-top"),
+                    f.get_int("crop-bottom"),
+                );
+                let (w, h) = match (cl, cr, ct, cb) {
+                    (Some(l), Some(r), Some(t), Some(b)) => (r - l + 1, b - t + 1),
+                    _ => (w, h),
+                };
+                Ok(Some(VideoOut::Format {
+                    width: w.max(0) as u32,
+                    height: h.max(0) as u32,
+                }))
+            }
+            Output::None => Ok(None),
+        }
+    }
+    fn release(&mut self, index: usize, at_ns: Option<i64>) -> Result<()> {
+        self.codec.release(index, at_ns)
+    }
+    fn flush(&mut self) -> Result<()> {
+        self.codec.flush()
+    }
+}
+
+impl Video {}
+
+pub struct Audio {
+    codec: Codec,
+    format: Option<AudioFormat>,
+}
+
+impl Audio {
+    pub fn open(name: &str, cfg: &DecoderConfig) -> Result<Audio> {
+        Ok(Audio {
+            codec: Codec::open(name, cfg, std::ptr::null_mut())?,
+            format: None,
+        })
+    }
+}
+
+impl AudioDecoder for Audio {
+    fn name(&self) -> String {
+        self.codec.name.clone()
+    }
+    fn queue(&mut self, data: &[u8], pts: Us) -> Result<bool> {
+        self.codec.queue(data, pts.0, 0)
+    }
+    fn dequeue(&mut self, wait: Duration) -> Result<Option<Pcm>> {
+        loop {
+            match self.codec.dequeue(wait.as_micros() as i64)? {
+                Output::Buffer { index, info } => {
+                    let data = self.codec.output_bytes(index, &info);
+                    self.codec.release(index, None)?;
+                    if data.is_empty() {
+                        return Ok(None);
+                    }
+                    if self.format.is_none() {
+                        self.read_format();
+                    }
+                    return Ok(Some(Pcm {
+                        pts: Us(info.presentation_time_us),
+                        data,
+                    }));
+                }
+                Output::FormatChanged => {
+                    self.read_format();
+                    continue;
+                }
+                Output::None => return Ok(None),
+            }
+        }
+    }
+    fn format(&self) -> Option<AudioFormat> {
+        self.format
+    }
+    fn flush(&mut self) -> Result<()> {
+        self.codec.flush()
+    }
+}
+
+impl Audio {
+    fn read_format(&mut self) {
+        let f = self.codec.output_format();
+        self.format = Some(AudioFormat {
+            // pcm-encoding is absent for 16-bit on older decoders.
+            encoding: f.get_int("pcm-encoding").unwrap_or(2),
+            sample_rate: f.get_int("sample-rate").unwrap_or(48_000) as u32,
+            channels: f.get_int("channel-count").unwrap_or(2) as u16,
+        });
+    }
+}

@@ -40,3 +40,6 @@ __pycache__/
 
 # Core Player (Rust)
 /player/target/
+
+# Core Player native libraries, built by player/android/build.sh
+/android/player/src/main/jniLibs/

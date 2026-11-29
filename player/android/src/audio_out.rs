@@ -1,0 +1,158 @@
+//! The audio output: an AudioTrack owned by Kotlin (`AudioOut.kt`), fed from Rust.
+//!
+//! AudioTrack is a Java API, and the only one that can send DD+ and DTS straight to the TV, so
+//! the output lives in Kotlin. Rust writes into the track's direct ByteBuffer (no copy across
+//! JNI) and asks it what has been heard. Everything else, timing included, stays in Rust.
+
+use coreplayer::platform::{AudioFormat, AudioOutput};
+use coreplayer::{Error, Result, Us};
+use jni::objects::{GlobalRef, JByteBuffer, JValue};
+use jni::JavaVM;
+use std::sync::Arc;
+use std::time::Duration;
+
+pub struct JavaAudioOut {
+    vm: Arc<JavaVM>,
+    out: GlobalRef,
+    buf: *mut u8,
+    cap: usize,
+    /// Media time written since the last flush, and the last position heard.
+    written: Us,
+    heard: Us,
+}
+
+// SAFETY: `buf` points into a direct ByteBuffer kept alive by `out` (a global ref); it is only
+// touched by the audio lane thread that owns this value.
+unsafe impl Send for JavaAudioOut {}
+
+impl JavaAudioOut {
+    /// Opens an AudioTrack for `f` through the Kotlin bridge.
+    pub fn open(vm: Arc<JavaVM>, bridge: &GlobalRef, f: &AudioFormat) -> Result<JavaAudioOut> {
+        let mut env = vm.attach_current_thread_permanently().map_err(jerr)?;
+        let obj = env
+            .call_method(
+                bridge.as_obj(),
+                "openAudio",
+                "(III)Lapp/mediacore/player/AudioOut;",
+                &[
+                    JValue::Int(f.encoding),
+                    JValue::Int(f.sample_rate as i32),
+                    JValue::Int(f.channels as i32),
+                ],
+            )
+            .and_then(|v| v.l())
+            .map_err(jerr)?;
+        if obj.is_null() {
+            return Err(Error::platform(format!(
+                "this TV can't open audio as encoding {} / {} Hz / {} ch",
+                f.encoding, f.sample_rate, f.channels
+            )));
+        }
+        let bb = env
+            .call_method(&obj, "buffer", "()Ljava/nio/ByteBuffer;", &[])
+            .and_then(|v| v.l())
+            .map_err(jerr)?;
+        let bb = JByteBuffer::from(bb);
+        let buf = env.get_direct_buffer_address(&bb).map_err(jerr)?;
+        let cap = env.get_direct_buffer_capacity(&bb).map_err(jerr)?;
+        let out = env.new_global_ref(obj).map_err(jerr)?;
+        Ok(JavaAudioOut {
+            vm,
+            out,
+            buf,
+            cap,
+            written: Us::ZERO,
+            heard: Us::ZERO,
+        })
+    }
+
+    /// Runs `f` with this thread's JNI environment and the AudioOut object.
+    fn with<T>(
+        &self,
+        f: impl FnOnce(&mut jni::JNIEnv, &jni::objects::JObject) -> jni::errors::Result<T>,
+    ) -> Result<T> {
+        let mut env = self.vm.attach_current_thread_permanently().map_err(jerr)?;
+        let r = f(&mut env, self.out.as_obj());
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_describe();
+            let _ = env.exception_clear();
+        }
+        r.map_err(jerr)
+    }
+
+    fn void(&self, name: &str) {
+        let _ = self.with(|env, o| env.call_method(o, name, "()V", &[]).map(|_| ()));
+    }
+}
+
+pub fn jerr(e: jni::errors::Error) -> Error {
+    Error::platform(format!("jni: {e}"))
+}
+
+impl AudioOutput for JavaAudioOut {
+    fn write(&mut self, data: &[u8], pts: Us, dur: Us, wait: Duration) -> Result<usize> {
+        let n = data.len().min(self.cap);
+        // SAFETY: buf has `cap` bytes; n <= cap; the buffer is not shared with any other writer.
+        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), self.buf, n) };
+        let took = self.with(|env, o| {
+            env.call_method(
+                o,
+                "write",
+                "(IJ)I",
+                &[JValue::Int(n as i32), JValue::Long(pts.0)],
+            )?
+            .i()
+        })?;
+        if took < 0 {
+            return Err(Error::platform(format!("AudioTrack.write failed ({took})")));
+        }
+        let took = took as usize;
+        if took == 0 {
+            std::thread::sleep(wait);
+            return Ok(0);
+        }
+        self.written += Us(dur.0 * took as i64 / data.len().max(1) as i64);
+        Ok(took)
+    }
+    fn play(&mut self) {
+        self.void("play");
+    }
+    fn pause(&mut self) {
+        self.void("pause");
+    }
+    fn flush(&mut self) {
+        self.void("flush");
+        self.written = Us::ZERO;
+        self.heard = Us::ZERO;
+    }
+    fn played(&mut self) -> Option<(Us, i64)> {
+        // Kotlin answers with one long holding microseconds heard, and stores the nanoTime
+        // of that report for the second call; two calls keep the JNI signature trivial.
+        let us = self
+            .with(|env, o| env.call_method(o, "playedUs", "()J", &[])?.j())
+            .ok()?;
+        if us < 0 {
+            return None;
+        }
+        let at = self
+            .with(|env, o| env.call_method(o, "playedAtNs", "()J", &[])?.j())
+            .ok()?;
+        self.heard = Us(us);
+        Some((Us(us), at))
+    }
+    fn buffered(&self) -> Us {
+        (self.written - self.heard).max(Us::ZERO)
+    }
+    fn set_volume(&mut self, v: f32) {
+        let _ = self.with(|env, o| {
+            env.call_method(o, "setVolume", "(F)V", &[JValue::Float(v)])
+                .map(|_| ())
+        });
+    }
+}
+
+impl Drop for JavaAudioOut {
+    fn drop(&mut self) {
+        self.void("release");
+    }
+}
