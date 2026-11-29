@@ -178,6 +178,7 @@ const Manager = (() => {
     else if (p.kind === "tv" && p.title) t = p.title + " · " + (p.episode !== "" && p.episode != null ? `S${pad2(p.season || 1)}E${pad2(p.episode)}` : `Season ${Number(p.season) || 1}`);
     else if (p.kind === "music") t = p.title || "Music";
     if (p.light) t += " · Light copy";
+    if (p.standardize) t += " · Standardize";
     return t;
   }
   function posterFor(j) {
@@ -232,7 +233,7 @@ const Manager = (() => {
       right = j.done_bytes ? `${j.progress}%` : bytes(total);
       if (j.done_bytes) bar = j.progress || 0;
     } else if (j.state === "processing" || j.state === "converting") {
-      sub.push(j.state === "converting" ? "Dolby Vision fix" : j.phase || "Processing");
+      sub.push(j.phase || (j.state === "converting" ? "Converting" : "Processing"));
       right = j.progress ? `${j.progress}%` : "";
       if (j.progress) bar = j.progress;
     } else {
@@ -346,6 +347,10 @@ const Manager = (() => {
         ${el._wantLight ? `<input class="mlink" data-lightlink placeholder="Paste the Light copy's link" value="${esc(el._light?.url || "")}" autocomplete="off" autocapitalize="off" spellcheck="false">
         <div data-lightinfo>${lightInfo(el)}</div>` : ""}</div>` : "";
     const both = el._wantLight && el._light?.probe;
+    const pickable = p.streams?.length && el._kind !== "music";
+    if (pickable && !el._tracks) el._tracks = newPicker(p.streams);
+    const trackBox = pickable ? `<div class="mchoice"><div class="meta mut mtrhead"><span>Audio &amp; subtitles · <span data-trsum>${esc(pickedShort(el._tracks))}</span></span>
+        <button type="button" class="kind mut medit" data-trk>${el._trkOpen ? "Done" : "Choose tracks"}</button></div>${el._trkOpen ? `<div class="mtracks" data-tracks></div>` : ""}</div>` : "";
     el.innerHTML = `<div class="head"><div class="heading" data-title></div><button class="tool" data-x aria-label="Dismiss" title="Dismiss">${icon("Close")}</button></div>
       ${m ? mediaFacts(m, p.size) : facts(["Size", bytes(p.size)])}
       ${playsLine(p.on)}
@@ -360,8 +365,9 @@ const Manager = (() => {
           <label class="c3" data-f="season">Season<input name="season" inputmode="numeric" autocomplete="off"></label>
           <label class="c3" data-f="episode">Episode (blank for a whole season)<input name="episode" inputmode="numeric" autocomplete="off"></label>
         </div></div>
+      ${trackBox}
       ${lightBox}
-      <div class="btns" style="justify-content:flex-end"><button class="play" data-go>${both ? `Download both · ${bytes((p.size || 0) + (el._light.probe.size || 0))}` : "Download"}</button></div>`;
+      <div class="btns" style="justify-content:flex-end"><button class="play" data-go ${pickable && !pickedOK(el._tracks) ? "disabled" : ""}>${both ? `Download both · ${bytes((p.size || 0) + (el._light.probe.size || 0))}` : "Download"}</button></div>`;
     const vals = el._vals || pl;
     for (const k of ["title", "year", "season", "episode"]) {
       const inp = $(`input[name=${k}]`, el);
@@ -376,6 +382,10 @@ const Manager = (() => {
     $("[data-x]", el).onclick = () => { el.remove(); allBar(); };
     $("[data-edit]", el).onclick = () => { el._edit = !el._edit; el._vals = planOf(el); drawProbe(el); };
     $("[data-go]", el).onclick = () => queue(el);
+    const trk = $("[data-trk]", el);
+    if (trk) trk.onclick = () => { el._trkOpen = !el._trkOpen; el._vals = planOf(el); drawProbe(el); };
+    const tb = $("[data-tracks]", el);
+    if (tb) drawTracks(tb, el._tracks, pk => { $("[data-trsum]", el).textContent = pickedShort(pk); $("[data-go]", el).disabled = !pickedOK(pk); });
     for (const o of $$("[data-opt]", el)) o.onclick = () => {
       el._vals = planOf(el);
       if (o.dataset.opt === "light") { el._wantLight = !el._wantLight; }
@@ -393,6 +403,82 @@ const Manager = (() => {
   }
   const optHTML = (key, on, name, detail) => `<button type="button" class="opt mopt" data-opt="${key}" aria-pressed="${on}"><span class="tick">${on ? icon("Check") : ""}</span><span class="name">${esc(name)}</span></button>
     ${detail ? `<div class="meta mut optd">${detail}</div>` : ""}`;
+  // ---------- choosing tracks (a link before it downloads, or a title in the library) ----------
+  // picker: {streams, audio: Set, subs: Set} of ffprobe stream indices to keep; all of them to start with
+  const newPicker = streams => {
+    const of = t => new Set((streams || []).filter(s => s.type === t).map(s => s.index));
+    return { streams: streams || [], audio: of("audio"), subs: of("subtitle") };
+  };
+  const tracksOf = (pk, t) => pk.streams.filter(s => s.type === t);
+  const isCommentary = s => /comment/i.test(s.title || "");
+  const PICTURE = { hdmv_pgs_subtitle: "PGS", dvd_subtitle: "VobSub", dvb_subtitle: "DVB" };
+  const trackName = s => s.lang_name || s.title || `Track ${s.index}`;
+  function trackDetail(s) {
+    const tags = s.type === "audio"
+      ? [s.label, s.default ? "Default" : "", isCommentary(s) ? "Commentary" : ""]
+      : [s.picture ? `Picture (${PICTURE[s.codec] || s.label})` : "Text → clean SRT", s.forced ? "Forced" : "", s.sdh ? "SDH" : ""];
+    // the title says more than the language only when it isn't already the name
+    if (s.title && s.lang_name && s.title !== s.lang_name && !/^(sdh|forced|commentary)$/i.test(s.title)) tags.splice(1, 0, s.title);
+    return tags.filter(Boolean).join(" · ");
+  }
+  // what's kept, in a few words: "2 audio, 25 subtitles" or "1 of 2 audio, 3 of 25 subtitles"
+  function pickedShort(pk) {
+    const part = (set, list, word) => list.length ? `${set.size === list.length ? "" : `${set.size} of `}${list.length} ${word}` : "";
+    const a = tracksOf(pk, "audio"), su = tracksOf(pk, "subtitle");
+    return [part(pk.audio, a, "audio"), part(pk.subs, su, su.length === 1 ? "subtitle" : "subtitles")].filter(Boolean).join(", ") || "No tracks";
+  }
+  const pickedOK = pk => !tracksOf(pk, "audio").length || pk.audio.size > 0;
+  // what standardizing will do with the tracks ticked now (the engine decides for real: standardize.go)
+  function pickedSummary(pk) {
+    const a = tracksOf(pk, "audio"), su = tracksOf(pk, "subtitle");
+    if (!pickedOK(pk)) return "";
+    const ka = a.filter(s => pk.audio.has(s.index)), ks = su.filter(s => pk.subs.has(s.index));
+    const lang = s => (s.lang_name || s.lang || "").toLowerCase();
+    const hasAAC = new Set(ka.filter(s => s.codec === "aac" && !isCommentary(s)).map(lang));
+    const need = new Set(ka.filter(s => s.codec !== "aac" && !isCommentary(s) && !hasAAC.has(lang(s))).map(lang));
+    const n = need.size > 2 ? 1 : need.size; // many dubs: one copy, of the main track
+    const dropped = a.length - ka.length + su.length - ks.length;
+    const out = [];
+    if (dropped) out.push(`Leaves out ${plural(dropped, "track")}.`);
+    if (n) out.push(`Adds ${n === 1 ? "a Stereo AAC copy" : `${n} Stereo AAC copies`} so phones and browsers have sound that plays.`);
+    if (ks.some(s => !s.picture && s.codec !== "subrip" && s.codec !== "mov_text")) out.push("Text subtitles become clean SRT.");
+    if (!out.length) return "Nothing to change in the tracks.";
+    if (ks.some(s => s.picture)) out.push("Picture subtitles stay as they are.");
+    out.push("The picture and the original sound stay untouched.");
+    return out.join(" ");
+  }
+  // the hand-made choice for the engine, or null when every track is kept
+  function trackPlan(pk) {
+    const a = tracksOf(pk, "audio"), su = tracksOf(pk, "subtitle");
+    if (pk.audio.size === a.length && pk.subs.size === su.length) return null;
+    return { manual: true, audio: a.filter(s => pk.audio.has(s.index)).map(s => s.index), subs: su.filter(s => pk.subs.has(s.index)).map(s => s.index) };
+  }
+  function tracksHTML(pk) {
+    const row = s => {
+      const on = (s.type === "audio" ? pk.audio : pk.subs).has(s.index);
+      return `<button type="button" class="opt mopt mtrack" data-tr="${s.type === "audio" ? "a" : "s"}" data-ix="${s.index}" aria-pressed="${on}"><span class="tick">${on ? icon("Check") : ""}</span><span class="name one">${esc(trackName(s))}</span><span class="detail one">${esc(trackDetail(s))}</span></button>`;
+    };
+    const a = tracksOf(pk, "audio"), su = tracksOf(pk, "subtitle");
+    const sum = pickedSummary(pk);
+    return `${a.length ? `<div class="mtcap"><span class="caption mut">Audio</span></div>${a.map(row).join("")}` : ""}
+      ${su.length ? `<div class="mtcap"><span class="caption mut">Subtitles</span>${su.length > 4 ? `<span class="mtall"><button type="button" class="kind mut" data-trall="1">All</button><button type="button" class="kind mut" data-trall="0">None</button></span>` : ""}</div>${su.map(row).join("")}` : ""}
+      ${!a.length && !su.length ? `<p class="meta mut mline">This file has no audio or subtitle tracks to choose from.</p>` : ""}
+      ${pickedOK(pk) ? `<p class="meta mut mline">${esc(sum)}</p>` : `<div class="warn">Keep at least one audio track, or there's no sound.</div>`}`;
+  }
+  // draws the picker into box and keeps it live; changed(pk) runs after every tick
+  function drawTracks(box, pk, changed) {
+    box.innerHTML = tracksHTML(pk);
+    box.onclick = e => {
+      const all = e.target.closest("[data-trall]"), b = e.target.closest("[data-tr]");
+      if (all) pk.subs = new Set(all.dataset.trall === "1" ? tracksOf(pk, "subtitle").map(s => s.index) : []);
+      else if (b) { const set = b.dataset.tr === "a" ? pk.audio : pk.subs, i = +b.dataset.ix; set.has(i) ? set.delete(i) : set.add(i); }
+      else return;
+      e.stopPropagation();
+      drawTracks(box, pk, changed);
+      if (b) $(`[data-ix="${b.dataset.ix}"][data-tr="${b.dataset.tr}"]`, box)?.focus();
+      changed?.(pk);
+    };
+  }
   function lightInfo(el) {
     const l = el._light;
     if (!l) return "";
@@ -439,8 +525,12 @@ const Manager = (() => {
         buttons: [{ label: "Back", value: "" }, { label: "Download the film", value: "go" }] });
       if (!r.value) return false;
     }
+    const pickable = el._tracks && el._kind !== "music";
+    if (pickable && !pickedOK(el._tracks)) { note("Keep at least one audio track", true); return false; }
     go.disabled = true;
     const body = { probe: el._probe, plan: planOf(el) };
+    const tp = pickable ? trackPlan(el._tracks) : null;
+    if (tp) body.plan.tracks = tp;
     if (el._wantLight && el._light?.probe) body.light = el._light.probe;
     const r = await api("/api/jobs", body);
     if (r.error) { note(r.error, true); go.disabled = false; return false; }
@@ -519,11 +609,11 @@ const Manager = (() => {
   }
 
   // one title's sheet: its file, where it plays, and what can be done with it
-  let sheetId = "", sheetEp = "";
-  function closeSheet() { sheetId = sheetEp = ""; $("#mgrSheet")?.remove(); $("#mgrScrim")?.remove(); removeEventListener("keydown", sheetKey, true); removeEventListener("hashchange", closeSheet); }
-  const sheetKey = e => { if (e.key === "Escape" && !$(".ask")) { e.preventDefault(); e.stopPropagation(); sheetEp ? (sheetEp = "", drawSheet()) : closeSheet(); } };
+  let sheetId = "", sheetEp = "", sheetStd = null; // sheetStd: the standardize view, {id, name, pk?, error?}
+  function closeSheet() { sheetId = sheetEp = ""; sheetStd = null; $("#mgrSheet")?.remove(); $("#mgrScrim")?.remove(); removeEventListener("keydown", sheetKey, true); removeEventListener("hashchange", closeSheet); }
+  const sheetKey = e => { if (e.key === "Escape" && !$(".ask")) { e.preventDefault(); e.stopPropagation(); sheetStd ? (sheetStd = null, drawSheet()) : sheetEp ? (sheetEp = "", drawSheet()) : closeSheet(); } };
   function openSheet(id) {
-    sheetId = id; sheetEp = "";
+    sheetId = id; sheetEp = ""; sheetStd = null;
     if (!$("#mgrSheet")) {
       const scrim = document.createElement("div"); scrim.className = "scrim"; scrim.id = "mgrScrim"; scrim.onclick = closeSheet;
       const s = document.createElement("aside"); s.className = "sheet"; s.id = "mgrSheet"; s.tabIndex = -1;
@@ -551,6 +641,7 @@ const Manager = (() => {
     if (f.busy) return `<p class="meta mut mline">A job is working on this. Downloads shows how it's going.</p>`;
     return `<div class="sactions">
       ${f.heavy && !f.light ? `<button class="word mwide" data-a="light" data-id="${f.id}">Add a Light copy</button>` : ""}
+      <button class="word mwide" data-a="std" data-id="${f.id}" data-name="${esc(f.name)}">Standardize audio &amp; subtitles<span class="meta mut">${f.needs_std ? "Add Stereo AAC for phone &amp; clean subtitles" : "Choose tracks or clean subtitles"}</span></button>
       ${f.light ? `<button class="word mwide danger" data-a="unlight" data-id="${f.id}">Delete the Light copy<span class="meta mut">Frees ${bytes(f.light.size)}</span></button>` : ""}
       <button class="word mwide danger" data-del data-path="${esc(f.path)}" data-name="${esc(f.name)}" data-size="${f.size}">Delete<span class="meta mut">Frees ${bytes(f.size)}</span></button></div>`;
   };
@@ -559,6 +650,7 @@ const Manager = (() => {
     const t = TITLES?.find(x => x.id === sheetId);
     if (!t) { closeSheet(); return; }
     const close = `<button class="tool" data-close aria-label="Close" title="Close">${icon("Close")}</button>`;
+    if (sheetStd) { drawStd(s, t, close); return; }
     if (t.type === "movie") {
       s.innerHTML = `<div class="head"><div style="min-width:0"><h2 class="title">${esc(t.title)}</h2><div class="meta mut" style="margin-top:.4rem">${[t.year, t.added ? "added " + ago(t.added).replace(/^[A-Z]/, c => c.toLowerCase()) : ""].filter(Boolean).join(" · ")}</div></div>${close}</div>
         ${fileSpecs(t)}${fileActions({ ...t, name: t.title })}`;
@@ -578,8 +670,37 @@ const Manager = (() => {
         ${eps.map(e => `<button class="frow mrow" data-ep="${e.id}"><span class="name meta">${e.episode} · ${esc(e.title)}</span>${e.on?.here?.ok === false ? mark(false, "Not here", howWord(e.on.here)) : ""}<span class="meta size fig">${bytes(e.size)}</span></button>`).join("")}</div>`).join("")}
       <div class="sactions"><button class="word mwide danger" data-del data-path="${esc(t.path)}" data-name="${esc(t.title)}" data-size="${t.size}">Delete the show<span class="meta mut">Frees ${bytes(t.size)}</span></button></div>`;
   }
+  // the sheet's standardize view: the file's tracks, ticked to keep, and one button
+  function drawStd(s, t, close) {
+    const st = sheetStd, back = sheetEp ? "Back to the episode" : `Back to ${t.title}`;
+    s.innerHTML = `<div class="head"><div style="min-width:0"><button class="kind mut" data-stdback>${esc(back)}</button><h2 class="title" style="margin-top:.4rem">Standardize audio &amp; subtitles</h2>
+        <div class="meta mut" style="margin-top:.4rem">${esc(st.name)}</div></div>${close}</div>
+      ${st.error ? `<div class="warn mline">${esc(st.error)}</div>` : !st.pk ? `<div class="facts mline"><div class="loading s"></div><span class="mut meta">Reading the file's tracks</span></div>`
+        : `<div class="group"><div class="mtracks" data-tracks></div></div>
+      <div class="sactions"><button class="play" data-stdgo ${pickedOK(st.pk) ? "" : "disabled"}>Standardize</button></div>`}`;
+    const tb = $("[data-tracks]", s);
+    if (tb) drawTracks(tb, st.pk, pk => { $("[data-stdgo]", s).disabled = !pickedOK(pk); });
+  }
+  async function openStd(id, name) {
+    const st = sheetStd = { id, name };
+    drawSheet();
+    const r = await api(`/api/manager/tracks/${encodeURIComponent(id)}`);
+    if (sheetStd !== st) return; // the sheet moved on meanwhile
+    if (r.error) st.error = r.error; else st.pk = newPicker(r.streams);
+    drawSheet();
+  }
+  async function submitStd(btn) {
+    const st = sheetStd; if (!st?.pk || !pickedOK(st.pk)) return;
+    btn.disabled = true;
+    const r = await api("/api/manager/standardize", { id: st.id, tracks: trackPlan(st.pk) });
+    if (r.error) { note(r.error, true); btn.disabled = false; return; }
+    closeSheet(); note("Queued standardization"); loadTitles();
+  }
   async function sheetClick(e) {
     if (e.target.closest("[data-close]")) { closeSheet(); return; }
+    if (e.target.closest("[data-stdback]")) { sheetStd = null; drawSheet(); return; }
+    const go = e.target.closest("[data-stdgo]");
+    if (go) { submitStd(go); return; }
     if (e.target.closest("[data-back]")) { sheetEp = ""; drawSheet(); return; }
     const epb = e.target.closest("[data-ep]");
     if (epb) { sheetEp = epb.dataset.ep; drawSheet(); return; }
@@ -596,6 +717,7 @@ const Manager = (() => {
       note(`Deleted, ${bytes(res.freed)} freed`); loadTitles();
     }
     if (a.dataset.a === "light") addLight(id);
+    if (a.dataset.a === "std") openStd(id, a.dataset.name);
   }
   const findFile = id => { for (const t of TITLES || []) { if (t.id === id) return t; const e = (t.episodes || []).find(x => x.id === id); if (e) return e; } return null; };
   async function addLight(id) {

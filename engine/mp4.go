@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -108,12 +109,59 @@ type probeStream struct {
 		Default int `json:"default"`
 		Forced  int `json:"forced"`
 		Pic     int `json:"attached_pic"`
+		Hearing int `json:"hearing_impaired"`
 	} `json:"disposition"`
+}
+
+// StreamInfo is one audio or subtitle track as a person picks it (Probe, Manager).
+type StreamInfo struct {
+	Index    int    `json:"index"`
+	Type     string `json:"type"` // "audio" | "subtitle"
+	Codec    string `json:"codec"`
+	Label    string `json:"label"`
+	Lang     string `json:"lang,omitempty"`
+	LangName string `json:"lang_name,omitempty"`
+	Title    string `json:"title,omitempty"`
+	Channels int    `json:"channels,omitempty"`
+	Default  bool   `json:"default,omitempty"`
+	Forced   bool   `json:"forced,omitempty"`
+	SDH      bool   `json:"sdh,omitempty"`
+	Picture  bool   `json:"picture,omitempty"`
+}
+
+var subLabels = map[string]string{"subrip": "SRT", "ass": "ASS", "ssa": "ASS", "webvtt": "WebVTT", "mov_text": "Text", "text": "Text",
+	"hdmv_pgs_subtitle": "PGS (picture)", "dvd_subtitle": "VobSub (picture)", "dvb_subtitle": "DVB (picture)"}
+
+// streamInfos lists a file's audio and subtitle tracks for a person to pick from.
+func streamInfos(streams []probeStream) []StreamInfo {
+	var out []StreamInfo
+	for _, s := range streams {
+		if s.Type != "audio" && s.Type != "subtitle" {
+			continue
+		}
+		t := strings.ToLower(s.Tags.Title)
+		si := StreamInfo{Index: s.Index, Type: s.Type, Codec: s.Codec, Lang: s.Tags.Language, LangName: langName(s.Tags.Language),
+			Title: s.Tags.Title, Default: s.Disp.Default == 1}
+		if s.Type == "audio" {
+			si.Label, si.Channels = audioLabel(s.Codec, s.Profile, s.Channels), s.Channels
+		} else {
+			si.Label = subLabels[s.Codec]
+			if si.Label == "" {
+				si.Label = strings.ToUpper(s.Codec)
+			}
+			si.Picture = pictureSub[s.Codec]
+			si.Forced = s.Disp.Forced == 1 || strings.Contains(t, "forced")
+			si.SDH = s.Disp.Hearing == 1 || strings.Contains(t, "sdh") || strings.Contains(t, "hearing") ||
+				slices.Contains(strings.FieldsFunc(t, func(r rune) bool { return r < 'a' || r > 'z' }), "cc")
+		}
+		out = append(out, si)
+	}
+	return out
 }
 
 func probeStreams(ctx context.Context, p string) ([]probeStream, error) {
 	out, err := exec.CommandContext(ctx, "ffprobe", "-v", "error", "-show_entries",
-		"stream=index,codec_type,codec_name,profile,channels:stream_tags=language,title,handler_name:stream_disposition=default,forced,attached_pic",
+		"stream=index,codec_type,codec_name,profile,channels:stream_tags=language,title,handler_name:stream_disposition=default,forced,attached_pic,hearing_impaired",
 		"-of", "json", p).Output()
 	if err != nil {
 		return nil, fmt.Errorf("can't read %s", filepath.Base(p))

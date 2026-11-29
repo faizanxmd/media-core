@@ -142,17 +142,24 @@ func probeMedia(path string) *MInfo {
 // probeMediaCtx also reads a download link: ffprobe fetches only the header
 // (a few MB) with range requests, so a link's details show before downloading.
 func probeMediaCtx(ctx context.Context, path string) *MInfo {
+	m, _ := probeMediaFullCtx(ctx, path)
+	return m
+}
+
+// probeMediaFullCtx is probeMediaCtx plus the file's audio and subtitle tracks,
+// from the same ffprobe call.
+func probeMediaFullCtx(ctx context.Context, path string) (*MInfo, []StreamInfo) {
 	pre := []string{"-v", "error"}
 	if strings.HasPrefix(path, "http://") || strings.HasPrefix(path, "https://") {
 		pre = append(pre, "-user_agent", UA, "-rw_timeout", "15000000")
 	}
 	out, err := exec.CommandContext(ctx, "ffprobe", append(pre, "-show_entries",
-		"format=bit_rate,duration,format_name:stream=codec_type,codec_name,profile,width,height,color_transfer,channels,avg_frame_rate,r_frame_rate,"+
+		"format=bit_rate,duration,format_name:stream=index,codec_type,codec_name,profile,width,height,color_transfer,channels,avg_frame_rate,r_frame_rate,"+
 			"bits_per_raw_sample,bits_per_sample,sample_rate:stream_tags=language,title:"+
-			"stream_side_data=side_data_type,dv_profile,dv_bl_signal_compatibility_id:stream_disposition=default,forced,attached_pic",
+			"stream_side_data=side_data_type,dv_profile,dv_bl_signal_compatibility_id:stream_disposition=default,forced,attached_pic,hearing_impaired",
 		"-show_chapters", "-of", "json", path)...).Output()
 	if err != nil {
-		return nil
+		return nil, nil
 	}
 	var r struct {
 		Chapters []struct {
@@ -166,6 +173,7 @@ func probeMediaCtx(ctx context.Context, path string) *MInfo {
 			Name     string `json:"format_name"`
 		}
 		Streams []struct {
+			Index    int    `json:"index"`
 			Type     string `json:"codec_type"`
 			Codec    string `json:"codec_name"`
 			Profile  string
@@ -188,11 +196,19 @@ func probeMediaCtx(ctx context.Context, path string) *MInfo {
 			Disp struct {
 				Default, Forced int
 				Pic             int `json:"attached_pic"`
+				Hearing         int `json:"hearing_impaired"`
 			} `json:"disposition"`
 		}
 	}
 	if json.Unmarshal(out, &r) != nil {
-		return nil
+		return nil, nil
+	}
+	ps := make([]probeStream, len(r.Streams))
+	for i, s := range r.Streams {
+		p := &ps[i]
+		p.Index, p.Type, p.Codec, p.Profile, p.Channels = s.Index, s.Type, s.Codec, s.Profile, s.Channels
+		p.Tags.Language, p.Tags.Title = s.Tags.Language, s.Tags.Title
+		p.Disp.Default, p.Disp.Forced, p.Disp.Pic, p.Disp.Hearing = s.Disp.Default, s.Disp.Forced, s.Disp.Pic, s.Disp.Hearing
 	}
 	m := &MInfo{Container: containerName(r.Format.Name, path)}
 	var br float64
@@ -321,7 +337,7 @@ func probeMediaCtx(ctx context.Context, path string) *MInfo {
 			m.Rate, _ = strconv.Atoi(a.Rate)
 		}
 	}
-	return m
+	return m, streamInfos(ps)
 }
 
 // containerName turns ffprobe's "matroska,webm" / "mov,mp4,m4a,..." into the

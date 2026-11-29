@@ -46,6 +46,18 @@ type Plan struct {
 	Light bool   `json:"light,omitempty"`
 	Into  string `json:"into,omitempty"`
 	Path  string `json:"path,omitempty"`
+	// Tracks: which audio and subtitle tracks to keep (nil: all of them).
+	Tracks *TrackPlan `json:"tracks,omitempty"`
+	// Standardize: the job standardizes files already in the library (Files),
+	// with nothing to download or place.
+	Standardize bool `json:"standardize,omitempty"`
+}
+
+// TrackPlan is a hand-made choice of tracks to keep when a file is standardized.
+type TrackPlan struct {
+	Manual bool  `json:"manual,omitempty"` // true: Audio and Subs are exact ffprobe stream indices to keep
+	Audio  []int `json:"audio,omitempty"`
+	Subs   []int `json:"subs,omitempty"`
 }
 
 var (
@@ -148,6 +160,14 @@ func planPaths(p Plan) (dir, file, final string, err error) {
 			return base
 		}
 		return base + "." + cleanExt
+	}
+	if p.Standardize { // the library file itself, whatever it's called
+		relInto := filepath.Clean("/" + p.Into)[1:]
+		if relInto == "" {
+			return "", "", "", errors.New("standardize needs a library file")
+		}
+		into := filepath.Join(Media, relInto)
+		return filepath.Dir(into), filepath.Base(into), into, nil
 	}
 	if p.Light {
 		relInto := filepath.Clean("/" + p.Into)[1:]

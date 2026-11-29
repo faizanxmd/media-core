@@ -129,6 +129,9 @@ func (e *Engine) post(ctx context.Context, id string) error {
 	if !ok {
 		return nil
 	}
+	if j.Plan.Standardize {
+		return e.postStandardize(ctx, c, j)
+	}
 	dlDir, fn, final, err := jobPaths(j.Plan, j.ID)
 	if err != nil {
 		return err
@@ -216,6 +219,24 @@ func (e *Engine) post(ctx context.Context, id string) error {
 			return err
 		}
 	}
+	if j.Plan.Kind != "music" {
+		// Standardizing is a bonus: the download is already in the library, so a
+		// file it can't do stays as it came.
+		for i, v := range videos {
+			v2, err := standardizeFile(ctx, c, v, j.Plan.Tracks)
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if err != nil {
+				c.log("Kept " + filepath.Base(v) + " as it came: " + err.Error())
+				continue
+			}
+			if v2 != v {
+				videos[i] = v2
+				c.set(true, func(j *Job) { j.Files = append([]string(nil), videos...) })
+			}
+		}
+	}
 
 	if e.onLibrary != nil {
 		e.onLibrary()
@@ -229,6 +250,37 @@ func (e *Engine) post(ctx context.Context, id string) error {
 	c.set(true, func(j *Job) {
 		j.State, j.Phase, j.Progress, j.Finished = Done, "", 100, now()
 		logLine(j, "Done: in the library under "+rel(where))
+	})
+	return nil
+}
+
+// postStandardize runs a job that standardizes files already in the library.
+func (e *Engine) postStandardize(ctx context.Context, c jobCtx, j Job) error {
+	videos := append([]string(nil), j.Files...)
+	if len(videos) == 0 {
+		return errors.New("no files to standardize")
+	}
+	for i, v := range videos {
+		v2, err := standardizeFile(ctx, c, v, j.Plan.Tracks)
+		if err != nil {
+			return err
+		}
+		if v2 != v {
+			videos[i] = v2
+			c.set(true, func(j *Job) {
+				j.Files = append([]string(nil), videos...)
+				if i == 0 {
+					j.Plan.Into, j.Filename = rel(v2), filepath.Base(v2)
+				}
+			})
+		}
+	}
+	if e.onLibrary != nil {
+		e.onLibrary()
+	}
+	c.set(true, func(j *Job) {
+		j.State, j.Phase, j.Progress, j.Finished = Done, "", 100, now()
+		logLine(j, "Done: standardized "+rel(videos[0]))
 	})
 	return nil
 }

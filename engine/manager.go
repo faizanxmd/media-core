@@ -4,9 +4,11 @@ import (
 	"bufio"
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -28,6 +30,8 @@ type mFile struct {
 	On      map[string]OnDevice `json:"on"`      // this browser ("here"), the TV and the phone: plays or not, and why
 	Heavy   bool                `json:"heavy"`
 	Busy    bool                `json:"busy,omitempty"` // a job is working on it
+	// NeedsStd: no AAC track, so phones and browsers lack one that plays (standardize adds it).
+	NeedsStd bool `json:"needs_std,omitempty"`
 }
 
 type mTitle struct {
@@ -94,8 +98,14 @@ func fileOf(it *Item, busy map[string]bool, c Caps) mFile {
 	if it.Light != nil {
 		f.Size += it.Light.Size
 	}
-	f.Busy = busy[it.file] || (filepath.Dir(it.file) != filepath.Join(Media, "Movies") && busy[filepath.Dir(it.file)])
+	f.Busy = itemBusy(it, busy)
+	f.NeedsStd = it.Info != nil && len(it.Info.ACodecs) > 0 && !slices.Contains(it.Info.ACodecs, "aac")
 	return f
+}
+
+// itemBusy: a job is working on this film or episode, or on its folder.
+func itemBusy(it *Item, busy map[string]bool) bool {
+	return busy[it.file] || (filepath.Dir(it.file) != filepath.Join(Media, "Movies") && busy[filepath.Dir(it.file)])
 }
 
 func (s *Server) titles(c Caps) []mTitle {
@@ -148,15 +158,19 @@ func lightPlan(kind, title string, into string, lp Probe) Plan {
 }
 
 func lightPlanFor(it *Item, lp Probe) Plan {
+	p := itemPlan(it)
+	p.Light, p.Into, p.Ext = true, rel(it.file), lp.Plan.Ext
+	return p
+}
+
+// itemPlan names a library film or episode the way a download of it would be.
+func itemPlan(it *Item) Plan {
 	if it.Type == "episode" {
 		title := it.Show
 		if title == "" {
 			title = it.Title
 		}
-		p := lightPlan("tv", title, rel(it.file), lp)
-		p.Season = Flex(itoa(it.Season))
-		p.Episode = Flex(itoa(it.Episode))
-		return p
+		return Plan{Kind: "tv", Title: title, Season: Flex(itoa(it.Season)), Episode: Flex(itoa(it.Episode))}
 	}
 	title, year := it.Title, it.Year
 	if it.Meta != nil {
@@ -167,7 +181,7 @@ func lightPlanFor(it *Item, lp Probe) Plan {
 			year = it.Meta.Year
 		}
 	}
-	p := lightPlan("movie", title, rel(it.file), lp)
+	p := Plan{Kind: "movie", Title: title}
 	if year > 0 {
 		p.Year = Flex(itoa(year))
 	}
@@ -315,8 +329,7 @@ func (s *Server) mountManager(mux *http.ServeMux) {
 			errJSON(w, 400, "not a film or an episode")
 			return
 		}
-		busy := s.busyFiles()
-		if busy[it.file] || (filepath.Dir(it.file) != filepath.Join(Media, "Movies") && busy[filepath.Dir(it.file)]) {
+		if itemBusy(it, s.busyFiles()) {
 			errJSON(w, 400, "a job is still working on this")
 			return
 		}
@@ -329,6 +342,77 @@ func (s *Server) mountManager(mux *http.ServeMux) {
 			errJSON(w, 400, err.Error())
 			return
 		}
+		writeJSON(w, 200, j)
+	})
+	// a film's or episode's audio and subtitle tracks, and what standardizing would do
+	mux.HandleFunc("GET /api/manager/tracks/{id}", func(w http.ResponseWriter, r *http.Request) {
+		it := s.p.c.Get(r.PathValue("id"))
+		if it == nil {
+			errJSON(w, 404, "no such title")
+			return
+		}
+		if it.file == "" {
+			errJSON(w, 400, "not a film or an episode")
+			return
+		}
+		streams, err := probeStreamsKept(r.Context(), it.file)
+		if err != nil {
+			errJSON(w, 400, err.Error())
+			return
+		}
+		sp, _ := planStandardize(streams, containerName("", it.file), nil)
+		subs := it.Subs
+		if subs == nil {
+			subs = []XSub{}
+		}
+		infos := streamInfos(streams)
+		if infos == nil {
+			infos = []StreamInfo{}
+		}
+		writeJSON(w, 200, map[string]any{"id": it.ID, "streams": infos, "sidecars": subs,
+			"needs_standardize": sp.Needed, "summary": stdPlanSummary(sp)})
+	})
+	// standardize a title already in the library (all tracks kept unless tracks says otherwise)
+	mux.HandleFunc("POST /api/manager/standardize", func(w http.ResponseWriter, r *http.Request) {
+		var b struct {
+			ID     string
+			Tracks *TrackPlan
+		}
+		if !readJSON(w, r, &b) {
+			return
+		}
+		it := s.p.c.Get(b.ID)
+		if it == nil || it.file == "" || !exists(it.file) {
+			errJSON(w, 400, "not a film or an episode")
+			return
+		}
+		if itemBusy(it, s.busyFiles()) {
+			errJSON(w, 400, "a job is still working on this")
+			return
+		}
+		streams, err := probeStreamsKept(r.Context(), it.file)
+		if err != nil {
+			errJSON(w, 400, err.Error())
+			return
+		}
+		sp, err := planStandardize(streams, containerName("", it.file), b.Tracks)
+		if err != nil {
+			errJSON(w, 400, err.Error())
+			return
+		}
+		if sp.Needed {
+			src := size(it.file)
+			if need := src + min(max(src/10, 50<<20), 1<<30); stdFree(filepath.Dir(it.file)) < need {
+				errJSON(w, 400, fmt.Sprintf("not enough free space to standardize this (needs %.1f GB)", float64(need)/1e9))
+				return
+			}
+		}
+		j, err := s.e.StandardizeJob(it, b.Tracks)
+		if err != nil {
+			errJSON(w, 400, err.Error())
+			return
+		}
+		j.Dest = preview(j.Plan).Dest
 		writeJSON(w, 200, j)
 	})
 	mux.HandleFunc("POST /api/manager/light/delete", func(w http.ResponseWriter, r *http.Request) {
@@ -373,9 +457,9 @@ func lightFits(film, light *MInfo) error {
 
 var probeTimeout = 20 * time.Second
 
-// linkMedia reads a link's picture and sound details without downloading it.
-func linkMedia(ctx context.Context, u string) *MInfo {
+// linkMediaFull reads a link's picture and sound details and its tracks without downloading it.
+func linkMediaFull(ctx context.Context, u string) (*MInfo, []StreamInfo) {
 	ctx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
-	return probeMediaCtx(ctx, u)
+	return probeMediaFullCtx(ctx, u)
 }

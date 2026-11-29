@@ -5,6 +5,7 @@ What changed for people using Media Core, newest first. The format follows [Keep
 ## [Unreleased]
 ### Added
 
+- Server: every new download is standardized once it lands, with the picture never re-encoded. All sound tracks stay as they came, and a Stereo AAC copy is added for languages that have none, so phones and browsers always have a track that plays. Text subtitles, inside the file or beside it, become clean UTF-8 SRT (old encodings, colour tags and ASS codes fixed); Blu-ray picture subtitles are kept. Browsers start on the AAC copy when they can't take the main track as it is. In Manager you can choose which sound and subtitle tracks to keep before a download (all are kept unless you untick some), and "Standardize audio & subtitles" on a film or episode does the same for titles already in the library.
 - TV app: Core Player, Media Core's own video player, under Settings › Player (ExoPlayer stays the default for now). It reads MKV and MP4 files itself (Light copies included) on the TV's hardware decoders, with Dolby Vision, sound passed through to the TV, and text and Blu-ray subtitles; anything it can't play goes to ExoPlayer at the same spot.
 
 ### Changed

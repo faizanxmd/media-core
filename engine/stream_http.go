@@ -92,7 +92,7 @@ func (s *liveStream) masterPlaylist(m *MInfo, c Caps) string {
 	var b strings.Builder
 	b.WriteString("#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-INDEPENDENT-SEGMENTS\n")
 	codecs := []string{videoCodecName(m, s.vcodec)}
-	first := mainAudio(s.audio)
+	first := mainAudioFor(s.audio, c)
 	names := map[string]int{}
 	for i, a := range s.audio {
 		mode, codec := "t", "aac"
@@ -161,6 +161,23 @@ func mainAudio(audio []probeStream) int {
 		}
 	}
 	return best
+}
+
+// mainAudioFor: mainAudio, unless this browser can't take it as it is and
+// another track in its language (the Stereo AAC copy) it can.
+func mainAudioFor(audio []probeStream, c Caps) int {
+	i := mainAudio(audio)
+	copyable := func(a probeStream) bool { return c.has(a.Codec) && streamAudio[a.Codec] }
+	if len(audio) == 0 || copyable(audio[i]) {
+		return i
+	}
+	l := normLang(audio[i].Tags.Language)
+	for j, a := range audio {
+		if j != i && copyable(a) && !isCommentary(a.Tags.Title) && normLang(a.Tags.Language) == l {
+			return j
+		}
+	}
+	return i
 }
 
 // trackName: a sound track's name in the stream: its language, or its title when it has none.

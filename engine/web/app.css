@@ -301,6 +301,15 @@ input[type=search]::-webkit-search-cancel-button { display: none; }
 .mopt:hover, .mopt:focus-visible { background: none; color: var(--ink); text-decoration: underline; text-underline-offset: .3rem; }
 .mopt .tick { margin-right: .4rem; }
 .optd { padding-left: 3.2rem; margin-top: -.2rem; max-width: 72rem; }
+/* choosing tracks: a caption per kind, then one tick row per track, its codec and tags on the right */
+.mtrhead { display: flex; align-items: center; flex-wrap: wrap; }
+.mtracks { max-width: 72rem; }
+.mtcap { display: flex; align-items: center; justify-content: space-between; margin-top: 1.2rem; min-height: 2.4rem; }
+.mtall { display: flex; gap: 1.6rem; }
+.mtall .kind { height: auto; }
+.mtall .kind:hover, .mtall .kind:focus-visible { color: var(--ink); }
+.mtrack { width: 100%; }
+.mtrack .detail { flex: 0 1 auto; min-width: 0; }
 .mlink { display: block; width: 100%; height: 4rem; margin-top: 1.2rem; padding: 0 1.2rem; background: var(--overlay); border-radius: var(--r); font-weight: 450; }
 .mlink:focus { box-shadow: inset 0 0 0 var(--line) var(--ink); }
 .msec { display: flex; justify-content: space-between; align-items: flex-end; margin-top: 3.2rem; padding-bottom: .4rem; }

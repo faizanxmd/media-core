@@ -96,6 +96,9 @@ func directManifest(it *Item, c Caps, want ...string) *webManifest {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
+	if p.How == "direct" && !c.known { // an older page: only the first track, if a browser plays it
+		c = parseCaps("aac,mp3,opus,flac")
+	}
 	if streams, err := probeStreamsKept(ctx, file); err == nil {
 		var codecs []string
 		var tracks []probeStream
@@ -112,12 +115,9 @@ func directManifest(it *Item, c Caps, want ...string) *webManifest {
 			}
 		}
 		if len(tracks) > 0 {
-			m.Audio[mainAudio(tracks)].Main = true
+			m.Audio[mainAudioFor(tracks, c)].Main = true
 		}
 		if p.How == "direct" {
-			if !c.known { // an older page: only the first track, if a browser plays it
-				c = parseCaps("aac,mp3,opus,flac")
-			}
 			for _, i := range c.playableAudio(codecs, "") {
 				m.Audio[i].Plays = true
 			}
@@ -166,9 +166,10 @@ func supSidecars(video string) []string {
 
 var reSrtTime = regexp.MustCompile(`(\d{2}:\d{2}:\d{2}),(\d{3})`)
 
-// srtToVTT: browsers read WebVTT; an .srt only differs in its header and commas.
+// srtToVTT: browsers read WebVTT; an .srt only differs in its header and commas
+// (and may come in any old text encoding).
 func srtToVTT(b []byte) []byte {
-	s := strings.ReplaceAll(strings.TrimPrefix(string(b), "\ufeff"), "\r", "")
+	s := strings.ReplaceAll(decodeSubBytes(b), "\r", "")
 	if strings.HasPrefix(s, "WEBVTT") {
 		return []byte(s)
 	}

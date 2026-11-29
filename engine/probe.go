@@ -36,11 +36,12 @@ type Probe struct {
 	// The file's picture and sound, read from the link before downloading
 	// (nil for archives and links ffprobe can't read: shown after the download).
 	Media   *MInfo              `json:"media,omitempty"`
-	Browser bool                `json:"browser"`        // plays in the browser that asked
-	Play    string              `json:"play,omitempty"` // how: direct | repack | none (play.go)
-	On      map[string]OnDevice `json:"on,omitempty"`   // where it will play once downloaded
-	Heavy   bool                `json:"heavy"`          // 4K or HDR: worth a Light copy
-	PGS     bool                `json:"pgs"`            // picture subtitles, which an MP4 can only keep beside the file
+	Browser bool                `json:"browser"`           // plays in the browser that asked
+	Play    string              `json:"play,omitempty"`    // how: direct | repack | none (play.go)
+	On      map[string]OnDevice `json:"on,omitempty"`      // where it will play once downloaded
+	Heavy   bool                `json:"heavy"`             // 4K or HDR: worth a Light copy
+	PGS     bool                `json:"pgs"`               // picture subtitles, which an MP4 can only keep beside the file
+	Streams []StreamInfo        `json:"streams,omitempty"` // audio and subtitle tracks, for picking which to keep
 }
 
 var (
@@ -265,8 +266,8 @@ func (e *Engine) Probe(ctx context.Context, raw string) Probe {
 		}
 	}
 	if !p.Archive && VideoExt[p.Ext] {
-		if m := linkMedia(ctx, u); m != nil && m.VCodec != "" {
-			r.Media, r.Browser, r.Heavy, r.PGS = m, playsInBrowser(m), heavy(m), m.PGS
+		if m, streams := linkMediaFull(ctx, u); m != nil && m.VCodec != "" {
+			r.Media, r.Browser, r.Heavy, r.PGS, r.Streams = m, playsInBrowser(m), heavy(m), m.PGS, streams
 		}
 		// The MP4 step is no longer the default: browsers get what they can't open as a
 		// stream made while it plays (stream.go), and the file stays as it came.

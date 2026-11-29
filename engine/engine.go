@@ -344,6 +344,9 @@ func (e *Engine) NewJob(p Probe, plan Plan) (Job, error) {
 	if p.URL == "" {
 		return Job{}, errors.New("missing link")
 	}
+	if plan.Standardize {
+		return Job{}, errors.New("a download can't be a standardize job")
+	}
 	// aria2 runs with continue=true: a download aimed at a file that's already
 	// there would be appended to it. Refuse instead of touching the library.
 	if dir, fn, _, err := planPaths(plan); err == nil && fn != "" {
@@ -386,6 +389,28 @@ func (e *Engine) NewJob(p Probe, plan Plan) (Job, error) {
 	e.mu.Unlock()
 
 	e.Kick()
+	cp, _ := e.store.Get(j.ID)
+	return cp, nil
+}
+
+// StandardizeJob queues standardizing a film or episode already in the
+// library: nothing to download or place, so it starts at processing.
+func (e *Engine) StandardizeJob(it *Item, tp *TrackPlan) (Job, error) {
+	if it == nil || it.file == "" || !exists(it.file) {
+		return Job{}, errors.New("not a film or an episode")
+	}
+	plan := itemPlan(it)
+	plan.Ext, plan.Into, plan.Standardize, plan.Tracks = ext(it.file), rel(it.file), true, tp
+	if pv := preview(plan); pv.Error != "" {
+		return Job{}, errors.New("bad plan: " + pv.Error)
+	}
+	sz := size(it.file)
+	j := &Job{ID: newID(), Created: now(), State: Processing, Filename: filepath.Base(it.file), Size: &sz, TotalBytes: sz,
+		Connections: 1, Plan: plan, Log: []string{}, Files: []string{it.file}, Downloaded: true, Placed: true}
+	logLine(j, "Standardizing audio & subtitles")
+	e.store.Add(j)
+	e.startPost(j.ID)
+	e.store.Notify()
 	cp, _ := e.store.Get(j.ID)
 	return cp, nil
 }
@@ -474,6 +499,12 @@ func (e *Engine) Action(id, action, newURL string, del bool) (Job, error) {
 		}
 		if cur, ok := e.store.Get(id); ok {
 			j = cur
+		}
+		if j.Plan.Standardize { // nothing to download: only the library file
+			if len(j.Files) == 0 || !exists(j.Files[0]) {
+				return j, errors.New("file is no longer in the library")
+			}
+			fresh = nil
 		}
 		if p := fresh; p != nil {
 			j, _ = e.store.Update(id, true, func(j *Job) {
