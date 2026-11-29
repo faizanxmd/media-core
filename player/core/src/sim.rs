@@ -2,8 +2,13 @@
 //!
 //! The decoder takes time per frame, holds a few frames to reorder B-frames, and rejects
 //! anything a real one would (input after a flush that doesn't start with a keyframe). The
-//! audio output plays in real time and reports its position late, like real hardware. Every
-//! frame shown is recorded with its release time, so tests can measure sync and pacing.
+//! audio output plays in real time and reports its position the way an Android TV does: from
+//! its last timestamp, which stops short of the end when the sound runs out. Every frame shown
+//! is recorded with its release time, so tests can measure sync and pacing.
+//!
+//! It is meant to be harder to please than real hardware: writes are taken in part, decoders
+//! can fail in every call (and stay failed, as a MediaCodec does), there may be only one
+//! decoder of a kind, and outputs can die, die again, or panic the thread that writes to them.
 
 use crate::codec::audio::encoding;
 use crate::codec::DecoderConfig;
@@ -11,6 +16,7 @@ use crate::error::{Error, Result};
 use crate::platform::*;
 use crate::time::Us;
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -27,19 +33,41 @@ pub struct SimConfig {
     /// The video decoder freezes (takes input, never outputs) after these flushes, counting
     /// from 1, like a MediaTek decoder after some 4K seeks.
     pub freeze_after_flush: Vec<u32>,
+    /// The first `n` video decoders made freeze after giving `k` pictures: `(k, n)`.
+    pub freeze_after_frames: Option<(u64, u32)>,
     /// The output turns compressed sound down when opened (a soundbar switched off).
     pub refuse_passthrough: bool,
     /// For 300 ms after a pause, reports repeat the last one from before it, as some TVs do.
     pub stale_report_after_pause: bool,
     /// The video decoder fails (an error from dequeue) as the Nth picture comes out, counting
-    /// pictures from every decoder made: a codec error mid-film.
+    /// pictures from every decoder made: a codec error mid-film. A failed decoder fails every
+    /// call after, as a MediaCodec in its error state does.
     pub video_errors: Vec<u64>,
+    /// The video decoder's Nth flush (counting every decoder's) fails, and the decoder with it.
+    pub video_flush_errors: Vec<u32>,
+    /// The audio decoder fails as its Nth piece of PCM comes out (counting every decoder's).
+    pub audio_errors: Vec<u64>,
+    /// The audio decoder's Nth flush (counting every decoder's) fails, and the decoder with it.
+    pub audio_flush_errors: Vec<u32>,
     /// The audio output dies at the Nth write, counting writes to every output made, and
     /// refuses every write after (Android's dead AudioTrack: HDMI replugged, audio server
     /// restarted).
     pub audio_deaths: Vec<u64>,
+    /// After an output dies, the next this many outputs opened are dead from their first write
+    /// (the HDMI link is still coming back).
+    pub dead_after_death: u32,
+    /// The thread writing the Nth write (counting every output's) panics.
+    pub audio_panics: Vec<u64>,
     /// Every Nth picture takes this much longer to decode (a busy TV).
     pub hiccups: Option<(u64, Duration)>,
+    /// Reports of what was heard never pass what was written minus this: at the end of the
+    /// sound, the last timestamp stops short, as on Android TVs.
+    pub report_holdback: Duration,
+    /// The most PCM a write takes at once (AudioTrack takes what fits).
+    pub max_write: usize,
+    /// How many video and audio decoders may exist at once (TVs often allow one).
+    pub max_video_decoders: usize,
+    pub max_audio_decoders: usize,
 }
 
 impl Default for SimConfig {
@@ -51,11 +79,21 @@ impl Default for SimConfig {
             audio_report_delay: Duration::from_millis(0),
             reorder: 3,
             freeze_after_flush: Vec::new(),
+            freeze_after_frames: None,
             refuse_passthrough: false,
             stale_report_after_pause: false,
             video_errors: Vec::new(),
+            video_flush_errors: Vec::new(),
+            audio_errors: Vec::new(),
+            audio_flush_errors: Vec::new(),
             audio_deaths: Vec::new(),
+            dead_after_death: 0,
+            audio_panics: Vec::new(),
             hiccups: None,
+            report_holdback: Duration::ZERO,
+            max_write: 4096,
+            max_video_decoders: 1,
+            max_audio_decoders: 1,
         }
     }
 }
@@ -70,19 +108,34 @@ pub struct World {
     pub heard: Vec<(i64, Us)>,
     pub errors: Vec<String>,
     pub decoder_flushes: u32,
+    pub audio_flushes: u32,
     pub video_decoders: u32,
+    pub audio_decoders: u32,
     pub audio_outputs: u32,
-    /// Pictures out of every video decoder, and writes to every audio output.
+    /// The encoding of every output opened, and how many were refused (compressed sound the
+    /// TV turned down).
+    pub outputs: Vec<i32>,
+    pub refused_outputs: u32,
+    /// Pictures out of every video decoder, PCM out of every audio decoder, and writes to
+    /// every audio output.
     pub frames_out: u64,
+    pub pcm_out: u64,
     pub writes: u64,
     /// Decoder errors and output deaths that happened.
     pub video_failures: u32,
+    pub audio_failures: u32,
     pub audio_deaths: u32,
+    /// Decoders refused because the device's limit was reached.
+    pub refused_decoders: u32,
+    /// Outputs still to be opened dead (`dead_after_death`).
+    dead_owed: u32,
 }
 
 pub struct SimPlatform {
     pub cfg: SimConfig,
     pub world: Arc<Mutex<World>>,
+    live_video: Arc<AtomicUsize>,
+    live_audio: Arc<AtomicUsize>,
 }
 
 impl SimPlatform {
@@ -90,7 +143,28 @@ impl SimPlatform {
         SimPlatform {
             cfg,
             world: Arc::new(Mutex::new(World::default())),
+            live_video: Arc::default(),
+            live_audio: Arc::default(),
         }
+    }
+}
+
+/// Counts a decoder as alive until it is dropped.
+struct Live(Arc<AtomicUsize>);
+
+impl Live {
+    fn take(n: &Arc<AtomicUsize>, max: usize) -> Option<Live> {
+        if n.fetch_add(1, Ordering::AcqRel) >= max {
+            n.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+        Some(Live(n.clone()))
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -99,11 +173,21 @@ impl Platform for SimPlatform {
         cfg.mime != "video/dolby-vision" || self.cfg.dolby_vision
     }
     fn video_decoder(&self, cfg: &DecoderConfig) -> Option<Box<dyn VideoDecoder>> {
-        self.world.lock().unwrap().video_decoders += 1;
+        let mut w = self.world.lock().unwrap();
+        let Some(live) = Live::take(&self.live_video, self.cfg.max_video_decoders) else {
+            w.refused_decoders += 1;
+            return None;
+        };
+        w.video_decoders += 1;
+        let freeze_at = match self.cfg.freeze_after_frames {
+            Some((k, n)) if w.video_decoders <= n => Some(k),
+            _ => None,
+        };
         Some(Box::new(SimVideo {
             name: format!("sim.{}", cfg.mime),
             cfg: self.cfg.clone(),
             world: self.world.clone(),
+            _live: live,
             inputs: VecDeque::new(),
             busy_until: 0,
             decoded: BTreeMap::new(),
@@ -117,9 +201,17 @@ impl Platform for SimPlatform {
             frozen: false,
             failed: false,
             decoded_n: 0,
+            given: 0,
+            freeze_at,
         }))
     }
     fn audio_decoder(&self, cfg: &DecoderConfig) -> Option<Box<dyn AudioDecoder>> {
+        let mut w = self.world.lock().unwrap();
+        let Some(live) = Live::take(&self.live_audio, self.cfg.max_audio_decoders) else {
+            w.refused_decoders += 1;
+            return None;
+        };
+        w.audio_decoders += 1;
         let frame = match cfg.mime {
             "audio/mp4a-latm" => Us(21_333),
             "audio/vnd.dts" | "audio/vnd.dts.hd" => Us(10_667),
@@ -127,7 +219,11 @@ impl Platform for SimPlatform {
         };
         Some(Box::new(SimAudioDecoder {
             frame,
+            cfg: self.cfg.clone(),
+            world: self.world.clone(),
+            _live: live,
             out: VecDeque::new(),
+            failed: false,
         }))
     }
     fn passthrough(&self, encoding: i32, _rate: u32, _ch: u16) -> bool {
@@ -135,12 +231,19 @@ impl Platform for SimPlatform {
     }
     fn audio_output(&self, format: &AudioFormat) -> Result<Box<dyn AudioOutput>> {
         let pcm = [encoding::PCM_16, encoding::PCM_FLOAT].contains(&format.encoding);
+        let mut w = self.world.lock().unwrap();
         if self.cfg.refuse_passthrough && !pcm {
+            w.refused_outputs += 1;
             return Err(Error::platform("the output refused compressed sound"));
         }
-        self.world.lock().unwrap().audio_outputs += 1;
+        w.audio_outputs += 1;
+        w.outputs.push(format.encoding);
+        let dead = w.dead_owed > 0;
+        if dead {
+            w.dead_owed -= 1;
+        }
         Ok(Box::new(SimAudioOut {
-            format: *format,
+            pcm,
             cfg: self.cfg.clone(),
             world: self.world.clone(),
             written: Us::ZERO,
@@ -150,7 +253,7 @@ impl Platform for SimPlatform {
             last_report: None,
             paused: false,
             repeat_until: 0,
-            dead: false,
+            dead,
         }))
     }
 }
@@ -159,6 +262,7 @@ struct SimVideo {
     name: String,
     cfg: SimConfig,
     world: Arc<Mutex<World>>,
+    _live: Live,
     inputs: VecDeque<Us>,
     busy_until: i64,
     /// Decoded, waiting in the reorder window (pts → ready time).
@@ -176,6 +280,9 @@ struct SimVideo {
     failed: bool,
     /// Pictures decoded, for the hiccups.
     decoded_n: u64,
+    /// Pictures handed out, and after how many this decoder freezes for good.
+    given: u64,
+    freeze_at: Option<u64>,
 }
 
 const SIM_INPUT_SLOTS: usize = 6;
@@ -203,6 +310,13 @@ impl SimVideo {
             self.decoded.insert(pts, ());
         }
     }
+
+    fn check(&self) -> Result<()> {
+        if self.failed {
+            return Err(Error::platform("sim: the video decoder failed"));
+        }
+        Ok(())
+    }
 }
 
 impl VideoDecoder for SimVideo {
@@ -210,15 +324,16 @@ impl VideoDecoder for SimVideo {
         self.name.clone()
     }
     fn queue(&mut self, _data: &[u8], pts: Us, key: bool) -> Result<bool> {
+        self.check()?;
+        if self.inputs.len() >= SIM_INPUT_SLOTS {
+            return Ok(false);
+        }
         if self.need_key && !key {
             return Err(Error::platform(
                 "sim: first input after flush is not a keyframe",
             ));
         }
         self.need_key = false;
-        if self.inputs.len() >= SIM_INPUT_SLOTS {
-            return Ok(false);
-        }
         if self.inputs.is_empty() {
             self.busy_until = self.busy_until.max(mono_ns());
         }
@@ -226,13 +341,12 @@ impl VideoDecoder for SimVideo {
         Ok(true)
     }
     fn queue_end(&mut self) -> Result<bool> {
+        self.check()?;
         self.end_in = true;
         Ok(true)
     }
     fn dequeue(&mut self, wait: Duration) -> Result<Option<VideoOut>> {
-        if self.failed {
-            return Err(Error::platform("sim: the decoder failed"));
-        }
+        self.check()?;
         let deadline = mono_ns() + wait.as_nanos() as i64;
         loop {
             let now = mono_ns();
@@ -258,6 +372,10 @@ impl VideoDecoder for SimVideo {
                     return Err(Error::platform("sim: codec error"));
                 }
                 drop(w);
+                self.given += 1;
+                if self.freeze_at == Some(self.given) {
+                    self.frozen = true;
+                }
                 let index = self.next_index;
                 self.next_index += 1;
                 self.out.insert(index, pts);
@@ -276,6 +394,7 @@ impl VideoDecoder for SimVideo {
         }
     }
     fn release(&mut self, index: usize, at_ns: Option<i64>) -> Result<()> {
+        self.check()?;
         let pts = self
             .out
             .remove(&index)
@@ -290,6 +409,15 @@ impl VideoDecoder for SimVideo {
         Ok(())
     }
     fn flush(&mut self) -> Result<()> {
+        self.check()?;
+        let mut w = self.world.lock().unwrap();
+        w.decoder_flushes += 1;
+        if self.cfg.video_flush_errors.contains(&w.decoder_flushes) {
+            w.video_failures += 1;
+            self.failed = true;
+            return Err(Error::platform("sim: flush failed"));
+        }
+        drop(w);
         self.inputs.clear();
         self.decoded.clear();
         self.out.clear();
@@ -297,15 +425,28 @@ impl VideoDecoder for SimVideo {
         self.end_in = false;
         self.end_out = false;
         self.flushes += 1;
-        self.frozen = self.cfg.freeze_after_flush.contains(&self.flushes);
-        self.world.lock().unwrap().decoder_flushes += 1;
+        self.frozen = self.cfg.freeze_after_flush.contains(&self.flushes)
+            || self.freeze_at.is_some_and(|k| self.given >= k);
         Ok(())
     }
 }
 
 struct SimAudioDecoder {
     frame: Us,
+    cfg: SimConfig,
+    world: Arc<Mutex<World>>,
+    _live: Live,
     out: VecDeque<Pcm>,
+    failed: bool,
+}
+
+impl SimAudioDecoder {
+    fn check(&self) -> Result<()> {
+        if self.failed {
+            return Err(Error::platform("sim: the audio decoder failed"));
+        }
+        Ok(())
+    }
 }
 
 impl AudioDecoder for SimAudioDecoder {
@@ -313,6 +454,7 @@ impl AudioDecoder for SimAudioDecoder {
         "sim.audio".into()
     }
     fn queue(&mut self, _data: &[u8], pts: Us) -> Result<bool> {
+        self.check()?;
         if self.out.len() >= 4 {
             return Ok(false);
         }
@@ -324,6 +466,17 @@ impl AudioDecoder for SimAudioDecoder {
         Ok(true)
     }
     fn dequeue(&mut self, _wait: Duration) -> Result<Option<Pcm>> {
+        self.check()?;
+        if self.out.is_empty() {
+            return Ok(None);
+        }
+        let mut w = self.world.lock().unwrap();
+        w.pcm_out += 1;
+        if self.cfg.audio_errors.contains(&w.pcm_out) {
+            w.audio_failures += 1;
+            self.failed = true;
+            return Err(Error::platform("sim: audio codec error"));
+        }
         Ok(self.out.pop_front())
     }
     fn format(&self) -> Option<AudioFormat> {
@@ -334,6 +487,14 @@ impl AudioDecoder for SimAudioDecoder {
         })
     }
     fn flush(&mut self) -> Result<()> {
+        self.check()?;
+        let mut w = self.world.lock().unwrap();
+        w.audio_flushes += 1;
+        if self.cfg.audio_flush_errors.contains(&w.audio_flushes) {
+            w.audio_failures += 1;
+            self.failed = true;
+            return Err(Error::platform("sim: audio flush failed"));
+        }
         self.out.clear();
         Ok(())
     }
@@ -343,7 +504,7 @@ impl AudioDecoder for SimAudioDecoder {
 const SIM_AUDIO_BUFFER: Us = Us::from_ms(400);
 
 struct SimAudioOut {
-    format: AudioFormat,
+    pcm: bool,
     cfg: SimConfig,
     world: Arc<Mutex<World>>,
     written: Us,
@@ -351,6 +512,7 @@ struct SimAudioOut {
     playing_since: Option<i64>,
     /// (written before it, pts) of every write since the flush: what is heard when.
     writes: Vec<(Us, Us)>,
+    /// The last report: (heard, when).
     last_report: Option<(Us, i64)>,
     paused: bool,
     /// Until then (ns), reports repeat `last_report`.
@@ -373,9 +535,15 @@ impl AudioOutput for SimAudioOut {
         if !self.dead {
             let mut w = self.world.lock().unwrap();
             w.writes += 1;
-            if self.cfg.audio_deaths.contains(&w.writes) {
+            let n = w.writes;
+            if self.cfg.audio_deaths.contains(&n) {
                 w.audio_deaths += 1;
+                w.dead_owed = self.cfg.dead_after_death;
                 self.dead = true;
+            }
+            drop(w);
+            if self.cfg.audio_panics.contains(&n) {
+                panic!("sim: the audio output's thread panicked at write {n}");
             }
         }
         if self.dead {
@@ -386,10 +554,16 @@ impl AudioOutput for SimAudioOut {
             std::thread::sleep(wait);
             return Ok(0);
         }
-        let _ = self.format;
+        // PCM is taken in part when it doesn't all fit, in whole frames (4 bytes here).
+        let n = if self.pcm {
+            data.len().min(self.cfg.max_write.max(4) & !3)
+        } else {
+            data.len()
+        };
+        let part = Us(dur.0 * n as i64 / data.len().max(1) as i64);
         self.writes.push((self.written, pts));
-        self.written += dur;
-        Ok(data.len())
+        self.written += part;
+        Ok(n)
     }
     fn play(&mut self) {
         if self.playing_since.is_none() {
@@ -410,6 +584,7 @@ impl AudioOutput for SimAudioOut {
         self.written = Us::ZERO;
         self.played_before = Us::ZERO;
         self.writes.clear();
+        self.last_report = None;
         if self.playing_since.is_some() {
             self.playing_since = Some(mono_ns());
         }
@@ -441,10 +616,21 @@ impl AudioOutput for SimAudioOut {
                 .heard
                 .push((now, pts + (played - before)));
         }
-        self.last_report = Some((played, now));
-        Some((played, now))
+        // What the hardware owns up to: never the last `report_holdback` of what was written.
+        // When the sound runs out, the report stops there and stays (no new timestamps come).
+        let limit = self.written - Us(self.cfg.report_holdback.as_micros() as i64);
+        let reported = played.min(limit).max(Us::ZERO);
+        if let Some((last, at)) = self.last_report {
+            if reported <= last {
+                return Some((last, at));
+            }
+        }
+        self.last_report = Some((reported, now));
+        Some((reported, now))
     }
     fn buffered(&self) -> Us {
-        self.written - self.played_now(mono_ns())
+        // From the last report, as Android does: written minus what was last owned up to.
+        let heard = self.last_report.map_or(Us::ZERO, |r| r.0);
+        (self.written - heard).max(Us::ZERO)
     }
 }

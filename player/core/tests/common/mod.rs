@@ -17,6 +17,12 @@ pub const MP4: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/clip.mp4"
 pub const GAP: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/gap.mkv");
 /// 18 s of picture with one keyframe every 12.5 s, and 20 s of sound.
 pub const LONG_GOP: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/longgop.mkv");
+/// 20 s of picture with only 8 s of sound (AC-3).
+pub const SHORT_SOUND: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/shortsound.mkv");
+/// 20 s of picture and no sound.
+pub const PICTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/picture.mkv");
+/// 20 s with two sound tracks: AC-3 in English, AAC in French.
+pub const DUAL: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/dual.mkv");
 
 /// xorshift: the same run every time for the same seed.
 pub struct Rng(pub u64);
@@ -133,6 +139,43 @@ impl Run {
         out
     }
 
+    /// Pictures shown with pts in `from..to`.
+    pub fn shown_between(&self, from: Us, to: Us) -> usize {
+        let w = self.world.lock().unwrap();
+        w.shown
+            .iter()
+            .filter(|(p, _)| (from..to).contains(p))
+            .count()
+    }
+
+    /// The latest picture shown, by pts.
+    pub fn last_shown(&self) -> Option<Us> {
+        self.world.lock().unwrap().shown.iter().map(|s| s.0).max()
+    }
+
+    /// The media time last heard from the speakers.
+    pub fn last_heard(&self) -> Us {
+        self.world
+            .lock()
+            .unwrap()
+            .heard
+            .last()
+            .map_or(Us::ZERO, |h| h.1)
+    }
+
+    /// The tracks the player opened with.
+    pub fn opened(&self) -> coreplayer::engine::Opened {
+        self.events
+            .lock()
+            .unwrap()
+            .iter()
+            .find_map(|e| match e {
+                Event::Opened(o) => Some(o.clone()),
+                _ => None,
+            })
+            .expect("opened")
+    }
+
     pub fn shown_from(&self, t: Us) -> usize {
         self.world
             .lock()
@@ -243,6 +286,15 @@ pub struct Server {
     pub url: String,
     /// Connections taken so far.
     pub connections: Arc<Mutex<usize>>,
+    /// While set, every new connection gets this mood instead, and the ones open are cut: an
+    /// outage (Hangs, Busy) or the file going away (GoneAfter(0)) mid-film.
+    pub fault: Arc<Mutex<Option<Mood>>>,
+}
+
+impl Server {
+    pub fn fault(&self, m: Option<Mood>) {
+        *self.fault.lock().unwrap() = m;
+    }
 }
 
 /// Serves `body` at http://127.0.0.1:<port>/clip with byte ranges.
@@ -250,19 +302,25 @@ pub fn serve(body: Arc<dyn Body>, mood: Mood) -> Server {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/clip", l.local_addr().unwrap());
     let connections = Arc::new(Mutex::new(0));
-    let count = connections.clone();
+    let fault: Arc<Mutex<Option<Mood>>> = Arc::default();
+    let (count, f) = (connections.clone(), fault.clone());
     std::thread::spawn(move || {
         for (i, s) in l.incoming().flatten().enumerate() {
             *count.lock().unwrap() += 1;
             let b = body.clone();
-            let mood = mood.pick(i);
-            std::thread::spawn(move || answer(s, &*b, mood));
+            let mood = f.lock().unwrap().map_or(mood.pick(i), |m| m.pick(0));
+            let f = f.clone();
+            std::thread::spawn(move || answer(s, &*b, mood, &f));
         }
     });
-    Server { url, connections }
+    Server {
+        url,
+        connections,
+        fault,
+    }
 }
 
-fn answer(s: TcpStream, body: &dyn Body, mood: Mood) {
+fn answer(s: TcpStream, body: &dyn Body, mood: Mood, fault: &Mutex<Option<Mood>>) {
     let _ = s.set_nodelay(true);
     let len = body.len();
     let mut r = BufReader::new(&s);
@@ -332,7 +390,11 @@ fn answer(s: TcpStream, body: &dyn Body, mood: Mood) {
     let mut buf = vec![0u8; chunk];
     let mut sent = 0u64;
     let mut stalled = false;
+    let faulty = fault.lock().unwrap().is_some();
     while sent < cut {
+        if !faulty && fault.lock().unwrap().is_some() {
+            break;
+        }
         if let Mood::Stalls(at, ms) = mood {
             if !stalled && sent >= at as u64 {
                 stalled = true;
