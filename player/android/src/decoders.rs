@@ -61,15 +61,7 @@ pub struct Video {
     setup: Setup,
     /// A frame came out since start or the last flush (logged once each time, for debugging).
     out: bool,
-    /// Until this time after start, samples wait. MediaTek's TV decoders set up their display
-    /// path for a moment after start() returns and silently drop what arrives meanwhile (seen
-    /// on a TCL TV: ExoPlayer's first sample comes ~100 ms after start and plays; ours came at
-    /// once and the decoder never initialised).
-    warm_until: Option<std::time::Instant>,
 }
-
-/// How long a fresh video decoder is left alone before the first sample.
-const WARM_UP: Duration = Duration::from_millis(150);
 
 impl Video {
     pub fn open(name: &str, cfg: &DecoderConfig, window: *mut ANativeWindow) -> Result<Video> {
@@ -77,7 +69,6 @@ impl Video {
             codec: Codec::open(name, cfg, window)?,
             setup: Setup::new(cfg),
             out: false,
-            warm_until: Some(std::time::Instant::now() + WARM_UP),
         })
     }
 }
@@ -87,12 +78,6 @@ impl VideoDecoder for Video {
         self.codec.name.clone()
     }
     fn queue(&mut self, data: &[u8], pts: Us, key: bool) -> Result<bool> {
-        if let Some(t) = self.warm_until {
-            if std::time::Instant::now() < t {
-                return Ok(false);
-            }
-            self.warm_until = None;
-        }
         if !self.setup.repay(&mut self.codec)? {
             return Ok(false);
         }

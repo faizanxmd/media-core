@@ -67,7 +67,9 @@ extern "C" {
     pub fn AMediaCodec_queueInputBuffer(
         codec: *mut AMediaCodec,
         idx: usize,
-        offset: i64,
+        // off_t: 32 bits on 32-bit ARM, 64 on arm64. Declaring it i64 shifted every later
+        // argument on 32-bit TVs, so each sample arrived as 0 bytes.
+        offset: std::os::raw::c_long,
         size: usize,
         time_us: u64,
         flags: u32,
