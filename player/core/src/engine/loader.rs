@@ -18,10 +18,13 @@ pub(super) struct Roles {
 }
 
 impl Roles {
-    pub fn ids(&self) -> Vec<TrackId> {
-        [self.video, self.audio, self.subtitle]
+    /// What the loader reads: the picture, the sound, and every subtitle track in the file
+    /// (they are small, and having them all makes switching subtitles instant).
+    fn read(&self, texts: &[TrackId]) -> Vec<TrackId> {
+        [self.video, self.audio]
             .into_iter()
             .flatten()
+            .chain(texts.iter().copied())
             .collect()
     }
 }
@@ -71,10 +74,11 @@ pub(super) fn run(
     mut demux: Box<dyn Demuxer>,
     ctl: Arc<LoaderControl>,
     mut roles: Roles,
+    texts: Vec<TrackId>,
 ) {
     let mut gen = 0u64;
     let mut done = true;
-    demux.select(&roles.ids());
+    demux.select(&roles.read(&texts));
     loop {
         if core.stopping() {
             return;
@@ -88,7 +92,7 @@ pub(super) fn run(
         }
         if let Some(r) = new_roles {
             roles = r;
-            demux.select(&roles.ids());
+            demux.select(&roles.read(&texts));
         }
         if let Some((g, to)) = seek {
             gen = g;
@@ -119,7 +123,7 @@ pub(super) fn run(
                         &core.video
                     } else if Some(p.track) == roles.audio {
                         &core.audio
-                    } else if Some(p.track) == roles.subtitle {
+                    } else if texts.contains(&p.track) {
                         &core.subs
                     } else {
                         continue;

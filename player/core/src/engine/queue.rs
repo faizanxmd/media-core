@@ -202,6 +202,19 @@ impl Queue {
         Some(f(&mut q.items.iter()))
     }
 
+    /// Copies of the packets already taken (the history) that `want` picks, for `gen`.
+    pub fn taken(&self, gen: u64, want: impl Fn(&Packet) -> bool) -> Vec<Packet> {
+        let q = self.lock();
+        if q.gen != gen {
+            return Vec::new();
+        }
+        q.items
+            .range(..q.next)
+            .filter(|p| want(p))
+            .cloned()
+            .collect()
+    }
+
     /// Bytes loaded and not yet taken.
     pub fn bytes(&self) -> usize {
         self.lock().ahead_bytes

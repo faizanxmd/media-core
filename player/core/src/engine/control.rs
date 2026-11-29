@@ -200,10 +200,16 @@ fn open(core: &Arc<Core>, uri: &str) -> Result<Ctl> {
     };
     {
         let (c, l) = (core.clone(), loader.clone());
+        let texts = info
+            .tracks
+            .iter()
+            .filter(|t| t.kind == Kind::Subtitle && crate::subtitle::supported(&t.codec))
+            .map(|t| t.id)
+            .collect();
         others.push(spawn(
             "cp-loader",
             Msg::LoaderCrashed,
-            Box::new(move || loader::run(c, demux, l, roles)),
+            Box::new(move || loader::run(c, demux, l, roles, texts)),
         )?);
     }
     if let Some(v) = video {
@@ -634,15 +640,10 @@ impl Ctl {
                 return;
             }
         }
+        // Every subtitle track is loaded all along, so the lane switches on its own: it decodes
+        // the new track's recent packets (to find the line on screen now) and carries on.
         self.roles.subtitle = id;
         lock(&self.core.cues).reset(id);
-        self.loader.roles(self.roles);
-        // A track inside the file is re-read from the keyframe before now, so the line on
-        // screen right now is found too. A sidecar is read whole by the subtitle lane.
-        if id.is_some_and(|i| i < crate::subtitle::SIDECAR_BASE) {
-            let at = self.position();
-            self.seek(at, SeekMode::Exact);
-        }
         self.core.emit(Event::TracksChanged {
             audio: self.roles.audio,
             subtitle: id,

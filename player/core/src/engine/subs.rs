@@ -121,7 +121,23 @@ pub(super) fn run(core: Arc<Core>, info: Arc<MediaInfo>) {
                             lock(&core.cues).fill(id, cues);
                         }
                     }
-                    Some(id) => dec = info.track(id).and_then(subtitle::decoder),
+                    Some(id) => {
+                        dec = info.track(id).and_then(subtitle::decoder);
+                        // The line on screen now started a little while ago: decode what
+                        // already went by, then carry on with new packets.
+                        if let Some(d) = dec.as_mut() {
+                            let items: Vec<Item> = core
+                                .subs
+                                .taken(gen, |p| p.track == id)
+                                .iter()
+                                .flat_map(|p| d.decode(p))
+                                .collect();
+                            let mut s = lock(&core.cues);
+                            if s.track == Some(id) {
+                                items.into_iter().for_each(|i| s.add(i));
+                            }
+                        }
+                    }
                     None => {}
                 }
             }

@@ -123,9 +123,11 @@ impl Core {
             time: opts.history,
             bytes: 16 << 20,
         });
+        // The subtitle lane takes packets as soon as they load, so its history must also span
+        // the read-ahead to reach back to now (for switching tracks and skipping back).
         let subs = Queue::new(History {
-            time: opts.history,
-            bytes: 1 << 20,
+            time: opts.history + opts.buffer_ahead,
+            bytes: 4 << 20,
         });
         Core {
             platform,

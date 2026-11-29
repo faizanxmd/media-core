@@ -277,3 +277,53 @@ fn decoder_that_stays_frozen_fails() {
     assert!(r.errors().iter().any(|e| e.starts_with("platform")));
     assert!(r.close() < Duration::from_secs(1));
 }
+
+/// Text of the last cues event.
+fn last_cues(r: &Run) -> Option<String> {
+    r.events.lock().unwrap().iter().rev().find_map(|e| match e {
+        Event::Cues(c) => Some(
+            c.iter()
+                .filter_map(|c| match &c.body {
+                    coreplayer::subtitle::Body::Text { text, .. } => Some(text.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("|"),
+        ),
+        _ => None,
+    })
+}
+
+#[test]
+fn switching_subtitles_is_instant() {
+    let mut r = start(MKV, Options::default());
+    r.wait(5.0, "ready", |r| r.phase() == Some(Phase::Ready));
+    r.wait(5.0, "past 3 s", |r| {
+        r.p().snapshot().position > Us::from_ms(3_300)
+    });
+    let flushes = r.world.lock().unwrap().decoder_flushes;
+    let t = Instant::now();
+    r.p().select_subtitle(Some(3)); // French: "ligne N", N changes every 2 s
+    r.wait(2.0, "the French line on screen now", |r| {
+        last_cues(r).is_some_and(|c| c.starts_with("ligne"))
+    });
+    assert!(
+        t.elapsed() < Duration::from_millis(300),
+        "took {:?}",
+        t.elapsed()
+    );
+    let n = r.p().snapshot().position.0 / 2_000_000;
+    let shown = last_cues(&r).unwrap();
+    assert!(
+        shown == format!("ligne {n}") || shown == format!("ligne {}", n - 1),
+        "{shown} at {}",
+        r.p().snapshot().position
+    );
+    // The picture and sound carried on untouched.
+    assert_eq!(r.world.lock().unwrap().decoder_flushes, flushes);
+    r.p().select_subtitle(None);
+    r.wait(1.0, "subtitles off", |r| {
+        last_cues(r).as_deref() == Some("")
+    });
+    r.close();
+}
