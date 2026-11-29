@@ -6,6 +6,7 @@
 use super::DecoderConfig;
 use crate::error::{Error, Result};
 use crate::media::{Codec, Track};
+use crate::time::Us;
 
 /// AudioFormat.ENCODING_* constants for compressed output.
 pub mod encoding {
@@ -168,6 +169,40 @@ fn xiph_headers(p: &[u8]) -> Result<Vec<Vec<u8>>> {
     Ok(vec![id, setup])
 }
 
+/// How long one compressed frame plays, read from its header (AC-3, E-AC-3, DTS). Passthrough
+/// needs it when the container gives no duration: the default would be 3x off for DTS.
+pub fn frame_duration(f: &[u8]) -> Option<Us> {
+    let (samples, rate): (u32, u32) = match f {
+        [0x0B, 0x77, _, _, b4, b5, ..] if b5 >> 3 <= 10 => {
+            // AC-3: always 6 blocks of 256.
+            let rate = [48_000, 44_100, 32_000].get((b4 >> 6) as usize)?;
+            (1536, *rate)
+        }
+        [0x0B, 0x77, _, _, b4, b5, ..] if (11..=16).contains(&(b5 >> 3)) => {
+            // E-AC-3: fscod, then either a reduced rate (6 blocks) or a block count.
+            let fscod = b4 >> 6;
+            if fscod == 3 {
+                let rate = [24_000, 22_050, 16_000].get(((b4 >> 4) & 3) as usize)?;
+                (1536, *rate)
+            } else {
+                let blocks = [1, 2, 3, 6][((b4 >> 4) & 3) as usize];
+                (blocks * 256, [48_000, 44_100, 32_000][fscod as usize])
+            }
+        }
+        [0x7F, 0xFE, 0x80, 0x01, b4, b5, _, _, b8, ..] => {
+            // DTS core: NBLKS (7 bits) blocks of 32 samples; SFREQ after FSIZE and AMODE.
+            let blocks = (((*b4 as u32) & 1) << 6 | (*b5 as u32) >> 2) + 1;
+            const RATES: [u32; 16] = [
+                0, 8000, 16000, 32000, 0, 0, 11025, 22050, 44100, 0, 0, 12000, 24000, 48000, 0, 0,
+            ];
+            let rate = RATES[((b8 >> 2) & 15) as usize];
+            (blocks * 32, rate)
+        }
+        _ => return None,
+    };
+    (rate > 0).then(|| Us(samples as i64 * 1_000_000 / rate as i64))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -180,5 +215,38 @@ mod tests {
             bits: 0,
         };
         assert_eq!(aac_config(Some(&a)), vec![0x11, 0x90]);
+    }
+
+    #[test]
+    fn frame_durations() {
+        // AC-3 48 kHz (bsid 8).
+        assert_eq!(
+            frame_duration(&[0x0B, 0x77, 0, 0, 0x00, 8 << 3]),
+            Some(Us(32_000))
+        );
+        // E-AC-3 48 kHz, 6 blocks / 1 block (bsid 16).
+        assert_eq!(
+            frame_duration(&[0x0B, 0x77, 0, 0, 0x30, 16 << 3]),
+            Some(Us(32_000))
+        );
+        assert_eq!(
+            frame_duration(&[0x0B, 0x77, 0, 0, 0x00, 16 << 3]),
+            Some(Us(5_333))
+        );
+        // DTS core, 16 blocks of 32 at 48 kHz: 512 samples.
+        let nblks = 15u8;
+        let dts = [
+            0x7F,
+            0xFE,
+            0x80,
+            0x01,
+            0xFC | (nblks >> 6),
+            (nblks & 63) << 2,
+            0,
+            0,
+            13 << 2,
+        ];
+        assert_eq!(frame_duration(&dts), Some(Us(10_666)));
+        assert_eq!(frame_duration(&[1, 2, 3]), None);
     }
 }

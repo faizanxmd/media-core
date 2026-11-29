@@ -171,7 +171,10 @@ impl Lane {
                     }
                     _ => return Ok(false),
                 };
-                let dur = p.duration.unwrap_or(Us::from_ms(32));
+                let dur = p
+                    .duration
+                    .or_else(|| crate::codec::audio::frame_duration(&p.data))
+                    .unwrap_or(Us::from_ms(32));
                 if self.keep_from().is_some_and(|k| p.pts + dur <= k) {
                     return Ok(true); // before the target
                 }
