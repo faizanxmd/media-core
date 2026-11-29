@@ -84,16 +84,21 @@ impl Format {
         if let Some(p) = cfg.profile {
             f.int("profile", p);
         }
-        if let Some(l) = cfg.level {
-            f.int("level", l);
-        }
+        // No "level": ExoPlayer never sets one, and some vendor decoders read it more strictly
+        // than the stream needs.
         // Real-time priority: the decoder must keep up with playback, not run as fast as it can.
         f.int("priority", 0);
         if let Some(v) = &cfg.video {
             f.int("width", v.width as i32);
             f.int("height", v.height as i32);
+            // The largest picture to expect. Without it MediaTek's TV decoders report 0 x 0 and
+            // fail to set up their display path.
+            f.int("max-width", v.width.max(1920) as i32);
+            f.int("max-height", v.height.max(1080) as i32);
             if let Some(fps) = v.fps {
                 f.float("frame-rate", fps as f32);
+                // How fast it will be asked to decode (ExoPlayer sets this too).
+                f.float("operating-rate", fps as f32);
             }
             if v.color.transfer != 0 {
                 // MediaFormat COLOR_* constants follow the same code points for these three.

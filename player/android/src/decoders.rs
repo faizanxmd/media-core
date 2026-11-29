@@ -13,6 +13,11 @@ use std::time::Duration;
 /// then takes input forever without producing anything. So a flush with nothing queued since
 /// the last one is skipped, and after a real flush the setup bytes are queued again, marked as
 /// codec config, before the next sample.
+/// Added to every timestamp on the way in and taken off on the way out, as ExoPlayer does, so
+/// the decoder never sees zero or negative times (some treat those as "no time", and B-frames
+/// and edit lists make times before zero).
+const PTS_BASE: i64 = 1_000_000_000_000;
+
 struct Setup {
     csd: Vec<Vec<u8>>,
     /// How many of `csd` still have to be queued again.
@@ -78,9 +83,11 @@ impl VideoDecoder for Video {
         if !self.setup.repay(&mut self.codec)? {
             return Ok(false);
         }
-        let ok = self
-            .codec
-            .queue(data, pts.0, if key { BUFFER_FLAG_KEY_FRAME } else { 0 })?;
+        let ok = self.codec.queue(
+            data,
+            pts.0 + PTS_BASE,
+            if key { BUFFER_FLAG_KEY_FRAME } else { 0 },
+        )?;
         self.setup.fed |= ok;
         Ok(ok)
     }
@@ -98,12 +105,12 @@ impl VideoDecoder for Video {
                 }
                 if !self.out {
                     self.out = true;
-                    let pts = Us(info.presentation_time_us);
+                    let pts = Us(info.presentation_time_us - PTS_BASE);
                     crate::ndk::log(crate::ndk::LOG_INFO, &format!("video: first frame {pts}"));
                 }
                 Ok(Some(VideoOut::Frame {
                     index,
-                    pts: Us(info.presentation_time_us),
+                    pts: Us(info.presentation_time_us - PTS_BASE),
                 }))
             }
             Output::FormatChanged => {
@@ -163,7 +170,7 @@ impl AudioDecoder for Audio {
         if !self.setup.repay(&mut self.codec)? {
             return Ok(false);
         }
-        let ok = self.codec.queue(data, pts.0, 0)?;
+        let ok = self.codec.queue(data, pts.0 + PTS_BASE, 0)?;
         self.setup.fed |= ok;
         Ok(ok)
     }
@@ -180,7 +187,7 @@ impl AudioDecoder for Audio {
                         self.read_format();
                     }
                     return Ok(Some(Pcm {
-                        pts: Us(info.presentation_time_us),
+                        pts: Us(info.presentation_time_us - PTS_BASE),
                         data,
                     }));
                 }
