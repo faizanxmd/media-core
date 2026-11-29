@@ -29,6 +29,8 @@ pub trait Platform: Send + Sync {
     fn vsync(&self) -> Duration {
         Duration::from_nanos(16_683_333)
     }
+    /// A line for the device log: what the player is waiting on, for diagnosis.
+    fn log(&self, _line: &str) {}
 }
 
 #[derive(Clone, Debug)]

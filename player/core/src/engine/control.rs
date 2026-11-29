@@ -312,7 +312,10 @@ impl Ctl {
             }
             Msg::Seek(to, mode) => {
                 self.seek_at = Instant::now();
-                if !self.seek_in_buffer(to, mode) {
+                if self.seek_in_buffer(to, mode) {
+                    self.core.log(&format!("seek to {to}: in the buffer"));
+                } else {
+                    self.core.log(&format!("seek to {to}: from the file"));
                     self.seek(to, mode)
                 }
                 let mut asked = lock(&self.core.asked);
@@ -327,6 +330,7 @@ impl Ctl {
                 self.video_ready = Some(pts);
                 self.stalls = 0;
                 let ms = self.seek_at.elapsed().as_millis() as u32;
+                self.core.log(&format!("picture at {pts} after {ms} ms"));
                 let mut st = self.core.stats();
                 if self.first_frame_done {
                     st.last_seek_ms = ms;
@@ -337,7 +341,11 @@ impl Ctl {
                 self.first_frame_done = true;
                 self.core.emit(Event::FirstFrame);
             }
-            Msg::AudioReady { gen } if gen == self.gen => self.audio_ready = true,
+            Msg::AudioReady { gen } if gen == self.gen => {
+                self.audio_ready = true;
+                let ms = self.seek_at.elapsed().as_millis();
+                self.core.log(&format!("sound ready after {ms} ms"));
+            }
             Msg::LaneEnded { kind, gen } if gen == self.gen => match kind {
                 Kind::Video => self.video_ended = true,
                 _ => self.audio_ended = true,
@@ -545,6 +553,11 @@ impl Ctl {
                             self.core.clock.set(pts, self.core.now_ns());
                         }
                     }
+                    self.core.log(&format!(
+                        "ready after {} ms, {} ms loaded ahead",
+                        self.seek_at.elapsed().as_millis(),
+                        self.ahead().0 / 1000
+                    ));
                     self.rebuffering = false;
                     self.enter(Phase::Ready);
                     if playing {
@@ -557,6 +570,8 @@ impl Ctl {
                     if self.core.clock.mode() == super::clock::Mode::AwaitingAudio
                         && t.elapsed() > AUDIO_START_GRACE
                     {
+                        self.core
+                            .log("no word from the audio hardware: running on system time");
                         self.core.clock.force_run(self.core.now_ns());
                     }
                 }
@@ -568,6 +583,8 @@ impl Ctl {
                 } else if playing && !self.loader_ended && self.ahead() < UNDERRUN {
                     self.stop_clock();
                     self.rebuffering = true;
+                    self.seek_at = Instant::now(); // for the log: time spent waiting
+                    self.core.log("ran dry: waiting for the network");
                     self.enter(Phase::Buffering);
                 }
             }

@@ -165,6 +165,10 @@ impl Core {
         let _ = lock(&self.tx).send(m);
     }
 
+    pub fn log(&self, line: &str) {
+        self.platform.log(line);
+    }
+
     pub fn emit(&self, e: Event) {
         self.listener.event(e);
     }

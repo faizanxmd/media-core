@@ -184,4 +184,7 @@ impl Platform for Device {
     fn vsync(&self) -> Duration {
         Duration::from_nanos(self.caps.vsync_ns)
     }
+    fn log(&self, line: &str) {
+        crate::ndk::log(crate::ndk::LOG_INFO, line);
+    }
 }
