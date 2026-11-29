@@ -23,6 +23,15 @@ pub fn esc(s: &str) -> String {
     o
 }
 
+/// A float as JSON, which has no NaN or infinity: those become 0.
+fn num(f: f32) -> String {
+    if f.is_finite() {
+        f.to_string()
+    } else {
+        "0".into()
+    }
+}
+
 fn opt<T: std::fmt::Display>(v: Option<T>) -> String {
     v.map_or("null".into(), |x| x.to_string())
 }
@@ -95,7 +104,10 @@ pub fn event(e: &Event) -> Option<(i32, String)> {
             aspect,
         } => (
             3,
-            format!("{{\"width\":{width},\"height\":{height},\"aspect\":{aspect}}}"),
+            format!(
+                "{{\"width\":{width},\"height\":{height},\"aspect\":{}}}",
+                num(*aspect)
+            ),
         ),
         Event::FirstFrame => (4, "{}".into()),
         Event::Network { trouble } => (6, format!("{{\"trouble\":{trouble}}}")),
@@ -143,8 +155,8 @@ pub fn stats(s: &Snapshot) -> String {
         t.frames_shown,
         t.frames_dropped,
         t.frames_skipped,
-        t.avg_lateness_ms,
-        t.audio_drift_ms,
+        num(t.avg_lateness_ms),
+        num(t.audio_drift_ms),
         t.buffer_bytes,
         t.buffer_ahead_ms,
         t.network_rate,
