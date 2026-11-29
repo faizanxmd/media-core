@@ -44,6 +44,8 @@ struct Lane {
     stall_sent: bool,
     lateness_sum: f64,
     lateness_n: u32,
+    /// The picture size last told to the app.
+    size: (u32, u32),
 }
 
 pub(super) fn run(core: Arc<Core>, setup: VideoSetup, aspect: f32) {
@@ -65,6 +67,7 @@ pub(super) fn run(core: Arc<Core>, setup: VideoSetup, aspect: f32) {
         stall_sent: false,
         lateness_sum: 0.0,
         lateness_n: 0,
+        size: (0, 0),
     };
     while !lane.core.stopping() {
         if let Err(e) = lane.step() {
@@ -185,7 +188,10 @@ impl Lane {
                     }
                     self.held.push_back((index, pts));
                 }
-                Some(VideoOut::Format { width, height }) => {
+                // Some decoders repeat the format (MediaTek: about every second); only a real
+                // change is news to the app.
+                Some(VideoOut::Format { width, height }) if self.size != (width, height) => {
+                    self.size = (width, height);
                     {
                         let mut st = self.core.stats();
                         st.width = width;
@@ -197,6 +203,7 @@ impl Lane {
                         aspect: self.aspect,
                     });
                 }
+                Some(VideoOut::Format { .. }) => {}
                 Some(VideoOut::End) => {
                     if !self.end_sent {
                         self.end_sent = true;
