@@ -126,16 +126,20 @@ fn prefs(lines: &[String]) -> Prefs {
 }
 
 /// "uri|mime|language|label|forced|sdh" → a sidecar subtitle (forced and sdh are 0 or 1).
+/// `uri|mime|language|name|forced|sdh`. Split from the right: only the address may hold a '|'.
 fn sidecar(line: &str) -> Option<Sidecar> {
-    let f: Vec<&str> = line.split('|').collect();
-    let codec = Sidecar::codec_for(f.get(1)?)?;
+    let mut f: Vec<&str> = line.rsplitn(6, '|').collect();
+    if f.len() != 6 {
+        return None;
+    }
+    f.reverse();
     Some(Sidecar {
-        uri: f.first()?.to_string(),
-        codec,
-        language: f.get(2).unwrap_or(&"").to_string(),
-        name: f.get(3).unwrap_or(&"").to_string(),
-        forced: f.get(4) == Some(&"1"),
-        hearing_impaired: f.get(5) == Some(&"1"),
+        uri: f[0].to_string(),
+        codec: Sidecar::codec_for(f[1])?,
+        language: f[2].to_string(),
+        name: f[3].to_string(),
+        forced: f[4] == "1",
+        hearing_impaired: f[5] == "1",
     })
 }
 
