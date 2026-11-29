@@ -4,7 +4,7 @@
 //! the output lives in Kotlin. Rust writes into the track's direct ByteBuffer (no copy across
 //! JNI) and asks it what has been heard. Everything else, timing included, stays in Rust.
 
-use coreplayer::platform::{AudioFormat, AudioOutput};
+use coreplayer::platform::{mono_ns, AudioFormat, AudioOutput};
 use coreplayer::{Error, Result, Us};
 use jni::objects::{GlobalRef, JByteBuffer, JValue};
 use jni::JavaVM;
@@ -16,9 +16,12 @@ pub struct JavaAudioOut {
     out: GlobalRef,
     buf: *mut u8,
     cap: usize,
-    /// Media time written since the last flush, and the last position heard.
+    /// Media time written since the last flush, and the last position heard (at `heard_at`,
+    /// monotonic ns: the clock Kotlin's System.nanoTime reads).
     written: Us,
     heard: Us,
+    heard_at: i64,
+    playing: bool,
 }
 
 // SAFETY: `buf` points into a direct ByteBuffer kept alive by `out` (a global ref); it is only
@@ -76,6 +79,8 @@ impl JavaAudioOut {
             cap,
             written: Us::ZERO,
             heard: Us::ZERO,
+            heard_at: 0,
+            playing: false,
         })
     }
 
@@ -129,14 +134,21 @@ impl AudioOutput for JavaAudioOut {
     }
     fn play(&mut self) {
         self.void("play");
+        self.playing = true;
+        // The last report is from before the pause: carry it forward from now.
+        if self.heard_at > 0 {
+            self.heard_at = mono_ns();
+        }
     }
     fn pause(&mut self) {
         self.void("pause");
+        self.playing = false;
     }
     fn flush(&mut self) {
         self.void("flush");
         self.written = Us::ZERO;
         self.heard = Us::ZERO;
+        self.heard_at = 0;
     }
     fn played(&mut self) -> Option<(Us, i64)> {
         // Kotlin answers with one long holding microseconds heard, and stores the nanoTime
@@ -151,10 +163,18 @@ impl AudioOutput for JavaAudioOut {
             .with(|env, o| env.call_method(o, "playedAtNs", "()J", &[])?.j())
             .ok()?;
         self.heard = Us(us);
+        self.heard_at = at;
         Some((Us(us), at))
     }
     fn buffered(&self) -> Us {
-        (self.written - self.heard).max(Us::ZERO)
+        // Reports come every few tens of ms and stop short of the end of the sound: while
+        // playing, the last one is carried forward to now.
+        let heard = if self.playing && self.heard_at > 0 {
+            self.heard + Us((mono_ns() - self.heard_at).max(0) / 1000)
+        } else {
+            self.heard
+        };
+        (self.written - heard).max(Us::ZERO)
     }
     fn set_volume(&mut self, v: f32) {
         let _ = self.with(|env, o| {
