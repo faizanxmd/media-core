@@ -297,16 +297,18 @@ class CorePlayer(
         opener.execute {
             val hdr = runCatching { headers(uri) }.getOrDefault(emptyList()).toTypedArray()
             val caps = DeviceCaps.lines(app)
-            val h = if (s.closed) 0L else NativePlayer.open(uri.toString(), hdr, sf, caps, s, s.startUs, prefs, sidecars)
+            // Under the session's lock, so a close (the surface going away) either stops this
+            // open or finds its handle to close: never a player left drawing on a dead surface.
+            val h = synchronized(s) {
+                if (s.closed) 0L
+                else NativePlayer.open(uri.toString(), hdr, sf, caps, s, s.startUs, prefs, sidecars).also { s.native = it }
+            }
             main.post { opened(s, h) }
         }
     }
 
     private fun opened(s: Session, h: Long) {
-        if (session !== s || s.closed) {
-            if (h != 0L) NativePlayer.close(h)
-            return
-        }
+        if (session !== s || s.closed) return // closeSession closed it
         if (h == 0L) {
             fail("couldn't start", PlaybackException.ERROR_CODE_FAILED_RUNTIME_CHECK)
             return
@@ -315,7 +317,8 @@ class CorePlayer(
         NativePlayer.setVolume(h, volume)
         s.pendingSeekUs?.let { NativePlayer.seek(h, it, exactSeeks) }
         s.pendingSeekUs = null
-        if (playWhenReady) NativePlayer.play(h)
+        // The engine starts out playing.
+        if (!playWhenReady) NativePlayer.pause(h)
         applySelection(params)
         invalidateState()
     }
@@ -323,10 +326,14 @@ class CorePlayer(
     private fun closeSession() {
         val s = session ?: return
         restingUs = positionUs()
-        s.closed = true
         session = null
-        if (s.handle != 0L) NativePlayer.close(s.handle)
+        val h = synchronized(s) {
+            s.closed = true
+            s.native.also { s.native = 0L }
+        }
         s.handle = 0L
+        // Returns once the decoders have let go of the surface (quick: it never waits on the network).
+        if (h != 0L) NativePlayer.close(h)
         cues = CueGroup.EMPTY_TIME_ZERO
     }
 
@@ -444,7 +451,10 @@ class CorePlayer(
      * it hears is handed to the main thread and dropped if this session has been closed since.
      */
     private inner class Session(val startUs: Long) : Bridge {
+        /** Both guarded by the session's lock. */
         @Volatile var closed = false
+        var native = 0L
+        /** The handle in use (main thread), set once the session is set up. */
         var handle = 0L
         var phase = "opening"
         var durationUs = C.TIME_UNSET
