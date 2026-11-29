@@ -97,8 +97,8 @@ impl AudioFormat {
 
 pub trait AudioOutput: Send {
     /// Writes as much of `data` as fits, waiting at most `wait`; returns the bytes taken.
-    /// `pts` is the time of the first byte (passthrough frames are always written whole).
-    fn write(&mut self, data: &[u8], pts: Us, wait: Duration) -> Result<usize>;
+    /// `pts` is the time of the first byte and `dur` how long all of `data` plays.
+    fn write(&mut self, data: &[u8], pts: Us, dur: Us, wait: Duration) -> Result<usize>;
     fn play(&mut self);
     fn pause(&mut self);
     /// Drops everything written and not yet heard.

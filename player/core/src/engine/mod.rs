@@ -26,7 +26,7 @@ pub use self::clock::Clock;
 pub use self::select::Prefs;
 pub use crate::subtitle::Cue;
 
-use self::core::{Core, Msg};
+use self::core::{lock, Core, Msg};
 use crate::io::HttpOptions;
 use crate::media::{Chapter, Kind, TrackId};
 use crate::platform::Platform;
@@ -51,13 +51,19 @@ pub struct Options {
     pub resume_after: Us,
     /// Where to begin.
     pub start_at: Us,
+    /// Subtitle files beside the video, listed as extra tracks.
+    pub sidecars: Vec<crate::subtitle::Sidecar>,
 }
 
 impl Default for Options {
     fn default() -> Self {
         Options {
             // The packet history is the back buffer, so the byte cache only needs read-ahead.
-            http: HttpOptions { cache: 40 << 20, read_ahead: 16 << 20, ..HttpOptions::default() },
+            http: HttpOptions {
+                cache: 40 << 20,
+                read_ahead: 16 << 20,
+                ..HttpOptions::default()
+            },
             prefs: Prefs::default(),
             buffer_ahead: Us::from_secs(40),
             buffer_bytes: 160 << 20,
@@ -66,6 +72,7 @@ impl Default for Options {
             start_after: Us::from_ms(800),
             resume_after: Us::from_ms(2500),
             start_at: Us::ZERO,
+            sidecars: Vec::new(),
         }
     }
 }
@@ -99,6 +106,11 @@ pub struct TrackInfo {
     pub name: String,
     /// "DD+ 5.1", "PGS", "HEVC Main 10 HDR10".
     pub codec: String,
+    /// The codec as a MIME type ("audio/eac3", "application/pgs"), for apps that think in those.
+    pub mime: &'static str,
+    pub channels: u16,
+    pub width: u32,
+    pub height: u32,
     pub default: bool,
     pub forced: bool,
     pub hearing_impaired: bool,
@@ -123,16 +135,28 @@ pub enum Event {
     Opened(Opened),
     Phase(Phase),
     /// The picture's size and pixel aspect, for the layout.
-    VideoSize { width: u32, height: u32, aspect: f32 },
+    VideoSize {
+        width: u32,
+        height: u32,
+        aspect: f32,
+    },
     /// The first picture after opening or a seek is on screen.
     FirstFrame,
     /// Subtitles to show changed.
     Cues(Vec<Cue>),
     /// The network is struggling; playback continues when it recovers.
-    Network { trouble: bool },
-    Error { kind: &'static str, message: String },
+    Network {
+        trouble: bool,
+    },
+    Error {
+        kind: &'static str,
+        message: String,
+    },
     /// The audio or subtitle choice took effect.
-    TracksChanged { audio: Option<TrackId>, subtitle: Option<TrackId> },
+    TracksChanged {
+        audio: Option<TrackId>,
+        subtitle: Option<TrackId>,
+    },
 }
 
 pub trait Listener: Send + Sync {
@@ -189,7 +213,12 @@ pub struct Player {
 
 impl Player {
     /// Opens `uri` and starts loading. Events arrive on `listener` from the player's threads.
-    pub fn open(uri: &str, platform: Arc<dyn Platform>, listener: Arc<dyn Listener>, opts: Options) -> Player {
+    pub fn open(
+        uri: &str,
+        platform: Arc<dyn Platform>,
+        listener: Arc<dyn Listener>,
+        opts: Options,
+    ) -> Player {
         let (tx, rx) = mpsc::channel();
         let core = Arc::new(Core::new(platform, listener, opts, tx));
         let c = core.clone();
@@ -198,7 +227,10 @@ impl Player {
             .name("cp-control".into())
             .spawn(move || control::run(c, rx, uri))
             .expect("spawn control thread");
-        Player { core, threads: vec![control] }
+        Player {
+            core,
+            threads: vec![control],
+        }
     }
 
     pub fn play(&self) {
@@ -208,6 +240,7 @@ impl Player {
         self.core.send(Msg::Play(false));
     }
     pub fn seek(&self, to: Us, mode: SeekMode) {
+        *lock(&self.core.asked) = Some(to);
         self.core.send(Msg::Seek(to, mode));
     }
     pub fn select_audio(&self, id: TrackId) {

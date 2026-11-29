@@ -1,7 +1,8 @@
 //! `mcplay play`: the whole engine on simulated hardware, in real time, with a report.
 //!
 //!   mcplay play <file|url> [--for 20] [--start 600] [--seek 5:3600 …] [--pause 8:2 …]
-//!                          [--decode-ms 6] [--no-dv] [--no-passthrough] [--audio N] [--subs N]
+//!                          [--decode-ms 6] [--no-dv] [--no-passthrough] [--audio A:N] [--subs A:N]
+//!                          [--sidecar file.srt]
 //!
 //! `--seek A:B` seeks to B seconds when A seconds have passed; `--pause A:D` pauses at A for D.
 
@@ -19,19 +20,31 @@ enum Act {
 }
 
 pub fn run(a: &[String]) -> coreplayer::Result<()> {
-    let uri = a.first().ok_or_else(|| Error::malformed("no file"))?.clone();
+    let uri = a
+        .first()
+        .ok_or_else(|| Error::malformed("no file"))?
+        .clone();
     let mut secs = 20.0;
-    let mut opts = Options { http: crate::http_options(), ..Default::default() };
+    let mut opts = Options {
+        http: crate::http_options(),
+        ..Default::default()
+    };
     let mut cfg = SimConfig::default();
     let mut plan: Vec<(f64, Act)> = Vec::new();
     let mut i = 1;
     let num = |s: Option<&String>| -> coreplayer::Result<f64> {
-        s.and_then(|x| x.parse().ok()).ok_or_else(|| Error::malformed("expected a number"))
+        s.and_then(|x| x.parse().ok())
+            .ok_or_else(|| Error::malformed("expected a number"))
     };
     let pair = |s: Option<&String>| -> coreplayer::Result<(f64, f64)> {
         let s = s.ok_or_else(|| Error::malformed("expected A:B"))?;
-        let (x, y) = s.split_once(':').ok_or_else(|| Error::malformed("expected A:B"))?;
-        Ok((x.parse().map_err(|_| Error::malformed("A"))?, y.parse().map_err(|_| Error::malformed("B"))?))
+        let (x, y) = s
+            .split_once(':')
+            .ok_or_else(|| Error::malformed("expected A:B"))?;
+        Ok((
+            x.parse().map_err(|_| Error::malformed("A"))?,
+            y.parse().map_err(|_| Error::malformed("B"))?,
+        ))
     };
     while i < a.len() {
         match a[i].as_str() {
@@ -54,6 +67,22 @@ pub fn run(a: &[String]) -> coreplayer::Result<()> {
                 let (at, t) = pair(a.get(i + 1))?;
                 plan.push((at, Act::Subs(t as u32)));
             }
+            "--sidecar" => {
+                let f = a
+                    .get(i + 1)
+                    .ok_or_else(|| Error::malformed("--sidecar needs a file"))?;
+                let ext = f.rsplit('.').next().unwrap_or("");
+                let codec = coreplayer::subtitle::Sidecar::codec_for(ext)
+                    .ok_or_else(|| Error::unsupported("sidecar type"))?;
+                opts.sidecars.push(coreplayer::subtitle::Sidecar {
+                    uri: f.clone(),
+                    codec,
+                    language: "en".into(),
+                    name: "sidecar".into(),
+                    forced: false,
+                    hearing_impaired: false,
+                });
+            }
             "--no-dv" => {
                 cfg.dolby_vision = false;
                 i -= 1;
@@ -75,9 +104,23 @@ pub fn run(a: &[String]) -> coreplayer::Result<()> {
         let t = t0.elapsed().as_secs_f64();
         match e {
             Event::Opened(o) => {
-                println!("{t:7.3}  opened: {} tracks, video {:?} audio {:?} subs {:?}", o.tracks.len(), o.video, o.audio, o.subtitle);
+                println!(
+                    "{t:7.3}  opened: {} tracks, video {:?} audio {:?} subs {:?}",
+                    o.tracks.len(),
+                    o.video,
+                    o.audio,
+                    o.subtitle
+                );
                 for tr in &o.tracks {
-                    println!("           #{} {:?} {} {:?} {}{}", tr.id, tr.kind, tr.codec, tr.language, tr.name, if tr.playable { "" } else { "  (not playable)" });
+                    println!(
+                        "           #{} {:?} {} {:?} {}{}",
+                        tr.id,
+                        tr.kind,
+                        tr.codec,
+                        tr.language,
+                        tr.name,
+                        if tr.playable { "" } else { "  (not playable)" }
+                    );
                 }
             }
             Event::Cues(c) => {
@@ -85,10 +128,19 @@ pub fn run(a: &[String]) -> coreplayer::Result<()> {
                     .iter()
                     .map(|c| match &c.body {
                         coreplayer::subtitle::Body::Text { text, .. } => format!("{:?}", text),
-                        coreplayer::subtitle::Body::Bitmap(b) => format!("[{}x{} at {},{}]", b.width, b.height, b.x, b.y),
+                        coreplayer::subtitle::Body::Bitmap(b) => {
+                            format!("[{}x{} at {},{}]", b.width, b.height, b.x, b.y)
+                        }
                     })
                     .collect();
-                println!("{t:7.3}  cues: {}", if s.is_empty() { "-".into() } else { s.join(" | ") });
+                println!(
+                    "{t:7.3}  cues: {}",
+                    if s.is_empty() {
+                        "-".into()
+                    } else {
+                        s.join(" | ")
+                    }
+                );
             }
             e => println!("{t:7.3}  {e:?}"),
         }
@@ -181,7 +233,10 @@ fn report(w: &coreplayer::sim::World, s: &coreplayer::engine::Snapshot) {
         }
     }
     println!("\n== report");
-    println!("startup {} ms, last seek {} ms, stalls {}", s.stats.startup_ms, s.stats.last_seek_ms, s.stats.video_stalls);
+    println!(
+        "startup {} ms, last seek {} ms, stalls {}",
+        s.stats.startup_ms, s.stats.last_seek_ms, s.stats.video_stalls
+    );
     println!(
         "frames shown {} dropped {} skipped {}  (sim saw {} shown, {} dropped, {} flushes)",
         s.stats.frames_shown,
@@ -196,14 +251,21 @@ fn report(w: &coreplayer::sim::World, s: &coreplayer::engine::Snapshot) {
         let mean = errs.iter().sum::<f64>() / errs.len() as f64;
         let p95 = errs[errs.len() * 95 / 100].abs();
         let max = errs.last().unwrap().abs();
-        println!("A/V sync over {} frames: mean {mean:+.2} ms, p95 |{p95:.2}| ms, max |{max:.2}| ms", errs.len());
+        println!(
+            "A/V sync over {} frames: mean {mean:+.2} ms, p95 |{p95:.2}| ms, max |{max:.2}| ms",
+            errs.len()
+        );
     } else {
         println!("A/V sync: no overlap with audio");
     }
     if !gaps.is_empty() {
         let bad = gaps.iter().filter(|g| g.abs() > 4.0).count();
         let worst = gaps.iter().map(|g| g.abs()).fold(0.0, f64::max);
-        println!("pacing over {} intervals: {} off by more than 4 ms, worst {worst:.2} ms", gaps.len(), bad);
+        println!(
+            "pacing over {} intervals: {} off by more than 4 ms, worst {worst:.2} ms",
+            gaps.len(),
+            bad
+        );
     }
     for e in &w.errors {
         println!("sim error: {e}");

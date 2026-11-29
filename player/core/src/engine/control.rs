@@ -57,7 +57,10 @@ pub(super) fn run(core: Arc<Core>, rx: Receiver<Msg>, uri: String) {
         Ok(c) => c,
         Err(e) => {
             set_phase(&core, Phase::Failed);
-            core.emit(Event::Error { kind: e.kind(), message: e.to_string() });
+            core.emit(Event::Error {
+                kind: e.kind(),
+                message: e.to_string(),
+            });
             // Stay alive until told to stop, so the app's handle stays valid.
             while !matches!(rx.recv(), Ok(Msg::Stop) | Err(_)) {}
             return;
@@ -97,7 +100,12 @@ fn open(core: &Arc<Core>, uri: &str) -> Result<Ctl> {
     let source = io::open(uri, core.opts.http.clone())?;
     *lock(&core.source) = Some(source.clone());
     let demux = container::open(source)?;
-    let info = Arc::new(demux.info().clone());
+    let mut info = demux.info().clone();
+    for (i, s) in core.opts.sidecars.iter().enumerate() {
+        info.tracks
+            .push(s.track(crate::subtitle::SIDECAR_BASE + i as u32));
+    }
+    let info = Arc::new(info);
     *lock(&core.duration) = info.duration;
     let p = core.platform.as_ref();
     let prefs = &core.opts.prefs;
@@ -107,7 +115,10 @@ fn open(core: &Arc<Core>, uri: &str) -> Result<Ctl> {
         Some(Err(e)) if info.of_kind(Kind::Audio).next().is_none() => return Err(e),
         Some(Err(e)) => {
             // Sound without picture beats nothing, but say why.
-            core.emit(Event::Error { kind: e.kind(), message: e.to_string() });
+            core.emit(Event::Error {
+                kind: e.kind(),
+                message: e.to_string(),
+            });
             None
         }
         None => None,
@@ -120,11 +131,17 @@ fn open(core: &Arc<Core>, uri: &str) -> Result<Ctl> {
     if video.is_none() && audio_path.is_none() {
         return Err(Error::unsupported("nothing in this file can play here"));
     }
-    let audio_lang = audio_id.and_then(|id| info.track(id)).map(|t| t.language.clone());
+    let audio_lang = audio_id
+        .and_then(|id| info.track(id))
+        .map(|t| t.language.clone());
     let subtitle = select::pick_subtitle(&info, prefs, audio_lang.as_deref());
     lock(&core.cues).reset(subtitle);
 
-    let roles = Roles { video: video.as_ref().map(|v| v.track), audio: audio_id, subtitle };
+    let roles = Roles {
+        video: video.as_ref().map(|v| v.track),
+        audio: audio_id,
+        subtitle,
+    };
     {
         let mut st = core.stats();
         if let Some(v) = &video {
@@ -145,16 +162,28 @@ fn open(core: &Arc<Core>, uri: &str) -> Result<Ctl> {
     let loader = Arc::new(LoaderControl::default());
     let mut threads = Vec::new();
     let spawn = |name: &str, f: Box<dyn FnOnce() + Send>| {
-        std::thread::Builder::new().name(name.into()).spawn(f).map_err(Error::Io)
+        std::thread::Builder::new()
+            .name(name.into())
+            .spawn(f)
+            .map_err(Error::Io)
     };
     {
         let (c, l) = (core.clone(), loader.clone());
-        threads.push(spawn("cp-loader", Box::new(move || loader::run(c, demux, l, roles)))?);
+        threads.push(spawn(
+            "cp-loader",
+            Box::new(move || loader::run(c, demux, l, roles)),
+        )?);
     }
     if let Some(v) = video {
-        let aspect = info.track(v.track).and_then(|t| t.video.as_ref()).map_or(1.0, display_aspect);
+        let aspect = info
+            .track(v.track)
+            .and_then(|t| t.video.as_ref())
+            .map_or(1.0, display_aspect);
         let c = core.clone();
-        threads.push(spawn("cp-video", Box::new(move || video::run(c, v, aspect)))?);
+        threads.push(spawn(
+            "cp-video",
+            Box::new(move || video::run(c, v, aspect)),
+        )?);
     }
     if let Some(a) = audio_path {
         let c = core.clone();
@@ -192,7 +221,9 @@ fn open(core: &Arc<Core>, uri: &str) -> Result<Ctl> {
 /// Pixel aspect ratio of the picture as it should be shown.
 fn display_aspect(v: &crate::media::VideoParams) -> f32 {
     match v.display {
-        Some((dw, dh)) if v.width > 0 && v.height > 0 => (dw as f32 / dh as f32) / (v.width as f32 / v.height as f32),
+        Some((dw, dh)) if v.width > 0 && v.height > 0 => {
+            (dw as f32 / dh as f32) / (v.width as f32 / v.height as f32)
+        }
         _ => 1.0,
     }
 }
@@ -224,6 +255,10 @@ impl Ctl {
                 self.seek_at = Instant::now();
                 if !self.seek_in_buffer(to, mode) {
                     self.seek(to, mode)
+                }
+                let mut asked = lock(&self.core.asked);
+                if *asked == Some(to) {
+                    *asked = None;
                 }
             }
             Msg::Audio(id) => self.switch_audio(id),
@@ -257,7 +292,10 @@ impl Ctl {
             Msg::LoaderError { gen, error } if gen == self.gen => self.loader_failed(error),
             Msg::LaneError { kind, error } => match kind {
                 Kind::Audio if self.has_video() => {
-                    self.core.emit(Event::Error { kind: error.kind(), message: format!("sound: {error}") });
+                    self.core.emit(Event::Error {
+                        kind: error.kind(),
+                        message: format!("sound: {error}"),
+                    });
                     self.audio_broken = true;
                     self.audio_ready = true;
                 }
@@ -281,13 +319,18 @@ impl Ctl {
     /// A seek served from what is already loaded or kept: no file read, no network.
     /// False when the target is outside the queues (then `seek` goes to the file).
     fn seek_in_buffer(&mut self, to: Us, mode: SeekMode) -> bool {
-        if !matches!(self.phase, Phase::Ready | Phase::Buffering) || self.retry_at.is_some() || !self.has_video() {
+        if !matches!(self.phase, Phase::Ready | Phase::Buffering)
+            || self.retry_at.is_some()
+            || !self.has_video()
+        {
             return false;
         }
         let to = self.clamp(to);
         let old = self.gen;
         // The keyframe to decode from, and enough loaded past the target to play on.
-        let Some(Some(kf)) = self.core.video.scan(old, |it| it.filter(|p| p.key && p.pts <= to).map(|p| p.pts).last()) else {
+        let Some(Some(kf)) = self.core.video.scan(old, |it| {
+            it.filter(|p| p.key && p.pts <= to).map(|p| p.pts).last()
+        }) else {
             return false;
         };
         let loaded = self.core.video.last().unwrap_or(Us::ZERO);
@@ -296,7 +339,11 @@ impl Ctl {
         }
         let audio_from = if mode == SeekMode::Exact { to } else { kf };
         if self.has_audio() {
-            let covered = self.core.audio.scan(old, |it| it.take(1).any(|p| p.pts <= audio_from)).unwrap_or(false);
+            let covered = self
+                .core
+                .audio
+                .scan(old, |it| it.take(1).any(|p| p.pts <= audio_from))
+                .unwrap_or(false);
             if !covered {
                 return false;
             }
@@ -305,7 +352,9 @@ impl Ctl {
         if !self.core.video.rebase(old, new, |p| p.key && p.pts == kf) {
             return false;
         }
-        self.core.audio.rebase(old, new, |p| p.pts + p.duration.unwrap_or(Us::ZERO) > audio_from || p.pts >= audio_from);
+        self.core.audio.rebase(old, new, |p| {
+            p.pts + p.duration.unwrap_or(Us::ZERO) > audio_from || p.pts >= audio_from
+        });
         if !self.core.subs.rebase(old, new, |p| p.pts >= kf) {
             self.core.subs.reset(new);
         }
@@ -313,7 +362,12 @@ impl Ctl {
         let now = self.core.now_ns();
         self.core.audio_run.store(false, Ordering::Release);
         self.core.clock.set(to, now);
-        self.core.set_seek(SeekTarget { gen: new, to, mode, keyframe: Some(kf) });
+        self.core.set_seek(SeekTarget {
+            gen: new,
+            to,
+            mode,
+            keyframe: Some(kf),
+        });
         self.core.gen.store(new, Ordering::Release);
         self.loader.regen(new);
         self.target = to;
@@ -336,7 +390,12 @@ impl Ctl {
         let now = self.core.now_ns();
         self.core.audio_run.store(false, Ordering::Release);
         self.core.clock.set(to, now);
-        self.core.set_seek(SeekTarget { gen, to, mode, keyframe: None });
+        self.core.set_seek(SeekTarget {
+            gen,
+            to,
+            mode,
+            keyframe: None,
+        });
         self.core.video.reset(gen);
         self.core.audio.reset(gen);
         self.core.subs.reset(gen);
@@ -373,7 +432,11 @@ impl Ctl {
     }
 
     fn ahead(&self) -> Us {
-        let last = if self.has_video() { self.core.video.last() } else { self.core.audio.last() };
+        let last = if self.has_video() {
+            self.core.video.last()
+        } else {
+            self.core.audio.last()
+        };
         last.map_or(Us::ZERO, |l| l - self.position())
     }
 
@@ -390,7 +453,11 @@ impl Ctl {
         match self.phase {
             Phase::Buffering => {
                 let lanes = (!self.has_video() || self.video_ready.is_some()) && self.audio_ready;
-                let need = if self.rebuffering { self.core.opts.resume_after } else { self.core.opts.start_after };
+                let need = if self.rebuffering {
+                    self.core.opts.resume_after
+                } else {
+                    self.core.opts.start_after
+                };
                 let enough = self.loader_ended || self.ahead() >= need;
                 if lanes && enough {
                     if self.retries > 0 {
@@ -412,7 +479,9 @@ impl Ctl {
             }
             Phase::Ready => {
                 if let Some(t) = self.started_at {
-                    if self.core.clock.mode() == super::clock::Mode::AwaitingAudio && t.elapsed() > AUDIO_START_GRACE {
+                    if self.core.clock.mode() == super::clock::Mode::AwaitingAudio
+                        && t.elapsed() > AUDIO_START_GRACE
+                    {
                         self.core.clock.force_run(self.core.now_ns());
                     }
                 }
@@ -446,12 +515,17 @@ impl Ctl {
 
     fn fail(&mut self, e: Error) {
         self.stop_clock();
-        self.core.emit(Event::Error { kind: e.kind(), message: e.to_string() });
+        self.core.emit(Event::Error {
+            kind: e.kind(),
+            message: e.to_string(),
+        });
         self.enter(Phase::Failed);
     }
 
     fn switch_audio(&mut self, id: crate::media::TrackId) {
-        let Some(t) = self.info.track(id).filter(|t| t.kind == Kind::Audio) else { return };
+        let Some(t) = self.info.track(id).filter(|t| t.kind == Kind::Audio) else {
+            return;
+        };
         if self.roles.audio == Some(id) && !self.audio_broken {
             return;
         }
@@ -466,9 +540,15 @@ impl Ctl {
                 self.loader.roles(self.roles);
                 let at = self.position();
                 self.seek(at, SeekMode::Exact);
-                self.core.emit(Event::TracksChanged { audio: self.roles.audio, subtitle: self.roles.subtitle });
+                self.core.emit(Event::TracksChanged {
+                    audio: self.roles.audio,
+                    subtitle: self.roles.subtitle,
+                });
             }
-            Err(e) => self.core.emit(Event::Error { kind: e.kind(), message: e.to_string() }),
+            Err(e) => self.core.emit(Event::Error {
+                kind: e.kind(),
+                message: e.to_string(),
+            }),
         }
     }
 
@@ -477,16 +557,26 @@ impl Ctl {
             return;
         }
         if let Some(i) = id {
-            if !self.info.track(i).is_some_and(|t| t.kind == Kind::Subtitle && crate::subtitle::supported(&t.codec)) {
+            if !self
+                .info
+                .track(i)
+                .is_some_and(|t| t.kind == Kind::Subtitle && crate::subtitle::supported(&t.codec))
+            {
                 return;
             }
         }
         self.roles.subtitle = id;
         lock(&self.core.cues).reset(id);
         self.loader.roles(self.roles);
-        // Re-read from the keyframe before now so the line on screen right now is found too.
-        let at = self.position();
-        self.seek(at, SeekMode::Exact);
-        self.core.emit(Event::TracksChanged { audio: self.roles.audio, subtitle: id });
+        // A track inside the file is re-read from the keyframe before now, so the line on
+        // screen right now is found too. A sidecar is read whole by the subtitle lane.
+        if id.is_some_and(|i| i < crate::subtitle::SIDECAR_BASE) {
+            let at = self.position();
+            self.seek(at, SeekMode::Exact);
+        }
+        self.core.emit(Event::TracksChanged {
+            audio: self.roles.audio,
+            subtitle: id,
+        });
     }
 }

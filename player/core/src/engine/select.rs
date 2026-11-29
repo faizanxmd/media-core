@@ -43,7 +43,10 @@ pub(super) struct VideoSetup {
 
 /// The main video track with the best decoder the device has for it.
 pub(super) fn video(info: &MediaInfo, p: &dyn Platform) -> Option<Result<VideoSetup>> {
-    let t = info.of_kind(Kind::Video).find(|t| t.default).or_else(|| info.of_kind(Kind::Video).next())?;
+    let t = info
+        .of_kind(Kind::Video)
+        .find(|t| t.default)
+        .or_else(|| info.of_kind(Kind::Video).next())?;
     let options = match codec::options(t) {
         Ok(o) => o,
         Err(e) => return Some(Err(e)),
@@ -62,14 +65,19 @@ pub(super) fn video(info: &MediaInfo, p: &dyn Platform) -> Option<Result<VideoSe
             }));
         }
     }
-    Some(Err(Error::unsupported(format!("no decoder on this device for {}", t.codec.label()))))
+    Some(Err(Error::unsupported(format!(
+        "no decoder on this device for {}",
+        t.codec.label()
+    ))))
 }
 
 /// The best way to play audio track `t` here, without creating anything.
 fn audio_plan(t: &Track, p: &dyn Platform, prefs: &Prefs) -> Option<AudioOption> {
     let a = t.audio.clone().unwrap_or_default();
     audio_options(t).ok()?.into_iter().find(|o| match o {
-        AudioOption::Passthrough { encoding, .. } => prefs.passthrough && p.passthrough(*encoding, a.sample_rate, a.channels),
+        AudioOption::Passthrough { encoding, .. } => {
+            prefs.passthrough && p.passthrough(*encoding, a.sample_rate, a.channels)
+        }
         AudioOption::Decode(cfg) => p.supports(cfg),
     })
 }
@@ -82,25 +90,39 @@ pub(super) fn audio_path(t: &Track, p: &dyn Platform, prefs: &Prefs) -> Result<A
         match o {
             AudioOption::Passthrough { encoding, label } => {
                 if prefs.passthrough && p.passthrough(encoding, a.sample_rate, a.channels) {
-                    let format = AudioFormat { encoding, sample_rate: a.sample_rate, channels: a.channels };
+                    let format = AudioFormat {
+                        encoding,
+                        sample_rate: a.sample_rate,
+                        channels: a.channels,
+                    };
                     return Ok(AudioPath::Passthrough { format, label });
                 }
             }
             AudioOption::Decode(cfg) => {
                 if p.supports(&cfg) {
                     if let Some(decoder) = p.audio_decoder(&cfg) {
-                        return Ok(AudioPath::Decode { decoder, label: cfg.label });
+                        return Ok(AudioPath::Decode {
+                            decoder,
+                            label: cfg.label,
+                        });
                     }
                 }
                 tried.push(cfg.mime);
             }
         }
     }
-    Err(Error::unsupported(format!("no way to play {} audio ({})", t.codec.label(), tried.join(", "))))
+    Err(Error::unsupported(format!(
+        "no way to play {} audio ({})",
+        t.codec.label(),
+        tried.join(", ")
+    )))
 }
 
 fn lang_rank(lang: &str, wanted: &[String]) -> usize {
-    wanted.iter().position(|w| w.eq_ignore_ascii_case(lang)).unwrap_or(wanted.len())
+    wanted
+        .iter()
+        .position(|w| w.eq_ignore_ascii_case(lang))
+        .unwrap_or(wanted.len())
 }
 
 /// The audio track to start with: wanted language, not commentary, playable here, the file's
@@ -123,8 +145,15 @@ pub(super) fn pick_audio(info: &MediaInfo, p: &dyn Platform, prefs: &Prefs) -> O
 
 /// The subtitle track to start with, if any: forced ones in the audio's language always,
 /// full ones only when subtitles are on.
-pub(super) fn pick_subtitle(info: &MediaInfo, prefs: &Prefs, audio_lang: Option<&str>) -> Option<TrackId> {
-    let subs: Vec<&Track> = info.of_kind(Kind::Subtitle).filter(|t| crate::subtitle::supported(&t.codec)).collect();
+pub(super) fn pick_subtitle(
+    info: &MediaInfo,
+    prefs: &Prefs,
+    audio_lang: Option<&str>,
+) -> Option<TrackId> {
+    let subs: Vec<&Track> = info
+        .of_kind(Kind::Subtitle)
+        .filter(|t| crate::subtitle::supported(&t.codec))
+        .collect();
     if prefs.subtitles_on {
         return subs
             .iter()
@@ -141,7 +170,9 @@ pub(super) fn pick_subtitle(info: &MediaInfo, prefs: &Prefs, audio_lang: Option<
             .map(|t| t.id);
     }
     let lang = audio_lang?;
-    subs.iter().find(|t| t.forced && t.language.eq_ignore_ascii_case(lang)).map(|t| t.id)
+    subs.iter()
+        .find(|t| t.forced && t.language.eq_ignore_ascii_case(lang))
+        .map(|t| t.id)
 }
 
 pub(super) fn track_infos(info: &MediaInfo, p: &dyn Platform, prefs: &Prefs) -> Vec<TrackInfo> {
@@ -168,6 +199,10 @@ pub(super) fn track_infos(info: &MediaInfo, p: &dyn Platform, prefs: &Prefs) -> 
                 language: t.language.clone(),
                 name: t.name.clone(),
                 codec,
+                mime: t.codec.mime(),
+                channels: t.audio.as_ref().map_or(0, |a| a.channels),
+                width: t.video.as_ref().map_or(0, |v| v.width),
+                height: t.video.as_ref().map_or(0, |v| v.height),
                 default: t.default,
                 forced: t.forced,
                 hearing_impaired: t.hearing_impaired,

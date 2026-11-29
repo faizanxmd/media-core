@@ -17,6 +17,8 @@ const READY_AT: Us = Us::from_ms(120);
 struct Chunk {
     data: Vec<u8>,
     pts: Us,
+    /// How long all of `data` plays.
+    dur: Us,
     at: usize,
 }
 
@@ -59,7 +61,10 @@ pub(super) fn run(core: Arc<Core>, path: AudioPath) {
     };
     while !lane.core.stopping() {
         if let Err(e) = lane.step() {
-            lane.core.send(Msg::LaneError { kind: Kind::Audio, error: e });
+            lane.core.send(Msg::LaneError {
+                kind: Kind::Audio,
+                error: e,
+            });
             let g = lane.gen;
             while lane.core.gen() == g && !lane.core.stopping() {
                 std::thread::sleep(Duration::from_millis(20));
@@ -166,11 +171,16 @@ impl Lane {
                     }
                     _ => return Ok(false),
                 };
-                let end = p.pts + p.duration.unwrap_or(Us::from_ms(32));
-                if self.keep_from().is_some_and(|k| end <= k) {
+                let dur = p.duration.unwrap_or(Us::from_ms(32));
+                if self.keep_from().is_some_and(|k| p.pts + dur <= k) {
                     return Ok(true); // before the target
                 }
-                self.chunk = Some(Chunk { data: p.data, pts: p.pts, at: 0 });
+                self.chunk = Some(Chunk {
+                    data: p.data,
+                    pts: p.pts,
+                    dur,
+                    at: 0,
+                });
                 Ok(true)
             }
             AudioPath::Decode { .. } => self.decode(),
@@ -180,7 +190,9 @@ impl Lane {
     fn decode(&mut self) -> Result<bool> {
         let mut moved = false;
         let keep = self.keep_from();
-        let AudioPath::Decode { decoder, .. } = &mut self.path else { unreachable!() };
+        let AudioPath::Decode { decoder, .. } = &mut self.path else {
+            unreachable!()
+        };
         // Feed.
         for _ in 0..4 {
             let p = match self.pending.take() {
@@ -204,20 +216,30 @@ impl Lane {
         // Take PCM out, trimmed to the target.
         if let Some(pcm) = decoder.dequeue(Duration::from_millis(if moved { 0 } else { 3 }))? {
             moved = true;
-            let fmt = decoder.format().ok_or_else(|| Error::platform("audio decoder gave no format"))?;
+            let fmt = decoder
+                .format()
+                .ok_or_else(|| Error::platform("audio decoder gave no format"))?;
             let mut data = pcm.data;
             let mut pts = pcm.pts;
             if let Some(k) = keep {
                 if pts < k {
                     let fb = fmt.frame_bytes();
-                    let frames = ((k - pts).0 as i128 * fmt.sample_rate as i128 / 1_000_000) as usize;
+                    let frames =
+                        ((k - pts).0 as i128 * fmt.sample_rate as i128 / 1_000_000) as usize;
                     let cut = (frames * fb).min(data.len());
                     data.drain(..cut);
                     pts = k;
                 }
             }
             if !data.is_empty() {
-                self.chunk = Some(Chunk { data, pts, at: 0 });
+                let frames = data.len() / fmt.frame_bytes().max(1);
+                let dur = Us((frames as i64) * 1_000_000 / fmt.sample_rate.max(1) as i64);
+                self.chunk = Some(Chunk {
+                    data,
+                    pts,
+                    dur,
+                    at: 0,
+                });
             }
         }
         Ok(moved)
@@ -225,10 +247,14 @@ impl Lane {
 
     /// Writes the current chunk into the output. True if anything was written.
     fn write(&mut self) -> Result<bool> {
-        let Some(chunk) = self.chunk.as_mut() else { return Ok(false) };
+        let Some(chunk) = self.chunk.as_mut() else {
+            return Ok(false);
+        };
         let format = match &self.path {
             AudioPath::Passthrough { format, .. } => *format,
-            AudioPath::Decode { decoder, .. } => decoder.format().ok_or_else(|| Error::platform("no PCM format"))?,
+            AudioPath::Decode { decoder, .. } => decoder
+                .format()
+                .ok_or_else(|| Error::platform("no PCM format"))?,
         };
         if self.out_format != Some(format) {
             self.out = None;
@@ -241,9 +267,14 @@ impl Lane {
             self.running = false;
         }
         let out = self.out.as_mut().unwrap();
-        let n = out.write(&chunk.data[chunk.at..], chunk.pts, Duration::from_millis(8))?;
+        let len = chunk.data.len();
+        let left = len - chunk.at;
+        // Time of the first unwritten byte, and how long the rest plays.
+        let pts = chunk.pts + Us(chunk.dur.0 * chunk.at as i64 / len as i64);
+        let dur = Us(chunk.dur.0 * left as i64 / len as i64);
+        let n = out.write(&chunk.data[chunk.at..], pts, dur, Duration::from_millis(8))?;
         if n > 0 && self.anchor.is_none() {
-            self.anchor = Some(chunk.pts);
+            self.anchor = Some(pts);
         }
         if n > 0 {
             self.written_since_flush = true;
@@ -260,7 +291,9 @@ impl Lane {
         if !self.running {
             return;
         }
-        let (Some(anchor), Some(out)) = (self.anchor, self.out.as_mut()) else { return };
+        let (Some(anchor), Some(out)) = (self.anchor, self.out.as_mut()) else {
+            return;
+        };
         if let Some((played, at)) = out.played() {
             if played > Us::ZERO {
                 if let Some(fix) = self.core.clock.sync_audio(anchor + played, at) {
@@ -272,14 +305,22 @@ impl Lane {
 
     fn report(&mut self) {
         let buffered = self.out.as_ref().map_or(Us::ZERO, |o| o.buffered());
-        if !self.ready_sent && (buffered >= READY_AT || (self.input_ended && self.chunk.is_none())) {
+        if !self.ready_sent && (buffered >= READY_AT || (self.input_ended && self.chunk.is_none()))
+        {
             self.ready_sent = true;
             self.core.send(Msg::AudioReady { gen: self.gen });
         }
         let drained = self.chunk.is_none() && self.pending.is_none() && buffered <= Us::ZERO;
-        if self.input_ended && drained && !self.end_sent && (self.running || !self.written_since_flush) {
+        if self.input_ended
+            && drained
+            && !self.end_sent
+            && (self.running || !self.written_since_flush)
+        {
             self.end_sent = true;
-            self.core.send(Msg::LaneEnded { kind: Kind::Audio, gen: self.gen });
+            self.core.send(Msg::LaneEnded {
+                kind: Kind::Audio,
+                gen: self.gen,
+            });
         }
     }
 }

@@ -57,7 +57,10 @@ pub struct SimPlatform {
 
 impl SimPlatform {
     pub fn new(cfg: SimConfig) -> SimPlatform {
-        SimPlatform { cfg, world: Arc::new(Mutex::new(World::default())) }
+        SimPlatform {
+            cfg,
+            world: Arc::new(Mutex::new(World::default())),
+        }
     }
 }
 
@@ -87,7 +90,10 @@ impl Platform for SimPlatform {
             "audio/vnd.dts" | "audio/vnd.dts.hd" => Us(10_667),
             _ => Us(32_000),
         };
-        Some(Box::new(SimAudioDecoder { frame, out: VecDeque::new() }))
+        Some(Box::new(SimAudioDecoder {
+            frame,
+            out: VecDeque::new(),
+        }))
     }
     fn passthrough(&self, encoding: i32, _rate: u32, _ch: u16) -> bool {
         self.cfg.passthrough.contains(&encoding)
@@ -147,7 +153,9 @@ impl VideoDecoder for SimVideo {
     }
     fn queue(&mut self, _data: &[u8], pts: Us, key: bool) -> Result<bool> {
         if self.need_key && !key {
-            return Err(Error::platform("sim: first input after flush is not a keyframe"));
+            return Err(Error::platform(
+                "sim: first input after flush is not a keyframe",
+            ));
         }
         self.need_key = false;
         if self.inputs.len() >= SIM_INPUT_SLOTS {
@@ -170,10 +178,15 @@ impl VideoDecoder for SimVideo {
             self.work(now);
             if !self.sent_format && !self.decoded.is_empty() {
                 self.sent_format = true;
-                return Ok(Some(VideoOut::Format { width: 1920, height: 1080 }));
+                return Ok(Some(VideoOut::Format {
+                    width: 1920,
+                    height: 1080,
+                }));
             }
             let flushing = self.end_in && self.inputs.is_empty();
-            if self.out.len() < SIM_OUTPUT_SLOTS && (self.decoded.len() > self.cfg.reorder || (flushing && !self.decoded.is_empty())) {
+            if self.out.len() < SIM_OUTPUT_SLOTS
+                && (self.decoded.len() > self.cfg.reorder || (flushing && !self.decoded.is_empty()))
+            {
                 let (&pts, _) = self.decoded.iter().next().unwrap();
                 self.decoded.remove(&pts);
                 let index = self.next_index;
@@ -188,11 +201,16 @@ impl VideoDecoder for SimVideo {
             if now >= deadline {
                 return Ok(None);
             }
-            std::thread::sleep(Duration::from_micros(500).min(Duration::from_nanos((deadline - now) as u64)));
+            std::thread::sleep(
+                Duration::from_micros(500).min(Duration::from_nanos((deadline - now) as u64)),
+            );
         }
     }
     fn release(&mut self, index: usize, at_ns: Option<i64>) -> Result<()> {
-        let pts = self.out.remove(&index).ok_or_else(|| Error::platform("sim: release of unknown buffer"))?;
+        let pts = self
+            .out
+            .remove(&index)
+            .ok_or_else(|| Error::platform("sim: release of unknown buffer"))?;
         let mut w = self.world.lock().unwrap();
         match at_ns {
             Some(at) => {
@@ -228,14 +246,21 @@ impl AudioDecoder for SimAudioDecoder {
             return Ok(false);
         }
         let frames = (self.frame.0 * 48_000 / 1_000_000) as usize;
-        self.out.push_back(Pcm { pts, data: vec![0u8; frames * 4] });
+        self.out.push_back(Pcm {
+            pts,
+            data: vec![0u8; frames * 4],
+        });
         Ok(true)
     }
     fn dequeue(&mut self, _wait: Duration) -> Result<Option<Pcm>> {
         Ok(self.out.pop_front())
     }
     fn format(&self) -> Option<AudioFormat> {
-        Some(AudioFormat { encoding: encoding::PCM_16, sample_rate: 48_000, channels: 2 })
+        Some(AudioFormat {
+            encoding: encoding::PCM_16,
+            sample_rate: 48_000,
+            channels: 2,
+        })
     }
     fn flush(&mut self) -> Result<()> {
         self.out.clear();
@@ -264,21 +289,10 @@ impl SimAudioOut {
         };
         (self.played_before + running).min(self.written)
     }
-    fn duration_of(&self, bytes: usize) -> Us {
-        if self.format.is_pcm() {
-            let frames = bytes / self.format.frame_bytes();
-            Us((frames as i64) * 1_000_000 / self.format.sample_rate as i64)
-        } else {
-            match self.format.encoding {
-                encoding::DTS | encoding::DTS_HD => Us(10_667),
-                _ => Us(32_000),
-            }
-        }
-    }
 }
 
 impl AudioOutput for SimAudioOut {
-    fn write(&mut self, data: &[u8], pts: Us, wait: Duration) -> Result<usize> {
+    fn write(&mut self, data: &[u8], pts: Us, dur: Us, wait: Duration) -> Result<usize> {
         let now = mono_ns();
         if self.written - self.played_now(now) >= SIM_AUDIO_BUFFER {
             std::thread::sleep(wait);
@@ -287,7 +301,8 @@ impl AudioOutput for SimAudioOut {
         if self.first_pts.is_none() {
             self.first_pts = Some(pts);
         }
-        self.written += self.duration_of(data.len());
+        let _ = self.format;
+        self.written += dur;
         Ok(data.len())
     }
     fn play(&mut self) {
@@ -311,7 +326,9 @@ impl AudioOutput for SimAudioOut {
     fn played(&mut self) -> Option<(Us, i64)> {
         let since = self.playing_since?;
         let now = mono_ns();
-        if now - since < self.cfg.audio_report_delay.as_nanos() as i64 && self.played_before == Us::ZERO {
+        if now - since < self.cfg.audio_report_delay.as_nanos() as i64
+            && self.played_before == Us::ZERO
+        {
             return None;
         }
         let played = self.played_now(now);

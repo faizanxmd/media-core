@@ -14,7 +14,7 @@
 //! and `sim` provides fake ones so the whole engine runs and is tested on a desktop.
 //!
 //! Adding a container (MP4, TS, WebM) means one new `container::Format`; adding a codec means
-//! one entry in `codec::describe`. Nothing else changes.
+//! one entry in `codec::options`. Nothing else changes.
 
 pub mod codec;
 pub mod container;

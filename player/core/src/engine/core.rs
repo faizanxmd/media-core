@@ -21,22 +21,46 @@ pub(super) enum Msg {
     Subtitle(Option<TrackId>),
     Stop,
     /// The first frame at or after the target is decoded (and shown).
-    VideoReady { gen: u64, pts: Us },
+    VideoReady {
+        gen: u64,
+        pts: Us,
+    },
     /// Audio for the target is written and waiting.
-    AudioReady { gen: u64 },
+    AudioReady {
+        gen: u64,
+    },
     /// A lane has played out the end of the file.
-    LaneEnded { kind: Kind, gen: u64 },
+    LaneEnded {
+        kind: Kind,
+        gen: u64,
+    },
     /// Frames stopped coming out of the video decoder while it had input.
-    VideoStall { gen: u64 },
-    LoaderEnded { gen: u64 },
-    LoaderError { gen: u64, error: Error },
-    LaneError { kind: Kind, error: Error },
+    VideoStall {
+        gen: u64,
+    },
+    LoaderEnded {
+        gen: u64,
+    },
+    LoaderError {
+        gen: u64,
+        error: Error,
+    },
+    LaneError {
+        kind: Kind,
+        error: Error,
+    },
 }
 
 /// How the current audio track reaches the speakers.
 pub(super) enum AudioPath {
-    Passthrough { format: AudioFormat, label: String },
-    Decode { decoder: Box<dyn AudioDecoder>, label: String },
+    Passthrough {
+        format: AudioFormat,
+        label: String,
+    },
+    Decode {
+        decoder: Box<dyn AudioDecoder>,
+        label: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -69,16 +93,33 @@ pub(super) struct Core {
     pub phase: Mutex<Option<Phase>>,
     pub playing: AtomicBool,
     pub duration: Mutex<Option<Us>>,
+    /// A seek the app asked for that the control thread hasn't taken yet: the position until then,
+    /// so the app never sees the old time flash back after asking for a new one.
+    pub asked: Mutex<Option<Us>>,
     pub cues: Mutex<Store>,
     pub source: Mutex<Option<Source>>,
 }
 
 impl Core {
-    pub fn new(platform: Arc<dyn Platform>, listener: Arc<dyn Listener>, opts: Options, tx: Sender<Msg>) -> Core {
-        let video = Queue::new(History { time: opts.history, bytes: opts.history_bytes });
+    pub fn new(
+        platform: Arc<dyn Platform>,
+        listener: Arc<dyn Listener>,
+        opts: Options,
+        tx: Sender<Msg>,
+    ) -> Core {
+        let video = Queue::new(History {
+            time: opts.history,
+            bytes: opts.history_bytes,
+        });
         // DTS-HD runs near 4 Mbit/s: 16 MB keeps 30 s of it.
-        let audio = Queue::new(History { time: opts.history, bytes: 16 << 20 });
-        let subs = Queue::new(History { time: opts.history, bytes: 1 << 20 });
+        let audio = Queue::new(History {
+            time: opts.history,
+            bytes: 16 << 20,
+        });
+        let subs = Queue::new(History {
+            time: opts.history,
+            bytes: 1 << 20,
+        });
         Core {
             platform,
             listener,
@@ -86,7 +127,12 @@ impl Core {
             tx: Mutex::new(tx),
             clock: Clock::default(),
             gen: AtomicU64::new(0),
-            seek: Mutex::new(SeekTarget { gen: 0, to: Us::ZERO, mode: SeekMode::Exact, keyframe: None }),
+            seek: Mutex::new(SeekTarget {
+                gen: 0,
+                to: Us::ZERO,
+                mode: SeekMode::Exact,
+                keyframe: None,
+            }),
             video,
             audio,
             subs,
@@ -98,6 +144,7 @@ impl Core {
             phase: Mutex::new(Some(Phase::Opening)),
             playing: AtomicBool::new(true),
             duration: Mutex::new(None),
+            asked: Mutex::new(None),
             cues: Mutex::new(Store::default()),
             source: Mutex::new(None),
         }
@@ -158,11 +205,20 @@ impl Core {
     pub fn snapshot(&self) -> Snapshot {
         let now = self.now_ns();
         let duration = *lock(&self.duration);
-        let mut position = self.clock.now(now).max(Us::ZERO);
+        let mut position = lock(&self.asked)
+            .unwrap_or_else(|| self.clock.now(now))
+            .max(Us::ZERO);
         if let Some(d) = duration {
             position = position.min(d);
         }
-        let buffered = self.video.last().into_iter().chain(self.audio.last()).min().unwrap_or(position).max(position);
+        let buffered = self
+            .video
+            .last()
+            .into_iter()
+            .chain(self.audio.last())
+            .min()
+            .unwrap_or(position)
+            .max(position);
         let mut stats = self.stats().clone();
         stats.buffer_bytes = (self.video.bytes() + self.audio.bytes() + self.subs.bytes()) as u64;
         stats.buffer_ahead_ms = (buffered - position).ms();

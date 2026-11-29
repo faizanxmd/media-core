@@ -35,7 +35,11 @@ pub enum Codec {
     Vorbis,
     Mp3,
     /// Integer PCM, little-endian unless `big_endian`.
-    Pcm { bits: u8, big_endian: bool, float: bool },
+    Pcm {
+        bits: u8,
+        big_endian: bool,
+        float: bool,
+    },
     // subtitles
     Srt,
     Ass,
@@ -50,10 +54,40 @@ impl Codec {
         use Codec::*;
         Some(match self {
             H264 | Hevc | Av1 | Vp9 | Mpeg2 => Kind::Video,
-            Aac | Ac3 | Eac3 | TrueHd | Dts | Flac | Opus | Vorbis | Mp3 | Pcm { .. } => Kind::Audio,
+            Aac | Ac3 | Eac3 | TrueHd | Dts | Flac | Opus | Vorbis | Mp3 | Pcm { .. } => {
+                Kind::Audio
+            }
             Srt | Ass | WebVtt | Pgs | VobSub => Kind::Subtitle,
             Other(_) => return None,
         })
+    }
+
+    /// The MIME type apps (and Media3) use for this codec.
+    pub fn mime(&self) -> &'static str {
+        use Codec::*;
+        match self {
+            H264 => "video/avc",
+            Hevc => "video/hevc",
+            Av1 => "video/av01",
+            Vp9 => "video/x-vnd.on2.vp9",
+            Mpeg2 => "video/mpeg2",
+            Aac => "audio/mp4a-latm",
+            Ac3 => "audio/ac3",
+            Eac3 => "audio/eac3",
+            TrueHd => "audio/true-hd",
+            Dts => "audio/vnd.dts",
+            Flac => "audio/flac",
+            Opus => "audio/opus",
+            Vorbis => "audio/vorbis",
+            Mp3 => "audio/mpeg",
+            Pcm { .. } => "audio/raw",
+            Srt => "application/x-subrip",
+            Ass => "text/x-ssa",
+            WebVtt => "text/vtt",
+            Pgs => "application/pgs",
+            VobSub => "application/vobsub",
+            Other(_) => "application/octet-stream",
+        }
     }
 
     /// The short name people see in stats ("HEVC", "DD+").
@@ -266,7 +300,10 @@ mod tests {
         // version 1.0, profile 8, level 6, rpu+bl, compat 1 (as written by mkvmerge/dovi_tool).
         let b = [1, 0, 0x10, 0x35, 0x10, 0, 0, 0];
         let d = Dovi::parse(&b).unwrap();
-        assert_eq!((d.profile, d.level, d.rpu, d.el, d.bl, d.bl_compat_id), (8, 6, true, false, true, 1));
+        assert_eq!(
+            (d.profile, d.level, d.rpu, d.el, d.bl, d.bl_compat_id),
+            (8, 6, true, false, true, 1)
+        );
         assert_eq!(d.label(), "8.1");
     }
 }

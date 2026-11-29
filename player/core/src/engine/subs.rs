@@ -5,7 +5,7 @@ use super::core::{lock, Core};
 use super::queue::Pop;
 use super::Event;
 use crate::media::{MediaInfo, TrackId};
-use crate::subtitle::{self, Body, Cue, Decoder, Item};
+use crate::subtitle::{self, Body, Cue, Decoder, Item, Sidecar, SIDECAR_BASE};
 use crate::time::Us;
 use std::sync::Arc;
 use std::time::Duration;
@@ -36,7 +36,11 @@ impl Store {
                 }
             }
             Item::Cue(c) => {
-                if self.cues.iter().any(|x| x.start == c.start && x.body == c.body) {
+                if self
+                    .cues
+                    .iter()
+                    .any(|x| x.start == c.start && x.body == c.body)
+                {
                     return; // read twice (a seek back over it)
                 }
                 let at = self.cues.partition_point(|x| x.start <= c.start);
@@ -48,25 +52,78 @@ impl Store {
         }
     }
 
+    /// A whole sidecar file's cues, if that track is still the one chosen.
+    fn fill(&mut self, track: TrackId, cues: Vec<Cue>) {
+        if self.track == Some(track) {
+            self.cues = cues;
+        }
+    }
+
     pub fn at(&self, t: Us) -> Vec<Cue> {
         let end = self.cues.partition_point(|c| c.start <= t);
-        self.cues[..end].iter().rev().take(64).filter(|c| c.end > t).cloned().collect::<Vec<_>>().into_iter().rev().collect()
+        self.cues[..end]
+            .iter()
+            .rev()
+            .take(64)
+            .filter(|c| c.end > t)
+            .cloned()
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect()
+    }
+}
+
+/// Reads a sidecar whole. A file that can't be read just shows nothing; it never stops playback.
+fn load(core: &Core, s: &Sidecar) -> Vec<Cue> {
+    const MAX: u64 = 16 << 20;
+    let read = || -> crate::error::Result<Vec<u8>> {
+        let mut opts = core.opts.http.clone();
+        opts.cache = 4 << 20;
+        opts.read_ahead = 1 << 20;
+        let src = crate::io::open(&s.uri, opts)?;
+        let len = src.len().unwrap_or(MAX).min(MAX);
+        let mut buf = vec![0u8; len as usize];
+        let mut at = 0usize;
+        while at < buf.len() {
+            match src.read_at(at as u64, &mut buf[at..]) {
+                Ok(0) | Err(crate::error::Error::Eof) => break,
+                Ok(n) => at += n,
+                Err(e) => return Err(e),
+            }
+        }
+        buf.truncate(at);
+        src.cancel();
+        Ok(buf)
+    };
+    match read() {
+        Ok(b) => subtitle::file::parse(&b, &s.codec),
+        Err(_) => Vec::new(),
     }
 }
 
 pub(super) fn run(core: Arc<Core>, info: Arc<MediaInfo>) {
-    let mut gen = 0u64;
     let mut track: Option<TrackId> = None;
     let mut dec: Option<Box<dyn Decoder>> = None;
     let mut showing: Vec<Cue> = Vec::new();
     while !core.stopping() {
-        let g = core.gen();
-        if g != gen {
-            gen = g;
+        let gen = core.gen();
+        {
+            // Checked every turn: a switch to a sidecar doesn't restart the pipeline.
             let t = lock(&core.cues).track;
             if t != track {
                 track = t;
-                dec = t.and_then(|id| info.track(id)).and_then(subtitle::decoder);
+                dec = None;
+                match t {
+                    Some(id) if id >= SIDECAR_BASE => {
+                        if let Some(s) = core.opts.sidecars.get((id - SIDECAR_BASE) as usize) {
+                            let cues = load(&core, s);
+                            lock(&core.cues).fill(id, cues);
+                        }
+                    }
+                    Some(id) => dec = info.track(id).and_then(subtitle::decoder),
+                    None => {}
+                }
             }
         }
         match core.subs.pop(gen, Duration::from_millis(40)) {

@@ -50,7 +50,9 @@ impl Decoder for Pgs {
         while i + 3 <= d.len() {
             let kind = d[i];
             let len = u16::from_be_bytes([d[i + 1], d[i + 2]]) as usize;
-            let Some(seg) = d.get(i + 3..i + 3 + len) else { break };
+            let Some(seg) = d.get(i + 3..i + 3 + len) else {
+                break;
+            };
             i += 3 + len;
             match kind {
                 PCS => self.composition(seg),
@@ -70,7 +72,10 @@ impl Pgs {
         if s.len() < 11 {
             return;
         }
-        self.canvas = (u16::from_be_bytes([s[0], s[1]]), u16::from_be_bytes([s[2], s[3]]));
+        self.canvas = (
+            u16::from_be_bytes([s[0], s[1]]),
+            u16::from_be_bytes([s[2], s[3]]),
+        );
         let state = s[7];
         if state & 0x80 != 0 {
             // Epoch start: everything before is forgotten.
@@ -127,7 +132,8 @@ impl Pgs {
             if s.len() < 11 {
                 return;
             }
-            let len = ((s[4] as usize) << 16 | (s[5] as usize) << 8 | s[6] as usize).saturating_sub(4);
+            let len =
+                ((s[4] as usize) << 16 | (s[5] as usize) << 8 | s[6] as usize).saturating_sub(4);
             let o = Object {
                 width: u16::from_be_bytes([s[7], s[8]]),
                 height: u16::from_be_bytes([s[9], s[10]]),
@@ -142,9 +148,13 @@ impl Pgs {
 
     fn end(&mut self, pts: Us) -> Vec<Item> {
         let mut out = vec![Item::Clear(pts)];
-        let Some(pal) = self.palettes.get(&self.palette_id) else { return out };
+        let Some(pal) = self.palettes.get(&self.palette_id) else {
+            return out;
+        };
         for pl in &self.shown {
-            let Some(o) = self.objects.get(&pl.object) else { continue };
+            let Some(o) = self.objects.get(&pl.object) else {
+                continue;
+            };
             if o.width == 0 || o.height == 0 || o.rle.len() < o.len.min(1) {
                 continue;
             }
@@ -181,7 +191,7 @@ impl Pgs {
     }
 }
 
-/// BT.709 limited-range YCbCr + alpha to premultiplied ARGB.
+/// BT.709 limited-range YCbCr + alpha to ARGB (not premultiplied, as Android's Color ints are).
 fn ycbcra_to_argb(y: u8, cr: u8, cb: u8, a: u8) -> u32 {
     let y = (y as f32 - 16.0) * 255.0 / 219.0;
     let cb = (cb as f32 - 128.0) * 255.0 / 224.0;
@@ -189,8 +199,7 @@ fn ycbcra_to_argb(y: u8, cr: u8, cb: u8, a: u8) -> u32 {
     let r = y + 1.5748 * cr;
     let g = y - 0.1873 * cb - 0.4681 * cr;
     let b = y + 1.8556 * cb;
-    let af = a as f32 / 255.0;
-    let c = |v: f32| ((v.clamp(0.0, 255.0) * af).round() as u32) & 0xFF;
+    let c = |v: f32| (v.clamp(0.0, 255.0).round() as u32) & 0xFF;
     (a as u32) << 24 | c(r) << 16 | c(g) << 8 | c(b)
 }
 
