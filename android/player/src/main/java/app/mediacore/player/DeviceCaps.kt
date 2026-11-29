@@ -58,7 +58,7 @@ object DeviceCaps {
      * HDMI plug broadcast (sticky) lists what the TV or receiver says it decodes, as ExoPlayer reads.
      */
     private fun passthrough(context: Context): List<String> {
-        val compressed = intArrayOf(
+        val compressed = listOf(
             18, // AudioFormat.ENCODING_E_AC3_JOC (API 28): DD+ with Atmos
             AudioFormat.ENCODING_E_AC3,
             AudioFormat.ENCODING_AC3,
