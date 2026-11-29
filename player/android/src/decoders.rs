@@ -1,20 +1,71 @@
 //! The engine's decoder traits on top of MediaCodec.
 
 use crate::mediacodec::{Codec, Output};
-use crate::ndk::{ANativeWindow, BUFFER_FLAG_END_OF_STREAM, BUFFER_FLAG_KEY_FRAME};
+use crate::ndk::{
+    ANativeWindow, BUFFER_FLAG_CODEC_CONFIG, BUFFER_FLAG_END_OF_STREAM, BUFFER_FLAG_KEY_FRAME,
+};
 use coreplayer::codec::DecoderConfig;
 use coreplayer::platform::{AudioDecoder, AudioFormat, Pcm, VideoDecoder, VideoOut};
 use coreplayer::{Result, Us};
 use std::time::Duration;
 
+/// MediaCodec forgets the setup bytes (csd) given at configure time when it is flushed, and
+/// then takes input forever without producing anything. So a flush with nothing queued since
+/// the last one is skipped, and after a real flush the setup bytes are queued again, marked as
+/// codec config, before the next sample.
+struct Setup {
+    csd: Vec<Vec<u8>>,
+    /// How many of `csd` still have to be queued again.
+    owed: usize,
+    /// Something was queued since start or the last flush.
+    fed: bool,
+}
+
+impl Setup {
+    fn new(cfg: &DecoderConfig) -> Setup {
+        Setup {
+            csd: cfg.csd.clone(),
+            owed: 0,
+            fed: false,
+        }
+    }
+
+    /// Queues what's owed; false while the codec has no free input buffer for it.
+    fn repay(&mut self, codec: &mut Codec) -> Result<bool> {
+        while self.owed > 0 {
+            let i = self.csd.len() - self.owed;
+            if !codec.queue(&self.csd[i], 0, BUFFER_FLAG_CODEC_CONFIG)? {
+                return Ok(false);
+            }
+            self.owed -= 1;
+        }
+        Ok(true)
+    }
+
+    fn flush(&mut self, codec: &mut Codec) -> Result<()> {
+        if !self.fed {
+            return Ok(());
+        }
+        codec.flush()?;
+        self.fed = false;
+        self.owed = self.csd.len();
+        Ok(())
+    }
+}
+
 pub struct Video {
     codec: Codec,
+    setup: Setup,
+    /// A frame came out since start or the last flush (logged once each time, for debugging).
+    out: bool,
 }
 
 impl Video {
     pub fn open(name: &str, cfg: &DecoderConfig, window: *mut ANativeWindow) -> Result<Video> {
         Ok(Video {
             codec: Codec::open(name, cfg, window)?,
+            setup: Setup::new(cfg),
+            out: false,
         })
     }
 }
@@ -24,11 +75,19 @@ impl VideoDecoder for Video {
         self.codec.name.clone()
     }
     fn queue(&mut self, data: &[u8], pts: Us, key: bool) -> Result<bool> {
-        self.codec
-            .queue(data, pts.0, if key { BUFFER_FLAG_KEY_FRAME } else { 0 })
+        if !self.setup.repay(&mut self.codec)? {
+            return Ok(false);
+        }
+        let ok = self
+            .codec
+            .queue(data, pts.0, if key { BUFFER_FLAG_KEY_FRAME } else { 0 })?;
+        self.setup.fed |= ok;
+        Ok(ok)
     }
     fn queue_end(&mut self) -> Result<bool> {
-        self.codec.queue(&[], 0, BUFFER_FLAG_END_OF_STREAM)
+        let ok = self.codec.queue(&[], 0, BUFFER_FLAG_END_OF_STREAM)?;
+        self.setup.fed |= ok;
+        Ok(ok)
     }
     fn dequeue(&mut self, wait: Duration) -> Result<Option<VideoOut>> {
         match self.codec.dequeue(wait.as_micros() as i64)? {
@@ -36,6 +95,11 @@ impl VideoDecoder for Video {
                 if info.flags & BUFFER_FLAG_END_OF_STREAM != 0 {
                     self.codec.release(index, None)?;
                     return Ok(Some(VideoOut::End));
+                }
+                if !self.out {
+                    self.out = true;
+                    let pts = Us(info.presentation_time_us);
+                    crate::ndk::log(crate::ndk::LOG_INFO, &format!("video: first frame {pts}"));
                 }
                 Ok(Some(VideoOut::Frame {
                     index,
@@ -57,6 +121,7 @@ impl VideoDecoder for Video {
                     (Some(l), Some(r), Some(t), Some(b)) => (r - l + 1, b - t + 1),
                     _ => (w, h),
                 };
+                crate::ndk::log(crate::ndk::LOG_INFO, &format!("video: output {w}x{h}"));
                 Ok(Some(VideoOut::Format {
                     width: w.max(0) as u32,
                     height: h.max(0) as u32,
@@ -69,14 +134,14 @@ impl VideoDecoder for Video {
         self.codec.release(index, at_ns)
     }
     fn flush(&mut self) -> Result<()> {
-        self.codec.flush()
+        self.out = false;
+        self.setup.flush(&mut self.codec)
     }
 }
 
-impl Video {}
-
 pub struct Audio {
     codec: Codec,
+    setup: Setup,
     format: Option<AudioFormat>,
 }
 
@@ -84,6 +149,7 @@ impl Audio {
     pub fn open(name: &str, cfg: &DecoderConfig) -> Result<Audio> {
         Ok(Audio {
             codec: Codec::open(name, cfg, std::ptr::null_mut())?,
+            setup: Setup::new(cfg),
             format: None,
         })
     }
@@ -94,7 +160,12 @@ impl AudioDecoder for Audio {
         self.codec.name.clone()
     }
     fn queue(&mut self, data: &[u8], pts: Us) -> Result<bool> {
-        self.codec.queue(data, pts.0, 0)
+        if !self.setup.repay(&mut self.codec)? {
+            return Ok(false);
+        }
+        let ok = self.codec.queue(data, pts.0, 0)?;
+        self.setup.fed |= ok;
+        Ok(ok)
     }
     fn dequeue(&mut self, wait: Duration) -> Result<Option<Pcm>> {
         loop {
@@ -125,7 +196,7 @@ impl AudioDecoder for Audio {
         self.format
     }
     fn flush(&mut self) -> Result<()> {
-        self.codec.flush()
+        self.setup.flush(&mut self.codec)
     }
 }
 

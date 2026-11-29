@@ -62,6 +62,7 @@ impl Listener for Bridge {
             })(),
             other => match json::event(other) {
                 Some((kind, body)) => (|| {
+                    ndk::log(ndk::LOG_INFO, &format!("event {kind} {body}"));
                     let s = env.new_string(body)?;
                     env.call_method(
                         self.obj.as_obj(),
