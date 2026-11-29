@@ -419,12 +419,12 @@ func standardizeFile(ctx context.Context, c jobCtx, path string, tp *TrackPlan) 
 		return path, err
 	}
 
-	if outDur := duration(ctx, out); srcDur <= 0 || outDur <= 0 || math.Abs(outDur-srcDur) > 1.0 {
-		return path, fmt.Errorf("verify failed: new file runs %.1f s, original %.1f s; kept original", outDur, srcDur)
-	}
 	outStreams, err := probeStreams(ctx, out)
 	if err != nil {
 		return path, fmt.Errorf("verify failed: %w; kept original", err)
+	}
+	if err := verifyStdDuration(streams, sp, srcDur, outStreams, duration(ctx, out)); err != nil {
+		return path, err
 	}
 	var outVideo, outAudio, outSubs int
 	for _, s := range outStreams {
@@ -475,6 +475,81 @@ func standardizeFile(ctx context.Context, c jobCtx, path string, tp *TrackPlan) 
 	log.Printf("[%s] standardized %s", c.id, final)
 	c.log("Standardized: " + summary)
 	return final, nil
+}
+
+// parseFFProbeDur parses ffprobe stream duration strings (seconds or HH:MM:SS[.fff]).
+func parseFFProbeDur(s string) float64 {
+	s = strings.TrimSpace(s)
+	if s == "" || s == "N/A" {
+		return 0
+	}
+	if v, err := strconv.ParseFloat(s, 64); err == nil && v > 0 {
+		return v
+	}
+	parts := strings.Split(s, ":")
+	if len(parts) != 3 {
+		return 0
+	}
+	h, err1 := strconv.Atoi(parts[0])
+	m, err2 := strconv.Atoi(parts[1])
+	sec, err3 := strconv.ParseFloat(parts[2], 64)
+	if err1 != nil || err2 != nil || err3 != nil || h < 0 || m < 0 || sec < 0 {
+		return 0
+	}
+	return float64(h)*3600 + float64(m)*60 + sec
+}
+
+func streamDur(s probeStream) float64 {
+	if d := parseFFProbeDur(s.Duration); d > 0 {
+		return d
+	}
+	return parseFFProbeDur(s.Tags.Duration)
+}
+
+// verifyStdDuration checks that the remuxed file kept the full video without
+// failing when a dropped dub track ran longer than the video itself.
+func verifyStdDuration(srcStreams []probeStream, sp stdPlan, srcFormatDur float64, outStreams []probeStream, outFormatDur float64) error {
+	var srcVDur, outVDur float64
+	for _, s := range srcStreams {
+		if s.Index == sp.VIdx {
+			srcVDur = streamDur(s)
+			break
+		}
+	}
+	for _, s := range outStreams {
+		if s.Type == "video" && s.Disp.Pic == 0 && s.Codec != "mjpeg" && s.Codec != "png" {
+			outVDur = streamDur(s)
+			break
+		}
+	}
+	if srcVDur > 0 && outVDur > 0 {
+		if math.Abs(outVDur-srcVDur) > 1.0 {
+			return fmt.Errorf("verify failed: new video runs %.1f s, original %.1f s; kept original", outVDur, srcVDur)
+		}
+		return nil
+	}
+	want := srcFormatDur
+	if srcVDur > 0 {
+		allKnown := true
+		best := srcVDur
+		for _, a := range sp.KeptAudio {
+			d := streamDur(a)
+			if d <= 0 {
+				allKnown = false
+				break
+			}
+			if d > best {
+				best = d
+			}
+		}
+		if allKnown {
+			want = best
+		}
+	}
+	if want <= 0 || outFormatDur <= 0 || math.Abs(outFormatDur-want) > 1.0 {
+		return fmt.Errorf("verify failed: new file runs %.1f s, expected %.1f s; kept original", outFormatDur, want)
+	}
+	return nil
 }
 
 // dtsCoreOnly: DTS-HD is a plain DTS track with a lossless layer on top.

@@ -678,3 +678,118 @@ func TestDTSCoreOnlyFlag(t *testing.T) {
 		}
 	}
 }
+
+func TestParseFFProbeDur(t *testing.T) {
+	cases := []struct {
+		in   string
+		want float64
+	}{
+		{"", 0},
+		{"N/A", 0},
+		{"10.5", 10.5},
+		{"02:52:35.721000000", 2*3600 + 52*60 + 35.721},
+		{"00:01:02.5", 62.5},
+		{"bad", 0},
+	}
+	for _, tc := range cases {
+		got := parseFFProbeDur(tc.in)
+		if got < tc.want-0.001 || got > tc.want+0.001 {
+			t.Errorf("parseFFProbeDur(%q) = %v, want %v", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestVerifyStdDuration(t *testing.T) {
+	vSrc := video0()
+	vSrc.Tags.Duration = "02:52:35.721000000" // 10355.721s
+	eng := pst(1, "audio", "dts", "eng", 6, 1, "")
+	eng.Tags.Duration = "02:52:35.680000000" // 10355.68s
+	hin := pst(2, "audio", "eac3", "hin", 6, 0, "")
+	hin.Tags.Duration = "02:56:46.944000000" // 10606.944s (longer dropped dub)
+
+	srcStreams := []probeStream{vSrc, eng, hin}
+	sp, err := planStandardize(srcStreams, "mkv", &TrackPlan{Manual: true, Audio: []int{1}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Output has video + kept eng duration (~10355.7s), container format duration also 10355.7s
+	vOut := video0()
+	vOut.Tags.Duration = "02:52:35.721000000"
+	if err := verifyStdDuration(srcStreams, sp, 10606.944, []probeStream{vOut}, 10355.721); err != nil {
+		t.Fatalf("dropped longer dub failed with outVDur: %v", err)
+	}
+
+	// Same when output stream has no per-stream duration (uses kept max = 10355.721)
+	if err := verifyStdDuration(srcStreams, sp, 10606.944, []probeStream{video0()}, 10355.721); err != nil {
+		t.Fatalf("dropped longer dub failed without outVDur: %v", err)
+	}
+
+	// Truncated output video fails
+	vShort := video0()
+	vShort.Duration = "10200.0"
+	if err := verifyStdDuration(srcStreams, sp, 10606.944, []probeStream{vShort}, 10200.0); err == nil {
+		t.Fatal("truncated output video passed verification")
+	}
+
+	// Missing per-stream durations falls back to format duration
+	plainSrc := []probeStream{video0(), pst(1, "audio", "ac3", "eng", 6, 1, "")}
+	plainPlan, _ := planStandardize(plainSrc, "mkv", nil)
+	if err := verifyStdDuration(plainSrc, plainPlan, 10.0, []probeStream{video0()}, 10.0); err != nil {
+		t.Fatalf("format duration fallback failed: %v", err)
+	}
+	if err := verifyStdDuration(plainSrc, plainPlan, 10.0, []probeStream{video0()}, 8.0); err == nil {
+		t.Fatal("format duration mismatch passed verification")
+	}
+}
+
+func TestStandardizeDropsLongerDubTrack(t *testing.T) {
+	needFF(t)
+	dir := t.TempDir()
+	src := filepath.Join(dir, "LongDub (2026).mkv")
+	ffrun(t, "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24:duration=3",
+		"-f", "lavfi", "-i", "sine=frequency=440:duration=3",
+		"-f", "lavfi", "-i", "sine=frequency=880:duration=6",
+		"-map", "0:v", "-map", "1:a", "-map", "2:a",
+		"-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+		"-c:a", "ac3", "-ac", "2",
+		"-metadata:s:a:0", "language=eng", "-metadata:s:a:1", "language=hin",
+		src)
+
+	ctx := context.Background()
+	if d := duration(ctx, src); d < 5.0 {
+		t.Fatalf("expected source container duration >= 5s due to longer dub, got %.2f", d)
+	}
+	streams, err := probeStreams(ctx, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	engIdx := -1
+	for _, s := range streams {
+		if s.Type == "audio" && s.Tags.Language == "eng" {
+			engIdx = s.Index
+		}
+	}
+	if engIdx < 0 {
+		t.Fatalf("missing eng track in %+v", streams)
+	}
+
+	got, err := standardizeFile(ctx, stdTestEngine(t, "longdub"), src, &TrackPlan{Manual: true, Audio: []int{engIdx}})
+	if err != nil {
+		t.Fatalf("standardizeFile failed: %v", err)
+	}
+	if d := duration(ctx, got); d < 2.5 || d > 4.0 {
+		t.Fatalf("unexpected output duration %.2f (want ~3s)", d)
+	}
+	outStreams, err := probeStreams(ctx, got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var codecs []string
+	for _, s := range outStreams {
+		codecs = append(codecs, s.Codec)
+	}
+	if strings.Join(codecs, ",") != "h264,ac3,aac" {
+		t.Fatalf("streams after: %v", codecs)
+	}
+}
