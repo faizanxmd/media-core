@@ -192,6 +192,9 @@ impl Lane {
                     }
                     _ => return Ok(false),
                 };
+                if p.data.is_empty() {
+                    return Ok(true); // nothing to play (a damaged or padding block)
+                }
                 self.atmos(&p.data);
                 let dur = p
                     .duration

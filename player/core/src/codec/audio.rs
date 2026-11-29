@@ -87,7 +87,8 @@ pub fn options(t: &Track) -> Result<Vec<DecoderConfig>> {
         }
         Codec::Ac3 => vec![cfg("audio/ac3", vec![], "DD")],
         Codec::Eac3 => vec![
-            cfg("audio/eac3-joc", vec![], "DD+ Atmos"),
+            // Decoded here, Atmos objects fold into the channels: it's DD+ either way.
+            cfg("audio/eac3-joc", vec![], "DD+"),
             cfg("audio/eac3", vec![], "DD+"),
         ],
         Codec::Dts => vec![
