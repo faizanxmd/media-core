@@ -48,7 +48,7 @@ pub fn read_size(r: &mut Reader) -> Result<Option<u64>> {
         )));
     }
     let len = b.leading_zeros() as usize + 1;
-    let mask = 0xFFu8 >> len;
+    let mask = marker_mask(len);
     let mut v = (b & mask) as u64;
     let mut all_ones = (b & mask) == mask;
     for _ in 1..len {
@@ -57,6 +57,12 @@ pub fn read_size(r: &mut Reader) -> Result<Option<u64>> {
         v = (v << 8) | x as u64;
     }
     Ok(if all_ones { None } else { Some(v) })
+}
+
+/// The value bits of a vint's first byte. An 8-byte vint (0x01) has none; `0xFF >> 8` would
+/// overflow, and in release builds wrap to keeping the marker bit.
+fn marker_mask(len: usize) -> u8 {
+    (0xFFu16 >> len) as u8
 }
 
 /// A vint from a byte slice (block headers, lace sizes): returns (value, bytes used).
@@ -69,7 +75,7 @@ pub fn vint(b: &[u8]) -> Option<(u64, usize)> {
     if b.len() < len {
         return None;
     }
-    let mut v = (first & (0xFF >> len)) as u64;
+    let mut v = (first & marker_mask(len)) as u64;
     for x in &b[1..len] {
         v = (v << 8) | *x as u64;
     }
