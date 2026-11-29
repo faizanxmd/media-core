@@ -555,6 +555,10 @@ impl Ctl {
         self.core.subs.reset(gen);
         lock(&self.core.cues).seeked();
         self.core.gen.store(gen, Ordering::Release);
+        // A read for the old place may be waiting on the network: it's not wanted any more.
+        if let Some(src) = lock(&self.core.source).as_ref() {
+            src.interrupt();
+        }
         self.loader.seek(gen, to);
         self.target = to;
         self.mode = mode;

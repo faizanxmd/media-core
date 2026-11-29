@@ -77,6 +77,8 @@ struct State {
     error: Option<String>,
     /// The server refused for good: every read fails at once with this, no more retries.
     refused: Option<String>,
+    /// Bumped by `interrupt`: a read that began before gives up.
+    interrupts: u64,
     stats: SourceStats,
     rate_at: Instant,
     rate_bytes: u64,
@@ -122,6 +124,7 @@ impl HttpSource {
                 cancelled: false,
                 error: None,
                 refused: None,
+                interrupts: 0,
                 stats: SourceStats::default(),
                 rate_at: Instant::now(),
                 rate_bytes: 0,
@@ -160,6 +163,11 @@ impl ByteSource for HttpSource {
     }
     fn cancel(&self) {
         self.inner.cancel();
+    }
+    fn interrupt(&self) {
+        let mut s = self.inner.lock();
+        s.interrupts += 1;
+        self.inner.data.notify_all();
     }
     fn stats(&self) -> SourceStats {
         let s = self.inner.lock();
@@ -228,8 +236,9 @@ impl Inner {
         let buf = &mut buf[..want];
         let deadline = Instant::now() + self.opts.read_timeout;
         let mut s = self.lock();
+        let interrupts = s.interrupts;
         loop {
-            if s.cancelled {
+            if s.cancelled || s.interrupts != interrupts {
                 return Err(Error::Cancelled);
             }
             let n = s.cache.read(offset, buf);

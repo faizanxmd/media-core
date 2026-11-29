@@ -101,6 +101,8 @@ pub(super) fn run(
                     core.set_keyframe(gen, kf);
                     done = false;
                 }
+                // A newer seek interrupted this one's reading: it's next.
+                Err(Error::Cancelled) => done = true,
                 Err(e) => {
                     core.send(Msg::LoaderError { gen, error: e });
                     done = true;
@@ -138,7 +140,12 @@ pub(super) fn run(
                     done = true;
                     break;
                 }
-                Err(Error::Cancelled) => return,
+                Err(Error::Cancelled) if core.stopping() => return,
+                // Interrupted by a seek: it's next.
+                Err(Error::Cancelled) => {
+                    done = true;
+                    break;
+                }
                 Err(e) => {
                     core.send(Msg::LoaderError { gen, error: e });
                     done = true;

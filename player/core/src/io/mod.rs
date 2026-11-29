@@ -34,6 +34,9 @@ pub trait ByteSource: Send + Sync {
     fn will_read(&self, _offset: u64) {}
     /// Wakes every blocked read with `Error::Cancelled`; the source is unusable afterwards.
     fn cancel(&self) {}
+    /// Wakes the reads blocked right now with `Error::Cancelled`, and only those: the reader
+    /// has moved on (a seek), and the source carries on.
+    fn interrupt(&self) {}
     fn stats(&self) -> SourceStats {
         SourceStats::default()
     }

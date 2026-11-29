@@ -19,6 +19,8 @@ enum Mood {
     Silent,
     /// Serves this many requests, then says 404 to every one after.
     GoneAfter(usize),
+    /// The first connection brings this many bytes and closes; later ones never answer.
+    ThenSilent(usize),
 }
 
 /// Serves `data` at http://127.0.0.1:<port>/clip with byte ranges.
@@ -31,6 +33,8 @@ fn serve(data: Arc<Vec<u8>>, mood: Mood) -> String {
             let mood = match mood {
                 Mood::GoneAfter(n) if i >= n => Mood::GoneAfter(0),
                 Mood::GoneAfter(_) => Mood::Good,
+                Mood::ThenSilent(n) if i == 0 => Mood::Drops(n),
+                Mood::ThenSilent(_) => Mood::Silent,
                 m => m,
             };
             std::thread::spawn(move || answer(s, &d, mood));
@@ -235,4 +239,24 @@ fn a_file_gone_mid_play_fails_at_once() {
     let r = src.read_at(3 << 20, &mut buf);
     assert!(matches!(r, Err(coreplayer::Error::Refused(_))), "{r:?}");
     assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+}
+
+#[test]
+fn an_interrupt_frees_a_read_waiting_on_the_network() {
+    let url = serve(Arc::new(pattern(4 << 20)), Mood::ThenSilent(100 << 10));
+    let src = io::open(&url, small_cache()).unwrap();
+    let mut buf = vec![0u8; 1000];
+    // Just past what came: the pump is on its way there, over a connection that never answers.
+    let s = src.clone();
+    let waiting = std::thread::spawn(move || {
+        let t = Instant::now();
+        (s.read_at(130 << 10, &mut vec![0u8; 1000]), t.elapsed())
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    src.interrupt();
+    let (r, took) = waiting.join().unwrap();
+    assert!(matches!(r, Err(coreplayer::Error::Cancelled)), "{r:?}");
+    assert!(took < Duration::from_secs(1), "{took:?}");
+    // The source carries on: what came is still there.
+    assert!(src.read_at(0, &mut buf).unwrap() > 0);
 }
