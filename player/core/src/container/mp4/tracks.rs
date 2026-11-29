@@ -153,11 +153,12 @@ fn edits(trak: Bx, movie_ts: u32, track_ts: u32) -> i64 {
         }
         if media == -1 {
             if movie_ts > 0 {
-                delay += (dur as i128 * track_ts as i128 / movie_ts as i128) as i64;
+                let d = dur as i128 * track_ts as i128 / movie_ts as i128;
+                delay = delay.saturating_add(d.clamp(0, i64::MAX as i128) as i64);
             }
             continue;
         }
-        return delay - media;
+        return delay.saturating_sub(media);
     }
     delay
 }
@@ -220,7 +221,8 @@ fn video(e: Bx, t: &mut Track) -> Result<()> {
                 let mut c = Cur::new(b.body);
                 if let (Ok(h), Ok(vs)) = (c.u32(), c.u32()) {
                     if h > 0 && vs > 0 && h != vs {
-                        v.display = Some((width * h / vs, height));
+                        let w = (width as u64 * h as u64 / vs as u64).min(u32::MAX as u64);
+                        v.display = Some((w as u32, height));
                     }
                 }
             }

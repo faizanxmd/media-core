@@ -43,9 +43,13 @@ fn clock(s: &str) -> Option<Us> {
         .split(':')
         .map(|p| p.trim().parse().ok())
         .collect::<Option<_>>()?;
+    // A damaged file's huge numbers make no time, rather than overflowing.
     let secs = match parts.as_slice() {
-        [h, m, s] => h * 3600 + m * 60 + s,
-        [m, s] => m * 60 + s,
+        [h, m, s] => h
+            .checked_mul(3600)?
+            .checked_add(m.checked_mul(60)?)?
+            .checked_add(*s)?,
+        [m, s] => m.checked_mul(60)?.checked_add(*s)?,
         _ => return None,
     };
     let digits: String = frac
@@ -58,7 +62,7 @@ fn clock(s: &str) -> Option<Us> {
     } else {
         digits.parse::<i64>().ok()? * 10i64.pow(6 - digits.len() as u32)
     };
-    Some(Us(secs * 1_000_000 + micros))
+    Some(Us(secs.checked_mul(1_000_000)?.checked_add(micros)?))
 }
 
 /// SRT and WebVTT share a shape: blank-line separated blocks with a "start --> end" line.
@@ -221,6 +225,13 @@ mod tests {
             texts(&parse(f.as_bytes(), &Codec::Ass)),
             vec![(2000, 4500, "<i>One, two</i>\nthree".into(), false)]
         );
+    }
+
+    #[test]
+    fn huge_times_are_no_times() {
+        assert_eq!(clock("9999999999999999:00:00,000"), None);
+        assert_eq!(clock("00:00:9223372036854775807"), None);
+        assert_eq!(clock("01:02:03,456"), Some(Us(3_723_456_000)));
     }
 
     #[test]

@@ -180,7 +180,9 @@ const DV_PROFILE_DVAV_SE: i32 = 0x200; // profile 9
 
 fn video(t: &Track) -> Result<Vec<DecoderConfig>> {
     let v = t.video.clone().unwrap_or_default();
-    let max_input = (v.width.max(1920) as usize * v.height.max(1080) as usize * 3 / 4).max(1 << 20);
+    // A compressed picture is never near 3/4 of a byte a pixel; a damaged size can't ask more.
+    let pixels = v.width.max(1920) as u64 * v.height.max(1080) as u64;
+    let max_input = (pixels * 3 / 4).clamp(1 << 20, 64 << 20) as usize;
     let refs = match t.codec {
         Codec::H264 => Some(RefCheck::H264),
         Codec::Hevc => Some(RefCheck::Hevc),
