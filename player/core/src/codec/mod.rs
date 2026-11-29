@@ -37,7 +37,10 @@ pub struct DecoderConfig {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RefCheck {
     H264,
-    Hevc,
+    /// `layers`: the stream's temporal layers, from its hvcC (0 when it doesn't say).
+    Hevc {
+        layers: u8,
+    },
 }
 
 impl RefCheck {
@@ -56,11 +59,15 @@ impl RefCheck {
                         return kind == 1 && (h >> 5) & 3 == 0;
                     }
                 }
-                RefCheck::Hevc => {
+                RefCheck::Hevc { layers } => {
                     let kind = (h >> 1) & 0x3F;
                     if kind <= 31 {
-                        // VCL: even types below 16 are sub-layer non-reference pictures.
-                        return kind < 16 && kind.is_multiple_of(2);
+                        // VCL: even types below 16 are sub-layer non-reference pictures. Only
+                        // within their own layer: a higher layer's pictures may still use
+                        // them, so only the top layer's are free to skip.
+                        let tid = au.get(s + 1).map_or(0, |b| (b & 7).saturating_sub(1));
+                        let top = layers.checked_sub(1).is_some_and(|top| tid == top);
+                        return kind < 16 && kind.is_multiple_of(2) && top;
                     }
                 }
             }
@@ -185,7 +192,13 @@ fn video(t: &Track) -> Result<Vec<DecoderConfig>> {
     let max_input = (pixels * 3 / 4).clamp(1 << 20, 64 << 20) as usize;
     let refs = match t.codec {
         Codec::H264 => Some(RefCheck::H264),
-        Codec::Hevc => Some(RefCheck::Hevc),
+        Codec::Hevc => Some(RefCheck::Hevc {
+            // hvcC: numTemporalLayers, bits 3-5 of byte 21.
+            layers: match &t.private[..] {
+                [1, rest @ ..] if rest.len() >= 22 => (rest[20] >> 3) & 7,
+                _ => 0,
+            },
+        }),
         _ => None,
     };
     let base = |mime, csd, profile, label: String, filters| DecoderConfig {
@@ -367,8 +380,16 @@ mod tests {
     fn finds_non_reference_pictures() {
         // HEVC TRAIL_N (type 0) is droppable, TRAIL_R (type 1) is not; a leading SEI is skipped.
         let au = |t: u8| vec![0, 0, 0, 1, 39 << 1, 1, 0xAA, 0, 0, 0, 1, t << 1, 1, 0xBB];
-        assert!(RefCheck::Hevc.droppable(&au(0)));
-        assert!(!RefCheck::Hevc.droppable(&au(1)));
+        let one = RefCheck::Hevc { layers: 1 };
+        assert!(one.droppable(&au(0)));
+        assert!(!one.droppable(&au(1)));
+        // Two temporal layers: a TRAIL_N in layer 0 may be what layer 1 refers to.
+        let in_layer = |t: u8, tid: u8| vec![0, 0, 0, 1, t << 1, tid + 1, 0xBB];
+        let two = RefCheck::Hevc { layers: 2 };
+        assert!(!two.droppable(&in_layer(0, 0)));
+        assert!(two.droppable(&in_layer(0, 1)));
+        // Not said: nothing is skipped.
+        assert!(!RefCheck::Hevc { layers: 0 }.droppable(&au(0)));
         // H.264: non-IDR slice with nal_ref_idc 0 is droppable.
         assert!(RefCheck::H264.droppable(&[0, 0, 0, 1, 0x01, 0x88]));
         assert!(!RefCheck::H264.droppable(&[0, 0, 0, 1, 0x41, 0x88]));
