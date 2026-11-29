@@ -10,6 +10,8 @@ use crate::time::Us;
 
 /// No real block is near this; a bigger size is a corrupt file (and would not fit 32-bit memory).
 const MAX_BLOCK: u64 = 64 << 20;
+/// How far past damage the next cluster is looked for.
+const RESYNC_SPAN: u64 = 64 << 20;
 
 impl Mkv {
     pub(super) fn next_packet(&mut self) -> Result<Packet> {
@@ -53,11 +55,23 @@ impl Mkv {
             if self.cluster_end.is_some_and(|ce| end > ce) {
                 return Err(Error::malformed("block runs past its cluster"));
             }
-            match e.id {
-                CLUSTER_TIMESTAMP => self.cluster_ts = ebml::uint(&mut self.r, &e)? as i64,
-                SIMPLE_BLOCK => self.block(&e, None, true)?,
-                BLOCK_GROUP => self.group(&e)?,
-                _ => {}
+            if e.size.is_some_and(|s| s > MAX_BLOCK) {
+                // A size no block has: its end can't be trusted either.
+                return Err(Error::malformed("Matroska block too large"));
+            }
+            let read = match e.id {
+                CLUSTER_TIMESTAMP => {
+                    ebml::uint(&mut self.r, &e).map(|t| self.cluster_ts = t as i64)
+                }
+                SIMPLE_BLOCK => self.block(&e, None, true),
+                BLOCK_GROUP => self.group(&e),
+                _ => Ok(()),
+            };
+            match read {
+                // Damage inside an element whose end is known: only it is lost, and the
+                // cluster goes on after it (a cluster can hold seconds of film).
+                Ok(()) | Err(Error::Malformed(_)) => {}
+                Err(e) => return Err(e),
             }
             self.r.seek(end);
             return Ok(());
@@ -115,10 +129,8 @@ impl Mkv {
     fn block(&mut self, e: &Element, duration_ticks: Option<i64>, key_flag: bool) -> Result<()> {
         let size = e
             .size
-            .ok_or_else(|| Error::malformed("block of unknown size"))?;
-        if size > MAX_BLOCK {
-            return Err(Error::malformed("Matroska block too large"));
-        }
+            .filter(|&s| s <= MAX_BLOCK)
+            .ok_or_else(|| Error::malformed("block of unknown or impossible size"))?;
         let size = size as usize;
         let pos = e.data;
         // Track number vint, 2-byte timestamp, flags.
@@ -154,7 +166,7 @@ impl Mkv {
             // Unreadable track: drop its packets, keep the rest of the file playing.
             return Ok(());
         }
-        let pts = self.ticks(self.cluster_ts + rel);
+        let pts = self.ticks(self.cluster_ts.saturating_add(rel));
 
         let mut frames: Vec<Vec<u8>> = if lacing == 0 {
             let mut v = Vec::with_capacity(body + strip.as_ref().map_or(0, |s| s.len()));
@@ -199,7 +211,7 @@ impl Mkv {
             }),
         };
         for (i, data) in frames.into_iter().enumerate() {
-            let step = per_frame.map_or(Us::ZERO, |d| Us(d.0 * i as i64));
+            let step = per_frame.map_or(Us::ZERO, |d| Us(d.0.saturating_mul(i as i64)));
             self.pending.push_back(Packet {
                 track,
                 pts: pts + step,
@@ -213,17 +225,28 @@ impl Mkv {
         Ok(())
     }
 
-    /// After damage: finds the next cluster and continues there.
+    /// After damage: finds the next cluster and continues there. Damage with no cluster
+    /// after it, up to the end of the file, is the end of the film.
     fn resync(&mut self, why: &str) -> Result<()> {
         let from = self.r.pos() + 1;
-        match find_cluster(&mut self.r, from, 64 << 20)? {
+        match find_cluster(&mut self.r, from, RESYNC_SPAN)? {
             Some(pos) => {
                 self.in_cluster = false;
                 self.pending.clear();
                 self.r.seek(pos);
                 Ok(())
             }
-            None => Err(Error::malformed(format!("{why}, and no cluster follows"))),
+            None => {
+                let end = match (self.r.len(), self.segment_end) {
+                    (Some(l), Some(s)) => Some(l.min(s)),
+                    (l, s) => l.or(s),
+                };
+                if end.is_some_and(|e| from.saturating_add(RESYNC_SPAN) >= e) {
+                    Err(Error::Eof)
+                } else {
+                    Err(Error::malformed(format!("{why}, and no cluster follows")))
+                }
+            }
         }
     }
 }
@@ -248,7 +271,7 @@ fn lace_sizes(raw: &[u8], lacing: u8) -> Result<Laces> {
                 loop {
                     let b = *raw.get(p).ok_or_else(bad)?;
                     p += 1;
-                    s += b as usize;
+                    s = s.checked_add(b as usize).ok_or_else(bad)?;
                     if b != 255 {
                         break;
                     }

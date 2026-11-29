@@ -182,3 +182,86 @@ fn every_kind_of_mov_pcm_comes_out_as_the_tone() {
         );
     }
 }
+
+// ---- Matroska ----
+
+/// (id, data start, data size) of the EBML elements in `b[from..to]`.
+fn ebml(b: &[u8], from: usize, to: usize) -> Vec<(u32, usize, usize)> {
+    let vint = |p: usize| {
+        let len = b[p].leading_zeros() as usize + 1;
+        (
+            len,
+            b[p..p + len]
+                .iter()
+                .fold(0usize, |a, &x| (a << 8) | x as usize),
+        )
+    };
+    let mut out = Vec::new();
+    let mut p = from;
+    while p < to {
+        let (il, id) = vint(p);
+        let (sl, raw) = vint(p + il);
+        let size = raw & ((1usize << (7 * sl)) - 1);
+        out.push((id as u32, p + il + sl, size));
+        p += il + sl + size;
+    }
+    out
+}
+
+/// The blocks of clip.mkv's clusters: (data start, data size) of each SimpleBlock.
+fn mkv_blocks(f: &[u8]) -> Vec<Vec<(usize, usize)>> {
+    let top = ebml(f, 0, f.len());
+    let seg = top.iter().find(|e| e.0 == 0x1853_8067).unwrap();
+    ebml(f, seg.1, seg.1 + seg.2)
+        .iter()
+        .filter(|e| e.0 == 0x1F43_B675)
+        .map(|c| {
+            ebml(f, c.1, c.1 + c.2)
+                .iter()
+                .filter(|e| e.0 == 0xA3)
+                .map(|e| (e.1, e.2))
+                .collect()
+        })
+        .collect()
+}
+
+fn all_packets(d: &mut dyn Demuxer) -> Result<Vec<(u64, Us)>> {
+    let mut out = Vec::new();
+    loop {
+        match d.read() {
+            Ok(p) => out.push((p.pos, p.pts)),
+            Err(Error::Eof) => return Ok(out),
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+#[test]
+fn a_damaged_mkv_block_costs_only_itself() {
+    let clean = std::fs::read(MKV).unwrap();
+    let blocks = mkv_blocks(&clean);
+    assert!(blocks.len() >= 3 && blocks[1].len() > 20);
+    let all = all_packets(&mut *open(&mem(clean.clone()))).unwrap();
+    // A block in the middle of the second cluster with a track number no file can have.
+    let (at, _) = blocks[1][10];
+    let mut bad = clean.clone();
+    bad[at] = 0;
+    let got = all_packets(&mut *open(&mem(bad))).unwrap();
+    let want: Vec<(u64, Us)> = all.into_iter().filter(|p| p.0 != at as u64).collect();
+    assert_eq!(got, want);
+}
+
+#[test]
+fn damage_at_the_end_of_an_mkv_is_its_end() {
+    let clean = std::fs::read(MKV).unwrap();
+    let blocks = mkv_blocks(&clean);
+    let last = blocks.last().unwrap();
+    // The second half of the last cluster overwritten: nothing readable follows.
+    let (from, _) = last[last.len() / 2];
+    let mut bad = clean.clone();
+    bad[from - 2..].fill(0xFF);
+    let got = all_packets(&mut *open(&mem(bad))).unwrap();
+    let all = all_packets(&mut *open(&mem(clean))).unwrap();
+    let want: Vec<(u64, Us)> = all.into_iter().filter(|p| p.0 < from as u64 - 2).collect();
+    assert_eq!(got, want);
+}
