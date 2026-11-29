@@ -31,6 +31,15 @@ pub struct SimConfig {
     pub refuse_passthrough: bool,
     /// For 300 ms after a pause, reports repeat the last one from before it, as some TVs do.
     pub stale_report_after_pause: bool,
+    /// The video decoder fails (an error from dequeue) as the Nth picture comes out, counting
+    /// pictures from every decoder made: a codec error mid-film.
+    pub video_errors: Vec<u64>,
+    /// The audio output dies at the Nth write, counting writes to every output made, and
+    /// refuses every write after (Android's dead AudioTrack: HDMI replugged, audio server
+    /// restarted).
+    pub audio_deaths: Vec<u64>,
+    /// Every Nth picture takes this much longer to decode (a busy TV).
+    pub hiccups: Option<(u64, Duration)>,
 }
 
 impl Default for SimConfig {
@@ -44,6 +53,9 @@ impl Default for SimConfig {
             freeze_after_flush: Vec::new(),
             refuse_passthrough: false,
             stale_report_after_pause: false,
+            video_errors: Vec::new(),
+            audio_deaths: Vec::new(),
+            hiccups: None,
         }
     }
 }
@@ -58,6 +70,14 @@ pub struct World {
     pub heard: Vec<(i64, Us)>,
     pub errors: Vec<String>,
     pub decoder_flushes: u32,
+    pub video_decoders: u32,
+    pub audio_outputs: u32,
+    /// Pictures out of every video decoder, and writes to every audio output.
+    pub frames_out: u64,
+    pub writes: u64,
+    /// Decoder errors and output deaths that happened.
+    pub video_failures: u32,
+    pub audio_deaths: u32,
 }
 
 pub struct SimPlatform {
@@ -79,6 +99,7 @@ impl Platform for SimPlatform {
         cfg.mime != "video/dolby-vision" || self.cfg.dolby_vision
     }
     fn video_decoder(&self, cfg: &DecoderConfig) -> Option<Box<dyn VideoDecoder>> {
+        self.world.lock().unwrap().video_decoders += 1;
         Some(Box::new(SimVideo {
             name: format!("sim.{}", cfg.mime),
             cfg: self.cfg.clone(),
@@ -94,6 +115,8 @@ impl Platform for SimPlatform {
             sent_format: false,
             flushes: 0,
             frozen: false,
+            failed: false,
+            decoded_n: 0,
         }))
     }
     fn audio_decoder(&self, cfg: &DecoderConfig) -> Option<Box<dyn AudioDecoder>> {
@@ -115,6 +138,7 @@ impl Platform for SimPlatform {
         if self.cfg.refuse_passthrough && !pcm {
             return Err(Error::platform("the output refused compressed sound"));
         }
+        self.world.lock().unwrap().audio_outputs += 1;
         Ok(Box::new(SimAudioOut {
             format: *format,
             cfg: self.cfg.clone(),
@@ -126,6 +150,7 @@ impl Platform for SimPlatform {
             last_report: None,
             paused: false,
             repeat_until: 0,
+            dead: false,
         }))
     }
 }
@@ -147,6 +172,10 @@ struct SimVideo {
     sent_format: bool,
     flushes: u32,
     frozen: bool,
+    /// A codec error happened: like a real MediaCodec, it is unusable from then on.
+    failed: bool,
+    /// Pictures decoded, for the hiccups.
+    decoded_n: u64,
 }
 
 const SIM_INPUT_SLOTS: usize = 6;
@@ -164,7 +193,12 @@ impl SimVideo {
             if start + step > now {
                 break;
             }
-            self.busy_until = start + step;
+            self.decoded_n += 1;
+            let extra = match self.cfg.hiccups {
+                Some((n, d)) if self.decoded_n.is_multiple_of(n) => d.as_nanos() as i64,
+                _ => 0,
+            };
+            self.busy_until = start + step + extra;
             self.inputs.pop_front();
             self.decoded.insert(pts, ());
         }
@@ -196,6 +230,9 @@ impl VideoDecoder for SimVideo {
         Ok(true)
     }
     fn dequeue(&mut self, wait: Duration) -> Result<Option<VideoOut>> {
+        if self.failed {
+            return Err(Error::platform("sim: the decoder failed"));
+        }
         let deadline = mono_ns() + wait.as_nanos() as i64;
         loop {
             let now = mono_ns();
@@ -213,6 +250,14 @@ impl VideoDecoder for SimVideo {
             {
                 let (&pts, _) = self.decoded.iter().next().unwrap();
                 self.decoded.remove(&pts);
+                let mut w = self.world.lock().unwrap();
+                w.frames_out += 1;
+                if self.cfg.video_errors.contains(&w.frames_out) {
+                    w.video_failures += 1;
+                    self.failed = true;
+                    return Err(Error::platform("sim: codec error"));
+                }
+                drop(w);
                 let index = self.next_index;
                 self.next_index += 1;
                 self.out.insert(index, pts);
@@ -310,6 +355,7 @@ struct SimAudioOut {
     paused: bool,
     /// Until then (ns), reports repeat `last_report`.
     repeat_until: i64,
+    dead: bool,
 }
 
 impl SimAudioOut {
@@ -324,6 +370,17 @@ impl SimAudioOut {
 
 impl AudioOutput for SimAudioOut {
     fn write(&mut self, data: &[u8], pts: Us, dur: Us, wait: Duration) -> Result<usize> {
+        if !self.dead {
+            let mut w = self.world.lock().unwrap();
+            w.writes += 1;
+            if self.cfg.audio_deaths.contains(&w.writes) {
+                w.audio_deaths += 1;
+                self.dead = true;
+            }
+        }
+        if self.dead {
+            return Err(Error::platform("sim: the audio output is dead"));
+        }
         let now = mono_ns();
         if self.written - self.played_now(now) >= SIM_AUDIO_BUFFER {
             std::thread::sleep(wait);
@@ -358,6 +415,9 @@ impl AudioOutput for SimAudioOut {
         }
     }
     fn played(&mut self) -> Option<(Us, i64)> {
+        if self.dead {
+            return None;
+        }
         let since = self.playing_since?;
         if mono_ns() < self.repeat_until {
             if let Some(r) = self.last_report {

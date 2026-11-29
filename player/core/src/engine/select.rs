@@ -39,6 +39,8 @@ pub(super) struct VideoSetup {
     pub filters: Vec<Box<dyn Filter>>,
     pub refs: Option<codec::RefCheck>,
     pub label: String,
+    /// What the decoder was made for: a failed one is replaced with another of the same.
+    pub cfg: codec::DecoderConfig,
 }
 
 /// The main video track with the best decoder the device has for it.
@@ -61,7 +63,8 @@ pub(super) fn video(info: &MediaInfo, p: &dyn Platform) -> Option<Result<VideoSe
                 decoder,
                 filters: build_filters(&cfg.filters),
                 refs: cfg.refs,
-                label: cfg.label,
+                label: cfg.label.clone(),
+                cfg,
             }));
         }
     }

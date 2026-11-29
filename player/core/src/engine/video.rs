@@ -10,13 +10,13 @@ use super::core::{Core, Msg};
 use super::queue::Pop;
 use super::select::VideoSetup;
 use super::Event;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::media::{Kind, Packet};
-use crate::platform::VideoOut;
+use crate::platform::{VideoDecoder, VideoOut};
 use crate::time::Us;
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// A frame later than this is dropped instead of shown.
 const DROP_LATE: Us = Us::from_ms(45);
@@ -46,6 +46,8 @@ struct Lane {
     lateness_n: u32,
     /// The picture size last told to the app.
     size: (u32, u32),
+    /// When failed decoders were replaced, recently.
+    replaced: Vec<Instant>,
 }
 
 pub(super) fn run(core: Arc<Core>, setup: VideoSetup, aspect: f32) {
@@ -68,13 +70,20 @@ pub(super) fn run(core: Arc<Core>, setup: VideoSetup, aspect: f32) {
         lateness_sum: 0.0,
         lateness_n: 0,
         size: (0, 0),
+        replaced: Vec::new(),
     };
     while !lane.core.stopping() {
         if let Err(e) = lane.step() {
-            lane.core.send(Msg::LaneError {
-                kind: Kind::Video,
-                error: e,
-            });
+            // A codec error mid-film: a new decoder, restarted where we are (control counts
+            // it as a stall), as ExoPlayer recovers once from a codec error. Repeated, it's
+            // the end.
+            match lane.replace_decoder(e) {
+                Ok(()) => lane.core.send(Msg::VideoStall { gen: lane.gen }),
+                Err(error) => lane.core.send(Msg::LaneError {
+                    kind: Kind::Video,
+                    error,
+                }),
+            }
             // Wait for control to seek (new generation) before trying again.
             let g = lane.gen;
             while lane.core.gen() == g && !lane.core.stopping() {
@@ -84,7 +93,59 @@ pub(super) fn run(core: Arc<Core>, setup: VideoSetup, aspect: f32) {
     }
 }
 
+/// Stands in while a failed decoder is replaced.
+struct Gone;
+
+impl VideoDecoder for Gone {
+    fn name(&self) -> String {
+        String::new()
+    }
+    fn queue(&mut self, _: &[u8], _: Us, _: bool) -> Result<bool> {
+        Err(Error::platform("no video decoder"))
+    }
+    fn queue_end(&mut self) -> Result<bool> {
+        Err(Error::platform("no video decoder"))
+    }
+    fn dequeue(&mut self, _: Duration) -> Result<Option<VideoOut>> {
+        Err(Error::platform("no video decoder"))
+    }
+    fn release(&mut self, _: usize, _: Option<i64>) -> Result<()> {
+        Err(Error::platform("no video decoder"))
+    }
+    fn flush(&mut self) -> Result<()> {
+        Err(Error::platform("no video decoder"))
+    }
+}
+
+/// Failed decoders are replaced at most this many times in `REPLACE_WINDOW`.
+const MAX_REPLACED: usize = 3;
+const REPLACE_WINDOW: Duration = Duration::from_secs(30);
+
 impl Lane {
+    /// Swaps a failed decoder for a new one; the error back when that's not to be.
+    fn replace_decoder(&mut self, e: Error) -> Result<()> {
+        let now = Instant::now();
+        self.replaced
+            .retain(|t| now.duration_since(*t) <= REPLACE_WINDOW);
+        if self.replaced.len() >= MAX_REPLACED || matches!(e, Error::Cancelled) {
+            return Err(e);
+        }
+        self.replaced.push(now);
+        self.core
+            .log(&format!("video decoder failed ({e}): making a new one"));
+        // The old one goes first: a TV may have only one hardware decoder for 4K.
+        self.held.clear();
+        self.pending = None;
+        self.s.decoder = Box::new(Gone);
+        self.s.decoder = self
+            .core
+            .platform
+            .video_decoder(&self.s.cfg)
+            .ok_or_else(|| Error::platform(format!("no new decoder after: {e}")))?;
+        self.core.stats().video_decoder = self.s.decoder.name();
+        Ok(())
+    }
+
     fn reset(&mut self, gen: u64) -> Result<()> {
         self.held.clear();
         self.s.decoder.flush()?;

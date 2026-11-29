@@ -12,6 +12,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
+use std::time::Instant;
 
 /// Report ready once this much is written (or the input ended).
 const READY_AT: Us = Us::from_ms(120);
@@ -50,7 +51,16 @@ struct Lane {
     written_since_flush: bool,
     /// What the hardware last said it had played since the flush.
     played: Us,
+    /// The output took sound: if it fails now, it died (rather than refused to start).
+    out_worked: bool,
+    /// When outputs that died were replaced, in the last half minute.
+    revived: VecDeque<Instant>,
 }
+
+/// Outputs that die are replaced at most this many times in `REVIVE_WINDOW`; then the sound
+/// is given up on, as broken.
+const MAX_REVIVALS: usize = 3;
+const REVIVE_WINDOW: Duration = Duration::from_secs(30);
 
 pub(super) fn run(core: Arc<Core>, path: AudioPath) {
     let mut lane = Lane {
@@ -72,6 +82,8 @@ pub(super) fn run(core: Arc<Core>, path: AudioPath) {
         end_sent: false,
         written_since_flush: false,
         played: Us::ZERO,
+        out_worked: false,
+        revived: VecDeque::new(),
     };
     while !lane.core.stopping() {
         if let Err(e) = lane.step() {
@@ -171,6 +183,22 @@ impl Lane {
                 self.volume = vol;
             }
         }
+    }
+
+    fn may_revive(&mut self) -> bool {
+        let now = Instant::now();
+        while self
+            .revived
+            .front()
+            .is_some_and(|t| now.duration_since(*t) > REVIVE_WINDOW)
+        {
+            self.revived.pop_front();
+        }
+        if self.revived.len() >= MAX_REVIVALS {
+            return false;
+        }
+        self.revived.push_back(now);
+        true
     }
 
     fn keep_from(&mut self) -> Option<Us> {
@@ -329,6 +357,7 @@ impl Lane {
             self.out = Some(o);
             self.out_format = Some(format);
             self.running = false;
+            self.out_worked = false;
         }
         let out = self.out.as_mut().unwrap();
         let len = chunk.data.len();
@@ -336,12 +365,30 @@ impl Lane {
         // Time of the first unwritten byte, and how long the rest plays.
         let pts = chunk.pts + Us(chunk.dur.0 * chunk.at as i64 / len as i64);
         let dur = Us(chunk.dur.0 * left as i64 / len as i64);
-        let n = out.write(&chunk.data[chunk.at..], pts, dur, Duration::from_millis(8))?;
-        if n > 0 && self.anchor.is_none() {
-            self.anchor = Some(pts);
-        }
+        let n = match out.write(&chunk.data[chunk.at..], pts, dur, Duration::from_millis(8)) {
+            Ok(n) => n,
+            Err(e) if self.out_worked && self.may_revive() => {
+                // The output died under us (Android's dead AudioTrack: HDMI replugged, the
+                // audio server restarted). A new one carries on from here; what the old one
+                // held is lost, and the clock re-anchors on the new one.
+                self.core
+                    .log(&format!("sound output died ({e}): opening a new one"));
+                self.out = None;
+                self.out_format = None;
+                self.anchor = None;
+                self.played = Us::ZERO;
+                self.gaps.clear();
+                self.running = false;
+                return Ok(true);
+            }
+            Err(e) => return Err(e),
+        };
         if n > 0 {
+            if self.anchor.is_none() {
+                self.anchor = Some(pts);
+            }
             self.written_since_flush = true;
+            self.out_worked = true;
         }
         chunk.at += n;
         if chunk.at >= chunk.data.len() {
