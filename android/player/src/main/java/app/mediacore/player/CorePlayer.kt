@@ -305,6 +305,7 @@ class CorePlayer(
             listOf(it.uri.toString(), it.mimeType.orEmpty(), it.language.orEmpty(), it.label.orEmpty().replace('|', '/'),
                 if (forced) "1" else "0", if (sdh) "1" else "0").joinToString("|")
         }.toTypedArray()
+        val startPaused = !playWhenReady
         opener.execute {
             val hdr = runCatching { headers(uri) }.getOrDefault(emptyList()).toTypedArray()
             val caps = DeviceCaps.lines(app)
@@ -312,7 +313,11 @@ class CorePlayer(
             // open or finds its handle to close: never a player left drawing on a dead surface.
             val h = synchronized(s) {
                 if (s.closed) 0L
-                else NativePlayer.open(uri.toString(), hdr, sf, caps, s, s.startUs, prefs, sidecars).also { s.native = it }
+                else NativePlayer.open(uri.toString(), hdr, sf, caps, s, s.startUs, prefs, sidecars).also {
+                    s.native = it
+                    // The engine starts out playing; told at once, it never makes a sound first.
+                    if (startPaused && it != 0L) NativePlayer.pause(it)
+                }
             }
             main.post { opened(s, h) }
         }
@@ -328,8 +333,8 @@ class CorePlayer(
         applyVolume()
         s.pendingSeekUs?.let { NativePlayer.seek(h, it, exactSeeks) }
         s.pendingSeekUs = null
-        applyPlay() // the engine starts out playing: this pauses it when it shouldn't
-        applySelection(params)
+        applyPlay()
+        applySelection(s.openedWith)
         invalidateState()
     }
 
@@ -489,7 +494,7 @@ class CorePlayer(
                 s.video = j.idOr("video")
                 s.audio = j.idOr("audio")
                 s.text = j.idOr("text")
-                applySelection(params)
+                applySelection(s.openedWith)
             }
             EV_PHASE -> {
                 s.phase = j.optString("phase")
@@ -547,6 +552,8 @@ class CorePlayer(
         var pendingSeekUs: Long? = null
         var lastError: Pair<String, String>? = null
         val snap = LongArray(7)
+        /** The selection the engine was opened with: a change made while it opened applies after. */
+        val openedWith = params
 
         override fun openAudio(encoding: Int, sampleRate: Int, channels: Int): AudioOut? =
             AudioOut.open(encoding, sampleRate, channels)
