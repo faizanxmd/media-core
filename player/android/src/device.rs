@@ -101,7 +101,8 @@ fn fits(d: &DecoderInfo, cfg: &DecoderConfig) -> bool {
         *dp == p
             // HEVC Main 10 decoders play HDR10 even when they don't list the HDR10 profile.
             || (!dolby && p == 0x1000 && *dp == 0x2)
-            || (!dolby && cfg.mime == "video/avc")
+            // Every H.264 decoder plays 8-bit High, listed or not.
+            || (cfg.mime == "video/avc" && p == 0x08)
     })
 }
 

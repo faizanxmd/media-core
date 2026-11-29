@@ -161,6 +161,9 @@ pub fn options(t: &Track) -> Result<Vec<DecoderConfig>> {
 
 // MediaCodecInfo.CodecProfileLevel constants.
 const AVC_PROFILE_HIGH: i32 = 0x08;
+const AVC_PROFILE_HIGH10: i32 = 0x10;
+const AVC_PROFILE_HIGH422: i32 = 0x20;
+const AVC_PROFILE_HIGH444: i32 = 0x40;
 const HEVC_PROFILE_MAIN: i32 = 0x01;
 const HEVC_PROFILE_MAIN10: i32 = 0x02;
 const HEVC_PROFILE_MAIN10_HDR10: i32 = 0x1000;
@@ -232,10 +235,14 @@ fn video(t: &Track) -> Result<Vec<DecoderConfig>> {
             let filters = vec![FilterKind::AnnexB {
                 length_size: a.length_size,
             }];
-            let profile = if a.profile >= 100 {
-                Some(AVC_PROFILE_HIGH)
-            } else {
-                None
+            // 10-bit and 4:2:2/4:4:4 High profiles need a decoder that lists them; an 8-bit
+            // decoder given one shows garbage.
+            let profile = match a.profile {
+                110 => Some(AVC_PROFILE_HIGH10),
+                122 => Some(AVC_PROFILE_HIGH422),
+                244 => Some(AVC_PROFILE_HIGH444),
+                100.. => Some(AVC_PROFILE_HIGH),
+                _ => None,
             };
             Ok(vec![base(
                 "video/avc",
