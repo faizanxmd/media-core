@@ -132,6 +132,24 @@ impl Response {
     }
 }
 
+impl Url {
+    /// Where a `Location` header points, from this URL (absolute, or a path on this host).
+    pub fn join(&self, location: &str) -> Result<Url> {
+        if location.starts_with("http://") || location.starts_with("https://") {
+            Url::parse(location)
+        } else if location.starts_with('/') {
+            Ok(Url {
+                path: location.to_string(),
+                ..self.clone()
+            })
+        } else {
+            Err(Error::Http(format!(
+                "can't follow redirect to {location:?}"
+            )))
+        }
+    }
+}
+
 pub struct Request<'a> {
     pub url: &'a Url,
     pub headers: &'a [(String, String)],
@@ -143,13 +161,31 @@ pub struct Request<'a> {
     pub read_timeout: Duration,
 }
 
+/// What a request got back: the body, or where the file moved to.
+pub enum Reply {
+    Body(Response),
+    Moved(String),
+}
+
 impl Request<'_> {
+    /// Sends the request; a redirect is an error here (only opening follows them).
     pub fn send(&self) -> Result<Response> {
-        let addr = (self.url.host.as_str(), self.url.port)
-            .to_socket_addrs()?
-            .next()
-            .ok_or_else(|| Error::Http(format!("no address for {}", self.url.host)))?;
-        let sock = TcpStream::connect_timeout(&addr, self.connect_timeout)?;
+        match self.exchange()? {
+            Reply::Body(r) => Ok(r),
+            Reply::Moved(to) => Err(Error::Http(format!("moved to {to}"))),
+        }
+    }
+
+    pub fn exchange(&self) -> Result<Reply> {
+        // Every address the name has, in order (an IPv6 one that doesn't answer falls to IPv4).
+        let mut sock = Err(Error::Http(format!("no address for {}", self.url.host)));
+        for addr in (self.url.host.as_str(), self.url.port).to_socket_addrs()? {
+            sock = TcpStream::connect_timeout(&addr, self.connect_timeout).map_err(Error::from);
+            if sock.is_ok() {
+                break;
+            }
+        }
+        let sock = sock?;
         sock.set_nodelay(true)?;
         sock.set_read_timeout(Some(self.read_timeout))?;
         sock.set_write_timeout(Some(self.connect_timeout))?;
@@ -184,6 +220,7 @@ impl Request<'_> {
 
         let mut length = None;
         let mut content_range = None;
+        let mut location = None;
         let mut chunked = false;
         loop {
             line.clear();
@@ -202,6 +239,7 @@ impl Request<'_> {
                 "content-length" => length = v.parse::<u64>().ok(),
                 "content-range" => content_range = parse_content_range(v),
                 "transfer-encoding" => chunked = v.to_ascii_lowercase().contains("chunked"),
+                "location" => location = Some(v.to_string()),
                 _ => {}
             }
         }
@@ -211,6 +249,11 @@ impl Request<'_> {
             200 if self.from == 0 => {}
             200 => return Err(Error::Http("server ignores byte ranges".into())),
             416 => return Err(Error::Eof),
+            301 | 302 | 303 | 307 | 308 => {
+                return location
+                    .map(Reply::Moved)
+                    .ok_or_else(|| Error::Http(format!("{status} without Location")));
+            }
             401 | 403 => return Err(Error::Http(format!("{status}: this device is not allowed"))),
             404 => return Err(Error::Http("404: the file is gone".into())),
             s => return Err(Error::Http(format!("status {s}"))),
@@ -224,13 +267,13 @@ impl Request<'_> {
             (206, None) => return Err(Error::Http("206 without Content-Range".into())),
             _ => (0, Some(length)),
         };
-        Ok(Response {
+        Ok(Reply::Body(Response {
             start,
             length,
             total,
             body,
             left: length,
-        })
+        }))
     }
 }
 
@@ -267,6 +310,15 @@ mod tests {
         let u = Url::parse("http://[fd00::1]:81/x").unwrap();
         assert_eq!((u.host.as_str(), u.port), ("fd00::1", 81));
         assert!(Url::parse("https://x").is_err());
+    }
+
+    #[test]
+    fn joins_redirects() {
+        let u = Url::parse("http://10.0.0.5:8780/a/b?x=1").unwrap();
+        assert_eq!(u.join("/c").unwrap().path, "/c");
+        assert_eq!(u.join("/c").unwrap().port, 8780);
+        assert_eq!(u.join("http://10.0.0.6/d").unwrap().host, "10.0.0.6");
+        assert!(u.join("e").is_err());
     }
 
     #[test]

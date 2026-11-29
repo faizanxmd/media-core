@@ -8,7 +8,7 @@
 //! with a short backoff; readers simply wait, so a blip never reaches the screen.
 
 use super::cache::BlockCache;
-use super::http::{abort, Request, Response, Url};
+use super::http::{abort, Reply, Request, Response, Url};
 use super::{ByteSource, SourceStats};
 use crate::error::{Error, Result};
 use std::net::TcpStream;
@@ -83,17 +83,29 @@ struct State {
 
 impl HttpSource {
     pub fn open(url: &str, opts: HttpOptions) -> Result<HttpSource> {
-        let url = Url::parse(url)?;
+        let mut url = Url::parse(url)?;
         // The first response tells the size and proves ranges work; the pump keeps reading it.
-        let first = Request {
-            url: &url,
-            headers: &opts.headers,
-            from: 0,
-            to: None,
-            connect_timeout: opts.connect_timeout,
-            read_timeout: opts.read_timeout,
-        }
-        .send()?;
+        // Redirects are followed here, once: every later request goes straight to the end.
+        let mut hops = 0;
+        let first = loop {
+            let r = Request {
+                url: &url,
+                headers: &opts.headers,
+                from: 0,
+                to: None,
+                connect_timeout: opts.connect_timeout,
+                read_timeout: opts.read_timeout,
+            }
+            .exchange()?;
+            match r {
+                Reply::Body(b) => break b,
+                Reply::Moved(to) if hops < 5 => {
+                    url = url.join(&to)?;
+                    hops += 1;
+                }
+                Reply::Moved(_) => return Err(Error::Http("too many redirects".into())),
+            }
+        };
         let len = first
             .total
             .ok_or_else(|| Error::Http("server did not say the file size".into()))?;

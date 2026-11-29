@@ -188,3 +188,27 @@ fn a_clean_network_never_reconnects() {
     }
     assert_eq!(src.stats().reconnects, 0);
 }
+
+#[test]
+fn follows_a_redirect() {
+    let data = Arc::new(pattern(1 << 20));
+    let real = serve(data.clone(), Mood::Good);
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let moved = format!("http://{}/old", l.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for s in l.incoming().flatten() {
+            let mut r = BufReader::new(&s);
+            let mut line = String::new();
+            while r.read_line(&mut line).unwrap_or(0) > 2 {
+                line.clear();
+            }
+            let reply =
+                format!("HTTP/1.1 302 Found\r\nLocation: {real}\r\nContent-Length: 0\r\n\r\n");
+            let _ = (&s).write_all(reply.as_bytes());
+        }
+    });
+    let src = io::open(&moved, small_cache()).unwrap();
+    let mut buf = vec![0u8; 1000];
+    let n = src.read_at(500_000, &mut buf).unwrap();
+    assert_eq!(&buf[..n], &data[500_000..500_000 + n]);
+}
