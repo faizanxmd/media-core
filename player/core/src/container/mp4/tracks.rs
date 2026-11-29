@@ -253,6 +253,8 @@ fn audio(e: Bx, t: &mut Track) -> Result<()> {
     let mut bits = c.u16()?;
     c.skip(4)?;
     let mut rate = c.u32()? >> 16;
+    // QuickTime's lpcm says its shape in flags: float, big-endian, signed.
+    let mut lpcm = (false, false, true);
     let fixed = match qt_version {
         1 => 28 + 16,
         2 => {
@@ -262,6 +264,8 @@ fn audio(e: Bx, t: &mut Track) -> Result<()> {
             channels = c.u32()? as u16;
             c.skip(4)?;
             bits = c.u32()? as u16;
+            let flags = c.u32()?;
+            lpcm = (flags & 1 != 0, flags & 2 != 0, flags & 4 != 0);
             28 + 36
         }
         _ => 28,
@@ -269,6 +273,11 @@ fn audio(e: Bx, t: &mut Track) -> Result<()> {
     let rest = e.body.get(fixed..).unwrap_or(&[]);
     let kids: Vec<Bx> = children(rest).collect();
     let find = |k: &[u8; 4]| kids.iter().find(|b| b.is(k)).copied();
+    // QuickTime's in24, in32, fl32 and fl64 are big-endian unless an enda box (on its own,
+    // or in wave) says little.
+    let big = find(b"enda")
+        .or_else(|| find(b"wave").and_then(|w| w.child(b"enda")))
+        .is_none_or(|b| b.body.get(1) != Some(&1));
     t.codec = match &e.kind {
         b"mp4a" => match find(b"esds").and_then(|b| esds(b.body)) {
             Some((oti, asc)) => {
@@ -314,20 +323,41 @@ fn audio(e: Bx, t: &mut Track) -> Result<()> {
         b"dtsc" | b"dtsh" | b"dtsl" | b"dtse" | b"dtsx" => Codec::Dts,
         b"mlpa" => Codec::TrueHd,
         b".mp3" => Codec::Mp3,
-        b"sowt" | b"lpcm" => Codec::Pcm {
+        b"sowt" => Codec::Pcm {
             bits: bits as u8,
             big_endian: false,
             float: false,
+            signed: true,
         },
         b"twos" => Codec::Pcm {
             bits: bits as u8,
             big_endian: true,
             float: false,
+            signed: true,
         },
-        b"fl32" => Codec::Pcm {
-            bits: 32,
-            big_endian: true,
+        b"lpcm" => Codec::Pcm {
+            bits: bits as u8,
+            big_endian: lpcm.1,
+            float: lpcm.0,
+            signed: lpcm.2,
+        },
+        b"raw " => Codec::Pcm {
+            bits: 8,
+            big_endian: false,
+            float: false,
+            signed: false,
+        },
+        b"fl32" | b"fl64" => Codec::Pcm {
+            bits: if &e.kind == b"fl64" { 64 } else { 32 },
+            big_endian: big,
             float: true,
+            signed: true,
+        },
+        b"in24" | b"in32" => Codec::Pcm {
+            bits: if &e.kind == b"in24" { 24 } else { 32 },
+            big_endian: big,
+            float: false,
+            signed: true,
         },
         k => Codec::Other(String::from_utf8_lossy(k).into_owned()),
     };

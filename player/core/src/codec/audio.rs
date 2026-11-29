@@ -121,6 +121,7 @@ pub fn options(t: &Track) -> Result<Vec<DecoderConfig>> {
             bits,
             big_endian,
             float,
+            signed,
         } => {
             let mut c = cfg("audio/raw", vec![], "PCM");
             if bits != 16 || big_endian || float {
@@ -128,6 +129,7 @@ pub fn options(t: &Track) -> Result<Vec<DecoderConfig>> {
                     bits,
                     big_endian,
                     float,
+                    signed,
                 }];
             }
             vec![c]

@@ -143,3 +143,42 @@ fn an_indexed_fragmented_mp4_lists_its_keyframes() {
         }
     }
 }
+
+/// Uncompressed sound in MOV, as cameras and editors write it: 1 s of a 440 Hz tone at 1/8
+/// of full scale, 8 kHz mono, in each shape. It must come out as that tone, not noise.
+#[test]
+fn every_kind_of_mov_pcm_comes_out_as_the_tone() {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data");
+    for kind in ["sowt", "twos", "s8", "in24le", "fl32le"] {
+        let mut d = open(&mem(std::fs::read(format!("{dir}/pcm-{kind}.mov")).unwrap()));
+        let track = d.info().tracks[0].clone();
+        let cfg = coreplayer::codec::audio::options(&track).unwrap().remove(0);
+        let mut filters = coreplayer::codec::build_filters(&cfg.filters);
+        let mut pcm: Vec<i16> = Vec::new();
+        loop {
+            let mut p = match d.read() {
+                Ok(p) => p,
+                Err(Error::Eof) => break,
+                Err(e) => panic!("{kind}: {e}"),
+            };
+            for f in filters.iter_mut() {
+                f.apply(&mut p).unwrap();
+            }
+            pcm.extend(
+                p.data
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|b| i16::from_le_bytes(*b)),
+            );
+        }
+        assert_eq!(pcm.len(), 8000, "{kind}");
+        let peak = pcm.iter().map(|v| v.unsigned_abs()).max().unwrap();
+        assert!((3500..4600).contains(&peak), "{kind}: peak {peak}");
+        let crossings = pcm.windows(2).filter(|w| (w[0] < 0) != (w[1] < 0)).count();
+        assert!(
+            (870..890).contains(&crossings),
+            "{kind}: {crossings} crossings"
+        );
+    }
+}

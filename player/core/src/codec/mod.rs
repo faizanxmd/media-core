@@ -78,6 +78,8 @@ pub enum FilterKind {
         bits: u8,
         big_endian: bool,
         float: bool,
+        /// 8-bit samples are signed.
+        signed: bool,
     },
 }
 
@@ -97,6 +99,7 @@ struct Pcm16 {
     bytes: usize,
     big_endian: bool,
     float: bool,
+    signed: bool,
 }
 impl Filter for Pcm16 {
     fn apply(&mut self, p: &mut Packet) -> Result<()> {
@@ -118,8 +121,9 @@ impl Filter for Pcm16 {
                     _ => return Err(Error::unsupported(format!("{n}-byte float PCM"))),
                 };
                 (f.clamp(-1.0, 1.0) * 32767.0) as i16
+            } else if n == 1 && self.signed {
+                (b[0] as i8 as i16) << 8
             } else if n == 1 {
-                // 8-bit PCM is unsigned.
                 ((b[0] as i16) - 128) << 8
             } else {
                 // The top two bytes of a signed little-endian sample.
@@ -141,10 +145,12 @@ pub fn build_filters(kinds: &[FilterKind]) -> Vec<Box<dyn Filter>> {
                 bits,
                 big_endian,
                 float,
+                signed,
             } => Box::new(Pcm16 {
                 bytes: (bits as usize).div_ceil(8),
                 big_endian,
                 float,
+                signed,
             }),
         })
         .collect()
@@ -330,6 +336,7 @@ mod tests {
                 bits,
                 big_endian,
                 float,
+                signed: big_endian && bits == 8,
             }]);
             let mut p = Packet {
                 track: 0,
@@ -350,6 +357,8 @@ mod tests {
         fl.extend_from_slice(&0.5f32.to_le_bytes());
         assert_eq!(run(32, false, true, fl), [0x01, 0x80, 0xFF, 0x3F]);
         assert_eq!(run(8, false, false, vec![0x80, 0xFF]), [0, 0, 0, 0x7F]);
+        // Signed 8-bit (MOV's twos): 0x80 is the most negative, 0x7F the most positive.
+        assert_eq!(run(8, true, false, vec![0x80, 0x7F]), [0, 0x80, 0, 0x7F]);
     }
 
     #[test]

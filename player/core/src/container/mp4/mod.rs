@@ -18,7 +18,7 @@ use self::tracks::{Shape, TrackDef};
 use super::{Demuxer, Format};
 use crate::error::{Error, Result};
 use crate::io::Reader;
-use crate::media::{Kind, MediaInfo, Packet, TrackId};
+use crate::media::{Codec, Kind, MediaInfo, Packet, TrackId};
 use crate::time::Us;
 use std::collections::HashMap;
 
@@ -130,12 +130,26 @@ impl Mp4 {
         let mvex = moov.child(b"mvex");
         let mut defs = Vec::new();
         let mut samples = Vec::new();
+        // A track whose tables don't read isn't offered; this says why when none is left.
+        let mut broken = None;
         for trak in children(moov.body).filter(|b| b.is(b"trak")) {
             let Some(mut def) = tracks::parse(trak, movie_ts)? else {
                 continue;
             };
+            let pcm_frame = match (&def.track.codec, &def.track.audio) {
+                (Codec::Pcm { bits, .. }, Some(a)) => {
+                    Some(a.channels.max(1) as u32 * (*bits as u32).div_ceil(8))
+                }
+                _ => None,
+            };
             let list = match trak.path(&[b"mdia", b"minf", b"stbl"]) {
-                Some(stbl) => samples::from_stbl(stbl).unwrap_or_default(),
+                Some(stbl) => match samples::from_stbl(stbl, pcm_frame) {
+                    Ok(list) => list,
+                    Err(e) => {
+                        broken.get_or_insert(e);
+                        continue;
+                    }
+                },
                 None => Vec::new(),
             };
             def.track.id = defs.len() as TrackId;
@@ -143,7 +157,7 @@ impl Mp4 {
             samples.push(list);
         }
         if defs.is_empty() {
-            return Err(Error::unsupported("mp4 with no audio or video"));
+            return Err(broken.unwrap_or_else(|| Error::unsupported("mp4 with no audio or video")));
         }
         for k in [Kind::Video, Kind::Audio] {
             if let Some(d) = defs.iter_mut().find(|d| d.track.kind == k) {

@@ -39,6 +39,9 @@ pub enum Codec {
         bits: u8,
         big_endian: bool,
         float: bool,
+        /// 8-bit samples are signed (MP4 and MOV), not unsigned (WAV, Matroska). Wider
+        /// integer samples are always signed.
+        signed: bool,
     },
     // subtitles
     Srt,
