@@ -42,43 +42,54 @@ impl Decoder for Ass {
     }
 }
 
-/// Keeps `<i>`; drops every other tag (`<font …>`, `<b>`, `{\an8}`) and fixes entities.
+/// Keeps `<i>`; drops every other tag (`<font …>`, `<b>`, `{\an8}`) and fixes entities. A `<`
+/// or `{` that doesn't open a tag ("x < 5", "<3") is text.
 pub fn clean_html(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
+    let mut rest = s;
+    while let Some(c) = rest.chars().next() {
+        let after = &rest[c.len_utf8()..];
         match c {
             '<' => {
-                let mut tag = String::new();
-                for t in chars.by_ref() {
-                    if t == '>' {
-                        break;
+                let tag = after
+                    .find(['<', '>'])
+                    .filter(|&e| after[e..].starts_with('>'))
+                    .map(|e| (&after[..e], e))
+                    .filter(|(t, _)| {
+                        t.starts_with(|ch: char| ch.is_ascii_alphabetic() || ch == '/')
+                    });
+                if let Some((t, e)) = tag {
+                    let t = t.trim().to_ascii_lowercase();
+                    if t == "i" || t == "/i" {
+                        out.push('<');
+                        out.push_str(&t);
+                        out.push('>');
                     }
-                    tag.push(t);
-                }
-                let t = tag.trim().to_ascii_lowercase();
-                if t == "i" || t == "/i" {
-                    out.push('<');
-                    out.push_str(&t);
-                    out.push('>');
+                    rest = &after[e + 1..];
+                    continue;
                 }
             }
-            '{' => {
-                // SRT files often carry ASS overrides like {\an8}.
-                for t in chars.by_ref() {
-                    if t == '}' {
-                        break;
-                    }
+            // SRT files often carry ASS overrides like {\an8}.
+            '{' if after.starts_with('\\') => {
+                if let Some(e) = after.find('}') {
+                    rest = &after[e + 1..];
+                    continue;
                 }
             }
-            '\r' => {}
-            _ => out.push(c),
+            '\r' => {
+                rest = after;
+                continue;
+            }
+            _ => {}
         }
+        out.push(c);
+        rest = after;
     }
-    out.replace("&amp;", "&")
-        .replace("&lt;", "<")
+    // &amp; last, so "&amp;lt;" stays the text "&lt;".
+    out.replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&nbsp;", " ")
+        .replace("&amp;", "&")
 }
 
 /// ASS text: `{\i1}` / `{\i0}` become `<i>` / `</i>`, `\N` a new line, other overrides go,
@@ -135,6 +146,16 @@ pub fn clean_ass(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lone_angle_bracket_is_text() {
+        assert_eq!(clean_html("x < 5 and <3"), "x < 5 and <3");
+        assert_eq!(
+            clean_html("<i>a</i> {b} <font x=1>c</font>"),
+            "<i>a</i> {b} c"
+        );
+        assert_eq!(clean_html("{\\an8}top &amp;lt;"), "top &lt;");
+    }
 
     #[test]
     fn drops_ass_drawings() {
