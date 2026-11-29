@@ -19,8 +19,12 @@ pub fn parse(data: &[u8], codec: &Codec) -> Vec<Cue> {
     cues
 }
 
-/// UTF-8 (with or without a BOM); anything else is read as Latin-1, which older SRTs often are.
+/// UTF-8 (with or without a BOM) or UTF-16 (Windows tools write it, with a BOM or not);
+/// anything else is read as Latin-1, which older SRTs often are.
 fn decode(data: &[u8]) -> String {
+    if let Some(s) = utf16(data) {
+        return s.replace("\r\n", "\n").replace('\r', "\n");
+    }
     let data = data.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(data);
     match std::str::from_utf8(data) {
         Ok(s) => s.replace("\r\n", "\n").replace('\r', "\n"),
@@ -30,6 +34,30 @@ fn decode(data: &[u8]) -> String {
             .collect::<String>()
             .replace("\r\n", "\n"),
     }
+}
+
+/// UTF-16 text: from its byte-order mark, or (without one) from the zero bytes ASCII leaves
+/// in every other place.
+fn utf16(data: &[u8]) -> Option<String> {
+    let (big, body) = match data {
+        [0xFF, 0xFE, rest @ ..] => (false, rest),
+        [0xFE, 0xFF, rest @ ..] => (true, rest),
+        [a, 0, b, 0, ..] if *a != 0 && *b != 0 => (false, data),
+        [0, a, 0, b, ..] if *a != 0 && *b != 0 => (true, data),
+        _ => return None,
+    };
+    let units = body.as_chunks::<2>().0.iter().map(|u| {
+        if big {
+            u16::from_be_bytes(*u)
+        } else {
+            u16::from_le_bytes(*u)
+        }
+    });
+    Some(
+        char::decode_utf16(units)
+            .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
+            .collect(),
+    )
 }
 
 /// "01:02:03,456", "02:03.456", "1:02:03.45" → time.
@@ -65,47 +93,72 @@ fn clock(s: &str) -> Option<Us> {
     Some(Us(secs.checked_mul(1_000_000)?.checked_add(micros)?))
 }
 
-/// SRT and WebVTT share a shape: blank-line separated blocks with a "start --> end" line.
+/// A "start --> end" line: the times, and whether WebVTT settings after it put the cue at the
+/// top ("00:01.000 --> 00:02.000 line:0").
+fn timing(line: &str) -> Option<(Us, Us, bool)> {
+    let (a, b) = line.split_once("-->")?;
+    let mut b = b.split_whitespace();
+    let (start, end) = (clock(a)?, clock(b.next()?)?);
+    let top = b.any(|s| s == "line:0" || s.starts_with("line:0%") || s.starts_with("line:1%"));
+    Some((start, end, top))
+}
+
+/// SRT and WebVTT share a shape: a timing line, then the text up to a blank line (numbers,
+/// cue ids and notes between cues are skipped). A file that leaves out the blank line before
+/// the next cue still splits there, at its timing line.
 fn blocks(text: &str) -> Vec<Cue> {
+    struct Open<'a> {
+        start: Us,
+        end: Us,
+        top: bool,
+        lines: Vec<&'a str>,
+    }
     let mut out = Vec::new();
-    // Blocks end at a blank line, spaces on it or not.
-    let lines: Vec<&str> = text.lines().collect();
-    for block in lines
-        .split(|l| l.trim().is_empty())
-        .filter(|b| !b.is_empty())
-    {
-        let mut lines = block.iter().copied();
-        // The timing line is the first or (after a number or WebVTT cue id) the second.
-        let (timing, rest): (&str, Vec<&str>) = loop {
-            let Some(l) = lines.next() else {
-                break ("", Vec::new());
-            };
-            if l.contains("-->") {
-                break (l, lines.collect());
-            }
-        };
-        let Some((a, b)) = timing.split_once("-->") else {
-            continue;
-        };
-        // WebVTT puts settings after the end time: "00:01.000 --> 00:02.000 line:0".
-        let mut b = b.split_whitespace();
-        let (Some(start), Some(end)) = (clock(a), b.next().and_then(clock)) else {
-            continue;
-        };
-        let top = b.any(|s| s == "line:0" || s.starts_with("line:0%") || s.starts_with("line:1%"))
-            || block.iter().any(|l| l.contains("{\\an8}"));
-        let body = clean_html(&rest.join("\n"));
+    let mut push = |c: Open| {
+        let top = c.top || c.lines.iter().any(|l| l.contains("{\\an8}"));
+        let body = clean_html(&c.lines.join("\n"));
         let body = body.trim();
-        if !body.is_empty() && end > start {
+        if !body.is_empty() && c.end > c.start {
             out.push(Cue {
-                start,
-                end,
+                start: c.start,
+                end: c.end,
                 body: Body::Text {
                     text: body.to_string(),
                     top,
                 },
             });
         }
+    };
+    let mut open: Option<Open> = None;
+    for line in text.lines() {
+        if let Some((start, end, top)) = timing(line) {
+            if let Some(mut c) = open.take() {
+                // No blank line before this one: the SRT number above it is not text.
+                if c.lines.last().is_some_and(|l| {
+                    let l = l.trim();
+                    !l.is_empty() && l.bytes().all(|b| b.is_ascii_digit())
+                }) {
+                    c.lines.pop();
+                }
+                push(c);
+            }
+            open = Some(Open {
+                start,
+                end,
+                top,
+                lines: Vec::new(),
+            });
+        } else if line.trim().is_empty() {
+            // Blocks end at a blank line, spaces on it or not.
+            if let Some(c) = open.take() {
+                push(c);
+            }
+        } else if let Some(c) = open.as_mut() {
+            c.lines.push(line);
+        }
+    }
+    if let Some(c) = open {
+        push(c);
     }
     out
 }
@@ -224,6 +277,44 @@ mod tests {
         assert_eq!(
             texts(&parse(f.as_bytes(), &Codec::Ass)),
             vec![(2000, 4500, "<i>One, two</i>\nthree".into(), false)]
+        );
+    }
+
+    #[test]
+    fn srt_without_blank_lines_between_cues() {
+        let f =
+            "1\n00:00:01,000 --> 00:00:02,000\nOne\n2\n00:00:03,000 --> 00:00:04,000\nTwo\nlines\n";
+        assert_eq!(
+            texts(&parse(f.as_bytes(), &Codec::Srt)),
+            vec![
+                (1000, 2000, "One".into(), false),
+                (3000, 4000, "Two\nlines".into(), false)
+            ]
+        );
+    }
+
+    #[test]
+    fn utf16_srt() {
+        let f = "1\r\n00:00:01,000 --> 00:00:02,000\r\nCafé ♪\r\n";
+        let le: Vec<u8> = f.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+        let be: Vec<u8> = f.encode_utf16().flat_map(|u| u.to_be_bytes()).collect();
+        for data in [
+            [&[0xFF, 0xFE][..], &le].concat(),
+            [&[0xFE, 0xFF][..], &be].concat(),
+            le,
+        ] {
+            let cues = texts(&parse(&data, &Codec::Srt));
+            assert_eq!(cues, vec![(1000, 2000, "Café ♪".into(), false)]);
+        }
+    }
+
+    #[test]
+    fn webvtt_inline_times_are_not_text() {
+        let f =
+            "WEBVTT\n\n00:01.000 --> 00:04.000\nNever <00:02.000>gonna <00:03.000><c>give</c>\n";
+        assert_eq!(
+            texts(&parse(f.as_bytes(), &Codec::WebVtt))[0].2,
+            "Never gonna give"
         );
     }
 

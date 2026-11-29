@@ -57,6 +57,9 @@ pub fn clean_html(s: &str) -> String {
                     .map(|e| (&after[..e], e))
                     .filter(|(t, _)| {
                         t.starts_with(|ch: char| ch.is_ascii_alphabetic() || ch == '/')
+                            // WebVTT's karaoke times inside a cue: <00:01.500>.
+                            || (t.contains(':')
+                                && t.bytes().all(|b| b.is_ascii_digit() || b == b':' || b == b'.'))
                     });
                 if let Some((t, e)) = tag {
                     let t = t.trim().to_ascii_lowercase();
