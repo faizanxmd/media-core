@@ -62,6 +62,8 @@ pub struct Video<C> {
     setup: Setup,
     /// A frame came out since start or the last flush (logged once each time, for debugging).
     out: bool,
+    /// The end-of-stream buffer carried the last frame: the end is reported on the next call.
+    end_next: bool,
 }
 
 impl<C: RawCodec> Video<C> {
@@ -71,6 +73,7 @@ impl<C: RawCodec> Video<C> {
             codec,
             setup: Setup::new(cfg),
             out: false,
+            end_next: false,
         }
     }
 
@@ -111,9 +114,17 @@ impl<C: RawCodec> VideoDecoder for Video<C> {
         Ok(ok)
     }
     fn dequeue(&mut self, wait: Duration) -> Result<Option<VideoOut>> {
+        if std::mem::take(&mut self.end_next) {
+            return Ok(Some(VideoOut::End));
+        }
         match self.codec.dequeue(wait.as_micros() as i64)? {
             Output::Buffer { index, info } => {
                 if info.flags & BUFFER_FLAG_END_OF_STREAM != 0 {
+                    // Some decoders put the last picture in the end-of-stream buffer itself.
+                    if info.size > 0 {
+                        self.end_next = true;
+                        return Ok(Some(self.frame(index, &info)));
+                    }
                     self.codec.release(index, None)?;
                     return Ok(Some(VideoOut::End));
                 }
@@ -148,6 +159,7 @@ impl<C: RawCodec> VideoDecoder for Video<C> {
     }
     fn flush(&mut self) -> Result<()> {
         self.out = false;
+        self.end_next = false;
         self.setup.flush(&mut self.codec)
     }
 }
@@ -345,6 +357,19 @@ mod tests {
         drain(&mut v);
         assert!(v.queue(&[0], Us(1), true).unwrap());
         assert_eq!(frames(&drain(&mut v)), [1]);
+    }
+
+    #[test]
+    fn the_end_comes_after_a_last_picture_in_the_end_buffer() {
+        let mut fake = Fake::new(false);
+        fake.eos_carries_frame = true;
+        let mut v = Video::new(fake, &cfg(false));
+        v.queue(&[0], Us(0), true).unwrap();
+        v.queue(&[0], Us(40_000), false).unwrap();
+        v.queue_end().unwrap();
+        let out = drain(&mut v);
+        assert_eq!(frames(&out), [0, 40_000]);
+        assert_eq!(out.last(), Some(&VideoOut::End));
     }
 
     #[test]
