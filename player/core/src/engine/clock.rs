@@ -17,6 +17,9 @@ pub enum Mode {
     Running,
 }
 
+/// An audio report this far off is a jump to follow at once, not noise to smooth.
+const SNAP: Us = Us::from_ms(40);
+
 #[derive(Debug)]
 struct State {
     mode: Mode,
@@ -132,11 +135,19 @@ impl Clock {
                 Some(Us::ZERO)
             }
             Mode::Running => {
+                // Reports are noisy (a TV without hardware timestamps reports in 10-40 ms
+                // steps), so a small error is taken in eighths: the clock glides onto the
+                // audio and frame times never wobble. A big one is a real jump: snap.
                 let ours = s.media + Us((at_ns - s.at_ns) / 1000);
-                s.media = media;
+                let err = media - ours;
+                s.media = if err.0.abs() > SNAP.0 {
+                    media
+                } else {
+                    ours + Us(err.0 / 8)
+                };
                 s.at_ns = at_ns;
                 s.from_audio = true;
-                Some(media - ours)
+                Some(err)
             }
         }
     }
@@ -158,11 +169,15 @@ mod tests {
         c.start(1_000_000_000, false);
         assert_eq!(c.now(2_000_000_000), Us::from_secs(11));
         assert_eq!(c.due_ns(Us::from_secs(12)), Some(3_000_000_000));
-        // Audio says it is 1 ms behind: the clock moves to the audio's time.
-        let fix = c.sync_audio(Us::from_ms(10_999), 2_000_000_000).unwrap();
-        assert_eq!(fix, Us::from_ms(-1));
+        // Audio says it is 8 ms behind: the clock moves an eighth of the way.
+        let fix = c.sync_audio(Us::from_ms(10_992), 2_000_000_000).unwrap();
+        assert_eq!(fix, Us::from_ms(-8));
+        assert_eq!(c.now(2_000_000_000), Us::from_ms(10_999));
+        // A jump is followed at once.
+        c.sync_audio(Us::from_ms(10_500), 2_000_000_000);
+        assert_eq!(c.now(2_000_000_000), Us::from_ms(10_500));
         c.stop(3_000_000_000);
-        assert_eq!(c.now(9_000_000_000), Us::from_ms(11_999));
+        assert_eq!(c.now(9_000_000_000), Us::from_ms(11_500));
         assert_eq!(c.due_ns(Us::ZERO), None);
     }
 
@@ -174,5 +189,27 @@ mod tests {
         assert_eq!(c.now(1_000_000_000), Us::from_secs(5));
         c.sync_audio(Us::from_secs(5), 1_000_000_000);
         assert_eq!(c.now(2_000_000_000), Us::from_secs(6));
+    }
+
+    #[test]
+    fn smooths_stepped_reports() {
+        // Audio heard exactly in step with system time, but reported in 20 ms steps.
+        let c = Clock::default();
+        c.set(Us::ZERO, 0);
+        c.start(0, true);
+        c.sync_audio(Us::ZERO, 0);
+        let (mut prev, mut wobble) = (0i64, 0i64);
+        for ms in (5..3000).step_by(5) {
+            let now = ms * 1_000_000;
+            let heard = Us::from_ms(ms - ms % 20);
+            c.sync_audio(heard, now);
+            let off = (c.now(now) - Us::from_ms(ms)).0;
+            if ms > 500 {
+                wobble = wobble.max((off - prev).abs());
+            }
+            prev = off;
+        }
+        // Snapping would jump 15 ms between frames; smoothed, the clock barely moves.
+        assert!(wobble < 3_000, "wobble {wobble} us");
     }
 }
