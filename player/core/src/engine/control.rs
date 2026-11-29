@@ -37,6 +37,9 @@ struct Ctl {
     others: Vec<JoinHandle<()>>,
     phase: Phase,
     gen: u64,
+    /// The generation the loader's current read began in (the last seek that went to the file).
+    /// In-buffer seeks bump `gen` but keep the stream.
+    stream: u64,
     target: Us,
     mode: SeekMode,
     rebuffering: bool,
@@ -244,6 +247,7 @@ fn open(core: &Arc<Core>, uri: &str) -> Result<Ctl> {
         others,
         phase: Phase::Opening,
         gen: 0,
+        stream: 0,
         target: Us::ZERO,
         mode: SeekMode::Exact,
         rebuffering: false,
@@ -325,14 +329,14 @@ impl Ctl {
                 Kind::Video => self.video_ended = true,
                 _ => self.audio_ended = true,
             },
-            // After an in-buffer seek the loader may still report under the generation before.
-            Msg::LoaderEnded { gen } if gen + 1 >= self.gen => self.loader_ended = true,
+            // After in-buffer seeks the loader may still report under an older generation.
+            Msg::LoaderEnded { gen } if gen >= self.stream => self.loader_ended = true,
             Msg::VideoStall { gen } if gen == self.gen => {
                 // The decoder froze (seen on MediaTek after 4K seeks): restart it right here.
                 let at = self.position();
                 self.seek(at, SeekMode::Exact);
             }
-            Msg::LoaderError { gen, error } if gen == self.gen => self.loader_failed(error),
+            Msg::LoaderError { gen, error } if gen >= self.stream => self.loader_failed(error),
             Msg::LaneError { kind, error } => match kind {
                 Kind::Audio if self.has_video() => {
                     self.core.emit(Event::Error {
@@ -436,6 +440,7 @@ impl Ctl {
         let to = self.clamp(to);
         self.gen += 1;
         let gen = self.gen;
+        self.stream = gen;
         let now = self.core.now_ns();
         self.core.audio_run.store(false, Ordering::Release);
         self.core.clock.set(to, now);

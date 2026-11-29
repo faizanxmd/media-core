@@ -32,11 +32,18 @@ struct Q {
     ahead_bytes: usize,
     behind_bytes: usize,
     gen: u64,
-    /// After a rebase the loader keeps pushing under its old generation for a moment: accepted.
-    alias: Option<u64>,
+    /// The generation of the last reset. Rebases keep the loader's stream going, so the
+    /// loader may push under any generation from here to `gen` (it learns of rebases late).
+    since: u64,
     ended: bool,
     /// Largest pts pushed.
     last: Option<Us>,
+}
+
+impl Q {
+    fn accepts(&self, gen: u64) -> bool {
+        (self.since..=self.gen).contains(&gen)
+    }
 }
 
 /// How much history to keep.
@@ -79,6 +86,7 @@ impl Queue {
         let mut q = self.lock();
         *q = Q {
             gen,
+            since: gen,
             ..Q::default()
         };
         self.cv.notify_all();
@@ -87,7 +95,7 @@ impl Queue {
     /// Adds a packet read in `gen`; dropped if the queue has moved on.
     pub fn push(&self, p: Packet, gen: u64) {
         let mut q = self.lock();
-        if q.gen != gen && q.alias != Some(gen) {
+        if !q.accepts(gen) {
             return;
         }
         q.ahead_bytes += p.data.len();
@@ -98,7 +106,7 @@ impl Queue {
 
     pub fn end(&self, gen: u64) {
         let mut q = self.lock();
-        if q.gen == gen || q.alias == Some(gen) {
+        if q.accepts(gen) {
             q.ended = true;
             self.cv.notify_all();
         }
@@ -176,7 +184,6 @@ impl Queue {
         q.next = i;
         q.behind_bytes = behind;
         q.ahead_bytes = total - behind;
-        q.alias = Some(from_gen);
         q.gen = new_gen;
         self.cv.notify_all();
         true
@@ -274,5 +281,32 @@ mod tests {
             q.pop(1, Duration::ZERO);
         }
         assert_eq!(q.history_bytes(), 30); // 700, 800, 900
+    }
+
+    #[test]
+    fn loader_behind_two_rebases_loses_nothing() {
+        let q = Queue::new(History {
+            time: Us::from_secs(60),
+            bytes: 1 << 20,
+        });
+        q.reset(1);
+        for i in 0..8 {
+            q.push(pkt(i * 100, i % 4 == 0), 1);
+        }
+        assert!(q.rebase(1, 2, |p| p.pts == Us::from_ms(400)));
+        assert!(q.rebase(2, 3, |p| p.pts == Us::ZERO));
+        // The loader has not heard of either rebase yet.
+        q.push(pkt(800, false), 1);
+        q.end(1);
+        let mut got = Vec::new();
+        while let Pop::Packet(p) = q.pop(3, Duration::ZERO) {
+            got.push(p.pts.0 / 1000);
+        }
+        assert_eq!(got, [0, 100, 200, 300, 400, 500, 600, 700, 800]);
+        assert!(matches!(q.pop(3, Duration::ZERO), Pop::Ended));
+        // A reset ends the old stream: its stragglers are dropped.
+        q.reset(4);
+        q.push(pkt(900, false), 3);
+        assert!(q.is_empty());
     }
 }
