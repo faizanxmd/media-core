@@ -83,13 +83,13 @@ fn scorecard() {
         file.push(ms);
         close.push(r.close().as_secs_f64() * 1000.0);
     }
-    card.add("start, file", median(file), 400.0, "ms");
+    card.add("start, file", median(file), 150.0, "ms");
 
     let net = serve(Arc::new(std::fs::read(MKV).unwrap()), Mood::Good);
     let start_net: Vec<f64> = (0..runs)
         .map(|_| ready(&net.url, Options::default(), SimConfig::default(), 5.0).1)
         .collect();
-    card.add("start, network", median(start_net), 500.0, "ms");
+    card.add("start, network", median(start_net), 150.0, "ms");
 
     let (mut r, _) = ready(MKV, Options::default(), SimConfig::default(), 5.0);
     r.wait(10.0, "6 s in", |r| {
@@ -117,9 +117,9 @@ fn scorecard() {
         ));
     }
     close.push(r.close().as_secs_f64() * 1000.0);
-    card.add("seek back, in the buffer", median(back), 250.0, "ms");
-    card.add("seek ahead 10 s, exact", median(far), 350.0, "ms");
-    card.add("seek, keyframe", median(key), 250.0, "ms");
+    card.add("seek back, in the buffer", median(back), 300.0, "ms");
+    card.add("seek ahead 10 s, exact", median(far), 400.0, "ms");
+    card.add("seek, keyframe", median(key), 100.0, "ms");
 
     let chaos: Vec<f64> = (0..3u64)
         .flat_map(|seed| {
@@ -144,7 +144,7 @@ fn scorecard() {
 
     let (dropped, sync) = smoothness(SimConfig::default());
     card.add("frames dropped in 5 s", dropped, 1.0, "");
-    card.add("worst sync", sync, 25.0, "ms");
+    card.add("worst sync", sync, 10.0, "ms");
     let (dropped, sync) = smoothness(SimConfig {
         decode: Duration::from_millis(30),
         reorder: 6,
@@ -152,12 +152,12 @@ fn scorecard() {
         ..Default::default()
     });
     card.add("frames dropped in 5 s, slow decoder", dropped, 3.0, "");
-    card.add("worst sync, slow decoder", sync, 35.0, "ms");
+    card.add("worst sync, slow decoder", sync, 15.0, "ms");
     let (_, sync) = smoothness(SimConfig {
         passthrough: Vec::new(),
         ..Default::default()
     });
-    card.add("worst sync, decoded sound", sync, 25.0, "ms");
+    card.add("worst sync, decoded sound", sync, 10.0, "ms");
 
     // The sound output dies: how long the speakers are silent.
     let (r, _) = ready(
@@ -182,14 +182,14 @@ fn scorecard() {
     card.add(
         "silence after the output dies",
         died.elapsed().as_secs_f64() * 1000.0,
-        600.0,
+        200.0,
         "ms",
     );
 
     card.add(
         "close, worst",
         close.iter().cloned().fold(0.0, f64::max),
-        300.0,
+        150.0,
         "ms",
     );
 
