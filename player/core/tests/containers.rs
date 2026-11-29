@@ -191,9 +191,7 @@ fn ebml(b: &[u8], from: usize, to: usize) -> Vec<(u32, usize, usize)> {
         let len = b[p].leading_zeros() as usize + 1;
         (
             len,
-            b[p..p + len]
-                .iter()
-                .fold(0usize, |a, &x| (a << 8) | x as usize),
+            b[p..p + len].iter().fold(0u64, |a, &x| (a << 8) | x as u64),
         )
     };
     let mut out = Vec::new();
@@ -201,7 +199,7 @@ fn ebml(b: &[u8], from: usize, to: usize) -> Vec<(u32, usize, usize)> {
     while p < to {
         let (il, id) = vint(p);
         let (sl, raw) = vint(p + il);
-        let size = raw & ((1usize << (7 * sl)) - 1);
+        let size = usize::try_from(raw & ((1u64 << (7 * sl)) - 1)).unwrap();
         out.push((id as u32, p + il + sl, size));
         p += il + sl + size;
     }
