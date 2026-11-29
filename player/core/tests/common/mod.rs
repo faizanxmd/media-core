@@ -282,10 +282,21 @@ impl Mood {
     }
 }
 
+/// A request the server took.
+#[derive(Clone, Copy, Debug)]
+pub struct Asked {
+    /// The first byte asked for.
+    pub from: u64,
+    /// It carried an `Authorization` header.
+    pub key: bool,
+}
+
 pub struct Server {
     pub url: String,
     /// Connections taken so far.
     pub connections: Arc<Mutex<usize>>,
+    /// Every request, in order.
+    pub asked: Arc<Mutex<Vec<Asked>>>,
     /// While set, every new connection gets this mood instead, and the ones open are cut: an
     /// outage (Hangs, Busy) or the file going away (GoneAfter(0)) mid-film.
     pub fault: Arc<Mutex<Option<Mood>>>,
@@ -303,28 +314,37 @@ pub fn serve(body: Arc<dyn Body>, mood: Mood) -> Server {
     let url = format!("http://{}/clip", l.local_addr().unwrap());
     let connections = Arc::new(Mutex::new(0));
     let fault: Arc<Mutex<Option<Mood>>> = Arc::default();
-    let (count, f) = (connections.clone(), fault.clone());
+    let asked: Arc<Mutex<Vec<Asked>>> = Arc::default();
+    let (count, f, log) = (connections.clone(), fault.clone(), asked.clone());
     std::thread::spawn(move || {
         for (i, s) in l.incoming().flatten().enumerate() {
             *count.lock().unwrap() += 1;
             let b = body.clone();
             let mood = f.lock().unwrap().map_or(mood.pick(i), |m| m.pick(0));
-            let f = f.clone();
-            std::thread::spawn(move || answer(s, &*b, mood, &f));
+            let (f, log) = (f.clone(), log.clone());
+            std::thread::spawn(move || answer(s, &*b, mood, &f, &log));
         }
     });
     Server {
         url,
         connections,
+        asked,
         fault,
     }
 }
 
-fn answer(s: TcpStream, body: &dyn Body, mood: Mood, fault: &Mutex<Option<Mood>>) {
+fn answer(
+    s: TcpStream,
+    body: &dyn Body,
+    mood: Mood,
+    fault: &Mutex<Option<Mood>>,
+    log: &Mutex<Vec<Asked>>,
+) {
     let _ = s.set_nodelay(true);
     let len = body.len();
     let mut r = BufReader::new(&s);
     let mut range = None;
+    let mut key = false;
     loop {
         let mut line = String::new();
         if r.read_line(&mut line).unwrap_or(0) == 0 {
@@ -334,6 +354,7 @@ fn answer(s: TcpStream, body: &dyn Body, mood: Mood, fault: &Mutex<Option<Mood>>
         if l.is_empty() {
             break;
         }
+        key |= l.starts_with("authorization:");
         if let Some(v) = l.strip_prefix("range: bytes=") {
             let (a, b) = v.split_once('-').unwrap();
             let a: u64 = a.parse().unwrap();
@@ -341,6 +362,10 @@ fn answer(s: TcpStream, body: &dyn Body, mood: Mood, fault: &Mutex<Option<Mood>>
             range = Some((a, b));
         }
     }
+    log.lock().unwrap().push(Asked {
+        from: range.map_or(0, |r: (u64, u64)| r.0),
+        key,
+    });
     let mut w = &s;
     match mood {
         Mood::Silent => {

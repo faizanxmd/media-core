@@ -105,9 +105,10 @@ fn a_clean_network_never_reconnects() {
 }
 
 #[test]
-fn follows_a_redirect() {
+fn follows_a_redirect_and_keeps_the_key_from_another_server() {
     let data = Arc::new(pattern(1 << 20));
-    let real = serve(data.clone(), Mood::Good).url;
+    let server = serve(data.clone(), Mood::Good);
+    let real = server.url.clone();
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let moved = format!("http://{}/old", l.local_addr().unwrap());
     std::thread::spawn(move || {
@@ -122,10 +123,76 @@ fn follows_a_redirect() {
             let _ = (&s).write_all(reply.as_bytes());
         }
     });
-    let src = io::open(&moved, small_cache()).unwrap();
+    let opts = io::HttpOptions {
+        headers: vec![("Authorization".into(), "Bearer k".into())],
+        ..small_cache()
+    };
+    let src = io::open(&moved, opts).unwrap();
     let mut buf = vec![0u8; 1000];
     let n = src.read_at(500_000, &mut buf).unwrap();
     assert_eq!(&buf[..n], &data[500_000..500_000 + n]);
+    // The key was for the server asked, not the one it sent us to.
+    let asked = server.asked.lock().unwrap().clone();
+    assert!(
+        !asked.is_empty() && asked.iter().all(|a| !a.key),
+        "{asked:?}"
+    );
+}
+
+/// A server that answers every range with the file from its start.
+fn always_from_the_start(len: usize) -> String {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/clip", l.local_addr().unwrap());
+    std::thread::spawn(move || {
+        let data = pattern(len);
+        for s in l.incoming().flatten() {
+            let mut r = BufReader::new(&s);
+            let mut line = String::new();
+            while r.read_line(&mut line).unwrap_or(0) > 2 {
+                line.clear();
+            }
+            let head = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Length: {len}\r\nContent-Range: bytes 0-{}/{len}\r\n\r\n",
+                len - 1
+            );
+            let _ = (&s).write_all(head.as_bytes());
+            let _ = (&s).write_all(&data);
+        }
+    });
+    url
+}
+
+#[test]
+fn bytes_from_the_wrong_place_are_never_taken() {
+    let url = always_from_the_start(2 << 20);
+    let src = io::open(&url, small_cache()).unwrap();
+    let mut buf = vec![0u8; 1000];
+    let t = Instant::now();
+    let r = src.read_at(1 << 20, &mut buf);
+    assert!(matches!(r, Err(coreplayer::Error::Unsupported(_))), "{r:?}");
+    assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+}
+
+#[test]
+fn a_server_that_cant_send_parts_is_not_played() {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/clip", l.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for s in l.incoming().flatten() {
+            let mut r = BufReader::new(&s);
+            let mut line = String::new();
+            while r.read_line(&mut line).unwrap_or(0) > 2 {
+                line.clear();
+            }
+            let _ = (&s).write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nabcd");
+        }
+    });
+    let r = io::open(&url, small_cache());
+    assert!(
+        matches!(r, Err(coreplayer::Error::Unsupported(_))),
+        "{:?}",
+        r.err()
+    );
 }
 
 #[test]

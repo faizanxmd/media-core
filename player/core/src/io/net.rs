@@ -116,8 +116,9 @@ struct State {
 }
 
 impl HttpSource {
-    pub fn open(url: &str, opts: HttpOptions) -> Result<HttpSource> {
-        let mut url = Url::parse(url)?;
+    pub fn open(url: &str, mut opts: HttpOptions) -> Result<HttpSource> {
+        let asked = Url::parse(url)?;
+        let mut url = asked.clone();
         // The first response tells the size and proves ranges work; the pump keeps reading it.
         // Redirects are followed here, once: every later request goes straight to the end.
         // A busy, restarting or briefly unreachable server is tried again for a while; a
@@ -125,15 +126,21 @@ impl HttpSource {
         let mut hops = 0;
         let mut retry = Retry::default();
         let first = loop {
+            // Credentials go only to the server they were given for.
+            let headers: Vec<(String, String)> = if url.same_server(&asked) {
+                opts.headers.clone()
+            } else {
+                private_dropped(&opts.headers)
+            };
             let r = Request {
                 url: &url,
-                headers: &opts.headers,
+                headers: &headers,
                 from: 0,
                 to: None,
                 connect_timeout: opts.connect_timeout,
                 read_timeout: opts.read_timeout,
             }
-            .exchange();
+            .exchange(|_| {});
             let r = match r {
                 Ok(r) => r,
                 Err(e) => match retry.after(&e) {
@@ -153,9 +160,16 @@ impl HttpSource {
                 Reply::Moved(_) => return Err(Error::Http("too many redirects".into())),
             }
         };
+        if !url.same_server(&asked) {
+            opts.headers = private_dropped(&opts.headers);
+        }
         let len = first
             .total
             .ok_or_else(|| Error::Http("server did not say the file size".into()))?;
+        if !first.ranges {
+            // It could only ever play from the start, with no seeking: not a server for films.
+            return Err(Error::unsupported("the server can't send part of a file"));
+        }
         let inner = Arc::new(Inner {
             state: Mutex::new(State {
                 cache: BlockCache::new(opts.block, opts.cache),
@@ -221,6 +235,17 @@ impl ByteSource for HttpSource {
             ..s.stats
         }
     }
+}
+
+/// The headers without credentials, for another server than the one they were given for.
+fn private_dropped(headers: &[(String, String)]) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .filter(|(k, _)| {
+            !k.eq_ignore_ascii_case("authorization") && !k.eq_ignore_ascii_case("cookie")
+        })
+        .cloned()
+        .collect()
 }
 
 impl Inner {
@@ -376,7 +401,7 @@ impl Inner {
                 connect_timeout: self.opts.connect_timeout,
                 read_timeout: self.opts.read_timeout,
             }
-            .send()
+            .send(|_| {})
             .map(|mut r| r.read_into(&mut v[got..]));
             let failed = match res {
                 Ok((n, r)) => {
@@ -448,7 +473,7 @@ impl Inner {
                     connect_timeout: self.opts.connect_timeout,
                     read_timeout: self.opts.read_timeout,
                 }
-                .send(),
+                .send(|_| {}),
             };
             let result = resp.and_then(|r| self.drain(r, gen));
             let mut s = self.lock();
@@ -497,7 +522,7 @@ impl Inner {
         let bs = self.block();
         loop {
             let at = r.start + (r.length - r.remaining());
-            if r.remaining() == 0 {
+            if r.remaining() == 0 || at >= self.len {
                 return Ok(());
             }
             let first = at / bs * bs;

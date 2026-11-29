@@ -85,6 +85,8 @@ pub struct Response {
     pub length: u64,
     /// Size of the whole file, from Content-Range (or Content-Length for a 200).
     pub total: Option<u64>,
+    /// The server sends parts of the file (a 206, or `Accept-Ranges: bytes`).
+    pub ranges: bool,
     body: BufReader<TcpStream>,
     left: u64,
 }
@@ -133,21 +135,70 @@ impl Response {
 }
 
 impl Url {
-    /// Where a `Location` header points, from this URL (absolute, or a path on this host).
+    /// Where a `Location` header points, from this URL: absolute, on another host
+    /// (`//host/path`), a path on this host, or a path next to this one (`b`, `../b`).
     pub fn join(&self, location: &str) -> Result<Url> {
+        let location = location.split('#').next().unwrap_or_default();
         if location.starts_with("http://") || location.starts_with("https://") {
-            Url::parse(location)
-        } else if location.starts_with('/') {
-            Ok(Url {
-                path: location.to_string(),
-                ..self.clone()
-            })
+            return Url::parse(location);
+        }
+        if let Some(rest) = location.strip_prefix("//") {
+            return Url::parse(&format!("http://{rest}"));
+        }
+        let path = if location.starts_with('/') {
+            location.to_string()
+        } else if location.is_empty() || location.starts_with('?') {
+            let here = self.path.split('?').next().unwrap_or("/");
+            format!("{here}{location}")
         } else {
-            Err(Error::Http(format!(
-                "can't follow redirect to {location:?}"
-            )))
+            // Next to this one: in the same folder, the query dropped.
+            let here = self.path.split('?').next().unwrap_or("/");
+            let dir = &here[..here.rfind('/').map_or(0, |i| i + 1)];
+            format!("/{}{location}", dir.trim_start_matches('/'))
+        };
+        Ok(Url {
+            path: tidy_path(&path),
+            ..self.clone()
+        })
+    }
+
+    /// The same server: what is sent to one (the device key) may go to the other.
+    pub fn same_server(&self, other: &Url) -> bool {
+        self.host.eq_ignore_ascii_case(&other.host) && self.port == other.port
+    }
+}
+
+/// Resolves `.` and `..` in a path (its query left alone); `..` never climbs above `/`.
+fn tidy_path(path: &str) -> String {
+    let (p, query) = match path.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (path, None),
+    };
+    let mut out: Vec<&str> = Vec::new();
+    let segs: Vec<&str> = p.split('/').skip(1).collect();
+    for (i, seg) in segs.iter().enumerate() {
+        let last = i + 1 == segs.len();
+        match *seg {
+            "." => {
+                if last {
+                    out.push("");
+                }
+            }
+            ".." => {
+                out.pop();
+                if last {
+                    out.push("");
+                }
+            }
+            s => out.push(s),
         }
     }
+    let mut s = format!("/{}", out.join("/"));
+    if let Some(q) = query {
+        s.push('?');
+        s.push_str(q);
+    }
+    s
 }
 
 pub struct Request<'a> {
@@ -169,14 +220,15 @@ pub enum Reply {
 
 impl Request<'_> {
     /// Sends the request; a redirect is an error here (only opening follows them).
-    pub fn send(&self) -> Result<Response> {
-        match self.exchange()? {
+    /// `connected` sees the socket as soon as there is one, to abort it from elsewhere.
+    pub fn send(&self, connected: impl FnOnce(&TcpStream)) -> Result<Response> {
+        match self.exchange(connected)? {
             Reply::Body(r) => Ok(r),
             Reply::Moved(to) => Err(Error::Http(format!("moved to {to}"))),
         }
     }
 
-    pub fn exchange(&self) -> Result<Reply> {
+    pub fn exchange(&self, connected: impl FnOnce(&TcpStream)) -> Result<Reply> {
         // Every address the name has, in order (an IPv6 one that doesn't answer falls to IPv4).
         let mut sock = Err(Error::Http(format!("no address for {}", self.url.host)));
         for addr in (self.url.host.as_str(), self.url.port).to_socket_addrs()? {
@@ -186,6 +238,7 @@ impl Request<'_> {
             }
         }
         let sock = sock?;
+        connected(&sock);
         sock.set_nodelay(true)?;
         sock.set_read_timeout(Some(self.read_timeout))?;
         sock.set_write_timeout(Some(self.connect_timeout))?;
@@ -222,6 +275,7 @@ impl Request<'_> {
         let mut content_range = None;
         let mut location = None;
         let mut chunked = false;
+        let mut accepts_ranges = false;
         loop {
             line.clear();
             if body.read_line(&mut line)? == 0 {
@@ -240,6 +294,7 @@ impl Request<'_> {
                 "content-range" => content_range = parse_content_range(v),
                 "transfer-encoding" => chunked = v.to_ascii_lowercase().contains("chunked"),
                 "location" => location = Some(v.to_string()),
+                "accept-ranges" => accepts_ranges = v.eq_ignore_ascii_case("bytes"),
                 _ => {}
             }
         }
@@ -267,7 +322,22 @@ impl Request<'_> {
         }
         let length = length.ok_or_else(|| Error::Http("no Content-Length".into()))?;
         let (start, total) = match (status, content_range) {
-            (206, Some((s, _, t))) => (s, t),
+            (206, Some((s, e, t))) => {
+                // Exactly the bytes asked for, or the reader would take one place for another.
+                let fits = s == self.from
+                    && e >= s
+                    && length == e - s + 1
+                    && self.to.is_none_or(|to| e <= to)
+                    && t.is_none_or(|t| e < t);
+                if !fits {
+                    // Broken, not busy: asking again would bring the same.
+                    return Err(Error::unsupported(format!(
+                        "server sent bytes {s}-{e} ({length} bytes) when asked from {}",
+                        self.from
+                    )));
+                }
+                (s, t)
+            }
             (206, None) => return Err(Error::Http("206 without Content-Range".into())),
             _ => (0, Some(length)),
         };
@@ -275,6 +345,7 @@ impl Request<'_> {
             start,
             length,
             total,
+            ranges: status == 206 || accepts_ranges,
             body,
             left: length,
         }))
@@ -322,7 +393,16 @@ mod tests {
         assert_eq!(u.join("/c").unwrap().path, "/c");
         assert_eq!(u.join("/c").unwrap().port, 8780);
         assert_eq!(u.join("http://10.0.0.6/d").unwrap().host, "10.0.0.6");
-        assert!(u.join("e").is_err());
+        let other = u.join("//10.0.0.7:81/f?k=2").unwrap();
+        assert_eq!((other.host.as_str(), other.port), ("10.0.0.7", 81));
+        assert_eq!(other.path, "/f?k=2");
+        assert_eq!(u.join("e").unwrap().path, "/a/e");
+        assert_eq!(u.join("../e?y=2").unwrap().path, "/e?y=2");
+        assert_eq!(u.join("../../../e").unwrap().path, "/e");
+        assert_eq!(u.join("./g/./h#top").unwrap().path, "/a/g/h");
+        assert_eq!(u.join("?z=3").unwrap().path, "/a/b?z=3");
+        assert!(u.same_server(&u.join("/c").unwrap()));
+        assert!(!u.same_server(&other));
     }
 
     #[test]
