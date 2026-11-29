@@ -1,0 +1,244 @@
+//! The whole engine on simulated hardware, against a tiny generated clip
+//! (20 s, 96x64 H.264 with B-frames, 2 s GOPs, AC-3 stereo; `tests/data`).
+
+use coreplayer::engine::{Event, Options, Phase, Player, SeekMode};
+use coreplayer::sim::{SimConfig, SimPlatform, World};
+use coreplayer::Us;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const MKV: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/clip.mkv");
+const MP4: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/clip.mp4");
+
+struct Run {
+    player: Option<Player>,
+    events: Arc<Mutex<Vec<Event>>>,
+    world: Arc<Mutex<World>>,
+}
+
+fn start(uri: &str, opts: Options) -> Run {
+    let platform = Arc::new(SimPlatform::new(SimConfig::default()));
+    let world = platform.world.clone();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let e = events.clone();
+    let player = Player::open(
+        uri,
+        platform,
+        Arc::new(move |ev: Event| e.lock().unwrap().push(ev)),
+        opts,
+    );
+    Run {
+        player: Some(player),
+        events,
+        world,
+    }
+}
+
+impl Run {
+    fn p(&self) -> &Player {
+        self.player.as_ref().unwrap()
+    }
+
+    /// Waits until `f` holds, failing the test with `what` after `secs`.
+    fn wait(&self, secs: f64, what: &str, f: impl Fn(&Run) -> bool) {
+        let end = Instant::now() + Duration::from_secs_f64(secs);
+        while !f(self) {
+            assert!(
+                Instant::now() < end,
+                "timed out waiting for {what}; snapshot {:?}; events {:?}",
+                self.p().snapshot(),
+                self.phases()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn phase(&self) -> Option<Phase> {
+        self.p().snapshot().phase
+    }
+
+    fn phases(&self) -> Vec<Phase> {
+        self.events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match e {
+                Event::Phase(p) => Some(*p),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn errors(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match e {
+                Event::Error { kind, message } => Some(format!("{kind}: {message}")),
+                _ => None,
+            })
+            .collect();
+        out.extend(self.world.lock().unwrap().errors.iter().cloned());
+        out
+    }
+
+    fn shown_from(&self, t: Us) -> usize {
+        self.world
+            .lock()
+            .unwrap()
+            .shown
+            .iter()
+            .filter(|(pts, _)| *pts >= t)
+            .count()
+    }
+
+    /// Closes the player and returns how long that took.
+    fn close(&mut self) -> Duration {
+        let t = Instant::now();
+        drop(self.player.take());
+        t.elapsed()
+    }
+}
+
+fn plays(uri: &str) {
+    let mut r = start(uri, Options::default());
+    r.wait(5.0, "ready", |r| r.phase() == Some(Phase::Ready));
+    r.wait(5.0, "a second of frames", |r| r.shown_from(Us::ZERO) >= 24);
+    let s = r.p().snapshot();
+    assert!(s.playing);
+    assert!(s.position > Us::from_ms(500), "position {}", s.position);
+    assert_eq!(s.duration.map(|d| d.0 / 100_000), Some(200));
+    assert!(r.errors().is_empty(), "{:?}", r.errors());
+    assert!(r.close() < Duration::from_secs(1));
+}
+
+#[test]
+fn plays_mkv() {
+    plays(MKV);
+}
+
+#[test]
+fn plays_mp4() {
+    plays(MP4);
+}
+
+#[test]
+fn close_during_open_is_quick() {
+    let mut r = start(MKV, Options::default());
+    assert!(r.close() < Duration::from_millis(500));
+}
+
+#[test]
+fn exact_seek_lands_on_target() {
+    let mut r = start(MKV, Options::default());
+    r.wait(5.0, "ready", |r| r.phase() == Some(Phase::Ready));
+    let to = Us::from_ms(9_500); // mid-GOP: frames from 8 s must be decoded and skipped
+    let before = r.world.lock().unwrap().shown.len();
+    r.p().seek(to, SeekMode::Exact);
+    r.wait(5.0, "frames after the target", |r| r.shown_from(to) >= 12);
+    let first = r.world.lock().unwrap().shown[before..]
+        .iter()
+        .map(|s| s.0)
+        .find(|p| *p > Us::from_secs(5));
+    assert!(
+        first.is_some_and(|p| p >= to - Us::from_ms(42)),
+        "first frame after the seek {first:?}"
+    );
+    assert!(r.errors().is_empty(), "{:?}", r.errors());
+    r.close();
+}
+
+#[test]
+fn exact_seek_past_the_end_ends() {
+    let mut r = start(MKV, Options::default());
+    r.wait(5.0, "ready", |r| r.phase() == Some(Phase::Ready));
+    r.p().seek(Us::from_secs(30), SeekMode::Exact);
+    r.wait(5.0, "ended", |r| r.phase() == Some(Phase::Ended));
+    assert!(r.close() < Duration::from_secs(1));
+}
+
+#[test]
+fn exact_seek_into_the_last_frame_ends() {
+    let mut r = start(MKV, Options::default());
+    r.wait(5.0, "ready", |r| r.phase() == Some(Phase::Ready));
+    r.p().seek(Us::from_ms(19_990), SeekMode::Exact);
+    r.wait(5.0, "ended", |r| r.phase() == Some(Phase::Ended));
+    r.close();
+}
+
+#[test]
+fn rapid_skips_settle() {
+    let mut r = start(MKV, Options::default());
+    r.wait(5.0, "ready", |r| r.phase() == Some(Phase::Ready));
+    // Five 10-second-style skips, as fast as a remote repeats, all inside the buffer.
+    for i in 1..=5 {
+        r.p().seek(Us::from_ms(2_000 + i * 2_000), SeekMode::Exact);
+        std::thread::sleep(Duration::from_millis(60));
+    }
+    let to = Us::from_secs(12);
+    let t = Instant::now();
+    r.wait(4.0, "frames after the last skip", |r| {
+        r.shown_from(to) >= 12
+    });
+    assert!(
+        t.elapsed() < Duration::from_millis(1500),
+        "settled after {:?}",
+        t.elapsed()
+    );
+    assert_eq!(r.phase(), Some(Phase::Ready));
+    assert!(r.errors().is_empty(), "{:?}", r.errors());
+    r.close();
+}
+
+#[test]
+fn skips_back_into_history() {
+    let mut r = start(MKV, Options::default());
+    r.wait(5.0, "ready", |r| r.phase() == Some(Phase::Ready));
+    r.p().seek(Us::from_secs(10), SeekMode::Exact);
+    r.wait(5.0, "frames after 10 s", |r| {
+        r.shown_from(Us::from_secs(10)) >= 12
+    });
+    r.p().seek(Us::from_secs(4), SeekMode::Exact);
+    r.wait(5.0, "frames back at 4 s", |r| {
+        let w = r.world.lock().unwrap();
+        let last = w.shown.last().map(|s| s.0).unwrap_or(Us::ZERO);
+        last >= Us::from_ms(4_300) && last < Us::from_secs(10)
+    });
+    assert!(r.errors().is_empty(), "{:?}", r.errors());
+    r.close();
+}
+
+#[test]
+fn pause_and_play() {
+    let mut r = start(MKV, Options::default());
+    r.wait(5.0, "ready", |r| r.phase() == Some(Phase::Ready));
+    r.p().pause();
+    r.wait(2.0, "paused", |r| !r.p().snapshot().playing);
+    std::thread::sleep(Duration::from_millis(150));
+    let at = r.p().snapshot().position;
+    std::thread::sleep(Duration::from_millis(400));
+    let still = r.p().snapshot().position;
+    assert!((still - at).0.abs() < 50_000, "{at} → {still}");
+    r.p().play();
+    r.wait(2.0, "moving again", |r| {
+        r.p().snapshot().position > still + Us::from_ms(300)
+    });
+    r.close();
+}
+
+#[test]
+fn plays_to_the_end() {
+    let mut r = start(
+        MKV,
+        Options {
+            start_at: Us::from_secs(18),
+            ..Default::default()
+        },
+    );
+    r.wait(6.0, "ended", |r| r.phase() == Some(Phase::Ended));
+    assert!(r.shown_from(Us::from_ms(19_800)) >= 1);
+    assert!(r.errors().is_empty(), "{:?}", r.errors());
+    r.close();
+}
