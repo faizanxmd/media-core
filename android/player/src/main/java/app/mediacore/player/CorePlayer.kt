@@ -1,6 +1,9 @@
 package app.mediacore.player
 
 import android.content.Context
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
@@ -53,6 +56,7 @@ class CorePlayer(
     private var index = 0
     private var prepared = false
     private var playWhenReady = false
+    private var playReason = Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST
     private var released = false
     private var params: TrackSelectionParameters = TrackSelectionParameters.getDefaults(context)
     private var volume = 1f
@@ -93,7 +97,11 @@ class CorePlayer(
         }
         val b = State.Builder()
             .setAvailableCommands(COMMANDS)
-            .setPlayWhenReady(playWhenReady, Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST)
+            .setPlayWhenReady(playWhenReady, playReason)
+            .setPlaybackSuppressionReason(
+                if (focus.suppressed) Player.PLAYBACK_SUPPRESSION_REASON_TRANSIENT_AUDIO_FOCUS_LOSS
+                else Player.PLAYBACK_SUPPRESSION_REASON_NONE,
+            )
             .setPlaybackState(playback)
             .setPlayerError(error)
             .setIsLoading(playback == Player.STATE_BUFFERING)
@@ -163,7 +171,8 @@ class CorePlayer(
 
     override fun handleSetPlayWhenReady(playWhenReady: Boolean): ListenableFuture<*> {
         this.playWhenReady = playWhenReady
-        session?.handle?.takeIf { it != 0L }?.let { if (playWhenReady) NativePlayer.play(it) else NativePlayer.pause(it) }
+        playReason = Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST
+        applyPlay()
         return done()
     }
 
@@ -193,12 +202,13 @@ class CorePlayer(
 
     override fun handleSetVolume(volume: Float): ListenableFuture<*> {
         this.volume = volume
-        session?.handle?.takeIf { it != 0L }?.let { NativePlayer.setVolume(it, volume) }
+        applyVolume()
         return done()
     }
 
     override fun handleStop(): ListenableFuture<*> {
         closeSession()
+        focus.abandon()
         prepared = false
         ended = false
         return done()
@@ -206,6 +216,7 @@ class CorePlayer(
 
     override fun handleRelease(): ListenableFuture<*> {
         closeSession()
+        focus.abandon()
         released = true
         holder?.removeCallback(surfaceCallback)
         holder = null
@@ -314,13 +325,84 @@ class CorePlayer(
             return
         }
         s.handle = h
-        NativePlayer.setVolume(h, volume)
+        applyVolume()
         s.pendingSeekUs?.let { NativePlayer.seek(h, it, exactSeeks) }
         s.pendingSeekUs = null
-        // The engine starts out playing.
-        if (!playWhenReady) NativePlayer.pause(h)
+        applyPlay() // the engine starts out playing: this pauses it when it shouldn't
         applySelection(params)
         invalidateState()
+    }
+
+    // ---------- play, volume and audio focus ----------
+
+    /** Plays or holds the engine: playWhenReady, unless audio focus says hold. */
+    private fun applyPlay() {
+        val h = session?.handle?.takeIf { it != 0L } ?: return
+        if (playWhenReady && !focus.suppressed && focus.acquire()) NativePlayer.play(h) else NativePlayer.pause(h)
+    }
+
+    private fun applyVolume() {
+        val h = session?.handle?.takeIf { it != 0L } ?: return
+        NativePlayer.setVolume(h, if (focus.ducked) volume * DUCKED else volume)
+    }
+
+    private val focus = Focus()
+
+    /**
+     * Audio focus, handled the way ExoPlayer does: playing asks for it. Another app taking it for
+     * good pauses; taking it for a moment (an assistant answering) holds playback until it comes
+     * back; asking to duck lowers the volume meanwhile.
+     */
+    private inner class Focus : AudioManager.OnAudioFocusChangeListener {
+        private val am: AudioManager? = app.getSystemService(AudioManager::class.java)
+        private val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
+                    .build(),
+            )
+            .setOnAudioFocusChangeListener(this, main)
+            .build()
+        private var held = false
+        var suppressed = false
+            private set
+        var ducked = false
+            private set
+
+        /** Holds focus (asking if needed); false while another app keeps it. */
+        fun acquire(): Boolean {
+            if (!held) held = am?.requestAudioFocus(request) != AudioManager.AUDIOFOCUS_REQUEST_FAILED
+            return held
+        }
+
+        fun abandon() {
+            if (held) am?.abandonAudioFocusRequest(request)
+            held = false
+            suppressed = false
+            ducked = false
+        }
+
+        override fun onAudioFocusChange(change: Int) {
+            if (released) return
+            when (change) {
+                AudioManager.AUDIOFOCUS_GAIN -> {
+                    suppressed = false
+                    ducked = false
+                }
+                AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> suppressed = true
+                AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> ducked = true
+                AudioManager.AUDIOFOCUS_LOSS -> {
+                    abandon()
+                    playWhenReady = false
+                    playReason = Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS
+                }
+                else -> return
+            }
+            applyPlay()
+            applyVolume()
+            invalidateState()
+        }
     }
 
     private fun closeSession() {
@@ -490,6 +572,9 @@ class CorePlayer(
     private fun done(): ListenableFuture<*> = Futures.immediateVoidFuture()
 
     companion object {
+        /** Volume while another app asks us to duck (ExoPlayer's 0.2). */
+        private const val DUCKED = 0.2f
+
         private const val EV_OPENED = 1
         private const val EV_PHASE = 2
         private const val EV_VIDEO_SIZE = 3
