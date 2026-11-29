@@ -248,3 +248,41 @@ fn an_interrupt_frees_a_read_waiting_on_the_network() {
     // The source carries on: what came is still there.
     assert!(src.read_at(0, &mut buf).unwrap() > 0);
 }
+
+#[test]
+fn a_seek_back_into_loaded_bytes_sends_the_pump_on_past_them() {
+    let data = Arc::new(pattern(4 << 20));
+    let server = serve(data.clone(), Mood::Good);
+    let src = io::open(&server.url, small_cache()).unwrap();
+    let mut buf = vec![0u8; 64 << 10];
+    let mut read = |src: &coreplayer::io::Source, at: u64| {
+        let n = src.read_at(at, &mut buf).unwrap();
+        assert_eq!(&buf[..n], &data[at as usize..at as usize + n]);
+    };
+    // Play a little: the pump runs a read-ahead (256 KB) past 128 KB.
+    for at in (0..128 << 10).step_by(64 << 10) {
+        read(&src, at);
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    // Jump far on, then back to the start: what is loaded there plays from memory, and the
+    // pump should already be fetching what comes after it.
+    src.will_read(3 << 20);
+    read(&src, 3 << 20);
+    std::thread::sleep(Duration::from_millis(200));
+    let before = server.asked.lock().unwrap().len();
+    src.will_read(0);
+    for at in (0..256 << 10).step_by(64 << 10) {
+        read(&src, at);
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    // Before the reader gets there: one request, from where the loaded bytes end.
+    let asked = server.asked.lock().unwrap().clone();
+    let after: Vec<u64> = asked[before..].iter().map(|a| a.from).collect();
+    assert_eq!(after.len(), 1, "{asked:?}");
+    assert!(
+        after[0] >= 256 << 10,
+        "pump went to {} (re-fetching)",
+        after[0]
+    );
+    read(&src, 256 << 10);
+}

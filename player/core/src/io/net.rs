@@ -286,23 +286,29 @@ impl Inner {
         s.pump_at < self.len && offset / bs >= s.pump_at / bs && offset < s.pump_at + near
     }
 
-    /// Points the pump at `offset`, unless it is already there or the bytes are cached.
+    /// Points the pump at the first byte from `offset` on that isn't cached (within the
+    /// read-ahead), unless it is already there or about to be.
     fn redirect(&self, s: &mut State, offset: u64) {
-        let idx = offset / self.block();
-        let pump_block = s.pump_at / self.block();
-        let most = (self.opts.read_ahead as u64 / 4).max(self.block() * 4);
-        let near = self.near(s, 0.5, most);
-        let pumping_here = self.pump_reaches(s, offset, near);
+        let bs = self.block();
         s.read_pos = offset;
-        // Cached here and on to where the pump already is: nothing to move it for.
-        if s.cache.has(idx) && (s.cache.has(idx + 1) || idx + 1 == pump_block) || pumping_here {
+        let idx = offset / bs;
+        let end = self.len.div_ceil(bs);
+        let span = (self.opts.read_ahead as u64 / bs).max(1);
+        let mut first = idx;
+        while first < end && first - idx < span && s.cache.has(first) {
+            first += 1;
+        }
+        let most = (self.opts.read_ahead as u64 / 4).max(bs * 4);
+        let near = self.near(s, 0.5, most);
+        let at = (first * bs).min(self.len);
+        if at == s.pump_at || self.pump_reaches(s, at, near) {
             self.wake.notify_all();
             return;
         }
         s.gen += 1;
-        // Moved here at once, not when the pump wakes: a read that follows straight away must
-        // see the pump coming, or it fetches the block itself as well.
-        s.pump_at = idx * self.block();
+        // Moved at once, not when the pump wakes: a read that follows straight away must see
+        // the pump coming, or it fetches the block itself as well.
+        s.pump_at = at;
         s.partial = None;
         if let Some(sock) = s.pump_sock.take() {
             abort(&sock);
