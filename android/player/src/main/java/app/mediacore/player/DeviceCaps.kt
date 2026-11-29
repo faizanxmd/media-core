@@ -1,8 +1,10 @@
 package app.mediacore.player
 
 import android.content.Context
+import android.content.IntentFilter
 import android.hardware.display.DisplayManager
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.MediaCodecList
 import android.os.Build
 import android.view.Display
@@ -13,10 +15,13 @@ import android.view.Display
  * Hardware decoders come first; the engine takes the first that fits.
  */
 object DeviceCaps {
-    @Volatile private var cached: Array<String>? = null
+    /** The decoders never change while the app runs; what the TV's audio output takes can. */
+    @Volatile private var decoders: Array<String>? = null
 
-    fun lines(context: Context): Array<String> {
-        cached?.let { return it.withVsync(context) }
+    fun lines(context: Context): Array<String> =
+        (decoders ?: listDecoders().also { decoders = it }) + passthrough(context) + live(context)
+
+    private fun listDecoders(): Array<String> {
         val out = ArrayList<String>()
         val infos = runCatching { MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.toList() }.getOrDefault(emptyList())
         val decoders = infos.filter { !it.isEncoder && !it.name.endsWith(".secure") }
@@ -44,6 +49,15 @@ object DeviceCaps {
                 out += "$kind|$mime|${info.name}|$w|$h|$profiles"
             }
         }
+        return out.toTypedArray()
+    }
+
+    /**
+     * Compressed sound the output takes now, asked on every open: a soundbar switched on or off,
+     * or headphones connected, changes it. Before Android 10 there's no direct question; the
+     * HDMI plug broadcast (sticky) lists what the TV or receiver says it decodes, as ExoPlayer reads.
+     */
+    private fun passthrough(context: Context): List<String> {
         val compressed = intArrayOf(
             18, // AudioFormat.ENCODING_E_AC3_JOC (API 28): DD+ with Atmos
             AudioFormat.ENCODING_E_AC3,
@@ -52,21 +66,27 @@ object DeviceCaps {
             AudioFormat.ENCODING_DTS_HD,
             AudioFormat.ENCODING_DOLBY_TRUEHD,
         )
-        for (enc in compressed) {
-            val ch = intArrayOf(8, 6, 2).firstOrNull { AudioOut.canPassThrough(enc, 48_000, it) } ?: continue
-            out += "pass|$enc|$ch"
+        if (Build.VERSION.SDK_INT >= 29) {
+            return compressed.mapNotNull { enc ->
+                intArrayOf(8, 6, 2).firstOrNull { AudioOut.canPassThrough(enc, 48_000, it) }?.let { "pass|$enc|$it" }
+            }
         }
-        val arr = out.toTypedArray()
-        cached = arr
-        return arr.withVsync(context)
+        val hdmi = runCatching {
+            context.registerReceiver(null, IntentFilter(AudioManager.ACTION_HDMI_AUDIO_PLUG))
+        }.getOrNull() ?: return emptyList()
+        if (hdmi.getIntExtra(AudioManager.EXTRA_AUDIO_PLUG_STATE, 0) != 1) return emptyList()
+        val takes = hdmi.getIntArrayExtra(AudioManager.EXTRA_ENCODINGS) ?: return emptyList()
+        val ch = hdmi.getIntExtra(AudioManager.EXTRA_MAX_CHANNEL_COUNT, 2).coerceAtLeast(2)
+        return compressed.filter { it in takes }.map { "pass|$it|$ch" }
     }
 
-    private fun Array<String>.withVsync(context: Context): Array<String> {
+    /** What changes from one open to the next: the display's rate, the memory. */
+    private fun live(context: Context): Array<String> {
         val d = context.getSystemService(DisplayManager::class.java)?.getDisplay(Display.DEFAULT_DISPLAY)
         val hz = d?.refreshRate?.takeIf { it > 1f } ?: 60f
         val mem = android.app.ActivityManager.MemoryInfo()
         context.getSystemService(android.app.ActivityManager::class.java)?.getMemoryInfo(mem)
-        return this + "vsync|${(1e9 / hz).toLong()}" + "memory|${mem.totalMem}"
+        return arrayOf("vsync|${(1e9 / hz).toLong()}", "memory|${mem.totalMem}")
     }
 
     /** Human-readable summary for the stats panel and bug reports. */
