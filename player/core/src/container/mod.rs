@@ -5,6 +5,7 @@
 //! a line to `FORMATS`.
 
 pub mod mkv;
+pub mod mp4;
 
 use crate::error::{Error, Result};
 use crate::io::{Reader, Source};
@@ -38,7 +39,7 @@ pub trait Format: Sync {
 }
 
 /// Every container the player reads, best match wins.
-pub static FORMATS: &[&dyn Format] = &[&mkv::Matroska];
+pub static FORMATS: &[&dyn Format] = &[&mkv::Matroska, &mp4::Mp4Format];
 
 pub fn open(src: Source) -> Result<Box<dyn Demuxer>> {
     let mut head = vec![0u8; 4096];

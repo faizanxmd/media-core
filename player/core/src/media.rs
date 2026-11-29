@@ -291,6 +291,50 @@ impl std::fmt::Debug for Packet {
     }
 }
 
+/// Containers store ISO 639-2 ("eng", "hin", "und") or BCP 47 ("en-US"); apps want the primary
+/// language in two letters where one exists, and nothing for "und".
+pub fn normalise_language(l: &str) -> String {
+    let l = l.trim().to_ascii_lowercase();
+    // BCP 47 ("en-US"): the primary language is what the app matches on.
+    let l = l.split('-').next().unwrap_or("").to_string();
+    let two = match l.as_str() {
+        "eng" => "en",
+        "hin" => "hi",
+        "spa" => "es",
+        "fre" | "fra" => "fr",
+        "ger" | "deu" => "de",
+        "ita" => "it",
+        "jpn" => "ja",
+        "kor" => "ko",
+        "chi" | "zho" => "zh",
+        "por" => "pt",
+        "rus" => "ru",
+        "ara" => "ar",
+        "tam" => "ta",
+        "tel" => "te",
+        "mal" => "ml",
+        "kan" => "kn",
+        "ben" => "bn",
+        "mar" => "mr",
+        "urd" => "ur",
+        "tur" => "tr",
+        "pol" => "pl",
+        "dut" | "nld" => "nl",
+        "swe" => "sv",
+        "dan" => "da",
+        "nor" => "no",
+        "fin" => "fi",
+        "tha" => "th",
+        "ind" => "id",
+        "vie" => "vi",
+        "heb" => "he",
+        "gre" | "ell" => "el",
+        "und" | "" => "",
+        other => return other.to_string(),
+    };
+    two.to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

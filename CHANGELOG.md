@@ -5,7 +5,7 @@ What changed for people using Media Core, newest first. The format follows [Keep
 ## [Unreleased]
 ### Added
 
-- TV app: Core Player, Media Core's own video player, under Settings › Player (ExoPlayer stays the default for now). It reads MKV files itself on the TV's hardware decoders, with Dolby Vision, sound passed through to the TV, and text and Blu-ray subtitles; anything it can't play goes to ExoPlayer at the same spot.
+- TV app: Core Player, Media Core's own video player, under Settings › Player (ExoPlayer stays the default for now). It reads MKV and MP4 files itself (Light copies included) on the TV's hardware decoders, with Dolby Vision, sound passed through to the TV, and text and Blu-ray subtitles; anything it can't play goes to ExoPlayer at the same spot.
 
 ### Changed
 

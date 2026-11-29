@@ -22,8 +22,8 @@ Each stage is a trait, and each stage knows only the one before it.
   one long streaming request running ahead of playback into a block cache, makes separate range requests for
   far jumps, and reconnects with backoff when the network drops.
 - **Demuxer** (`core/src/container`) turns a file into tracks and packets (`media.rs`). Containers register
-  in `container::FORMATS` and are picked by a probe score. Matroska is the first one. MP4 or TS will each be
-  one new `Format`, and nothing else changes.
+  in `container::FORMATS` and are picked by a probe score: Matroska, and MP4 (normal and fragmented,
+  which covers the Light copies). MPEG-TS would be one more `Format`, and nothing else changes.
 - **PacketFilter** (`core/src/codec`) reshapes packets for a decoder, for example length-prefixed NAL units
   to Annex B.
 - **Decoder options** (`codec::options`, `codec/audio.rs`) list, in order of preference, the ways a track can

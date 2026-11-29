@@ -1137,7 +1137,7 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
 
         override fun onPlayerError(error: PlaybackException) {
             val network = error.errorCode in PlaybackException.ERROR_CODE_IO_UNSPECIFIED..PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE
-            // Core Player can't do this file (an MP4, say, or a decoder it can't drive): ExoPlayer takes over where it was
+            // Core Player can't do this file (a format it doesn't read, a decoder it can't drive): ExoPlayer takes over where it was
             if (!network && core != null && !released) {
                 ui.post { fallBackToExo() }
                 return
