@@ -156,7 +156,12 @@ impl Pgs {
                 continue;
             };
             // Real subtitle pictures fit a 4K frame; anything bigger is corrupt (and up to 17 GB).
-            if o.width == 0 || o.height == 0 || o.width > 4096 || o.height > 2304 || o.rle.len() < o.len.min(1) {
+            if o.width == 0
+                || o.height == 0
+                || o.width > 4096
+                || o.height > 2304
+                || o.rle.len() < o.len.min(1)
+            {
                 continue;
             }
             let mut argb = decode_rle(&o.rle, o.width as usize, o.height as usize, pal);
