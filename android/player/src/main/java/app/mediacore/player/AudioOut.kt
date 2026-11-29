@@ -23,6 +23,10 @@ class AudioOut private constructor(
     private var base = 0L
     /** When we last flushed: a timestamp from before it describes the old stream. */
     private var flushedAt = 0L
+    /** When playing last started, and the last hardware timestamp since the flush. */
+    private var playingSince = 0L
+    private var lastFrames = 0L
+    private var lastAt = 0L
     @Volatile private var at = 0L
 
     fun buffer(): ByteBuffer = buf
@@ -36,7 +40,10 @@ class AudioOut private constructor(
     }
 
     fun play() {
-        if (track.playState != AudioTrack.PLAYSTATE_PLAYING) track.play()
+        if (track.playState != AudioTrack.PLAYSTATE_PLAYING) {
+            track.play()
+            playingSince = System.nanoTime()
+        }
     }
 
     fun pause() {
@@ -51,6 +58,7 @@ class AudioOut private constructor(
         // Most devices reset the head to 0 on flush; some keep counting.
         base = if (after == 0L) 0L else maxOf(before, after)
         flushedAt = System.nanoTime()
+        lastAt = 0L
     }
 
     /**
@@ -65,6 +73,14 @@ class AudioOut private constructor(
         if (track.getTimestamp(ts) && ts.nanoTime > flushedAt) {
             frames = ts.framePosition - base
             at = ts.nanoTime
+            lastFrames = frames
+            lastAt = at
+        } else if (lastAt > playingSince) {
+            // A report missed while playing: the last one still holds (the engine carries it
+            // forward). The head position instead runs ahead by the output's latency, and
+            // switching to it would jolt the clock.
+            frames = lastFrames
+            at = lastAt
         } else {
             // Before the first hardware timestamp: the head position, which runs slightly ahead.
             frames = (track.playbackHeadPosition.toLong() and 0xFFFFFFFFL) - base
