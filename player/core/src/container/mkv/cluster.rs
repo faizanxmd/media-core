@@ -190,7 +190,13 @@ impl Mkv {
         let n = frames.len() as i64;
         let per_frame = match duration_ticks {
             Some(d) => Some(Us(self.ticks(d).0 / n.max(1))),
-            None => frame_dur,
+            // Laced frames without a stated length all would share the block's time: read it
+            // from the frame (Dolby and DTS headers say).
+            None => frame_dur.or_else(|| {
+                (n > 1)
+                    .then(|| crate::codec::audio::frame_duration(&frames[0]))
+                    .flatten()
+            }),
         };
         for (i, data) in frames.into_iter().enumerate() {
             let step = per_frame.map_or(Us::ZERO, |d| Us(d.0 * i as i64));
