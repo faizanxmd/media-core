@@ -226,6 +226,7 @@ fn pause_and_play() {
     let still = r.p().snapshot().position;
     assert!((still - at).0.abs() < 50_000, "{at} → {still}");
     r.p().play();
+    r.p().play(); // a repeat is harmless
     r.wait(2.0, "moving again", |r| {
         r.p().snapshot().position > still + Us::from_ms(300)
     });

@@ -298,16 +298,16 @@ impl Ctl {
     fn handle(&mut self, m: Msg) {
         match m {
             Msg::Play(on) => {
-                self.core.playing.store(on, Ordering::Relaxed);
-                if self.phase == Phase::Ready {
+                // A repeated play or pause changes nothing (restarting the clock would hiccup).
+                let was = self.core.playing.swap(on, Ordering::Relaxed);
+                if on && self.phase == Phase::Ended {
+                    self.seek(Us::ZERO, SeekMode::Exact);
+                } else if was != on && self.phase == Phase::Ready {
                     if on {
                         self.start_clock();
                     } else {
                         self.stop_clock();
                     }
-                }
-                if on && self.phase == Phase::Ended {
-                    self.seek(Us::ZERO, SeekMode::Exact);
                 }
             }
             Msg::Seek(to, mode) => {
