@@ -67,6 +67,8 @@ impl Decoder for Pgs {
     }
 }
 
+const MAX_RLE: usize = 16 << 20;
+
 impl Pgs {
     fn composition(&mut self, s: &[u8]) {
         if s.len() < 11 {
@@ -142,7 +144,10 @@ impl Pgs {
             };
             self.objects.insert(id, o);
         } else if let Some(o) = self.objects.get_mut(&id) {
-            o.rle.extend_from_slice(&s[4..]);
+            // A 4K picture's runs fit in 16 MB; a stream of fragments past that is corrupt.
+            if o.rle.len() + s.len() <= MAX_RLE {
+                o.rle.extend_from_slice(&s[4..]);
+            }
         }
     }
 
