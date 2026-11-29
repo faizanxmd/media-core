@@ -633,3 +633,42 @@ func TestPostJobsKeepsTracks(t *testing.T) {
 		t.Fatalf("standardize download: %d", code)
 	}
 }
+
+func TestDTSCoreOnlyFlag(t *testing.T) {
+	mkPlan := func(codec, profile string) stdPlan {
+		s := pst(1, "audio", codec, "eng", 6, 1, "")
+		s.Profile = profile
+		sp, err := planStandardize([]probeStream{video0(), s}, "mkv", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return sp
+	}
+
+	dtsHD := mkPlan("dts", "DTS-HD MA")
+	if !dtsCoreOnly(dtsHD) {
+		t.Fatal("dtsCoreOnly(DTS-HD MA) = false, want true")
+	}
+	args := stdFFmpegArgs("in.mkv", "out.mkv", dtsHD)
+	if len(args) < 4 || args[0] != "-core_only" || args[1] != "1" || args[2] != "-i" || args[3] != "in.mkv" {
+		t.Fatalf("DTS-HD MA args prefix = %v, want [-core_only 1 -i in.mkv ...]", args[:min(4, len(args))])
+	}
+
+	for _, tc := range []struct {
+		name, codec, profile string
+	}{
+		{"DTS Express", "dts", "DTS Express"},
+		{"AC-3", "ac3", ""},
+		{"TrueHD", "truehd", "Dolby TrueHD + Dolby Atmos"},
+	} {
+		sp := mkPlan(tc.codec, tc.profile)
+		if dtsCoreOnly(sp) {
+			t.Fatalf("%s: dtsCoreOnly = true, want false", tc.name)
+		}
+		for _, a := range stdFFmpegArgs("in.mkv", "out.mkv", sp) {
+			if a == "-core_only" {
+				t.Fatalf("%s: unexpected -core_only in args %v", tc.name, stdFFmpegArgs("in.mkv", "out.mkv", sp))
+			}
+		}
+	}
+}

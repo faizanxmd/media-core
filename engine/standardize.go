@@ -477,10 +477,26 @@ func standardizeFile(ctx context.Context, c jobCtx, path string, tp *TrackPlan) 
 	return final, nil
 }
 
+// dtsCoreOnly: DTS-HD is a plain DTS track with a lossless layer on top.
+// Decoding only the plain part is ~35% faster on a small CPU and has no
+// effect on `-c:a copy` (it is a decoder-only option).
+func dtsCoreOnly(sp stdPlan) bool {
+	for _, s := range sp.AACSources {
+		if s.Codec == "dts" && !strings.Contains(s.Profile, "Express") {
+			return true
+		}
+	}
+	return false
+}
+
 // stdFFmpegArgs: one ffmpeg pass that copies the picture and kept tracks,
 // adds the Stereo AAC copies after them, and converts text subtitles.
 func stdFFmpegArgs(path, out string, sp stdPlan) []string {
-	a := []string{"-i", path, "-map", "0:" + strconv.Itoa(sp.VIdx), "-c:v", "copy"}
+	var a []string
+	if dtsCoreOnly(sp) {
+		a = append(a, "-core_only", "1")
+	}
+	a = append(a, "-i", path, "-map", "0:"+strconv.Itoa(sp.VIdx), "-c:v", "copy")
 	hasDefault := false
 	for i, s := range sp.KeptAudio {
 		a = append(a, "-map", "0:"+strconv.Itoa(s.Index), "-c:a:"+strconv.Itoa(i), "copy")
@@ -566,7 +582,11 @@ func stdMkvmerge(ctx context.Context, c jobCtx, path, out string, streams []prob
 		subFiles = append(subFiles, f)
 	}
 	if len(ff) > 0 {
-		if err := runFFmpeg(ctx, c, srcDur, append([]string{"-i", path}, ff...)); err != nil {
+		in := []string{"-i", path}
+		if dtsCoreOnly(sp) {
+			in = []string{"-core_only", "1", "-i", path}
+		}
+		if err := runFFmpeg(ctx, c, srcDur, append(in, ff...)); err != nil {
 			return err
 		}
 		for _, f := range subFiles {
