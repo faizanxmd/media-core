@@ -37,6 +37,18 @@ fn sync(flags: u32) -> bool {
     flags & 0x0001_0000 == 0
 }
 
+/// More samples than any real track has (15 hours of 48 kHz AAC is 2.5 million). A bigger
+/// count is a corrupt file, and would not fit in a 32-bit TV's memory anyway.
+const MAX_SAMPLES: usize = 4_000_000;
+
+fn count(c: &mut Cur) -> Result<usize> {
+    let n = c.u32()? as usize;
+    if n > MAX_SAMPLES {
+        return Err(Error::malformed("mp4 sample count too large"));
+    }
+    Ok(n)
+}
+
 /// The sample list of a normal (non-fragmented) track's stbl.
 pub fn from_stbl(stbl: Bx) -> Result<Vec<Sample>> {
     let missing = |k: &str| Error::malformed(format!("mp4 track without {k}"));
@@ -45,7 +57,7 @@ pub fn from_stbl(stbl: Bx) -> Result<Vec<Sample>> {
     let sizes: Vec<u32> = if let Some(b) = stbl.child(b"stsz") {
         let (_, _, mut c) = b.full()?;
         let fixed = c.u32()?;
-        let n = c.u32()? as usize;
+        let n = count(&mut c)?;
         if fixed != 0 {
             vec![fixed; n]
         } else {
@@ -55,7 +67,7 @@ pub fn from_stbl(stbl: Bx) -> Result<Vec<Sample>> {
         let (_, _, mut c) = b.full()?;
         c.skip(3)?;
         let bits = c.u8()?;
-        let n = c.u32()? as usize;
+        let n = count(&mut c)?;
         let mut v = Vec::with_capacity(n);
         let mut half: Option<u8> = None;
         for _ in 0..n {
@@ -114,13 +126,11 @@ pub fn from_stbl(stbl: Bx) -> Result<Vec<Sample>> {
     if let Some(b) = stbl.child(b"stts") {
         let (_, _, mut c) = b.full()?;
         for _ in 0..c.u32()? {
-            let count = c.u32()?;
+            let count = c.u32()? as usize;
             let d = c.u32()?;
-            for _ in 0..count {
-                if durs.len() < n {
-                    durs.push(d);
-                }
-            }
+            // Bounded by n: a corrupt count must not spin for billions of rounds.
+            let take = count.min(n - durs.len());
+            durs.extend(std::iter::repeat_n(d, take));
         }
     }
     durs.resize(n, *durs.last().unwrap_or(&0));
@@ -131,14 +141,11 @@ pub fn from_stbl(stbl: Bx) -> Result<Vec<Sample>> {
         let (_, _, mut c) = b.full()?;
         let mut i = 0usize;
         for _ in 0..c.u32()? {
-            let count = c.u32()?;
+            let count = c.u32()? as usize;
             let off = c.u32()? as i32;
-            for _ in 0..count {
-                if i < n {
-                    cts[i] = off;
-                    i += 1;
-                }
-            }
+            let take = count.min(n - i);
+            cts[i..i + take].fill(off);
+            i += take;
         }
     }
 
@@ -225,6 +232,9 @@ pub fn from_traf(
     for run in super::boxes::children(traf.body).filter(|b| b.is(b"trun")) {
         let (_, rf, mut c) = run.full()?;
         let count = c.u32()?;
+        if count as usize > MAX_SAMPLES {
+            return Err(Error::malformed("mp4 run too long"));
+        }
         if rf & 0x01 != 0 {
             data = (base as i64 + c.u32()? as i32 as i64) as u64;
         }

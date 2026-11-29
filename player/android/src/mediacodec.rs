@@ -198,22 +198,10 @@ impl Codec {
             return Err(Error::platform(format!("start {name} failed ({st})")));
         }
         if codec.name.is_empty() {
-            codec.name = codec.query_name().unwrap_or_else(|| cfg.mime.to_string());
+            // AMediaCodec_getName needs API 28 and the app supports 26: name it by type.
+            codec.name = cfg.mime.to_string();
         }
         Ok(codec)
-    }
-
-    fn query_name(&self) -> Option<String> {
-        let mut p: *mut std::os::raw::c_char = ptr::null_mut();
-        // SAFETY: getName writes a string we release with releaseName (API 28+).
-        unsafe {
-            if AMediaCodec_getName(self.raw, &mut p) != AMEDIA_OK || p.is_null() {
-                return None;
-            }
-            let s = CStr::from_ptr(p).to_string_lossy().into_owned();
-            AMediaCodec_releaseName(self.raw, p);
-            Some(s)
-        }
     }
 
     /// Copies `data` into a free input buffer and queues it. `Ok(false)` when none is free.

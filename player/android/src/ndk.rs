@@ -95,11 +95,6 @@ extern "C" {
         idx: usize,
         timestamp_ns: i64,
     ) -> media_status_t;
-    pub fn AMediaCodec_getName(
-        codec: *mut AMediaCodec,
-        out_name: *mut *mut c_char,
-    ) -> media_status_t;
-    pub fn AMediaCodec_releaseName(codec: *mut AMediaCodec, name: *mut c_char);
 
     pub fn AMediaFormat_new() -> *mut AMediaFormat;
     pub fn AMediaFormat_delete(format: *mut AMediaFormat) -> media_status_t;

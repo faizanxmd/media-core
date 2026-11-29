@@ -196,7 +196,7 @@ impl Inner {
         if offset >= self.len || buf.is_empty() {
             return Ok(0);
         }
-        let want = buf.len().min((self.len - offset) as usize);
+        let want = (self.len - offset).min(buf.len() as u64) as usize;
         let buf = &mut buf[..want];
         let deadline = Instant::now() + self.opts.read_timeout;
         let mut s = self.lock();

@@ -95,7 +95,8 @@ impl Response {
         if self.left == 0 {
             return Ok(0);
         }
-        let want = buf.len().min(self.left as usize);
+        // Clamped in u64 first: on 32-bit ARM `as usize` would wrap a big remainder.
+        let want = self.left.min(buf.len() as u64) as usize;
         let n = self.body.read(&mut buf[..want])?;
         if n == 0 {
             return Err(Error::Io(std::io::Error::new(

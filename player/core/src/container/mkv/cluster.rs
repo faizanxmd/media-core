@@ -8,6 +8,9 @@ use crate::io::Reader;
 use crate::media::{Kind, Packet};
 use crate::time::Us;
 
+/// No real block is near this; a bigger size is a corrupt file (and would not fit 32-bit memory).
+const MAX_BLOCK: u64 = 64 << 20;
+
 impl Mkv {
     pub(super) fn next_packet(&mut self) -> Result<Packet> {
         loop {
@@ -108,7 +111,11 @@ impl Mkv {
 
     /// Parses a (Simple)Block and queues its frames as packets.
     fn block(&mut self, e: &Element, duration_ticks: Option<i64>, key_flag: bool) -> Result<()> {
-        let size = e.size.unwrap() as usize;
+        let size = e.size.unwrap();
+        if size > MAX_BLOCK {
+            return Err(Error::malformed("Matroska block too large"));
+        }
+        let size = size as usize;
         let pos = e.data;
         // Track number vint, 2-byte timestamp, flags.
         let first = self.r.u8()?;

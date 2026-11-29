@@ -113,10 +113,8 @@ pub fn to_annexb(data: &mut Vec<u8>, length_size: usize) -> Result<()> {
         while p + 4 <= data.len() {
             let n = u32::from_be_bytes([data[p], data[p + 1], data[p + 2], data[p + 3]]) as usize;
             data[p..p + 4].copy_from_slice(&START);
-            p += 4 + n;
-            if p > data.len() {
-                return Err(bad());
-            }
+            // Checked: a corrupt length near u32::MAX would wrap `p` on 32-bit and loop forever.
+            p = p.checked_add(4).and_then(|x| x.checked_add(n)).filter(|&e| e <= data.len()).ok_or_else(bad)?;
         }
         return Ok(());
     }
