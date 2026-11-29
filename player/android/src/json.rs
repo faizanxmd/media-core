@@ -110,7 +110,8 @@ pub fn event(e: &Event) -> Option<(i32, String)> {
             ),
         ),
         Event::FirstFrame => (4, "{}".into()),
-        Event::Network { trouble } => (6, format!("{{\"trouble\":{trouble}}}")),
+        // Media3 has no state for it: the app shows buffering from the phase.
+        Event::Network { .. } => return None,
         Event::Error { kind, message } => (
             7,
             format!("{{\"kind\":{},\"message\":{}}}", esc(kind), esc(message)),
