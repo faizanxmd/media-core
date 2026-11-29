@@ -79,7 +79,11 @@ pub fn options(t: &Track) -> Result<Vec<DecoderConfig>> {
     Ok(match &t.codec {
         Codec::Aac => {
             let csd = if private.is_empty() {
-                vec![aac_config(t.audio.as_ref())]
+                let (rate, ch) = t
+                    .audio
+                    .as_ref()
+                    .map_or((48_000, 2), |a| (a.sample_rate, a.channels));
+                vec![aac_config(2, rate, rate, ch)]
             } else {
                 vec![private]
             };
@@ -148,18 +152,44 @@ fn channels(n: u16) -> String {
     }
 }
 
-/// A two-byte AAC-LC AudioSpecificConfig, for files that leave it out.
-fn aac_config(a: Option<&crate::media::AudioParams>) -> Vec<u8> {
-    let (rate, ch) = a.map_or((48_000, 2), |a| (a.sample_rate, a.channels));
+/// An AudioSpecificConfig, for files that leave it out: audio object `object` (2 is LC) at
+/// `rate`, `channels` of it. An `out_rate` other than `rate` is HE-AAC: SBR doubles the
+/// core's rate, said outright so no decoder takes the core rate for the real one.
+pub fn aac_config(object: u8, rate: u32, out_rate: u32, channels: u16) -> Vec<u8> {
     const RATES: [u32; 13] = [
         96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350,
     ];
-    let idx = RATES.iter().position(|r| *r == rate).unwrap_or(3) as u8;
-    let obj = 2u8; // AAC LC
-    vec![
-        (obj << 3) | (idx >> 1),
-        ((idx & 1) << 7) | ((ch as u8 & 0xF) << 3),
-    ]
+    let idx = |r: u32| RATES.iter().position(|x| *x == r).unwrap_or(3) as u32;
+    let ch = (channels as u32).min(15);
+    // (bits, value), most significant first.
+    let mut fields = vec![];
+    if out_rate != rate && out_rate > 0 {
+        fields.extend([
+            (5, 5),
+            (4, idx(rate)),
+            (4, ch),
+            (4, idx(out_rate)),
+            (5, object as u32),
+        ]);
+    } else {
+        fields.extend([(5, object as u32), (4, idx(rate)), (4, ch)]);
+    }
+    // GASpecificConfig: 1024-sample frames, no core coder, no extension.
+    fields.push((3, 0));
+    let mut out = Vec::new();
+    let (mut acc, mut n) = (0u32, 0u32);
+    for (bits, v) in fields {
+        acc = (acc << bits) | (v & ((1 << bits) - 1));
+        n += bits;
+        while n >= 8 {
+            out.push((acc >> (n - 8)) as u8);
+            n -= 8;
+        }
+    }
+    if n > 0 {
+        out.push((acc << (8 - n)) as u8);
+    }
+    out
 }
 
 /// Vorbis CodecPrivate: Xiph-laced identification, comment and setup headers.
@@ -377,7 +407,19 @@ mod tests {
             channels: 2,
             bits: 0,
         };
-        assert_eq!(aac_config(Some(&a)), vec![0x11, 0x90]);
+        assert_eq!(
+            aac_config(2, a.sample_rate, a.sample_rate, a.channels),
+            vec![0x11, 0x90]
+        );
+    }
+
+    #[test]
+    fn he_aac_says_both_rates() {
+        // SBR (5), core 24 kHz (6), stereo, output 48 kHz (3), then LC (2): 0x2B 0x11 0x88 0x00.
+        assert_eq!(
+            aac_config(2, 24_000, 48_000, 2),
+            vec![0x2B, 0x11, 0x88, 0x00]
+        );
     }
 
     #[test]

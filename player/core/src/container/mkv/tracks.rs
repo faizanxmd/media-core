@@ -39,6 +39,8 @@ struct Raw {
     default_duration_ns: u64,
     video: Option<VideoParams>,
     audio: Option<AudioParams>,
+    /// SamplingFrequency as written: for HE-AAC, the core's rate (half the real one).
+    core_rate: u32,
     strip: Option<Vec<u8>>,
     zlib: bool,
     encrypted: bool,
@@ -82,7 +84,11 @@ fn entry(r: &mut Reader, te: &Element) -> Result<Raw> {
             CODEC_PRIVATE => t.private = ebml::bytes(r, e)?,
             DEFAULT_DURATION => t.default_duration_ns = ebml::uint(r, e)?,
             VIDEO => t.video = Some(video(r, e)?),
-            AUDIO => t.audio = Some(audio(r, e)?),
+            AUDIO => {
+                let (a, core) = audio(r, e)?;
+                t.audio = Some(a);
+                t.core_rate = core;
+            }
             CONTENT_ENCODINGS => encodings(r, e, &mut t)?,
             BLOCK_ADDITION_MAPPING => {
                 let mut kind = 0u64;
@@ -176,7 +182,8 @@ fn colour(r: &mut Reader, ce: &Element, v: &mut VideoParams) -> Result<()> {
     Ok(())
 }
 
-fn audio(r: &mut Reader, ae: &Element) -> Result<AudioParams> {
+/// The audio settings (at the rate that plays), and the rate as written.
+fn audio(r: &mut Reader, ae: &Element) -> Result<(AudioParams, u32)> {
     let mut a = AudioParams {
         sample_rate: 8000,
         channels: 1,
@@ -194,10 +201,11 @@ fn audio(r: &mut Reader, ae: &Element) -> Result<AudioParams> {
         Ok(())
     })?;
     // HE-AAC (SBR) stores the core rate and the real one separately.
+    let core = a.sample_rate;
     if out_rate > 0.0 {
         a.sample_rate = out_rate as u32;
     }
-    Ok(a)
+    Ok((a, core))
 }
 
 fn encodings(r: &mut Reader, ee: &Element, t: &mut Raw) -> Result<()> {
@@ -281,7 +289,7 @@ pub fn codec_for(id: &str, private: &[u8], audio: Option<&AudioParams>) -> Codec
     }
 }
 
-fn build(t: Raw, id: TrackId) -> Option<(Track, Extra)> {
+fn build(mut t: Raw, id: TrackId) -> Option<(Track, Extra)> {
     let kind = match t.kind {
         1 => Kind::Video,
         2 => Kind::Audio,
@@ -292,6 +300,21 @@ fn build(t: Raw, id: TrackId) -> Option<(Track, Extra)> {
         return None;
     }
     let codec = codec_for(&t.codec_id, &t.private, t.audio.as_ref());
+    if codec == Codec::Aac && t.private.is_empty() {
+        // Old files name the AAC kind in the codec id instead ("A_AAC/MPEG4/LC/SBR").
+        if let Some(a) = t.audio.as_mut() {
+            let id = &t.codec_id;
+            let object = [("/MAIN", 1), ("/SSR", 3), ("/LTP", 4)]
+                .iter()
+                .find(|(k, _)| id.contains(k))
+                .map_or(2, |&(_, o)| o);
+            if id.ends_with("/SBR") && a.sample_rate == t.core_rate {
+                a.sample_rate = t.core_rate.saturating_mul(2);
+            }
+            t.private =
+                crate::codec::audio::aac_config(object, t.core_rate, a.sample_rate, a.channels);
+        }
+    }
     let mut video = t.video;
     if let Some(v) = video.as_mut() {
         v.dovi = t.dovi;
@@ -334,4 +357,47 @@ fn build(t: Raw, id: TrackId) -> Option<(Track, Extra)> {
         encrypted: t.encrypted,
     };
     Some((track, extra))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn aac(id: &str, core: u32, out: u32) -> Track {
+        let t = Raw {
+            number: 1,
+            kind: 2,
+            enabled: true,
+            codec_id: id.into(),
+            audio: Some(AudioParams {
+                sample_rate: out,
+                channels: 2,
+                bits: 0,
+            }),
+            core_rate: core,
+            ..Default::default()
+        };
+        build(t, 0).unwrap().0
+    }
+
+    #[test]
+    fn he_aac_without_codec_private_gets_its_real_setup() {
+        // The real rate stated apart from the core's.
+        let t = aac("A_AAC", 24_000, 48_000);
+        assert_eq!(
+            (&t.private[..], t.audio.unwrap().sample_rate),
+            (&[0x2B, 0x11, 0x88, 0][..], 48_000)
+        );
+        // Only the codec id says SBR: the real rate is twice the core's.
+        let t = aac("A_AAC/MPEG4/LC/SBR", 24_000, 24_000);
+        assert_eq!(
+            (&t.private[..], t.audio.unwrap().sample_rate),
+            (&[0x2B, 0x11, 0x88, 0][..], 48_000)
+        );
+        // Plain LC.
+        assert_eq!(
+            &aac("A_AAC/MPEG4/LC", 48_000, 48_000).private[..],
+            &[0x11, 0x90]
+        );
+    }
 }
