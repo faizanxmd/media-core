@@ -30,10 +30,6 @@ fn switched_to(r: &Run, id: TrackId) -> bool {
         .any(|e| matches!(e, Event::TracksChanged { audio: Some(a), .. } if *a == id))
 }
 
-fn shown_n(r: &Run) -> usize {
-    r.world.lock().unwrap().shown.len()
-}
-
 /// Phases after the first time the player was ready.
 fn phases_after_ready(r: &Run) -> Vec<Phase> {
     let p = r.phases();
@@ -213,28 +209,65 @@ fn a_new_sound_output_that_dies_at_once_is_tried_again() {
 }
 
 #[test]
-fn a_panic_in_the_sound_leaves_the_picture_playing() {
+fn a_panic_in_the_sound_fails_so_the_app_can_fall_back() {
     let cfg = SimConfig {
         audio_panics: vec![60],
         ..Default::default()
     };
     let mut r = start_on(DUAL, Options::default(), cfg);
-    r.wait(8.0, "the panic", |r| r.world.lock().unwrap().writes >= 60);
-    std::thread::sleep(Duration::from_millis(300));
-    let n = shown_n(&r);
-    std::thread::sleep(Duration::from_secs(1));
-    assert!(shown_n(&r) >= n + 20, "the picture stopped");
-    // Asking for the other sound must not leave the player waiting for a lane that is gone.
+    r.wait(8.0, "failed", |r| r.phase() == Some(Phase::Failed));
+    // Asking for the other sound changes nothing: failed is final.
     let fre = audio_track(&r, "audio/mp4a-latm");
     r.p().select_audio(fre);
-    std::thread::sleep(Duration::from_millis(1500));
-    assert_eq!(r.phase(), Some(Phase::Ready));
-    let n = shown_n(&r);
-    std::thread::sleep(Duration::from_secs(1));
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(r.phase(), Some(Phase::Failed));
+    assert!(r.close() < Duration::from_secs(1));
+}
+
+// ---- Tracks that can't play here: fail, so the app falls back, never silence or black ----
+
+#[test]
+fn sound_that_cannot_play_here_fails_at_open() {
+    let cfg = SimConfig {
+        passthrough: Vec::new(),
+        unsupported: vec!["audio/ac3"],
+        ..Default::default()
+    };
+    let mut r = start_on(MKV, Options::default(), cfg);
+    r.wait(5.0, "failed", |r| r.phase() == Some(Phase::Failed));
     assert!(
-        shown_n(&r) >= n + 20,
-        "the picture stopped after the switch"
+        r.errors().iter().any(|e| e.starts_with("unsupported")),
+        "{:?}",
+        r.errors()
     );
+    assert!(!r.phases().contains(&Phase::Ready));
+    assert!(r.world.lock().unwrap().shown.is_empty());
+    assert!(r.close() < Duration::from_secs(1));
+}
+
+#[test]
+fn a_picture_that_cannot_play_here_fails_at_open() {
+    let cfg = SimConfig {
+        unsupported: vec!["video/avc"],
+        ..Default::default()
+    };
+    let mut r = start_on(MKV, Options::default(), cfg);
+    r.wait(5.0, "failed", |r| r.phase() == Some(Phase::Failed));
+    assert!(!r.phases().contains(&Phase::Ready));
+    assert!(r.world.lock().unwrap().heard.is_empty());
+    assert!(r.close() < Duration::from_secs(1));
+}
+
+#[test]
+fn refused_passthrough_with_no_decoder_fails() {
+    let cfg = SimConfig {
+        refuse_passthrough: true,
+        unsupported: vec!["audio/ac3"],
+        ..Default::default()
+    };
+    let mut r = start_on(MKV, Options::default(), cfg);
+    r.wait(8.0, "failed", |r| r.phase() == Some(Phase::Failed));
+    assert_eq!(r.world.lock().unwrap().refused_outputs, 1);
     assert!(r.close() < Duration::from_secs(1));
 }
 

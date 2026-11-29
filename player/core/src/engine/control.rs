@@ -54,10 +54,6 @@ struct Ctl {
     loader_ended: bool,
     video_ended: bool,
     audio_ended: bool,
-    /// The audio lane failed: carry on without sound rather than stop.
-    audio_broken: bool,
-    /// The audio lane's thread is gone (it panicked): no sound until the film is opened again.
-    audio_gone: bool,
     /// The TV turned compressed sound down once: every track is decoded here from then on.
     passthrough_refused: bool,
     /// The file's keyframe times, when it has an index.
@@ -161,20 +157,14 @@ fn open(core: &Arc<Core>, uri: &str) -> Result<Ctl> {
     // Declared before the decoders, so it is let go of after them.
     let hw = core.take_hw().ok_or(Error::Cancelled)?;
 
-    let video: Option<VideoSetup> = match select::video(&info, p) {
-        Some(Ok(v)) => Some(v),
-        Some(Err(e)) if info.of_kind(Kind::Audio).next().is_none() => return Err(e),
-        Some(Err(e)) => {
-            // Sound without picture beats nothing, but say why.
-            core.emit(Event::Error {
-                kind: e.kind(),
-                message: e.to_string(),
-            });
-            None
-        }
-        None => None,
-    };
+    // A track that is there but can't play here fails the film, picture or sound: the app
+    // then hands it to a player that may (ExoPlayer with its FFmpeg audio), at the same place.
+    // Only a file without that kind of track at all plays without it.
+    let video: Option<VideoSetup> = select::video(&info, p).transpose()?;
     let mut audio_id = select::pick_audio(&info, p, prefs);
+    if audio_id.is_none() && info.of_kind(Kind::Audio).next().is_some() {
+        return Err(Error::unsupported("no supported audio track"));
+    }
     let audio_path = match audio_id.and_then(|id| info.track(id)) {
         Some(t) => match select::audio_path(t, p, prefs) {
             Ok(path) => Some(path),
@@ -307,8 +297,6 @@ fn open(core: &Arc<Core>, uri: &str) -> Result<Ctl> {
         loader_ended: false,
         video_ended: false,
         audio_ended: false,
-        audio_broken: false,
-        audio_gone: false,
         passthrough_refused: false,
         keyframes,
         started_at: None,
@@ -337,7 +325,7 @@ impl Ctl {
         self.roles.video.is_some()
     }
     fn has_audio(&self) -> bool {
-        self.roles.audio.is_some() && !self.audio_broken
+        self.roles.audio.is_some()
     }
 
     fn handle(&mut self, m: Msg) {
@@ -433,7 +421,6 @@ impl Ctl {
                 {
                     self.decode_instead(error)
                 }
-                Kind::Audio if self.has_video() => self.no_sound(error),
                 Kind::Subtitle => self.core.emit(Event::Error {
                     kind: error.kind(),
                     message: format!("subtitles: {error}"),
@@ -442,14 +429,6 @@ impl Ctl {
             },
             // A lane that panicked is gone, whatever generation it was in.
             Msg::LaneCrashed { kind, error } => match kind {
-                Kind::Audio => {
-                    self.audio_gone = true;
-                    if self.has_video() {
-                        self.no_sound(error);
-                    } else {
-                        self.fail(error);
-                    }
-                }
                 // Subtitles failing never stops the picture.
                 Kind::Subtitle => self.core.emit(Event::Error {
                     kind: error.kind(),
@@ -495,30 +474,6 @@ impl Ctl {
         }
     }
 
-    /// Plays on without sound, and stops loading it.
-    fn no_sound(&mut self, error: Error) {
-        self.core.emit(Event::Error {
-            kind: error.kind(),
-            message: format!("sound: {error}"),
-        });
-        self.audio_broken = true;
-        self.audio_ready = true;
-        self.loader.roles(self.loader_roles());
-        // Nobody will take what is loaded: let it go (the loader may push a few more).
-        self.core.audio.reset(self.gen);
-        if self.core.clock.mode() == super::clock::Mode::AwaitingAudio {
-            self.core.clock.force_run(self.core.now_ns());
-        }
-    }
-
-    /// What the loader reads: the sound only while it plays.
-    fn loader_roles(&self) -> Roles {
-        Roles {
-            audio: self.roles.audio.filter(|_| self.has_audio()),
-            ..self.roles
-        }
-    }
-
     fn position(&self) -> Us {
         self.core.clock.now(self.core.now_ns())
     }
@@ -558,7 +513,8 @@ impl Ctl {
                 });
                 self.restart();
             }
-            None => self.no_sound(e),
+            // Nothing here can play it: fail, so the app hands the film to a player that can.
+            None => self.fail(e),
         }
     }
 
@@ -855,14 +811,14 @@ impl Ctl {
         let Some(t) = self.info.track(id).filter(|t| t.kind == Kind::Audio) else {
             return;
         };
-        if self.roles.audio == Some(id) && !self.audio_broken {
+        if self.roles.audio == Some(id) {
             return;
         }
         let mut prefs = self.core.opts.prefs.clone();
         prefs.passthrough &= !self.passthrough_refused;
-        // No lane to play it (the file had no playable sound at first, or the lane is gone),
-        // or no way to play this one here: checked without making anything.
-        let problem = if self.roles.audio.is_none() || self.audio_gone {
+        // No lane to play it (the file had no sound at first), or no way to play this one
+        // here: checked without making anything.
+        let problem = if self.roles.audio.is_none() {
             Some(Error::unsupported("sound can't be played in this session"))
         } else if !select::playable(t, self.core.platform.as_ref(), &prefs) {
             Some(Error::unsupported(format!(
@@ -885,8 +841,7 @@ impl Ctl {
             passthrough: prefs.passthrough,
         });
         self.roles.audio = Some(id);
-        self.audio_broken = false;
-        self.loader.roles(self.loader_roles());
+        self.loader.roles(self.roles);
         let at = self.position();
         self.seek(at, SeekMode::Exact);
         self.core.emit(Event::TracksChanged {

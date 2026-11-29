@@ -68,6 +68,8 @@ pub struct SimConfig {
     /// How many video and audio decoders may exist at once (TVs often allow one).
     pub max_video_decoders: usize,
     pub max_audio_decoders: usize,
+    /// Codecs (by MIME type) this device has no decoder for.
+    pub unsupported: Vec<&'static str>,
 }
 
 impl Default for SimConfig {
@@ -94,6 +96,7 @@ impl Default for SimConfig {
             max_write: 4096,
             max_video_decoders: 1,
             max_audio_decoders: 1,
+            unsupported: Vec::new(),
         }
     }
 }
@@ -170,7 +173,8 @@ impl Drop for Live {
 
 impl Platform for SimPlatform {
     fn supports(&self, cfg: &DecoderConfig) -> bool {
-        cfg.mime != "video/dolby-vision" || self.cfg.dolby_vision
+        (cfg.mime != "video/dolby-vision" || self.cfg.dolby_vision)
+            && !self.cfg.unsupported.contains(&cfg.mime)
     }
     fn video_decoder(&self, cfg: &DecoderConfig) -> Option<Box<dyn VideoDecoder>> {
         let mut w = self.world.lock().unwrap();

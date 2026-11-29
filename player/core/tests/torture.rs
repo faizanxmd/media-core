@@ -728,20 +728,14 @@ fn a_sound_output_that_dies_is_replaced() {
 }
 
 #[test]
-fn sound_that_keeps_dying_is_given_up_and_the_picture_plays_on() {
+fn sound_that_keeps_dying_is_given_up_and_the_film_fails() {
     let cfg = SimConfig {
         audio_deaths: (1..400).map(|i| i * 25).collect(),
         ..Default::default()
     };
     let mut r = start_on(MKV, Options::default(), cfg);
-    r.wait(15.0, "the sound given up", |r| {
-        r.errors().iter().any(|e| e.contains("sound"))
-    });
-    let at = r.p().snapshot().position;
-    r.wait(6.0, "the picture 2 s on", |r| {
-        r.p().snapshot().position > at + Us::from_secs(2) && r.shown_from(at + Us::from_secs(2)) > 0
-    });
-    assert_eq!(r.phase(), Some(Phase::Ready));
+    // Failed, not silent: the app hands the film to ExoPlayer at the same place.
+    r.wait(15.0, "failed", |r| r.phase() == Some(Phase::Failed));
     assert_eq!(r.errors().len(), 1, "{:?}", r.errors());
     assert!(r.close() < Duration::from_secs(1));
 }
