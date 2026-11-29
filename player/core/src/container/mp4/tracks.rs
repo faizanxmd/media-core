@@ -7,7 +7,6 @@ use crate::error::{Error, Result};
 use crate::media::{
     normalise_language, AudioParams, Codec, Color, Dovi, HdrStatic, Kind, Track, VideoParams,
 };
-use crate::time::Us;
 use std::sync::Arc;
 
 /// How a track's samples need reshaping before they are packets.
@@ -89,7 +88,6 @@ pub fn parse(trak: Bx, movie_timescale: u32) -> Result<Option<TrackDef>> {
             n.contains("sdh") || n.contains("hearing")
         },
         commentary: name.to_lowercase().contains("comment"),
-        delay: Us::ZERO,
         video: None,
         audio: None,
     };

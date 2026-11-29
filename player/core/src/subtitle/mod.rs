@@ -92,7 +92,6 @@ impl Sidecar {
             forced: self.forced,
             hearing_impaired: self.hearing_impaired,
             commentary: false,
-            delay: Us::ZERO,
             video: None,
             audio: None,
         }

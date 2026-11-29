@@ -112,9 +112,6 @@ fn probe(a: &[String]) -> coreplayer::Result<()> {
         if !flags.is_empty() {
             line += &format!("  [{}]", flags.join(","));
         }
-        if t.delay != Us::ZERO {
-            line += &format!(" delay={}", t.delay);
-        }
         println!("{line}");
     }
     Ok(())

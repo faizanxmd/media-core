@@ -143,7 +143,6 @@ impl Mkv {
         let t = &self.info.tracks[track as usize];
         let x = &self.extra[track as usize];
         let is_video = t.kind == Kind::Video;
-        let delay = t.delay;
         let strip = x.strip.clone();
         let zlib = x.zlib;
         let frame_dur = x.default_duration;
@@ -151,7 +150,7 @@ impl Mkv {
             // Unreadable track: drop its packets, keep the rest of the file playing.
             return Ok(());
         }
-        let pts = self.ticks(self.cluster_ts + rel) + delay;
+        let pts = self.ticks(self.cluster_ts + rel);
 
         let mut frames: Vec<Vec<u8>> = if lacing == 0 {
             let mut v = Vec::with_capacity(body + strip.as_ref().map_or(0, |s| s.len()));

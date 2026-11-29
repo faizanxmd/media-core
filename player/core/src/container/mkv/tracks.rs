@@ -36,7 +36,6 @@ struct Raw {
     language_bcp47: String,
     codec_id: String,
     private: Vec<u8>,
-    codec_delay_ns: u64,
     default_duration_ns: u64,
     video: Option<VideoParams>,
     audio: Option<AudioParams>,
@@ -81,7 +80,6 @@ fn entry(r: &mut Reader, te: &Element) -> Result<Raw> {
             LANGUAGE_BCP47 => t.language_bcp47 = ebml::string(r, e)?,
             CODEC_ID => t.codec_id = ebml::string(r, e)?,
             CODEC_PRIVATE => t.private = ebml::bytes(r, e)?,
-            CODEC_DELAY => t.codec_delay_ns = ebml::uint(r, e)?,
             DEFAULT_DURATION => t.default_duration_ns = ebml::uint(r, e)?,
             VIDEO => t.video = Some(video(r, e)?),
             AUDIO => t.audio = Some(audio(r, e)?),
@@ -321,7 +319,6 @@ fn build(t: Raw, id: TrackId) -> Option<(Track, Extra)> {
         forced,
         hearing_impaired,
         commentary,
-        delay: Us(-((t.codec_delay_ns / 1000) as i64)),
         video,
         audio: t.audio,
     };

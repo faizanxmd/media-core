@@ -228,8 +228,6 @@ pub struct Track {
     pub forced: bool,
     pub hearing_impaired: bool,
     pub commentary: bool,
-    /// Delay to add to every timestamp of this track (MKV CodecDelay is subtracted).
-    pub delay: Us,
     pub video: Option<VideoParams>,
     pub audio: Option<AudioParams>,
 }
