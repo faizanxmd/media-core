@@ -3,6 +3,10 @@
 What changed for people using Media Core, newest first. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/): the server, the apps and the API version (`"api"` in `/api/v1/hello`) move together in each release.
 
 ## [Unreleased]
+### Added
+
+- TV app: Core Player, Media Core's own video player, under Settings › Player (ExoPlayer stays the default for now). It reads MKV files itself on the TV's hardware decoders, with Dolby Vision, sound passed through to the TV, and text and Blu-ray subtitles; anything it can't play goes to ExoPlayer at the same spot.
+
 ### Changed
 
 - Relicensed Media Core from GPL-3.0 to MIT (compiled Android APKs still bundle Jellyfin's GPL-3.0 `media3-ffmpeg-decoder`).

@@ -57,6 +57,11 @@ private val Look = listOf(
     Setting("accent", "Accent colour", AccentColor.entries.map { it.name }, AccentColor.Blue.name) { v -> Pal.accent = AccentColor.valueOf(v) },
 )
 
+/** Which engine plays: Core Player (ours) or ExoPlayer. Read each time a film starts. */
+private val Playback = listOf(
+    Setting("player", "Player", listOf("ExoPlayer", "Core"), PlayerActivity.PLAYER_DEFAULT),
+)
+
 /** The accent kept in Settings, read once at start. */
 fun loadAccent(ctx: Context) {
     val v = ctx.getSharedPreferences("settings", Context.MODE_PRIVATE).getString("accent", null)
@@ -80,7 +85,7 @@ fun SettingsScreen(nav: Nav) {
         val pic = h?.let { nav.home?.shows?.firstOrNull { s -> s.id == h.showId } ?: h }?.meta?.backdrop?.let { b -> app.mediacore.core.Api.img(b, "w780") }
         art.show(ArtSpec(pic, ArtStyle.Blurred), Move.Screen)
     }
-    val all = Look
+    val all = Look + Playback
     val requesters = remember { all.associate { it.key to FocusRequester() } }
     LaunchedEffect(Unit) { withFrameNanos { }; runCatching { requesters.getValue(all.first().key).requestFocus() } }
     LaunchedEffect(nav.offline) {
@@ -93,6 +98,8 @@ fun SettingsScreen(nav: Nav) {
         Column(Modifier.offset((EDGE - 24).px, 210.px).width(940.px)) {
             Section("Look", top = 0)
             Look.forEach { s -> SettingRow(s, prefs, requesters.getValue(s.key), up = null) }
+            Section("Playback", top = 36)
+            Playback.forEach { s -> SettingRow(s, prefs, requesters.getValue(s.key), up = null) }
         }
         Connection(nav, Modifier.offset(1180.px, 210.px).width(660.px))
         Text(

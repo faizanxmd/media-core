@@ -55,6 +55,7 @@ import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
 import androidx.media3.ui.SubtitleView
+import app.mediacore.player.CorePlayer
 import app.mediacore.core.Api
 import app.mediacore.core.Item
 import app.mediacore.core.Offline
@@ -82,7 +83,10 @@ import kotlin.math.abs
  */
 @OptIn(UnstableApi::class)
 class PlayerActivity : ComponentActivity(), PlayerActions {
-    private lateinit var player: ExoPlayer
+    private lateinit var player: Player
+    /** The ExoPlayer behind [player], or null when Core Player plays (Settings › Player). */
+    private var exo: ExoPlayer? = null
+    private var core: CorePlayer? = null
     private lateinit var view: PlayerView
 
     // ---------- the way in and out (the redesign's Motion): nothing else in the player changes ----------
@@ -212,7 +216,8 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
             } else if (lastPosAt > 0 && now - lastPosAt > 1500L) {
                 silentFreeze = true
             }
-            if (lastVideoFrameAt == 0L) {
+            if (lastVideoFrameAt == 0L || exo == null) {
+                // Core Player watches its own video lane and recovers a stalled decoder itself
                 lastVideoFrameAt = nowEl
             } else if (nowEl - lastVideoFrameAt > 3_500L && player.currentTracks.isTypeSupported(C.TRACK_TYPE_VIDEO)) {
                 silentFreeze = true
@@ -466,7 +471,7 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         pendingSeekTo = to
         pendingSeekAt = System.currentTimeMillis()
         st.pos = to
-        player.setSeekParameters(SeekParameters.CLOSEST_SYNC)
+        exo?.setSeekParameters(SeekParameters.CLOSEST_SYNC) // Core Player lands on the keyframe by default
         player.seekTo(to)
     }
 
@@ -482,7 +487,8 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         val j = current ?: return
         if (currentId in lightIds || currentId in localIds || j.optJSONObject("light") == null) return
         val need = (j.optJSONObject("info")?.optDouble("mbps", 0.0) ?: 0.0) * 1e6
-        if (need > 0 && meter.bitrateEstimate >= need) { stall.clear(); return } // the connection keeps up: a hiccup
+        val rate = core?.let { (it.stats()?.optLong("rate") ?: 0L) * 8 } ?: meter.bitrateEstimate
+        if (need > 0 && rate >= need) { stall.clear(); return } // the connection keeps up: a hiccup
         slowFor = currentId
         slowAt = System.currentTimeMillis()
     }
@@ -694,7 +700,38 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
 
     private var switchedRate = false
 
-    private fun newPlayer(): ExoPlayer {
+    /**
+     * Core Player, when Settings asks for it and it can reach this server (plain HTTP or a downloaded file);
+     * otherwise ExoPlayer, the way it always played.
+     */
+    private fun newPlayer(): Player {
+        val wantCore = getSharedPreferences("settings", MODE_PRIVATE).getString("player", PLAYER_DEFAULT) == "Core"
+        val reachable = queue.all { j -> Offline.localVideo(j.optString("id")) != null || Api.base.startsWith("http://") }
+        if (wantCore && reachable) {
+            val c = CorePlayer(this) { uri ->
+                if (uri.scheme == "http") listOfNotNull(Api.authHeader()?.let { "Authorization: $it" }) else emptyList()
+            }
+            c.addListener(listener)
+            core = c
+            return c
+        }
+        return newExoPlayer().also { exo = it }
+    }
+
+    /** Swaps Core Player for ExoPlayer for the rest of this visit, at the same item and time. */
+    private fun fallBackToExo() {
+        val c = core ?: return
+        val index = c.currentMediaItemIndex
+        val pos = c.currentPosition.coerceAtLeast(0L)
+        c.removeListener(listener)
+        core = null
+        player = newExoPlayer().also { exo = it }
+        view.player = player // hands the surface over before Core Player lets go of it
+        c.release()
+        start(index, pos)
+    }
+
+    private fun newExoPlayer(): ExoPlayer {
         val renderers = object : DefaultRenderersFactory(this) {
             override fun buildVideoRenderers(
                 context: Context,
@@ -1018,7 +1055,7 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
                 st.mode = Mode.Hidden
                 val fps = current?.optJSONObject("info")?.optDouble("fps", 0.0) ?: 0.0
                 switchedRate = tv && matchRefreshRate(fps)
-                player.videoChangeFrameRateStrategy = if (switchedRate) C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_OFF else C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_ONLY_IF_SEAMLESS
+                exo?.videoChangeFrameRateStrategy = if (switchedRate) C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_OFF else C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_ONLY_IF_SEAMLESS
                 // a track picked for one episode doesn't exist in the next; the language preference carries over
                 player.trackSelectionParameters = player.trackSelectionParameters.buildUpon().clearOverrides().build()
             }
@@ -1060,7 +1097,8 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
 
         override fun onTracksChanged(tracks: Tracks) {
             // On TV speakers, prefer a hardware-decoded DD+/AC-3/AAC track over software-decoded TrueHD in the same language
-            if (tv && autoPickedAudioFor != currentId && player.trackSelectionParameters.overrides.none { it.key.type == C.TRACK_TYPE_AUDIO }) {
+            // (Core Player never software-decodes TrueHD: it passes it through or picks another track itself)
+            if (tv && exo != null && autoPickedAudioFor != currentId && player.trackSelectionParameters.overrides.none { it.key.type == C.TRACK_TYPE_AUDIO }) {
                 autoPickedAudioFor = currentId
                 var selLang: String? = null
                 var selTrueHd = false
@@ -1099,6 +1137,11 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
 
         override fun onPlayerError(error: PlaybackException) {
             val network = error.errorCode in PlaybackException.ERROR_CODE_IO_UNSPECIFIED..PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE
+            // Core Player can't do this file (an MP4, say, or a decoder it can't drive): ExoPlayer takes over where it was
+            if (!network && core != null && !released) {
+                ui.post { fallBackToExo() }
+                return
+            }
             if (network && autoRetries < 2 && !released) {
                 autoRetries++
                 st.buffering = true
@@ -1364,6 +1407,9 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
     }
 
     companion object {
+        /** Settings › Player until Core Player has proven itself on the TV. */
+        const val PLAYER_DEFAULT = "ExoPlayer"
+
         /** A queue too big for the Intent, waiting for the player to pick it up. */
         private var bigQueue: String? = null
 
