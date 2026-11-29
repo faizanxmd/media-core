@@ -21,9 +21,8 @@ pub struct DecoderConfig {
     pub mime: &'static str,
     /// Codec-specific data, in csd-0, csd-1, … order.
     pub csd: Vec<Vec<u8>>,
-    /// MediaCodec profile and level constants, when they matter for picking a decoder.
+    /// MediaCodec profile constant, when it matters for picking a decoder.
     pub profile: Option<i32>,
-    pub level: Option<i32>,
     pub video: Option<VideoParams>,
     pub audio: Option<AudioParams>,
     /// Largest input packet expected, so the decoder allocates once.
@@ -128,7 +127,6 @@ fn video(t: &Track) -> Result<Vec<DecoderConfig>> {
         mime,
         csd,
         profile,
-        level: None,
         video: Some(v.clone()),
         audio: None,
         max_input,
@@ -171,9 +169,7 @@ fn video(t: &Track) -> Result<Vec<DecoderConfig>> {
             } else {
                 name.to_string()
             };
-            let mut c = base("video/hevc", csd, Some(profile), label, filters);
-            c.level = Some(hevc_level(h.level, h.tier));
-            out.push(c);
+            out.push(base("video/hevc", csd, Some(profile), label, filters));
             Ok(out)
         }
         Codec::H264 => {
@@ -253,8 +249,6 @@ fn dolby_vision(
         mime: "video/dolby-vision",
         csd,
         profile: Some(profile),
-        // DolbyVisionLevelHd24 = 1, each level up doubles.
-        level: (d.level > 0).then(|| 1i32 << (d.level.min(13) - 1)),
         video: Some(v.clone()),
         audio: None,
         max_input,
@@ -262,32 +256,6 @@ fn dolby_vision(
         refs: None,
         label: format!("Dolby Vision {}", d.label()),
     })
-}
-
-/// hvcC general_level_idc (30 × level) to MediaCodec's HEVC level constant.
-fn hevc_level(idc: u8, high_tier: bool) -> i32 {
-    // Main tier levels are 1, 4, 16, …; high tier the next bit up.
-    let rank = match idc {
-        0..=30 => 0,
-        31..=60 => 1,
-        61..=63 => 2,
-        64..=90 => 3,
-        91..=93 => 4,
-        94..=120 => 5,
-        121..=123 => 6,
-        124..=150 => 7,
-        151..=153 => 8,
-        154..=156 => 9,
-        157..=180 => 10,
-        181..=183 => 11,
-        _ => 12,
-    };
-    let main = 1i32 << (2 * rank);
-    if high_tier {
-        main << 1
-    } else {
-        main
-    }
 }
 
 #[cfg(test)]
@@ -303,12 +271,5 @@ mod tests {
         // H.264: non-IDR slice with nal_ref_idc 0 is droppable.
         assert!(RefCheck::H264.droppable(&[0, 0, 0, 1, 0x01, 0x88]));
         assert!(!RefCheck::H264.droppable(&[0, 0, 0, 1, 0x41, 0x88]));
-    }
-
-    #[test]
-    fn hevc_levels() {
-        assert_eq!(hevc_level(153, false), 0x10000); // Level 5.1 main
-        assert_eq!(hevc_level(150, true), 0x8000); // Level 5 high
-        assert_eq!(hevc_level(120, false), 0x400); // Level 4
     }
 }

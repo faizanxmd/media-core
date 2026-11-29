@@ -66,7 +66,6 @@ pub fn options(t: &Track) -> Result<Vec<DecoderConfig>> {
         mime,
         csd,
         profile: None,
-        level: None,
         video: None,
         audio: Some(a.clone()),
         max_input: 1 << 16,
