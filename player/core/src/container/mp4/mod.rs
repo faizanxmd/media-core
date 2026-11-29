@@ -40,6 +40,8 @@ impl Format for Mp4Format {
 
 /// Header boxes bigger than this aren't read (a broken size, or a hostile file).
 const MAX_HEADER_BOX: u64 = 256 << 20;
+/// No real sample comes near this (a 4K I-frame is a few MB).
+const MAX_SAMPLE: u32 = 64 << 20;
 
 /// Fragments not yet read: where the next top-level box starts, and what reading them needs.
 struct Fragments {
@@ -90,7 +92,11 @@ impl Mp4 {
                 b"moof" => first_moof = first_moof.or(Some(at)),
                 _ => {}
             }
-            at += size;
+            // A damaged 64-bit size could wrap round to the start: that's the end instead.
+            let Some(next) = at.checked_add(size) else {
+                break;
+            };
+            at = next;
             // One box past moov says whether fragments follow.
             if moov.is_some() && &kind != b"moov" {
                 break;
@@ -207,7 +213,11 @@ impl Mp4 {
                 return Ok(false);
             }
             if &kind != b"moof" {
-                at += size;
+                let Some(next) = at.checked_add(size) else {
+                    self.frags = None;
+                    return Ok(false);
+                };
+                at = next;
                 continue;
             }
             if size > MAX_HEADER_BOX {
@@ -272,6 +282,9 @@ impl Demuxer for Mp4 {
             };
             let s = self.samples[t][self.next[t]];
             self.next[t] += 1;
+            if s.size > MAX_SAMPLE {
+                continue; // a damaged size table: skip the sample rather than allocate gigabytes
+            }
             self.r.jump(s.offset);
             let mut data = self.r.read_vec(s.size as usize)?;
             if self.defs[t].shape == Shape::TimedText {

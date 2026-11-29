@@ -177,7 +177,7 @@ impl Mkv {
         }
         // A chained SeekHead (one level is all muxers write).
         if let Some(pos) = found.more.take() {
-            self.r.seek(self.segment + pos);
+            self.r.seek(self.segment.saturating_add(pos));
             if let Ok(e) = header(&mut self.r) {
                 if e.id == SEEK_HEAD {
                     let _ = seek_head(&mut self.r, &e, &mut found);
@@ -192,7 +192,7 @@ impl Mkv {
             (found.cues, seen.cues),
         ] {
             if let (Some(pos), None) = (want, got) {
-                self.r.seek(self.segment + pos);
+                self.r.seek(self.segment.saturating_add(pos));
                 if let Ok(e) = header(&mut self.r) {
                     // A broken index is not fatal: the file still plays, seeking falls back to bisecting.
                     let _ = self.element(&e);

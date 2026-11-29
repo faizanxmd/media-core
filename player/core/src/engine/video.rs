@@ -143,8 +143,17 @@ impl Lane {
                         continue;
                     }
                     self.waiting_key = false;
-                    for f in self.s.filters.iter_mut() {
-                        f.apply(&mut p)?;
+                    // A damaged packet is skipped up to the next keyframe, not the end of playback.
+                    if self
+                        .s
+                        .filters
+                        .iter_mut()
+                        .try_for_each(|f| f.apply(&mut p))
+                        .is_err()
+                    {
+                        self.core.stats().frames_skipped += 1;
+                        self.waiting_key = true;
+                        continue;
                     }
                     // On the way to an exact target, pictures nothing refers to need not be decoded.
                     if let (Some(k), Some(r)) = (self.keep_from, self.s.refs) {

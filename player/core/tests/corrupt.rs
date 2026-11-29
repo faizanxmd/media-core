@@ -241,3 +241,19 @@ fn display_set(rng: &mut Rng) -> Vec<u8> {
     seg(0x80, Vec::new());
     out
 }
+
+/// A box whose 64-bit size wraps the offset round to the start of the file must end the scan,
+/// not loop over the file forever (or overflow).
+#[test]
+fn mp4_box_size_that_wraps_ends() {
+    let clean = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/clip.mp4")).unwrap();
+    let ftyp = u32::from_be_bytes(clean[..4].try_into().unwrap()) as usize;
+    let mut d = clean[..ftyp].to_vec();
+    d.extend_from_slice(&1u32.to_be_bytes());
+    d.extend_from_slice(b"free");
+    d.extend_from_slice(&(0u64.wrapping_sub(ftyp as u64)).to_be_bytes());
+    d.extend_from_slice(&clean[ftyp..]);
+    let t = Instant::now();
+    let _ = container::open(Arc::new(Mem(d)) as Source);
+    assert!(t.elapsed() < Duration::from_secs(2));
+}

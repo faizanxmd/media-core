@@ -259,24 +259,25 @@ fn lace_sizes(raw: &[u8], lacing: u8) -> Result<Laces> {
         }
         3 => {
             // EBML: the first size, then signed differences.
-            let (first, used) = vint(&raw[p..]).ok_or_else(bad)?;
+            let (first, used) = vint(raw.get(p..).ok_or_else(bad)?).ok_or_else(bad)?;
             p += used;
-            let mut prev = first as i64;
-            sizes.push(first as usize);
+            let mut prev = i64::try_from(first).map_err(|_| bad())?;
+            sizes.push(usize::try_from(prev).map_err(|_| bad())?);
             for _ in 1..count - 1 {
-                let (d, used) = svint(&raw[p..]).ok_or_else(bad)?;
+                let (d, used) = svint(raw.get(p..).ok_or_else(bad)?).ok_or_else(bad)?;
                 p += used;
-                prev += d;
-                if prev < 0 {
-                    return Err(bad());
-                }
-                sizes.push(prev as usize);
+                prev = prev.checked_add(d).ok_or_else(bad)?;
+                sizes.push(usize::try_from(prev).map_err(|_| bad())?);
             }
         }
         _ => return Err(bad()),
     }
-    let used: usize = sizes.iter().sum();
-    let rest = raw.len().checked_sub(p + used).ok_or_else(bad)?;
+    // Damaged sizes may add up past the block (or past usize, on the TV's 32-bit ARM).
+    let used = sizes
+        .iter()
+        .try_fold(p, |a, &s| a.checked_add(s))
+        .ok_or_else(bad)?;
+    let rest = raw.len().checked_sub(used).ok_or_else(bad)?;
     sizes.push(rest);
     Ok(Laces {
         header: p - 1,
@@ -322,6 +323,14 @@ pub(super) fn find_cluster(r: &mut Reader, from: u64, limit: u64) -> Result<Opti
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ebml_lacing_with_absurd_sizes_fails() {
+        // 3 frames: a first size of 2^56 - 2 (8-byte vint), then a huge positive difference.
+        let mut raw = vec![2, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFE];
+        raw.extend_from_slice(&[0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFE, 0, 0]);
+        assert!(lace_sizes(&raw, 3).is_err());
+    }
 
     #[test]
     fn xiph_lacing() {
