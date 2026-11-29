@@ -75,6 +75,8 @@ struct Found {
     tracks: Option<u64>,
     cues: Option<u64>,
     chapters: Option<u64>,
+    /// A second SeekHead, usually at the end of the file, listing what the first could not.
+    more: Option<u64>,
 }
 
 impl Mkv {
@@ -152,7 +154,7 @@ impl Mkv {
             }
             let rel = at - self.segment;
             match e.id {
-                SEEK_HEAD => seek_head(r, &e, self.segment, &mut found)?,
+                SEEK_HEAD => seek_head(r, &e, &mut found)?,
                 INFO => seen.info = Some(rel),
                 TRACKS => seen.tracks = Some(rel),
                 CUES => seen.cues = Some(rel),
@@ -172,6 +174,15 @@ impl Mkv {
         }
         if self.first_cluster == 0 {
             return Err(Error::malformed("no clusters"));
+        }
+        // A chained SeekHead (one level is all muxers write).
+        if let Some(pos) = found.more.take() {
+            self.r.seek(self.segment + pos);
+            if let Ok(e) = header(&mut self.r) {
+                if e.id == SEEK_HEAD {
+                    let _ = seek_head(&mut self.r, &e, &mut found);
+                }
+            }
         }
         // Whatever the SeekHead points to that wasn't before the first cluster (Cues, often).
         for (want, got) in [
@@ -370,7 +381,7 @@ impl Mkv {
     }
 }
 
-fn seek_head(r: &mut Reader, e: &Element, _segment: u64, found: &mut Found) -> Result<()> {
+fn seek_head(r: &mut Reader, e: &Element, found: &mut Found) -> Result<()> {
     children(r, e, |r, e| {
         if e.id != SEEK {
             return Ok(());
@@ -393,6 +404,7 @@ fn seek_head(r: &mut Reader, e: &Element, _segment: u64, found: &mut Found) -> R
             TRACKS => found.tracks = found.tracks.or(pos),
             CUES => found.cues = found.cues.or(pos),
             CHAPTERS => found.chapters = found.chapters.or(pos),
+            SEEK_HEAD => found.more = found.more.or(pos),
             _ => {}
         }
         Ok(())
