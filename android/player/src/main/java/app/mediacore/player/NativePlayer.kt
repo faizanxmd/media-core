@@ -7,9 +7,9 @@ import android.view.Surface
  * native player; every call after [close] is a bug.
  */
 internal object NativePlayer {
-    init {
-        System.loadLibrary("coreplayer")
-    }
+    /** False when the engine's library won't load (a broken install, a missing ABI): the app
+     * then falls back to ExoPlayer instead of crashing. */
+    val loaded: Boolean = runCatching { System.loadLibrary("coreplayer") }.isSuccess
 
     /**
      * Opens [uri] and starts loading at [startUs]. [headers] are "Name: value" lines, [caps] the
