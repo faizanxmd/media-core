@@ -4,7 +4,9 @@
 //! Every track's samples are known up front (normal files) or learnt fragment by fragment as
 //! reading reaches them (fragmented files), and kept as one flat list per track. Reading
 //! always takes the selected sample that comes next in the file, so the network reads
-//! forward; seeking is a binary search in those lists.
+//! forward; seeking is a binary search in those lists. A fragmented file's own index (sidx
+//! at the start, or mfra at the end) says where each fragment is, so a seek far from what
+//! is learnt starts over at the right fragment instead of reading every one on the way.
 
 mod boxes;
 mod samples;
@@ -43,10 +45,19 @@ const MAX_HEADER_BOX: u64 = 256 << 20;
 /// No real sample comes near this (a 4K I-frame is a few MB).
 const MAX_SAMPLE: u32 = 64 << 20;
 
-/// Fragments not yet read: where the next top-level box starts, and what reading them needs.
+/// A fragmented file: what reading its fragments needs, and how far it has got.
 struct Fragments {
-    next: u64,
+    /// Where the next unread top-level box starts; None once every fragment is read.
+    next: Option<u64>,
     defaults: HashMap<u32, Defaults>,
+    /// Where fragments start (moof offset) by the main track's time, from the file's index;
+    /// empty without one.
+    index: Vec<(Us, u64)>,
+    /// After starting over at an indexed fragment: its time, for runs without their own
+    /// decode time (tfdt), which would otherwise count on from samples no longer kept.
+    base: Option<Us>,
+    /// Where the moof read last starts.
+    last_moof: u64,
 }
 
 pub struct Mp4 {
@@ -60,6 +71,7 @@ pub struct Mp4 {
     selected: Vec<bool>,
     /// The track whose keyframes seeks land on.
     main: Option<usize>,
+    /// The main track's keyframes, when known up front (normal files, indexed fragments).
     keyframes: Vec<Us>,
     frags: Option<Fragments>,
     len: Option<u64>,
@@ -72,6 +84,8 @@ impl Mp4 {
         let mut at = 0u64;
         let mut moov: Option<Vec<u8>> = None;
         let mut first_moof: Option<u64> = None;
+        // Segment indexes right after moov: (box offset, its size, its body).
+        let mut sidx: Vec<(u64, u64, Vec<u8>)> = Vec::new();
         while let Some((kind, head, size)) = top(&mut r, at, len)? {
             let size = if size == 0 {
                 len.map_or(0, |l| l - at)
@@ -90,6 +104,10 @@ impl Mp4 {
                     moov = Some(r.read_vec((size - head as u64) as usize)?);
                 }
                 b"moof" => first_moof = first_moof.or(Some(at)),
+                b"sidx" if moov.is_some() && size <= MAX_HEADER_BOX => {
+                    r.seek(at + head as u64);
+                    sidx.push((at, size, r.read_vec((size - head as u64) as usize)?));
+                }
                 _ => {}
             }
             // A damaged 64-bit size could wrap round to the start: that's the end instead.
@@ -97,8 +115,8 @@ impl Mp4 {
                 break;
             };
             at = next;
-            // One box past moov says whether fragments follow.
-            if moov.is_some() && &kind != b"moov" {
+            // One box past moov (and its segment indexes) says whether fragments follow.
+            if moov.is_some() && &kind != b"moov" && &kind != b"sidx" {
                 break;
             }
         }
@@ -138,8 +156,11 @@ impl Mp4 {
             .or_else(|| defs.iter().position(|d| d.track.kind == Kind::Audio));
 
         let frags = mvex.map(|m| Fragments {
-            next: first_moof.unwrap_or(at),
+            next: Some(first_moof.unwrap_or(at)),
             defaults: samples::trex(m).into_iter().collect(),
+            index: Vec::new(),
+            base: None,
+            last_moof: 0,
         });
         let fragment_dur = mvex
             .and_then(|m| m.child(b"mehd"))
@@ -173,49 +194,175 @@ impl Mp4 {
             len,
         };
         if m.frags.is_some() {
+            let index = m.fragment_index(&sidx).unwrap_or_default();
             // The first fragment, so the first read has samples.
             m.scan_fragment()?;
+            m.calibrate(index);
+            if m.info.duration.is_none() {
+                // Nothing says how long: where the last fragment ends.
+                m.info.duration = m.last_fragment_end().unwrap_or(None);
+            }
+        } else if let Some(t) = m.main {
+            m.keyframes = m.samples[t]
+                .iter()
+                .filter(|s| s.key)
+                .map(|s| m.time(t, s.pts()))
+                .collect();
         }
-        m.index_keyframes();
         Ok(m)
+    }
+
+    /// Where the main track's fragments start, from the segment indexes after moov or the
+    /// fragment index at the end of the file (read here). Empty when there is neither, or
+    /// it doesn't make sense (then fragments are found by reading on, as without one).
+    fn fragment_index(&mut self, sidx: &[(u64, u64, Vec<u8>)]) -> Result<Vec<(Us, u64)>> {
+        let Some(m) = self.main else {
+            return Ok(Vec::new());
+        };
+        let (id, timescale) = (self.defs[m].file_id, self.defs[m].timescale);
+        let mut index = Vec::new();
+        for (at, size, body) in sidx {
+            let bx = Bx {
+                kind: *b"sidx",
+                body,
+            };
+            if let Some(i) = samples::sidx(bx, id, at + size)? {
+                index = i;
+                break;
+            }
+        }
+        if index.is_empty() {
+            if let Some(mfra) = self.read_mfra()? {
+                let bx = Bx {
+                    kind: *b"mfra",
+                    body: &mfra,
+                };
+                index = samples::tfra(bx, id, timescale)?;
+            }
+        }
+        // In order, and inside the file: anything else is an index not to trust.
+        let ordered = index.windows(2).all(|w| w[0].0 <= w[1].0);
+        let inside = index.iter().all(|e| self.len.is_none_or(|l| e.1 < l));
+        if !ordered || !inside {
+            return Ok(Vec::new());
+        }
+        Ok(index)
+    }
+
+    /// Takes the index into use, its times set against the first fragment as read: writers
+    /// differ on the timeline an index counts in (before or after the edit list, decode or
+    /// presentation time), never on the order. One that doesn't start at the first fragment
+    /// isn't used.
+    fn calibrate(&mut self, index: Vec<(Us, u64)>) {
+        let (Some(m), Some(f)) = (self.main, self.frags.as_ref()) else {
+            return;
+        };
+        let first_key = self.samples[m].iter().find(|s| s.key);
+        let (Some(e), Some(k)) = (index.first(), first_key) else {
+            return;
+        };
+        if e.1 != f.last_moof {
+            return;
+        }
+        let off = self.time(m, k.pts()) - e.0;
+        let index: Vec<(Us, u64)> = index.into_iter().map(|(t, at)| (t + off, at)).collect();
+        // Fragments start on keyframes: the index lists them all.
+        self.keyframes = index.iter().map(|e| e.0).collect();
+        if let Some(f) = self.frags.as_mut() {
+            f.index = index;
+        }
+    }
+
+    /// Where the main track's last indexed fragment ends (its last picture's end), read from
+    /// its moof.
+    fn last_fragment_end(&mut self) -> Result<Option<Us>> {
+        let (Some(m), Some(f)) = (self.main, self.frags.as_ref()) else {
+            return Ok(None);
+        };
+        let Some(&(time, at)) = f.index.last() else {
+            return Ok(None);
+        };
+        let defaults = f.defaults.clone();
+        let Some((kind, head, size)) = top(&mut self.r, at, self.len)? else {
+            return Ok(None);
+        };
+        if &kind != b"moof" || size < head as u64 || size > MAX_HEADER_BOX {
+            return Ok(None);
+        }
+        self.r.seek(at + head as u64);
+        let body = self.r.read_vec((size - head as u64) as usize)?;
+        let id = self.defs[m].file_id;
+        let base = self.ticks(m, time);
+        for traf in children(&body).filter(|b| b.is(b"traf")) {
+            let get = |id| defaults.get(&id).copied().unwrap_or_default();
+            let (track, list) = samples::from_traf(traf, at, get, |_| base)?;
+            let end = list
+                .iter()
+                .map(|s| s.pts().saturating_add(s.dur as i64))
+                .max();
+            if let (true, Some(end)) = (track == id, end) {
+                return Ok(Some(self.time(m, end)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The fragment index at the end of the file (mfra), found from the mfro box that ends it.
+    fn read_mfra(&mut self) -> Result<Option<Vec<u8>>> {
+        let Some(len) = self.len.filter(|&l| l >= 16) else {
+            return Ok(None);
+        };
+        self.r.seek(len - 16);
+        let mut mfro = [0u8; 16];
+        self.r.read_exact(&mut mfro)?;
+        if &mfro[4..8] != b"mfro" {
+            return Ok(None);
+        }
+        let size = u32::from_be_bytes([mfro[12], mfro[13], mfro[14], mfro[15]]) as u64;
+        if !(16..=MAX_HEADER_BOX.min(len)).contains(&size) {
+            return Ok(None);
+        }
+        self.r.seek(len - size);
+        let b = self.r.read_vec(size as usize)?;
+        match header(&b) {
+            Some((kind, head, s)) if &kind == b"mfra" && s == size => Ok(Some(b[head..].to_vec())),
+            _ => Ok(None),
+        }
     }
 
     fn time(&self, track: usize, ticks: i64) -> Us {
         let d = &self.defs[track];
-        Us::from_ticks(ticks + d.shift, 1, d.timescale as u64)
+        Us::from_ticks(ticks.saturating_add(d.shift), 1, d.timescale as u64)
     }
 
-    fn index_keyframes(&mut self) {
-        let Some(m) = self.main else { return };
-        let from = self.keyframes.len();
-        let times: Vec<Us> = self.samples[m]
-            .iter()
-            .filter(|s| s.key)
-            .skip(from)
-            .map(|s| self.time(m, s.pts()))
-            .collect();
-        self.keyframes.extend(times);
+    /// `t` in a track's ticks (the inverse of `time`).
+    fn ticks(&self, track: usize, t: Us) -> i64 {
+        let d = &self.defs[track];
+        let v = t.0 as i128 * d.timescale as i128 / 1_000_000 - d.shift as i128;
+        v.clamp(i64::MIN as i128, i64::MAX as i128) as i64
     }
 
     /// Reads the next moof (skipping whatever else is in the way). False when there are none left.
     fn scan_fragment(&mut self) -> Result<bool> {
-        let Some(f) = self.frags.as_mut() else {
+        let Some(mut at) = self.frags.as_ref().and_then(|f| f.next) else {
             return Ok(false);
         };
-        let mut at = f.next;
+        let done = |m: &mut Mp4| {
+            if let Some(f) = m.frags.as_mut() {
+                f.next = None;
+            }
+            Ok(false)
+        };
         loop {
             let Some((kind, head, size)) = top(&mut self.r, at, self.len)? else {
-                self.frags = None;
-                return Ok(false);
+                return done(self);
             };
             if size == 0 || size < head as u64 {
-                self.frags = None;
-                return Ok(false);
+                return done(self);
             }
             if &kind != b"moof" {
                 let Some(next) = at.checked_add(size) else {
-                    self.frags = None;
-                    return Ok(false);
+                    return done(self);
                 };
                 at = next;
                 continue;
@@ -227,15 +374,18 @@ impl Mp4 {
             let body = self.r.read_vec((size - head as u64) as usize)?;
             let moof = Bx { kind, body: &body };
             let f = self.frags.as_mut().unwrap();
-            f.next = at + size;
+            f.next = at.checked_add(size);
+            f.last_moof = at;
             let defaults = f.defaults.clone();
+            let base = f.base;
             for traf in children(moof.body).filter(|b| b.is(b"traf")) {
                 let next_dts = |id: u32| {
-                    self.defs
-                        .iter()
-                        .position(|d| d.file_id == id)
-                        .and_then(|i| self.samples[i].last())
-                        .map_or(0, |s| s.dts + s.dur as i64)
+                    let i = self.defs.iter().position(|d| d.file_id == id);
+                    match i.map(|i| (i, self.samples[i].last())) {
+                        Some((_, Some(s))) => s.dts.saturating_add(s.dur as i64),
+                        Some((i, None)) => base.map_or(0, |b| self.ticks(i, b)),
+                        None => 0,
+                    }
                 };
                 let (id, list) = samples::from_traf(
                     traf,
@@ -247,9 +397,40 @@ impl Mp4 {
                     self.samples[i].extend(list);
                 }
             }
-            self.index_keyframes();
             return Ok(true);
         }
+    }
+
+    /// A seek outside the fragments learnt so far, in a file with an index: forgets them and
+    /// starts over at the fragment before `to`, rather than reading every fragment between.
+    fn start_over_near(&mut self, m: usize, to: Us) -> Result<()> {
+        let Some(f) = self.frags.as_ref().filter(|f| !f.index.is_empty()) else {
+            return Ok(());
+        };
+        // Learnt, or reached by reading on a fragment or two: nothing to start over for.
+        let s = &self.samples[m];
+        if let (Some(a), Some(b)) = (s.first(), s.last()) {
+            let (from, upto) = (self.time(m, a.dts.min(a.pts())), self.time(m, b.dts));
+            let between = f.index.iter().filter(|e| e.0 > upto && e.0 <= to).count();
+            if from <= to && between <= 2 {
+                return Ok(());
+            }
+        }
+        // A little before: an index's time may be the fragment's first decode time, which
+        // comes before the keyframe.
+        let look = to - Us::from_ms(250);
+        let i = f.index.partition_point(|e| e.0 <= look).saturating_sub(1);
+        let (time, at) = f.index[i];
+        for list in &mut self.samples {
+            list.clear();
+        }
+        self.next.fill(0);
+        if let Some(f) = self.frags.as_mut() {
+            f.next = Some(at);
+            f.base = Some(time);
+        }
+        self.scan_fragment()?;
+        Ok(())
     }
 
     /// The selected track whose next sample comes first in the file.
@@ -316,10 +497,10 @@ impl Demuxer for Mp4 {
     fn seek(&mut self, to: Us) -> Result<Us> {
         // A fragmented file is learnt up to the target first.
         if let Some(m) = self.main {
-            while self.frags.is_some()
-                && self.samples[m]
-                    .last()
-                    .is_none_or(|s| self.time(m, s.dts) < to)
+            self.start_over_near(m, to)?;
+            while self.samples[m]
+                .last()
+                .is_none_or(|s| self.time(m, s.dts) < to)
             {
                 if !self.scan_fragment()? {
                     break;

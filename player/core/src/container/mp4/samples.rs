@@ -2,8 +2,9 @@
 //! (stts, ctts, stsc, stsz, stco, stss) and the runs of a fragmented one (tfhd, tfdt, trun),
 //! both turned into the same flat list.
 
-use super::boxes::{Bx, Cur};
+use super::boxes::{children, Bx, Cur};
 use crate::error::{Error, Result};
+use crate::time::Us;
 
 /// One sample (frame), in the track's own timescale.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -229,7 +230,7 @@ pub fn from_traf(
     let mut out = Vec::new();
     // Runs without a data offset follow the previous one.
     let mut data = base;
-    for run in super::boxes::children(traf.body).filter(|b| b.is(b"trun")) {
+    for run in children(traf.body).filter(|b| b.is(b"trun")) {
         let (_, rf, mut c) = run.full()?;
         let count = c.u32()?;
         if count as usize > MAX_SAMPLES {
@@ -265,9 +266,69 @@ pub fn from_traf(
     Ok((track, out))
 }
 
+/// Where a track's fragments start, by time, from a segment index (sidx) that ends at `end`
+/// (offsets count from there). None when it is another track's, or points at more indexes
+/// rather than at fragments, or its fragments don't each start on a keyframe.
+pub fn sidx(b: Bx, track: u32, end: u64) -> Result<Option<Vec<(Us, u64)>>> {
+    let (v, _, mut c) = b.full()?;
+    if c.u32()? != track {
+        return Ok(None);
+    }
+    let ts = c.u32()?;
+    let mut t = c.uv(v)?;
+    let first = c.uv(v)?;
+    c.skip(2)?;
+    let n = c.u16()?;
+    if ts == 0 {
+        return Ok(None);
+    }
+    let bad = || Error::malformed("mp4 sidx points past the end");
+    let mut at = end.checked_add(first).ok_or_else(bad)?;
+    let mut out = Vec::with_capacity(n as usize);
+    for _ in 0..n {
+        let size = c.u32()?;
+        let dur = c.u32()?;
+        let sap = c.u32()?;
+        if size >> 31 != 0 || sap >> 31 == 0 {
+            return Ok(None);
+        }
+        let ticks = i64::try_from(t).unwrap_or(i64::MAX);
+        out.push((Us::from_ticks(ticks, 1, ts as u64), at));
+        at = at
+            .checked_add((size & 0x7FFF_FFFF) as u64)
+            .ok_or_else(bad)?;
+        t = t.saturating_add(dur as u64);
+    }
+    Ok(Some(out))
+}
+
+/// Where a track's keyframes are, by time, from the fragment index at the end of the file
+/// (tfra boxes in mfra): their times (in the track's `timescale`) and moof offsets.
+pub fn tfra(mfra: Bx, track: u32, timescale: u32) -> Result<Vec<(Us, u64)>> {
+    for b in children(mfra.body).filter(|b| b.is(b"tfra")) {
+        let (v, _, mut c) = b.full()?;
+        if c.u32()? != track {
+            continue;
+        }
+        let sizes = c.u32()?;
+        // Each entry ends with traf, trun and sample numbers of 1 to 4 bytes each.
+        let numbers = ((sizes >> 4 & 3) + (sizes >> 2 & 3) + (sizes & 3) + 3) as usize;
+        let n = count(&mut c)?;
+        let mut out = Vec::with_capacity(n.min(c.left() / 8 + 1));
+        for _ in 0..n {
+            let t = i64::try_from(c.uv(v)?).unwrap_or(i64::MAX);
+            let moof = c.uv(v)?;
+            c.skip(numbers)?;
+            out.push((Us::from_ticks(t, 1, timescale.max(1) as u64), moof));
+        }
+        return Ok(out);
+    }
+    Ok(Vec::new())
+}
+
 /// Reads trex defaults out of mvex.
 pub fn trex(mvex: Bx) -> Vec<(u32, Defaults)> {
-    super::boxes::children(mvex.body)
+    children(mvex.body)
         .filter(|b| b.is(b"trex"))
         .filter_map(|b| {
             let (_, _, mut c): (u8, u32, Cur) = b.full().ok()?;
@@ -287,7 +348,7 @@ pub fn trex(mvex: Bx) -> Vec<(u32, Defaults)> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::boxes::{children, mk};
+    use super::super::boxes::mk;
     use super::*;
 
     fn full(kind: &[u8; 4], words: &[u32]) -> Vec<u8> {

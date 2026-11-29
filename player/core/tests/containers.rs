@@ -1,0 +1,145 @@
+//! What the demuxers do with real files: every sample read, seeks that land right, and how
+//! much of the file a seek has to read.
+
+mod common;
+
+use common::*;
+use coreplayer::container::{self, Demuxer};
+use coreplayer::io::{ByteSource, Source};
+use coreplayer::media::Kind;
+use coreplayer::{Error, Result, Us};
+use std::sync::{Arc, Mutex};
+
+const FRAG: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/frag.mp4");
+const FRAG_SIDX: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/frag-sidx.mp4");
+
+/// A file in memory that notes every read.
+struct Mem {
+    data: Vec<u8>,
+    reads: Mutex<Vec<(u64, usize)>>,
+}
+
+impl ByteSource for Mem {
+    fn len(&self) -> Option<u64> {
+        Some(self.data.len() as u64)
+    }
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+        let Some(rest) = self.data.get(offset as usize..) else {
+            return Ok(0);
+        };
+        let n = rest.len().min(buf.len());
+        buf[..n].copy_from_slice(&rest[..n]);
+        self.reads.lock().unwrap().push((offset, n));
+        Ok(n)
+    }
+}
+
+fn mem(data: Vec<u8>) -> Arc<Mem> {
+    Arc::new(Mem {
+        data,
+        reads: Mutex::default(),
+    })
+}
+
+fn open(m: &Arc<Mem>) -> Box<dyn Demuxer> {
+    let src: Source = m.clone();
+    container::open(src).unwrap()
+}
+
+/// frag.mp4 without its index at the end (mfra): fragments with nothing to say where they are.
+fn bare() -> Vec<u8> {
+    let f = std::fs::read(FRAG).unwrap();
+    let at = f.windows(4).rposition(|w| w == b"mfra").unwrap() - 4;
+    f[..at].to_vec()
+}
+
+fn video_times(d: &mut dyn Demuxer) -> Vec<Us> {
+    let v = d
+        .info()
+        .tracks
+        .iter()
+        .find(|t| t.kind == Kind::Video)
+        .unwrap()
+        .id;
+    let mut out = Vec::new();
+    loop {
+        match d.read() {
+            Ok(p) if p.track == v => out.push(p.pts),
+            Ok(_) => {}
+            Err(Error::Eof) => return out,
+            Err(e) => panic!("{e}"),
+        }
+    }
+}
+
+/// The first video packet after a seek.
+fn first_video(d: &mut dyn Demuxer) -> (Us, bool) {
+    loop {
+        let p = d.read().unwrap();
+        if d.info().tracks[p.track as usize].kind == Kind::Video {
+            return (p.pts, p.key);
+        }
+    }
+}
+
+fn variants() -> Vec<(&'static str, Vec<u8>)> {
+    vec![
+        ("mfra", std::fs::read(FRAG).unwrap()),
+        ("sidx", std::fs::read(FRAG_SIDX).unwrap()),
+        ("bare", bare()),
+    ]
+}
+
+#[test]
+fn a_fragmented_mp4_reads_like_the_normal_one() {
+    let normal = video_times(&mut *open(&mem(std::fs::read(MP4).unwrap())));
+    assert_eq!(normal.len(), 480);
+    for (name, data) in variants() {
+        let got = video_times(&mut *open(&mem(data)));
+        assert_eq!(got, normal, "{name}");
+    }
+}
+
+#[test]
+fn seeks_in_a_fragmented_mp4_land_on_the_keyframe_before() {
+    for (name, data) in variants() {
+        let mut d = open(&mem(data));
+        for (to, kf) in [(16_500, 16_005), (3_000, 2_005), (19_900, 18_005), (0, 5)] {
+            let landed = d.seek(Us::from_ms(to)).unwrap();
+            assert_eq!(landed, Us::from_ms(kf), "{name}: seek to {to} ms");
+            assert_eq!(first_video(&mut *d), (Us::from_ms(kf), true), "{name}");
+        }
+    }
+}
+
+#[test]
+fn a_seek_in_an_indexed_fragmented_mp4_reads_only_near_the_target() {
+    for (name, data) in variants().into_iter().take(2) {
+        let m = mem(data);
+        let mut d = open(&m);
+        m.reads.lock().unwrap().clear();
+        d.seek(Us::from_ms(16_500)).unwrap();
+        first_video(&mut *d);
+        // The fragment at 16 s starts near 210 KB (the one before at 185 KB, kept in reach).
+        let reads = m.reads.lock().unwrap().clone();
+        assert!(
+            reads.iter().all(|&(at, _)| at >= 180_000),
+            "{name}: {reads:?}"
+        );
+    }
+}
+
+#[test]
+fn an_indexed_fragmented_mp4_lists_its_keyframes() {
+    let want: Vec<Us> = (0..10).map(|i| Us::from_ms(5 + 2000 * i)).collect();
+    for (name, data) in variants() {
+        let d = open(&mem(data));
+        let got = d.keyframes().to_vec();
+        if name == "bare" {
+            // Not known up front: none, rather than only the first few.
+            assert!(got.is_empty(), "{got:?}");
+        } else {
+            assert_eq!(got, want, "{name}");
+        }
+    }
+}

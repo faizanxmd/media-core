@@ -351,6 +351,18 @@ fn plays_an_mp4_past_4_gib_over_the_network() {
     plays_and_seeks(&s.url, Options::default(), 5.0);
 }
 
+#[test]
+fn plays_indexed_fragmented_mp4s() {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data");
+    for file in ["frag.mp4", "frag-sidx.mp4"] {
+        let s = serve(
+            Arc::new(std::fs::read(format!("{dir}/{file}")).unwrap()),
+            Mood::Good,
+        );
+        plays_and_seeks(&s.url, Options::default(), 5.0);
+    }
+}
+
 // ---- The network at its worst ----
 
 fn chaos_opts() -> Options {

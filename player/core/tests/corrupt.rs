@@ -134,6 +134,20 @@ fn damaged_mp4_fails_cleanly() {
     );
 }
 
+#[test]
+fn damaged_fragmented_mp4_fails_cleanly() {
+    for (file, seed) in [
+        ("frag.mp4", 0x2545_F491_4F6C_DD1D),
+        ("frag-sidx.mp4", 0x5851_F42D_4C95_7F2D),
+    ] {
+        fuzz(
+            &format!("{}/tests/data/{file}", env!("CARGO_MANIFEST_DIR")),
+            seed,
+            300,
+        );
+    }
+}
+
 /// Blu-ray subtitles are pictures run-length coded inside the file: random segments of the
 /// right types, with random sizes and contents, must never panic or allocate wildly.
 #[test]
