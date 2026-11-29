@@ -235,7 +235,7 @@ impl Inner {
                 s = self
                     .data
                     .wait_timeout(s, (deadline - now).min(Duration::from_millis(500)))
-                    .unwrap()
+                    .unwrap_or_else(|e| e.into_inner())
                     .0;
                 continue;
             }
@@ -315,7 +315,11 @@ impl Inner {
                     if s.pump_at < self.len && ahead_ok {
                         break;
                     }
-                    s = self.wake.wait_timeout(s, Duration::from_secs(1)).unwrap().0;
+                    s = self
+                        .wake
+                        .wait_timeout(s, Duration::from_secs(1))
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0;
                 }
                 (s.gen, s.pump_at)
             };
@@ -416,7 +420,7 @@ impl Inner {
                 s = self
                     .wake
                     .wait_timeout(s, Duration::from_millis(500))
-                    .unwrap()
+                    .unwrap_or_else(|e| e.into_inner())
                     .0;
             }
         }

@@ -93,7 +93,11 @@ impl Mkv {
         if doc != "matroska" && doc != "webm" {
             return Err(Error::unsupported(format!("EBML document type {doc:?}")));
         }
-        r.seek(ebml_head.end().unwrap());
+        r.seek(
+            ebml_head
+                .end()
+                .ok_or_else(|| Error::malformed("EBML header of unknown size"))?,
+        );
         let seg = header(&mut r)?;
         if seg.id != SEGMENT {
             return Err(Error::malformed("no Segment"));

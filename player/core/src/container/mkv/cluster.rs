@@ -85,7 +85,9 @@ impl Mkv {
     }
 
     fn group(&mut self, g: &Element) -> Result<()> {
-        let end = g.end().unwrap();
+        let end = g
+            .end()
+            .ok_or_else(|| Error::malformed("BlockGroup of unknown size"))?;
         let mut block = None;
         let mut duration = None;
         let mut referenced = false;
@@ -111,7 +113,9 @@ impl Mkv {
 
     /// Parses a (Simple)Block and queues its frames as packets.
     fn block(&mut self, e: &Element, duration_ticks: Option<i64>, key_flag: bool) -> Result<()> {
-        let size = e.size.unwrap();
+        let size = e
+            .size
+            .ok_or_else(|| Error::malformed("block of unknown size"))?;
         if size > MAX_BLOCK {
             return Err(Error::malformed("Matroska block too large"));
         }
