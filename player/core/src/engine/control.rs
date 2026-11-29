@@ -53,9 +53,14 @@ struct Ctl {
     started_at: Option<Instant>,
     seek_at: Instant,
     first_frame_done: bool,
+    /// Decoder restarts since the last picture came out.
+    stalls: u32,
     retries: u32,
     retry_at: Option<Instant>,
 }
+
+/// Restarts of a frozen video decoder before giving up on it.
+const MAX_STALL_RESTARTS: u32 = 3;
 
 pub(super) fn run(core: Arc<Core>, rx: Receiver<Msg>, uri: String) {
     let opened_at = Instant::now();
@@ -260,6 +265,7 @@ fn open(core: &Arc<Core>, uri: &str) -> Result<Ctl> {
         started_at: None,
         seek_at: Instant::now(),
         first_frame_done: false,
+        stalls: 0,
         retries: 0,
         retry_at: None,
     })
@@ -313,6 +319,7 @@ impl Ctl {
             Msg::Stop => {}
             Msg::VideoReady { gen, pts } if gen == self.gen => {
                 self.video_ready = Some(pts);
+                self.stalls = 0;
                 let ms = self.seek_at.elapsed().as_millis() as u32;
                 let mut st = self.core.stats();
                 if self.first_frame_done {
@@ -332,9 +339,17 @@ impl Ctl {
             // After in-buffer seeks the loader may still report under an older generation.
             Msg::LoaderEnded { gen } if gen >= self.stream => self.loader_ended = true,
             Msg::VideoStall { gen } if gen == self.gen => {
-                // The decoder froze (seen on MediaTek after 4K seeks): restart it right here.
-                let at = self.position();
-                self.seek(at, SeekMode::Exact);
+                // The decoder froze (seen on MediaTek after 4K seeks): restart it right here,
+                // a few times; after that it is broken, and the app falls back.
+                self.stalls += 1;
+                if self.stalls > MAX_STALL_RESTARTS {
+                    self.fail(Error::platform(
+                        "the video decoder stopped producing pictures",
+                    ));
+                } else {
+                    let at = self.position();
+                    self.seek(at, SeekMode::Exact);
+                }
             }
             Msg::LoaderError { gen, error } if gen >= self.stream => self.loader_failed(error),
             Msg::LaneError { kind, error } => match kind {

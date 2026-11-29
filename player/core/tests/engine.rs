@@ -17,7 +17,11 @@ struct Run {
 }
 
 fn start(uri: &str, opts: Options) -> Run {
-    let platform = Arc::new(SimPlatform::new(SimConfig::default()));
+    start_on(uri, opts, SimConfig::default())
+}
+
+fn start_on(uri: &str, opts: Options, cfg: SimConfig) -> Run {
+    let platform = Arc::new(SimPlatform::new(cfg));
     let world = platform.world.clone();
     let events = Arc::new(Mutex::new(Vec::new()));
     let e = events.clone();
@@ -241,4 +245,35 @@ fn plays_to_the_end() {
     assert!(r.shown_from(Us::from_ms(19_800)) >= 1);
     assert!(r.errors().is_empty(), "{:?}", r.errors());
     r.close();
+}
+
+#[test]
+fn decoder_frozen_by_a_seek_is_restarted() {
+    let cfg = SimConfig {
+        freeze_after_flush: vec![2], // flush 1 is the start, flush 2 the seek
+        ..Default::default()
+    };
+    let mut r = start_on(MKV, Options::default(), cfg);
+    r.wait(5.0, "ready", |r| r.phase() == Some(Phase::Ready));
+    r.p().seek(Us::from_secs(12), SeekMode::Exact);
+    r.wait(6.0, "frames after the frozen seek", |r| {
+        r.shown_from(Us::from_secs(12)) >= 12
+    });
+    assert_eq!(r.p().snapshot().stats.video_stalls, 1);
+    assert!(r.errors().is_empty(), "{:?}", r.errors());
+    r.close();
+}
+
+#[test]
+fn decoder_that_stays_frozen_fails() {
+    let cfg = SimConfig {
+        freeze_after_flush: (2..20).collect(),
+        ..Default::default()
+    };
+    let mut r = start_on(MKV, Options::default(), cfg);
+    r.wait(5.0, "ready", |r| r.phase() == Some(Phase::Ready));
+    r.p().seek(Us::from_secs(12), SeekMode::Exact);
+    r.wait(15.0, "failed", |r| r.phase() == Some(Phase::Failed));
+    assert!(r.errors().iter().any(|e| e.starts_with("platform")));
+    assert!(r.close() < Duration::from_secs(1));
 }

@@ -24,6 +24,9 @@ pub struct SimConfig {
     pub audio_report_delay: Duration,
     /// Frames the decoder holds before output (B-frame reordering).
     pub reorder: usize,
+    /// The video decoder freezes (takes input, never outputs) after these flushes, counting
+    /// from 1, like a MediaTek decoder after some 4K seeks.
+    pub freeze_after_flush: Vec<u32>,
 }
 
 impl Default for SimConfig {
@@ -34,6 +37,7 @@ impl Default for SimConfig {
             passthrough: vec![encoding::E_AC3, encoding::AC3, encoding::DTS],
             audio_report_delay: Duration::from_millis(0),
             reorder: 3,
+            freeze_after_flush: Vec::new(),
         }
     }
 }
@@ -82,6 +86,8 @@ impl Platform for SimPlatform {
             end_in: false,
             end_out: false,
             sent_format: false,
+            flushes: 0,
+            frozen: false,
         }))
     }
     fn audio_decoder(&self, cfg: &DecoderConfig) -> Option<Box<dyn AudioDecoder>> {
@@ -126,6 +132,8 @@ struct SimVideo {
     end_in: bool,
     end_out: bool,
     sent_format: bool,
+    flushes: u32,
+    frozen: bool,
 }
 
 const SIM_INPUT_SLOTS: usize = 6;
@@ -134,6 +142,9 @@ const SIM_OUTPUT_SLOTS: usize = 8;
 impl SimVideo {
     /// Advances decoding to `now`.
     fn work(&mut self, now: i64) {
+        if self.frozen {
+            return;
+        }
         let step = self.cfg.decode.as_nanos() as i64;
         while let Some(&pts) = self.inputs.front() {
             let start = self.busy_until.max(now - step);
@@ -227,6 +238,8 @@ impl VideoDecoder for SimVideo {
         self.need_key = true;
         self.end_in = false;
         self.end_out = false;
+        self.flushes += 1;
+        self.frozen = self.cfg.freeze_after_flush.contains(&self.flushes);
         self.world.lock().unwrap().decoder_flushes += 1;
         Ok(())
     }

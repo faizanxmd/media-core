@@ -24,7 +24,7 @@ const DROP_LATE: Us = Us::from_ms(45);
 const MAX_DROPS_IN_ROW: u32 = 6;
 /// Decoded frames waiting to be shown; more would starve the decoder of output buffers.
 const MAX_HELD: usize = 6;
-/// Running clock, input waiting, and nothing out of the decoder for this long: stalled.
+/// Input waiting and nothing out of the decoder for this long: stalled.
 const STALL: Duration = Duration::from_millis(2500);
 
 struct Lane {
@@ -47,6 +47,7 @@ struct Lane {
 }
 
 pub(super) fn run(core: Arc<Core>, setup: VideoSetup, aspect: f32) {
+    let now = core.now_ns();
     let mut lane = Lane {
         core,
         s: setup,
@@ -60,7 +61,7 @@ pub(super) fn run(core: Arc<Core>, setup: VideoSetup, aspect: f32) {
         input_ended: false,
         end_sent: false,
         drops_in_row: 0,
-        last_out_ns: 0,
+        last_out_ns: now,
         stall_sent: false,
         lateness_sum: 0.0,
         lateness_n: 0,
@@ -257,12 +258,15 @@ impl Lane {
         Ok(any)
     }
 
-    /// Reports a decoder that has gone quiet while it should be producing.
+    /// Reports a decoder that has gone quiet while it should be producing: while playing, and
+    /// while working towards the first picture after a seek (where MediaTek decoders have been
+    /// seen to freeze). Not while paused with a picture up.
     fn watch(&mut self) {
-        if self.stall_sent || self.input_ended || !self.core.clock.running() {
-            if !self.core.clock.running() {
-                self.last_out_ns = self.core.now_ns();
-            }
+        let active = self.core.clock.running() || !self.ready_sent;
+        if !active {
+            self.last_out_ns = self.core.now_ns();
+        }
+        if self.stall_sent || self.input_ended || !active {
             return;
         }
         let starving =
