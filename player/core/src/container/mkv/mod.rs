@@ -283,7 +283,7 @@ impl Mkv {
             if let Some(p) = pos {
                 cues.push(Cue {
                     time: Us::from_ticks(time as i64, scale, 1_000_000_000),
-                    cluster: seg + p,
+                    cluster: seg.saturating_add(p),
                 });
             }
             Ok(())
