@@ -286,3 +286,45 @@ fn a_seek_back_into_loaded_bytes_sends_the_pump_on_past_them() {
     );
     read(&src, 256 << 10);
 }
+
+#[test]
+fn an_interrupt_or_cancel_frees_a_far_read_on_a_server_that_never_answers() {
+    for cancel in [false, true] {
+        let url = serve(Arc::new(pattern(4 << 20)), Mood::ThenSilent(100 << 10)).url;
+        let src = io::open(&url, small_cache()).unwrap();
+        // Far from the pump: fetched by itself, over a connection that never answers.
+        let s = src.clone();
+        let waiting = std::thread::spawn(move || {
+            let t = Instant::now();
+            (s.read_at(3 << 20, &mut vec![0u8; 1000]), t.elapsed())
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        if cancel {
+            src.cancel();
+        } else {
+            src.interrupt();
+        }
+        let (r, took) = waiting.join().unwrap();
+        assert!(matches!(r, Err(coreplayer::Error::Cancelled)), "{r:?}");
+        assert!(took < Duration::from_secs(1), "cancel {cancel}: {took:?}");
+    }
+}
+
+#[test]
+fn halting_stops_a_source_still_opening() {
+    let url = serve(Arc::new(pattern(1 << 20)), Mood::Silent).url;
+    let halt = Arc::new(io::Halt::default());
+    let opts = io::HttpOptions {
+        halt: Some(halt.clone()),
+        ..small_cache()
+    };
+    let opening = std::thread::spawn(move || {
+        let t = Instant::now();
+        (io::open(&url, opts).err(), t.elapsed())
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    halt.halt();
+    let (r, took) = opening.join().unwrap();
+    assert!(matches!(r, Some(coreplayer::Error::Cancelled)), "{r:?}");
+    assert!(took < Duration::from_secs(1), "{took:?}");
+}

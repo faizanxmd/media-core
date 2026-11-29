@@ -11,7 +11,10 @@ use super::cache::BlockCache;
 use super::http::{abort, Reply, Request, Response, Url};
 use super::{ByteSource, SourceStats};
 use crate::error::{Error, Result};
+use std::collections::HashMap;
 use std::net::TcpStream;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Weak;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -23,19 +26,23 @@ const RETRY_FOR: Duration = Duration::from_secs(8);
 const PROGRESS_STEP: usize = 16 << 10;
 
 /// Backoff for one request that keeps failing.
-#[derive(Default)]
 struct Retry {
-    since: Option<Instant>,
+    /// When the first attempt began: the time attempts take counts too.
+    since: Instant,
     n: u32,
 }
 
 impl Retry {
+    fn start() -> Retry {
+        Retry {
+            since: Instant::now(),
+            n: 0,
+        }
+    }
+
     /// After a failed attempt: how long to wait before the next one, or None to give up.
     fn after(&mut self, e: &Error) -> Option<Duration> {
-        if !e.is_transient() {
-            return None;
-        }
-        if self.since.get_or_insert_with(Instant::now).elapsed() >= RETRY_FOR {
+        if !e.is_transient() || self.since.elapsed() >= RETRY_FOR {
             return None;
         }
         self.n += 1;
@@ -56,6 +63,8 @@ pub struct HttpOptions {
     /// How long a read waits with no data arriving before failing with a (transient) error.
     /// A slow server that keeps sending is waited for.
     pub read_timeout: Duration,
+    /// Stops every source opened with these options at once (the player closing).
+    pub halt: Option<Arc<Halt>>,
 }
 
 impl Default for HttpOptions {
@@ -67,6 +76,78 @@ impl Default for HttpOptions {
             block: 256 << 10,
             connect_timeout: Duration::from_secs(4),
             read_timeout: Duration::from_secs(20),
+            halt: None,
+        }
+    }
+}
+
+/// Stops network work from another thread: once halted, requests under way are cut off, the
+/// sources are cancelled, and opening gives up.
+#[derive(Debug, Default)]
+pub struct Halt {
+    set: AtomicBool,
+    held: Mutex<Held>,
+}
+
+#[derive(Debug, Default)]
+struct Held {
+    sources: Vec<Weak<Inner>>,
+    /// Sockets of sources still opening.
+    opening: HashMap<u64, TcpStream>,
+    next: u64,
+}
+
+impl Halt {
+    pub fn halt(&self) {
+        self.set.store(true, Ordering::Release);
+        let sources: Vec<Arc<Inner>> = {
+            let mut h = self.held();
+            for sock in h.opening.values() {
+                abort(sock);
+            }
+            h.sources.drain(..).filter_map(|w| w.upgrade()).collect()
+        };
+        // Outside our lock: a source takes its own.
+        for s in sources {
+            s.cancel();
+        }
+    }
+
+    pub fn is_set(&self) -> bool {
+        self.set.load(Ordering::Acquire)
+    }
+
+    fn held(&self) -> MutexGuard<'_, Held> {
+        self.held.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Keeps the socket of an opening request to cut off; aborted at once if already halted.
+    fn watch_opening(&self, sock: &TcpStream) -> u64 {
+        let mut h = self.held();
+        h.next += 1;
+        let id = h.next;
+        if let Ok(c) = sock.try_clone() {
+            h.opening.insert(id, c);
+        }
+        if self.is_set() {
+            abort(sock);
+        }
+        id
+    }
+
+    fn unwatch_opening(&self, id: u64) {
+        self.held().opening.remove(&id);
+    }
+
+    /// Cancels `inner` with the rest when halted (and at once, if it already is).
+    fn watch(&self, inner: &Arc<Inner>) {
+        {
+            let mut h = self.held();
+            h.sources.retain(|w| w.strong_count() > 0);
+            h.sources.push(Arc::downgrade(inner));
+        }
+        if self.is_set() {
+            inner.cancel();
         }
     }
 }
@@ -101,6 +182,9 @@ struct State {
     read_pos: u64,
     /// Last block fetched directly; a read of the next one means a new sequential run.
     last_direct: Option<u64>,
+    /// Sockets of direct fetches under way, to abort them on interrupt or cancel.
+    direct: HashMap<u64, TcpStream>,
+    next_direct: u64,
     cancelled: bool,
     error: Option<String>,
     /// The server refused for good: every read fails at once with this, no more retries.
@@ -124,14 +208,19 @@ impl HttpSource {
         // A busy, restarting or briefly unreachable server is tried again for a while; a
         // refusal (404, 403) fails at once.
         let mut hops = 0;
-        let mut retry = Retry::default();
+        let mut retry = Retry::start();
+        let halted = || opts.halt.as_ref().is_some_and(|h| h.is_set());
         let first = loop {
+            if halted() {
+                return Err(Error::Cancelled);
+            }
             // Credentials go only to the server they were given for.
             let headers: Vec<(String, String)> = if url.same_server(&asked) {
                 opts.headers.clone()
             } else {
                 private_dropped(&opts.headers)
             };
+            let mut watched = None;
             let r = Request {
                 url: &url,
                 headers: &headers,
@@ -140,12 +229,18 @@ impl HttpSource {
                 connect_timeout: opts.connect_timeout,
                 read_timeout: opts.read_timeout,
             }
-            .exchange(|_| {});
+            .exchange(|sock| watched = opts.halt.as_ref().map(|h| h.watch_opening(sock)));
+            if let (Some(h), Some(id)) = (&opts.halt, watched) {
+                h.unwatch_opening(id);
+            }
             let r = match r {
                 Ok(r) => r,
                 Err(e) => match retry.after(&e) {
                     Some(wait) => {
-                        thread::sleep(wait);
+                        let until = Instant::now() + wait;
+                        while Instant::now() < until && !halted() {
+                            thread::sleep(Duration::from_millis(50).min(wait));
+                        }
                         continue;
                     }
                     None => return Err(e),
@@ -179,6 +274,8 @@ impl HttpSource {
                 partial: None,
                 read_pos: 0,
                 last_direct: None,
+                direct: HashMap::new(),
+                next_direct: 0,
                 cancelled: false,
                 error: None,
                 refused: None,
@@ -194,6 +291,9 @@ impl HttpSource {
             data: Condvar::new(),
             wake: Condvar::new(),
         });
+        if let Some(h) = &inner.opts.halt {
+            h.watch(&inner);
+        }
         let pump = inner.clone();
         thread::Builder::new()
             .name("cp-http".into())
@@ -226,6 +326,9 @@ impl ByteSource for HttpSource {
     fn interrupt(&self) {
         let mut s = self.inner.lock();
         s.interrupts += 1;
+        for sock in s.direct.values() {
+            abort(sock);
+        }
         self.inner.data.notify_all();
     }
     fn stats(&self) -> SourceStats {
@@ -262,6 +365,9 @@ impl Inner {
         s.cancelled = true;
         if let Some(sock) = s.pump_sock.take() {
             abort(&sock);
+        }
+        for sock in s.direct.values() {
+            abort(sock);
         }
         self.data.notify_all();
         self.wake.notify_all();
@@ -383,7 +489,7 @@ impl Inner {
             // A far, one-off read: fetch just this block, the pump stays where it is.
             s.last_direct = Some(idx);
             drop(s);
-            let block = self.fetch_block(idx)?;
+            let block = self.fetch_block(idx, interrupts)?;
             s = self.lock();
             let keep = s.read_pos / self.block();
             s.cache.put(idx, block, keep);
@@ -391,14 +497,24 @@ impl Inner {
     }
 
     /// Fetches one block by itself. A connection that drops part-way is resumed from the byte it
-    /// stopped at; only attempts that bring nothing count towards giving up.
-    fn fetch_block(&self, idx: u64) -> Result<Arc<[u8]>> {
+    /// stopped at; only attempts that bring nothing count towards giving up. An interrupt (or
+    /// cancel) after `interrupts` aborts it at once, mid-request too.
+    fn fetch_block(&self, idx: u64, interrupts: u64) -> Result<Arc<[u8]>> {
         let from = idx * self.block();
         let to = (from + self.block()).min(self.len) - 1;
         let mut v = vec![0u8; (to - from + 1) as usize];
         let mut got = 0usize;
-        let mut retry = Retry::default();
-        while got < v.len() {
+        let mut retry = Retry::start();
+        let id = {
+            let mut s = self.lock();
+            s.next_direct += 1;
+            s.next_direct
+        };
+        let gone = |s: &State| s.cancelled || s.interrupts != interrupts;
+        let result = loop {
+            if got == v.len() {
+                break Ok(());
+            }
             let res = Request {
                 url: &self.url,
                 headers: &self.opts.headers,
@@ -407,14 +523,23 @@ impl Inner {
                 connect_timeout: self.opts.connect_timeout,
                 read_timeout: self.opts.read_timeout,
             }
-            .send(|_| {})
+            .send(|sock| {
+                let mut s = self.lock();
+                match sock.try_clone() {
+                    Ok(c) if !gone(&s) => {
+                        s.direct.insert(id, c);
+                    }
+                    _ => abort(sock),
+                }
+            })
             .map(|mut r| r.read_into(&mut v[got..]));
+            self.lock().direct.remove(&id);
             let failed = match res {
                 Ok((n, r)) => {
                     got += n;
                     self.lock().stats.bytes_in += n as u64;
                     if n > 0 {
-                        retry = Retry::default();
+                        retry = Retry::start();
                     }
                     match r {
                         Err(e) => Some(e),
@@ -424,19 +549,34 @@ impl Inner {
                 }
                 Err(e) => Some(e),
             };
+            let mut s = self.lock();
+            if gone(&s) {
+                break Err(Error::Cancelled);
+            }
             match failed {
                 None => {}
                 Some(_) if got == v.len() => {}
                 Some(e) => match retry.after(&e) {
-                    Some(wait) => thread::sleep(wait),
-                    None => return Err(e),
+                    Some(wait) => {
+                        // Waiting where an interrupt or cancel reaches it.
+                        let until = Instant::now() + wait;
+                        while !gone(&s) {
+                            let left = until.saturating_duration_since(Instant::now());
+                            if left.is_zero() {
+                                break;
+                            }
+                            s = self
+                                .data
+                                .wait_timeout(s, left)
+                                .unwrap_or_else(|e| e.into_inner())
+                                .0;
+                        }
+                    }
+                    None => break Err(e),
                 },
             }
-            if self.lock().cancelled {
-                return Err(Error::Cancelled);
-            }
-        }
-        Ok(Arc::from(v))
+        };
+        result.map(|()| Arc::from(v))
     }
 
     /// The pump thread: keeps one response flowing into the cache.
@@ -479,7 +619,15 @@ impl Inner {
                     connect_timeout: self.opts.connect_timeout,
                     read_timeout: self.opts.read_timeout,
                 }
-                .send(|_| {}),
+                .send(|sock| {
+                    // Seen from the start: a redirect or cancel aborts a request still waiting
+                    // for its answer.
+                    let mut s = self.lock();
+                    match sock.try_clone() {
+                        Ok(c) if s.gen == gen && !s.cancelled => s.pump_sock = Some(c),
+                        _ => abort(sock),
+                    }
+                }),
             };
             let result = resp.and_then(|r| self.drain(r, gen));
             let mut s = self.lock();
@@ -506,9 +654,20 @@ impl Inner {
                     s.stats.reconnects += 1;
                     s.error = Some(e.to_string());
                     self.data.notify_all();
+                    // Backing off where a redirect or cancel reaches it.
                     let wait = Duration::from_millis((100u64 << failures.min(5)).min(3000));
-                    drop(s);
-                    thread::sleep(wait);
+                    let until = Instant::now() + wait;
+                    while s.gen == gen && !s.cancelled {
+                        let left = until.saturating_duration_since(Instant::now());
+                        if left.is_zero() {
+                            break;
+                        }
+                        s = self
+                            .wake
+                            .wait_timeout(s, left)
+                            .unwrap_or_else(|e| e.into_inner())
+                            .0;
+                    }
                 }
             }
         }

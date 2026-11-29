@@ -16,7 +16,7 @@ mod reader;
 pub use cache::BlockCache;
 pub use file::FileSource;
 pub use http::Url;
-pub use net::{HttpOptions, HttpSource};
+pub use net::{Halt, HttpOptions, HttpSource};
 pub use reader::Reader;
 
 use crate::error::Result;

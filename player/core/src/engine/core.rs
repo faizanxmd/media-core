@@ -5,7 +5,7 @@ use super::queue::{History, Queue};
 use super::subs::Store;
 use super::{Cue, Event, Listener, Options, Phase, SeekMode, Snapshot, Stats};
 use crate::error::Error;
-use crate::io::Source;
+use crate::io::{Halt, Source};
 use crate::media::{Kind, Track, TrackId};
 use crate::platform::{AudioDecoder, AudioFormat, Platform};
 use crate::time::Us;
@@ -121,6 +121,8 @@ pub(super) struct Core {
     pub audio: Queue,
     pub subs: Queue,
     pub stop: AtomicBool,
+    /// Cuts off every network request of the film and its subtitle files (`opts.http.halt`).
+    halt: Arc<Halt>,
     /// Who may hold decoders (they draw on the app's surface), and whether new ones are still
     /// allowed. Closing waits only for these, not for network threads, so it is quick.
     hw: Mutex<Hw>,
@@ -149,9 +151,11 @@ impl Core {
     pub fn new(
         platform: Arc<dyn Platform>,
         listener: Arc<dyn Listener>,
-        opts: Options,
+        mut opts: Options,
         tx: Sender<Msg>,
     ) -> Core {
+        let halt = Arc::new(Halt::default());
+        opts.http.halt = Some(halt.clone());
         let video = Queue::new(History {
             time: opts.history,
             bytes: opts.history_bytes,
@@ -184,6 +188,7 @@ impl Core {
             audio,
             subs,
             stop: AtomicBool::new(false),
+            halt,
             hw: Mutex::new(Hw::default()),
             hw_cv: Condvar::new(),
             audio_passthrough: AtomicBool::new(false),
@@ -354,9 +359,8 @@ impl Core {
 
     pub fn shutdown(&self) {
         self.stop.store(true, Ordering::Release);
-        if let Some(src) = lock(&self.source).as_ref() {
-            src.cancel();
-        }
+        // The film's source too, and one still opening.
+        self.halt.halt();
         self.video.wake();
         self.audio.wake();
         self.subs.wake();
