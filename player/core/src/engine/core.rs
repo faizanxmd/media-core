@@ -62,6 +62,8 @@ pub(super) enum AudioPath {
     },
     Decode {
         decoder: Box<dyn AudioDecoder>,
+        /// Packet transforms before the decoder (PCM the decoder can't take as it is).
+        filters: Vec<Box<dyn crate::codec::Filter>>,
         label: String,
     },
 }

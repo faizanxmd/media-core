@@ -238,7 +238,10 @@ impl Lane {
     fn decode(&mut self) -> Result<bool> {
         let mut moved = false;
         let keep = self.keep_from();
-        let AudioPath::Decode { decoder, .. } = &mut self.path else {
+        let AudioPath::Decode {
+            decoder, filters, ..
+        } = &mut self.path
+        else {
             unreachable!()
         };
         // Feed.
@@ -246,7 +249,12 @@ impl Lane {
             let p = match self.pending.take() {
                 Some(p) => p,
                 None => match self.core.audio.pop(self.gen, Duration::ZERO) {
-                    Pop::Packet(p) => p,
+                    Pop::Packet(mut p) => {
+                        for f in filters.iter_mut() {
+                            f.apply(&mut p)?;
+                        }
+                        p
+                    }
                     Pop::Ended => {
                         self.input_ended = true;
                         break;

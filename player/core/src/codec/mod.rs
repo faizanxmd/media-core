@@ -73,6 +73,12 @@ impl RefCheck {
 pub enum FilterKind {
     /// Length-prefixed NAL units to start codes.
     AnnexB { length_size: usize },
+    /// PCM of another shape to 16-bit little-endian, the one shape every raw decoder takes.
+    Pcm16 {
+        bits: u8,
+        big_endian: bool,
+        float: bool,
+    },
 }
 
 /// A packet transform between demuxer and decoder.
@@ -87,11 +93,59 @@ impl Filter for AnnexB {
     }
 }
 
+struct Pcm16 {
+    bytes: usize,
+    big_endian: bool,
+    float: bool,
+}
+impl Filter for Pcm16 {
+    fn apply(&mut self, p: &mut Packet) -> Result<()> {
+        let n = self.bytes;
+        if n == 0 || n > 8 {
+            return Err(Error::unsupported(format!("{n}-byte PCM samples")));
+        }
+        let mut out = Vec::with_capacity(p.data.len() / n * 2);
+        for s in p.data.chunks_exact(n) {
+            let mut b = [0u8; 8];
+            // Little-endian into the low bytes.
+            for (i, &x) in s.iter().enumerate() {
+                b[if self.big_endian { n - 1 - i } else { i }] = x;
+            }
+            let v: i16 = if self.float {
+                let f = match n {
+                    4 => f32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64,
+                    8 => f64::from_le_bytes(b),
+                    _ => return Err(Error::unsupported(format!("{n}-byte float PCM"))),
+                };
+                (f.clamp(-1.0, 1.0) * 32767.0) as i16
+            } else if n == 1 {
+                // 8-bit PCM is unsigned.
+                ((b[0] as i16) - 128) << 8
+            } else {
+                // The top two bytes of a signed little-endian sample.
+                i16::from_le_bytes([b[n - 2], b[n - 1]])
+            };
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        p.data = out;
+        Ok(())
+    }
+}
+
 pub fn build_filters(kinds: &[FilterKind]) -> Vec<Box<dyn Filter>> {
     kinds
         .iter()
         .map(|k| match *k {
             FilterKind::AnnexB { length_size } => Box::new(AnnexB(length_size)) as Box<dyn Filter>,
+            FilterKind::Pcm16 {
+                bits,
+                big_endian,
+                float,
+            } => Box::new(Pcm16 {
+                bytes: (bits as usize).div_ceil(8),
+                big_endian,
+                float,
+            }),
         })
         .collect()
 }
@@ -261,6 +315,35 @@ fn dolby_vision(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pcm_to_16_bit() {
+        let run = |bits, big_endian, float, data: Vec<u8>| {
+            let mut f = build_filters(&[FilterKind::Pcm16 {
+                bits,
+                big_endian,
+                float,
+            }]);
+            let mut p = Packet {
+                track: 0,
+                pts: crate::time::Us::ZERO,
+                dts: None,
+                duration: None,
+                key: true,
+                data,
+                pos: 0,
+            };
+            f[0].apply(&mut p).unwrap();
+            p.data
+        };
+        // 24-bit 0x123456 little- and big-endian; -1.0 and 0.5 as float.
+        assert_eq!(run(24, false, false, vec![0x56, 0x34, 0x12]), [0x34, 0x12]);
+        assert_eq!(run(24, true, false, vec![0x12, 0x34, 0x56]), [0x34, 0x12]);
+        let mut fl = (-1.0f32).to_le_bytes().to_vec();
+        fl.extend_from_slice(&0.5f32.to_le_bytes());
+        assert_eq!(run(32, false, true, fl), [0x01, 0x80, 0xFF, 0x3F]);
+        assert_eq!(run(8, false, false, vec![0x80, 0xFF]), [0, 0, 0, 0x7F]);
+    }
 
     #[test]
     fn finds_non_reference_pictures() {

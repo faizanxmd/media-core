@@ -103,6 +103,7 @@ pub(super) fn audio_path(t: &Track, p: &dyn Platform, prefs: &Prefs) -> Result<A
                     if let Some(decoder) = p.audio_decoder(&cfg) {
                         return Ok(AudioPath::Decode {
                             decoder,
+                            filters: crate::codec::build_filters(&cfg.filters),
                             label: cfg.label,
                         });
                     }

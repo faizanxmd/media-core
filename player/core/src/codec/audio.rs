@@ -69,7 +69,8 @@ pub fn options(t: &Track) -> Result<Vec<DecoderConfig>> {
         profile: None,
         video: None,
         audio: Some(a.clone()),
-        max_input: 1 << 16,
+        // Room for a 7.1 24-bit FLAC or PCM frame; decoders only read it as a hint.
+        max_input: 1 << 18,
         filters: Vec::new(),
         refs: None,
         label: format!("{label} {}", channels(a.channels)),
@@ -115,7 +116,21 @@ pub fn options(t: &Track) -> Result<Vec<DecoderConfig>> {
         }
         Codec::Vorbis => vec![cfg("audio/vorbis", xiph_headers(&private)?, "Vorbis")],
         Codec::Mp3 => vec![cfg("audio/mpeg", vec![], "MP3")],
-        Codec::Pcm { .. } => vec![cfg("audio/raw", vec![], "PCM")],
+        &Codec::Pcm {
+            bits,
+            big_endian,
+            float,
+        } => {
+            let mut c = cfg("audio/raw", vec![], "PCM");
+            if bits != 16 || big_endian || float {
+                c.filters = vec![super::FilterKind::Pcm16 {
+                    bits,
+                    big_endian,
+                    float,
+                }];
+            }
+            vec![c]
+        }
         c => return Err(Error::unsupported(format!("audio codec {}", c.label()))),
     })
 }
