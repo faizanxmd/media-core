@@ -112,7 +112,7 @@ impl Platform for SimPlatform {
             written: Us::ZERO,
             played_before: Us::ZERO,
             playing_since: None,
-            first_pts: None,
+            writes: Vec::new(),
         }))
     }
 }
@@ -291,7 +291,8 @@ struct SimAudioOut {
     written: Us,
     played_before: Us,
     playing_since: Option<i64>,
-    first_pts: Option<Us>,
+    /// (written before it, pts) of every write since the flush: what is heard when.
+    writes: Vec<(Us, Us)>,
 }
 
 impl SimAudioOut {
@@ -311,10 +312,8 @@ impl AudioOutput for SimAudioOut {
             std::thread::sleep(wait);
             return Ok(0);
         }
-        if self.first_pts.is_none() {
-            self.first_pts = Some(pts);
-        }
         let _ = self.format;
+        self.writes.push((self.written, pts));
         self.written += dur;
         Ok(data.len())
     }
@@ -331,7 +330,7 @@ impl AudioOutput for SimAudioOut {
     fn flush(&mut self) {
         self.written = Us::ZERO;
         self.played_before = Us::ZERO;
-        self.first_pts = None;
+        self.writes.clear();
         if self.playing_since.is_some() {
             self.playing_since = Some(mono_ns());
         }
@@ -345,8 +344,15 @@ impl AudioOutput for SimAudioOut {
             return None;
         }
         let played = self.played_now(now);
-        if let Some(p) = self.first_pts {
-            self.world.lock().unwrap().heard.push((now, p + played));
+        // The media time of the sample playing now, from the write it came in.
+        let i = self.writes.partition_point(|w| w.0 <= played);
+        if i > 0 {
+            let (before, pts) = self.writes[i - 1];
+            self.world
+                .lock()
+                .unwrap()
+                .heard
+                .push((now, pts + (played - before)));
         }
         Some((played, now))
     }

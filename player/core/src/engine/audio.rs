@@ -7,12 +7,15 @@ use crate::error::{Error, Result};
 use crate::media::{Kind, Packet};
 use crate::platform::{AudioFormat, AudioOutput};
 use crate::time::Us;
+use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
 /// Report ready once this much is written (or the input ended).
 const READY_AT: Us = Us::from_ms(120);
+/// A jump in the audio's timestamps bigger than this is a gap (or overlap) in the file.
+const GAP: Us = Us::from_ms(200);
 
 struct Chunk {
     data: Vec<u8>,
@@ -29,8 +32,13 @@ struct Lane {
     out_format: Option<AudioFormat>,
     gen: u64,
     keep_from: Option<Us>,
-    /// Media time of the first byte written since the last flush.
+    /// Media time of the first byte written since the last flush: the clock is the anchor
+    /// plus what the hardware has played.
     anchor: Option<Us>,
+    /// Where the next chunk's timestamp should be, if the audio is continuous.
+    next_pts: Option<Us>,
+    /// Gaps still on their way to the speakers: (played position they are heard at, size).
+    gaps: VecDeque<(Us, Us)>,
     chunk: Option<Chunk>,
     pending: Option<Packet>,
     running: bool,
@@ -39,6 +47,8 @@ struct Lane {
     input_ended: bool,
     end_sent: bool,
     written_since_flush: bool,
+    /// What the hardware last said it had played since the flush.
+    played: Us,
 }
 
 pub(super) fn run(core: Arc<Core>, path: AudioPath) {
@@ -50,6 +60,8 @@ pub(super) fn run(core: Arc<Core>, path: AudioPath) {
         gen: 0,
         keep_from: None,
         anchor: None,
+        next_pts: None,
+        gaps: VecDeque::new(),
         chunk: None,
         pending: None,
         running: false,
@@ -58,6 +70,7 @@ pub(super) fn run(core: Arc<Core>, path: AudioPath) {
         input_ended: false,
         end_sent: false,
         written_since_flush: false,
+        played: Us::ZERO,
     };
     while !lane.core.stopping() {
         if let Err(e) = lane.step() {
@@ -99,6 +112,8 @@ impl Lane {
         self.gen = gen;
         self.keep_from = None;
         self.anchor = None;
+        self.next_pts = None;
+        self.gaps.clear();
         self.chunk = None;
         self.pending = None;
         self.running = false;
@@ -106,6 +121,7 @@ impl Lane {
         self.input_ended = false;
         self.end_sent = false;
         self.written_since_flush = false;
+        self.played = Us::ZERO;
         let label = match &self.path {
             AudioPath::Passthrough { label, .. } | AudioPath::Decode { label, .. } => label.clone(),
         };
@@ -122,6 +138,10 @@ impl Lane {
         let mut busy = false;
         if self.chunk.is_none() {
             busy |= self.next_chunk()?;
+            if let Some(c) = &self.chunk {
+                let (pts, dur) = (c.pts, c.dur);
+                self.note_gap(pts, dur);
+            }
         }
         busy |= self.write()?;
         self.sync_clock();
@@ -289,6 +309,21 @@ impl Lane {
         Ok(n > 0)
     }
 
+    /// The hardware plays what it is given back to back, so a hole in the file's audio would
+    /// leave the clock (anchor + played) behind the picture by the hole's size for good. A gap is
+    /// noted with the point it will be heard at (everything written so far), and the anchor
+    /// moves when the speakers get there.
+    fn note_gap(&mut self, pts: Us, dur: Us) {
+        if let (Some(want), Some(out)) = (self.next_pts, self.out.as_ref()) {
+            let gap = pts - want;
+            if self.anchor.is_some() && gap.0.abs() > GAP.0 {
+                let heard_at = self.played + out.buffered();
+                self.gaps.push_back((heard_at, gap));
+            }
+        }
+        self.next_pts = Some(pts + dur);
+    }
+
     /// Moves the clock to what the speakers are actually playing.
     fn sync_clock(&mut self) {
         if !self.running {
@@ -298,6 +333,16 @@ impl Lane {
             return;
         };
         if let Some((played, at)) = out.played() {
+            self.played = played;
+            let mut anchor = anchor;
+            while let Some(&(heard_at, gap)) = self.gaps.front() {
+                if played < heard_at {
+                    break;
+                }
+                anchor += gap;
+                self.gaps.pop_front();
+            }
+            self.anchor = Some(anchor);
             if played > Us::ZERO {
                 if let Some(fix) = self.core.clock.sync_audio(anchor + played, at) {
                     self.core.stats().audio_drift_ms = fix.0 as f32 / 1000.0;

@@ -327,3 +327,42 @@ fn switching_subtitles_is_instant() {
     });
     r.close();
 }
+
+const GAP: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/gap.mkv");
+
+/// How far apart picture and sound were for frames shown with pts in `from..to`: the worst
+/// difference between a frame's pts and the media time heard when it was on screen.
+fn worst_sync(w: &World, from: Us, to: Us) -> Option<Us> {
+    let heard = &w.heard;
+    let at = |ns: i64| -> Option<Us> {
+        let i = heard.partition_point(|h| h.0 <= ns);
+        let (a, b) = (*heard.get(i.checked_sub(1)?)?, *heard.get(i)?);
+        (b.0 - a.0 < 50_000_000).then(|| a.1 + Us((ns - a.0) / 1000))
+    };
+    w.shown
+        .iter()
+        .filter(|(pts, _)| (from..to).contains(pts))
+        .filter_map(|(pts, ns)| at(*ns).map(|h| Us((*pts - h).0.abs())))
+        .max()
+}
+
+#[test]
+fn a_hole_in_the_sound_keeps_sync() {
+    let mut r = start(
+        GAP,
+        Options {
+            start_at: Us::from_secs(2),
+            ..Default::default()
+        },
+    );
+    r.wait(10.0, "past the hole", |r| {
+        r.p().snapshot().position > Us::from_ms(7_500)
+    });
+    let w = r.world.lock().unwrap();
+    let before = worst_sync(&w, Us::from_ms(2_500), Us::from_ms(3_800)).unwrap();
+    let after = worst_sync(&w, Us::from_ms(5_800), Us::from_ms(7_500)).unwrap();
+    drop(w);
+    assert!(before < Us::from_ms(20), "before the hole: {before}");
+    assert!(after < Us::from_ms(20), "after the hole: {after}");
+    r.close();
+}
