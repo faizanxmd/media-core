@@ -27,8 +27,10 @@ impl Listener for Bridge {
         let Ok(mut env) = self.vm.attach_current_thread_permanently() else {
             return;
         };
-        let r = match &e {
-            Event::Cues(cues) => (|| {
+        // These threads stay attached for good, so a local reference made here would live as
+        // long as the player: every one is made inside a frame that frees them on the way out.
+        let r = env.with_local_frame(8, |env| match &e {
+            Event::Cues(cues) => {
                 let text = env.new_string(json::cues(cues))?;
                 let bitmaps: Vec<_> = cues
                     .iter()
@@ -48,7 +50,8 @@ impl Listener for Bridge {
                         // ARGB in u32 maps 1:1 onto Java ints.
                         let ints: &[i32] = bytemuck_u32_to_i32(&b.argb);
                         env.set_int_array_region(&px, 0, ints)?;
-                        env.set_object_array_element(&arr, i as i32, px)?;
+                        env.set_object_array_element(&arr, i as i32, &px)?;
+                        env.delete_local_ref(px)?;
                     }
                     arr
                 };
@@ -59,9 +62,9 @@ impl Listener for Bridge {
                     &[JValue::Object(&text), JValue::Object(&arr)],
                 )?;
                 Ok::<(), jni::errors::Error>(())
-            })(),
+            }
             other => match json::event(other) {
-                Some((kind, body)) => (|| {
+                Some((kind, body)) => {
                     ndk::log(ndk::LOG_INFO, &format!("event {kind} {body}"));
                     let s = env.new_string(body)?;
                     env.call_method(
@@ -71,10 +74,10 @@ impl Listener for Bridge {
                         &[JValue::Int(kind), JValue::Object(&s)],
                     )?;
                     Ok(())
-                })(),
+                }
                 None => Ok(()),
             },
-        };
+        });
         if r.is_err() || env.exception_check().unwrap_or(false) {
             let _ = env.exception_describe();
             let _ = env.exception_clear();

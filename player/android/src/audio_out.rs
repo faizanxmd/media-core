@@ -29,6 +29,19 @@ impl JavaAudioOut {
     /// Opens an AudioTrack for `f` through the Kotlin bridge.
     pub fn open(vm: Arc<JavaVM>, bridge: &GlobalRef, f: &AudioFormat) -> Result<JavaAudioOut> {
         let mut env = vm.attach_current_thread_permanently().map_err(jerr)?;
+        // The thread stays attached: free the local references made here on the way out.
+        env.with_local_frame(4, |env| {
+            Ok::<_, jni::errors::Error>(Self::open_in(env, vm.clone(), bridge, f))
+        })
+        .map_err(jerr)?
+    }
+
+    fn open_in(
+        env: &mut jni::JNIEnv,
+        vm: Arc<JavaVM>,
+        bridge: &GlobalRef,
+        f: &AudioFormat,
+    ) -> Result<JavaAudioOut> {
         let obj = env
             .call_method(
                 bridge.as_obj(),
