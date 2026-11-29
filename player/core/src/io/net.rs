@@ -16,6 +16,31 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
+/// How long a server that fails outright (busy, restarting, unreachable) is tried again
+/// before the error counts: long enough for the engine to restart under a viewer.
+const RETRY_FOR: Duration = Duration::from_secs(8);
+
+/// Backoff for one request that keeps failing.
+#[derive(Default)]
+struct Retry {
+    since: Option<Instant>,
+    n: u32,
+}
+
+impl Retry {
+    /// After a failed attempt: how long to wait before the next one, or None to give up.
+    fn after(&mut self, e: &Error) -> Option<Duration> {
+        if !e.is_transient() {
+            return None;
+        }
+        if self.since.get_or_insert_with(Instant::now).elapsed() >= RETRY_FOR {
+            return None;
+        }
+        self.n += 1;
+        Some(Duration::from_millis((100u64 << self.n.min(4)).min(1600)))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct HttpOptions {
     /// Sent with every request (the device key: `Authorization: Bearer …`).
@@ -89,7 +114,10 @@ impl HttpSource {
         let mut url = Url::parse(url)?;
         // The first response tells the size and proves ranges work; the pump keeps reading it.
         // Redirects are followed here, once: every later request goes straight to the end.
+        // A busy, restarting or briefly unreachable server is tried again for a while; a
+        // refusal (404, 403) fails at once.
         let mut hops = 0;
+        let mut retry = Retry::default();
         let first = loop {
             let r = Request {
                 url: &url,
@@ -99,7 +127,17 @@ impl HttpSource {
                 connect_timeout: opts.connect_timeout,
                 read_timeout: opts.read_timeout,
             }
-            .exchange()?;
+            .exchange();
+            let r = match r {
+                Ok(r) => r,
+                Err(e) => match retry.after(&e) {
+                    Some(wait) => {
+                        thread::sleep(wait);
+                        continue;
+                    }
+                    None => return Err(e),
+                },
+            };
             match r {
                 Reply::Body(b) => break b,
                 Reply::Moved(to) if hops < 5 => {
@@ -302,7 +340,7 @@ impl Inner {
         let to = (from + self.block()).min(self.len) - 1;
         let mut v = vec![0u8; (to - from + 1) as usize];
         let mut got = 0usize;
-        let mut tries = 0;
+        let mut retry = Retry::default();
         while got < v.len() {
             let res = Request {
                 url: &self.url,
@@ -319,7 +357,7 @@ impl Inner {
                     got += n;
                     self.lock().stats.bytes_in += n as u64;
                     if n > 0 {
-                        tries = 0;
+                        retry = Retry::default();
                     }
                     match r {
                         Err(e) => Some(e),
@@ -332,11 +370,10 @@ impl Inner {
             match failed {
                 None => {}
                 Some(_) if got == v.len() => {}
-                Some(e) if e.is_transient() && tries < 3 => {
-                    tries += 1;
-                    thread::sleep(Duration::from_millis(150 * tries));
-                }
-                Some(e) => return Err(e),
+                Some(e) => match retry.after(&e) {
+                    Some(wait) => thread::sleep(wait),
+                    None => return Err(e),
+                },
             }
             if self.lock().cancelled {
                 return Err(Error::Cancelled);
