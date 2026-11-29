@@ -178,16 +178,23 @@ fn open(core: &Arc<Core>, uri: &str) -> Result<Ctl> {
 
     let loader = Arc::new(LoaderControl::default());
     let (mut lanes, mut others) = (Vec::new(), Vec::new());
-    let spawn = |name: &str, f: Box<dyn FnOnce() + Send>| {
+    // A panic in a thread becomes an error report; otherwise the player would hang silently.
+    let spawn = |name: &str, report: fn(Error) -> Msg, f: Box<dyn FnOnce() + Send>| {
+        let c = core.clone();
         std::thread::Builder::new()
             .name(name.into())
-            .spawn(f)
+            .spawn(move || {
+                if let Err(p) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+                    c.send(report(Error::from_panic(p.as_ref())));
+                }
+            })
             .map_err(Error::Io)
     };
     {
         let (c, l) = (core.clone(), loader.clone());
         others.push(spawn(
             "cp-loader",
+            Msg::LoaderCrashed,
             Box::new(move || loader::run(c, demux, l, roles)),
         )?);
     }
@@ -199,16 +206,34 @@ fn open(core: &Arc<Core>, uri: &str) -> Result<Ctl> {
         let c = core.clone();
         lanes.push(spawn(
             "cp-video",
+            |error| Msg::LaneError {
+                kind: Kind::Video,
+                error,
+            },
             Box::new(move || video::run(c, v, aspect)),
         )?);
     }
     if let Some(a) = audio_path {
         let c = core.clone();
-        lanes.push(spawn("cp-audio", Box::new(move || audio::run(c, a)))?);
+        lanes.push(spawn(
+            "cp-audio",
+            |error| Msg::LaneError {
+                kind: Kind::Audio,
+                error,
+            },
+            Box::new(move || audio::run(c, a)),
+        )?);
     }
     {
         let (c, i) = (core.clone(), info.clone());
-        others.push(spawn("cp-subs", Box::new(move || subs::run(c, i)))?);
+        others.push(spawn(
+            "cp-subs",
+            |error| Msg::LaneError {
+                kind: Kind::Subtitle,
+                error,
+            },
+            Box::new(move || subs::run(c, i)),
+        )?);
     }
     Ok(Ctl {
         core: core.clone(),
@@ -317,8 +342,14 @@ impl Ctl {
                     self.audio_broken = true;
                     self.audio_ready = true;
                 }
+                // Subtitles failing never stops the picture.
+                Kind::Subtitle => self.core.emit(Event::Error {
+                    kind: error.kind(),
+                    message: format!("subtitles: {error}"),
+                }),
                 _ => self.fail(error),
             },
+            Msg::LoaderCrashed(error) => self.fail(error),
             _ => {} // a report from an older generation
         }
     }

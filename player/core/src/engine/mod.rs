@@ -225,7 +225,12 @@ impl Player {
         let uri = uri.to_string();
         let control = std::thread::Builder::new()
             .name("cp-control".into())
-            .spawn(move || control::run(c, rx, uri))
+            .spawn(move || {
+                let run = std::panic::AssertUnwindSafe(|| control::run(c.clone(), rx, uri));
+                if let Err(p) = std::panic::catch_unwind(run) {
+                    c.crashed(crate::Error::from_panic(p.as_ref()));
+                }
+            })
             .expect("spawn control thread");
         Player {
             core,

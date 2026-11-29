@@ -50,6 +50,8 @@ pub(super) enum Msg {
         kind: Kind,
         error: Error,
     },
+    /// The loader thread panicked.
+    LoaderCrashed(Error),
 }
 
 /// How the current audio track reaches the speakers.
@@ -281,6 +283,20 @@ impl Core {
     pub fn cues_now(&self) -> Vec<Cue> {
         let t = self.clock.now(self.now_ns());
         lock(&self.cues).at(t)
+    }
+
+    /// The control thread panicked: stop everything and tell the app.
+    pub fn crashed(&self, e: Error) {
+        self.stop.store(true, Ordering::Release);
+        self.video.wake();
+        self.audio.wake();
+        self.subs.wake();
+        *lock(&self.phase) = Some(Phase::Failed);
+        self.emit(Event::Phase(Phase::Failed));
+        self.emit(Event::Error {
+            kind: e.kind(),
+            message: e.to_string(),
+        });
     }
 
     pub fn shutdown(&self) {

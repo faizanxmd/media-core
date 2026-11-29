@@ -19,6 +19,8 @@ pub enum Error {
     Cancelled,
     /// The end of the stream.
     Eof,
+    /// A mistake in the player itself (a thread panicked). Never the file's fault.
+    Bug(String),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -47,6 +49,7 @@ impl Error {
             Error::Platform(_) => "platform",
             Error::Cancelled => "cancelled",
             Error::Eof => "eof",
+            Error::Bug(_) => "bug",
         }
     }
 }
@@ -61,11 +64,24 @@ impl fmt::Display for Error {
             Error::Platform(m) => write!(f, "device: {m}"),
             Error::Cancelled => f.write_str("cancelled"),
             Error::Eof => f.write_str("end of stream"),
+            Error::Bug(m) => write!(f, "player bug: {m}"),
         }
     }
 }
 
 impl std::error::Error for Error {}
+
+impl Error {
+    /// The message of a caught panic.
+    pub fn from_panic(p: &(dyn std::any::Any + Send)) -> Error {
+        let m = p
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| p.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "panic".into());
+        Error::Bug(m)
+    }
+}
 
 impl From<std::io::Error> for Error {
     fn from(e: std::io::Error) -> Error {
