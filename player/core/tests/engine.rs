@@ -1,110 +1,13 @@
 //! The whole engine on simulated hardware, against a tiny generated clip
 //! (20 s, 96x64 H.264 with B-frames, 2 s GOPs, AC-3 stereo; `tests/data`).
 
-use coreplayer::engine::{Event, Options, Phase, Player, SeekMode};
-use coreplayer::sim::{SimConfig, SimPlatform, World};
+mod common;
+
+use common::*;
+use coreplayer::engine::{Event, Options, Phase, SeekMode};
+use coreplayer::sim::SimConfig;
 use coreplayer::Us;
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-
-const MKV: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/clip.mkv");
-const MP4: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/clip.mp4");
-
-struct Run {
-    player: Option<Player>,
-    events: Arc<Mutex<Vec<Event>>>,
-    world: Arc<Mutex<World>>,
-}
-
-fn start(uri: &str, opts: Options) -> Run {
-    start_on(uri, opts, SimConfig::default())
-}
-
-fn start_on(uri: &str, opts: Options, cfg: SimConfig) -> Run {
-    let platform = Arc::new(SimPlatform::new(cfg));
-    let world = platform.world.clone();
-    let events = Arc::new(Mutex::new(Vec::new()));
-    let e = events.clone();
-    let player = Player::open(
-        uri,
-        platform,
-        Arc::new(move |ev: Event| e.lock().unwrap().push(ev)),
-        opts,
-    );
-    Run {
-        player: Some(player),
-        events,
-        world,
-    }
-}
-
-impl Run {
-    fn p(&self) -> &Player {
-        self.player.as_ref().unwrap()
-    }
-
-    /// Waits until `f` holds, failing the test with `what` after `secs`.
-    fn wait(&self, secs: f64, what: &str, f: impl Fn(&Run) -> bool) {
-        let end = Instant::now() + Duration::from_secs_f64(secs);
-        while !f(self) {
-            assert!(
-                Instant::now() < end,
-                "timed out waiting for {what}; snapshot {:?}; events {:?}",
-                self.p().snapshot(),
-                self.phases()
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
-
-    fn phase(&self) -> Option<Phase> {
-        self.p().snapshot().phase
-    }
-
-    fn phases(&self) -> Vec<Phase> {
-        self.events
-            .lock()
-            .unwrap()
-            .iter()
-            .filter_map(|e| match e {
-                Event::Phase(p) => Some(*p),
-                _ => None,
-            })
-            .collect()
-    }
-
-    fn errors(&self) -> Vec<String> {
-        let mut out: Vec<String> = self
-            .events
-            .lock()
-            .unwrap()
-            .iter()
-            .filter_map(|e| match e {
-                Event::Error { kind, message } => Some(format!("{kind}: {message}")),
-                _ => None,
-            })
-            .collect();
-        out.extend(self.world.lock().unwrap().errors.iter().cloned());
-        out
-    }
-
-    fn shown_from(&self, t: Us) -> usize {
-        self.world
-            .lock()
-            .unwrap()
-            .shown
-            .iter()
-            .filter(|(pts, _)| *pts >= t)
-            .count()
-    }
-
-    /// Closes the player and returns how long that took.
-    fn close(&mut self) -> Duration {
-        let t = Instant::now();
-        drop(self.player.take());
-        t.elapsed()
-    }
-}
 
 fn plays(uri: &str) {
     let mut r = start(uri, Options::default());
@@ -327,26 +230,6 @@ fn switching_subtitles_is_instant() {
         last_cues(r).as_deref() == Some("")
     });
     r.close();
-}
-
-const GAP: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/gap.mkv");
-/// 18 s of picture with one keyframe every 12.5 s, and 20 s of sound.
-const LONG_GOP: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/longgop.mkv");
-
-/// How far apart picture and sound were for frames shown with pts in `from..to`: the worst
-/// difference between a frame's pts and the media time heard when it was on screen.
-fn worst_sync(w: &World, from: Us, to: Us) -> Option<Us> {
-    let heard = &w.heard;
-    let at = |ns: i64| -> Option<Us> {
-        let i = heard.partition_point(|h| h.0 <= ns);
-        let (a, b) = (*heard.get(i.checked_sub(1)?)?, *heard.get(i)?);
-        (b.0 - a.0 < 50_000_000).then(|| a.1 + Us((ns - a.0) / 1000))
-    };
-    w.shown
-        .iter()
-        .filter(|(pts, _)| (from..to).contains(pts))
-        .filter_map(|(pts, ns)| at(*ns).map(|h| Us((*pts - h).0.abs())))
-        .max()
 }
 
 #[test]

@@ -2,6 +2,9 @@
 //! Each test clip is damaged in hundreds of seeded ways (flipped bytes, zeroed runs,
 //! truncation), then opened, read to the end, and seeked around.
 
+mod common;
+
+use common::Rng;
 use coreplayer::io::{ByteSource, Source};
 use coreplayer::media::{Codec, Kind, Packet, Track};
 use coreplayer::{codec, container, subtitle, Error, Result, Us};
@@ -21,20 +24,6 @@ impl ByteSource for Mem {
         let n = rest.len().min(buf.len());
         buf[..n].copy_from_slice(&rest[..n]);
         Ok(n)
-    }
-}
-
-/// xorshift: the same damage on every run.
-struct Rng(u64);
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0
-    }
-    fn below(&mut self, n: usize) -> usize {
-        (self.next() % n.max(1) as u64) as usize
     }
 }
 
