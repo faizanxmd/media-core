@@ -5,7 +5,11 @@
 #      the Android crate's too: its decoders run over a strict fake MediaCodec
 #   3. the Android library built for both ABIs, its imports checked against Android 8 (API 26),
 #      the oldest the apps install on: a newer NDK call would crash there at load time.
-#   scripts/test-player.sh [--quick]   (--quick: 64-bit tests only)
+#   The tests include the torture runs (tests/torture.rs): a server failing at random, files
+#   past 4 GiB, storms of commands on badly behaved hardware.
+#   scripts/test-player.sh [--quick]   64-bit tests only
+#   scripts/test-player.sh --soak N    the torture runs only, N times over with fresh seeds
+#   scripts/test-player.sh --score     the scorecard only (timings against budgets; idle machine)
 # Needs: rustup targets i686-unknown-linux-gnu, armv7-linux-androideabi, aarch64-linux-android;
 # gcc-multilib (32-bit linking); an Android NDK (found as player/android/build.sh finds it).
 set -euo pipefail
@@ -15,9 +19,19 @@ export PATH="$HOME/.cargo/bin:$PATH"
 cargo=(nice -n 19 cargo)
 jobs=(-j2)
 quick=0
-[ "${1:-}" = --quick ] && quick=1
-fail=0
 step() { printf '\n== %s\n' "$*"; }
+case "${1:-}" in
+  --quick) quick=1 ;;
+  --soak)
+    step "torture, ${2:?--soak needs a count} rounds"
+    CORE_TORTURE_ROUNDS="$2" "${cargo[@]}" test "${jobs[@]}" -p coreplayer --release --test torture
+    exit ;;
+  --score)
+    step "scorecard"
+    "${cargo[@]}" test "${jobs[@]}" -p coreplayer --release --test scorecard -- --ignored --nocapture
+    exit ;;
+esac
+fail=0
 bad() { echo "FAIL: $*" >&2; fail=1; }
 
 step "format"
