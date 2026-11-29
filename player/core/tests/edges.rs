@@ -299,6 +299,35 @@ fn closing_after_the_app_panicked_is_quick() {
     );
 }
 
+// ---- Opening ----
+
+#[test]
+fn the_position_while_opening_is_where_it_starts() {
+    let s = serve(Arc::new(std::fs::read(MKV).unwrap()), Mood::Late(400));
+    let mut r = start(
+        &s.url,
+        Options {
+            start_at: Us::from_secs(10),
+            ..Default::default()
+        },
+    );
+    let end = Instant::now() + Duration::from_secs(10);
+    let mut seen = Vec::new();
+    while r.phase() != Some(Phase::Ready) {
+        assert!(Instant::now() < end, "not ready: {:?}", r.phases());
+        let p = r.p().snapshot().position;
+        if seen.last() != Some(&p) {
+            seen.push(p);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        seen.iter().all(|p| *p == Us::from_secs(10)),
+        "while opening: {seen:?}"
+    );
+    r.close();
+}
+
 // ---- Switching sound ----
 
 #[test]

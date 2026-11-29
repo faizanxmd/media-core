@@ -97,6 +97,13 @@ pub(super) fn run(core: Arc<Core>, rx: Receiver<Msg>, uri: String) {
     ctl.seek_at = opened_at;
     let start = core.opts.start_at;
     ctl.seek(start, SeekMode::Exact);
+    {
+        // The clock stands at the start now: it tells the position from here.
+        let mut asked = lock(&core.asked);
+        if *asked == Some(start) {
+            *asked = None;
+        }
+    }
     loop {
         match rx.recv_timeout(Duration::from_millis(15)) {
             Ok(Msg::Stop) | Err(RecvTimeoutError::Disconnected) => break,

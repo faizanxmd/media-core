@@ -252,6 +252,8 @@ impl Player {
     ) -> Player {
         let (tx, rx) = mpsc::channel();
         let core = Arc::new(Core::new(platform, listener, opts, tx));
+        // Until the file is open and the clock set, the position is where it will start.
+        *lock(&core.asked) = Some(core.opts.start_at);
         let c = core.clone();
         let uri = uri.to_string();
         let control = std::thread::Builder::new()
