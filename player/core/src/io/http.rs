@@ -108,17 +108,18 @@ impl Response {
         Ok(n)
     }
 
-    /// Fills `buf` completely unless the body ends first; returns how much was read.
-    pub fn read_full(&mut self, buf: &mut [u8]) -> Result<usize> {
+    /// Reads until `buf` is full, the body ends, or the connection fails. Returns how much
+    /// arrived either way (a dropped connection still delivered those bytes), and the failure.
+    pub fn read_into(&mut self, buf: &mut [u8]) -> (usize, Result<()>) {
         let mut got = 0;
         while got < buf.len() {
-            let n = self.read(&mut buf[got..])?;
-            if n == 0 {
-                break;
+            match self.read(&mut buf[got..]) {
+                Ok(0) => break,
+                Ok(n) => got += n,
+                Err(e) => return (got, Err(e)),
             }
-            got += n;
         }
-        Ok(got)
+        (got, Ok(()))
     }
 
     pub fn remaining(&self) -> u64 {

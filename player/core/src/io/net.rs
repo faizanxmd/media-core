@@ -67,6 +67,9 @@ struct State {
     pump_from: u64,
     /// Socket of the response being pumped, to abort it on redirect or cancel.
     pump_sock: Option<TcpStream>,
+    /// The start of the block the pump was filling when its connection dropped, and the bytes
+    /// it had: the next connection resumes mid-block instead of fetching them again.
+    partial: Option<(u64, Vec<u8>)>,
     /// The furthest point the reader has asked for.
     read_pos: u64,
     /// Last block fetched directly; a read of the next one means a new sequential run.
@@ -101,6 +104,7 @@ impl HttpSource {
                 gen: 0,
                 pump_from: 0,
                 pump_sock: first.aborter().ok(),
+                partial: None,
                 read_pos: 0,
                 last_direct: None,
                 cancelled: false,
@@ -172,13 +176,20 @@ impl Inner {
         self.wake.notify_all();
     }
 
+    /// Will the pump bring `offset` soon, where it is? Its current block (perhaps half
+    /// filled) and up to `near` bytes past it; never a block it has already passed (that may
+    /// have been dropped from the cache) nor anything once it has reached the end.
+    fn pump_reaches(&self, s: &State, offset: u64, near: u64) -> bool {
+        let bs = self.block();
+        s.pump_at < self.len && offset / bs >= s.pump_at / bs && offset < s.pump_at + near
+    }
+
     /// Points the pump at `offset`, unless it is already there or the bytes are cached.
     fn redirect(&self, s: &mut State, offset: u64) {
         let idx = offset / self.block();
         let pump_block = s.pump_at / self.block();
         let near = (self.opts.read_ahead as u64 / 4).max(self.block() * 4);
-        let pumping_here =
-            offset >= s.pump_at.saturating_sub(self.block()) && offset < s.pump_at + near;
+        let pumping_here = self.pump_reaches(s, offset, near);
         s.read_pos = offset;
         if s.cache.has(idx) && (s.cache.has(idx + 1) || idx + 1 >= pump_block) || pumping_here {
             self.wake.notify_all();
@@ -214,8 +225,7 @@ impl Inner {
             }
             let idx = offset / self.block();
             let near = (self.opts.read_ahead as u64 / 2).max(self.block() * 8);
-            let pump_will_get_it =
-                offset >= s.pump_at.saturating_sub(self.block()) && offset < s.pump_at + near;
+            let pump_will_get_it = self.pump_reaches(&s, offset, near);
             if pump_will_get_it {
                 if offset > s.read_pos {
                     s.read_pos = offset;
@@ -255,41 +265,54 @@ impl Inner {
         }
     }
 
+    /// Fetches one block by itself. A connection that drops part-way is resumed from the byte it
+    /// stopped at; only attempts that bring nothing count towards giving up.
     fn fetch_block(&self, idx: u64) -> Result<Arc<[u8]>> {
         let from = idx * self.block();
         let to = (from + self.block()).min(self.len) - 1;
+        let mut v = vec![0u8; (to - from + 1) as usize];
+        let mut got = 0usize;
         let mut tries = 0;
-        loop {
+        while got < v.len() {
             let res = Request {
                 url: &self.url,
                 headers: &self.opts.headers,
-                from,
+                from: from + got as u64,
                 to: Some(to),
                 connect_timeout: self.opts.connect_timeout,
                 read_timeout: self.opts.read_timeout,
             }
             .send()
-            .and_then(|mut r| {
-                let mut v = vec![0u8; (to - from + 1) as usize];
-                let n = r.read_full(&mut v)?;
-                if n != v.len() {
-                    return Err(Error::Http("short range response".into()));
+            .map(|mut r| r.read_into(&mut v[got..]));
+            let failed = match res {
+                Ok((n, r)) => {
+                    got += n;
+                    self.lock().stats.bytes_in += n as u64;
+                    if n > 0 {
+                        tries = 0;
+                    }
+                    match r {
+                        Err(e) => Some(e),
+                        Ok(()) if got < v.len() => Some(Error::Http("short range response".into())),
+                        Ok(()) => None,
+                    }
                 }
-                Ok(v)
-            });
-            match res {
-                Ok(v) => {
-                    let mut s = self.lock();
-                    s.stats.bytes_in += v.len() as u64;
-                    return Ok(Arc::from(v));
-                }
-                Err(e) if e.is_transient() && tries < 3 => {
+                Err(e) => Some(e),
+            };
+            match failed {
+                None => {}
+                Some(_) if got == v.len() => {}
+                Some(e) if e.is_transient() && tries < 3 => {
                     tries += 1;
                     thread::sleep(Duration::from_millis(150 * tries));
                 }
-                Err(e) => return Err(e),
+                Some(e) => return Err(e),
+            }
+            if self.lock().cancelled {
+                return Err(Error::Cancelled);
             }
         }
+        Ok(Arc::from(v))
     }
 
     /// The pump thread: keeps one response flowing into the cache.
@@ -308,6 +331,7 @@ impl Inner {
                         // Redirected: start over at the new place, no backoff.
                         seen = s.gen;
                         s.pump_at = s.pump_from;
+                        s.partial = None;
                         first = None;
                         failures = 0;
                     }
@@ -346,6 +370,11 @@ impl Inner {
             match result {
                 Ok(()) => failures = 0,
                 Err(e) => {
+                    // A connection that delivered before dropping is a blip, not a dead server:
+                    // back off only while nothing gets through.
+                    if s.pump_at > from {
+                        failures = 0;
+                    }
                     failures += 1;
                     s.stats.reconnects += 1;
                     s.error = Some(e.to_string());
@@ -375,22 +404,35 @@ impl Inner {
             if r.remaining() == 0 {
                 return Ok(());
             }
-            // Fill up to the next block boundary.
-            let end = ((at / bs + 1) * bs).min(r.start + r.length);
-            let mut v = vec![0u8; (end - at) as usize];
-            let n = r.read_full(&mut v)?;
-            v.truncate(n);
+            let first = at / bs * bs;
+            let end = (first + bs).min(self.len);
+            // The block's bytes already in hand, when resuming after a drop.
+            let partial = self.lock().partial.take();
+            let mut v = match partial {
+                Some((f, p)) if f == first && f + p.len() as u64 == at => p,
+                _ if at == first => Vec::new(),
+                // Mid-block with nothing in hand (never expected): restart at the block.
+                _ => {
+                    self.lock().pump_at = first;
+                    return Err(Error::Http("pump lost its place".into()));
+                }
+            };
+            let have = v.len();
+            v.resize((end - first) as usize, 0);
+            let (n, res) = r.read_into(&mut v[have..]);
             let mut s = self.lock();
             if s.gen != gen || s.cancelled {
                 return Ok(());
             }
-            let idx = at / bs;
-            if at.is_multiple_of(bs) {
+            if have + n == v.len() {
                 let keep = s.read_pos / bs;
-                s.cache.put(idx, Arc::from(v), keep);
+                s.cache.put(first / bs, Arc::from(v), keep);
+                s.pump_at = end;
+            } else {
+                v.truncate(have + n);
+                s.pump_at = first + v.len() as u64;
+                s.partial = Some((first, v));
             }
-            // (A response that starts mid-block only happens on the first request at 0, which is aligned.)
-            s.pump_at = at + n as u64;
             s.stats.bytes_in += n as u64;
             s.rate_bytes += n as u64;
             let dt = s.rate_at.elapsed();
@@ -403,6 +445,10 @@ impl Inner {
                 };
                 s.rate_at = Instant::now();
                 s.rate_bytes = 0;
+            }
+            if res.is_err() {
+                self.data.notify_all();
+                return res;
             }
             self.data.notify_all();
             // Far enough ahead: hold the connection open, idle, until the reader catches up.
