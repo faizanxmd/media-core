@@ -1,9 +1,7 @@
 //! The engine's decoder traits on top of MediaCodec.
 
 use crate::mediacodec::{Codec, Output};
-use crate::ndk::{
-    ANativeWindow, BUFFER_FLAG_CODEC_CONFIG, BUFFER_FLAG_END_OF_STREAM, BUFFER_FLAG_KEY_FRAME,
-};
+use crate::ndk::{ANativeWindow, BUFFER_FLAG_CODEC_CONFIG, BUFFER_FLAG_END_OF_STREAM};
 use coreplayer::codec::DecoderConfig;
 use coreplayer::platform::{AudioDecoder, AudioFormat, Pcm, VideoDecoder, VideoOut};
 use coreplayer::{Result, Us};
@@ -63,7 +61,15 @@ pub struct Video {
     setup: Setup,
     /// A frame came out since start or the last flush (logged once each time, for debugging).
     out: bool,
+    /// Until this time after start, samples wait. MediaTek's TV decoders set up their display
+    /// path for a moment after start() returns and silently drop what arrives meanwhile (seen
+    /// on a TCL TV: ExoPlayer's first sample comes ~100 ms after start and plays; ours came at
+    /// once and the decoder never initialised).
+    warm_until: Option<std::time::Instant>,
 }
+
+/// How long a fresh video decoder is left alone before the first sample.
+const WARM_UP: Duration = Duration::from_millis(150);
 
 impl Video {
     pub fn open(name: &str, cfg: &DecoderConfig, window: *mut ANativeWindow) -> Result<Video> {
@@ -71,6 +77,7 @@ impl Video {
             codec: Codec::open(name, cfg, window)?,
             setup: Setup::new(cfg),
             out: false,
+            warm_until: Some(std::time::Instant::now() + WARM_UP),
         })
     }
 }
@@ -80,14 +87,25 @@ impl VideoDecoder for Video {
         self.codec.name.clone()
     }
     fn queue(&mut self, data: &[u8], pts: Us, key: bool) -> Result<bool> {
+        if let Some(t) = self.warm_until {
+            if std::time::Instant::now() < t {
+                return Ok(false);
+            }
+            self.warm_until = None;
+        }
         if !self.setup.repay(&mut self.codec)? {
             return Ok(false);
         }
-        let ok = self.codec.queue(
-            data,
-            pts.0 + PTS_BASE,
-            if key { BUFFER_FLAG_KEY_FRAME } else { 0 },
-        )?;
+        // No key-frame flag: ExoPlayer never sets one on input, and vendor decoders are only
+        // tested with what ExoPlayer does.
+        let ok = self.codec.queue(data, pts.0 + PTS_BASE, 0)?;
+        if ok && !self.setup.fed {
+            let msg = format!(
+                "video: first sample {} bytes, key {key}, at {pts}",
+                data.len()
+            );
+            crate::ndk::log(crate::ndk::LOG_INFO, &msg);
+        }
         self.setup.fed |= ok;
         Ok(ok)
     }

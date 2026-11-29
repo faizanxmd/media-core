@@ -36,6 +36,7 @@ pub struct AMediaCodecBufferInfo {
 }
 
 pub const BUFFER_FLAG_END_OF_STREAM: u32 = 4;
+#[allow(dead_code)]
 pub const BUFFER_FLAG_KEY_FRAME: u32 = 1;
 pub const BUFFER_FLAG_CODEC_CONFIG: u32 = 2;
 pub const INFO_TRY_AGAIN_LATER: isize = -1;
