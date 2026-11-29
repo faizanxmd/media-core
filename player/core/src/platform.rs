@@ -124,6 +124,7 @@ extern "C" {
 }
 
 /// CLOCK_MONOTONIC in nanoseconds: the same clock as System.nanoTime and MediaCodec.
+#[allow(clippy::unnecessary_cast)] // c_long is 32-bit on armv7
 pub fn mono_ns() -> i64 {
     let mut ts = Timespec { sec: 0, nsec: 0 };
     // SAFETY: clock_gettime writes one timespec into a valid pointer; CLOCK_MONOTONIC = 1.

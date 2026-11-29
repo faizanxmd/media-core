@@ -327,7 +327,7 @@ fn build(t: Raw, id: TrackId) -> Option<(Track, Extra)> {
         strip: t.strip,
         zlib: t.zlib,
         default_duration: (t.default_duration_ns > 0)
-            .then(|| Us((t.default_duration_ns / 1000) as i64)),
+            .then_some(Us((t.default_duration_ns / 1000) as i64)),
         encrypted: t.encrypted,
     };
     Some((track, extra))

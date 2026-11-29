@@ -60,7 +60,7 @@ impl RefCheck {
                     let kind = (h >> 1) & 0x3F;
                     if kind <= 31 {
                         // VCL: even types below 16 are sub-layer non-reference pictures.
-                        return kind < 16 && kind % 2 == 0;
+                        return kind < 16 && kind.is_multiple_of(2);
                     }
                 }
             }

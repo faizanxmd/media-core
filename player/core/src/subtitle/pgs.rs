@@ -116,7 +116,7 @@ impl Pgs {
             return;
         }
         let pal = self.palettes.entry(s[0]).or_insert([0u32; 256]);
-        for e in s[2..].chunks_exact(5) {
+        for e in s[2..].as_chunks::<5>().0 {
             pal[e[0] as usize] = ycbcra_to_argb(e[1], e[2], e[3], e[4]);
         }
     }

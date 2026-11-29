@@ -107,7 +107,7 @@ mod tests {
             c.put(i, Arc::from(vec![i as u8; 4]), 0);
         }
         let mut b = [0u8; 2];
-        assert_eq!(c.read(1 * 4 + 2, &mut b), 2);
+        assert_eq!(c.read(4 + 2, &mut b), 2);
         c.put(4, Arc::from(vec![4u8; 4]), 0); // over capacity: block 2 is oldest unpinned
         assert!(c.has(0) && c.has(1) && !c.has(2) && c.has(3) && c.has(4));
         assert_eq!(c.used(), 16);

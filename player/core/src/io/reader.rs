@@ -39,6 +39,8 @@ impl Reader {
     pub fn pos(&self) -> u64 {
         self.pos
     }
+    /// The source's size, when known (a size, not a container: there is no `is_empty`).
+    #[allow(clippy::len_without_is_empty)]
     pub fn len(&self) -> Option<u64> {
         self.src.len()
     }

@@ -248,7 +248,7 @@ fn lace_sizes(raw: &[u8], lacing: u8) -> Result<Laces> {
         }
         2 => {
             let total = raw.len() - 1;
-            if total % count != 0 {
+            if !total.is_multiple_of(count) {
                 return Err(bad());
             }
             sizes = vec![total / count; count - 1];

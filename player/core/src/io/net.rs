@@ -381,7 +381,7 @@ impl Inner {
                 return Ok(());
             }
             let idx = at / bs;
-            if at % bs == 0 {
+            if at.is_multiple_of(bs) {
                 let keep = s.read_pos / bs;
                 s.cache.put(idx, Arc::from(v), keep);
             }

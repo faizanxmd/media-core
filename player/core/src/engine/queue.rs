@@ -175,7 +175,7 @@ impl Queue {
         if q.gen != from_gen {
             return false;
         }
-        let Some(i) = q.items.iter().position(|p| start(p)) else {
+        let Some(i) = q.items.iter().position(&mut start) else {
             return false;
         };
         // Recount bytes on both sides of the new read point.

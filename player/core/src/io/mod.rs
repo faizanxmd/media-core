@@ -22,6 +22,7 @@ pub use reader::Reader;
 use crate::error::Result;
 use std::sync::Arc;
 
+#[allow(clippy::len_without_is_empty)] // `len` is the file's size, when known
 pub trait ByteSource: Send + Sync {
     /// Total size, when known.
     fn len(&self) -> Option<u64>;
