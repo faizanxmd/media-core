@@ -24,8 +24,10 @@ use std::time::{Duration, Instant};
 const AUDIO_START_GRACE: Duration = Duration::from_millis(800);
 /// Below this much loaded ahead while playing, stop and rebuffer.
 const UNDERRUN: Us = Us::from_ms(150);
-/// Give up on a network problem after this many quiet retries.
-const MAX_RETRIES: u32 = 6;
+/// With the network failing and nothing left to play, give up after this long.
+const GIVE_UP: Duration = Duration::from_secs(20);
+/// With the file gone, a seek that can't be served from what is loaded fails after this.
+const DEAD_WAIT: Duration = Duration::from_secs(1);
 
 struct Ctl {
     core: Arc<Core>,
@@ -65,8 +67,14 @@ struct Ctl {
     first_frame_done: bool,
     /// When the video decoder froze, lately.
     stalls: VecDeque<Instant>,
-    retries: u32,
-    retry_at: Option<Instant>,
+    /// The network is failing under the loader (it keeps trying): the first error.
+    trouble: Option<Error>,
+    /// The app was told of network trouble.
+    trouble_shown: bool,
+    /// The loader can't go on (the file is gone): what is loaded plays out, then this.
+    loader_dead: Option<Error>,
+    /// When the current wait for data began (entering Buffering).
+    dry_since: Instant,
 }
 
 /// Restarts of a frozen video decoder in `STALL_WINDOW` before giving up on it.
@@ -307,8 +315,10 @@ fn open(core: &Arc<Core>, uri: &str) -> Result<Ctl> {
         seek_at: Instant::now(),
         first_frame_done: false,
         stalls: VecDeque::new(),
-        retries: 0,
-        retry_at: None,
+        trouble: None,
+        trouble_shown: false,
+        loader_dead: None,
+        dry_since: Instant::now(),
     })
 }
 
@@ -399,7 +409,23 @@ impl Ctl {
                     .log(&format!("{kind:?} decoder replaced: restarting here"));
                 self.restart();
             }
-            Msg::LoaderError { gen, error } if gen >= self.stream => self.loader_failed(error),
+            Msg::LoaderError { gen, error } if gen >= self.stream => {
+                self.core
+                    .log(&format!("loader stopped ({error}): playing what is loaded"));
+                self.loader_dead = Some(error);
+            }
+            Msg::LoaderTrouble { gen, error } if gen >= self.stream => {
+                self.core.log(&format!(
+                    "network trouble ({error}): playing what is loaded"
+                ));
+                self.trouble.get_or_insert(error);
+            }
+            Msg::LoaderOk { gen } if gen >= self.stream => {
+                self.trouble = None;
+                if std::mem::take(&mut self.trouble_shown) {
+                    self.core.emit(Event::Network { trouble: false });
+                }
+            }
             Msg::LaneError { kind, gen, error } if gen == self.gen => match kind {
                 Kind::Audio
                     if self.core.audio_passthrough.load(Ordering::Acquire)
@@ -546,10 +572,7 @@ impl Ctl {
     /// A seek served from what is already loaded or kept: no file read, no network.
     /// False when the target is outside the queues (then `seek` goes to the file).
     fn seek_in_buffer(&mut self, to: Us, mode: SeekMode) -> bool {
-        if !matches!(self.phase, Phase::Ready | Phase::Buffering)
-            || self.retry_at.is_some()
-            || !self.has_video()
-        {
+        if !matches!(self.phase, Phase::Ready | Phase::Buffering) || !self.has_video() {
             return false;
         }
         let to = self.clamp(to);
@@ -649,6 +672,8 @@ impl Ctl {
             src.interrupt();
         }
         self.loader.seek(gen, to);
+        // The loader tries the file again: it may be back.
+        self.loader_dead = None;
         self.target = to;
         self.mode = mode;
         self.rebuffering = false;
@@ -663,6 +688,9 @@ impl Ctl {
     }
 
     fn enter(&mut self, p: Phase) {
+        if p == Phase::Buffering {
+            self.dry_since = Instant::now();
+        }
         self.phase = p;
         set_phase(&self.core, p);
     }
@@ -695,14 +723,6 @@ impl Ctl {
         if self.phase == Phase::Failed {
             return;
         }
-        if let Some(at) = self.retry_at {
-            if Instant::now() >= at {
-                self.retry_at = None;
-                let pos = self.position();
-                self.seek(pos, SeekMode::Exact);
-            }
-            return;
-        }
         let playing = self.core.playing.load(Ordering::Relaxed);
         match self.phase {
             Phase::Buffering => {
@@ -718,13 +738,13 @@ impl Ctl {
                 };
                 // A full byte budget also counts: the loader won't read more until playing
                 // takes some (a high-bitrate scene can fill it short of `need`).
-                let enough = self.loader_ended || self.ahead() >= need || self.core.buffer_full();
-                if lanes && enough {
-                    if self.retries > 0 {
-                        self.retries = 0;
-                        self.core.emit(Event::Network { trouble: false });
-                    }
-
+                let enough = self.loader_ended
+                    || self.loader_dead.is_some()
+                    || self.ahead() >= need
+                    || self.core.buffer_full();
+                if !(lanes && enough) {
+                    self.waiting();
+                } else {
                     if !self.rebuffering && self.mode == SeekMode::Keyframe {
                         // Start exactly on the picture the seek landed on.
                         if let Some(pts) = self.video_ready {
@@ -758,7 +778,15 @@ impl Ctl {
                 if self.loader_ended && video_done && audio_done {
                     self.stop_clock();
                     self.enter(Phase::Ended);
-                } else if playing && !self.loader_ended && self.ahead() < UNDERRUN {
+                } else if playing && self.loader_dead.is_some() && self.ahead() <= Us::ZERO {
+                    // Played out all there was; no more will come.
+                    let e = self.loader_dead.take().unwrap();
+                    self.fail(e);
+                } else if playing
+                    && !self.loader_ended
+                    && self.loader_dead.is_none()
+                    && self.ahead() < UNDERRUN
+                {
                     self.stop_clock();
                     self.rebuffering = true;
                     self.seek_at = Instant::now(); // for the log: time spent waiting
@@ -792,16 +820,22 @@ impl Ctl {
         }
     }
 
-    fn loader_failed(&mut self, e: Error) {
-        if e.is_transient() && self.retries < MAX_RETRIES {
-            self.retries += 1;
-            self.core.emit(Event::Network { trouble: true });
-            self.stop_clock();
-            self.enter(Phase::Buffering);
-            let wait = Duration::from_millis(500 * self.retries as u64);
-            self.retry_at = Some(Instant::now() + wait);
-        } else {
+    /// Buffering and not ready yet: tells the app when the network is to blame, and gives up
+    /// when nothing more is coming.
+    fn waiting(&mut self) {
+        let dry = self.dry_since.elapsed();
+        if self.loader_dead.is_some() && dry > DEAD_WAIT {
+            let e = self.loader_dead.take().unwrap();
             self.fail(e);
+        } else if self.trouble.is_some() {
+            if !self.trouble_shown {
+                self.trouble_shown = true;
+                self.core.emit(Event::Network { trouble: true });
+            }
+            if dry > GIVE_UP {
+                let e = self.trouble.take().unwrap();
+                self.fail(e);
+            }
         }
     }
 
@@ -809,7 +843,6 @@ impl Ctl {
         if self.phase == Phase::Failed {
             return;
         }
-        self.retry_at = None;
         self.stop_clock();
         self.core.emit(Event::Error {
             kind: e.kind(),

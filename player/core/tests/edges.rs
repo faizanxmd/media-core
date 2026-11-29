@@ -6,6 +6,7 @@ mod common;
 use common::*;
 use coreplayer::codec::audio::encoding;
 use coreplayer::engine::{Event, Options, Phase, Player, SeekMode};
+use coreplayer::io::HttpOptions;
 use coreplayer::media::{Kind, TrackId};
 use coreplayer::sim::{SimConfig, SimPlatform};
 use coreplayer::Us;
@@ -31,6 +32,13 @@ fn switched_to(r: &Run, id: TrackId) -> bool {
 
 fn shown_n(r: &Run) -> usize {
     r.world.lock().unwrap().shown.len()
+}
+
+/// Phases after the first time the player was ready.
+fn phases_after_ready(r: &Run) -> Vec<Phase> {
+    let p = r.phases();
+    let i = p.iter().position(|p| *p == Phase::Ready).unwrap_or(p.len());
+    p[i..].to_vec()
 }
 
 // ---- Endings ----
@@ -297,6 +305,71 @@ fn closing_after_the_app_panicked_is_quick() {
         "{:?}",
         t.elapsed()
     );
+}
+
+// ---- The network ----
+
+fn trickling() -> (Server, Options) {
+    // Three times faster than the film plays: the buffer grows, but never holds it all.
+    let s = serve(
+        Arc::new(std::fs::read(MKV).unwrap()),
+        Mood::Trickles(40 << 10),
+    );
+    let opts = Options {
+        http: HttpOptions {
+            read_timeout: Duration::from_secs(1),
+            ..small_cache()
+        },
+        ..Default::default()
+    };
+    (s, opts)
+}
+
+#[test]
+fn a_network_outage_mid_film_never_reaches_the_screen() {
+    let (s, opts) = trickling();
+    let mut r = start(&s.url, opts);
+    r.wait(6.0, "3 s in", |r| {
+        r.p().snapshot().position > Us::from_secs(3)
+    });
+    let ahead = r.p().snapshot().buffered - r.p().snapshot().position;
+    assert!(ahead > Us::from_secs(5), "only {ahead} loaded");
+    let flushes = r.world.lock().unwrap().decoder_flushes;
+    s.fault(Some(Mood::Hangs));
+    std::thread::sleep(Duration::from_secs(3));
+    s.fault(None);
+    r.wait(12.0, "12 s in", |r| {
+        r.p().snapshot().position > Us::from_secs(12)
+    });
+    assert_eq!(phases_after_ready(&r), vec![Phase::Ready]);
+    assert_eq!(r.world.lock().unwrap().decoder_flushes, flushes);
+    let n = r.shown_between(Us::from_secs(4), Us::from_secs(11));
+    assert!(n >= 166, "{n} of 168 pictures");
+    assert!(r.errors().is_empty(), "{:?}", r.errors());
+    r.close();
+}
+
+#[test]
+fn a_file_gone_mid_film_plays_what_it_has_then_fails() {
+    let (s, opts) = trickling();
+    let mut r = start(&s.url, opts);
+    r.wait(6.0, "3 s in", |r| {
+        r.p().snapshot().position > Us::from_secs(3)
+    });
+    s.fault(Some(Mood::GoneAfter(0)));
+    let had = r.p().snapshot().buffered;
+    r.wait(25.0, "failed", |r| r.phase() == Some(Phase::Failed));
+    let last = r.last_shown().unwrap();
+    assert!(
+        last >= had - Us::from_ms(300),
+        "stopped at {last} with {had} loaded"
+    );
+    assert!(
+        r.errors().iter().any(|e| e.contains("gone")),
+        "{:?}",
+        r.errors()
+    );
+    r.close();
 }
 
 // ---- Opening ----

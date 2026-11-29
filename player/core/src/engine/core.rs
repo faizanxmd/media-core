@@ -42,9 +42,19 @@ pub(super) enum Msg {
     LoaderEnded {
         gen: u64,
     },
+    /// The loader can't go on (the file is gone, or broken here): what is loaded still plays.
     LoaderError {
         gen: u64,
         error: Error,
+    },
+    /// The network failed under the loader: it keeps trying, picking up where it stopped.
+    LoaderTrouble {
+        gen: u64,
+        error: Error,
+    },
+    /// The loader is reading again after trouble.
+    LoaderOk {
+        gen: u64,
     },
     /// A lane replaced a decoder that failed: the pipeline restarts from where it is.
     Repaired {
