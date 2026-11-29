@@ -653,6 +653,12 @@ func TestDTSCoreOnlyFlag(t *testing.T) {
 	if len(args) < 4 || args[0] != "-core_only" || args[1] != "1" || args[2] != "-i" || args[3] != "in.mkv" {
 		t.Fatalf("DTS-HD MA args prefix = %v, want [-core_only 1 -i in.mkv ...]", args[:min(4, len(args))])
 	}
+	joined := " " + strings.Join(args, " ") + " "
+	for _, want := range []string{" -aac_coder:a:1 fast ", " -b:a:1 192k "} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("args %v missing %q", args, strings.TrimSpace(want))
+		}
+	}
 
 	for _, tc := range []struct {
 		name, codec, profile string

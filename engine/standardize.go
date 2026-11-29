@@ -368,7 +368,7 @@ func stdPlanSummary(sp stdPlan) string {
 
 const stdAACTitle = "Stereo (AAC)"
 
-var aacArgs = []string{"aac", "-ac", "2", "-ar", "48000", "-b:a", "256k"}
+var aacArgs = []string{"aac", "-aac_coder", "fast", "-ac", "2", "-ar", "48000", "-b:a", "192k"}
 
 // standardizeFile standardizes one library video (see the top of this file) and
 // returns its path, which changes when the container does. The original is
@@ -508,7 +508,7 @@ func stdFFmpegArgs(path, out string, sp stdPlan) []string {
 	}
 	for j, s := range sp.AACSources {
 		n := strconv.Itoa(len(sp.KeptAudio) + j)
-		a = append(a, "-map", "0:"+strconv.Itoa(s.Index), "-c:a:"+n, aacArgs[0], "-ac:a:"+n, "2", "-ar:a:"+n, "48000", "-b:a:"+n, "256k",
+		a = append(a, "-map", "0:"+strconv.Itoa(s.Index), "-c:a:"+n, aacArgs[0], "-aac_coder:a:"+n, "fast", "-ac:a:"+n, "2", "-ar:a:"+n, "48000", "-b:a:"+n, "192k",
 			"-metadata:s:a:"+n, "title="+stdAACTitle, "-disposition:a:"+n, "0")
 		if sp.OutExt == "mp4" { // where an MP4 keeps a track's name
 			a = append(a, "-metadata:s:a:"+n, "handler_name="+stdAACTitle)
