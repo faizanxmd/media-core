@@ -46,6 +46,10 @@ pub struct Options {
     /// Packets kept after playing, so skipping back needs no network.
     pub history: Us,
     pub history_bytes: usize,
+    /// The sound's history (DTS-HD runs near 4 Mbit/s: 16 MB keeps 30 s of it).
+    pub audio_history_bytes: usize,
+    /// Picture subtitles held unpacked (a Blu-ray line is up to a few MB).
+    pub subtitle_bitmap_bytes: usize,
     /// Start or resume once this much is loaded (or the file ends).
     pub start_after: Us,
     pub resume_after: Us,
@@ -69,6 +73,8 @@ impl Default for Options {
             buffer_bytes: 160 << 20,
             history: Us::from_secs(30),
             history_bytes: 72 << 20,
+            audio_history_bytes: 16 << 20,
+            subtitle_bitmap_bytes: 48 << 20,
             start_after: Us::from_ms(800),
             resume_after: Us::from_ms(2500),
             start_at: Us::ZERO,
@@ -78,14 +84,25 @@ impl Default for Options {
 }
 
 impl Options {
-    /// Fits the packet buffers and byte cache to a device with `ram` bytes: a tenth of it, at
-    /// least 96 MB, never more than set. A 3 GB TV keeps them; a 1 GB stick gets about 100 MB.
+    /// Fits every buffer the player holds to a device with `ram` bytes: a tenth of it, at
+    /// least 96 MB, never more than set. A 4 GB TV keeps them; a 1 GB stick gets about 100 MB.
+    /// The most the buffers above can hold, together.
+    pub fn memory(&self) -> usize {
+        self.buffer_bytes
+            + self.history_bytes
+            + self.audio_history_bytes
+            + self.subtitle_bitmap_bytes
+            + self.http.cache
+    }
+
     pub fn fit_memory(&mut self, ram: u64) {
-        let full = (self.buffer_bytes + self.history_bytes + self.http.cache) as u64;
+        let full = self.memory() as u64;
         let budget = (ram / 10).max(96 << 20).min(full);
         let scale = |x: usize| (x as u64 * budget / full.max(1)) as usize;
         self.buffer_bytes = scale(self.buffer_bytes);
         self.history_bytes = scale(self.history_bytes);
+        self.audio_history_bytes = scale(self.audio_history_bytes);
+        self.subtitle_bitmap_bytes = scale(self.subtitle_bitmap_bytes);
         self.http.cache = scale(self.http.cache);
         self.http.read_ahead = self.http.read_ahead.min(self.http.cache / 2);
     }
@@ -304,14 +321,13 @@ mod tests {
 
     #[test]
     fn buffers_fit_the_device() {
-        let total = |o: &Options| o.buffer_bytes + o.history_bytes + o.http.cache;
-        let full = total(&Options::default());
+        let full = Options::default().memory();
         let mut tv = Options::default();
-        tv.fit_memory(3 << 30);
-        assert_eq!(total(&tv), full);
+        tv.fit_memory(4 << 30);
+        assert_eq!(tv.memory(), full);
         let mut stick = Options::default();
         stick.fit_memory(512 << 20);
-        assert!((total(&stick) as i64 - (96 << 20)).abs() < 1 << 20);
+        assert!((stick.memory() as i64 - (96 << 20)).abs() < 1 << 20);
         assert!(stick.http.read_ahead <= stick.http.cache / 2);
     }
 }

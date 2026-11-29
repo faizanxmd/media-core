@@ -16,13 +16,13 @@ use std::time::Duration;
 pub struct Store {
     track: Option<TrackId>,
     cues: Vec<Cue>,
-    /// Picture bytes held by bitmap cues (a Blu-ray line is up to a few MB unpacked).
+    /// Picture bytes held by bitmap cues, and the most kept (the oldest go first; a seek back
+    /// reads them again).
     bitmap_bytes: usize,
+    max_bitmap_bytes: usize,
 }
 
 const MAX_CUES: usize = 4000;
-/// Bitmap cues kept at most; the oldest go first (a seek back reads them again).
-const MAX_BITMAP_BYTES: usize = 48 << 20;
 
 fn bitmap_bytes(c: &Cue) -> usize {
     match &c.body {
@@ -32,6 +32,13 @@ fn bitmap_bytes(c: &Cue) -> usize {
 }
 
 impl Store {
+    pub fn new(max_bitmap_bytes: usize) -> Store {
+        Store {
+            max_bitmap_bytes,
+            ..Store::default()
+        }
+    }
+
     pub fn reset(&mut self, track: Option<TrackId>) {
         self.track = track;
         self.cues.clear();
@@ -50,7 +57,9 @@ impl Store {
     /// Drops the oldest cues while over either limit.
     fn trim(&mut self) {
         let (mut n, mut bytes) = (0, self.bitmap_bytes);
-        while n < self.cues.len() && (self.cues.len() - n > MAX_CUES || bytes > MAX_BITMAP_BYTES) {
+        while n < self.cues.len()
+            && (self.cues.len() - n > MAX_CUES || bytes > self.max_bitmap_bytes)
+        {
             bytes -= bitmap_bytes(&self.cues[n]);
             n += 1;
         }

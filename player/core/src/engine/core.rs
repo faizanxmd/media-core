@@ -120,10 +120,10 @@ impl Core {
             time: opts.history,
             bytes: opts.history_bytes,
         });
-        // DTS-HD runs near 4 Mbit/s: 16 MB keeps 30 s of it.
+        let bitmaps = opts.subtitle_bitmap_bytes;
         let audio = Queue::new(History {
             time: opts.history,
-            bytes: 16 << 20,
+            bytes: opts.audio_history_bytes,
         });
         // The subtitle lane takes packets as soon as they load, so its history must also span
         // the read-ahead to reach back to now (for switching tracks and skipping back).
@@ -158,7 +158,7 @@ impl Core {
             playing: AtomicBool::new(true),
             duration: Mutex::new(None),
             asked: Mutex::new(None),
-            cues: Mutex::new(Store::default()),
+            cues: Mutex::new(Store::new(bitmaps)),
             source: Mutex::new(None),
         }
     }
