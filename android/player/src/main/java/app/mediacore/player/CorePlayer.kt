@@ -1,6 +1,9 @@
 package app.mediacore.player
 
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
@@ -209,6 +212,7 @@ class CorePlayer(
     override fun handleStop(): ListenableFuture<*> {
         closeSession()
         focus.abandon()
+        noisy.listen(false)
         prepared = false
         ended = false
         return done()
@@ -217,6 +221,7 @@ class CorePlayer(
     override fun handleRelease(): ListenableFuture<*> {
         closeSession()
         focus.abandon()
+        noisy.listen(false)
         released = true
         holder?.removeCallback(surfaceCallback)
         holder = null
@@ -312,7 +317,7 @@ class CorePlayer(
             // Under the session's lock, so a close (the surface going away) either stops this
             // open or finds its handle to close: never a player left drawing on a dead surface.
             val h = synchronized(s) {
-                if (s.closed) 0L
+                if (s.closed || !NativePlayer.loaded) 0L
                 else NativePlayer.open(uri.toString(), hdr, sf, caps, s, s.startUs, prefs, sidecars).also {
                     s.native = it
                     // The engine starts out playing; told at once, it never makes a sound first.
@@ -342,8 +347,34 @@ class CorePlayer(
 
     /** Plays or holds the engine: playWhenReady, unless audio focus says hold. */
     private fun applyPlay() {
+        noisy.listen(playWhenReady && !released)
         val h = session?.handle?.takeIf { it != 0L } ?: return
         if (playWhenReady && !focus.suppressed && focus.acquire()) NativePlayer.play(h) else NativePlayer.pause(h)
+    }
+
+    private val noisy = Noisy()
+
+    /**
+     * Headphones or a Bluetooth speaker going away pauses, as ExoPlayer does: the sound would
+     * otherwise jump to the TV's own speakers. Listened for only while playing.
+     */
+    private inner class Noisy : BroadcastReceiver() {
+        private var on = false
+
+        fun listen(want: Boolean) {
+            if (want == on) return
+            on = want
+            if (want) app.registerReceiver(this, IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY), null, main)
+            else runCatching { app.unregisterReceiver(this) }
+        }
+
+        override fun onReceive(context: Context, intent: Intent) {
+            if (released || !playWhenReady || intent.action != AudioManager.ACTION_AUDIO_BECOMING_NOISY) return
+            playWhenReady = false
+            playReason = Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_BECOMING_NOISY
+            applyPlay()
+            invalidateState()
+        }
     }
 
     private fun applyVolume() {
