@@ -153,9 +153,21 @@ fn open(core: &Arc<Core>, uri: &str) -> Result<Ctl> {
         }
         None => None,
     };
-    let audio_id = select::pick_audio(&info, p, prefs);
+    let mut audio_id = select::pick_audio(&info, p, prefs);
     let audio_path = match audio_id.and_then(|id| info.track(id)) {
-        Some(t) => Some(select::audio_path(t, p, prefs)?),
+        Some(t) => match select::audio_path(t, p, prefs) {
+            Ok(path) => Some(path),
+            // Listed as playable, but its decoder wouldn't start: another track's may.
+            Err(e) => {
+                let other = info
+                    .of_kind(Kind::Audio)
+                    .filter(|o| o.id != t.id)
+                    .find_map(|o| select::audio_path(o, p, prefs).ok().map(|a| (o.id, a)));
+                let (id, path) = other.ok_or(e)?;
+                audio_id = Some(id);
+                Some(path)
+            }
+        },
         None => None,
     };
     if video.is_none() && audio_path.is_none() {
