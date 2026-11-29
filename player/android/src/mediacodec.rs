@@ -81,7 +81,10 @@ impl Format {
             f.buf(&format!("csd-{i}"), csd);
         }
         f.int("max-input-size", cfg.max_input as i32);
-        if let Some(p) = cfg.profile {
+        // The profile picks the decoder (`device`); in the format only Dolby Vision needs it,
+        // as with ExoPlayer: a strict decoder may refuse a profile it plays but doesn't list
+        // (an HEVC Main 10 decoder given HDR10).
+        if let Some(p) = cfg.profile.filter(|_| cfg.mime == "video/dolby-vision") {
             f.int("profile", p);
         }
         // No "level": ExoPlayer never sets one, and some vendor decoders read it more strictly
@@ -101,11 +104,11 @@ impl Format {
                 f.float("operating-rate", fps as f32);
             }
             if v.color.transfer != 0 {
-                // MediaFormat COLOR_* constants follow the same code points for these three.
-                let standard = match v.color.matrix {
-                    1 => 1,      // BT.709
-                    9 | 10 => 6, // BT.2020
-                    5 | 6 => 4,  // BT.601
+                // From the primaries, as ExoPlayer does; the matrix when they're unset.
+                let standard = match (v.color.primaries, v.color.matrix) {
+                    (1, _) | (0 | 2, 1) => 1,         // BT.709
+                    (9, _) | (0 | 2, 9 | 10) => 6,    // BT.2020
+                    (4..=7, _) | (0 | 2, 4..=6) => 4, // BT.601
                     _ => 0,
                 };
                 let transfer = match v.color.transfer {
