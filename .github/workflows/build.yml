@@ -69,6 +69,11 @@ jobs:
               echo "VNAME=$v" >> "$GITHUB_ENV" ;;
           esac
 
+      - name: Rust for Core Player
+        if: inputs.what != 'check' && inputs.what != 'phone'
+        # the runner has rustup and the NDK (ANDROID_NDK_HOME); player/android/build.sh does the rest
+        run: rustup target add armv7-linux-androideabi aarch64-linux-android
+
       - name: Build
         if: inputs.what != 'check'
         env:

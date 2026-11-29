@@ -1,0 +1,71 @@
+package app.mediacore.player
+
+import android.content.Context
+import android.hardware.display.DisplayManager
+import android.media.AudioFormat
+import android.media.MediaCodecList
+import android.os.Build
+import android.view.Display
+
+/**
+ * What this device can decode and pass through, as the engine reads it (player/android/src/device.rs):
+ * `video|mime|name|maxW|maxH|profile:level;…`, `audio|…`, `pass|encoding|channels`, `vsync|ns`.
+ * Hardware decoders come first; the engine takes the first that fits.
+ */
+object DeviceCaps {
+    @Volatile private var cached: Array<String>? = null
+
+    fun lines(context: Context): Array<String> {
+        cached?.let { return it.withVsync(context) }
+        val out = ArrayList<String>()
+        val infos = runCatching { MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.toList() }.getOrDefault(emptyList())
+        val decoders = infos.filter { !it.isEncoder && !it.name.endsWith(".secure") }
+        val software = { name: String ->
+            val n = name.lowercase()
+            n.startsWith("omx.google.") || n.startsWith("c2.android.") || n.contains("ffmpeg") || n.contains(".sw.")
+        }
+        val ordered = decoders.sortedBy {
+            val hw = if (Build.VERSION.SDK_INT >= 29) it.isHardwareAccelerated else !software(it.name)
+            if (hw) 0 else 1
+        }
+        for (info in ordered) {
+            for (type in info.supportedTypes) {
+                val caps = runCatching { info.getCapabilitiesForType(type) }.getOrNull() ?: continue
+                val mime = type.lowercase()
+                val kind = when {
+                    mime.startsWith("video/") -> "video"
+                    mime.startsWith("audio/") -> "audio"
+                    else -> continue
+                }
+                val v = caps.videoCapabilities
+                val w = v?.supportedWidths?.upper ?: 0
+                val h = v?.supportedHeights?.upper ?: 0
+                val profiles = caps.profileLevels.joinToString(";") { "${it.profile}:${it.level}" }
+                out += "$kind|$mime|${info.name}|$w|$h|$profiles"
+            }
+        }
+        val compressed = intArrayOf(
+            AudioFormat.ENCODING_E_AC3,
+            AudioFormat.ENCODING_AC3,
+            AudioFormat.ENCODING_DTS,
+            AudioFormat.ENCODING_DTS_HD,
+            AudioFormat.ENCODING_DOLBY_TRUEHD,
+        )
+        for (enc in compressed) {
+            val ch = intArrayOf(8, 6, 2).firstOrNull { AudioOut.canPassThrough(enc, 48_000, it) } ?: continue
+            out += "pass|$enc|$ch"
+        }
+        val arr = out.toTypedArray()
+        cached = arr
+        return arr.withVsync(context)
+    }
+
+    private fun Array<String>.withVsync(context: Context): Array<String> {
+        val d = context.getSystemService(DisplayManager::class.java)?.getDisplay(Display.DEFAULT_DISPLAY)
+        val hz = d?.refreshRate?.takeIf { it > 1f } ?: 60f
+        return this + "vsync|${(1e9 / hz).toLong()}"
+    }
+
+    /** Human-readable summary for the stats panel and bug reports. */
+    fun summary(context: Context): String = lines(context).filter { !it.startsWith("audio|") }.joinToString("\n")
+}
