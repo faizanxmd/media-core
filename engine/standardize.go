@@ -391,6 +391,15 @@ func standardizeFile(ctx context.Context, c jobCtx, path string, tp *TrackPlan) 
 	ctx = sctx
 	origDV := dvProfile(ctx, path)
 	srcDur := duration(ctx, path)
+	progDur := srcDur
+	for _, s := range streams {
+		if s.Index == sp.VIdx {
+			if d := streamDur(s); d > 0 {
+				progDur = d
+			}
+			break
+		}
+	}
 
 	srcSize := size(path)
 	if need := srcSize + min(max(srcSize/10, 50<<20), 1<<30); stdFree(filepath.Dir(path)) < need {
@@ -407,10 +416,11 @@ func standardizeFile(ctx context.Context, c jobCtx, path string, tp *TrackPlan) 
 	c.phase(Converting, "Standardizing audio and subtitles")
 	c.log("Standardizing: " + summary)
 	out := filepath.Join(work, "new."+sp.OutExt)
-	if origDV > 0 && sp.OutExt == "mkv" && toolPath("mkvmerge") != "" {
-		err = stdMkvmerge(ctx, c, path, out, streams, sp, srcDur, work)
-	} else {
-		err = runFFmpeg(ctx, c, srcDur, stdFFmpegArgs(path, out, sp))
+	err = runFFmpeg(ctx, c, progDur, stdFFmpegArgs(path, out, sp))
+	if err == nil && origDV > 0 && sp.OutExt == "mkv" && dvProfile(ctx, out) != origDV && toolPath("mkvmerge") != "" {
+		c.log("Dolby Vision metadata not preserved by ffmpeg; remuxing with mkvmerge")
+		os.Remove(out)
+		err = stdMkvmerge(ctx, c, path, out, streams, sp, progDur, work)
 	}
 	if err != nil {
 		if ctx.Err() != nil {

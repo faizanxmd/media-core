@@ -390,6 +390,51 @@ esac
 	}
 }
 
+func TestStandardizeDVUsesSinglePassFFmpegWhenPreserved(t *testing.T) {
+	oldM := Media
+	Media = t.TempDir()
+	defer func() { Media = oldM }()
+	bin := t.TempDir()
+	write := func(name, script string) {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\n"+script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("ffmpeg", `for a in "$@"; do case "$a" in */.standardize/*) printf 'new-dv8' > "$a" ;; esac; done
+echo "out_time_us=1000000" >&2
+`)
+	write("mkvmerge", `echo "mkvmerge should not run" >&2
+exit 1
+`)
+	write("ffprobe", `args="$*"
+last=""
+for a in "$@"; do last="$a"; done
+case "$last" in
+  */.standardize/new.*) streams='{"streams":[{"index":0,"codec_type":"video","codec_name":"hevc"},{"index":1,"codec_type":"audio","codec_name":"truehd"},{"index":2,"codec_type":"audio","codec_name":"aac"}]}' ;;
+  *) streams='{"streams":[{"index":0,"codec_type":"video","codec_name":"hevc"},{"index":1,"codec_type":"audio","codec_name":"truehd"}]}' ;;
+esac
+case "$args" in
+  *format=duration*) echo 10.0 ;;
+  *dv_profile*) echo 8 ;;
+  *json*) printf '%s\n' "$streams" ;;
+esac
+`)
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+
+	dir := filepath.Join(Media, "Movies", "DV (2020)")
+	os.MkdirAll(dir, 0o755)
+	orig := filepath.Join(dir, "DV (2020).mkv")
+	os.WriteFile(orig, []byte("original-dv8"), 0o644)
+
+	got, err := standardizeFile(context.Background(), stdTestEngine(t, "dv1pass"), orig, nil)
+	if err != nil || got != orig {
+		t.Fatalf("standardizeFile failed: %q %v", got, err)
+	}
+	if b, _ := os.ReadFile(orig); string(b) != "new-dv8" {
+		t.Fatalf("expected single-pass output, got %q", b)
+	}
+}
+
 func TestStandardizeNeedsFreeSpace(t *testing.T) {
 	needFF(t)
 	old := stdFree
