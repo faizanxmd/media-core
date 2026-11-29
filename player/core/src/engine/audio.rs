@@ -3,6 +3,7 @@
 
 use super::core::{lock, AudioPath, Core, Msg};
 use super::queue::Pop;
+use crate::codec::audio::encoding;
 use crate::error::{Error, Result};
 use crate::media::{Kind, Packet};
 use crate::platform::{AudioFormat, AudioOutput};
@@ -191,6 +192,7 @@ impl Lane {
                     }
                     _ => return Ok(false),
                 };
+                self.atmos(&p.data);
                 let dur = p
                     .duration
                     .or_else(|| crate::codec::audio::frame_duration(&p.data))
@@ -207,6 +209,29 @@ impl Lane {
                 Ok(true)
             }
             AudioPath::Decode { .. } => self.decode(),
+        }
+    }
+
+    /// DD+ with Atmos goes to the TV as Atmos (E-AC-3 JOC) when it takes that: decided from the
+    /// first frame, before the output opens. The bitstream is the same either way.
+    fn atmos(&mut self, frame: &[u8]) {
+        if self.out.is_some() {
+            return;
+        }
+        let AudioPath::Passthrough { format, label } = &mut self.path else {
+            return;
+        };
+        if format.encoding == encoding::E_AC3
+            && crate::codec::audio::eac3_atmos(frame)
+            && self.core.platform.passthrough(
+                encoding::E_AC3_JOC,
+                format.sample_rate,
+                format.channels,
+            )
+        {
+            format.encoding = encoding::E_AC3_JOC;
+            *label = "DD+ Atmos (to the TV)".into();
+            self.core.stats().audio_path = label.clone();
         }
     }
 

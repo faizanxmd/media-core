@@ -45,6 +45,7 @@ object DeviceCaps {
             }
         }
         val compressed = intArrayOf(
+            18, // AudioFormat.ENCODING_E_AC3_JOC (API 28): DD+ with Atmos
             AudioFormat.ENCODING_E_AC3,
             AudioFormat.ENCODING_AC3,
             AudioFormat.ENCODING_DTS,

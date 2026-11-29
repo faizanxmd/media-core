@@ -14,6 +14,7 @@ pub mod encoding {
     pub const PCM_FLOAT: i32 = 4;
     pub const AC3: i32 = 5;
     pub const E_AC3: i32 = 6;
+    pub const E_AC3_JOC: i32 = 18;
     pub const DTS: i32 = 7;
     pub const DTS_HD: i32 = 8;
     pub const DOLBY_TRUEHD: i32 = 14;
@@ -202,6 +203,151 @@ pub fn frame_duration(f: &[u8]) -> Option<Us> {
     (rate > 0).then(|| Us(samples as i64 * 1_000_000 / rate as i64))
 }
 
+/// Whether an E-AC-3 frame carries Dolby Atmos (JOC), from the extension flag at the end of its
+/// bitstream info (as ExoPlayer reads it). Atmos goes to the TV as its own encoding.
+pub fn eac3_atmos(f: &[u8]) -> bool {
+    eac3_addbsi(f).is_some_and(|a| a == [1])
+}
+
+/// The additional bitstream info of an E-AC-3 frame: the fields before it are skipped exactly.
+fn eac3_addbsi(f: &[u8]) -> Option<Vec<u8>> {
+    let mut b = Bits {
+        d: f.get(2..)?,
+        at: 0,
+    };
+    if f.get(..2)? != [0x0B, 0x77] {
+        return None;
+    }
+    let strmtyp = b.get(2)?;
+    b.skip(3 + 11)?; // substreamid, frmsiz
+    let fscod = b.get(2)?;
+    let numblkscod = if fscod == 3 {
+        b.skip(2)?;
+        3
+    } else {
+        b.get(2)?
+    };
+    let blocks = [1, 2, 3, 6][numblkscod as usize];
+    let acmod = b.get(3)?;
+    let lfeon = b.get(1)? == 1;
+    if b.get(5)? != 16 {
+        return None; // bsid: not E-AC-3
+    }
+    b.skip(5)?; // dialnorm
+    b.opt(8)?; // compr
+    if acmod == 0 {
+        b.skip(5)?;
+        b.opt(8)?;
+    }
+    if strmtyp == 1 {
+        b.opt(16)?; // chanmap
+    }
+    if b.get(1)? == 1 {
+        // mixmdate
+        if acmod > 2 {
+            b.skip(2)?;
+        }
+        if acmod & 1 == 1 && acmod > 2 {
+            b.skip(6)?;
+        }
+        if acmod & 4 != 0 {
+            b.skip(6)?;
+        }
+        if lfeon {
+            b.opt(5)?;
+        }
+        if strmtyp == 0 {
+            b.opt(6)?; // pgmscl
+            if acmod == 0 {
+                b.opt(6)?;
+            }
+            b.opt(6)?; // extpgmscl
+            match b.get(2)? {
+                1 => b.skip(5)?,
+                2 => b.skip(12)?,
+                3 => {
+                    let len = b.get(5)? as usize;
+                    b.skip((len + 2) * 8)?;
+                }
+                _ => {}
+            }
+            if acmod < 2 {
+                b.opt(14)?;
+                if acmod == 0 {
+                    b.opt(14)?;
+                }
+            }
+            if b.get(1)? == 1 {
+                // frmmixcfginfoe
+                if numblkscod == 0 {
+                    b.skip(5)?;
+                } else {
+                    for _ in 0..blocks {
+                        b.opt(5)?;
+                    }
+                }
+            }
+        }
+    }
+    if b.get(1)? == 1 {
+        // infomdate
+        b.skip(5)?;
+        if acmod == 2 {
+            b.skip(4)?;
+        }
+        if acmod >= 6 {
+            b.skip(2)?;
+        }
+        b.opt(8)?; // audprodi
+        if acmod == 0 {
+            b.opt(8)?;
+        }
+        if fscod < 3 {
+            b.skip(1)?;
+        }
+    }
+    if strmtyp == 0 && numblkscod != 3 {
+        b.skip(1)?; // convsync
+    }
+    if strmtyp == 2 && (numblkscod == 3 || b.get(1)? == 1) {
+        b.skip(6)?; // frmsizecod
+    }
+    if b.get(1)? == 0 {
+        return Some(Vec::new());
+    }
+    let len = b.get(6)? as usize + 1;
+    (0..len).map(|_| b.get(8).map(|x| x as u8)).collect()
+}
+
+/// A big-endian bit reader over a frame header.
+struct Bits<'a> {
+    d: &'a [u8],
+    at: usize,
+}
+
+impl Bits<'_> {
+    fn get(&mut self, n: usize) -> Option<u32> {
+        let mut v = 0u32;
+        for _ in 0..n {
+            let byte = *self.d.get(self.at / 8)?;
+            v = (v << 1) | ((byte >> (7 - self.at % 8)) & 1) as u32;
+            self.at += 1;
+        }
+        Some(v)
+    }
+    fn skip(&mut self, n: usize) -> Option<()> {
+        self.at += n;
+        (self.at <= self.d.len() * 8).then_some(())
+    }
+    /// A flag, then `n` bits if it is set.
+    fn opt(&mut self, n: usize) -> Option<()> {
+        if self.get(1)? == 1 {
+            self.skip(n)?;
+        }
+        Some(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -247,5 +393,57 @@ mod tests {
         ];
         assert_eq!(frame_duration(&dts), Some(Us(10_666)));
         assert_eq!(frame_duration(&[1, 2, 3]), None);
+    }
+
+    /// Writes bits big-endian, for building headers.
+    fn bits(fields: &[(u32, usize)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut at = 0;
+        for &(v, n) in fields {
+            for i in (0..n).rev() {
+                if at % 8 == 0 {
+                    out.push(0);
+                }
+                let bit = (v >> i) & 1;
+                *out.last_mut().unwrap() |= (bit as u8) << (7 - at % 8);
+                at += 1;
+            }
+        }
+        out.resize(out.len() + 8, 0);
+        out
+    }
+
+    #[test]
+    fn finds_atmos_in_eac3() {
+        // 5.1, 6 blocks, no metadata, then addbsi = [1]: the Atmos (JOC) flag.
+        let head = |addbsie: u32| {
+            let mut f = vec![0x0B, 0x77];
+            f.extend(bits(&[
+                (0, 2),    // strmtyp
+                (0, 3),    // substreamid
+                (100, 11), // frmsiz
+                (0, 2),    // fscod 48 kHz
+                (3, 2),    // numblkscod: 6 blocks
+                (7, 3),    // acmod 3/2
+                (1, 1),    // lfeon
+                (16, 5),   // bsid
+                (31, 5),   // dialnorm
+                (0, 1),    // compre
+                (0, 1),    // mixmdate
+                (0, 1),    // infomdate
+                (addbsie, 1),
+                (0, 6), // addbsil: one byte
+                (1, 8), // flag_ec3_extension_type_a
+            ]));
+            f
+        };
+        assert!(eac3_atmos(&head(1)));
+        assert!(!eac3_atmos(&head(0)));
+        // A real DD+ frame from ffmpeg's encoder: no Atmos.
+        let plain = [
+            0x0B, 0x77, 0x01, 0x7F, 0x34, 0x87, 0xC0, 0x00, 0x20, 0x84, 0, 0, 0, 0, 0, 0,
+        ];
+        assert!(!eac3_atmos(&plain));
+        assert!(!eac3_atmos(&[0x0B, 0x77, 0]));
     }
 }
