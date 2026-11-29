@@ -142,6 +142,27 @@ fn a_file_gone_mid_play_fails_at_once() {
 }
 
 #[test]
+fn a_slow_server_that_keeps_sending_is_waited_for() {
+    let data = Arc::new(pattern(1 << 20));
+    let url = serve(data.clone(), Mood::Trickles(40 << 10)).url;
+    let opts = io::HttpOptions {
+        read_timeout: Duration::from_secs(1),
+        ..small_cache()
+    };
+    let src = io::open(&url, opts).unwrap();
+    // The first block takes 1.6 s to come at this speed: longer than the read timeout, but
+    // bytes arrive all along.
+    let mut buf = vec![0u8; 1000];
+    let n = src.read_at(0, &mut buf).unwrap();
+    assert_eq!(&buf[..n], &data[..n]);
+    // Far ahead, once the speed is known: fetched by itself, not waited for.
+    let t = Instant::now();
+    let n = src.read_at(900 << 10, &mut buf).unwrap();
+    assert_eq!(&buf[..n], &data[900 << 10..(900 << 10) + n]);
+    assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+}
+
+#[test]
 fn an_interrupt_frees_a_read_waiting_on_the_network() {
     let url = serve(Arc::new(pattern(4 << 20)), Mood::ThenSilent(100 << 10)).url;
     let src = io::open(&url, small_cache()).unwrap();

@@ -19,6 +19,8 @@ use std::time::{Duration, Instant};
 /// How long a server that fails outright (busy, restarting, unreachable) is tried again
 /// before the error counts: long enough for the engine to restart under a viewer.
 const RETRY_FOR: Duration = Duration::from_secs(8);
+/// The pump counts what it reads in steps this big (a block can take seconds on a slow link).
+const PROGRESS_STEP: usize = 16 << 10;
 
 /// Backoff for one request that keeps failing.
 #[derive(Default)]
@@ -51,7 +53,8 @@ pub struct HttpOptions {
     pub read_ahead: usize,
     pub block: usize,
     pub connect_timeout: Duration,
-    /// How long a read waits for data before failing with a (transient) error.
+    /// How long a read waits with no data arriving before failing with a (transient) error.
+    /// A slow server that keeps sending is waited for.
     pub read_timeout: Duration,
 }
 
@@ -107,6 +110,9 @@ struct State {
     stats: SourceStats,
     rate_at: Instant,
     rate_bytes: u64,
+    /// The link's last measured speed (bytes a second; 0 until known). Unlike `stats.rate` it
+    /// stays while the pump idles: it says how soon the pump reaches a place.
+    speed: u64,
 }
 
 impl HttpSource {
@@ -166,6 +172,7 @@ impl HttpSource {
                 stats: SourceStats::default(),
                 rate_at: Instant::now(),
                 rate_bytes: 0,
+                speed: 0,
             }),
             url,
             opts,
@@ -235,6 +242,17 @@ impl Inner {
         self.wake.notify_all();
     }
 
+    /// How far past the pump a read may be and still be worth waiting for: what the link
+    /// brings in `secs` (at least two blocks), within `most`; `most` while the speed is
+    /// still unknown.
+    fn near(&self, s: &State, secs: f64, most: u64) -> u64 {
+        if s.speed == 0 {
+            return most;
+        }
+        let by_speed = (s.speed as f64 * secs) as u64;
+        by_speed.clamp(self.block() * 2, most.max(self.block() * 2))
+    }
+
     /// Will the pump bring `offset` soon, where it is? Its current block (perhaps half
     /// filled) and up to `near` bytes past it; never a block it has already passed (that may
     /// have been dropped from the cache) nor anything once it has reached the end.
@@ -247,7 +265,8 @@ impl Inner {
     fn redirect(&self, s: &mut State, offset: u64) {
         let idx = offset / self.block();
         let pump_block = s.pump_at / self.block();
-        let near = (self.opts.read_ahead as u64 / 4).max(self.block() * 4);
+        let most = (self.opts.read_ahead as u64 / 4).max(self.block() * 4);
+        let near = self.near(s, 0.5, most);
         let pumping_here = self.pump_reaches(s, offset, near);
         s.read_pos = offset;
         // Cached here and on to where the pump already is: nothing to move it for.
@@ -272,9 +291,10 @@ impl Inner {
         }
         let want = (self.len - offset).min(buf.len() as u64) as usize;
         let buf = &mut buf[..want];
-        let deadline = Instant::now() + self.opts.read_timeout;
+        let mut deadline = Instant::now() + self.opts.read_timeout;
         let mut s = self.lock();
         let interrupts = s.interrupts;
+        let mut seen = s.stats.bytes_in;
         loop {
             if s.cancelled || s.interrupts != interrupts {
                 return Err(Error::Cancelled);
@@ -292,7 +312,8 @@ impl Inner {
                 return Err(Error::Refused(m.clone()));
             }
             let idx = offset / self.block();
-            let near = (self.opts.read_ahead as u64 / 2).max(self.block() * 8);
+            let most = (self.opts.read_ahead as u64 / 2).max(self.block() * 8);
+            let near = self.near(&s, 1.0, most);
             let pump_will_get_it = self.pump_reaches(&s, offset, near);
             if pump_will_get_it {
                 if offset > s.read_pos {
@@ -300,6 +321,11 @@ impl Inner {
                 }
                 self.wake.notify_all();
                 let now = Instant::now();
+                if s.stats.bytes_in != seen {
+                    // Bytes are arriving: the server is slow, not gone.
+                    seen = s.stats.bytes_in;
+                    deadline = now + self.opts.read_timeout;
+                }
                 if now >= deadline {
                     let why = s
                         .error
@@ -490,24 +516,40 @@ impl Inner {
                     return Err(Error::Http("pump lost its place".into()));
                 }
             };
-            let have = v.len();
+            let mut got = v.len();
             v.resize((end - first) as usize, 0);
-            let (n, res) = r.read_into(&mut v[have..]);
+            // In steps, each counted as it lands: a reader waiting on a slow server sees bytes
+            // arriving long before the block is whole, and keeps waiting.
+            let res = loop {
+                let step = (v.len() - got).min(PROGRESS_STEP);
+                let (n, res) = r.read_into(&mut v[got..got + step]);
+                got += n;
+                {
+                    let mut s = self.lock();
+                    if s.gen != gen || s.cancelled {
+                        return Ok(());
+                    }
+                    s.stats.bytes_in += n as u64;
+                    s.rate_bytes += n as u64;
+                }
+                self.data.notify_all();
+                if res.is_err() || n < step || got == v.len() {
+                    break res;
+                }
+            };
             let mut s = self.lock();
             if s.gen != gen || s.cancelled {
                 return Ok(());
             }
-            if have + n == v.len() {
+            if got == v.len() {
                 let keep = s.read_pos / bs;
                 s.cache.put(first / bs, Arc::from(v), keep);
                 s.pump_at = end;
             } else {
-                v.truncate(have + n);
+                v.truncate(got);
                 s.pump_at = first + v.len() as u64;
                 s.partial = Some((first, v));
             }
-            s.stats.bytes_in += n as u64;
-            s.rate_bytes += n as u64;
             let dt = s.rate_at.elapsed();
             if dt >= Duration::from_millis(500) {
                 let inst = (s.rate_bytes as f64 / dt.as_secs_f64()) as u64;
@@ -516,6 +558,7 @@ impl Inner {
                 } else {
                     (s.stats.rate * 3 + inst) / 4
                 };
+                s.speed = s.stats.rate;
                 s.rate_at = Instant::now();
                 s.rate_bytes = 0;
             }
@@ -541,6 +584,9 @@ impl Inner {
                     .wait_timeout(s, Duration::from_millis(500))
                     .unwrap_or_else(|e| e.into_inner())
                     .0;
+                // The idle time is not the link's speed.
+                s.rate_at = Instant::now();
+                s.rate_bytes = 0;
             }
         }
     }
