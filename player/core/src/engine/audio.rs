@@ -1,18 +1,22 @@
 //! The audio lane: compressed frames straight to the TV, or decoded PCM, into the audio output.
 //! It also drives the clock: what the hardware reports as heard *is* the current time.
+//!
+//! What fails is mended here where it can be: a decoder that errors is replaced, and an
+//! output that dies (HDMI replugged, the audio server restarted) is opened again. Control hears
+//! of the rest: an output that won't take compressed sound, a track with no way to play.
 
-use super::core::{lock, AudioPath, Core, Msg};
+use super::core::{lock, AudioPath, AudioWant, Core, HwToken, Msg};
 use super::queue::Pop;
+use super::select;
 use crate::codec::audio::encoding;
 use crate::error::{Error, Result};
 use crate::media::{Kind, Packet};
-use crate::platform::{AudioFormat, AudioOutput};
+use crate::platform::{AudioDecoder, AudioFormat, AudioOutput, Pcm};
 use crate::time::Us;
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::Duration;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Report ready once this much is written (or the input ended).
 const READY_AT: Us = Us::from_ms(120);
@@ -22,6 +26,26 @@ const GAP: Us = Us::from_ms(200);
 /// time to play: TVs stop reporting short of the end (Android's last timestamp lags the last
 /// sample), so the reports alone would never say so.
 const DRAIN_SLACK: Duration = Duration::from_millis(250);
+/// Outputs that die are replaced at most this many times in `REVIVE_WINDOW`, and decoders
+/// that fail at most this many times in theirs; then the sound is given up on, as broken.
+const MAX_REVIVALS: usize = 3;
+const REVIVE_WINDOW: Duration = Duration::from_secs(30);
+/// Between attempts at a new output while the old one's link comes back: this, times the
+/// attempts already made.
+const REVIVE_STEP: Duration = Duration::from_millis(150);
+const MAX_REPLACED: usize = 3;
+const REPLACE_WINDOW: Duration = Duration::from_secs(30);
+
+/// What failed, so the lane knows what to replace.
+enum Fault {
+    /// The decoder: a new one carries on.
+    Decoder(Error),
+    /// The output, or no way to play the track: control decides (decode it instead, or play
+    /// on without sound).
+    Output(Error),
+}
+
+type Step<T> = std::result::Result<T, Fault>;
 
 struct Chunk {
     data: Vec<u8>,
@@ -33,7 +57,8 @@ struct Chunk {
 
 struct Lane {
     core: Arc<Core>,
-    path: AudioPath,
+    /// None while a new track's way to play is being made, or when there is none.
+    path: Option<AudioPath>,
     out: Option<Box<dyn AudioOutput>>,
     out_format: Option<AudioFormat>,
     gen: u64,
@@ -59,19 +84,41 @@ struct Lane {
     played: Us,
     /// The output took sound: if it fails now, it died (rather than refused to start).
     out_worked: bool,
-    /// When outputs that died were replaced, in the last half minute.
+    /// An output died and its replacement hasn't taken sound yet: a new one failing too is the
+    /// same death, not a refusal.
+    reviving: bool,
+    /// The next output is opened no sooner than this.
+    revive_at: Option<Instant>,
+    /// When outputs that died were replaced, and decoders that failed, recently.
     revived: VecDeque<Instant>,
+    replaced: VecDeque<Instant>,
 }
 
-/// Outputs that die are replaced at most this many times in `REVIVE_WINDOW`; then the sound
-/// is given up on, as broken.
-const MAX_REVIVALS: usize = 3;
-const REVIVE_WINDOW: Duration = Duration::from_secs(30);
+/// Stands in while a failed decoder is replaced.
+struct Gone;
 
-pub(super) fn run(core: Arc<Core>, path: AudioPath) {
+impl AudioDecoder for Gone {
+    fn name(&self) -> String {
+        String::new()
+    }
+    fn queue(&mut self, _: &[u8], _: Us) -> Result<bool> {
+        Err(Error::platform("no audio decoder"))
+    }
+    fn dequeue(&mut self, _: Duration) -> Result<Option<Pcm>> {
+        Err(Error::platform("no audio decoder"))
+    }
+    fn format(&self) -> Option<AudioFormat> {
+        None
+    }
+    fn flush(&mut self) -> Result<()> {
+        Err(Error::platform("no audio decoder"))
+    }
+}
+
+pub(super) fn run(core: Arc<Core>, path: AudioPath, _hw: HwToken) {
     let mut lane = Lane {
         core,
-        path,
+        path: None,
         out: None,
         out_format: None,
         gen: 0,
@@ -90,18 +137,38 @@ pub(super) fn run(core: Arc<Core>, path: AudioPath) {
         written_since_flush: false,
         played: Us::ZERO,
         out_worked: false,
+        reviving: false,
+        revive_at: None,
         revived: VecDeque::new(),
+        replaced: VecDeque::new(),
     };
+    lane.set_path(Some(path));
     while !lane.core.stopping() {
-        if let Err(e) = lane.step() {
+        let error = match lane.step() {
+            Ok(()) => continue,
+            Err(Fault::Decoder(e)) => match lane.replace_decoder(e) {
+                Ok(()) => {
+                    lane.core.send(Msg::Repaired {
+                        kind: Kind::Audio,
+                        gen: lane.gen,
+                    });
+                    None
+                }
+                Err(e) => Some(e),
+            },
+            Err(Fault::Output(e)) => Some(e),
+        };
+        if let Some(error) = error {
             lane.core.send(Msg::LaneError {
                 kind: Kind::Audio,
-                error: e,
+                gen: lane.gen,
+                error,
             });
-            let g = lane.gen;
-            while lane.core.gen() == g && !lane.core.stopping() {
-                std::thread::sleep(Duration::from_millis(20));
-            }
+        }
+        // Control answers with a restart (a new generation), or leaves the sound off.
+        let g = lane.gen;
+        while lane.core.gen() == g && !lane.core.stopping() {
+            std::thread::sleep(Duration::from_millis(20));
         }
     }
     if let Some(o) = lane.out.as_mut() {
@@ -110,25 +177,30 @@ pub(super) fn run(core: Arc<Core>, path: AudioPath) {
     }
 }
 
+/// Bytes of PCM that play for `gap`: whole frames, never more than `len`. Wide arithmetic: an
+/// hour at 192 kHz in 8 channels of 32 bits overflows 32 bits many times over.
+fn trim_bytes(gap: Us, rate: u32, frame_bytes: usize, len: usize) -> usize {
+    let frames = gap.0.max(0) as u128 * rate as u128 / 1_000_000;
+    (frames * frame_bytes as u128).min(len as u128) as usize
+}
+
 impl Lane {
-    fn reset(&mut self, gen: u64) -> Result<()> {
-        if let Some(next) = lock(&self.core.audio_next).take() {
-            self.path = next;
-        }
-        if let Some(o) = self.out.as_mut() {
-            o.pause();
-            o.flush();
-        }
-        if let AudioPath::Decode { decoder, .. } = &mut self.path {
-            decoder.flush()?;
-        }
-        // A different format needs a different output.
-        if let (Some(f), AudioPath::Passthrough { format, .. }) = (self.out_format, &self.path) {
-            if f != *format {
-                self.out = None;
-                self.out_format = None;
-            }
-        }
+    fn set_path(&mut self, path: Option<AudioPath>) {
+        let (label, passthrough) = match &path {
+            Some(AudioPath::Passthrough { label, .. }) => (label.clone(), true),
+            Some(AudioPath::Decode { label, .. }) => (label.clone(), false),
+            None => (String::new(), false),
+        };
+        self.path = path;
+        self.core
+            .audio_passthrough
+            .store(passthrough, Ordering::Release);
+        self.core.stats().audio_path = label;
+    }
+
+    fn reset(&mut self, gen: u64) -> Step<()> {
+        // First: whatever fails below fails for this generation, and waits for the next one
+        // instead of being tried again at once.
         self.gen = gen;
         self.keep_from = None;
         self.anchor = None;
@@ -136,24 +208,90 @@ impl Lane {
         self.gaps.clear();
         self.chunk = None;
         self.pending = None;
-        self.running = false;
         self.ready_sent = false;
         self.input_ended = false;
         self.end_sent = false;
         self.drained_by = None;
         self.written_since_flush = false;
         self.played = Us::ZERO;
-        let label = match &self.path {
-            AudioPath::Passthrough { label, .. } | AudioPath::Decode { label, .. } => label.clone(),
-        };
-        self.core.stats().audio_path = label;
+        if let Some(o) = self.out.as_mut() {
+            o.pause();
+            o.flush();
+        }
+        self.running = false;
+        let want = lock(&self.core.audio_next).take();
+        if let Some(want) = want {
+            self.build(want)?;
+        }
+        if let Some(AudioPath::Decode { decoder, .. }) = self.path.as_mut() {
+            decoder.flush().map_err(Fault::Decoder)?;
+        }
+        // A different format needs a different output.
+        if let (Some(f), Some(AudioPath::Passthrough { format, .. })) =
+            (self.out_format, &self.path)
+        {
+            if f != *format {
+                self.out = None;
+                self.out_format = None;
+            }
+        }
         Ok(())
     }
 
-    fn step(&mut self) -> Result<()> {
+    /// Makes the way to play a new track (or the same one, decoded here instead).
+    fn build(&mut self, want: AudioWant) -> Step<()> {
+        // The old decoder goes before the new one is made: TVs often allow one at a time.
+        self.set_path(None);
+        let mut prefs = self.core.opts.prefs.clone();
+        prefs.passthrough &= want.passthrough;
+        let path = select::audio_path(&want.track, self.core.platform.as_ref(), &prefs)
+            .map_err(Fault::Output)?;
+        self.set_path(Some(path));
+        Ok(())
+    }
+
+    /// Swaps a failed decoder for a new one; the error back when that's not to be.
+    fn replace_decoder(&mut self, e: Error) -> Result<()> {
+        let now = Instant::now();
+        while self
+            .replaced
+            .front()
+            .is_some_and(|t| now.duration_since(*t) > REPLACE_WINDOW)
+        {
+            self.replaced.pop_front();
+        }
+        let Some(AudioPath::Decode { decoder, cfg, .. }) = self.path.as_mut() else {
+            return Err(e);
+        };
+        if self.replaced.len() >= MAX_REPLACED
+            || matches!(e, Error::Cancelled)
+            || !self.core.hw_open()
+        {
+            return Err(e);
+        }
+        self.replaced.push_back(now);
+        self.core
+            .log(&format!("sound decoder failed ({e}): making a new one"));
+        self.pending = None;
+        self.chunk = None;
+        // The old one goes first.
+        *decoder = Box::new(Gone);
+        *decoder = self
+            .core
+            .platform
+            .audio_decoder(cfg)
+            .ok_or_else(|| Error::platform(format!("no new sound decoder after: {e}")))?;
+        Ok(())
+    }
+
+    fn step(&mut self) -> Step<()> {
         let g = self.core.gen();
         if g != self.gen {
             self.reset(g)?;
+        }
+        if self.path.is_none() {
+            std::thread::sleep(Duration::from_millis(20));
+            return Ok(());
         }
         self.follow_control();
         let mut busy = false;
@@ -193,6 +331,7 @@ impl Lane {
         }
     }
 
+    /// Counts a revival; false once there have been too many lately.
     fn may_revive(&mut self) -> bool {
         let now = Instant::now();
         while self
@@ -217,9 +356,9 @@ impl Lane {
     }
 
     /// Gets the next piece of output ready. True if anything moved.
-    fn next_chunk(&mut self) -> Result<bool> {
+    fn next_chunk(&mut self) -> Step<bool> {
         match &mut self.path {
-            AudioPath::Passthrough { .. } => {
+            Some(AudioPath::Passthrough { .. }) => {
                 let p = match self.core.audio.pop(self.gen, Duration::from_millis(4)) {
                     Pop::Packet(p) => p,
                     Pop::Ended => {
@@ -247,7 +386,8 @@ impl Lane {
                 });
                 Ok(true)
             }
-            AudioPath::Decode { .. } => self.decode(),
+            Some(AudioPath::Decode { .. }) => self.decode(),
+            None => Ok(false),
         }
     }
 
@@ -257,7 +397,7 @@ impl Lane {
         if self.out.is_some() {
             return;
         }
-        let AudioPath::Passthrough { format, label } = &mut self.path else {
+        let Some(AudioPath::Passthrough { format, label }) = &mut self.path else {
             return;
         };
         if format.encoding == encoding::E_AC3
@@ -274,14 +414,14 @@ impl Lane {
         }
     }
 
-    fn decode(&mut self) -> Result<bool> {
+    fn decode(&mut self) -> Step<bool> {
         let mut moved = false;
         let keep = self.keep_from();
-        let AudioPath::Decode {
+        let Some(AudioPath::Decode {
             decoder, filters, ..
-        } = &mut self.path
+        }) = &mut self.path
         else {
-            unreachable!()
+            return Ok(false);
         };
         // Feed.
         for _ in 0..4 {
@@ -289,8 +429,14 @@ impl Lane {
                 Some(p) => p,
                 None => match self.core.audio.pop(self.gen, Duration::ZERO) {
                     Pop::Packet(mut p) => {
-                        for f in filters.iter_mut() {
-                            f.apply(&mut p)?;
+                        // A packet the filters can't make sense of is skipped, not the sound.
+                        if filters
+                            .iter_mut()
+                            .try_for_each(|f| f.apply(&mut p))
+                            .is_err()
+                        {
+                            moved = true;
+                            continue;
                         }
                         p
                     }
@@ -301,7 +447,7 @@ impl Lane {
                     _ => break,
                 },
             };
-            if decoder.queue(&p.data, p.pts)? {
+            if decoder.queue(&p.data, p.pts).map_err(Fault::Decoder)? {
                 moved = true;
             } else {
                 self.pending = Some(p);
@@ -309,26 +455,24 @@ impl Lane {
             }
         }
         // Take PCM out, trimmed to the target.
-        if let Some(pcm) = decoder.dequeue(Duration::from_millis(if moved { 0 } else { 3 }))? {
+        let wait = Duration::from_millis(if moved { 0 } else { 3 });
+        if let Some(pcm) = decoder.dequeue(wait).map_err(Fault::Decoder)? {
             moved = true;
             let fmt = decoder
                 .format()
-                .ok_or_else(|| Error::platform("audio decoder gave no format"))?;
+                .ok_or_else(|| Fault::Decoder(Error::platform("audio decoder gave no format")))?;
             let mut data = pcm.data;
             let mut pts = pcm.pts;
             if let Some(k) = keep {
                 if pts < k {
-                    let fb = fmt.frame_bytes();
-                    let frames =
-                        ((k - pts).0 as i128 * fmt.sample_rate as i128 / 1_000_000) as usize;
-                    let cut = (frames * fb).min(data.len());
+                    let cut = trim_bytes(k - pts, fmt.sample_rate, fmt.frame_bytes(), data.len());
                     data.drain(..cut);
                     pts = k;
                 }
             }
             if !data.is_empty() {
-                let frames = data.len() / fmt.frame_bytes().max(1);
-                let dur = Us((frames as i64) * 1_000_000 / fmt.sample_rate.max(1) as i64);
+                let frames = (data.len() / fmt.frame_bytes().max(1)) as i64;
+                let dur = Us(frames * 1_000_000 / fmt.sample_rate.max(1) as i64);
                 self.chunk = Some(Chunk {
                     data,
                     pts,
@@ -341,24 +485,36 @@ impl Lane {
     }
 
     /// Writes the current chunk into the output. True if anything was written.
-    fn write(&mut self) -> Result<bool> {
-        let Some(chunk) = self.chunk.as_mut() else {
+    fn write(&mut self) -> Step<bool> {
+        let Some(chunk) = self.chunk.as_ref() else {
             return Ok(false);
         };
-        // The picture is playing on its own (the sound starts later than it): the first sound
-        // waits until it is due, or the clock would jump to it.
+        // Into a fresh output while the clock runs (the picture plays on its own, or the old
+        // output died): sound from before now is dropped, and sound from later waits until
+        // it is due. Either way the clock would jump to it.
         let clock = &self.core.clock;
-        if self.anchor.is_none() && clock.running() && !clock.from_audio() {
+        if self.anchor.is_none() && clock.running() {
             let now = clock.now(self.core.now_ns());
+            if chunk.pts + chunk.dur < now {
+                self.chunk = None;
+                return Ok(true);
+            }
             if chunk.pts > now + Us::from_ms(40) {
                 return Ok(false);
             }
         }
+        if let Some(at) = self.revive_at {
+            if Instant::now() < at {
+                return Ok(false);
+            }
+            self.revive_at = None;
+        }
         let format = match &self.path {
-            AudioPath::Passthrough { format, .. } => *format,
-            AudioPath::Decode { decoder, .. } => decoder
+            Some(AudioPath::Passthrough { format, .. }) => *format,
+            Some(AudioPath::Decode { decoder, .. }) => decoder
                 .format()
-                .ok_or_else(|| Error::platform("no PCM format"))?,
+                .ok_or_else(|| Fault::Decoder(Error::platform("no PCM format")))?,
+            None => return Ok(false),
         };
         if self.out_format != Some(format) {
             // A new output (the stream changed format) counts from zero: so does the clock's
@@ -369,13 +525,19 @@ impl Lane {
             self.gaps.clear();
         }
         if self.out.is_none() {
-            let mut o = self.core.platform.audio_output(&format)?;
-            o.set_volume(*lock(&self.core.volume));
-            self.out = Some(o);
-            self.out_format = Some(format);
-            self.running = false;
-            self.out_worked = false;
+            match self.core.platform.audio_output(&format) {
+                Ok(mut o) => {
+                    o.set_volume(*lock(&self.core.volume));
+                    self.out = Some(o);
+                    self.out_format = Some(format);
+                    self.running = false;
+                    self.out_worked = false;
+                    self.follow_control();
+                }
+                Err(e) => return self.output_failed(e),
+            }
         }
+        let chunk = self.chunk.as_mut().unwrap();
         let out = self.out.as_mut().unwrap();
         let len = chunk.data.len();
         let left = len - chunk.at;
@@ -384,22 +546,12 @@ impl Lane {
         let dur = Us(chunk.dur.0 * left as i64 / len as i64);
         let n = match out.write(&chunk.data[chunk.at..], pts, dur, Duration::from_millis(8)) {
             Ok(n) => n,
-            Err(e) if self.out_worked && self.may_revive() => {
-                // The output died under us (Android's dead AudioTrack: HDMI replugged, the
-                // audio server restarted). A new one carries on from here; what the old one
-                // held is lost, and the clock re-anchors on the new one.
-                self.core
-                    .log(&format!("sound output died ({e}): opening a new one"));
-                self.out = None;
-                self.out_format = None;
-                self.anchor = None;
-                self.played = Us::ZERO;
-                self.gaps.clear();
-                self.running = false;
-                return Ok(true);
-            }
-            Err(e) => return Err(e),
+            Err(e) => return self.output_failed(e),
         };
+        chunk.at += n;
+        if chunk.at >= chunk.data.len() {
+            self.chunk = None;
+        }
         if n > 0 {
             if self.anchor.is_none() {
                 self.anchor = Some(pts);
@@ -407,12 +559,32 @@ impl Lane {
             self.drained_by = None;
             self.written_since_flush = true;
             self.out_worked = true;
-        }
-        chunk.at += n;
-        if chunk.at >= chunk.data.len() {
-            self.chunk = None;
+            self.reviving = false;
         }
         Ok(n > 0)
+    }
+
+    /// The output failed. One that worked died under us (Android's dead AudioTrack: HDMI
+    /// replugged, the audio server restarted), and a new one may fail too while the link comes
+    /// back: open another in a moment, a few times. What the dead one held is lost, and the
+    /// clock re-anchors on the new one. Anything else is control's to decide.
+    fn output_failed(&mut self, e: Error) -> Step<bool> {
+        if (self.out_worked || self.reviving) && self.may_revive() {
+            let n = self.revived.len() as u32;
+            self.core
+                .log(&format!("sound output failed ({e}): opening a new one"));
+            self.out = None;
+            self.out_format = None;
+            self.anchor = None;
+            self.played = Us::ZERO;
+            self.gaps.clear();
+            self.running = false;
+            self.out_worked = false;
+            self.reviving = true;
+            self.revive_at = Some(Instant::now() + REVIVE_STEP * (n - 1));
+            return Ok(true);
+        }
+        Err(Fault::Output(e))
     }
 
     /// The hardware plays what it is given back to back, so a hole in the file's audio would
@@ -492,5 +664,21 @@ impl Lane {
                 gen: self.gen,
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trimming_never_overflows() {
+        // 48 kHz stereo 16-bit: 10 ms is 480 frames of 4 bytes.
+        assert_eq!(trim_bytes(Us::from_ms(10), 48_000, 4, 10_000), 1_920);
+        assert_eq!(trim_bytes(Us::from_ms(10), 48_000, 4, 1_000), 1_000);
+        assert_eq!(trim_bytes(Us::from_ms(-5), 48_000, 4, 1_000), 0);
+        // Two hours at 192 kHz in 8 channels of 32 bits: far past 32 bits, clamped to the data.
+        let len = 1 << 20;
+        assert_eq!(trim_bytes(Us::from_secs(7_200), 192_000, 32, len), len);
     }
 }

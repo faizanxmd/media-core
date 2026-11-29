@@ -85,6 +85,11 @@ fn audio_plan(t: &Track, p: &dyn Platform, prefs: &Prefs) -> Option<AudioOption>
     })
 }
 
+/// Can audio track `t` play here at all? Nothing is made to find out.
+pub(super) fn playable(t: &Track, p: &dyn Platform, prefs: &Prefs) -> bool {
+    audio_plan(t, p, prefs).is_some()
+}
+
 /// Builds the chosen way to play audio track `t`.
 pub(super) fn audio_path(t: &Track, p: &dyn Platform, prefs: &Prefs) -> Result<AudioPath> {
     let a = t.audio.clone().unwrap_or_default();
@@ -107,7 +112,8 @@ pub(super) fn audio_path(t: &Track, p: &dyn Platform, prefs: &Prefs) -> Result<A
                         return Ok(AudioPath::Decode {
                             decoder,
                             filters: crate::codec::build_filters(&cfg.filters),
-                            label: cfg.label,
+                            label: cfg.label.clone(),
+                            cfg: Box::new(cfg),
                         });
                     }
                 }

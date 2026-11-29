@@ -6,7 +6,7 @@ use super::subs::Store;
 use super::{Cue, Event, Listener, Options, Phase, SeekMode, Snapshot, Stats};
 use crate::error::Error;
 use crate::io::Source;
-use crate::media::{Kind, TrackId};
+use crate::media::{Kind, Track, TrackId};
 use crate::platform::{AudioDecoder, AudioFormat, Platform};
 use crate::time::Us;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -46,7 +46,19 @@ pub(super) enum Msg {
         gen: u64,
         error: Error,
     },
+    /// A lane replaced a decoder that failed: the pipeline restarts from where it is.
+    Repaired {
+        kind: Kind,
+        gen: u64,
+    },
+    /// A lane can't go on (in generation `gen`): no decoder, the output refused, no way to play.
     LaneError {
+        kind: Kind,
+        gen: u64,
+        error: Error,
+    },
+    /// A lane's thread panicked: it is gone for good.
+    LaneCrashed {
         kind: Kind,
         error: Error,
     },
@@ -65,7 +77,17 @@ pub(super) enum AudioPath {
         /// Packet transforms before the decoder (PCM the decoder can't take as it is).
         filters: Vec<Box<dyn crate::codec::Filter>>,
         label: String,
+        /// What the decoder was made for: a failed one is replaced with another of the same.
+        cfg: Box<crate::codec::DecoderConfig>,
     },
+}
+
+/// The sound control wants next: the audio lane builds its way to the speakers itself, after
+/// letting go of the old one (TVs often allow one audio decoder at a time).
+pub(super) struct AudioWant {
+    pub track: Track,
+    /// Sending it to the TV compressed is allowed (not when the TV turned that down).
+    pub passthrough: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -89,15 +111,19 @@ pub(super) struct Core {
     pub audio: Queue,
     pub subs: Queue,
     pub stop: AtomicBool,
-    /// Whether decoders exist (they draw on the app's surface) and whether new ones are still
+    /// Who may hold decoders (they draw on the app's surface), and whether new ones are still
     /// allowed. Closing waits only for these, not for network threads, so it is quick.
     hw: Mutex<Hw>,
     hw_cv: Condvar,
+    /// The audio lane sends compressed sound to the TV (rather than decoding it).
+    pub audio_passthrough: AtomicBool,
+    /// The video lane makes a new decoder at its next restart, instead of flushing the old one.
+    pub replace_video: AtomicBool,
     /// Control's word to the audio lane: the output should be playing.
     pub audio_run: AtomicBool,
     pub volume: Mutex<f32>,
-    /// A new audio path for the audio lane to pick up at the next generation.
-    pub audio_next: Mutex<Option<AudioPath>>,
+    /// The sound for the audio lane to pick up at the next generation.
+    pub audio_next: Mutex<Option<AudioWant>>,
     pub stats: Mutex<Stats>,
     pub phase: Mutex<Option<Phase>>,
     pub playing: AtomicBool,
@@ -150,6 +176,8 @@ impl Core {
             stop: AtomicBool::new(false),
             hw: Mutex::new(Hw::default()),
             hw_cv: Condvar::new(),
+            audio_passthrough: AtomicBool::new(false),
+            replace_video: AtomicBool::new(false),
             audio_run: AtomicBool::new(false),
             volume: Mutex::new(1.0),
             audio_next: Mutex::new(None),
@@ -183,20 +211,20 @@ impl Core {
         self.gen.load(Ordering::Acquire)
     }
 
-    /// Claims the right to create decoders; false once closing has begun.
-    pub fn take_hw(&self) -> bool {
+    /// Claims the right to hold decoders; None once closing has begun. The claim ends when the
+    /// token drops, however its thread ends (a panic too), so closing never waits for nothing.
+    pub fn take_hw(self: &Arc<Self>) -> Option<HwToken> {
         let mut h = lock(&self.hw);
         if h.closed {
-            return false;
+            return None;
         }
-        h.held = true;
-        true
+        h.holders += 1;
+        Some(HwToken(self.clone()))
     }
 
-    /// Every decoder is gone.
-    pub fn release_hw(&self) {
-        lock(&self.hw).held = false;
-        self.hw_cv.notify_all();
+    /// New decoders are still allowed (closing hasn't begun).
+    pub fn hw_open(&self) -> bool {
+        !lock(&self.hw).closed
     }
 
     /// Forbids new decoders and waits (at most `max`) until the existing ones are gone.
@@ -204,7 +232,7 @@ impl Core {
         let mut h = lock(&self.hw);
         h.closed = true;
         let deadline = Instant::now() + max;
-        while h.held {
+        while h.holders > 0 {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 break;
@@ -333,5 +361,23 @@ pub(super) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 #[derive(Default)]
 struct Hw {
     closed: bool,
-    held: bool,
+    holders: usize,
+}
+
+/// A claim on the hardware: decoders may exist while one is alive.
+pub(super) struct HwToken(Arc<Core>);
+
+impl HwToken {
+    /// Another claim for a thread that takes over decoders made under this one.
+    pub fn share(&self) -> HwToken {
+        lock(&self.0.hw).holders += 1;
+        HwToken(self.0.clone())
+    }
+}
+
+impl Drop for HwToken {
+    fn drop(&mut self) {
+        lock(&self.0.hw).holders -= 1;
+        self.0.hw_cv.notify_all();
+    }
 }

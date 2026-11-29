@@ -169,15 +169,17 @@ fn decoder_frozen_by_a_seek_is_restarted() {
 }
 
 #[test]
-fn decoder_that_stays_frozen_fails() {
+fn decoder_that_keeps_freezing_fails() {
+    // Every decoder made freezes after a second of pictures, and a flush doesn't help.
     let cfg = SimConfig {
-        freeze_after_flush: (2..20).collect(),
+        freeze_after_frames: Some((24, 100)),
         ..Default::default()
     };
     let mut r = start_on(MKV, Options::default(), cfg);
     r.wait(5.0, "ready", |r| r.phase() == Some(Phase::Ready));
-    r.p().seek(Us::from_secs(12), SeekMode::Exact);
-    r.wait(15.0, "failed", |r| r.phase() == Some(Phase::Failed));
+    r.wait(20.0, "failed", |r| r.phase() == Some(Phase::Failed));
+    // A flush first, then new decoders, then the end.
+    assert_eq!(r.world.lock().unwrap().video_decoders, 3);
     assert!(r.errors().iter().any(|e| e.starts_with("platform")));
     assert!(r.close() < Duration::from_secs(1));
 }

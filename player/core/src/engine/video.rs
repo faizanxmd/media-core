@@ -6,7 +6,7 @@
 //! lane's own timing jitter never shows. Late frames are dropped one by one, never "to the next
 //! keyframe": a short hiccup costs a few frames, not seconds of picture.
 
-use super::core::{Core, Msg};
+use super::core::{Core, HwToken, Msg};
 use super::queue::Pop;
 use super::select::VideoSetup;
 use super::Event;
@@ -15,6 +15,7 @@ use crate::media::{Kind, Packet};
 use crate::platform::{VideoDecoder, VideoOut};
 use crate::time::Us;
 use std::collections::VecDeque;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -52,7 +53,7 @@ struct Lane {
     replaced: Vec<Instant>,
 }
 
-pub(super) fn run(core: Arc<Core>, setup: VideoSetup, aspect: f32) {
+pub(super) fn run(core: Arc<Core>, setup: VideoSetup, aspect: f32, _hw: HwToken) {
     let now = core.now_ns();
     let mut lane = Lane {
         core,
@@ -77,13 +78,16 @@ pub(super) fn run(core: Arc<Core>, setup: VideoSetup, aspect: f32) {
     };
     while !lane.core.stopping() {
         if let Err(e) = lane.step() {
-            // A codec error mid-film: a new decoder, restarted where we are (control counts
-            // it as a stall), as ExoPlayer recovers once from a codec error. Repeated, it's
-            // the end.
+            // A codec error mid-film: a new decoder, and control restarts the pipeline where
+            // it is, as ExoPlayer recovers from a codec error. Repeated, it's the end.
             match lane.replace_decoder(e) {
-                Ok(()) => lane.core.send(Msg::VideoStall { gen: lane.gen }),
+                Ok(()) => lane.core.send(Msg::Repaired {
+                    kind: Kind::Video,
+                    gen: lane.gen,
+                }),
                 Err(error) => lane.core.send(Msg::LaneError {
                     kind: Kind::Video,
+                    gen: lane.gen,
                     error,
                 }),
             }
@@ -130,7 +134,11 @@ impl Lane {
         let now = Instant::now();
         self.replaced
             .retain(|t| now.duration_since(*t) <= REPLACE_WINDOW);
-        if self.replaced.len() >= MAX_REPLACED || matches!(e, Error::Cancelled) {
+        // Closing: the surface may be gone, so no new decoder may draw on it.
+        if self.replaced.len() >= MAX_REPLACED
+            || matches!(e, Error::Cancelled)
+            || !self.core.hw_open()
+        {
             return Err(e);
         }
         self.replaced.push(now);
@@ -150,9 +158,10 @@ impl Lane {
     }
 
     fn reset(&mut self, gen: u64) -> Result<()> {
-        self.held.clear();
-        self.s.decoder.flush()?;
+        // First: whatever fails below fails for this generation, and waits for the next one
+        // instead of being tried again at once.
         self.gen = gen;
+        self.held.clear();
         self.keep_from = None;
         self.waiting_key = true;
         self.pending = None;
@@ -163,7 +172,11 @@ impl Lane {
         self.drops_in_row = 0;
         self.last_out_ns = self.core.now_ns();
         self.stall_sent = false;
-        Ok(())
+        // A decoder that froze again after a flush gets replaced instead.
+        if self.core.replace_video.swap(false, Ordering::AcqRel) {
+            return self.replace_decoder(Error::platform("the decoder stopped making pictures"));
+        }
+        self.s.decoder.flush()
     }
 
     fn step(&mut self) -> Result<()> {

@@ -4,8 +4,34 @@
 mod common;
 
 use common::*;
-use coreplayer::engine::{Options, Phase, SeekMode};
+use coreplayer::codec::audio::encoding;
+use coreplayer::engine::{Event, Options, Phase, Player, SeekMode};
+use coreplayer::media::{Kind, TrackId};
+use coreplayer::sim::{SimConfig, SimPlatform};
 use coreplayer::Us;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+fn audio_track(r: &Run, mime: &str) -> TrackId {
+    r.opened()
+        .tracks
+        .iter()
+        .find(|t| t.kind == Kind::Audio && t.mime == mime)
+        .unwrap_or_else(|| panic!("no {mime} track"))
+        .id
+}
+
+fn switched_to(r: &Run, id: TrackId) -> bool {
+    r.events
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|e| matches!(e, Event::TracksChanged { audio: Some(a), .. } if *a == id))
+}
+
+fn shown_n(r: &Run) -> usize {
+    r.world.lock().unwrap().shown.len()
+}
 
 // ---- Endings ----
 
@@ -95,5 +121,231 @@ fn the_last_picture_is_shown_before_the_end() {
         "ended at {:?}",
         r.last_shown()
     );
+    r.close();
+}
+
+// ---- Hardware that fails ----
+
+#[test]
+fn a_sound_decoder_that_fails_is_replaced() {
+    let cfg = SimConfig {
+        passthrough: Vec::new(),
+        audio_errors: vec![80],
+        ..Default::default()
+    };
+    let mut r = start_on(MKV, Options::default(), cfg);
+    r.wait(8.0, "the decoder to fail", |r| {
+        r.world.lock().unwrap().audio_failures == 1
+    });
+    let at = r.last_heard();
+    r.wait(3.0, "sound again", |r| {
+        r.last_heard() > at + Us::from_secs(1)
+    });
+    assert_eq!(r.world.lock().unwrap().audio_decoders, 2);
+    assert_eq!(r.phase(), Some(Phase::Ready));
+    assert!(r.errors().is_empty(), "{:?}", r.errors());
+    r.close();
+}
+
+#[test]
+fn flushes_that_fail_do_not_stop_playback() {
+    let cfg = SimConfig {
+        passthrough: Vec::new(),
+        video_flush_errors: vec![1, 2],
+        audio_flush_errors: vec![1, 2],
+        ..Default::default()
+    };
+    let mut r = start_on(MKV, Options::default(), cfg);
+    r.wait(6.0, "2 s in", |r| {
+        r.p().snapshot().position > Us::from_secs(2)
+    });
+    r.p().seek(Us::from_secs(12), SeekMode::Exact);
+    r.wait(6.0, "playing from 12 s", |r| {
+        r.shown_from(Us::from_ms(12_500)) > 0
+    });
+    r.wait(3.0, "sound from 12 s", |r| {
+        r.last_heard() > Us::from_ms(12_500)
+    });
+    let w = r.world.lock().unwrap();
+    assert!(
+        w.decoder_flushes < 8 && w.audio_flushes < 8,
+        "{} and {} flushes: a spin",
+        w.decoder_flushes,
+        w.audio_flushes
+    );
+    drop(w);
+    assert!(r.errors().is_empty(), "{:?}", r.errors());
+    r.close();
+}
+
+#[test]
+fn a_new_sound_output_that_dies_at_once_is_tried_again() {
+    // The HDMI link takes a moment to come back: the first two outputs after it dropped are
+    // dead from the start.
+    let cfg = SimConfig {
+        audio_deaths: vec![150],
+        dead_after_death: 2,
+        ..Default::default()
+    };
+    let mut r = start_on(MKV, Options::default(), cfg);
+    r.wait(8.0, "the output to die", |r| {
+        r.world.lock().unwrap().audio_deaths == 1
+    });
+    let at = r.last_heard();
+    r.wait(4.0, "sound again", |r| {
+        r.last_heard() > at + Us::from_secs(1)
+    });
+    let w = r.world.lock().unwrap();
+    assert!(w.audio_outputs >= 4, "{} outputs", w.audio_outputs);
+    // The output died, not the TV's taste for compressed sound: it still decodes it.
+    assert_eq!(w.outputs.last(), Some(&encoding::AC3));
+    drop(w);
+    assert!(r.errors().is_empty(), "{:?}", r.errors());
+    r.close();
+}
+
+#[test]
+fn a_panic_in_the_sound_leaves_the_picture_playing() {
+    let cfg = SimConfig {
+        audio_panics: vec![60],
+        ..Default::default()
+    };
+    let mut r = start_on(DUAL, Options::default(), cfg);
+    r.wait(8.0, "the panic", |r| r.world.lock().unwrap().writes >= 60);
+    std::thread::sleep(Duration::from_millis(300));
+    let n = shown_n(&r);
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(shown_n(&r) >= n + 20, "the picture stopped");
+    // Asking for the other sound must not leave the player waiting for a lane that is gone.
+    let fre = audio_track(&r, "audio/mp4a-latm");
+    r.p().select_audio(fre);
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(r.phase(), Some(Phase::Ready));
+    let n = shown_n(&r);
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(
+        shown_n(&r) >= n + 20,
+        "the picture stopped after the switch"
+    );
+    assert!(r.close() < Duration::from_secs(1));
+}
+
+#[test]
+fn failed_is_final() {
+    // Every decoder fails at its first picture.
+    let cfg = SimConfig {
+        video_errors: (1..=200).collect(),
+        ..Default::default()
+    };
+    let mut r = start_on(MKV, Options::default(), cfg);
+    r.wait(10.0, "failed", |r| r.phase() == Some(Phase::Failed));
+    std::thread::sleep(Duration::from_millis(200));
+    let made = r.world.lock().unwrap().video_decoders;
+    let phases = r.phases().len();
+    r.p().seek(Us::from_secs(5), SeekMode::Exact);
+    r.p().pause();
+    r.p().play();
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(r.phase(), Some(Phase::Failed));
+    assert_eq!(&r.phases()[phases..], &[] as &[Phase]);
+    assert_eq!(r.world.lock().unwrap().video_decoders, made);
+    assert!(r.close() < Duration::from_secs(1));
+}
+
+#[test]
+fn a_decoder_that_freezes_mid_film_is_replaced() {
+    // Freezes after 60 pictures, and a flush doesn't bring it back.
+    let cfg = SimConfig {
+        freeze_after_frames: Some((60, 1)),
+        ..Default::default()
+    };
+    let mut r = start_on(MKV, Options::default(), cfg);
+    r.wait(12.0, "pictures from a new decoder", |r| {
+        r.world.lock().unwrap().video_decoders == 2 && r.shown_from(Us::from_ms(4_000)) > 24
+    });
+    assert_eq!(r.phase(), Some(Phase::Ready));
+    assert!(r.errors().is_empty(), "{:?}", r.errors());
+    r.close();
+}
+
+#[test]
+fn closing_after_the_app_panicked_is_quick() {
+    // The app's listener throws (a JNI callback gone wrong) on the control thread.
+    let platform = Arc::new(SimPlatform::new(SimConfig::default()));
+    let thrown = Arc::new(Mutex::new(false));
+    let t = thrown.clone();
+    let player = Player::open(
+        MKV,
+        platform,
+        Arc::new(move |e: Event| {
+            if matches!(e, Event::FirstFrame) && !std::mem::replace(&mut *t.lock().unwrap(), true) {
+                panic!("the app threw");
+            }
+        }),
+        Options::default(),
+    );
+    let end = Instant::now() + Duration::from_secs(5);
+    while !*thrown.lock().unwrap() {
+        assert!(Instant::now() < end, "no first frame");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    let t = Instant::now();
+    drop(player);
+    assert!(
+        t.elapsed() < Duration::from_millis(500),
+        "{:?}",
+        t.elapsed()
+    );
+}
+
+// ---- Switching sound ----
+
+#[test]
+fn switching_sound_on_a_tv_with_one_decoder() {
+    let cfg = SimConfig {
+        passthrough: Vec::new(),
+        ..Default::default()
+    };
+    let mut r = start_on(DUAL, Options::default(), cfg);
+    r.wait(6.0, "1 s in", |r| {
+        r.p().snapshot().position > Us::from_secs(1)
+    });
+    let fre = audio_track(&r, "audio/mp4a-latm");
+    r.p().select_audio(fre);
+    r.wait(2.0, "the switch", |r| switched_to(r, fre));
+    let at = r.p().snapshot().position;
+    r.wait(4.0, "French sound", |r| {
+        r.last_heard() > at + Us::from_secs(1)
+    });
+    assert_eq!(r.world.lock().unwrap().audio_decoders, 2);
+    assert!(r.errors().is_empty(), "{:?}", r.errors());
+    r.close();
+}
+
+#[test]
+fn a_tv_that_turned_passthrough_down_is_not_asked_again() {
+    let cfg = SimConfig {
+        refuse_passthrough: true,
+        ..Default::default()
+    };
+    let mut r = start_on(DUAL, Options::default(), cfg);
+    r.wait(6.0, "1 s in", |r| {
+        r.p().snapshot().position > Us::from_secs(1)
+    });
+    let eng = audio_track(&r, "audio/ac3");
+    let fre = audio_track(&r, "audio/mp4a-latm");
+    r.p().select_audio(fre);
+    r.wait(2.0, "French", |r| switched_to(r, fre));
+    std::thread::sleep(Duration::from_millis(500));
+    r.events.lock().unwrap().clear();
+    r.p().select_audio(eng);
+    r.wait(2.0, "English", |r| switched_to(r, eng));
+    let at = r.p().snapshot().position;
+    r.wait(4.0, "English sound", |r| {
+        r.last_heard() > at + Us::from_secs(1)
+    });
+    assert_eq!(r.world.lock().unwrap().refused_outputs, 1);
+    assert!(r.errors().is_empty(), "{:?}", r.errors());
     r.close();
 }

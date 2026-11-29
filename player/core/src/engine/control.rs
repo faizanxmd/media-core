@@ -4,7 +4,7 @@
 //! clock runs only while the app wants to play. Every seek, track change and recovery goes
 //! through `seek`, so there is exactly one way the pipeline restarts.
 
-use super::core::{lock, AudioPath, Core, Msg, SeekTarget};
+use super::core::{lock, AudioWant, Core, Msg, SeekTarget};
 use super::loader::{self, LoaderControl, Roles};
 use super::select::{self, VideoSetup};
 use super::{audio, subs, video, Event, Opened, Phase, SeekMode};
@@ -13,6 +13,7 @@ use crate::error::{Error, Result};
 use crate::io;
 use crate::media::{Kind, MediaInfo};
 use crate::time::Us;
+use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::Arc;
@@ -53,29 +54,32 @@ struct Ctl {
     audio_ended: bool,
     /// The audio lane failed: carry on without sound rather than stop.
     audio_broken: bool,
-    /// The sound goes to the TV compressed; if the TV turns it down, decode it here instead.
-    passthrough: bool,
+    /// The audio lane's thread is gone (it panicked): no sound until the film is opened again.
+    audio_gone: bool,
+    /// The TV turned compressed sound down once: every track is decoded here from then on.
+    passthrough_refused: bool,
     /// The file's keyframe times, when it has an index.
     keyframes: Vec<Us>,
     started_at: Option<Instant>,
     seek_at: Instant,
     first_frame_done: bool,
-    /// Decoder restarts since the last picture came out.
-    stalls: u32,
+    /// When the video decoder froze, lately.
+    stalls: VecDeque<Instant>,
     retries: u32,
     retry_at: Option<Instant>,
 }
 
-/// Restarts of a frozen video decoder before giving up on it.
-const MAX_STALL_RESTARTS: u32 = 3;
+/// Restarts of a frozen video decoder in `STALL_WINDOW` before giving up on it.
+const MAX_STALL_RESTARTS: usize = 3;
+const STALL_WINDOW: Duration = Duration::from_secs(30);
 
 pub(super) fn run(core: Arc<Core>, rx: Receiver<Msg>, uri: String) {
     let opened_at = Instant::now();
     let mut ctl = match open(&core, &uri) {
         Ok(c) => c,
         Err(e) => {
-            // Whatever decoders open() made were dropped on the way out.
-            core.release_hw();
+            // Whatever decoders open() made were dropped on the way out, and its claim on
+            // the hardware with them.
             if matches!(e, Error::Cancelled) {
                 return;
             }
@@ -106,11 +110,11 @@ pub(super) fn run(core: Arc<Core>, rx: Receiver<Msg>, uri: String) {
     }
     core.stop.store(true, Ordering::Release);
     ctl.loader.wake();
-    // Decoders first: closing the player waits for exactly this.
+    // Decoders first: closing the player waits for exactly this (their claims on the
+    // hardware end with their threads).
     for t in ctl.lanes.drain(..) {
         let _ = t.join();
     }
-    core.release_hw();
     for t in ctl.others.drain(..) {
         let _ = t.join();
     }
@@ -139,9 +143,8 @@ fn open(core: &Arc<Core>, uri: &str) -> Result<Ctl> {
     let p = core.platform.as_ref();
     let prefs = &core.opts.prefs;
     // Closed while the file was opening: make no decoders for a surface that may be gone.
-    if !core.take_hw() {
-        return Err(Error::Cancelled);
-    }
+    // Declared before the decoders, so it is let go of after them.
+    let hw = core.take_hw().ok_or(Error::Cancelled)?;
 
     let video: Option<VideoSetup> = match select::video(&info, p) {
         Some(Ok(v)) => Some(v),
@@ -204,7 +207,6 @@ fn open(core: &Arc<Core>, uri: &str) -> Result<Ctl> {
         keyframes: demux.keyframes().to_vec(),
     }));
     let keyframes = demux.keyframes().to_vec();
-    let passthrough = matches!(audio_path, Some(AudioPath::Passthrough { .. }));
 
     let loader = Arc::new(LoaderControl::default());
     let (mut lanes, mut others) = (Vec::new(), Vec::new());
@@ -239,32 +241,32 @@ fn open(core: &Arc<Core>, uri: &str) -> Result<Ctl> {
             .track(v.track)
             .and_then(|t| t.video.as_ref())
             .map_or(1.0, display_aspect);
-        let c = core.clone();
+        let (c, h) = (core.clone(), hw.share());
         lanes.push(spawn(
             "cp-video",
-            |error| Msg::LaneError {
+            |error| Msg::LaneCrashed {
                 kind: Kind::Video,
                 error,
             },
-            Box::new(move || video::run(c, v, aspect)),
+            Box::new(move || video::run(c, v, aspect, h)),
         )?);
     }
     if let Some(a) = audio_path {
-        let c = core.clone();
+        let (c, h) = (core.clone(), hw.share());
         lanes.push(spawn(
             "cp-audio",
-            |error| Msg::LaneError {
+            |error| Msg::LaneCrashed {
                 kind: Kind::Audio,
                 error,
             },
-            Box::new(move || audio::run(c, a)),
+            Box::new(move || audio::run(c, a, h)),
         )?);
     }
     {
         let (c, i) = (core.clone(), info.clone());
         others.push(spawn(
             "cp-subs",
-            |error| Msg::LaneError {
+            |error| Msg::LaneCrashed {
                 kind: Kind::Subtitle,
                 error,
             },
@@ -291,12 +293,13 @@ fn open(core: &Arc<Core>, uri: &str) -> Result<Ctl> {
         video_ended: false,
         audio_ended: false,
         audio_broken: false,
-        passthrough,
+        audio_gone: false,
+        passthrough_refused: false,
         keyframes,
         started_at: None,
         seek_at: Instant::now(),
         first_frame_done: false,
-        stalls: 0,
+        stalls: VecDeque::new(),
         retries: 0,
         retry_at: None,
     })
@@ -321,6 +324,16 @@ impl Ctl {
     }
 
     fn handle(&mut self, m: Msg) {
+        if let Msg::Seek(to, _) = &m {
+            let mut asked = lock(&self.core.asked);
+            if *asked == Some(*to) {
+                *asked = None;
+            }
+        }
+        // Failed is final: the app opens the film again (or falls back) to go on.
+        if self.phase == Phase::Failed {
+            return;
+        }
         match m {
             Msg::Play(on) => {
                 // A repeated play or pause changes nothing (restarting the clock would hiccup).
@@ -344,17 +357,12 @@ impl Ctl {
                     self.core.log(&format!("seek to {to}: from the file"));
                     self.seek(to, mode)
                 }
-                let mut asked = lock(&self.core.asked);
-                if *asked == Some(to) {
-                    *asked = None;
-                }
             }
             Msg::Audio(id) => self.switch_audio(id),
             Msg::Subtitle(id) => self.switch_subtitle(id),
             Msg::Stop => {}
             Msg::VideoReady { gen, pts } if gen == self.gen => {
                 self.video_ready = Some(pts);
-                self.stalls = 0;
                 let ms = self.seek_at.elapsed().as_millis() as u32;
                 self.core.log(&format!("picture at {pts} after {ms} ms"));
                 let mut st = self.core.stats();
@@ -378,29 +386,36 @@ impl Ctl {
             },
             // After in-buffer seeks the loader may still report under an older generation.
             Msg::LoaderEnded { gen } if gen >= self.stream => self.loader_ended = true,
-            Msg::VideoStall { gen } if gen == self.gen => {
-                // The decoder froze (seen on MediaTek after 4K seeks): restart it right here,
-                // a few times; after that it is broken, and the app falls back.
-                self.stalls += 1;
-                if self.stalls > MAX_STALL_RESTARTS {
-                    self.fail(Error::platform(
-                        "the video decoder stopped producing pictures",
-                    ));
-                } else {
-                    let at = self.position();
-                    self.seek(at, SeekMode::Exact);
-                }
+            Msg::VideoStall { gen } if gen == self.gen => self.stalled(),
+            Msg::Repaired { kind, gen } if gen == self.gen => {
+                self.core
+                    .log(&format!("{kind:?} decoder replaced: restarting here"));
+                self.restart();
             }
             Msg::LoaderError { gen, error } if gen >= self.stream => self.loader_failed(error),
-            Msg::LaneError { kind, error } => match kind {
-                Kind::Audio if self.passthrough => self.decode_instead(error),
-                Kind::Audio if self.has_video() => {
-                    self.core.emit(Event::Error {
-                        kind: error.kind(),
-                        message: format!("sound: {error}"),
-                    });
-                    self.audio_broken = true;
-                    self.audio_ready = true;
+            Msg::LaneError { kind, gen, error } if gen == self.gen => match kind {
+                Kind::Audio
+                    if self.core.audio_passthrough.load(Ordering::Acquire)
+                        && !self.passthrough_refused =>
+                {
+                    self.decode_instead(error)
+                }
+                Kind::Audio if self.has_video() => self.no_sound(error),
+                Kind::Subtitle => self.core.emit(Event::Error {
+                    kind: error.kind(),
+                    message: format!("subtitles: {error}"),
+                }),
+                _ => self.fail(error),
+            },
+            // A lane that panicked is gone, whatever generation it was in.
+            Msg::LaneCrashed { kind, error } => match kind {
+                Kind::Audio => {
+                    self.audio_gone = true;
+                    if self.has_video() {
+                        self.no_sound(error);
+                    } else {
+                        self.fail(error);
+                    }
                 }
                 // Subtitles failing never stops the picture.
                 Kind::Subtitle => self.core.emit(Event::Error {
@@ -411,6 +426,63 @@ impl Ctl {
             },
             Msg::LoaderCrashed(error) => self.fail(error),
             _ => {} // a report from an older generation
+        }
+    }
+
+    /// The decoder froze (seen on MediaTek after 4K seeks). The first time a flush is tried;
+    /// after that, a new decoder; a few in a short while, and it is broken (the app falls back).
+    fn stalled(&mut self) {
+        let now = Instant::now();
+        while self
+            .stalls
+            .front()
+            .is_some_and(|t| now.duration_since(*t) > STALL_WINDOW)
+        {
+            self.stalls.pop_front();
+        }
+        self.stalls.push_back(now);
+        if self.stalls.len() > MAX_STALL_RESTARTS {
+            self.fail(Error::platform(
+                "the video decoder stopped producing pictures",
+            ));
+            return;
+        }
+        if self.stalls.len() > 1 {
+            self.core.replace_video.store(true, Ordering::Release);
+        }
+        self.restart();
+    }
+
+    /// Starts the pipeline again from where it is (after a repair): from the buffer when it
+    /// can, so nothing is read again.
+    fn restart(&mut self) {
+        let at = self.position();
+        if !self.seek_in_buffer(at, SeekMode::Exact) {
+            self.seek(at, SeekMode::Exact);
+        }
+    }
+
+    /// Plays on without sound, and stops loading it.
+    fn no_sound(&mut self, error: Error) {
+        self.core.emit(Event::Error {
+            kind: error.kind(),
+            message: format!("sound: {error}"),
+        });
+        self.audio_broken = true;
+        self.audio_ready = true;
+        self.loader.roles(self.loader_roles());
+        // Nobody will take what is loaded: let it go (the loader may push a few more).
+        self.core.audio.reset(self.gen);
+        if self.core.clock.mode() == super::clock::Mode::AwaitingAudio {
+            self.core.clock.force_run(self.core.now_ns());
+        }
+    }
+
+    /// What the loader reads: the sound only while it plays.
+    fn loader_roles(&self) -> Roles {
+        Roles {
+            audio: self.roles.audio.filter(|_| self.has_audio()),
+            ..self.roles
         }
     }
 
@@ -431,24 +503,29 @@ impl Ctl {
     }
 
     /// The TV turned the compressed sound down (or stopped taking it): decode it here, from
-    /// where we are, rather than play on silent.
+    /// where we are, rather than play on silent. Every track from now on is decoded here.
     fn decode_instead(&mut self, e: Error) {
-        self.passthrough = false;
+        self.passthrough_refused = true;
         let mut prefs = self.core.opts.prefs.clone();
         prefs.passthrough = false;
-        let track = self.roles.audio.and_then(|id| self.info.track(id));
-        match track.map(|t| select::audio_path(t, self.core.platform.as_ref(), &prefs)) {
-            Some(Ok(path)) => {
+        let p = self.core.platform.as_ref();
+        let track = self
+            .roles
+            .audio
+            .and_then(|id| self.info.track(id))
+            .filter(|t| select::playable(t, p, &prefs))
+            .cloned();
+        match track {
+            Some(track) => {
                 self.core
                     .log(&format!("passthrough failed ({e}): decoding instead"));
-                *lock(&self.core.audio_next) = Some(path);
-                let at = self.position();
-                self.seek(at, SeekMode::Exact);
+                *lock(&self.core.audio_next) = Some(AudioWant {
+                    track,
+                    passthrough: false,
+                });
+                self.restart();
             }
-            _ => self.handle(Msg::LaneError {
-                kind: Kind::Audio,
-                error: e,
-            }),
+            None => self.no_sound(e),
         }
     }
 
@@ -608,6 +685,9 @@ impl Ctl {
     }
 
     fn tick(&mut self) {
+        if self.phase == Phase::Failed {
+            return;
+        }
         if let Some(at) = self.retry_at {
             if Instant::now() >= at {
                 self.retry_at = None;
@@ -637,6 +717,7 @@ impl Ctl {
                         self.retries = 0;
                         self.core.emit(Event::Network { trouble: false });
                     }
+
                     if !self.rebuffering && self.mode == SeekMode::Keyframe {
                         // Start exactly on the picture the seek landed on.
                         if let Some(pts) = self.video_ready {
@@ -718,6 +799,10 @@ impl Ctl {
     }
 
     fn fail(&mut self, e: Error) {
+        if self.phase == Phase::Failed {
+            return;
+        }
+        self.retry_at = None;
         self.stop_clock();
         self.core.emit(Event::Error {
             kind: e.kind(),
@@ -733,28 +818,41 @@ impl Ctl {
         if self.roles.audio == Some(id) && !self.audio_broken {
             return;
         }
-        if self.roles.audio.is_none() {
-            return; // no audio lane was started; switching needs one (rare: file had none playable)
-        }
-        match select::audio_path(t, self.core.platform.as_ref(), &self.core.opts.prefs) {
-            Ok(path) => {
-                self.passthrough = matches!(path, AudioPath::Passthrough { .. });
-                *lock(&self.core.audio_next) = Some(path);
-                self.roles.audio = Some(id);
-                self.audio_broken = false;
-                self.loader.roles(self.roles);
-                let at = self.position();
-                self.seek(at, SeekMode::Exact);
-                self.core.emit(Event::TracksChanged {
-                    audio: self.roles.audio,
-                    subtitle: self.roles.subtitle,
-                });
-            }
-            Err(e) => self.core.emit(Event::Error {
+        let mut prefs = self.core.opts.prefs.clone();
+        prefs.passthrough &= !self.passthrough_refused;
+        // No lane to play it (the file had no playable sound at first, or the lane is gone),
+        // or no way to play this one here: checked without making anything.
+        let problem = if self.roles.audio.is_none() || self.audio_gone {
+            Some(Error::unsupported("sound can't be played in this session"))
+        } else if !select::playable(t, self.core.platform.as_ref(), &prefs) {
+            Some(Error::unsupported(format!(
+                "no way to play {} audio here",
+                t.codec.label()
+            )))
+        } else {
+            None
+        };
+        if let Some(e) = problem {
+            self.core.emit(Event::Error {
                 kind: e.kind(),
                 message: e.to_string(),
-            }),
+            });
+            return;
         }
+        // The lane builds it, after letting go of the old one.
+        *lock(&self.core.audio_next) = Some(AudioWant {
+            track: t.clone(),
+            passthrough: prefs.passthrough,
+        });
+        self.roles.audio = Some(id);
+        self.audio_broken = false;
+        self.loader.roles(self.loader_roles());
+        let at = self.position();
+        self.seek(at, SeekMode::Exact);
+        self.core.emit(Event::TracksChanged {
+            audio: self.roles.audio,
+            subtitle: self.roles.subtitle,
+        });
     }
 
     fn switch_subtitle(&mut self, id: Option<crate::media::TrackId>) {
