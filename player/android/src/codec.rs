@@ -37,6 +37,18 @@ pub trait RawCodec: Send {
     fn flush(&mut self) -> Result<()>;
 }
 
+/// What `AMediaCodec_dequeueInputBuffer` answered: a free buffer's index, none free for now
+/// (-1, `INFO_TRY_AGAIN_LATER`), or a codec error (any other negative).
+pub fn input_slot(idx: isize) -> Result<Option<usize>> {
+    match idx {
+        i if i >= 0 => Ok(Some(i as usize)),
+        -1 => Ok(None),
+        e => Err(coreplayer::Error::platform(format!(
+            "dequeueInputBuffer failed ({e})"
+        ))),
+    }
+}
+
 /// A line in the device log (logcat, tag CorePlayer); nothing off Android.
 pub fn log(line: &str) {
     #[cfg(target_os = "android")]
@@ -195,5 +207,19 @@ pub mod fake {
             self.primed = false;
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod slot_tests {
+    use super::input_slot;
+
+    #[test]
+    fn a_codec_error_on_input_is_an_error_not_a_full_codec() {
+        assert_eq!(input_slot(3).unwrap(), Some(3));
+        assert_eq!(input_slot(-1).unwrap(), None);
+        // AMEDIA_ERROR_UNKNOWN, and the codec's own errors: not "try again later" forever.
+        assert!(input_slot(-10000).is_err());
+        assert!(input_slot(-2).is_err());
     }
 }

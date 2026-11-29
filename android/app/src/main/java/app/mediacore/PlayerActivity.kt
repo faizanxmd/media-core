@@ -242,7 +242,8 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
                 waited >= 4_000L -> "Slow connection to ${Api.name}…"
                 else -> null
             }
-            if (waited >= 8_000L && !pinging && now - lastPingAt >= 4_000L) pingAndRecover()
+            // Core Player rebuffers and reconnects by itself: a seek from here would only restart it.
+            if (core == null && waited >= 8_000L && !pinging && now - lastPingAt >= 4_000L) pingAndRecover()
         } else {
             bufferSince = 0L
             if (st.stallNote != null && !exoBuffering) st.stallNote = null
@@ -275,7 +276,7 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
     /** When buffering drags past 8 s or silently freezes, check if the server answers and gently nudge playback. */
     private fun pingAndRecover() {
         val base = Api.base
-        if (base.isEmpty() || pinging) return
+        if (base.isEmpty() || pinging || core != null) return
         pinging = true
         lastPingAt = System.currentTimeMillis()
         scope.launch {

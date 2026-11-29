@@ -24,6 +24,8 @@ use std::time::{Duration, Instant};
 const RETRY_FOR: Duration = Duration::from_secs(8);
 /// The pump counts what it reads in steps this big (a block can take seconds on a slow link).
 const PROGRESS_STEP: usize = 16 << 10;
+/// Longest the pump's socket may stay silent before it reconnects (see `pump_timeout`).
+const PUMP_SILENCE: Duration = Duration::from_secs(7);
 
 /// Backoff for one request that keeps failing.
 struct Retry {
@@ -438,7 +440,10 @@ impl Inner {
             }
             let n = s.cache.read(offset, buf);
             if n > 0 {
-                if offset + n as u64 > s.read_pos {
+                // A cached block far ahead (an index read near the end) is no sign of where
+                // playing is: moving the reader there would let the pump run off unthrottled.
+                let in_run = offset <= s.read_pos + self.opts.read_ahead as u64;
+                if in_run && offset + n as u64 > s.read_pos {
                     s.read_pos = offset + n as u64;
                     self.wake.notify_all();
                 }
@@ -490,10 +495,25 @@ impl Inner {
             s.last_direct = Some(idx);
             drop(s);
             let block = self.fetch_block(idx, interrupts)?;
+            // Served straight from the block: the reader's place stays with playing.
+            let from = (offset - idx * self.block()) as usize;
+            let n = block.len().saturating_sub(from).min(buf.len());
+            buf[..n].copy_from_slice(&block[from..from + n]);
             s = self.lock();
             let keep = s.read_pos / self.block();
             s.cache.put(idx, block, keep);
+            if n > 0 {
+                return Ok(n);
+            }
         }
+    }
+
+    /// How long the pump's socket may sit silent before it reconnects: well short of
+    /// `read_timeout`, so a link that died without a word (Wi-Fi roaming, a dropped mobile
+    /// connection) is replaced while the reader still waits. A slow link that keeps sending
+    /// never hits it: the limit is per read.
+    fn pump_timeout(&self) -> Duration {
+        self.opts.read_timeout.min(PUMP_SILENCE)
     }
 
     /// Fetches one block by itself. A connection that drops part-way is resumed from the byte it
@@ -617,7 +637,7 @@ impl Inner {
                     from,
                     to: None,
                     connect_timeout: self.opts.connect_timeout,
-                    read_timeout: self.opts.read_timeout,
+                    read_timeout: self.pump_timeout(),
                 }
                 .send(|sock| {
                     // Seen from the start: a redirect or cancel aborts a request still waiting
@@ -682,6 +702,10 @@ impl Inner {
                 return Ok(());
             }
             s.pump_sock = r.aborter().ok();
+            // The first response was opened with the reader's timeout.
+            if let Some(sock) = &s.pump_sock {
+                let _ = sock.set_read_timeout(Some(self.pump_timeout()));
+            }
             s.error = None;
         }
         let bs = self.block();

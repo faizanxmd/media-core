@@ -328,3 +328,21 @@ fn halting_stops_a_source_still_opening() {
     assert!(matches!(r, Some(coreplayer::Error::Cancelled)), "{r:?}");
     assert!(took < Duration::from_secs(1), "{took:?}");
 }
+
+#[test]
+fn a_far_read_near_the_end_leaves_the_read_ahead_where_playing_is() {
+    let data = Arc::new(pattern(4 << 20));
+    let src = io::open(&serve(data.clone(), Mood::Good).url, small_cache()).unwrap();
+    let mut buf = vec![0u8; 1000];
+    src.read_at(0, &mut buf).unwrap();
+    // An index at the end (Cues, mfra): fetched by itself, then read again from memory.
+    let end = (4 << 20) - 1000;
+    for _ in 0..2 {
+        let n = src.read_at(end, &mut buf).unwrap();
+        assert_eq!(&buf[..n], &data[end as usize..end as usize + n]);
+    }
+    std::thread::sleep(Duration::from_millis(400));
+    // The pump stays a read-ahead (256 KB) past the start, not the whole file.
+    let got = src.stats().bytes_in;
+    assert!(got < 1 << 20, "pump ran off: {got} bytes in");
+}

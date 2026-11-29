@@ -121,6 +121,7 @@ fn prefs(lines: &[String]) -> Prefs {
             "audio" => p.audio_languages = list(),
             "subs" => p.subtitle_languages = list(),
             "subson" => p.subtitles_on = v == "1",
+            "subsdef" => p.default_subtitles = v == "1",
             "pass" => p.passthrough = v != "0",
             "sdh" => p.sdh = v == "1",
             _ => {}

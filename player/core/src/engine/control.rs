@@ -28,6 +28,19 @@ const UNDERRUN: Us = Us::from_ms(150);
 const GIVE_UP: Duration = Duration::from_secs(20);
 /// With the file gone, a seek that can't be served from what is loaded fails after this.
 const DEAD_WAIT: Duration = Duration::from_secs(1);
+/// Running dry again within this long of the last resume counts as the same bad patch.
+const REBUFFER_WINDOW: Duration = Duration::from_secs(60);
+
+/// How much to load ahead before resuming after running dry for the `streak`th time in a bad
+/// patch: more each time, so a weak link plays in longer runs instead of stuttering.
+fn rebuffer_need(streak: u32, resume_after: Us, buffer_ahead: Us) -> Us {
+    let more = match streak {
+        0 | 1 => return resume_after,
+        2 => Us::from_secs(6),
+        _ => Us::from_secs(12),
+    };
+    more.min(Us(buffer_ahead.0 / 2)).max(resume_after)
+}
 
 struct Ctl {
     core: Arc<Core>,
@@ -46,6 +59,9 @@ struct Ctl {
     target: Us,
     mode: SeekMode,
     rebuffering: bool,
+    /// Times run dry in the current bad patch, and when playing last resumed after one.
+    rebuffers: u32,
+    resumed_at: Option<Instant>,
     video_ready: Option<Us>,
     audio_ready: bool,
     /// No sound here (a track that ends before the picture, or starts after it): the clock
@@ -291,6 +307,8 @@ fn open(core: &Arc<Core>, uri: &str) -> Result<Ctl> {
         target: Us::ZERO,
         mode: SeekMode::Exact,
         rebuffering: false,
+        rebuffers: 0,
+        resumed_at: None,
         video_ready: None,
         audio_ready: false,
         audio_absent: false,
@@ -355,6 +373,9 @@ impl Ctl {
             }
             Msg::Seek(to, mode) => {
                 self.seek_at = Instant::now();
+                // A new place: its network luck starts afresh.
+                self.rebuffers = 0;
+                self.resumed_at = None;
                 let mode = self.mode_for(to, mode);
                 if self.seek_in_buffer(to, mode) {
                     self.core.log(&format!("seek to {to}: in the buffer"));
@@ -688,7 +709,11 @@ impl Ctl {
                 let video = !self.has_video() || self.video_ready.is_some() || self.video_ended;
                 let lanes = video && (self.audio_ready || self.audio_ended);
                 let need = if self.rebuffering {
-                    self.core.opts.resume_after
+                    rebuffer_need(
+                        self.rebuffers,
+                        self.core.opts.resume_after,
+                        self.core.opts.buffer_ahead,
+                    )
                 } else {
                     self.core.opts.start_after
                 };
@@ -712,6 +737,9 @@ impl Ctl {
                         self.seek_at.elapsed().as_millis(),
                         self.ahead().0 / 1000
                     ));
+                    if self.rebuffering {
+                        self.resumed_at = Some(Instant::now());
+                    }
                     self.rebuffering = false;
                     self.enter(Phase::Ready);
                     if playing {
@@ -744,6 +772,13 @@ impl Ctl {
                     && self.ahead() < UNDERRUN
                 {
                     self.stop_clock();
+                    if self
+                        .resumed_at
+                        .is_none_or(|t| t.elapsed() >= REBUFFER_WINDOW)
+                    {
+                        self.rebuffers = 0;
+                    }
+                    self.rebuffers += 1;
                     self.rebuffering = true;
                     self.seek_at = Instant::now(); // for the log: time spent waiting
                     self.core.log("ran dry: waiting for the network");
@@ -871,5 +906,25 @@ impl Ctl {
             audio: self.roles.audio,
             subtitle: id,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rebuffering_again_soon_waits_for_more() {
+        let (resume, ahead) = (Us::from_ms(2500), Us::from_secs(40));
+        assert_eq!(rebuffer_need(1, resume, ahead), resume);
+        assert_eq!(rebuffer_need(2, resume, ahead), Us::from_secs(6));
+        assert_eq!(rebuffer_need(3, resume, ahead), Us::from_secs(12));
+        assert_eq!(rebuffer_need(9, resume, ahead), Us::from_secs(12));
+        // Never past half the buffer, never below the first wait.
+        assert_eq!(
+            rebuffer_need(3, resume, Us::from_secs(10)),
+            Us::from_secs(5)
+        );
+        assert_eq!(rebuffer_need(3, resume, Us::from_secs(2)), resume);
     }
 }

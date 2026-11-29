@@ -15,12 +15,16 @@ import java.nio.ByteBuffer
 class AudioOut private constructor(
     private val track: AudioTrack,
     private val rate: Int,
+    /** PCM: the head position counts frames. Compressed, it counts bytes (frame size 1). */
+    private val pcm: Boolean,
     capacity: Int,
 ) {
     private val buf: ByteBuffer = ByteBuffer.allocateDirect(capacity)
     private val ts = AudioTimestamp()
     /** Frames counted by the track before our last flush; positions are relative to it. */
     private var base = 0L
+    /** The head right after our last flush: a count below it was reset to 0 since. */
+    private var flushHead = 0L
     /** When we last flushed: a timestamp from before it describes the old stream. */
     private var flushedAt = 0L
     /** When playing last started, and the last hardware timestamp since the flush. */
@@ -57,6 +61,7 @@ class AudioOut private constructor(
         val after = track.playbackHeadPosition.toLong() and 0xFFFFFFFFL
         // Most devices reset the head to 0 on flush; some keep counting.
         base = if (after == 0L) 0L else maxOf(before, after)
+        flushHead = after
         flushedAt = System.nanoTime()
         lastAt = 0L
     }
@@ -69,8 +74,13 @@ class AudioOut private constructor(
         val frames: Long
         // Some TVs keep returning the timestamp from before a flush until the new sound is
         // playing; taken as is, it would make the clock jump by everything played before.
-        // (The 32-bit head wraps after 24 h at 48 kHz: never within one session.)
-        if (track.getTimestamp(ts) && ts.nanoTime > flushedAt) {
+        // One from before a pause is stale the same way: it would make the sound heard look
+        // short by the whole pause. (The 32-bit head wraps after 24 h at 48 kHz: never within
+        // one session.)
+        if (track.getTimestamp(ts) && ts.nanoTime > flushedAt && ts.nanoTime > playingSince) {
+            // Some TVs reset the count late, when playing starts again after the flush: the
+            // count from before it is then no longer there to subtract.
+            if (base > 0L && ts.framePosition < flushHead) base = 0L
             frames = ts.framePosition - base
             at = ts.nanoTime
             lastFrames = frames
@@ -81,9 +91,16 @@ class AudioOut private constructor(
             // switching to it would jolt the clock.
             frames = lastFrames
             at = lastAt
+        } else if (lastAt > 0L || !pcm) {
+            // Just resumed, no fresh report yet: the engine carries the last one on from the
+            // moment playing resumed. (Compressed, the head counts bytes, not frames: only
+            // timestamps tell the time.)
+            return -1
         } else {
             // Before the first hardware timestamp: the head position, which runs slightly ahead.
-            frames = (track.playbackHeadPosition.toLong() and 0xFFFFFFFFL) - base
+            val head = track.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+            if (base > 0L && head < flushHead) base = 0L
+            frames = head - base
             at = System.nanoTime()
             if (frames <= 0) return -1
         }
@@ -159,7 +176,7 @@ class AudioOut private constructor(
                 null
             } else {
                 // One write never needs more than the biggest frame: 64 KiB covers DTS-HD MA too.
-                AudioOut(track, rate, maxOf(64 * 1024, size))
+                AudioOut(track, rate, pcm, maxOf(64 * 1024, size))
             }
         }.getOrNull()
 

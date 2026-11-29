@@ -23,6 +23,10 @@ pub struct Format(pub *mut AMediaFormat);
 
 impl Drop for Format {
     fn drop(&mut self) {
+        // getOutputFormat may answer null (a codec in a bad state): nothing to delete.
+        if self.0.is_null() {
+            return;
+        }
         // SAFETY: the pointer came from AMediaFormat_new or getOutputFormat and is deleted once.
         unsafe { AMediaFormat_delete(self.0) };
     }
@@ -58,6 +62,9 @@ impl Format {
         unsafe { AMediaFormat_setBuffer(self.0, k.as_ptr(), v.as_ptr().cast(), v.len()) }
     }
     pub fn get_int(&self, k: &str) -> Option<i32> {
+        if self.0.is_null() {
+            return None;
+        }
         let k = c(k);
         let mut v = 0;
         // SAFETY: valid format, key and out pointer.
@@ -140,20 +147,18 @@ impl RawCodec for Codec {
     }
 
     fn queue(&mut self, data: &[u8], pts_us: i64, flags: u32) -> Result<bool> {
-        // SAFETY: valid codec; a negative index means no buffer.
+        // SAFETY: valid codec; a negative index means no buffer (or an error).
         let idx = unsafe { AMediaCodec_dequeueInputBuffer(self.raw, 0) };
-        if idx < 0 {
+        let Some(idx) = crate::codec::input_slot(idx)? else {
             return Ok(false);
-        }
+        };
         let mut cap = 0usize;
         // SAFETY: idx is a dequeued input buffer of this codec.
-        let buf = unsafe { AMediaCodec_getInputBuffer(self.raw, idx as usize, &mut cap) };
+        let buf = unsafe { AMediaCodec_getInputBuffer(self.raw, idx, &mut cap) };
         if buf.is_null() || cap < data.len() {
             // Give the buffer back empty rather than leak it.
             // SAFETY: as above.
-            unsafe {
-                AMediaCodec_queueInputBuffer(self.raw, idx as usize, 0, 0, pts_us.max(0) as u64, 0)
-            };
+            unsafe { AMediaCodec_queueInputBuffer(self.raw, idx, 0, 0, pts_us.max(0) as u64, 0) };
             return Err(Error::platform(format!(
                 "input of {} bytes does not fit the decoder's {cap}",
                 data.len()
@@ -163,14 +168,7 @@ impl RawCodec for Codec {
         unsafe { ptr::copy_nonoverlapping(data.as_ptr(), buf, data.len()) };
         // SAFETY: queueing the buffer we filled.
         let st = unsafe {
-            AMediaCodec_queueInputBuffer(
-                self.raw,
-                idx as usize,
-                0,
-                data.len(),
-                pts_us.max(0) as u64,
-                flags,
-            )
+            AMediaCodec_queueInputBuffer(self.raw, idx, 0, data.len(), pts_us.max(0) as u64, flags)
         };
         if st != AMEDIA_OK {
             return Err(Error::platform(format!("queueInputBuffer failed ({st})")));
@@ -199,7 +197,7 @@ impl RawCodec for Codec {
     }
 
     fn output_int(&self, key: &str) -> Option<i32> {
-        // SAFETY: valid codec; the returned format is ours to delete (Format's drop).
+        // SAFETY: valid codec; the returned format (maybe null) is ours to delete (Format's drop).
         Format(unsafe { AMediaCodec_getOutputFormat(self.raw) }).get_int(key)
     }
 

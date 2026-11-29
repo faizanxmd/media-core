@@ -15,6 +15,9 @@ pub struct Prefs {
     /// Subtitle languages; with `subtitles_on` false, only forced subtitles in these show.
     pub subtitle_languages: Vec<String>,
     pub subtitles_on: bool,
+    /// Subtitles neither turned on nor off (a first open): the file's default subtitle track
+    /// shows, as other players do. Turned off, they stay off.
+    pub default_subtitles: bool,
     /// Prefer sending Dolby and DTS to the TV over decoding them here.
     pub passthrough: bool,
     /// Prefer the SDH (hearing impaired) subtitle track.
@@ -27,6 +30,7 @@ impl Default for Prefs {
             audio_languages: vec!["en".into()],
             subtitle_languages: vec!["en".into()],
             subtitles_on: false,
+            default_subtitles: false,
             passthrough: true,
             sdh: false,
         }
@@ -179,6 +183,16 @@ pub(super) fn pick_subtitle(
             })
             .map(|t| t.id);
     }
+    if prefs.default_subtitles {
+        // Text before pictures when a file marks more than one.
+        let default = subs
+            .iter()
+            .filter(|t| t.default)
+            .min_by_key(|t| (t.codec == crate::media::Codec::Pgs, t.id));
+        if let Some(t) = default {
+            return Some(t.id);
+        }
+    }
     let lang = audio_lang?;
     subs.iter()
         .find(|t| t.forced && t.language.eq_ignore_ascii_case(lang))
@@ -221,4 +235,63 @@ pub(super) fn track_infos(info: &MediaInfo, p: &dyn Platform, prefs: &Prefs) -> 
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::media::Codec;
+
+    fn sub(id: TrackId, codec: Codec, lang: &str, default: bool, forced: bool) -> Track {
+        Track {
+            id,
+            kind: Kind::Subtitle,
+            codec,
+            codec_id: String::new(),
+            private: std::sync::Arc::from(Vec::new()),
+            language: lang.into(),
+            name: String::new(),
+            default,
+            forced,
+            hearing_impaired: false,
+            commentary: false,
+            video: None,
+            audio: None,
+        }
+    }
+
+    #[test]
+    fn the_files_default_subtitle_shows_on_a_first_open_only() {
+        let info = MediaInfo {
+            tracks: vec![
+                sub(0, Codec::Pgs, "en", true, false),
+                sub(1, Codec::Srt, "en", true, false),
+                sub(2, Codec::Srt, "en", false, true),
+            ],
+            ..MediaInfo::default()
+        };
+        let first_open = Prefs {
+            subtitle_languages: vec![],
+            default_subtitles: true,
+            ..Prefs::default()
+        };
+        // Neither on nor off: the default, text over pictures.
+        assert_eq!(pick_subtitle(&info, &first_open, Some("en")), Some(1));
+        // Turned off: only forced ones, never the default.
+        let off = Prefs {
+            default_subtitles: false,
+            ..first_open.clone()
+        };
+        assert_eq!(pick_subtitle(&info, &off, Some("en")), Some(2));
+        assert_eq!(pick_subtitle(&info, &off, Some("hi")), None);
+        // No default in the file: forced in the audio's language, as before.
+        let plain = MediaInfo {
+            tracks: vec![
+                sub(0, Codec::Srt, "en", false, false),
+                sub(1, Codec::Srt, "en", false, true),
+            ],
+            ..MediaInfo::default()
+        };
+        assert_eq!(pick_subtitle(&plain, &first_open, Some("en")), Some(1));
+    }
 }

@@ -483,6 +483,9 @@ class CorePlayer(
             "audio=" + audio.joinToString(","),
             "subs=" + text.joinToString(","),
             "subson=" + if (!textOff && text.isNotEmpty()) "1" else "0",
+            // Neither picked nor turned off (a first open): the file's default track shows.
+            // Turned off, subtitles stay off.
+            "subsdef=" + if (!textOff && text.isEmpty()) "1" else "0",
             "pass=1",
         )
     }

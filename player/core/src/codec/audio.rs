@@ -47,9 +47,16 @@ pub fn audio_options(t: &Track) -> Result<Vec<AudioOption>> {
     match t.codec {
         Codec::Eac3 => out.push(pass(encoding::E_AC3, "DD+")),
         Codec::Ac3 => out.push(pass(encoding::AC3, "DD")),
-        Codec::Dts => {
+        // Plain DTS goes as DTS: sent as DTS-HD, TVs open a 192 kHz high-bitrate link for it,
+        // and some play it badly or not at all. A DTS-HD stream the file doesn't name as
+        // one (MKV says A_DTS for both) is found in its first frame (`dts_exss`).
+        Codec::Dts if dts_hd(t) => {
             out.push(pass(encoding::DTS_HD, "DTS-HD"));
             out.push(pass(encoding::DTS, "DTS"));
+        }
+        Codec::Dts => {
+            out.push(pass(encoding::DTS, "DTS"));
+            out.push(pass(encoding::DTS_HD, "DTS-HD"));
         }
         Codec::TrueHd => out.push(pass(encoding::DOLBY_TRUEHD, "TrueHD")),
         _ => {}
@@ -59,6 +66,25 @@ pub fn audio_options(t: &Track) -> Result<Vec<AudioOption>> {
     }
     Ok(out)
 }
+
+/// Does the container say DTS track `t` is DTS-HD (lossless, high resolution or Express), or
+/// has it more channels than the DTS core carries?
+pub fn dts_hd(t: &Track) -> bool {
+    matches!(
+        t.codec_id.as_str(),
+        "dtsh" | "dtsl" | "dtse" | "dtsx" | "A_DTS/LOSSLESS" | "A_DTS/EXPRESS"
+    ) || t.audio.as_ref().is_some_and(|a| a.channels > 6)
+}
+
+/// Does this DTS frame carry a DTS-HD extension substream (sync word 0x64582025), after its
+/// core or on its own?
+pub fn dts_exss(f: &[u8]) -> bool {
+    f.windows(4).any(|w| w == [0x64, 0x58, 0x20, 0x25])
+}
+
+/// TrueHD access units last 40 samples at 48 or 44.1 kHz (twice and four times as many at the
+/// higher rates): the same time, 1/1200 s, across a family.
+pub const TRUEHD_UNIT: Us = Us(833);
 
 /// Decoder configs for `t` (PCM output).
 pub fn options(t: &Track) -> Result<Vec<DecoderConfig>> {
@@ -221,6 +247,18 @@ fn xiph_headers(p: &[u8]) -> Result<Vec<Vec<u8>>> {
 /// needs it when the container gives no duration: the default would be 3x off for DTS.
 pub fn frame_duration(f: &[u8]) -> Option<Us> {
     let (samples, rate): (u32, u32) = match f {
+        [_, _, _, _, 0xF8, 0x72, 0x6F, 0xBA, b8, ..] => {
+            // TrueHD major sync: the sampling rate code, then 40 samples per 48/44.1 kHz.
+            let code = b8 >> 4;
+            let base = match code & 7 {
+                0 => 40,
+                1 => 80,
+                2 => 160,
+                _ => return None,
+            };
+            let rate = (if code & 8 == 0 { 48_000 } else { 44_100 }) * (base / 40);
+            (base, rate)
+        }
         [0x0B, 0x77, _, _, b4, b5, ..] if b5 >> 3 <= 10 => {
             // AC-3: always 6 blocks of 256.
             let rate = [48_000, 44_100, 32_000].get((b4 >> 6) as usize)?;
@@ -453,6 +491,60 @@ mod tests {
         ];
         assert_eq!(frame_duration(&dts), Some(Us(10_666)));
         assert_eq!(frame_duration(&[1, 2, 3]), None);
+        // TrueHD major sync at 48, 96 and 44.1 kHz.
+        let truehd = |code: u8| [0x50, 0x00, 0, 0, 0xF8, 0x72, 0x6F, 0xBA, code << 4];
+        assert_eq!(frame_duration(&truehd(0)), Some(Us(833)));
+        assert_eq!(frame_duration(&truehd(1)), Some(Us(833)));
+        assert_eq!(frame_duration(&truehd(2)), Some(Us(833)));
+        assert_eq!(frame_duration(&truehd(8)), Some(Us(907)));
+    }
+
+    fn dts_track(codec_id: &str, channels: u16) -> Track {
+        Track {
+            id: 0,
+            kind: crate::media::Kind::Audio,
+            codec: Codec::Dts,
+            codec_id: codec_id.into(),
+            private: std::sync::Arc::from(Vec::new()),
+            language: String::new(),
+            name: String::new(),
+            default: false,
+            forced: false,
+            hearing_impaired: false,
+            commentary: false,
+            video: None,
+            audio: Some(crate::media::AudioParams {
+                sample_rate: 48_000,
+                channels,
+                bits: 16,
+            }),
+        }
+    }
+
+    fn first_passthrough(t: &Track) -> i32 {
+        match audio_options(t).unwrap().first() {
+            Some(AudioOption::Passthrough { encoding, .. }) => *encoding,
+            o => panic!("{o:?}"),
+        }
+    }
+
+    #[test]
+    fn plain_dts_goes_as_dts_and_dts_hd_as_dts_hd() {
+        assert_eq!(first_passthrough(&dts_track("A_DTS", 6)), encoding::DTS);
+        assert_eq!(first_passthrough(&dts_track("dtsc", 2)), encoding::DTS);
+        assert_eq!(first_passthrough(&dts_track("dtsl", 6)), encoding::DTS_HD);
+        assert_eq!(
+            first_passthrough(&dts_track("A_DTS/LOSSLESS", 6)),
+            encoding::DTS_HD
+        );
+        assert_eq!(first_passthrough(&dts_track("A_DTS", 8)), encoding::DTS_HD);
+        // Either way the other one is still there to fall back on.
+        assert_eq!(audio_options(&dts_track("A_DTS", 6)).unwrap().len(), 4);
+        let core = [0x7F, 0xFE, 0x80, 0x01, 0, 0, 0, 0];
+        assert!(!dts_exss(&core));
+        let mut hd = core.to_vec();
+        hd.extend_from_slice(&[0x64, 0x58, 0x20, 0x25, 0, 0]);
+        assert!(dts_exss(&hd));
     }
 
     /// Writes bits big-endian, for building headers.

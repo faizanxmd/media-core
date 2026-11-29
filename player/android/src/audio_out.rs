@@ -22,7 +22,14 @@ pub struct JavaAudioOut {
     heard: Us,
     heard_at: i64,
     playing: bool,
+    /// Time spent playing since the last flush (ns), and when the current run began (0: not
+    /// running): what was heard, roughly, when the hardware never reports.
+    ran_ns: i64,
+    run_from: i64,
 }
+
+/// Room left for the output's latency when guessing what was heard from time alone.
+const UNHEARD_ALLOWANCE_NS: i64 = 500_000_000;
 
 // SAFETY: `buf` points into a direct ByteBuffer kept alive by `out` (a global ref); it is only
 // touched by the audio lane thread that owns this value.
@@ -81,6 +88,8 @@ impl JavaAudioOut {
             heard: Us::ZERO,
             heard_at: 0,
             playing: false,
+            ran_ns: 0,
+            run_from: 0,
         })
     }
 
@@ -135,6 +144,9 @@ impl AudioOutput for JavaAudioOut {
     fn play(&mut self) {
         self.void("play");
         self.playing = true;
+        if self.run_from == 0 {
+            self.run_from = mono_ns();
+        }
         // The last report is from before the pause: carry it forward from now.
         if self.heard_at > 0 {
             self.heard_at = mono_ns();
@@ -143,12 +155,19 @@ impl AudioOutput for JavaAudioOut {
     fn pause(&mut self) {
         self.void("pause");
         self.playing = false;
+        if self.run_from > 0 {
+            self.ran_ns += (mono_ns() - self.run_from).max(0);
+            self.run_from = 0;
+        }
     }
     fn flush(&mut self) {
         self.void("flush");
         self.written = Us::ZERO;
         self.heard = Us::ZERO;
         self.heard_at = 0;
+        // Flushing pauses the track too: the next run starts with the next play.
+        self.ran_ns = 0;
+        self.run_from = 0;
     }
     fn played(&mut self) -> Option<(Us, i64)> {
         // Kotlin answers with one long holding microseconds heard, and stores the nanoTime
@@ -171,6 +190,14 @@ impl AudioOutput for JavaAudioOut {
         // playing, the last one is carried forward to now.
         let heard = if self.playing && self.heard_at > 0 {
             self.heard + Us((mono_ns() - self.heard_at).max(0) / 1000)
+        } else if self.heard_at == 0 {
+            // No report yet (or ever, on some outputs): the time spent playing, less room for
+            // latency, so the end of the film can't wait on a word that never comes.
+            let mut ran = self.ran_ns;
+            if self.run_from > 0 {
+                ran += (mono_ns() - self.run_from).max(0);
+            }
+            Us((ran - UNHEARD_ALLOWANCE_NS).max(0) / 1000)
         } else {
             self.heard
         };

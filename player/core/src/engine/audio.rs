@@ -371,10 +371,17 @@ impl Lane {
                     return Ok(true); // nothing to play (a damaged or padding block)
                 }
                 self.atmos(&p.data);
+                // TrueHD units between major syncs say nothing of their length: all the same.
+                let truehd = matches!(&self.path, Some(AudioPath::Passthrough { format, .. })
+                    if format.encoding == encoding::DOLBY_TRUEHD);
                 let dur = p
                     .duration
                     .or_else(|| crate::codec::audio::frame_duration(&p.data))
-                    .unwrap_or(Us::from_ms(32));
+                    .unwrap_or(if truehd {
+                        crate::codec::audio::TRUEHD_UNIT
+                    } else {
+                        Us::from_ms(32)
+                    });
                 if self.keep_from().is_some_and(|k| p.pts + dur <= k) {
                     return Ok(true); // before the target
                 }
@@ -400,6 +407,19 @@ impl Lane {
         let Some(AudioPath::Passthrough { format, label }) = &mut self.path else {
             return;
         };
+        if format.encoding == encoding::DTS
+            && crate::codec::audio::dts_exss(frame)
+            && self
+                .core
+                .platform
+                .passthrough(encoding::DTS_HD, format.sample_rate, format.channels)
+        {
+            // DTS-HD in a file that called it DTS: sent whole, lossless and all.
+            format.encoding = encoding::DTS_HD;
+            *label = "DTS-HD (to the TV)".into();
+            self.core.stats().audio_path = label.clone();
+            return;
+        }
         if format.encoding == encoding::E_AC3
             && crate::codec::audio::eac3_atmos(frame)
             && self.core.platform.passthrough(
