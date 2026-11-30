@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf16"
 	"unicode/utf8"
 )
@@ -24,6 +25,47 @@ import (
 // is added beside the ones phones and browsers can't play, so every device has
 // a track that plays. Text subtitles become clean UTF-8 SRT (MP4: mov_text);
 // picture subtitles (PGS, VobSub) are kept as they are.
+
+// stdNeedBytes is the free space standardizing a file of src bytes needs: a
+// whole new copy, plus room for the added tracks.
+func stdNeedBytes(src int64) int64 { return src + min(max(src/10, 50<<20), 1<<30) }
+
+// stdWork is a plan's work in bytes of plain copying: each Stereo AAC copy
+// decodes and encodes a track, costing about half as much again.
+func stdWork(sp stdPlan, src int64) float64 {
+	if !sp.Needed {
+		return 0
+	}
+	return float64(src) * (1 + 0.5*float64(len(sp.AACSources)))
+}
+
+// estimateStdSec guesses how long standardizing takes at bps (Settings.stdBps):
+// nothing when already standard, else at least a few seconds.
+func estimateStdSec(sp stdPlan, src int64, bps float64) int64 {
+	w := stdWork(sp, src)
+	if w == 0 || bps <= 0 {
+		return 0
+	}
+	return max(int64(w/bps+0.5), 5)
+}
+
+// stdPlanFromInfos plans standardizing a link from the tracks its probe read,
+// before it downloads (every track kept).
+func stdPlanFromInfos(infos []StreamInfo, container string) (stdPlan, error) {
+	streams := []probeStream{{Index: 1 << 20, Type: "video", Codec: "h264"}}
+	for _, in := range infos {
+		s := probeStream{Index: in.Index, Type: in.Type, Codec: in.Codec, Channels: in.Channels}
+		s.Tags.Language, s.Tags.Title = in.Lang, in.Title
+		if in.Default {
+			s.Disp.Default = 1
+		}
+		if in.Forced {
+			s.Disp.Forced = 1
+		}
+		streams = append(streams, s)
+	}
+	return planStandardize(streams, container, nil)
+}
 
 // stdFree is the free space where a file's new copy is written (a test can fake it).
 var stdFree = func(dir string) int64 { f, _ := diskAt(dir); return f }
@@ -402,7 +444,7 @@ func standardizeFile(ctx context.Context, c jobCtx, path string, tp *TrackPlan) 
 	}
 
 	srcSize := size(path)
-	if need := srcSize + min(max(srcSize/10, 50<<20), 1<<30); stdFree(filepath.Dir(path)) < need {
+	if need := stdNeedBytes(srcSize); stdFree(filepath.Dir(path)) < need {
 		return path, fmt.Errorf("not enough free space to standardize %s (needs %.1f GB)", filepath.Base(path), float64(need)/1e9)
 	}
 	work := filepath.Join(filepath.Dir(path), ".standardize")
@@ -416,6 +458,7 @@ func standardizeFile(ctx context.Context, c jobCtx, path string, tp *TrackPlan) 
 	c.phase(Converting, "Standardizing audio and subtitles")
 	c.log("Standardizing: " + summary)
 	out := filepath.Join(work, "new."+sp.OutExt)
+	began := time.Now()
 	err = runFFmpeg(ctx, c, progDur, stdFFmpegArgs(path, out, sp))
 	if err == nil && origDV > 0 && sp.OutExt == "mkv" && dvProfile(ctx, out) != origDV && toolPath("mkvmerge") != "" {
 		c.log("Dolby Vision metadata not preserved by ffmpeg; remuxing with mkvmerge")
@@ -428,6 +471,7 @@ func standardizeFile(ctx context.Context, c jobCtx, path string, tp *TrackPlan) 
 		}
 		return path, err
 	}
+	learnStdSpeed(c, sp, srcSize, time.Since(began))
 
 	outStreams, err := probeStreams(ctx, out)
 	if err != nil {
@@ -485,6 +529,22 @@ func standardizeFile(ctx context.Context, c jobCtx, path string, tp *TrackPlan) 
 	log.Printf("[%s] standardized %s", c.id, final)
 	c.log("Standardized: " + summary)
 	return final, nil
+}
+
+// learnStdSpeed folds one rewrite's speed into Settings.AvgStdBps, the way
+// finished downloads teach AvgBps; small or quick files say too little.
+func learnStdSpeed(c jobCtx, sp stdPlan, src int64, elapsed time.Duration) {
+	if src <= 20e6 || elapsed.Seconds() <= 5 || c.e == nil || c.e.settings == nil {
+		return
+	}
+	bps := stdWork(sp, src) / elapsed.Seconds()
+	c.e.settings.update(func(st *Settings) {
+		if st.AvgStdBps == 0 {
+			st.AvgStdBps = bps
+		} else {
+			st.AvgStdBps = 0.6*st.AvgStdBps + 0.4*bps
+		}
+	})
 }
 
 // parseFFProbeDur parses ffprobe stream duration strings (seconds or HH:MM:SS[.fff]).

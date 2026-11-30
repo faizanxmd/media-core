@@ -42,6 +42,12 @@ type Probe struct {
 	Heavy   bool                `json:"heavy"`             // 4K or HDR: worth a Light copy
 	PGS     bool                `json:"pgs"`               // picture subtitles, which an MP4 can only keep beside the file
 	Streams []StreamInfo        `json:"streams,omitempty"` // audio and subtitle tracks, for picking which to keep
+	// Estimates for the page's pre-download card.
+	EtaSec    int64   `json:"eta_s,omitempty"`       // download time at the learned speed
+	FreeBytes int64   `json:"free_bytes,omitempty"`  // free space in the library
+	StdEstSec int64   `json:"std_est_sec,omitempty"` // standardizing after the download, keeping every track
+	StdAAC    int     `json:"std_aac,omitempty"`     // Stereo AAC copies standardizing would add
+	StdBps    float64 `json:"std_bps,omitempty"`     // standardizing speed (Settings.stdBps), for re-estimating a choice
 }
 
 var (
@@ -239,6 +245,7 @@ func (e *Engine) Probe(ctx context.Context, raw string) Probe {
 	if r.Size != nil {
 		m := int(math.Round(float64(*r.Size) / e.settings.get().bps() / 60))
 		r.EtaMin = &m
+		r.EtaSec = int64(math.Round(float64(*r.Size) / e.settings.get().bps()))
 	}
 	r.ShortLived = reSigned.MatchString(u)
 	for _, s := range []string{"workers.dev", "googleusercontent.com", "1fichier.com"} {
@@ -273,6 +280,13 @@ func (e *Engine) Probe(ctx context.Context, raw string) Probe {
 		// stream made while it plays (stream.go), and the file stays as it came.
 	}
 	r.FreeGB = freeGB()
+	r.FreeBytes, _ = disk()
+	r.StdBps = e.settings.get().stdBps()
+	if r.Size != nil && len(r.Streams) > 0 {
+		if sp, err := stdPlanFromInfos(r.Streams, p.Ext); err == nil && sp.Needed {
+			r.StdEstSec, r.StdAAC = estimateStdSec(sp, *r.Size, r.StdBps), len(sp.AACSources)
+		}
+	}
 	r.OK = true
 	return r
 }

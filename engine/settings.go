@@ -10,9 +10,19 @@ import (
 )
 
 type Settings struct {
-	LimitMBps     float64 `json:"limit_mbps"`     // 0 = unlimited
-	MaxConcurrent int     `json:"max_concurrent"` // parallel downloads
-	AvgBps        float64 `json:"avg_bps"`        // learned from finished downloads, for ETAs
+	LimitMBps     float64 `json:"limit_mbps"`            // 0 = unlimited
+	MaxConcurrent int     `json:"max_concurrent"`        // parallel downloads
+	AvgBps        float64 `json:"avg_bps"`               // learned from finished downloads, for ETAs
+	AvgStdBps     float64 `json:"avg_std_bps,omitempty"` // learned from standardizing, for its estimates
+}
+
+// stdBps is how fast standardizing gets through a file, in bytes of copy work a
+// second (stdWork): learned, or a careful guess for a hard disk.
+func (s Settings) stdBps() float64 {
+	if s.AvgStdBps > 0 {
+		return s.AvgStdBps
+	}
+	return 35e6
 }
 
 func (s Settings) bps() float64 {

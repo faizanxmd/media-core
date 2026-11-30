@@ -377,7 +377,7 @@ func (s *Server) routes() http.Handler {
 		var m map[string]json.RawMessage
 		json.Unmarshal(raw, &m)
 		for k, v := range b {
-			if k != "avg_bps" {
+			if k != "avg_bps" && k != "avg_std_bps" {
 				m[k] = v
 			}
 		}
@@ -388,9 +388,9 @@ func (s *Server) routes() http.Handler {
 			return
 		}
 		writeJSON(w, 200, s.e.SetSettings(func(st *Settings) {
-			avg := st.AvgBps // learned by the engine meanwhile; never set from here
+			avg, std := st.AvgBps, st.AvgStdBps // learned by the engine meanwhile; never set from here
 			*st = next
-			st.AvgBps = avg
+			st.AvgBps, st.AvgStdBps = avg, std
 		}))
 	})
 	return logRequests(mux)

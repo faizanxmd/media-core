@@ -32,4 +32,4 @@ UI principles across Media Core's three clients. Exact colours, typography, spac
 
 - **Own CSS tokens (`app.css`):** Fixed `rem` scale so wider browser windows show more content rather than bigger text; fixed top bar (`Home`, `Films`, `Shows`, `Search`, `Manager`) that turns solid on scroll.
 - **Hover as focus:** Arrow keys also move focus; cards scale slightly with a light border on hover; unplayable titles dim with a clear compatibility badge (`This browser`, `TV`, `Phone`).
-- **Manager (`manager.js`):** Paste a link to inspect quality/compatibility before downloading, plus `Downloads`, `Library` and `System`.
+- **Manager (`manager.js`):** Paste a link to inspect quality/compatibility before downloading, with its size, download time, standardizing time and disk space up front, plus `Downloads` (a status pill and time left per job), `Library` (a `Needs AAC` filter) and `System`. A title opens in a side sheet with a fixed head and foot, so the main button stays in view over long track lists.

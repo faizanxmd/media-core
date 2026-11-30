@@ -109,18 +109,41 @@ func (c jobCtx) set(persist bool, fn func(*Job)) Job {
 }
 
 func (c jobCtx) phase(state, phase string) {
-	c.set(true, func(j *Job) { j.State, j.Phase, j.Progress = state, phase, 0 })
+	c.set(true, func(j *Job) {
+		if j.Started == 0 {
+			j.Started = now()
+		}
+		// a new step: the last one's time left (or the download's) no longer holds
+		j.State, j.Phase, j.Progress, j.EtaSec, j.ETA = state, phase, 0, 0, ""
+	})
 }
 
-// progress updates the bar at most every 2 s.
+// progress updates the bar at most every 2 s, with the time left once the
+// step has run long enough to say.
 func (c jobCtx) progressFn() func(int) {
-	last := time.Time{}
+	last, start := time.Time{}, time.Now()
 	return func(p int) {
-		if time.Since(last) > 2*time.Second {
-			last = time.Now()
-			c.set(false, func(j *Job) { j.Progress = min(max(p, 0), 100) })
+		if p < 100 && time.Since(last) <= 2*time.Second {
+			return
 		}
+		last = time.Now()
+		p = min(max(p, 0), 100)
+		eta := stepETA(p, time.Since(start))
+		c.set(false, func(j *Job) {
+			j.Progress, j.EtaSec, j.ETA = p, eta, ""
+			if eta > 0 {
+				j.ETA = dur(eta)
+			}
+		})
 	}
+}
+
+// stepETA: seconds left in a step p% done after elapsed, or 0 while too early to tell.
+func stepETA(p int, elapsed time.Duration) int64 {
+	if p < 2 || p >= 100 || elapsed < 4*time.Second {
+		return 0
+	}
+	return int64(elapsed.Seconds() * float64(100-p) / float64(p))
 }
 
 func (e *Engine) post(ctx context.Context, id string) error {
@@ -248,7 +271,7 @@ func (e *Engine) post(ctx context.Context, id string) error {
 		where = videos[0]
 	}
 	c.set(true, func(j *Job) {
-		j.State, j.Phase, j.Progress, j.Finished = Done, "", 100, now()
+		j.State, j.Phase, j.Progress, j.Finished, j.EtaSec, j.ETA = Done, "", 100, now(), 0, ""
 		logLine(j, "Done: in the library under "+rel(where))
 	})
 	return nil
@@ -279,7 +302,7 @@ func (e *Engine) postStandardize(ctx context.Context, c jobCtx, j Job) error {
 		e.onLibrary()
 	}
 	c.set(true, func(j *Job) {
-		j.State, j.Phase, j.Progress, j.Finished = Done, "", 100, now()
+		j.State, j.Phase, j.Progress, j.Finished, j.EtaSec, j.ETA = Done, "", 100, now(), 0, ""
 		logLine(j, "Done: standardized "+rel(videos[0]))
 	})
 	return nil

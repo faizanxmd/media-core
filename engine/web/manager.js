@@ -51,6 +51,13 @@ const Manager = (() => {
   const mediaFacts = (m, size) => facts(["Quality", quality(m)], ["Video", videoWord(m)], ["File", box(m)], ["Audio", m?.audio || ""],
     ["Length", m?.dur ? dur(m.dur) : ""], ["Size", size != null ? bytes(size) : ""]);
   const downloadTime = sizeB => sizeB && S?.settings ? dur(sizeB / (S.settings.avg_bps > 1e5 ? S.settings.avg_bps : 3.5e6)) : "";
+  // standardizing, as the engine estimates it (estimateStdSec in standardize.go): bytes of copying a second,
+  // each Stereo AAC copy half as much again; and the room it needs (stdNeedBytes)
+  const stdRate = p => p?.std_bps > 0 ? p.std_bps : S?.settings?.avg_std_bps > 0 ? S.settings.avg_std_bps : 35e6;
+  const stdSecs = (size, aac, rate) => Math.max(5, size * (1 + .5 * aac) / rate);
+  const stdNeed = b => b + Math.min(Math.max(b / 10, 50 * 2 ** 20), 2 ** 30);
+  const pill = (word, cls = "") => `<span class="pill ${cls}">${esc(word)}</span>`;
+  const est = (k, v, sub = "", cls = "") => `<div class="mest-c ${cls}"><div class="caption mut">${esc(k)}</div><div class="label fig">${esc(v)}</div>${sub ? `<div class="meta mut">${esc(sub)}</div>` : ""}</div>`;
 
   // a question: ask({title, text, input, buttons:[{label, value, cls}]}) -> {value, input}
   function ask({ title, text = "", html = "", input = false, buttons }) {
@@ -120,7 +127,7 @@ const Manager = (() => {
   // ---------- the page ----------
   function page() {
     show(tabs("Manager") + `<div class="addpage">
-      <form class="paste" id="drop"><textarea id="links" rows="1" placeholder="Paste a link" aria-label="Download links" autocomplete="off" autocapitalize="off" spellcheck="false"></textarea></form>
+      <form class="paste" id="drop"><textarea id="links" rows="1" placeholder="Paste a link to check it before it downloads" aria-label="Download links" autocomplete="off" autocapitalize="off" spellcheck="false"></textarea><button class="word" type="submit">Check</button></form>
       <div id="banner" class="warn" hidden></div>
       <section id="probes"></section>
       <nav class="subtabs">${[["downloads", "Downloads"], ["library", "Library"], ["system", "System"]].map(([k, l]) => `<button class="kind" data-t="${k}">${l}<span id="n-${k}" class="mut fig"></span></button>`).join("")}</nav>
@@ -217,27 +224,55 @@ const Manager = (() => {
       fill(h, hist);
     }
   }
+  // one status word per job, in a pill: what it's doing now, not what it did
+  function jobStatus(j) {
+    const ph = (j.phase || "").toLowerCase();
+    switch (j.state) {
+      case "queued": return ["Queued", "q"];
+      case "paused": return ["Paused", "q"];
+      case "downloading": return ["Downloading", "live"];
+      case "converting": return [/standardiz/.test(ph) ? "Standardizing" : "Converting", "live"];
+      case "processing":
+        if (j.plan?.standardize && !j.started) return ["Queued", "q"]; // waiting its turn: the clock starts when the work does
+        if (ph.startsWith("unpack")) return ["Unpacking", "live"];
+        if (ph.startsWith("waiting")) return ["Waiting", "q"];
+        if (ph.startsWith("check")) return ["Checking", "live"];
+        if (ph.startsWith("placing")) return ["Placing", "live"];
+        return ["Processing", "live"];
+      case "done": return ["Done", "ok"];
+      case "failed": return ["Failed", "bad"];
+      default: return ["Cancelled", "ok"];
+    }
+  }
   function jobHTML(j) {
     const total = j.total_bytes || j.size;
     const name = planTitle(j.plan, (j.dest || "").split("/").pop() || j.filename);
+    const [word, cls] = jobStatus(j);
     let sub = [], right = "", bar = "";
     if (j.state === "downloading") {
-      sub.push("Downloading");
       if (j.speed_bps) sub.push(speed(j.speed_bps));
       if (j.eta_s) sub.push(`${dur(j.eta_s)} left`);
       right = j.done_bytes ? `${bytes(j.done_bytes)} of ${bytes(total)}` : bytes(total);
       bar = j.progress || 0;
     } else if (j.state === "queued" || j.state === "paused") {
-      sub.push(j.state === "paused" ? "Paused" : j.plan?.light ? "Waiting · starts after the film" : "Waiting");
-      if (j.state === "queued" && total && !j.plan?.light) sub.push(`about ${downloadTime(total - (j.done_bytes || 0))}`);
+      if (j.plan?.light && j.state === "queued") sub.push("Starts after the film");
+      if (j.state === "queued" && total && !j.plan?.light) sub.push(`About ${downloadTime(total - (j.done_bytes || 0))} to download`);
       right = j.done_bytes ? `${j.progress}%` : bytes(total);
       if (j.done_bytes) bar = j.progress || 0;
     } else if (j.state === "processing" || j.state === "converting") {
-      sub.push(j.phase || (j.state === "converting" ? "Converting" : "Processing"));
+      if (word === "Queued") {
+        sub.push("Waits for the job before it");
+        // a guess before it runs: most files that need it get one Stereo AAC copy
+        if (total) sub.push(`about ${dur(stdSecs(total, 1, stdRate()))}`);
+      } else {
+        if (j.phase && !j.phase.toLowerCase().startsWith(word.toLowerCase())) sub.push(j.phase);
+        if (j.eta_s) sub.push(`${dur(j.eta_s)} left`);
+      }
       right = j.progress ? `${j.progress}%` : "";
       if (j.progress) bar = j.progress;
     } else {
-      sub.push(j.state === "done" ? ago(j.finished || j.updated) : j.state === "failed" ? "Failed" : "Cancelled");
+      sub.push(ago(j.finished || j.updated));
+      if (j.state === "done" && j.started && j.finished > j.started) sub.push(`took ${dur(j.finished - j.started)}`);
       right = j.state === "done" ? bytes(total) : "";
     }
     const b = (act, ic, label) => `<button class="tool" data-act="${act}" title="${label}" aria-label="${label}">${icon(ic)}</button>`;
@@ -252,7 +287,7 @@ const Manager = (() => {
         <pre>${esc((j.log || []).join("\n"))}</pre></div>` : "";
     const pic = posterFor(j);
     return `<div class="thumb">${pic ? `<img src="${esc(pic)}" alt="" loading="lazy">` : ""}</div>
-      <div class="main"><div class="label one title1">${esc(name)}</div><div class="meta sub one">${sub.map(esc).join(" · ")}</div>
+      <div class="main"><div class="jtop">${pill(word, cls)}<span class="label one title1">${esc(name)}</span></div>${sub.length ? `<div class="meta sub one">${sub.map(esc).join(" · ")}</div>` : ""}
         ${bar !== "" ? `<div class="jobbar"><i style="width:${bar}%"></i></div>` : ""}</div>
       ${right ? `<div class="meta size fig">${esc(right)}</div>` : ""}<div class="acts">${acts.join("")}</div>${msg}${more}`;
   }
@@ -289,6 +324,7 @@ const Manager = (() => {
     if (e.target.closest("[data-clear]")) { const r = await api("/api/clear", {}); note(`Cleared ${r.removed || 0}`); return; }
     const k = e.target.closest("[data-sec]");
     if (k) { sec = k.dataset.sec; if (sec === "music") loadMusic(); drawLibrary(); return; }
+    if (e.target.closest("[data-needs]")) { needOnly = !needOnly; drawLibrary(); return; }
     const row = e.target.closest(".lrow");
     if (!row || e.target.closest(".more")) return;
     if (tab === "downloads") return jobClick(e, row);
@@ -316,13 +352,13 @@ const Manager = (() => {
     await Promise.all([worker(), worker(), worker()]);
   }
   const loadingHTML = u => `<div class="facts" style="margin:0"><div class="loading s"></div><span class="one mut">Reading ${esc(u.length > 90 ? u.slice(0, 90) + "…" : u)}</span></div>`;
+  // where it will play, in a sentence (the card's figures already say how long it takes)
   const verdict = p => {
-    const t = downloadTime(p.size), time = t ? `About ${t} to download.` : "";
-    if (!p.media) return `Picture and sound details show after the download. ${time}`;
+    if (!p.media) return "Picture and sound details show after the download.";
     const cant = DEVICES.filter(([k]) => p.on?.[k] && !p.on[k].ok).map(([k, l]) => `${l === "This browser" ? "this browser" : "the " + l.toLowerCase()} can't show ${p.on[k].why}`);
     const fix = cant.length ? `${cant.join(", and ").replace(/^./, c => c.toUpperCase())}. A Light copy would play there. ` : "";
     const far = p.heavy ? "Away from home it needs a fast connection, or a Light copy. " : "";
-    return (fix + far + time).trim();
+    return (fix + far).trim() || "Plays everywhere as it is.";
   };
 
   async function probeInto(url, el) {
@@ -346,13 +382,13 @@ const Manager = (() => {
     const lightBox = p.heavy && single ? `<div class="mchoice">${optHTML("light", el._wantLight, "Add a Light copy", "A smaller version for slow connections, and for browsers that can't decode this one.")}
         ${el._wantLight ? `<input class="mlink" data-lightlink placeholder="Paste the Light copy's link" value="${esc(el._light?.url || "")}" autocomplete="off" autocapitalize="off" spellcheck="false">
         <div data-lightinfo>${lightInfo(el)}</div>` : ""}</div>` : "";
-    const both = el._wantLight && el._light?.probe;
     const pickable = p.streams?.length && el._kind !== "music";
     if (pickable && !el._tracks) el._tracks = newPicker(p.streams);
-    const trackBox = pickable ? `<div class="mchoice"><div class="meta mut mtrhead"><span>Audio &amp; subtitles · <span data-trsum>${esc(pickedShort(el._tracks))}</span></span>
-        <button type="button" class="kind mut medit" data-trk>${el._trkOpen ? "Done" : "Choose tracks"}</button></div>${el._trkOpen ? `<div class="mtracks" data-tracks></div>` : ""}</div>` : "";
+    const trackBox = pickable ? `<div class="mchoice"><div class="mfold"><div class="mfold-t"><span class="label">Audio &amp; subtitles</span><span class="meta mut" data-trsum>${esc(pickedShort(el._tracks))}</span></div>
+        <button type="button" class="word" data-trk aria-expanded="${!!el._trkOpen}">${el._trkOpen ? "Done" : "Choose tracks"}</button></div>${el._trkOpen ? `<div class="mtracks" data-tracks></div>` : ""}</div>` : "";
     el.innerHTML = `<div class="head"><div class="heading" data-title></div><button class="tool" data-x aria-label="Dismiss" title="Dismiss">${icon("Close")}</button></div>
-      ${m ? mediaFacts(m, p.size) : facts(["Size", bytes(p.size)])}
+      <div class="mest" data-est>${probeEstHTML(el)}</div>
+      ${m ? mediaFacts(m, null) : ""}
       ${playsLine(p.on)}
       <p class="meta mut mline">${verdict(p)}</p>
       ${(p.warnings || []).map(w => `<div class="warn">${esc(w)}</div>`).join("")}
@@ -367,7 +403,7 @@ const Manager = (() => {
         </div></div>
       ${trackBox}
       ${lightBox}
-      <div class="btns" style="justify-content:flex-end"><button class="play" data-go ${pickable && !pickedOK(el._tracks) ? "disabled" : ""}>${both ? `Download both · ${bytes((p.size || 0) + (el._light.probe.size || 0))}` : "Download"}</button></div>`;
+      <div class="btns" style="justify-content:flex-end"><button class="play" data-go></button></div>`;
     const vals = el._vals || pl;
     for (const k of ["title", "year", "season", "episode"]) {
       const inp = $(`input[name=${k}]`, el);
@@ -377,7 +413,7 @@ const Manager = (() => {
     }
     for (const b of $$("[data-kind] button", el)) b.onclick = () => {
       if (b.dataset.v === "music" && el._kind !== "music") $("input[name=title]", el).value = "";
-      el._kind = b.dataset.v; el._vals = planOf(el); refreshPlan(el);
+      el._kind = b.dataset.v; el._vals = planOf(el); refreshPlan(el); drawEst(el);
     };
     $("[data-x]", el).onclick = () => { el.remove(); allBar(); };
     $("[data-edit]", el).onclick = () => { el._edit = !el._edit; el._vals = planOf(el); drawProbe(el); };
@@ -385,7 +421,7 @@ const Manager = (() => {
     const trk = $("[data-trk]", el);
     if (trk) trk.onclick = () => { el._trkOpen = !el._trkOpen; el._vals = planOf(el); drawProbe(el); };
     const tb = $("[data-tracks]", el);
-    if (tb) drawTracks(tb, el._tracks, pk => { $("[data-trsum]", el).textContent = pickedShort(pk); $("[data-go]", el).disabled = !pickedOK(pk); });
+    if (tb) drawTracks(tb, el._tracks, pk => { $("[data-trsum]", el).textContent = pickedShort(pk); drawEst(el); });
     for (const o of $$("[data-opt]", el)) o.onclick = () => {
       el._vals = planOf(el);
       if (o.dataset.opt === "light") { el._wantLight = !el._wantLight; }
@@ -400,6 +436,40 @@ const Manager = (() => {
       ll.addEventListener("change", go);
     }
     refreshPlan(el);
+    drawEst(el);
+  }
+  // the card's figures and its button follow every change: the kind, the tracks, the Light copy
+  function drawEst(el) {
+    const box = $("[data-est]", el); if (box) box.innerHTML = probeEstHTML(el);
+    const go = $("[data-go]", el), p = el._probe; if (!go) return;
+    const pk = el._kind !== "music" && p.streams?.length ? el._tracks : null;
+    const both = el._wantLight && el._light?.probe;
+    go.disabled = !!pk && !pickedOK(pk);
+    go.textContent = both ? `Download both · ${bytes((p.size || 0) + (el._light.probe.size || 0))}` : p.size != null ? `Download · ${bytes(p.size)}` : "Download";
+  }
+  // before it downloads: how big, how long, what happens after, and whether it fits
+  function probeEstHTML(el) {
+    const p = el._probe, size = p.size, light = el._wantLight && el._light?.probe?.size || 0;
+    if (size == null) return est("Size", "Unknown", "Read once it starts");
+    const pk = el._kind !== "music" && p.streams?.length ? el._tracks : null;
+    let after = ["Nothing to do", "Already standard"], stdS = 0;
+    if (el._kind === "music") after = ["Sorted", "Into Music, by its tags"];
+    else if (!p.streams?.length) after = ["After it lands", p.plan?.archive ? "Unpacked, then checked" : "Tracks are read then"];
+    else if (pk && !pickedOK(pk)) after = ["Blocked", "Keep an audio track"];
+    else {
+      const tp = trackPlan(pk);
+      // the engine's own estimate while every track is kept; a hand-made choice is re-estimated here
+      const aac = tp ? aacSources(pk).size : p.std_aac || 0;
+      stdS = tp ? (pickedNeeded(pk) ? stdSecs(size, aac, stdRate(p)) : 0) : p.std_est_sec || 0;
+      if (stdS) after = [`About ${dur(stdS)}`, aac ? `Adds ${aac === 1 ? "a Stereo AAC track" : `${aac} Stereo AAC tracks`}` : "Tidies the tracks"];
+    }
+    const need = size + light + (stdS ? stdNeed(size) : 0);
+    const free = p.free_bytes || (p.free_gb ? p.free_gb * 1e9 : 0);
+    const short = free && need > free - 5e9;
+    return est("Size", bytes(size + light), light ? "Film and Light copy" : p.resumable ? "Resumes if it drops" : "Restarts if it drops")
+      + est("Download", `About ${downloadTime(size + light) || "—"}`, S?.settings?.avg_bps > 1e5 ? `At ${speed(S.settings.avg_bps)}` : "At a typical speed")
+      + est("Standardize", after[0], after[1], pk && !pickedOK(pk) ? "bad" : "")
+      + est("Space", `${bytes(need)} needed`, free ? `${bytes(free)} free` : "", short ? "bad" : "");
   }
   const optHTML = (key, on, name, detail) => `<button type="button" class="opt mopt" data-opt="${key}" aria-pressed="${on}"><span class="tick">${on ? icon("Check") : ""}</span><span class="name">${esc(name)}</span></button>
     ${detail ? `<div class="meta mut optd">${detail}</div>` : ""}`;
@@ -410,16 +480,23 @@ const Manager = (() => {
     return { streams: streams || [], audio: of("audio"), subs: of("subtitle") };
   };
   const tracksOf = (pk, t) => pk.streams.filter(s => s.type === t);
+  const kept = (pk, s) => (s.type === "audio" ? pk.audio : pk.subs).has(s.index);
   const isCommentary = s => /comment/i.test(s.title || "");
   const PICTURE = { hdmv_pgs_subtitle: "PGS", dvd_subtitle: "VobSub", dvb_subtitle: "DVB" };
-  const trackName = s => s.lang_name || s.title || `Track ${s.index}`;
-  function trackDetail(s) {
-    const tags = s.type === "audio"
-      ? [s.label, s.default ? "Default" : "", isCommentary(s) ? "Commentary" : ""]
-      : [s.picture ? `Picture (${PICTURE[s.codec] || s.label})` : "Text → clean SRT", s.forced ? "Forced" : "", s.sdh ? "SDH" : ""];
-    // the title says more than the language only when it isn't already the name
-    if (s.title && s.lang_name && s.title !== s.lang_name && !/^(sdh|forced|commentary)$/i.test(s.title)) tags.splice(1, 0, s.title);
-    return tags.filter(Boolean).join(" · ");
+  const trackName = s => s.lang_name || cleanTitle(s) || (s.type === "audio" ? "Unnamed audio" : "Unnamed subtitles");
+  // a track's own title, when it says something people would: not a codec dump, a bitrate or a release group
+  function cleanTitle(s) {
+    const t = (s.title || "").trim();
+    if (!t || t.length > 40 || t === s.lang_name) return "";
+    if (/kbps|kb\/s|\d\.\d|\b(dts|ac-?3|e-?ac-?3|aac|truehd|atmos|flac|opus|pcm|ddp?|srt|ass|pgs|subrip|hdmv|vobsub|x26[45]|hevc|web-?dl|bluray|remux)\b|[@\[\]{}_]|\.\w{2,4}$/i.test(t)) return "";
+    if (/^(sdh|forced|commentary|full|subtitles?|english|stereo|surround|default)$/i.test(t)) return "";
+    return t;
+  }
+  const textNeedsFix = s => !s.picture && s.codec !== "subrip" && s.codec !== "mov_text";
+  function trackDesc(s) {
+    if (s.type === "audio") return [s.label, cleanTitle(s) && s.lang_name ? cleanTitle(s) : ""].filter(Boolean).join(" · ");
+    const kind = s.picture ? `Picture subtitles (${PICTURE[s.codec] || s.label}), kept as they are` : textNeedsFix(s) ? "Text, cleaned to SRT" : "Text";
+    return [kind, cleanTitle(s) && s.lang_name ? cleanTitle(s) : ""].filter(Boolean).join(" · ");
   }
   // what's kept, in a few words: "2 audio, 25 subtitles" or "1 of 2 audio, 3 of 25 subtitles"
   function pickedShort(pk) {
@@ -428,20 +505,33 @@ const Manager = (() => {
     return [part(pk.audio, a, "audio"), part(pk.subs, su, su.length === 1 ? "subtitle" : "subtitles")].filter(Boolean).join(", ") || "No tracks";
   }
   const pickedOK = pk => !tracksOf(pk, "audio").length || pk.audio.size > 0;
+  const droppedOf = pk => tracksOf(pk, "audio").length - pk.audio.size + tracksOf(pk, "subtitle").length - pk.subs.size;
+  // the tracks a Stereo AAC copy is made from, as the engine picks them (planStandardize in standardize.go):
+  // one per language without AAC, the most channels winning; with many dubs, only the main one
+  function aacSources(pk) {
+    const ka = tracksOf(pk, "audio").filter(s => pk.audio.has(s.index));
+    const key = s => (s.lang_name || s.lang || "").toLowerCase();
+    const has = new Set(ka.filter(s => s.codec === "aac" && !isCommentary(s)).map(key));
+    const by = new Map();
+    for (const s of ka) {
+      if (s.codec === "aac" || isCommentary(s) || has.has(key(s))) continue;
+      const b = by.get(key(s));
+      if (!b || (s.channels || 0) > (b.channels || 0) || s.channels === b.channels && s.default && !b.default) by.set(key(s), s);
+    }
+    let c = [...by.values()];
+    if (c.length > 2) { const main = ka.find(s => s.default) || ka[0]; c = [!isCommentary(main) && by.get(key(main)) || c[0]]; }
+    return new Set(c.map(s => s.index));
+  }
+  const pickedNeeded = pk => droppedOf(pk) > 0 || aacSources(pk).size > 0 || tracksOf(pk, "subtitle").some(s => pk.subs.has(s.index) && textNeedsFix(s));
   // what standardizing will do with the tracks ticked now (the engine decides for real: standardize.go)
   function pickedSummary(pk) {
-    const a = tracksOf(pk, "audio"), su = tracksOf(pk, "subtitle");
     if (!pickedOK(pk)) return "";
-    const ka = a.filter(s => pk.audio.has(s.index)), ks = su.filter(s => pk.subs.has(s.index));
-    const lang = s => (s.lang_name || s.lang || "").toLowerCase();
-    const hasAAC = new Set(ka.filter(s => s.codec === "aac" && !isCommentary(s)).map(lang));
-    const need = new Set(ka.filter(s => s.codec !== "aac" && !isCommentary(s) && !hasAAC.has(lang(s))).map(lang));
-    const n = need.size > 2 ? 1 : need.size; // many dubs: one copy, of the main track
-    const dropped = a.length - ka.length + su.length - ks.length;
+    const ks = tracksOf(pk, "subtitle").filter(s => pk.subs.has(s.index));
+    const n = aacSources(pk).size, dropped = droppedOf(pk);
     const out = [];
     if (dropped) out.push(`Leaves out ${plural(dropped, "track")}.`);
     if (n) out.push(`Adds ${n === 1 ? "a Stereo AAC copy" : `${n} Stereo AAC copies`} so phones and browsers have sound that plays.`);
-    if (ks.some(s => !s.picture && s.codec !== "subrip" && s.codec !== "mov_text")) out.push("Text subtitles become clean SRT.");
+    if (ks.some(textNeedsFix)) out.push("Text subtitles become clean SRT.");
     if (!out.length) return "Nothing to change in the tracks.";
     if (ks.some(s => s.picture)) out.push("Picture subtitles stay as they are.");
     out.push("The picture and the original sound stay untouched.");
@@ -453,25 +543,40 @@ const Manager = (() => {
     if (pk.audio.size === a.length && pk.subs.size === su.length) return null;
     return { manual: true, audio: a.filter(s => pk.audio.has(s.index)).map(s => s.index), subs: su.filter(s => pk.subs.has(s.index)).map(s => s.index) };
   }
+  function trackRow(pk, s, adds) {
+    const on = kept(pk, s), tags = [];
+    if (s.default) tags.push(pill("Default"));
+    if (s.forced) tags.push(pill("Forced"));
+    if (s.sdh) tags.push(pill("SDH"));
+    if (isCommentary(s)) tags.push(pill("Commentary"));
+    if (on && adds.has(s.index)) tags.push(pill("+ Stereo AAC", "add"));
+    return `<button type="button" class="mtrk ${on ? "" : "off"}" data-tr="${s.type === "audio" ? "a" : "s"}" data-ix="${s.index}" aria-pressed="${on}">
+      <span class="tick">${on ? icon("Check") : ""}</span>
+      <span class="mtrk-b"><span class="mtrk-n"><span class="one">${esc(trackName(s))}</span>${tags.join("")}</span>
+        <span class="mtrk-d one">${esc(on ? trackDesc(s) : "Left out")}</span></span></button>`;
+  }
   function tracksHTML(pk) {
-    const row = s => {
-      const on = (s.type === "audio" ? pk.audio : pk.subs).has(s.index);
-      return `<button type="button" class="opt mopt mtrack" data-tr="${s.type === "audio" ? "a" : "s"}" data-ix="${s.index}" aria-pressed="${on}"><span class="tick">${on ? icon("Check") : ""}</span><span class="name one">${esc(trackName(s))}</span><span class="detail one">${esc(trackDetail(s))}</span></button>`;
-    };
-    const a = tracksOf(pk, "audio"), su = tracksOf(pk, "subtitle");
-    const sum = pickedSummary(pk);
-    return `${a.length ? `<div class="mtcap"><span class="caption mut">Audio</span></div>${a.map(row).join("")}` : ""}
-      ${su.length ? `<div class="mtcap"><span class="caption mut">Subtitles</span>${su.length > 4 ? `<span class="mtall"><button type="button" class="kind mut" data-trall="1">All</button><button type="button" class="kind mut" data-trall="0">None</button></span>` : ""}</div>${su.map(row).join("")}` : ""}
+    const a = tracksOf(pk, "audio"), su = tracksOf(pk, "subtitle"), adds = aacSources(pk);
+    const pics = su.filter(s => s.picture).length;
+    const bulk = opts => `<span class="mbulk">${opts.map(([v, l]) => `<button type="button" class="kind mut" data-bulk="${v}">${l}</button>`).join("")}</span>`;
+    const cap = (word, set, list, extra) => `<div class="mtcap"><span class="caption mut">${word} <span class="fig">· ${set.size} of ${list.length} kept</span></span>${extra}</div>`;
+    return `${a.length ? cap("Audio", pk.audio, a, a.length > 1 ? bulk([["a:all", "All"]]) : "") + `<div class="mtlist">${a.map(s => trackRow(pk, s, adds)).join("")}</div>` : ""}
+      ${su.length ? cap("Subtitles", pk.subs, su, bulk([["s:all", "All"], ...(pics && pics < su.length ? [["s:text", "Text only"]] : []), ["s:none", "None"]])) + `<div class="mtlist">${su.map(s => trackRow(pk, s, adds)).join("")}</div>` : ""}
       ${!a.length && !su.length ? `<p class="meta mut mline">This file has no audio or subtitle tracks to choose from.</p>` : ""}
-      ${pickedOK(pk) ? `<p class="meta mut mline">${esc(sum)}</p>` : `<div class="warn">Keep at least one audio track, or there's no sound.</div>`}`;
+      ${pickedOK(pk) ? `<p class="meta mut mline">${esc(pickedSummary(pk))}</p>` : `<div class="warn mline">Keep at least one audio track, or there's no sound.</div>`}`;
   }
   // draws the picker into box and keeps it live; changed(pk) runs after every tick
   function drawTracks(box, pk, changed) {
     box.innerHTML = tracksHTML(pk);
     box.onclick = e => {
-      const all = e.target.closest("[data-trall]"), b = e.target.closest("[data-tr]");
-      if (all) pk.subs = new Set(all.dataset.trall === "1" ? tracksOf(pk, "subtitle").map(s => s.index) : []);
-      else if (b) { const set = b.dataset.tr === "a" ? pk.audio : pk.subs, i = +b.dataset.ix; set.has(i) ? set.delete(i) : set.add(i); }
+      const bk = e.target.closest("[data-bulk]"), b = e.target.closest("[data-tr]");
+      if (bk) {
+        const v = bk.dataset.bulk, su = tracksOf(pk, "subtitle");
+        if (v === "a:all") pk.audio = new Set(tracksOf(pk, "audio").map(s => s.index));
+        if (v === "s:all") pk.subs = new Set(su.map(s => s.index));
+        if (v === "s:text") pk.subs = new Set(su.filter(s => !s.picture).map(s => s.index));
+        if (v === "s:none") pk.subs = new Set();
+      } else if (b) { const set = b.dataset.tr === "a" ? pk.audio : pk.subs, i = +b.dataset.ix; set.has(i) ? set.delete(i) : set.add(i); }
       else return;
       e.stopPropagation();
       drawTracks(box, pk, changed);
@@ -552,7 +657,7 @@ const Manager = (() => {
   }
 
   // ---------- library ----------
-  let sec = "films", query = "", sort = "size";
+  let sec = "films", query = "", sort = "size", needOnly = false;
   async function loadMusic() {
     const r = await api("/api/library");
     if (!r.error) { LIB = r; if (tab === "library" && sec === "music") drawLibrary(); }
@@ -571,26 +676,34 @@ const Manager = (() => {
     if (!eps.length) return "";
     return n === eps.length ? mark(true, "Plays here") : n ? mark(true, `${n} of ${eps.length} play here`) : mark(false, "Not in this browser");
   }
+  // no AAC track yet: phones and browsers have no sound that plays until it's standardized
+  const needsAAC = t => t.type === "show" ? (t.episodes || []).filter(e => e.needs_std).length : t.needs_std ? 1 : 0;
   function drawLibrary() {
     const body = $("#body"); if (!body || tab !== "library") return;
     if (body._k !== "lib") {
       body._k = "lib";
       body.innerHTML = `<div class="libbar"><div class="kinds" style="margin:0">${[["films", "Films"], ["shows", "Shows"], ["music", "Music"]].map(([v, l]) => `<button class="kind" data-sec="${v}">${l}</button>`).join("")}</div>
+        <button type="button" class="fchip" data-needs aria-pressed="${needOnly}">Needs AAC<span class="fig" data-needn></span></button>
         <label class="query">${icon("Search")}<input id="libQ" type="search" placeholder="Search" autocomplete="off" spellcheck="false" value="${esc(query)}"></label>
         <select id="libSort" aria-label="Sort"><option value="size">Biggest first</option><option value="added">Newest first</option><option value="name">A–Z</option></select></div>
         <div id="libList"></div>`;
       $("#libSort").value = sort;
     }
     for (const b of $$("[data-sec]", body)) b.classList.toggle("on", b.dataset.sec === sec);
-    const list = $("#libList");
+    const chip = $("[data-needs]", body), list = $("#libList");
+    chip.hidden = sec === "music";
+    chip.setAttribute("aria-pressed", needOnly);
     if (sec === "music") return drawMusic(list);
     if (!TITLES) { list.innerHTML = `<div class="empty">Loading</div>`; return; }
     const want = sec === "films" ? "movie" : "show";
-    const items = TITLES.filter(t => t.type === want && (!query || t.title.toLowerCase().includes(query)))
+    const ofKind = TITLES.filter(t => t.type === want), nNeed = ofKind.filter(needsAAC).length;
+    $("[data-needn]", body).textContent = nNeed ? ` ${nNeed}` : "";
+    const items = ofKind.filter(t => (!query || t.title.toLowerCase().includes(query)) && (!needOnly || needsAAC(t)))
       .sort((a, b) => sort === "size" ? b.size - a.size : sort === "name" ? a.title.localeCompare(b.title) : b.added - a.added);
-    list.innerHTML = !items.length ? `<div class="empty">${query ? `Nothing here matches “${esc(query)}”.` : "Downloads land here once they're done."}</div>`
+    const badge = t => { const n = needsAAC(t); return !n ? "" : pill(t.type === "show" && n < (t.episodes || []).length ? `Needs AAC · ${n}` : "Needs AAC", "need"); };
+    list.innerHTML = !items.length ? `<div class="empty">${query ? `Nothing here matches “${esc(query)}”.` : needOnly ? "Everything here already has sound that plays on phones and browsers." : "Downloads land here once they're done."}</div>`
       : items.map(t => `<div class="lrow" data-t="${t.id}"><div class="thumb">${t.poster ? `<img src="${img(t.poster, "w185")}" alt="" loading="lazy">` : ""}</div>
-        <div class="main"><div class="label one title1">${esc(t.title)}${t.year ? ` <span class="mut mw">${t.year}</span>` : ""}</div>
+        <div class="main"><div class="jtop"><span class="label one title1">${esc(t.title)}${t.year ? ` <span class="mut mw">${t.year}</span>` : ""}</span>${badge(t)}</div>
         <div class="meta sub one">${esc(t.busy ? "A job is working on this" : titleLine(t))}</div></div>${rowPlays(t)}<div class="meta size fig">${bytes(t.size)}</div></div>`).join("");
   }
   function drawMusic(list) {
@@ -608,15 +721,17 @@ const Manager = (() => {
       <div class="meta size fig">${bytes(x.node.size)}</div><div class="acts"><button class="tool" data-del data-path="${esc(x.node.path)}" data-name="${esc(x.title)}" data-size="${x.node.size}" title="Delete" aria-label="Delete ${esc(x.title)}">${icon("Delete")}</button></div></div>`).join("");
   }
 
-  // one title's sheet: its file, where it plays, and what can be done with it
-  let sheetId = "", sheetEp = "", sheetStd = null; // sheetStd: the standardize view, {id, name, pk?, error?}
-  function closeSheet() { sheetId = sheetEp = ""; sheetStd = null; $("#mgrSheet")?.remove(); $("#mgrScrim")?.remove(); removeEventListener("keydown", sheetKey, true); removeEventListener("hashchange", closeSheet); }
+  // one title's sheet: its file, where it plays, and what can be done with it.
+  // A fixed head and foot around a body that scrolls, so a long track list never hides the button.
+  let sheetId = "", sheetEp = "", sheetStd = null; // sheetStd: the standardize view, {id, name, pk?, info?, srv?, error?}
+  function closeSheet() { if (sheetStd) clearTimeout(sheetStd.t); sheetId = sheetEp = ""; sheetStd = null; $("#mgrSheet")?.remove(); $("#mgrScrim")?.remove(); removeEventListener("keydown", sheetKey, true); removeEventListener("hashchange", closeSheet); }
   const sheetKey = e => { if (e.key === "Escape" && !$(".ask")) { e.preventDefault(); e.stopPropagation(); sheetStd ? (sheetStd = null, drawSheet()) : sheetEp ? (sheetEp = "", drawSheet()) : closeSheet(); } };
   function openSheet(id) {
     sheetId = id; sheetEp = ""; sheetStd = null;
     if (!$("#mgrSheet")) {
       const scrim = document.createElement("div"); scrim.className = "scrim"; scrim.id = "mgrScrim"; scrim.onclick = closeSheet;
-      const s = document.createElement("aside"); s.className = "sheet"; s.id = "mgrSheet"; s.tabIndex = -1;
+      const s = document.createElement("aside"); s.className = "sheet msheet"; s.id = "mgrSheet"; s.tabIndex = -1;
+      s.setAttribute("role", "dialog"); s.setAttribute("aria-modal", "true");
       document.body.append(scrim, s);
       addEventListener("keydown", sheetKey, true);
       addEventListener("hashchange", closeSheet); // the page under it changed
@@ -625,6 +740,8 @@ const Manager = (() => {
     }
     drawSheet();
   }
+  const sheetHTML = (head, body, foot = "") => `<header class="shead">${head}</header><div class="sbody">${body}</div>${foot ? `<footer class="sfoot">${foot}</footer>` : ""}`;
+  const sheetHead = (inner, close) => `<div class="head"><div style="min-width:0">${inner}</div>${close}</div>`;
   const fileSpecs = (f, label = "File") => {
     const m = f.info || {};
     // named languages first; a track the file doesn't name is counted, not listed as "Unknown"
@@ -637,13 +754,17 @@ const Manager = (() => {
       ${f.light ? `<div class="group"><div class="caption">Light copy</div>${[["Quality", quality(f.light.info)], ["Video", videoWord(f.light.info)], ["File", `${box(f.light.info)} · ${bytes(f.light.size)}`]]
         .filter(r => r[1]).map(([k, v]) => `<div class="spec"><span>${k}</span><span>${esc(v)}</span></div>`).join("")}</div>` : ""}`;
   };
+  // an action: what it does in a few words, and a calm line under it on what that means
+  const actCard = (attrs, title, desc, cls = "") => `<button class="mact ${cls}" ${attrs}><span class="t">${title}</span><span class="d">${desc}</span></button>`;
   const fileActions = f => {
     if (f.busy) return `<p class="meta mut mline">A job is working on this. Downloads shows how it's going.</p>`;
-    return `<div class="sactions">
-      ${f.heavy && !f.light ? `<button class="word mwide" data-a="light" data-id="${f.id}">Add a Light copy</button>` : ""}
-      <button class="word mwide" data-a="std" data-id="${f.id}" data-name="${esc(f.name)}">Standardize audio &amp; subtitles<span class="meta mut">${f.needs_std ? "Add Stereo AAC for phone &amp; clean subtitles" : "Choose tracks or clean subtitles"}</span></button>
-      ${f.light ? `<button class="word mwide danger" data-a="unlight" data-id="${f.id}">Delete the Light copy<span class="meta mut">Frees ${bytes(f.light.size)}</span></button>` : ""}
-      <button class="word mwide danger" data-del data-path="${esc(f.path)}" data-name="${esc(f.name)}" data-size="${f.size}">Delete<span class="meta mut">Frees ${bytes(f.size)}</span></button></div>`;
+    const own = f.size - (f.light?.size || 0), guess = own ? ` Takes about ${dur(stdSecs(own, f.needs_std ? 1 : 0, stdRate()))}.` : "";
+    return `<div class="group sactions"><div class="caption">Actions</div>
+      ${actCard(`data-a="std" data-id="${f.id}" data-name="${esc(f.name)}"`, "Standardize audio &amp; subtitles",
+        f.needs_std ? `Adds a Stereo AAC track so phones and browsers have sound, and cleans up subtitles.${guess}` : "Choose which tracks to keep, or clean up subtitles. The picture is never touched.", f.needs_std ? "lead" : "")}
+      ${f.heavy && !f.light ? actCard(`data-a="light" data-id="${f.id}"`, "Add a Light copy", "A smaller 1080p version for slow connections and browsers that can't decode this one.") : ""}
+      ${f.light ? actCard(`data-a="unlight" data-id="${f.id}"`, "Delete the Light copy", `Frees ${bytes(f.light.size)}. Slow connections and some browsers lose it.`, "danger") : ""}
+      ${actCard(`data-del data-path="${esc(f.path)}" data-name="${esc(f.name)}" data-size="${f.size}"`, "Delete", `Permanently frees ${bytes(f.size)}. There's no undo.`, "danger")}</div>`;
   };
   function drawSheet() {
     const s = $("#mgrSheet"); if (!s) return;
@@ -651,42 +772,73 @@ const Manager = (() => {
     if (!t) { closeSheet(); return; }
     const close = `<button class="tool" data-close aria-label="Close" title="Close">${icon("Close")}</button>`;
     if (sheetStd) { drawStd(s, t, close); return; }
+    const need = f => f.needs_std ? pill("Needs AAC", "need") : "";
     if (t.type === "movie") {
-      s.innerHTML = `<div class="head"><div style="min-width:0"><h2 class="title">${esc(t.title)}</h2><div class="meta mut" style="margin-top:.4rem">${[t.year, t.added ? "added " + ago(t.added).replace(/^[A-Z]/, c => c.toLowerCase()) : ""].filter(Boolean).join(" · ")}</div></div>${close}</div>
-        ${fileSpecs(t)}${fileActions({ ...t, name: t.title })}`;
+      s.innerHTML = sheetHTML(sheetHead(`<h2 class="title">${esc(t.title)}</h2><div class="meta mut sh-sub">${[t.year, t.added ? "added " + ago(t.added).replace(/^[A-Z]/, c => c.toLowerCase()) : ""].filter(Boolean).map(esc).join(" · ")}${need(t)}</div>`, close),
+        fileSpecs(t) + fileActions({ ...t, name: t.title }));
       return;
     }
     const ep = sheetEp && (t.episodes || []).find(e => e.id === sheetEp);
     if (ep) {
       const name = `S${pad2(ep.season)}E${pad2(ep.episode)}`;
-      s.innerHTML = `<div class="head"><div style="min-width:0"><button class="kind mut" data-back>${esc(t.title)}</button><h2 class="title" style="margin-top:.4rem">${name} · ${esc(ep.title)}</h2></div>${close}</div>
-        ${fileSpecs(ep)}${fileActions({ ...ep, name: `${t.title} ${name}` })}`;
+      s.innerHTML = sheetHTML(sheetHead(`<button class="kind mut" data-back>${esc(t.title)}</button><h2 class="title sh-t">${name} · ${esc(ep.title)}</h2>${ep.needs_std ? `<div class="sh-sub">${need(ep)}</div>` : ""}`, close),
+        fileSpecs(ep) + fileActions({ ...ep, name: `${t.title} ${name}` }));
       return;
     }
     const bySeason = {};
     for (const e of t.episodes || []) (bySeason[e.season] ||= []).push(e);
-    s.innerHTML = `<div class="head"><div style="min-width:0"><h2 class="title">${esc(t.title)}</h2><div class="meta mut" style="margin-top:.4rem">${[t.year, plural((t.episodes || []).length, "episode"), bytes(t.size)].filter(Boolean).join(" · ")}</div></div>${close}</div>
-      ${Object.entries(bySeason).map(([n, eps]) => `<div class="group"><div class="caption">${n === "0" ? "Specials" : "Season " + n}</div>
-        ${eps.map(e => `<button class="frow mrow" data-ep="${e.id}"><span class="name meta">${e.episode} · ${esc(e.title)}</span>${e.on?.here?.ok === false ? mark(false, "Not here", howWord(e.on.here)) : ""}<span class="meta size fig">${bytes(e.size)}</span></button>`).join("")}</div>`).join("")}
-      <div class="sactions"><button class="word mwide danger" data-del data-path="${esc(t.path)}" data-name="${esc(t.title)}" data-size="${t.size}">Delete the show<span class="meta mut">Frees ${bytes(t.size)}</span></button></div>`;
+    s.innerHTML = sheetHTML(sheetHead(`<h2 class="title">${esc(t.title)}</h2><div class="meta mut sh-sub">${[t.year, plural((t.episodes || []).length, "episode"), bytes(t.size)].filter(Boolean).map(esc).join(" · ")}</div>`, close),
+      `${Object.entries(bySeason).map(([n, eps]) => `<div class="group"><div class="caption">${n === "0" ? "Specials" : "Season " + n}</div>
+        ${eps.map(e => `<button class="frow mrow" data-ep="${e.id}"><span class="name meta">${e.episode} · ${esc(e.title)}</span>${e.needs_std ? pill("Needs AAC", "need") : ""}${e.on?.here?.ok === false ? mark(false, "Not here", howWord(e.on.here)) : ""}<span class="meta size fig">${bytes(e.size)}</span></button>`).join("")}</div>`).join("")}
+      <div class="group sactions"><div class="caption">Actions</div>${actCard(`data-del data-path="${esc(t.path)}" data-name="${esc(t.title)}" data-size="${t.size}"`, "Delete the show", `Permanently frees ${bytes(t.size)}. There's no undo.`, "danger")}</div>`);
   }
-  // the sheet's standardize view: the file's tracks, ticked to keep, and one button
+  // the sheet's standardize view: the file's tracks, ticked to keep; the foot says what that does, how long, and whether it fits
   function drawStd(s, t, close) {
     const st = sheetStd, back = sheetEp ? "Back to the episode" : `Back to ${t.title}`;
-    s.innerHTML = `<div class="head"><div style="min-width:0"><button class="kind mut" data-stdback>${esc(back)}</button><h2 class="title" style="margin-top:.4rem">Standardize audio &amp; subtitles</h2>
-        <div class="meta mut" style="margin-top:.4rem">${esc(st.name)}</div></div>${close}</div>
-      ${st.error ? `<div class="warn mline">${esc(st.error)}</div>` : !st.pk ? `<div class="facts mline"><div class="loading s"></div><span class="mut meta">Reading the file's tracks</span></div>`
-        : `<div class="group"><div class="mtracks" data-tracks></div></div>
-      <div class="sactions"><button class="play" data-stdgo ${pickedOK(st.pk) ? "" : "disabled"}>Standardize</button></div>`}`;
+    const head = sheetHead(`<button class="kind mut" data-stdback>${esc(back)}</button><h2 class="title sh-t">Standardize audio &amp; subtitles</h2>
+        <div class="meta mut sh-sub">${esc(st.name)}</div>`, close);
+    const body = st.error ? `<div class="warn mline">${esc(st.error)}</div>` : !st.pk ? `<div class="facts mline"><div class="loading s"></div><span class="mut meta">Reading the file's tracks</span></div>`
+      : `<div class="group"><div class="mtracks" data-tracks></div></div>`;
+    s.innerHTML = sheetHTML(head, body, st.pk ? `<div data-stdfoot class="sfoot-in">${stdFootHTML(st)}</div>` : "");
     const tb = $("[data-tracks]", s);
-    if (tb) drawTracks(tb, st.pk, pk => { $("[data-stdgo]", s).disabled = !pickedOK(pk); });
+    if (tb) drawTracks(tb, st.pk, () => { drawStdFoot(); refreshStd(st); });
+  }
+  const planKey = pk => JSON.stringify(trackPlan(pk));
+  function stdFootHTML(st) {
+    const pk = st.pk, info = st.info || {};
+    if (!pickedOK(pk)) return `<div class="sfsum"><div class="label warnc">No sound left</div><div class="meta mut">Keep at least one audio track to standardize.</div></div><button class="play" data-stdgo disabled>Standardize</button>`;
+    // the engine's answer for exactly this choice once it's back; until then the page's own reading
+    const r = st.srv && st.srv.key === planKey(pk) ? st.srv : null;
+    const needed = r ? r.needs_standardize : pickedNeeded(pk);
+    if (!needed) return `<div class="sfsum"><div class="label">Already standard</div><div class="meta mut">Nothing to change with these tracks.</div></div><button class="play" data-stdgo disabled>Standardize</button>`;
+    const size = info.size || 0, free = info.free_bytes || 0;
+    const secs = r ? r.est_sec : size ? stdSecs(size, aacSources(pk).size, stdRate(info)) : 0;
+    const need = r ? r.need_bytes : stdNeed(size);
+    const short = free && need > free;
+    const what = r ? r.summary : pickedSummary(pk).split(". ")[0].replace(/\.$/, "");
+    const line = [secs ? `About ${dur(secs)}` : "", need ? `needs ${bytes(need)} free` : "", free ? `${bytes(free)} free now` : ""].filter(Boolean).join(" · ");
+    return `<div class="sfsum"><div class="label">${esc(what)}</div><div class="meta ${short ? "warnc" : "mut"}">${esc(short ? `Not enough space: needs ${bytes(need)}, ${bytes(free)} free` : line)}</div></div>
+      <button class="play" data-stdgo ${short ? "disabled" : ""}>Standardize</button>`;
+  }
+  function drawStdFoot() { const f = $("#mgrSheet [data-stdfoot]"); if (f && sheetStd?.pk) f.innerHTML = stdFootHTML(sheetStd); }
+  // asks the engine what this exact choice does (a quarter-second after the last tick)
+  function refreshStd(st) {
+    clearTimeout(st.t);
+    st.t = setTimeout(async () => {
+      if (!pickedOK(st.pk)) return;
+      const tp = trackPlan(st.pk), key = planKey(st.pk);
+      const r = await api(`/api/manager/tracks/${encodeURIComponent(st.id)}${tp ? `?audio=${tp.audio.join(",")}&subs=${tp.subs.join(",")}` : ""}`);
+      if (sheetStd !== st || r.error) return;
+      r.key = key; st.srv = r; drawStdFoot();
+    }, 250);
   }
   async function openStd(id, name) {
     const st = sheetStd = { id, name };
     drawSheet();
     const r = await api(`/api/manager/tracks/${encodeURIComponent(id)}`);
     if (sheetStd !== st) return; // the sheet moved on meanwhile
-    if (r.error) st.error = r.error; else st.pk = newPicker(r.streams);
+    if (r.error) st.error = r.error;
+    else { st.pk = newPicker(r.streams); st.info = r; st.srv = { ...r, key: planKey(st.pk) }; }
     drawSheet();
   }
   async function submitStd(btn) {

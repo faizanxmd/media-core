@@ -360,7 +360,12 @@ func (s *Server) mountManager(mux *http.ServeMux) {
 			errJSON(w, 400, err.Error())
 			return
 		}
-		sp, _ := planStandardize(streams, containerName("", it.file), nil)
+		// ?audio=1,2&subs=3 plans a hand-made choice, so the page can show what it would do
+		var tp *TrackPlan
+		if q := r.URL.Query(); q.Has("audio") || q.Has("subs") {
+			tp = &TrackPlan{Manual: true, Audio: indexList(q.Get("audio")), Subs: indexList(q.Get("subs"))}
+		}
+		sp, perr := planStandardize(streams, containerName("", it.file), tp)
 		subs := it.Subs
 		if subs == nil {
 			subs = []XSub{}
@@ -369,8 +374,19 @@ func (s *Server) mountManager(mux *http.ServeMux) {
 		if infos == nil {
 			infos = []StreamInfo{}
 		}
-		writeJSON(w, 200, map[string]any{"id": it.ID, "streams": infos, "sidecars": subs,
-			"needs_standardize": sp.Needed, "summary": stdPlanSummary(sp)})
+		src := size(it.file)
+		bps := s.e.settings.get().stdBps()
+		out := map[string]any{"id": it.ID, "streams": infos, "sidecars": subs,
+			"needs_standardize": sp.Needed, "summary": stdPlanSummary(sp),
+			"size": src, "free_bytes": stdFree(filepath.Dir(it.file)), "need_bytes": int64(0),
+			"est_sec": estimateStdSec(sp, src, bps), "std_bps": bps, "aac_adds": len(sp.AACSources), "drops": sp.Dropped}
+		if sp.Needed {
+			out["need_bytes"] = stdNeedBytes(src)
+		}
+		if perr != nil {
+			out["plan_error"] = perr.Error()
+		}
+		writeJSON(w, 200, out)
 	})
 	// standardize a title already in the library (all tracks kept unless tracks says otherwise)
 	mux.HandleFunc("POST /api/manager/standardize", func(w http.ResponseWriter, r *http.Request) {
@@ -402,7 +418,7 @@ func (s *Server) mountManager(mux *http.ServeMux) {
 		}
 		if sp.Needed {
 			src := size(it.file)
-			if need := src + min(max(src/10, 50<<20), 1<<30); stdFree(filepath.Dir(it.file)) < need {
+			if need := stdNeedBytes(src); stdFree(filepath.Dir(it.file)) < need {
 				errJSON(w, 400, fmt.Sprintf("not enough free space to standardize this (needs %.1f GB)", float64(need)/1e9))
 				return
 			}
@@ -439,6 +455,17 @@ func (s *Server) mountManager(mux *http.ServeMux) {
 		s.e.store.Notify()
 		writeJSON(w, 200, map[string]any{"ok": true, "freed": it.Light.Size})
 	})
+}
+
+// indexList reads "1,2,5" as stream indices, skipping anything else.
+func indexList(s string) []int {
+	var out []int
+	for _, f := range strings.Split(s, ",") {
+		if n, err := strconv.Atoi(strings.TrimSpace(f)); err == nil && n >= 0 {
+			out = append(out, n)
+		}
+	}
+	return out
 }
 
 // lightFits: what a Light copy has to be, checked on the link before it downloads.

@@ -301,24 +301,78 @@ input[type=search]::-webkit-search-cancel-button { display: none; }
 .mopt:hover, .mopt:focus-visible { background: none; color: var(--ink); text-decoration: underline; text-underline-offset: .3rem; }
 .mopt .tick { margin-right: .4rem; }
 .optd { padding-left: 3.2rem; margin-top: -.2rem; max-width: 72rem; }
-/* choosing tracks: a caption per kind, then one tick row per track, its codec and tags on the right */
+/* choosing tracks: a caption per kind with its quick choices, then one two-line card per track (below) */
 .mtrhead { display: flex; align-items: center; flex-wrap: wrap; }
 .mtracks { max-width: 72rem; }
-.mtcap { display: flex; align-items: center; justify-content: space-between; margin-top: 1.2rem; min-height: 2.4rem; }
-.mtall { display: flex; gap: 1.6rem; }
-.mtall .kind { height: auto; }
-.mtall .kind:hover, .mtall .kind:focus-visible { color: var(--ink); }
-.mtrack { width: 100%; }
-.mtrack .detail { flex: 0 1 auto; min-width: 0; }
+.mtcap { display: flex; align-items: center; justify-content: space-between; gap: 1.6rem; margin-top: 1.6rem; min-height: 2.4rem; }
 .mlink { display: block; width: 100%; height: 4rem; margin-top: 1.2rem; padding: 0 1.2rem; background: var(--overlay); border-radius: var(--r); font-weight: 450; }
 .mlink:focus { box-shadow: inset 0 0 0 var(--line) var(--ink); }
 .msec { display: flex; justify-content: space-between; align-items: flex-end; margin-top: 3.2rem; padding-bottom: .4rem; }
 .msec .kind { height: auto; }
 .mw { font-weight: 500; }
 .sactions { display: flex; flex-direction: column; gap: .8rem; margin-top: 2.4rem; }
-.mwide { justify-content: space-between; width: 100%; padding: 0 1.6rem; }
-.mwide .meta { font-weight: 500; color: var(--muted); }
-.mwide:hover .meta, .mwide:focus-visible .meta { color: inherit; }
+.sactions > .caption { margin-bottom: .4rem; }
+/* an action: its name on one line, what it means on the next; nothing shares a line, so nothing collides */
+.mact { display: flex; flex-direction: column; align-items: flex-start; gap: .2rem; width: 100%; padding: 1.2rem 1.6rem; border-radius: var(--r); background: var(--overlay); text-align: left; transition: background-color var(--focus) var(--ease), color var(--focus) var(--ease); }
+.mact .t { font-size: 1.5rem; line-height: 2rem; font-weight: 600; }
+.mact .d { font-size: 1.3rem; line-height: 1.8rem; font-weight: 500; color: var(--muted); }
+.mact.lead { box-shadow: inset .3rem 0 0 var(--bar); }
+.mact.danger .t { color: var(--bad); }
+.mact:hover, .mact:focus-visible { background: var(--ink); color: var(--base); }
+.mact:hover .d, .mact:focus-visible .d, .mact.danger:hover .t, .mact.danger:focus-visible .t { color: var(--base); }
+.mact.danger:hover, .mact.danger:focus-visible { background: var(--bad); }
+.mact:focus-visible { outline: var(--line) solid var(--ink); outline-offset: .2rem; }
+/* Manager's sheet: wider than Details, a fixed head and foot around a body that scrolls */
+.sheet.msheet { width: 52rem; display: flex; flex-direction: column; padding: 0; overflow: hidden; }
+.msheet .shead { flex: none; padding: 3.2rem 3.2rem 1.6rem; border-bottom: .1rem solid var(--overlay); }
+.msheet .sbody { flex: 1; min-height: 0; overflow-y: auto; padding: 0 3.2rem 3.2rem; overscroll-behavior: contain; }
+.msheet .sbody > .group:first-child { border-top: 0; margin-top: .8rem; }
+.msheet .sfoot { flex: none; padding: 1.6rem 3.2rem 2rem; border-top: .1rem solid var(--overlay); background: var(--raised); }
+.sfoot-in { display: flex; align-items: center; gap: 1.6rem; }
+.sfsum { flex: 1; min-width: 0; }
+.sfsum .meta { margin-top: .2rem; }
+.sh-sub { margin-top: .4rem; display: flex; flex-wrap: wrap; align-items: center; gap: .4rem 1.2rem; }
+.sh-t { margin-top: .4rem; }
+/* small words in a box: a job's status, a track's tags, what a title lacks */
+.pill { display: inline-flex; align-items: center; height: 2rem; padding: 0 .7rem; border-radius: var(--chip); background: var(--overlay); color: var(--soft); font-size: 1.2rem; line-height: 1.6rem; font-weight: 600; white-space: nowrap; flex: none; }
+.pill.live { background: rgba(51, 85, 255, .2); color: var(--word); }
+.pill.q { background: none; box-shadow: inset 0 0 0 .1rem var(--overlay); color: var(--muted); }
+.pill.ok { color: var(--muted); }
+.pill.bad { background: rgba(244, 180, 174, .14); color: var(--bad); }
+.pill.add { background: none; box-shadow: inset 0 0 0 .1rem rgba(124, 149, 255, .5); color: var(--word); }
+.pill.need { background: none; box-shadow: inset 0 0 0 .1rem var(--faint); color: var(--soft); }
+.jtop { display: flex; align-items: center; gap: .8rem; min-width: 0; }
+.jtop .label { min-width: 0; }
+/* before a download: four figures in a row (two on a phone), what it costs before anything happens */
+.mest { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 1.6rem 2.4rem; margin-top: 1.6rem; padding: 1.6rem 0; border-top: .1rem solid var(--overlay); border-bottom: .1rem solid var(--overlay); }
+.mest:empty { display: none; }
+.mest-c { min-width: 0; }
+.mest-c .label { margin-top: .2rem; }
+.mest-c .meta { margin-top: .2rem; font-size: 1.3rem; line-height: 1.6rem; }
+.mest-c.bad .label, .mest-c.bad .meta { color: var(--bad); }
+.mfold { display: flex; align-items: center; justify-content: space-between; gap: 1.6rem; padding-top: .4rem; }
+.mfold-t { min-width: 0; display: flex; flex-direction: column; }
+/* a track: a tick, then its name and tags on one line and what it is on the next; one left out dims */
+.mtlist { display: flex; flex-direction: column; gap: .4rem; margin-top: .6rem; }
+.mtrk { display: flex; align-items: flex-start; gap: .4rem; width: 100%; padding: .8rem 1.2rem .8rem .6rem; border-radius: var(--r); text-align: left; background: rgba(34, 37, 44, .55); transition: background-color var(--focus) var(--ease), opacity var(--focus) var(--ease); }
+.mtrk .tick { width: 2.8rem; height: 2.4rem; flex: none; display: flex; align-items: center; justify-content: center; margin-top: .2rem; }
+.mtrk .tick:empty::before { content: ""; display: block; width: 1.6rem; height: 1.6rem; border: .2rem solid var(--muted); border-radius: var(--chip); }
+.mtrk-b { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.mtrk-n { display: flex; align-items: center; gap: .6rem; min-width: 0; font-size: 1.5rem; line-height: 2.4rem; font-weight: 600; }
+.mtrk-d { font-size: 1.3rem; line-height: 1.8rem; font-weight: 500; color: var(--muted); }
+.mtrk.off { background: none; box-shadow: inset 0 0 0 .1rem var(--overlay); }
+.mtrk.off .mtrk-n { color: var(--faint); }
+.mtrk.off .mtrk-d { color: var(--faint); font-style: italic; }
+.mtrk:hover, .mtrk:focus-visible { background: var(--overlay); }
+.mtrk:hover .tick:empty::before, .mtrk:focus-visible .tick:empty::before { border-color: var(--ink); }
+.mtrk:focus-visible { outline: var(--line) solid var(--ink); outline-offset: .1rem; }
+.mbulk { display: flex; gap: 1.6rem; }
+.mbulk .kind { height: auto; }
+.mbulk .kind:hover, .mbulk .kind:focus-visible { color: var(--ink); }
+/* a filter that's on or off */
+.fchip { height: 4rem; padding: 0 1.4rem; font-size: 1.45rem; line-height: 2rem; border-radius: var(--r); background: var(--overlay); color: var(--muted); font-weight: 600; white-space: nowrap; transition: background-color var(--focus) var(--ease), color var(--focus) var(--ease); }
+.fchip:hover, .fchip:focus-visible { color: var(--ink); }
+.fchip[aria-pressed="true"] { background: var(--ink); color: var(--base); }
 .mrow { width: 100%; text-align: left; cursor: pointer; }
 .mrow:hover .name, .mrow:focus-visible .name { text-decoration: underline; text-underline-offset: .3rem; }
 /* System: no boxes. The disk in one figure and one bar, the server in five figures, then the few things to set or fetch. */
@@ -540,7 +594,16 @@ canvas.pgs { position: absolute; pointer-events: none; transition: transform var
   .cast { gap: 1.2rem; }
   .cast > div { width: 10rem; }
   .grid { grid-template-columns: repeat(auto-fill, minmax(10rem, 1fr)); gap: 2rem 1.2rem; }
-  .sheet { width: 100vw; }
+  .sheet, .sheet.msheet { width: 100vw; }
+  .msheet .shead { padding: 2.4rem var(--side) 1.2rem; }
+  .msheet .sbody { padding: 0 var(--side) 2.4rem; }
+  .msheet .sfoot { padding: 1.2rem var(--side) calc(1.6rem + env(safe-area-inset-bottom)); }
+  .sfoot-in { flex-wrap: wrap; }
+  .sfoot-in .play { width: 100%; }
+  .mest { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .mfold { flex-wrap: wrap; }
+  .paste .word { padding: 0 1.2rem; }
+  .libbar .fchip { order: 3; }
   .fields .c2, .fields .c3, .fields .c4 { grid-column: span 6; }
   .strip > div:not(.big) { display: none; }
   .crow .time { font-size: 1.3rem; }
