@@ -12,6 +12,8 @@ What changed for people using Media Core, newest first. The format follows [Keep
 
 ### Changed
 
+- Website: redesigned around one top bar. Home, Films and Shows on the left; Search, Downloads and Settings on the right. The sidebar, bottom tabs and side panel are gone: downloads progress shows as a ring on the Downloads button, and each file now has its own page (`Manage file` on any title) with a separate page for standardizing its tracks. Settings holds Library, Devices, Server and Appearance as tabs. Paste a link anywhere to check it. Everything it did before still works, and the player is unchanged.
+
 - Relicensed Media Core from GPL-3.0 to MIT (compiled Android APKs still bundle Jellyfin's GPL-3.0 `media3-ffmpeg-decoder`).
 
 ### Fixed
