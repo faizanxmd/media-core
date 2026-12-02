@@ -28,6 +28,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -58,6 +59,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import app.mediacore.core.Api
 import app.mediacore.core.Item
 import app.mediacore.core.objects
+import app.mediacore.player.CorePrewarm
 import coil3.compose.AsyncImage
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
@@ -125,6 +127,12 @@ fun TitlePage(nav: Nav, id: String) {
     }
 
     val target = playTarget(main, d, nav.home)
+    // Instant start: what Play would start is made ready while the page is open; Play takes it over, leaving lets it go
+    val warmItem = target?.item
+    DisposableEffect(warmItem?.id, warmItem?.pos, warmItem?.watched) {
+        val warmed = warmItem?.let { PlayerActivity.prewarm(ctx, it) }
+        onDispose { if (warmed != null) CorePrewarm.cancel(warmed) }
+    }
     // focus: on Resume (or Play) when the page opens or the player closes, else where it was
     LaunchedEffect(Unit) {
         withFrameNanos { }

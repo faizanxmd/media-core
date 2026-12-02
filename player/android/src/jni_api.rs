@@ -4,7 +4,7 @@ use crate::caps::Caps;
 use crate::device::{Device, Window};
 use crate::json;
 use crate::ndk;
-use coreplayer::engine::{Event, Listener, Options, Phase, Player, Prefs, SeekMode};
+use coreplayer::engine::{Event, Listener, Options, Phase, Player, Prefs, Prewarm, SeekMode};
 use coreplayer::subtitle::{Body, Sidecar};
 use coreplayer::Us;
 use jni::objects::{GlobalRef, JClass, JObject, JObjectArray, JString, JValue};
@@ -153,6 +153,68 @@ fn handle<'a>(h: jlong) -> Option<&'a Handle> {
     unsafe { (h as *const Handle).as_ref() }
 }
 
+/// What `open`, `prewarmStart` and `openPrepared` share: the options from Kotlin's arrays.
+fn options(
+    env: &mut JNIEnv,
+    headers: &JObjectArray,
+    caps: Caps,
+    start_us: jlong,
+    prefs_arr: &JObjectArray,
+    sidecar_arr: &JObjectArray,
+) -> (Options, Caps) {
+    let hdr = strings(env, headers);
+    let ram = caps.ram;
+    let prefs = prefs(&strings(env, prefs_arr));
+    let sidecars = strings(env, sidecar_arr)
+        .iter()
+        .filter_map(|l| sidecar(l))
+        .collect();
+    let mut opts = Options {
+        prefs,
+        sidecars,
+        start_at: Us(start_us.max(0)),
+        ..Default::default()
+    };
+    if let Some(r) = ram {
+        opts.fit_memory(r);
+    }
+    for h in hdr {
+        if let Some((k, v)) = h.split_once(':') {
+            opts.http
+                .headers
+                .push((k.trim().to_string(), v.trim().to_string()));
+        }
+    }
+    (opts, caps)
+}
+
+/// The device a player draws to: `surface` (may be null) and the Kotlin `bridge`.
+fn device(
+    env: &mut JNIEnv,
+    caps: Caps,
+    surface: &JObject,
+    bridge: &JObject,
+) -> Option<(Arc<Device>, Arc<dyn Listener>)> {
+    let vm = Arc::new(env.get_java_vm().ok()?);
+    let bridge = env.new_global_ref(bridge).ok()?;
+    let window = if surface.is_null() {
+        Window(std::ptr::null_mut())
+    } else {
+        // SAFETY: env and surface are live JNI references for this call.
+        Window(unsafe {
+            ndk::ANativeWindow_fromSurface(env.get_raw().cast(), surface.as_raw().cast())
+        })
+    };
+    let device = Arc::new(Device {
+        caps,
+        vm: vm.clone(),
+        bridge: Some(bridge.clone()),
+        window,
+    });
+    let listener: Arc<dyn Listener> = Arc::new(Bridge { vm, obj: bridge });
+    Some((device, listener))
+}
+
 #[no_mangle]
 #[allow(clippy::too_many_arguments)]
 pub extern "system" fn Java_app_mediacore_player_NativePlayer_open<'l>(
@@ -169,49 +231,106 @@ pub extern "system" fn Java_app_mediacore_player_NativePlayer_open<'l>(
 ) -> jlong {
     let r = catch_unwind(AssertUnwindSafe(|| -> Option<jlong> {
         let uri: String = env.get_string(&uri).ok()?.into();
-        let hdr = strings(&mut env, &headers);
         let caps = Caps::parse(&strings(&mut env, &caps));
-        let ram = caps.ram;
-        let prefs = prefs(&strings(&mut env, &prefs_arr));
-        let sidecars = strings(&mut env, &sidecar_arr)
-            .iter()
-            .filter_map(|l| sidecar(l))
-            .collect();
-        let vm = Arc::new(env.get_java_vm().ok()?);
-        let bridge = env.new_global_ref(bridge).ok()?;
-        let window = if surface.is_null() {
-            Window(std::ptr::null_mut())
-        } else {
-            // SAFETY: env and surface are live JNI references for this call.
-            Window(unsafe {
-                ndk::ANativeWindow_fromSurface(env.get_raw().cast(), surface.as_raw().cast())
-            })
-        };
-        let device = Arc::new(Device {
-            caps,
-            vm: vm.clone(),
-            bridge: bridge.clone(),
-            window,
-        });
-        let mut opts = Options {
-            prefs,
-            sidecars,
-            start_at: Us(start_us.max(0)),
-            ..Default::default()
-        };
-        if let Some(r) = ram {
-            opts.fit_memory(r);
-        }
-        for h in hdr {
-            if let Some((k, v)) = h.split_once(':') {
-                opts.http
-                    .headers
-                    .push((k.trim().to_string(), v.trim().to_string()));
-            }
-        }
-        let listener: Arc<dyn Listener> = Arc::new(Bridge { vm, obj: bridge });
+        let (opts, caps) = options(&mut env, &headers, caps, start_us, &prefs_arr, &sidecar_arr);
+        let (device, listener) = device(&mut env, caps, &surface, &bridge)?;
         ndk::log(ndk::LOG_INFO, &format!("open at {}", Us(start_us)));
         let player = Player::open(&uri, device, listener, opts);
+        Some(Box::into_raw(Box::new(Handle { player })) as jlong)
+    }));
+    match r {
+        Ok(Some(h)) => h,
+        _ => 0,
+    }
+}
+
+/// A prewarm in flight, until `prewarmClose` or `openPrepared` takes it.
+struct Warm {
+    prewarm: Prewarm,
+    /// Its request headers, for the player if it has to open the film afresh.
+    headers: Vec<(String, String)>,
+}
+
+/// Starts making `uri` ready to play from `start_us`, with no Surface and no decoders. Returns a
+/// handle for `openPrepared` or `prewarmClose` (exactly one of them), or 0 if it couldn't start.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_app_mediacore_player_NativePlayer_prewarmStart<'l>(
+    mut env: JNIEnv<'l>,
+    _cls: JClass<'l>,
+    uri: JString<'l>,
+    headers: JObjectArray<'l>,
+    caps: JObjectArray<'l>,
+    start_us: jlong,
+    prefs_arr: JObjectArray<'l>,
+    sidecar_arr: JObjectArray<'l>,
+) -> jlong {
+    let r = catch_unwind(AssertUnwindSafe(|| -> Option<jlong> {
+        let uri: String = env.get_string(&uri).ok()?.into();
+        let caps = Caps::parse(&strings(&mut env, &caps));
+        let (opts, caps) = options(&mut env, &headers, caps, start_us, &prefs_arr, &sidecar_arr);
+        let vm = Arc::new(env.get_java_vm().ok()?);
+        // Track choice only: no screen, no sound.
+        let device = Arc::new(Device {
+            caps,
+            vm,
+            bridge: None,
+            window: Window(std::ptr::null_mut()),
+        });
+        ndk::log(ndk::LOG_INFO, &format!("prewarm at {}", Us(start_us)));
+        let headers = opts.http.headers.clone();
+        let prewarm = Prewarm::start(&uri, device, opts);
+        Some(Box::into_raw(Box::new(Warm { prewarm, headers })) as jlong)
+    }));
+    match r {
+        Ok(Some(h)) => h,
+        _ => 0,
+    }
+}
+
+/// Lets a prewarm go: its connection and thread stop at once.
+#[no_mangle]
+pub extern "system" fn Java_app_mediacore_player_NativePlayer_prewarmClose(
+    _e: JNIEnv,
+    _c: JClass,
+    h: jlong,
+) {
+    if h == 0 {
+        return;
+    }
+    // SAFETY: h came from Box::into_raw in `prewarmStart`; Kotlin hands it back exactly once.
+    let b = unsafe { Box::from_raw(h as *mut Warm) };
+    let _ = catch_unwind(AssertUnwindSafe(move || drop(b)));
+}
+
+/// Plays the session the prewarm `warm` made ready, consuming it (even when this returns 0).
+/// The other arguments are `open`'s; pass the same start and prefs the prewarm had.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_app_mediacore_player_NativePlayer_openPrepared<'l>(
+    mut env: JNIEnv<'l>,
+    _cls: JClass<'l>,
+    warm: jlong,
+    surface: JObject<'l>,
+    caps: JObjectArray<'l>,
+    bridge: JObject<'l>,
+    start_us: jlong,
+    prefs_arr: JObjectArray<'l>,
+    sidecar_arr: JObjectArray<'l>,
+) -> jlong {
+    if warm == 0 {
+        return 0;
+    }
+    // SAFETY: warm came from Box::into_raw in `prewarmStart`; Kotlin hands it back exactly once.
+    let warm = unsafe { Box::from_raw(warm as *mut Warm) };
+    let r = catch_unwind(AssertUnwindSafe(move || -> Option<jlong> {
+        let caps = Caps::parse(&strings(&mut env, &caps));
+        let none = JObjectArray::from(JObject::null());
+        let (mut opts, caps) = options(&mut env, &none, caps, start_us, &prefs_arr, &sidecar_arr);
+        opts.http.headers = warm.headers;
+        let (device, listener) = device(&mut env, caps, &surface, &bridge)?;
+        ndk::log(ndk::LOG_INFO, &format!("open prepared at {}", Us(start_us)));
+        let player = Player::open_prepared(warm.prewarm, device, listener, opts);
         Some(Box::into_raw(Box::new(Handle { player })) as jlong)
     }));
     match r {
@@ -255,6 +374,38 @@ pub extern "system" fn Java_app_mediacore_player_NativePlayer_seek(
     with(h, |p| {
         p.seek(
             Us(us),
+            if exact != 0 {
+                SeekMode::Exact
+            } else {
+                SeekMode::Keyframe
+            },
+        )
+    });
+}
+
+/// Shows the keyframe at or before `us` while the viewer drags; end with `commitScrub`.
+#[no_mangle]
+pub extern "system" fn Java_app_mediacore_player_NativePlayer_scrub(
+    _e: JNIEnv,
+    _c: JClass,
+    h: jlong,
+    us: jlong,
+) {
+    with(h, |p| p.scrub(Us(us.max(0))));
+}
+
+/// Ends a drag at `us`, at the keyframe before it or (`exact`) the very frame.
+#[no_mangle]
+pub extern "system" fn Java_app_mediacore_player_NativePlayer_commitScrub(
+    _e: JNIEnv,
+    _c: JClass,
+    h: jlong,
+    us: jlong,
+    exact: jboolean,
+) {
+    with(h, |p| {
+        p.commit_scrub(
+            Us(us.max(0)),
             if exact != 0 {
                 SeekMode::Exact
             } else {

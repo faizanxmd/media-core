@@ -32,7 +32,9 @@ import java.util.concurrent.Executors
 
 /**
  * Core Player behind the Media3 [Player] interface, so the app's screens, PlayerView and
- * SubtitleView drive it exactly as they drove ExoPlayer.
+ * SubtitleView drive it as they would any Media3 player. It opens `core://` (packets from
+ * core-engine), `http://` and local files. A session [CorePrewarm] made ready for the same address
+ * is taken over instead of opening afresh.
  *
  * Everything that matters happens in the Rust engine (player/core): reading the file, timing,
  * A/V sync, subtitles. This class only translates: Media3 calls become engine calls, engine
@@ -230,6 +232,32 @@ class CorePlayer(
         return done()
     }
 
+    // ---------- live scrubbing ----------
+
+    /**
+     * Shows the keyframe at or before [ms] on the video surface while the viewer drags (over
+     * `core://`, the server sends that one picture). Call it as often as the drag moves; end it with
+     * [commitScrub]. The sound pauses until then.
+     */
+    fun scrubTo(ms: Long) {
+        val h = session?.handle?.takeIf { it != 0L } ?: return
+        ended = false
+        NativePlayer.scrub(h, ms.coerceAtLeast(0) * 1000)
+    }
+
+    /** Ends a drag at [ms], at the keyframe before it (or, [exact], the very frame), playing or paused as set. */
+    fun commitScrub(ms: Long, exact: Boolean) {
+        val us = ms.coerceAtLeast(0) * 1000
+        ended = false
+        val s = session
+        when {
+            s == null -> { restingUs = us; openSession() }
+            s.handle == 0L -> s.pendingSeekUs = us
+            else -> NativePlayer.commitScrub(s.handle, us, exact)
+        }
+        invalidateState()
+    }
+
     // ---------- video output ----------
 
     override fun handleSetVideoOutput(videoOutput: Any): ListenableFuture<*> {
@@ -303,22 +331,25 @@ class CorePlayer(
         val sf = surface ?: return // opens when the surface arrives
         val s = Session(restingUs)
         session = s
-        val prefs = prefLines()
-        val sidecars = item.localConfiguration?.subtitleConfigurations.orEmpty().map {
-            val sdh = it.roleFlags and C.ROLE_FLAG_DESCRIBES_MUSIC_AND_SOUND != 0
-            val forced = it.selectionFlags and C.SELECTION_FLAG_FORCED != 0
-            listOf(it.uri.toString(), it.mimeType.orEmpty(), it.language.orEmpty(), it.label.orEmpty().replace('|', '/'),
-                if (forced) "1" else "0", if (sdh) "1" else "0").joinToString("|")
-        }.toTypedArray()
+        val prefs = prefLines(params)
+        val sidecars = sidecarLines(item)
         val startPaused = !playWhenReady
         opener.execute {
-            val hdr = runCatching { headers(uri) }.getOrDefault(emptyList()).toTypedArray()
             val caps = DeviceCaps.lines(app)
+            // A session made ready on the title page: no connecting, opening or seeking.
+            val warm = if (NativePlayer.loaded) CorePrewarm.take(uri.toString()) else 0L
+            val hdr = if (warm != 0L) emptyArray() else runCatching { headers(uri) }.getOrDefault(emptyList()).toTypedArray()
             // Under the session's lock, so a close (the surface going away) either stops this
             // open or finds its handle to close: never a player left drawing on a dead surface.
             val h = synchronized(s) {
-                if (s.closed || !NativePlayer.loaded) 0L
-                else NativePlayer.open(uri.toString(), hdr, sf, caps, s, s.startUs, prefs, sidecars).also {
+                if (s.closed || !NativePlayer.loaded) {
+                    if (warm != 0L) NativePlayer.prewarmClose(warm)
+                    0L
+                } else if (warm != 0L) {
+                    NativePlayer.openPrepared(warm, sf, caps, s, s.startUs, prefs, sidecars)
+                } else {
+                    NativePlayer.open(uri.toString(), hdr, sf, caps, s, s.startUs, prefs, sidecars)
+                }.also {
                     s.native = it
                     // The engine starts out playing; told at once, it never makes a sound first.
                     if (startPaused && it != 0L) NativePlayer.pause(it)
@@ -331,7 +362,7 @@ class CorePlayer(
     private fun opened(s: Session, h: Long) {
         if (session !== s || s.closed) return // closeSession closed it
         if (h == 0L) {
-            fail("couldn't start", PlaybackException.ERROR_CODE_FAILED_RUNTIME_CHECK)
+            fail(if (NativePlayer.loaded) "couldn't start" else "not installed on this device", PlaybackException.ERROR_CODE_FAILED_RUNTIME_CHECK)
             return
         }
         s.handle = h
@@ -472,23 +503,6 @@ class CorePlayer(
     }
 
     // ---------- tracks ----------
-
-    /** The app's language choices as the engine reads them when it picks tracks for a file. */
-    private fun prefLines(): Array<String> {
-        val p = params
-        val textOff = C.TRACK_TYPE_TEXT in p.disabledTrackTypes
-        val audio = p.preferredAudioLanguages.ifEmpty { listOf("en") }
-        val text = p.preferredTextLanguages
-        return arrayOf(
-            "audio=" + audio.joinToString(","),
-            "subs=" + text.joinToString(","),
-            "subson=" + if (!textOff && text.isNotEmpty()) "1" else "0",
-            // Neither picked nor turned off (a first open): the file's default track shows.
-            // Turned off, subtitles stay off.
-            "subsdef=" + if (!textOff && text.isEmpty()) "1" else "0",
-            "pass=1",
-        )
-    }
 
     /** Applies what the app picked (overrides, subtitles on or off) to the playing file. */
     private fun applySelection(before: TrackSelectionParameters) {
@@ -650,7 +664,32 @@ class CorePlayer(
             Player.COMMAND_SET_VOLUME,
         ).build()
 
-        /** Whether Core Player can open this address (plain HTTP or a local file); else use ExoPlayer. */
-        fun canOpen(uri: Uri): Boolean = uri.scheme == "http" || uri.scheme == "file"
+        /** Whether Core Player can open this address: core-engine's packets, plain HTTP or a local file. */
+        fun canOpen(uri: Uri): Boolean = uri.scheme == "core" || uri.scheme == "http" || uri.scheme == "file"
+
+        /** The app's language choices as the engine reads them when it picks tracks for a file. */
+        fun prefLines(p: TrackSelectionParameters): Array<String> {
+            val textOff = C.TRACK_TYPE_TEXT in p.disabledTrackTypes
+            val audio = p.preferredAudioLanguages.ifEmpty { listOf("en") }
+            val text = p.preferredTextLanguages
+            return arrayOf(
+                "audio=" + audio.joinToString(","),
+                "subs=" + text.joinToString(","),
+                "subson=" + if (!textOff && text.isNotEmpty()) "1" else "0",
+                // Neither picked nor turned off (a first open): the file's default track shows.
+                // Turned off, subtitles stay off.
+                "subsdef=" + if (!textOff && text.isEmpty()) "1" else "0",
+                "pass=1",
+            )
+        }
+
+        /** An item's subtitle files as the engine takes them: "uri|mime|language|label|forced|sdh". */
+        fun sidecarLines(item: MediaItem): Array<String> =
+            item.localConfiguration?.subtitleConfigurations.orEmpty().map {
+                val sdh = it.roleFlags and C.ROLE_FLAG_DESCRIBES_MUSIC_AND_SOUND != 0
+                val forced = it.selectionFlags and C.SELECTION_FLAG_FORCED != 0
+                listOf(it.uri.toString(), it.mimeType.orEmpty(), it.language.orEmpty(), it.label.orEmpty().replace('|', '/'),
+                    if (forced) "1" else "0", if (sdh) "1" else "0").joinToString("|")
+            }.toTypedArray()
     }
 }

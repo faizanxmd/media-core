@@ -1,6 +1,5 @@
 package app.mediacore
 
-import android.app.ActivityManager
 import android.content.Context
 import android.content.Intent
 import android.media.AudioManager
@@ -11,7 +10,6 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.os.SystemClock
 import android.view.KeyEvent
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -27,7 +25,6 @@ import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
-import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
@@ -36,57 +33,38 @@ import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
+import androidx.media3.common.TrackSelectionParameters
 import androidx.media3.common.Tracks
-import androidx.media3.exoplayer.SeekParameters
-import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter
 import androidx.media3.common.util.UnstableApi
-import androidx.media3.datasource.DefaultDataSource
-import androidx.media3.datasource.okhttp.OkHttpDataSource
-import androidx.media3.exoplayer.DefaultLoadControl
-import androidx.media3.exoplayer.DefaultRenderersFactory
-import androidx.media3.exoplayer.ExoPlayer
-import androidx.media3.exoplayer.Renderer
-import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
-import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
-import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
-import androidx.media3.exoplayer.video.MediaCodecVideoRenderer
-import androidx.media3.exoplayer.video.VideoRendererEventListener
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
 import androidx.media3.ui.SubtitleView
 import app.mediacore.player.CorePlayer
+import app.mediacore.player.CorePrewarm
 import app.mediacore.core.Api
 import app.mediacore.core.Item
 import app.mediacore.core.Offline
-import app.mediacore.core.Speed
-import app.mediacore.core.StallWatch
 import app.mediacore.core.ThumbStore
 import app.mediacore.core.mins
 import app.mediacore.core.objects
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
 import kotlin.math.abs
 
 /**
- * Direct play only: the original file is streamed over HTTP and decoded on
- * the device (MKV, HEVC, Dolby Vision, PGS/SRT/ASS subtitles; DTS/TrueHD via
- * FFmpeg only when the TV can't). The server never transcodes.
+ * Direct play only, with Core Player (our own engine, player/): the original file comes from the
+ * server as packets over core:// (or as bytes over HTTP from a server without core-engine) and is
+ * decoded on the device. The server never transcodes. If Core Player can't play a file, the error
+ * says so: there is no other player behind it.
  * The controls are our own Compose overlay (PlayerUi.kt) on a bare PlayerView.
  */
 @OptIn(UnstableApi::class)
 class PlayerActivity : ComponentActivity(), PlayerActions {
-    private lateinit var player: Player
-    /** The ExoPlayer behind [player], or null when Core Player plays (Settings › Player). */
-    private var exo: ExoPlayer? = null
-    private var core: CorePlayer? = null
+    private lateinit var player: CorePlayer
     private lateinit var view: PlayerView
 
     // ---------- the way in and out (the redesign's Motion): nothing else in the player changes ----------
@@ -102,11 +80,6 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
     private var finishedCurrent = false
     private var released = false
     private val localIds = mutableSetOf<String>() // playing a downloaded copy
-    private val lightIds = mutableSetOf<String>() // playing the Light copy (a slow connection)
-    private val stall = StallWatch()
-    private var slowFor = "" // the title the slow-connection card was offered for: once per film
-    private var slowAt = 0L // when it was offered; it goes after 30 s
-    private val meter by lazy { DefaultBandwidthMeter.getSingletonInstance(this) }
     private var dismissedNext = "" // Back on the next-episode card: let the credits run
     private var nextLeftMs = 0L
     private var lastTick = 0L
@@ -117,15 +90,10 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
     private var bufferSince = 0L // when buffering or a silent freeze began
     private var lastPosSeen = -1L
     private var lastPosAt = 0L
-    @Volatile private var lastVideoFrameAt = 0L // SystemClock.elapsedRealtime() of last rendered video frame
-    private var lastVideoRecoverAt = 0L
-    private var lastPingAt = 0L
-    private var pinging = false
     private var autoRetries = 0
     private var cleanSince = 0L
     private var pendingSeekTo: Long? = null
     private var pendingSeekAt = 0L
-    private var autoPickedAudioFor = "" // item id we already auto-switched off software TrueHD for
     private val retryRun = Runnable {
         if (released || st.error != null) return@Runnable
         val pos = player.currentPosition.coerceAtLeast(0L)
@@ -143,6 +111,9 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
     private var holdResume = false
     private var holdOrigin = 0L // where you were before skipping or scrubbing: Back returns here
     private var holding = false // the key is down right now; the playhead stays after it comes up
+    // live scrubbing: the picture on screen follows the held position (Core Player shows its keyframes)
+    private var scrubbedLive = false // a scrub is showing: the next landing ends it
+    private var lastLiveMs = -1L
 
     private val current get() = queue.firstOrNull { it.optString("id") == currentId }
 
@@ -178,6 +149,7 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
             }
             st.scrub = ((st.scrub ?: 0L) + holdDir * rate * (now - holdLast)).coerceIn(0, maxOf(0, st.dur - 1000))
             holdLast = now
+            liveScrub(st.scrub)
             ui.postDelayed(this, 50)
         }
     }
@@ -192,9 +164,9 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         val dur = player.duration.takeIf { it != C.TIME_UNSET && it > 0 } ?: 0
         val ready = player.playbackState == Player.STATE_READY
         val wantPlay = player.playWhenReady
-        val exoBuffering = player.playbackState == Player.STATE_BUFFERING
+        val loading = player.playbackState == Player.STATE_BUFFERING
 
-        // Hold the playhead visually at our seek target until ExoPlayer lands (prevents rubber-banding)
+        // Hold the playhead visually at our seek target until the player lands (prevents rubber-banding)
         val pending = pendingSeekTo
         val shownPos = if (pending != null && now - pendingSeekAt < 2000L && abs(rawPos - pending) > 2000L) {
             pending
@@ -203,9 +175,8 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
             rawPos
         }
 
-        // Silent-freeze watchdog: ExoPlayer says READY + playWhenReady, but either the clock stopped moving
-        // or audio kept advancing while video frames stopped rendering (MediaTek 4K/DV post-seek stall).
-        val nowEl = SystemClock.elapsedRealtime()
+        // Silent-freeze watchdog: the player says READY + playWhenReady, but the clock stopped moving.
+        // (Core Player watches its own video lane and recovers a stalled decoder itself.)
         var silentFreeze = false
         if (st.firstFrame && wantPlay && ready && st.mode != Mode.Scrub && st.error == null) {
             if (rawPos != lastPosSeen) {
@@ -216,24 +187,12 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
             } else if (lastPosAt > 0 && now - lastPosAt > 1500L) {
                 silentFreeze = true
             }
-            if (lastVideoFrameAt == 0L || exo == null) {
-                // Core Player watches its own video lane and recovers a stalled decoder itself
-                lastVideoFrameAt = nowEl
-            } else if (nowEl - lastVideoFrameAt > 3_500L && player.currentTracks.isTypeSupported(C.TRACK_TYPE_VIDEO)) {
-                silentFreeze = true
-                if (nowEl - lastVideoRecoverAt > 6_000L) {
-                    lastVideoRecoverAt = nowEl
-                    lastVideoFrameAt = nowEl
-                    seekSync(rawPos.coerceAtLeast(0L))
-                }
-            }
         } else {
             lastPosSeen = rawPos
             lastPosAt = now
-            lastVideoFrameAt = nowEl
         }
 
-        val stuck = exoBuffering || silentFreeze
+        val stuck = loading || silentFreeze
         if (stuck && st.firstFrame && wantPlay && st.mode != Mode.Scrub && st.error == null) {
             if (bufferSince == 0L) bufferSince = now
             val waited = now - bufferSince
@@ -243,10 +202,9 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
                 else -> null
             }
             // Core Player rebuffers and reconnects by itself: a seek from here would only restart it.
-            if (core == null && waited >= 8_000L && !pinging && now - lastPingAt >= 4_000L) pingAndRecover()
         } else {
             bufferSince = 0L
-            if (st.stallNote != null && !exoBuffering) st.stallNote = null
+            if (st.stallNote != null && !loading) st.stallNote = null
         }
 
         st.buffering = stuck
@@ -259,8 +217,6 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
             st.buffered = player.bufferedPosition
         }
 
-        stall.state(stuck, ready && !silentFreeze, wantPlay)
-        if (slowFor != currentId && stall.stuck()) checkSlow()
         val o = offer()
         if (o?.kind == "next" && st.offer?.kind != "next") nextLeftMs = 10_000
         st.offer = o
@@ -273,29 +229,6 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         lastTick = now
     }
 
-    /** When buffering drags past 8 s or silently freezes, check if the server answers and gently nudge playback. */
-    private fun pingAndRecover() {
-        val base = Api.base
-        if (base.isEmpty() || pinging || core != null) return
-        pinging = true
-        lastPingAt = System.currentTimeMillis()
-        scope.launch {
-            val reachable = withContext(Dispatchers.IO) {
-                runCatching {
-                    Api.http.newCall(Request.Builder().url("$base/api/v1/hello").build()).execute().use { it.isSuccessful }
-                }.getOrDefault(false)
-            }
-            pinging = false
-            if (released || st.error != null || !player.playWhenReady) return@launch
-            if (reachable && bufferSince > 0L && System.currentTimeMillis() - bufferSince >= 8_000L) {
-                val at = player.currentPosition.coerceAtLeast(0L)
-                bufferSince = System.currentTimeMillis() - 4_000L // give the recovery a fresh window
-                lastPosAt = System.currentTimeMillis()
-                seekSync(at)
-            }
-        }
-    }
-
     /** Skip Intro inside the intro; the next-episode card in the credits / last 40 s of an episode. */
     private fun offer(): Offer? {
         val j = current ?: return null
@@ -304,8 +237,6 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         val intro = j.optJSONObject("intro")
         val creditsAt = j.optJSONObject("credits")?.optDouble("start") ?: (if (dur > 0) dur - 40 else Double.MAX_VALUE)
         return when {
-            slowFor == currentId && slowAt > 0 && System.currentTimeMillis() - slowAt < 30_000 && currentId !in lightIds ->
-                Offer("slow", "Slow connection · Switch to Light", "", null)
             intro != null && pos >= intro.optDouble("start") && pos < intro.optDouble("end") - 2 -> Offer("intro", "Skip intro", "", null)
             player.hasNextMediaItem() && j.optString("type") == "episode" && dismissedNext != currentId &&
                 pos >= creditsAt && dur - pos > 3 -> {
@@ -388,6 +319,7 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         st.mode = Mode.Scrub
         view.subtitleView?.visibility = android.view.View.INVISIBLE
         st.thumbs?.ensure()
+        liveScrub(st.scrub) // a tap's target not yet landed: show it now
         runHold(dir, key)
     }
 
@@ -406,8 +338,21 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         ui.removeCallbacks(holdTick)
     }
 
+    /**
+     * The picture follows the held position: Core Player shows the keyframe there (on core://, the server sends
+     * just that frame), on the video itself. Ended by the next [seekSync].
+     */
+    private fun liveScrub(ms: Long?) {
+        if (ms == null || ms == lastLiveMs) return
+        lastLiveMs = ms
+        scrubbedLive = true
+        player.scrubTo(ms)
+    }
+
     /** A hold cut short by something else (the next episode, an error): stop it and bring the subtitles back. */
     private fun abandonHold() {
+        scrubbedLive = false // a new item or an error: the session it scrubbed is gone
+        lastLiveMs = -1L
         if (st.mode != Mode.Scrub && !holding) return
         stopHold()
         view.subtitleView?.visibility = android.view.View.VISIBLE
@@ -432,7 +377,8 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         st.mode = holdFrom
         st.scrub = null
         // the press that began the hold already jumped 10 s: go back to where you were
-        if (abs(player.currentPosition - holdOrigin) > 1500) seekSync(holdOrigin)
+        // (a live scrub always lands: it holds the sound until it does)
+        if (scrubbedLive || abs(player.currentPosition - holdOrigin) > 1500) seekSync(holdOrigin)
         if (holdResume) player.playWhenReady = true
         poke()
         if (st.mode == Mode.Seek) ui.postDelayed(hideSeek, 1200)
@@ -466,14 +412,20 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
 
     /**
      * Lands on the nearest keyframe: the picture is there at once. An exact seek decodes forward from the keyframe
-     * before, which is the freeze a skip used to have.
+     * before, which is the freeze a skip used to have. After a live scrub, this ends it there.
      */
     private fun seekSync(to: Long) {
         pendingSeekTo = to
         pendingSeekAt = System.currentTimeMillis()
         st.pos = to
-        exo?.setSeekParameters(SeekParameters.CLOSEST_SYNC) // Core Player lands on the keyframe by default
-        player.seekTo(to)
+        if (scrubbedLive) {
+            scrubbedLive = false
+            lastLiveMs = -1L
+            player.commitScrub(to, exact = false)
+            seeked(to) // not a Media3 seek: no discontinuity is reported for it
+        } else {
+            player.seekTo(to) // Core Player lands on the keyframe by default
+        }
     }
 
     override fun next() {
@@ -483,17 +435,6 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         poke()
     }
 
-    /** Stuck on a connection that can't carry this title: offer its Light copy, once per film. */
-    private fun checkSlow() {
-        val j = current ?: return
-        if (currentId in lightIds || currentId in localIds || j.optJSONObject("light") == null) return
-        val need = (j.optJSONObject("info")?.optDouble("mbps", 0.0) ?: 0.0) * 1e6
-        val rate = core?.let { (it.stats()?.optLong("rate") ?: 0L) * 8 } ?: meter.bitrateEstimate
-        if (need > 0 && rate >= need) { stall.clear(); return } // the connection keeps up: a hiccup
-        slowFor = currentId
-        slowAt = System.currentTimeMillis()
-    }
-
     /** Cancels any pending skip or scrub timer before an explicit jump or reload. */
     private fun cancelSkip() {
         ui.removeCallbacks(settle)
@@ -501,26 +442,9 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         st.scrub = null
     }
 
-    /** Reopens the same title's Light copy where it was, which takes a few seconds. */
-    private fun switchToLight() {
-        val j = current ?: return
-        cancelSkip()
-        val index = queue.indexOf(j)
-        val pos = player.currentPosition
-        lightIds += currentId
-        slowAt = 0L
-        stall.clear()
-        // a track picked in the original file isn't in the Light one; the language preference carries over
-        player.trackSelectionParameters = player.trackSelectionParameters.buildUpon().clearOverrides().build()
-        player.setMediaItems(queue.map(::mediaItem), index, pos)
-        player.prepare()
-        player.playWhenReady = true
-    }
-
     override fun takeOffer() {
         cancelSkip()
         when (st.offer?.kind) {
-            "slow" -> switchToLight()
             "intro" -> current?.optJSONObject("intro")?.let { seekSync((it.optDouble("end") * 1000).toLong()) }
             "next" -> {
                 send(currentId, 0, 0, ended = true)
@@ -551,7 +475,6 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
     override fun dismissOffer() {
         when (st.offer?.kind) {
             "next" -> dismissedNext = currentId
-            "slow" -> slowAt = 0L
         }
         st.offer = null
         if (st.mode == Mode.Full) poke()
@@ -654,12 +577,10 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
 
         Api.init(this)
         Px.init(this)
-        Speed.start(this)
         Offline.init(this, overMetered = true)
         val arr = JSONArray(intent.getStringExtra("queue") ?: bigQueue.also { bigQueue = null } ?: "[]")
         for (i in 0 until arr.length()) queue += arr.getJSONObject(i)
         if (queue.isEmpty()) { finish(); return }
-        if (queue.any { it.optJSONObject("light") != null }) Speed.freshen() // only when a Light copy exists to pick from
         val index = intent.getIntExtra("index", 0).coerceIn(0, queue.size - 1)
         val startPos = intent.getLongExtra("pos", 0L)
 
@@ -692,7 +613,7 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
                     }
                     st.mode == Mode.Full && tv -> if (player.playWhenReady) st.mode = Mode.Hidden else finish() // paused: leave
                     st.mode == Mode.Seek -> st.mode = Mode.Hidden
-                    st.offer?.kind == "next" || st.offer?.kind == "slow" -> dismissOffer() // keep watching as it is
+                    st.offer?.kind == "next" -> dismissOffer() // keep watching as it is
                     else -> finish()
                 }
             }
@@ -701,96 +622,11 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
 
     private var switchedRate = false
 
-    /**
-     * Core Player, when Settings asks for it and it can reach this server (plain HTTP or a downloaded file);
-     * otherwise ExoPlayer, the way it always played.
-     */
-    private fun newPlayer(): Player {
-        val wantCore = getSharedPreferences("settings", MODE_PRIVATE).getString("player", PLAYER_DEFAULT) == "Core"
-        val reachable = queue.all { j -> Offline.localVideo(j.optString("id")) != null || Api.base.startsWith("http://") }
-        if (wantCore && reachable) {
-            val c = CorePlayer(this) { uri ->
-                if (uri.scheme == "http") listOfNotNull(Api.authHeader()?.let { "Authorization: $it" }) else emptyList()
-            }
-            c.addListener(listener)
-            core = c
-            return c
-        }
-        return newExoPlayer().also { exo = it }
-    }
-
-    /** Swaps Core Player for ExoPlayer for the rest of this visit, at the same item and time. */
-    private fun fallBackToExo() {
-        val c = core ?: return
-        val index = c.currentMediaItemIndex
-        val pos = c.currentPosition.coerceAtLeast(0L)
-        c.removeListener(listener)
-        core = null
-        player = newExoPlayer().also { exo = it }
-        view.player = player // hands the surface over before Core Player lets go of it
-        c.release()
-        start(index, pos)
-    }
-
-    private fun newExoPlayer(): ExoPlayer {
-        val renderers = object : DefaultRenderersFactory(this) {
-            override fun buildVideoRenderers(
-                context: Context,
-                extensionRendererMode: Int,
-                mediaCodecSelector: MediaCodecSelector,
-                enableDecoderFallback: Boolean,
-                eventHandler: Handler,
-                eventListener: VideoRendererEventListener,
-                allowedVideoJoiningTimeMs: Long,
-                out: ArrayList<Renderer>,
-            ) {
-                val builder = MediaCodecVideoRenderer.Builder(context)
-                    .setMediaCodecSelector(mediaCodecSelector)
-                    .setCodecAdapterFactory(getCodecAdapterFactory())
-                    .setAllowedJoiningTimeMs(allowedVideoJoiningTimeMs)
-                    .setEnableDecoderFallback(enableDecoderFallback)
-                    .setEventHandler(eventHandler)
-                    .setEventListener(eventListener)
-                    .setMaxDroppedFramesToNotify(MAX_DROPPED_VIDEO_FRAME_COUNT_TO_NOTIFY)
-                // Long-GOP 4K/DV files (e.g. 10 s between keyframes) freeze video while audio keeps playing
-                // if a brief post-seek decoder hiccup (>500 ms) drops the entire GOP to the next keyframe.
-                // Let individual late frames drop smoothly and only skip to the next keyframe past 2.5 s late.
-                out.add(object : MediaCodecVideoRenderer(builder) {
-                    override fun shouldDropBuffersToKeyframe(earlyUs: Long, elapsedRealtimeUs: Long, isLastBuffer: Boolean): Boolean =
-                        earlyUs < -2_500_000L && super.shouldDropBuffersToKeyframe(earlyUs, elapsedRealtimeUs, isLastBuffer)
-                })
-            }
-        }
-            // the TV's own decoders first (DTS, DD+, Atmos...); FFmpeg only for what it can't do (TrueHD etc.)
-            .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
-            .setEnableDecoderFallback(true)
-        val bufferMb = ((getSystemService(ACTIVITY_SERVICE) as ActivityManager).largeMemoryClass / 4).coerceIn(64, 192)
-        val load = DefaultLoadControl.Builder()
-            // buffer 1.5 s before starting/resuming after a seek (gives 4K DV decoders a real cushion so audio
-            // doesn't outrun video and trigger a 10 s keyframe drop), and keep at least 15 s (>1 full GOP) ahead.
-            .setBufferDurationsMs(15_000, 50_000, 1_500, 3_000)
-            .setBackBuffer(if (bufferMb <= 64) 0 else 8_000, false)
-            .setTargetBufferBytes(bufferMb * 1024 * 1024)
-            .setPrioritizeTimeOverSizeThresholds(true)
-            .build()
-        val p = ExoPlayer.Builder(this, renderers)
-            .setTrackSelector(DefaultTrackSelector(this))
-            .setLoadControl(load)
-            .setBandwidthMeter(meter) // how fast data is arriving, for the slow-connection card
-            // http(s) through OkHttp; file:// (offline downloads) through the plain file reader
-            .setMediaSourceFactory(DefaultMediaSourceFactory(DefaultDataSource.Factory(this, OkHttpDataSource.Factory(Api.http))))
-            .setAudioAttributes(
-                AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(),
-                true,
-            )
-            .setHandleAudioBecomingNoisy(true)
-            .build()
-        // land on the nearest keyframe: seeks are instant instead of decoding up to the exact frame
-        p.setSeekParameters(SeekParameters.CLOSEST_SYNC)
-        if (switchedRate) p.videoChangeFrameRateStrategy = C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_OFF
-        p.setVideoFrameMetadataListener { _, _, _, _ -> lastVideoFrameAt = SystemClock.elapsedRealtime() }
-        p.addListener(listener)
-        return p
+    /** Core Player, the only player: anything it can't play ends in an error that says so. */
+    private fun newPlayer(): CorePlayer {
+        val c = CorePlayer(this) { uri -> authLines(uri) }
+        c.addListener(listener)
+        return c
     }
 
     private fun start(index: Int, pos: Long) {
@@ -804,23 +640,8 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
 
     private val langPrefs by lazy { getSharedPreferences("languages", MODE_PRIVATE) }
 
-    /** Movies remember per film, episodes per show. */
-    private fun langKey(j: JSONObject) = j.optString("show_id").ifEmpty { j.optString("id") }
-
     private fun applyLanguagePrefs(j: JSONObject) {
-        val k = langKey(j)
-        val audio = langPrefs.getString("a:$k", null)
-        val text = langPrefs.getString("t:$k", null)
-        player.trackSelectionParameters = player.trackSelectionParameters.buildUpon().apply {
-            // prefer saved language, otherwise English (ExoPlayer falls back to the file's default if absent)
-            setPreferredAudioLanguage(audio ?: "en")
-            when (text) {
-                null -> {}
-                // off stays off, as when it was picked: forced or default tracks don't switch it back on
-                "off" -> setIgnoredTextSelectionFlags(C.SELECTION_FLAG_DEFAULT).setPreferredTextLanguage(null).setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
-                else -> setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false).setPreferredTextLanguage(text)
-            }
-        }.build()
+        player.trackSelectionParameters = languageParams(this, j, player.trackSelectionParameters)
     }
 
     // ---------- the audio & subtitles menu ----------
@@ -979,44 +800,8 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
     // ---------- media items ----------
 
     private fun mediaItem(j: JSONObject): MediaItem {
-        val id = j.optString("id")
-        val local = Offline.localVideo(id)
-        if (local != null) localIds += id
-        // Original or Light, by this connection's last measured speed; once switched to Light, it stays
-        val light = local == null && (id in lightIds || Speed.useLight(j))
-        if (light) lightIds += id
-        val subs = j.optJSONArray("subs").objects().mapIndexed { n, s ->
-            val subUri = if (local != null) Offline.localSub(id, n)?.let { Uri.fromFile(it) } else null
-            MediaItem.SubtitleConfiguration.Builder(subUri ?: Uri.parse(Api.sub(id, n)))
-                .setMimeType(
-                    when (s.optString("mime")) {
-                        "text/x-ssa" -> MimeTypes.TEXT_SSA
-                        "text/vtt" -> MimeTypes.TEXT_VTT
-                        else -> MimeTypes.APPLICATION_SUBRIP
-                    },
-                )
-                .setLanguage(s.optString("lang").ifEmpty { null })
-                .setLabel(s.optString("label"))
-                .setSelectionFlags(if (s.optBoolean("forced")) C.SELECTION_FLAG_FORCED else 0)
-                .build()
-        }
-        val (title, sub) = titles(j)
-        return MediaItem.Builder()
-            .setUri(local?.let { Uri.fromFile(it) } ?: Uri.parse(if (light) Api.stream(id) + "?v=light" else Api.stream(id)))
-            .setMediaId(id)
-            .setSubtitleConfigurations(subs)
-            .setMediaMetadata(MediaMetadata.Builder().setTitle(title).setSubtitle(sub).build())
-            .build()
-    }
-
-    private fun titles(j: JSONObject): Pair<String, String> {
-        val meta = j.optJSONObject("meta")
-        return if (j.optString("type") == "episode") {
-            j.optString("show") to "S${j.optInt("season")}, E${j.optInt("episode")} · ${j.optString("title")}"
-        } else {
-            (meta?.optString("title")?.ifEmpty { null } ?: j.optString("title")) to
-                (j.optInt("year").takeIf { it > 0 }?.toString() ?: "")
-        }
+        if (Offline.localVideo(j.optString("id")) != null) localIds += j.optString("id")
+        return itemFor(j)
     }
 
     private fun showTitle(j: JSONObject) {
@@ -1040,15 +825,11 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
             current?.let { showTitle(it); loadThumbs(it) }
             buildEpisodes()
             if (changed) {
-                stall.clear()
                 bufferSince = 0L
                 st.stallNote = null
                 autoRetries = 0
                 cleanSince = 0L
                 pendingSeekTo = null
-                lastVideoFrameAt = 0L
-                lastVideoRecoverAt = 0L
-                autoPickedAudioFor = ""
                 ui.removeCallbacks(retryRun)
                 st.firstFrame = false
                 cancelSkip()
@@ -1056,7 +837,6 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
                 st.mode = Mode.Hidden
                 val fps = current?.optJSONObject("info")?.optDouble("fps", 0.0) ?: 0.0
                 switchedRate = tv && matchRefreshRate(fps)
-                exo?.videoChangeFrameRateStrategy = if (switchedRate) C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_OFF else C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_ONLY_IF_SEAMLESS
                 // a track picked for one episode doesn't exist in the next; the language preference carries over
                 player.trackSelectionParameters = player.trackSelectionParameters.buildUpon().clearOverrides().build()
             }
@@ -1065,20 +845,12 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
 
         override fun onRenderedFirstFrame() {
             st.firstFrame = true
-            lastVideoFrameAt = SystemClock.elapsedRealtime()
             st.thumbs?.ensure() // warm up the 5-frame filmstrip right after the first frame lands
             if (::shade.isInitialized && shade.alpha > 0f) shade.animate().alpha(0f).setDuration(if (Move.reduced) 100 else 300).setInterpolator(ease).start()
         }
 
         override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int) {
-            if (reason == Player.DISCONTINUITY_REASON_SEEK) {
-                stall.reset() // loading after a skip isn't a stall
-                bufferSince = 0L
-                st.stallNote = null
-                lastPosSeen = newPosition.positionMs
-                lastPosAt = System.currentTimeMillis()
-                lastVideoFrameAt = SystemClock.elapsedRealtime()
-            }
+            if (reason == Player.DISCONTINUITY_REASON_SEEK) seeked(newPosition.positionMs)
         }
 
         override fun onIsPlayingChanged(isPlaying: Boolean) {
@@ -1097,40 +869,6 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         }
 
         override fun onTracksChanged(tracks: Tracks) {
-            // On TV speakers, prefer a hardware-decoded DD+/AC-3/AAC track over software-decoded TrueHD in the same language
-            // (Core Player never software-decodes TrueHD: it passes it through or picks another track itself)
-            if (tv && exo != null && autoPickedAudioFor != currentId && player.trackSelectionParameters.overrides.none { it.key.type == C.TRACK_TYPE_AUDIO }) {
-                autoPickedAudioFor = currentId
-                var selLang: String? = null
-                var selTrueHd = false
-                for (g in tracks.groups) {
-                    if (g.type != C.TRACK_TYPE_AUDIO) continue
-                    for (i in 0 until g.length) {
-                        if (g.isTrackSelected(i)) {
-                            val f = g.getTrackFormat(i)
-                            selLang = f.language
-                            selTrueHd = f.sampleMimeType == MimeTypes.AUDIO_TRUEHD
-                        }
-                    }
-                }
-                if (selTrueHd) {
-                    for (g in tracks.groups) {
-                        if (g.type != C.TRACK_TYPE_AUDIO) continue
-                        for (i in 0 until g.length) {
-                            if (!g.isTrackSupported(i)) continue
-                            val f = g.getTrackFormat(i)
-                            val sameLang = selLang == null || f.language.equals(selLang, ignoreCase = true)
-                            val isComm = f.label?.contains("commentary", ignoreCase = true) == true
-                            if (sameLang && !isComm && f.sampleMimeType != MimeTypes.AUDIO_TRUEHD) {
-                                player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
-                                    .setOverrideForType(TrackSelectionOverride(g.mediaTrackGroup, i))
-                                    .build()
-                                return
-                            }
-                        }
-                    }
-                }
-            }
             buildTrackOptions(tracks) // the pills under the bar follow what's playing
             // audio-only files never render a frame
             if (!tracks.isTypeSupported(C.TRACK_TYPE_VIDEO)) st.firstFrame = true
@@ -1138,11 +876,6 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
 
         override fun onPlayerError(error: PlaybackException) {
             val network = error.errorCode in PlaybackException.ERROR_CODE_IO_UNSPECIFIED..PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE
-            // Core Player can't do this file (a format it doesn't read, a decoder it can't drive): ExoPlayer takes over where it was
-            if (!network && core != null && !released) {
-                ui.post { fallBackToExo() }
-                return
-            }
             if (network && autoRetries < 2 && !released) {
                 autoRetries++
                 st.buffering = true
@@ -1157,8 +890,10 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
                 PlaybackException.ERROR_CODE_DECODER_QUERY_FAILED, PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED,
                 PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES,
             )
+            val format = error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED
             val hint = when {
                 decoder -> "This TV can't decode this video."
+                format -> "This file looks damaged or isn't in a format the player reads."
                 network -> "Lost the connection to ${Api.name}. Check that you're on the home Wi-Fi."
                 else -> "Something went wrong while playing."
             }
@@ -1170,6 +905,14 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
             st.sheet = null
             st.error = PlayError("Can't play this", hint, "${error.errorCodeName}  ${error.cause?.message ?: error.message ?: ""}".trim())
         }
+    }
+
+    /** A seek landed (or a scrub ended): loading after it isn't a stall. */
+    private fun seeked(posMs: Long) {
+        bufferSince = 0L
+        st.stallNote = null
+        lastPosSeen = posMs
+        lastPosAt = System.currentTimeMillis()
     }
 
     private fun report(ended: Boolean) {
@@ -1201,7 +944,10 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         val dir = skipDir(event.keyCode)
         when {
             dir != 0 -> when {
-                first -> st.scrub = ((st.scrub ?: player.currentPosition) + dir * 10_000L).coerceIn(0, maxOf(0, st.dur - 1000))
+                first -> {
+                    st.scrub = ((st.scrub ?: player.currentPosition) + dir * 10_000L).coerceIn(0, maxOf(0, st.dur - 1000))
+                    liveScrub(st.scrub)
+                }
                 down -> if (!holding) runHold(dir, event.keyCode)
                 event.keyCode == holdKey -> stopHold()
             }
@@ -1408,17 +1154,97 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
     }
 
     companion object {
-        /** Settings › Player until Core Player has proven itself on the TV. */
-        const val PLAYER_DEFAULT = "ExoPlayer"
-
         /** A queue too big for the Intent, waiting for the player to pick it up. */
         private var bigQueue: String? = null
 
+        /** Where Play starts [item]: resuming part-way backs up 2.5 s so the scene or sentence picks up from its start. */
+        private fun startPos(item: Item, fromStart: Boolean): Long = when {
+            fromStart || item.watched -> 0L
+            item.pos > 5_000L -> (item.pos - 2_500L).coerceAtLeast(0L)
+            else -> item.pos
+        }
+
+        /** The device key for a stream from the server (core:// or http://); nothing for a local file. Not on the main thread. */
+        private fun authLines(uri: Uri): List<String> =
+            if (uri.scheme == "http" || uri.scheme == "core") listOfNotNull(Api.authHeader()?.let { "Authorization: $it" }) else emptyList()
+
+        /** Movies remember per film, episodes per show. */
+        private fun langKey(j: JSONObject) = j.optString("show_id").ifEmpty { j.optString("id") }
+
+        /** [base] with the audio and subtitle languages kept for this film or show. */
+        private fun languageParams(ctx: Context, j: JSONObject, base: TrackSelectionParameters): TrackSelectionParameters {
+            val langPrefs = ctx.getSharedPreferences("languages", MODE_PRIVATE)
+            val k = langKey(j)
+            val audio = langPrefs.getString("a:$k", null)
+            val text = langPrefs.getString("t:$k", null)
+            return base.buildUpon().apply {
+                // prefer saved language, otherwise English (the file's default if absent)
+                setPreferredAudioLanguage(audio ?: "en")
+                when (text) {
+                    null -> {}
+                    // off stays off, as when it was picked: forced or default tracks don't switch it back on
+                    "off" -> setIgnoredTextSelectionFlags(C.SELECTION_FLAG_DEFAULT).setPreferredTextLanguage(null).setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+                    else -> setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false).setPreferredTextLanguage(text)
+                }
+            }.build()
+        }
+
+        /** What the player opens for an item: a downloaded copy, else the server's stream (core:// when it offers it). */
+        private fun itemFor(j: JSONObject): MediaItem {
+            val id = j.optString("id")
+            val local = Offline.localVideo(id)
+            val subs = j.optJSONArray("subs").objects().mapIndexed { n, s ->
+                val subUri = if (local != null) Offline.localSub(id, n)?.let { Uri.fromFile(it) } else null
+                MediaItem.SubtitleConfiguration.Builder(subUri ?: Uri.parse(Api.sub(id, n)))
+                    .setMimeType(
+                        when (s.optString("mime")) {
+                            "text/x-ssa" -> MimeTypes.TEXT_SSA
+                            "text/vtt" -> MimeTypes.TEXT_VTT
+                            else -> MimeTypes.APPLICATION_SUBRIP
+                        },
+                    )
+                    .setLanguage(s.optString("lang").ifEmpty { null })
+                    .setLabel(s.optString("label"))
+                    .setSelectionFlags(if (s.optBoolean("forced")) C.SELECTION_FLAG_FORCED else 0)
+                    .build()
+            }
+            val (title, sub) = titles(j)
+            return MediaItem.Builder()
+                .setUri(local?.let { Uri.fromFile(it) } ?: Uri.parse(Api.playbackUrl(id)))
+                .setMediaId(id)
+                .setSubtitleConfigurations(subs)
+                .setMediaMetadata(MediaMetadata.Builder().setTitle(title).setSubtitle(sub).build())
+                .build()
+        }
+
+        private fun titles(j: JSONObject): Pair<String, String> {
+            val meta = j.optJSONObject("meta")
+            return if (j.optString("type") == "episode") {
+                j.optString("show") to "S${j.optInt("season")}, E${j.optInt("episode")} · ${j.optString("title")}"
+            } else {
+                (meta?.optString("title")?.ifEmpty { null } ?: j.optString("title")) to
+                    (j.optInt("year").takeIf { it > 0 }?.toString() ?: "")
+            }
+        }
+
+        /**
+         * Instant start: makes [item] ready to play from where Play would start it, in the background, so pressing
+         * Play brings the picture up at once (the player takes this session over). Returns the address warmed, for
+         * [CorePrewarm.cancel] when the page closes without Play; null when there's nothing to warm (a downloaded copy).
+         */
+        fun prewarm(ctx: Context, item: Item, fromStart: Boolean = false): String? {
+            if (Api.base.isEmpty() || Offline.localVideo(item.id) != null) return null
+            val media = itemFor(item.raw)
+            val uri = media.localConfiguration?.uri ?: return null
+            if (!CorePlayer.canOpen(uri)) return null
+            val params = languageParams(ctx, item.raw, TrackSelectionParameters.getDefaults(ctx))
+            CorePrewarm.warm(ctx, uri.toString(), startPos(item, fromStart), { authLines(uri) }, CorePlayer.prefLines(params), CorePlayer.sidecarLines(media))
+            return uri.toString()
+        }
+
         fun play(ctx: Context, queue: List<Item>, index: Int, fromStart: Boolean = false, logo: String? = null) {
             val start = queue.getOrNull(index) ?: return
-            // resuming part-way: back up 2.5 s so the scene or sentence picks up from its start, not mid-word
-            val pos = if (!fromStart && !start.watched && start.pos > 5_000L) (start.pos - 2_500L).coerceAtLeast(0L)
-            else if (!fromStart && !start.watched) start.pos else 0L
+            val pos = startPos(start, fromStart)
             val json = JSONArray(queue.map { it.raw }).toString()
             // a show with hundreds of episodes is too big to hand over in the Intent (TransactionTooLargeException)
             val big = json.length > 200_000

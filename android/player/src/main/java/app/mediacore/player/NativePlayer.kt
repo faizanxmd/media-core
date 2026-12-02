@@ -7,8 +7,8 @@ import android.view.Surface
  * native player; every call after [close] is a bug.
  */
 internal object NativePlayer {
-    /** False when the engine's library won't load (a broken install, a missing ABI): the app
-     * then falls back to ExoPlayer instead of crashing. */
+    /** False when the engine's library won't load (a broken install, a missing ABI): opening then
+     * fails with an error instead of crashing the app. */
     val loaded: Boolean = runCatching { System.loadLibrary("coreplayer") }.isSuccess
 
     /**
@@ -27,9 +27,46 @@ internal object NativePlayer {
         sidecars: Array<String>,
     ): Long
 
+    /**
+     * Starts making [uri] ready to play from [startUs] before there is a screen: it connects, opens
+     * the file, picks tracks by [prefs] and loads a second or two, without any decoder. The other
+     * arguments are [open]'s. Returns a prewarm handle for exactly one [openPrepared] or
+     * [prewarmClose], or 0 if it couldn't start.
+     */
+    external fun prewarmStart(
+        uri: String,
+        headers: Array<String>,
+        caps: Array<String>,
+        startUs: Long,
+        prefs: Array<String>,
+        sidecars: Array<String>,
+    ): Long
+
+    /** Lets a prewarm go: its connection and thread stop at once. */
+    external fun prewarmClose(h: Long)
+
+    /**
+     * Plays the session prewarm [prewarm] made ready (consuming it, even when this returns 0): no
+     * connect, open or seek, and what it loaded goes straight to the decoders. Same arguments as
+     * [open]; a different start or prefs keep the session but seek it again.
+     */
+    external fun openPrepared(
+        prewarm: Long,
+        surface: Surface?,
+        caps: Array<String>,
+        bridge: Bridge,
+        startUs: Long,
+        prefs: Array<String>,
+        sidecars: Array<String>,
+    ): Long
+
     external fun play(h: Long)
     external fun pause(h: Long)
     external fun seek(h: Long, us: Long, exact: Boolean)
+    /** Shows the keyframe at or before [us] while the viewer drags; end the drag with [commitScrub]. */
+    external fun scrub(h: Long, us: Long)
+    /** Ends a drag at [us]: playing (or paused) from there, with sound and subtitles in step. */
+    external fun commitScrub(h: Long, us: Long, exact: Boolean)
     external fun selectAudio(h: Long, id: Int)
     /** -1 turns subtitles off. */
     external fun selectSubtitle(h: Long, id: Int)

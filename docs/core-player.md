@@ -1,8 +1,9 @@
 # Core Player
 
-Core Player is Media Core's own video player for the Android apps. It replaces ExoPlayer for files the
-server streams, so playback never again depends on tuning someone else's player. ExoPlayer stays as a
-fallback (TV app: Settings › Player).
+Core Player is Media Core's own video player for the Android apps. On the TV it is the only player: it
+streams from `core-engine` over `core://` when the server offers it (`core_port` in `/api/v1/hello`), else
+reads the file over HTTP, and a file it can't play ends in an error that says so. (The phone app still
+plays with ExoPlayer.)
 
 It is written in Rust (`player/`), with a thin Android layer in Kotlin (`android/player`). Decoding stays on the
 device's own hardware decoders (MediaCodec); everything around them is ours: reading the file over the network,
@@ -66,8 +67,10 @@ the Kotlin side reports them, and the JNI entry points. `player/android/build.sh
 - `AudioOut` wraps the AudioTrack the engine writes into.
 - `DeviceCaps` scans the device's decoders and passthrough formats.
 - `CorePlayer` implements Media3's `Player` interface (through `SimpleBasePlayer`), so PlayerActivity,
-  PlayerView and SubtitleView drive Core Player exactly as they drove ExoPlayer. `CoreTracks` and `CoreCues`
-  translate track lists and subtitles.
+  PlayerView and SubtitleView drive Core Player as any Media3 player. `CoreTracks` and `CoreCues`
+  translate track lists and subtitles. `scrubTo` and `commitScrub` drive live scrubbing directly.
+- `CorePrewarm` keeps one `Prewarm` (`NativePlayer.prewarmStart`): the TV's title page warms what Play
+  would start, and `CorePlayer` takes it over (`NativePlayer.openPrepared`) when it opens the same address.
 
 ## Trying it on a desktop
 

@@ -65,12 +65,8 @@ dependencies {
     implementation("androidx.compose.foundation:foundation")
     implementation("androidx.compose.material3:material3")
     implementation("androidx.activity:activity-compose:1.10.1")
-    implementation("androidx.media3:media3-exoplayer:$media3")
+    // PlayerView and SubtitleView only: Core Player (:player) does the playing
     implementation("androidx.media3:media3-ui:$media3")
-    implementation("androidx.media3:media3-datasource-okhttp:$media3")
-    // Jellyfin's build of Media3's FFmpeg extension: decodes DTS, TrueHD, etc.
-    // when the TV can't (TV speakers only, no receiver)
-    implementation("org.jellyfin.media3:media3-ffmpeg-decoder:$media3+1")
     implementation("io.coil-kt.coil3:coil-compose:3.3.0")
     implementation("io.coil-kt.coil3:coil-network-okhttp:3.3.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")

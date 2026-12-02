@@ -10,7 +10,7 @@
 
 **The phone app** (`android/phone`) has its own screens and player, and can keep downloads for offline. Its id is `app.mediacore.phone`.
 
-**Core Player** (`player/`, `android/player`) is Media Core's own video player, in Rust on the hardware decoders; the TV app plays with it when Settings › Player says so. [core-player.md](core-player.md) explains it.
+**Core Player** (`player/`, `android/player`) is Media Core's own video player, in Rust on the hardware decoders; the TV app plays everything with it, over `core://` when the server offers it. [core-player.md](core-player.md) explains it.
 
 **The shared core** (`android/core`) is what both apps use to talk to the engine: the API, its data, offline copies and scrub pictures.
 

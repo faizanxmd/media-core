@@ -1,2 +1,1 @@
-# Media3 finds the FFmpeg renderers by reflection
--keep class androidx.media3.decoder.ffmpeg.** { *; }
+# Nothing to keep by hand: Core Player's JNI entry points live in :player's consumer rules.

@@ -63,6 +63,12 @@ object Api {
 
     @Volatile var base: String = ""
         private set
+    /**
+     * The port core-engine streams packets on (`core://`), from /hello's "core_port"; 0 when the server doesn't
+     * offer it, and the player then reads the file over HTTP.
+     */
+    @Volatile var corePort: Int = 0
+        private set
     /** What the server calls itself (its host name unless set otherwise), for "… is offline" and the like. */
     @Volatile var name: String = "the server"
         private set
@@ -81,8 +87,9 @@ object Api {
         base = prefs.getString("base", "") ?: ""
         token = prefs.getString("token", "") ?: ""
         prefs.getString("name", null)?.let { name = it }
-        // installs from before the server sent its name: ask once, quietly
-        if (base.isNotEmpty() && !prefs.contains("name")) {
+        corePort = prefs.getInt("core_port", 0)
+        // installs from before the server sent its name or its core port: ask once, quietly
+        if (base.isNotEmpty() && (!prefs.contains("name") || !prefs.contains("core_port"))) {
             http.newCall(Request.Builder().url("$base/api/v1/hello").build()).enqueue(object : okhttp3.Callback {
                 override fun onFailure(call: okhttp3.Call, e: IOException) {}
                 override fun onResponse(call: okhttp3.Call, response: okhttp3.Response) {
@@ -225,7 +232,8 @@ object Api {
     private fun forget(addresses: Set<String>) {
         base = ""
         name = "the server" // it may be another server: its own /hello names it
-        prefs.edit().putString("base", "").putStringSet("known", addresses).remove("name").apply()
+        corePort = 0
+        prefs.edit().putString("base", "").putStringSet("known", addresses).remove("name").remove("core_port").apply()
     }
 
     /** True while a search for the server is running (the offline screen waits for it before trying again). */
@@ -341,12 +349,15 @@ object Api {
         return all
     }
 
-    /** Keeps what a /hello answer says: every address, and the server's name. */
+    /** Keeps what a /hello answer says: every address, the server's name, and its core:// port (0: none). */
     private fun learn(j: JSONObject) {
         val e = prefs.edit()
         val all = addresses(j)
         if (all.isNotEmpty()) e.putStringSet("known", all)
         j.optString("name").takeIf { it.isNotBlank() }?.let { name = it; e.putString("name", it) }
+        val port = j.optInt("core_port", 0).takeIf { it in 1..65535 } ?: 0
+        corePort = port
+        e.putInt("core_port", port)
         e.apply()
     }
 
@@ -477,6 +488,18 @@ object Api {
         if (path.isNullOrEmpty() || base.isEmpty()) null else "$base/api/v1/img/$size$path"
 
     fun stream(id: String): String = "$base/api/v1/stream/$id"
+
+    /** The item's packets over core:// (core-engine), or null when the server doesn't offer it. */
+    fun coreStreamUrl(id: String): String? {
+        val port = corePort
+        if (port <= 0) return null
+        val h = base.toHttpUrlOrNull()?.host ?: return null
+        val host = if (':' in h) "[$h]" else h // IPv6 in brackets
+        return "core://$host:$port/$id"
+    }
+
+    /** What the player opens for an item: core:// when the server offers it, else the file over HTTP. */
+    fun playbackUrl(id: String): String = coreStreamUrl(id) ?: stream(id)
     fun sub(id: String, n: Int): String = "$base/api/v1/sub/$id/$n"
 
     private val sending = java.util.concurrent.atomic.AtomicInteger()

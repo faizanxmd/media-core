@@ -17,7 +17,8 @@ use std::time::Duration;
 pub struct Device {
     pub caps: Caps,
     pub vm: Arc<JavaVM>,
-    pub bridge: GlobalRef,
+    /// None for a prewarm's device: it picks tracks but never opens sound.
+    pub bridge: Option<GlobalRef>,
     pub window: Window,
 }
 
@@ -89,11 +90,10 @@ impl Platform for Device {
     }
 
     fn audio_output(&self, f: &AudioFormat) -> Result<Box<dyn AudioOutput>> {
-        Ok(Box::new(JavaAudioOut::open(
-            self.vm.clone(),
-            &self.bridge,
-            f,
-        )?))
+        let Some(bridge) = &self.bridge else {
+            return Err(coreplayer::Error::Platform("no audio output yet".into()));
+        };
+        Ok(Box::new(JavaAudioOut::open(self.vm.clone(), bridge, f)?))
     }
 
     fn vsync(&self) -> Duration {
