@@ -45,7 +45,8 @@ pub use app::App;
 pub use auth::same_secret;
 
 use auth::{home_addr, Auth};
-use coreplayer::media::TrackId;
+use coreplayer::codec::RefCheck;
+use coreplayer::media::{Packet, TrackId};
 use coreplayer::stream::proto::{self, ClientMsg, ErrCode, ServerMsg};
 use coreplayer::{Error, Result, Us};
 use media::{Cache, Media, Warmth};
@@ -132,6 +133,10 @@ pub struct Stats {
     /// Seeks and scrubs served.
     pub seeks: u64,
     pub scrubs: u64,
+    /// Pictures left out after exact seeks (before the target, nothing refers to them), and
+    /// their bytes.
+    pub thinned: u64,
+    pub thinned_bytes: u64,
     /// Times a connection stopped sending to wait for the player's ACK.
     pub window_waits: u64,
     /// The most any connection has had written and not acknowledged.
@@ -446,11 +451,60 @@ pub fn resolve(root: &Path, asked: &str) -> Result<PathBuf> {
     Ok(real)
 }
 
+/// What a seek request asks for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ask {
+    Seek,
+    Scrub,
+    /// A seek whose pictures before the target nothing refers to may be left out.
+    Exact,
+}
+
+/// Leaving out, after an exact seek, the pictures before its target that nothing refers to:
+/// the player decodes them only to throw them away. Keyframes, reference pictures, sound and
+/// subtitles all go, so the picture at the target comes out the same.
+struct Thin {
+    track: TrackId,
+    check: RefCheck,
+    /// NAL length size of the track's packets (0: start codes).
+    length_size: usize,
+    until: Us,
+}
+
+impl Thin {
+    /// For an exact seek to `until` on `media` as it is selected now; None when its picture
+    /// can't be thinned (no picture, or a codec whose pictures can't be told apart).
+    fn new(media: &Media, until: Us) -> Option<Thin> {
+        let track = media.video_track()?;
+        let t = media.manifest.info.track(track)?;
+        let (check, length_size) = RefCheck::for_track(t)?;
+        Some(Thin {
+            track,
+            check,
+            length_size,
+            until,
+        })
+    }
+
+    /// Whether `p` is left out. `done` turns true once nothing more can be: a packet decoded
+    /// at or after the target (every later one shows at or after it too).
+    fn skips(&self, p: &Packet, done: &mut bool) -> bool {
+        if p.track != self.track {
+            return false;
+        }
+        if p.dts.unwrap_or(p.pts) >= self.until || p.pts >= self.until + Us::from_secs(5) {
+            *done = true;
+            return false;
+        }
+        !p.key && p.pts < self.until && self.check.droppable_packet(&p.data, self.length_size)
+    }
+}
+
 /// What the request reader hands the sender.
 #[derive(Default)]
 struct Requests {
-    /// Only the latest seek or scrub matters (true: a scrub).
-    seek: Option<(u64, Us, bool)>,
+    /// Only the latest seek or scrub matters.
+    seek: Option<(u64, Us, Ask)>,
     select: Option<Vec<TrackId>>,
     /// The player's latest ACK, and when it came in.
     ack: Option<(u64, Instant)>,
@@ -551,6 +605,7 @@ fn serve(shared: &Arc<Shared>, conn_id: u64, sock: &TcpStream) -> Result<()> {
         &ServerMsg::Manifest {
             info: manifest.info.clone(),
             keyframes: manifest.keyframes.clone(),
+            features: proto::FEATURE_SEEK_EXACT,
         },
     )?;
     w.flush()?;
@@ -584,8 +639,9 @@ fn requests(mut r: BufReader<TcpStream>, inbox: &Inbox) {
         let msg = proto::read_client(&mut r);
         let mut q = inbox.lock();
         match msg {
-            Ok(ClientMsg::Seek { gen, to }) => q.seek = Some((gen, to, false)),
-            Ok(ClientMsg::Scrub { gen, to }) => q.seek = Some((gen, to, true)),
+            Ok(ClientMsg::Seek { gen, to }) => q.seek = Some((gen, to, Ask::Seek)),
+            Ok(ClientMsg::Scrub { gen, to }) => q.seek = Some((gen, to, Ask::Scrub)),
+            Ok(ClientMsg::SeekExact { gen, to }) => q.seek = Some((gen, to, Ask::Exact)),
             Ok(ClientMsg::Select { tracks }) => q.select = Some(tracks),
             Ok(ClientMsg::Ack { received }) => {
                 let newer = q.ack.is_none_or(|(r, _)| received > r);
@@ -613,6 +669,8 @@ fn send(
 ) -> Result<()> {
     let mut gen = 0u64;
     let mut streaming = false;
+    // After an exact seek: the pictures still to leave out.
+    let mut thin: Option<Thin> = None;
     let mut flow = flow::Flow::new(shared.window, Instant::now());
     // Counted locally, added to the shared stats now and then.
     let mut local = Stats::default();
@@ -623,6 +681,8 @@ fn send(
         s.window_waits += local.window_waits;
         s.seeks += local.seeks;
         s.scrubs += local.scrubs;
+        s.thinned += local.thinned;
+        s.thinned_bytes += local.thinned_bytes;
         s.max_in_flight = s.max_in_flight.max(local.max_in_flight);
         for (t, (p, b)) in local.by_track.drain() {
             let e = s.by_track.entry(t).or_default();
@@ -634,6 +694,8 @@ fn send(
         local.window_waits = 0;
         local.seeks = 0;
         local.scrubs = 0;
+        local.thinned = 0;
+        local.thinned_bytes = 0;
     };
     let res = (|| -> Result<()> {
         loop {
@@ -670,7 +732,10 @@ fn send(
             if let Some(tracks) = select {
                 media.select(&tracks);
             }
-            if let Some((g, to, true)) = seek {
+            if seek.is_some() {
+                thin = None;
+            }
+            if let Some((g, to, Ask::Scrub)) = seek {
                 gen = g;
                 local.scrubs += 1;
                 // The answer and its one picture go at once, whatever the window says, and
@@ -701,11 +766,14 @@ fn send(
                 flush_stats(&mut local);
                 continue;
             }
-            if let Some((g, to, _)) = seek {
+            if let Some((g, to, ask)) = seek {
                 gen = g;
                 local.seeks += 1;
                 match media.seek(to) {
                     Ok(kf) => {
+                        if ask == Ask::Exact && to > kf {
+                            thin = Thin::new(media, to);
+                        }
                         // The answer never waits for the window, and goes out at once.
                         let msg = ServerMsg::SeekOk { gen, keyframe: kf };
                         let n = proto::write_server(w, &msg)? as u64;
@@ -728,6 +796,18 @@ fn send(
             }
             match media.read() {
                 Ok(p) => {
+                    if let Some(t) = &thin {
+                        let mut done = false;
+                        let skip = t.skips(&p, &mut done);
+                        if done {
+                            thin = None;
+                        }
+                        if skip {
+                            local.thinned += 1;
+                            local.thinned_bytes += p.data.len() as u64;
+                            continue;
+                        }
+                    }
                     let n = proto::write_packet(w, gen, &p)? as u64;
                     flow.sent_bytes(n, Instant::now());
                     local.max_in_flight = local.max_in_flight.max(flow.in_flight());

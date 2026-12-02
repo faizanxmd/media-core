@@ -231,6 +231,43 @@ pub(super) fn clamp(to: Us, duration: Option<Us>) -> Us {
     }
 }
 
+/// Where a skip of `delta` from `at` lands, and how. A keyframe near the target is instant
+/// (one picture to decode): forward, the one closest to the target in [+0.6, +1.4]·delta and
+/// past `at`; backward, the closest in [1.4, 0.5]·delta back and before `at`. Without one
+/// (no index, or a group of pictures longer than the window) the exact target, so a skip
+/// never lands short of where it was or back where it began.
+pub(super) fn skip_target(
+    keyframes: &[Us],
+    at: Us,
+    delta: Us,
+    duration: Option<Us>,
+) -> (Us, SeekMode) {
+    let exact = (clamp(at + delta, duration), SeekMode::Exact);
+    if delta == Us::ZERO {
+        return exact;
+    }
+    let target = at + delta;
+    let (lo, hi) = if delta > Us::ZERO {
+        (at + Us(delta.0 * 6 / 10), at + Us(delta.0 * 14 / 10))
+    } else {
+        (at + Us(delta.0 * 14 / 10), at + Us(delta.0 * 5 / 10))
+    };
+    let start = keyframes.partition_point(|&k| k < lo);
+    let best = keyframes[start..]
+        .iter()
+        .copied()
+        .take_while(|&k| k <= hi)
+        .filter(|&k| if delta > Us::ZERO { k > at } else { k < at })
+        // Clamping would move it off the keyframe (past the end): no use.
+        .filter(|&k| clamp(k, duration) == k)
+        // Closest to the target; of two as close, the shorter jump.
+        .min_by_key(|&k| ((k - target).0.abs(), (k - at).0.abs()));
+    match best {
+        Some(k) => (k, SeekMode::Keyframe),
+        None => exact,
+    }
+}
+
 /// Takes over a prewarm's session, waiting for it if it's still at work. Its seek and
 /// packets come back for the first seek when it chose as the player does now.
 fn prepared(core: &Arc<Core>, pw: Prewarm) -> (Result<Ctl>, Option<Primed>) {
@@ -488,6 +525,7 @@ impl Ctl {
                 }
             }
             Msg::Scrub(to) => self.scrub(to),
+            Msg::Skip(delta) => self.skip(delta),
             // Letting go of a drag is a seek: from the buffer if it can, else the file.
             Msg::Seek(to, mode) | Msg::CommitScrub(to, mode) => {
                 self.seek_at = Instant::now();
@@ -630,6 +668,24 @@ impl Ctl {
         match (mode, i.checked_sub(1).map(|i| self.keyframes[i])) {
             (SeekMode::Keyframe, Some(kf)) if to > at && kf <= at => SeekMode::Exact,
             _ => mode,
+        }
+    }
+
+    /// A ±skip from where the film is (a remote's tap): onto a keyframe near the target when
+    /// there is one (`skip_target`), from the queues when they hold it, else from the file.
+    fn skip(&mut self, delta: Us) {
+        let at = self.position();
+        let (to, mode) = skip_target(&self.keyframes, at, delta, self.info.duration);
+        self.seek_at = Instant::now();
+        self.rebuffers = 0;
+        self.resumed_at = None;
+        if self.seek_in_buffer(to, mode) {
+            self.core
+                .log(&format!("skip {delta} to {to} ({mode:?}): in the buffer"));
+        } else {
+            self.core
+                .log(&format!("skip {delta} to {to} ({mode:?}): from the file"));
+            self.seek(to, mode);
         }
     }
 
@@ -793,6 +849,11 @@ impl Ctl {
             return false;
         }
         let audio_from = if mode == SeekMode::Exact { to } else { kf };
+        // Never play from inside an exact seek's thinned pre-roll (it would stutter): from
+        // the file instead, whole.
+        if !self.core.video.playable_from(audio_from) {
+            return false;
+        }
         let audio_start = |p: &crate::media::Packet| {
             p.pts + p.duration.unwrap_or(Us::ZERO) > audio_from || p.pts >= audio_from
         };
@@ -881,7 +942,7 @@ impl Ctl {
                 if let Some(src) = lock(&self.core.source).as_ref() {
                     src.interrupt();
                 }
-                self.loader.seek(gen, to);
+                self.loader.seek(gen, to, mode == SeekMode::Exact);
             }
         }
         // The loader tries the file again: it may be back.
@@ -1157,6 +1218,81 @@ impl Ctl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn s(x: f64) -> Us {
+        Us((x * 1e6) as i64)
+    }
+
+    #[test]
+    fn skips_snap_to_a_keyframe_in_the_window() {
+        // Keyframes every 4 s.
+        let kfs: Vec<Us> = (0..100).map(|i| s(i as f64 * 4.0)).collect();
+        let dur = Some(s(400.0));
+        // +10 s from 101 s: target 111, window [107, 115]: 108 and 112 qualify, 112 is closer.
+        assert_eq!(
+            skip_target(&kfs, s(101.0), s(10.0), dur),
+            (s(112.0), SeekMode::Keyframe)
+        );
+        // -10 s from 101 s: target 91, window [87, 96]: 88 and 92, 92 is closer.
+        assert_eq!(
+            skip_target(&kfs, s(101.0), s(-10.0), dur),
+            (s(92.0), SeekMode::Keyframe)
+        );
+        // -10 s from a keyframe (100 s, never itself): 88 and 92 are as close to 90, and
+        // the shorter jump wins.
+        assert_eq!(
+            skip_target(&kfs, s(100.0), s(-10.0), dur),
+            (s(92.0), SeekMode::Keyframe)
+        );
+        // A longer skip scales its window.
+        assert_eq!(
+            skip_target(&kfs, s(100.0), s(30.0), dur),
+            (s(128.0), SeekMode::Keyframe)
+        );
+    }
+
+    #[test]
+    fn a_long_group_of_pictures_falls_back_to_exact() {
+        // A 16 s group of pictures: nothing in [+6, +14] or [-14, -5].
+        let kfs = vec![s(0.0), s(16.0), s(32.0), s(48.0)];
+        let dur = Some(s(60.0));
+        // From 17 s: +10 has no keyframe in [23, 31]; the one before the target (16) would
+        // be a skip back. Exact instead.
+        assert_eq!(
+            skip_target(&kfs, s(17.0), s(10.0), dur),
+            (s(27.0), SeekMode::Exact)
+        );
+        // From 47 s: -10 has none in [33, 42] (the one at 32 would be 15 s back).
+        assert_eq!(
+            skip_target(&kfs, s(47.0), s(-10.0), dur),
+            (s(37.0), SeekMode::Exact)
+        );
+        // No index at all.
+        assert_eq!(
+            skip_target(&[], s(40.0), s(10.0), dur),
+            (s(50.0), SeekMode::Exact)
+        );
+    }
+
+    #[test]
+    fn skips_stay_inside_the_film() {
+        let kfs: Vec<Us> = (0..20).map(|i| s(i as f64 * 2.0)).collect();
+        let dur = Some(s(39.0));
+        // Near the start: back past 0 lands exactly at 0 (no keyframe in [-11, -2]).
+        assert_eq!(
+            skip_target(&kfs, s(3.0), s(-10.0), dur),
+            (s(0.0), SeekMode::Exact)
+        );
+        // From 8 s: the keyframe at 0 is in [-6, 3], the closest to -2.
+        assert_eq!(
+            skip_target(&kfs, s(8.0), s(-10.0), dur),
+            (s(0.0), SeekMode::Keyframe)
+        );
+        // Near the end: keyframes past duration - 0.5 s don't count; the exact target is
+        // clamped.
+        let (to, mode) = skip_target(&kfs, s(37.0), s(10.0), dur);
+        assert_eq!((to, mode), (s(38.5), SeekMode::Exact));
+    }
 
     #[test]
     fn rebuffering_again_soon_waits_for_more() {

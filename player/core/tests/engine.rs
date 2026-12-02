@@ -374,3 +374,52 @@ fn scrubbing_a_local_file_shows_keyframes_then_plays_on() {
     assert!(r.errors().is_empty(), "{:?}", r.errors());
     r.close();
 }
+
+#[test]
+fn a_skip_inside_a_long_gop_lands_exactly_forward() {
+    // Keyframes at 0 and 12.5 s only: nothing in [+2.4, +5.6] s of a +4 s skip from ~1 s.
+    let mut r = start(LONG_GOP, Options::default());
+    r.wait(5.0, "playing a while", |r| {
+        r.p().snapshot().position > Us::from_ms(1_000)
+    });
+    let at = r.p().snapshot().position;
+    let shown = r.world.lock().unwrap().shown.len();
+    r.p().skip(Us::from_secs(4));
+    r.wait(5.0, "ready again", |r| {
+        r.phase() == Some(Phase::Ready) && r.p().snapshot().position > at + Us::from_secs(4)
+    });
+    // The first picture after the skip is the exact target: not the keyframe at 0.
+    let first = r.world.lock().unwrap().shown[shown..]
+        .iter()
+        .map(|s| s.0)
+        .find(|&p| p > at + Us::from_secs(2) || p < at - Us::from_ms(500));
+    assert!(
+        first.is_some_and(|p| p >= at + Us::from_ms(3_900)),
+        "first picture after the skip {first:?} (from {at})"
+    );
+    assert!(r.errors().is_empty(), "{:?}", r.errors());
+    r.close();
+}
+
+#[test]
+fn a_skip_lands_on_a_keyframe_near_its_target() {
+    let mut r = start(MKV, Options::default());
+    r.wait(5.0, "playing a while", |r| {
+        r.p().snapshot().position > Us::from_ms(1_000)
+    });
+    let at = r.p().snapshot().position;
+    let shown = r.world.lock().unwrap().shown.len();
+    r.p().skip(Us::from_secs(10));
+    r.wait(5.0, "frames after the skip", |r| {
+        r.shown_from(at + Us::from_secs(6)) >= 12
+    });
+    let first = r.world.lock().unwrap().shown[shown..]
+        .iter()
+        .map(|s| s.0)
+        .find(|&p| p > at + Us::from_secs(3))
+        .unwrap();
+    assert!(r.opened().keyframes.contains(&first), "landed on {first}");
+    assert!(first > at + Us::from_secs(6) && first < at + Us::from_secs(14));
+    assert!(r.errors().is_empty(), "{:?}", r.errors());
+    r.close();
+}

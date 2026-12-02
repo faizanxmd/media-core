@@ -39,7 +39,8 @@ pub(super) struct Primed {
 
 /// Where the loader goes next; a newer one replaces one not started yet.
 enum Job {
-    Seek(u64, Us),
+    /// A seek to the time; `true`: an exact one (nothing before it is shown).
+    Seek(u64, Us, bool),
     /// Only the picture's keyframe at or before the time, for a preview.
     Scrub(u64, Us),
     /// A seek already made: its packets go in, and reading carries on from there.
@@ -62,8 +63,8 @@ pub(super) struct LoaderControl {
 }
 
 impl LoaderControl {
-    pub fn seek(&self, gen: u64, to: Us) {
-        self.job(Job::Seek(gen, to));
+    pub fn seek(&self, gen: u64, to: Us, exact: bool) {
+        self.job(Job::Seek(gen, to, exact));
     }
     pub fn scrub(&self, gen: u64, to: Us) {
         self.job(Job::Scrub(gen, to));
@@ -167,6 +168,8 @@ pub(super) fn run(
     let mut doing = Doing::Idle;
     // Where the current stream was sought to, and how far it got.
     let mut from = Us::ZERO;
+    // The current seek shows nothing before `from` (the source may thin what is before).
+    let mut exact = false;
     let mut place = Place::default();
     let mut skip: Option<Skip> = None;
     // Network errors in a row, and whether control was told of trouble.
@@ -194,14 +197,16 @@ pub(super) fn run(
             place = Place::default();
             skip = None;
             match job {
-                Job::Seek(g, to) => {
+                Job::Seek(g, to, ex) => {
                     gen = g;
                     from = to;
+                    exact = ex;
                     attempt = Some(Some(to));
                 }
                 Job::Scrub(g, to) => {
                     gen = g;
                     from = to;
+                    exact = false;
                     scrub(&core, &mut *demux, &roles, gen, to);
                     // Nothing more until the drag ends (a seek) or moves (another scrub).
                     doing = Doing::Idle;
@@ -210,6 +215,7 @@ pub(super) fn run(
                 Job::Primed(g, to, p) => {
                     gen = g;
                     from = to;
+                    exact = false;
                     core.set_keyframe(gen, p.keyframe);
                     for pk in p.packets {
                         place.note(&pk, lead);
@@ -238,8 +244,16 @@ pub(super) fn run(
             // A seek, or picking the stream up again after an error.
             let to =
                 target.unwrap_or_else(|| (place.key.unwrap_or(from) - RESUME_BEFORE).max(Us::ZERO));
-            doing = match demux.seek(to) {
-                Ok(kf) => {
+            let sought = match target {
+                Some(t) if exact => demux.seek_exact(t),
+                _ => demux.seek(to).map(|kf| (kf, None)),
+            };
+            doing = match sought {
+                Ok((kf, thinned)) => {
+                    if let Some(at) = thinned {
+                        // Before the packets: a seek served from the queues must see it.
+                        core.video.thinned_before(gen, at);
+                    }
                     match target {
                         Some(_) => core.set_keyframe(gen, kf),
                         None => {

@@ -25,6 +25,14 @@ pub trait Demuxer: Send {
     /// when there is no video) and returns its time. The next `read` continues from there.
     fn seek(&mut self, to: Us) -> Result<Us>;
 
+    /// `seek` for a player that shows nothing before `to`: it decodes from the keyframe only
+    /// to reach `to`. Returns the keyframe and, when the source left out pictures before `to`
+    /// that nothing refers to (a `core://` server thins them), that `to`: the packets read
+    /// from here up to it are then fit to reach `to`, never to be played from.
+    fn seek_exact(&mut self, to: Us) -> Result<(Us, Option<Us>)> {
+        Ok((self.seek(to)?, None))
+    }
+
     /// Only packets of these tracks are returned; others are skipped without copying.
     fn select(&mut self, tracks: &[TrackId]);
 

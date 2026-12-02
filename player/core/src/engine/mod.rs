@@ -347,6 +347,13 @@ impl Player {
         *lock(&self.core.asked) = Some(to);
         self.core.send(Msg::Seek(to, mode));
     }
+    /// Skips `delta` (±) from where the film is, the way a remote's tap does: onto a keyframe
+    /// near the target when the file has one there (instant: one picture to decode), else
+    /// exactly to the target, never short of it or back where it began. Served from the
+    /// buffer when it holds the target.
+    pub fn skip(&self, delta: Us) {
+        self.core.send(Msg::Skip(delta));
+    }
     /// Shows the keyframe at or before `to` as a preview, while the app drags through the
     /// film: the sound pauses (once) and the clock stands at `to`. Call it as often as the
     /// drag moves; a step not yet shown is passed over for a newer one. End the drag with

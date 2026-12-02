@@ -35,6 +35,15 @@ const POLL: Duration = Duration::from_millis(25);
 const OPEN_RETRY_FOR: Duration = Duration::from_secs(8);
 const READ_BUFFER: usize = 256 << 10;
 
+/// What a request to the server asks for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SeekKind {
+    Plain,
+    Scrub,
+    /// The pictures before the target nothing refers to may be left out.
+    Exact,
+}
+
 /// The connection's state, shared by the demuxer, its reader thread and the engine (which
 /// holds it as the film's `ByteSource`, for stats, `interrupt` and `cancel`).
 pub struct CoreStreamSource {
@@ -228,6 +237,8 @@ pub struct CoreStreamDemuxer {
     opened: bool,
     /// The last request was a scrub: the server sent its one packet and stopped.
     scrubbed: bool,
+    /// The current connection's server's `proto::FEATURE_*` bits.
+    features: u32,
 }
 
 impl CoreStreamDemuxer {
@@ -260,6 +271,7 @@ impl CoreStreamDemuxer {
             started: false,
             opened: false,
             scrubbed: false,
+            features: 0,
         };
         let since = Instant::now();
         let mut n = 0u32;
@@ -325,7 +337,7 @@ impl CoreStreamDemuxer {
             st.sock = Some(sock.try_clone()?);
         }
         let opened = self.handshake(&sock);
-        let (info, keyframes) = match opened {
+        let (info, keyframes, features) = match opened {
             Ok(m) => m,
             Err(e) => {
                 let _ = sock.shutdown(Shutdown::Both);
@@ -346,6 +358,8 @@ impl CoreStreamDemuxer {
             self.keyframes = keyframes;
             self.opened = true;
         }
+        // Per connection: a server restarted in between may be another version.
+        self.features = features;
         sock.set_read_timeout(None)?;
         let reader = sock.try_clone()?;
         let epoch = {
@@ -380,7 +394,7 @@ impl CoreStreamDemuxer {
     }
 
     /// Magic, OPEN (and the current selection) in one write; then the magic and MANIFEST back.
-    fn handshake(&self, sock: &TcpStream) -> Result<(MediaInfo, Vec<Us>)> {
+    fn handshake(&self, sock: &TcpStream) -> Result<(MediaInfo, Vec<Us>, u32)> {
         sock.set_read_timeout(Some(self.opts.read_timeout))?;
         let mut out = Vec::with_capacity(256);
         out.extend_from_slice(proto::MAGIC);
@@ -413,7 +427,11 @@ impl CoreStreamDemuxer {
         })?;
         self.src.lock().count(n + 4);
         match msg {
-            ServerMsg::Manifest { info, keyframes } => Ok((info, keyframes)),
+            ServerMsg::Manifest {
+                info,
+                keyframes,
+                features,
+            } => Ok((info, keyframes, features)),
             ServerMsg::Error { code, message, .. } => Err(code.into_error(message)),
             _ => Err(Error::malformed("core-stream: expected a manifest")),
         }
@@ -438,8 +456,8 @@ impl CoreStreamDemuxer {
         self.conn = None;
     }
 
-    /// Asks for a new seek (or a scrub) and waits for the server's answer.
-    fn seek_to(&mut self, to: Us, scrub: bool) -> Result<Us> {
+    /// Asks for a new seek (or a scrub, or an exact seek) and waits for the server's answer.
+    fn seek_to(&mut self, to: Us, how: SeekKind) -> Result<Us> {
         let broken = self.src.lock().dead.is_some();
         if broken || self.conn.is_none() {
             self.drop_conn("broken");
@@ -458,14 +476,14 @@ impl CoreStreamDemuxer {
             self.src.cv.notify_all();
             (st.interrupts, Instant::now())
         };
-        let msg = if scrub {
-            ClientMsg::Scrub { gen, to }
-        } else {
-            ClientMsg::Seek { gen, to }
+        let msg = match how {
+            SeekKind::Scrub => ClientMsg::Scrub { gen, to },
+            SeekKind::Exact => ClientMsg::SeekExact { gen, to },
+            SeekKind::Plain => ClientMsg::Seek { gen, to },
         };
         self.send(&msg)?;
         self.started = true;
-        self.scrubbed = scrub;
+        self.scrubbed = how == SeekKind::Scrub;
         let mut st = self.src.lock();
         loop {
             if self.src.stopped(&st) || st.interrupts != wake {
@@ -540,19 +558,33 @@ impl Demuxer for CoreStreamDemuxer {
         }
         if !self.started {
             // Read through from the first packet, as a file would.
-            self.seek_to(Us::MIN, false)?;
+            self.seek_to(Us::MIN, SeekKind::Plain)?;
         }
         self.take()
     }
 
     fn seek(&mut self, to: Us) -> Result<Us> {
-        self.seek_to(to, false)
+        self.seek_to(to, SeekKind::Plain)
+    }
+
+    /// The server leaves out the pictures before `to` that nothing refers to, when it can.
+    fn seek_exact(&mut self, to: Us) -> Result<(Us, Option<Us>)> {
+        // Connected first: whether the server can is known per connection.
+        if self.conn.is_none() || self.src.lock().dead.is_some() {
+            self.drop_conn("broken");
+            self.connect()?;
+        }
+        if self.features & proto::FEATURE_SEEK_EXACT == 0 {
+            return Ok((self.seek_to(to, SeekKind::Plain)?, None));
+        }
+        let kf = self.seek_to(to, SeekKind::Exact)?;
+        Ok((kf, (to > kf).then_some(to)))
     }
 
     /// One message to the server, and back comes the keyframe alone: no sound, no other
     /// pictures, and nothing queued behind it to drain before the next one.
     fn scrub_frame(&mut self, to: Us, _video: TrackId) -> Result<(Us, Option<Packet>)> {
-        let kf = self.seek_to(to, true)?;
+        let kf = self.seek_to(to, SeekKind::Scrub)?;
         // The packet is already on its way behind the answer (or EOF: no picture there).
         match self.take() {
             Ok(p) => Ok((kf, Some(p))),

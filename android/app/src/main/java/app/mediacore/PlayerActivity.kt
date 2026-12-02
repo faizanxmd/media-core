@@ -3,6 +3,9 @@ package app.mediacore
 import android.content.Context
 import android.content.Intent
 import android.media.AudioManager
+import android.media.MediaMetadata as PlatformMediaMetadata
+import android.media.session.MediaSession
+import android.media.session.PlaybackState
 import android.graphics.Color
 import android.graphics.Typeface
 import android.net.Uri
@@ -85,6 +88,11 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
     private var lastTick = 0L
     private val scope = MainScope()
     private var showLogo: String? = null // a show's title art: its episodes don't carry it
+    private var mediaSession: MediaSession? = null // Google Assistant, HDMI-CEC and phone remote transport controls
+    private var lastSessionState = -1
+    private var lastSessionPos = -1L
+    private var lastSessionDur = -1L
+    private var lastSessionHasNext = false
 
     // playback resilience: freeze watchdog, staged buffering notes, quiet auto-retry & seek lock
     private var bufferSince = 0L // when buffering or a silent freeze began
@@ -94,6 +102,8 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
     private var cleanSince = 0L
     private var pendingSeekTo: Long? = null
     private var pendingSeekAt = 0L
+    private var navigatedAt = 0L // the last seek or skip: loading after it is quiet, then a spinner, then a note
+    private var warmedNext: String? = null // the next episode's address, made ready near the end (CorePrewarm)
     private val retryRun = Runnable {
         if (released || st.error != null) return@Runnable
         val pos = player.currentPosition.coerceAtLeast(0L)
@@ -128,7 +138,8 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
     private val tick = object : Runnable {
         override fun run() {
             refresh()
-            val fast = st.mode != Mode.Hidden || st.offer != null || st.buffering || st.stallNote != null
+            val navigating = navigatedAt > 0 && System.currentTimeMillis() - navigatedAt < NAV_NOTE_MS
+            val fast = st.mode != Mode.Hidden || st.offer != null || st.buffering || st.stallNote != null || navigating
             ui.postDelayed(this, if (fast) 250 else 1000)
         }
     }
@@ -193,12 +204,24 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         }
 
         val stuck = loading || silentFreeze
+        // Loading after a seek or skip is navigation, not trouble: quiet at first, then only a spinner. A big 4K
+        // file can take a moment to land; that is no reason to blame the connection.
+        val sinceNav = now - navigatedAt
+        val navigating = navigatedAt > 0 && sinceNav < NAV_NOTE_MS
+        var spinner = stuck
         if (stuck && st.firstFrame && wantPlay && st.mode != Mode.Scrub && st.error == null) {
             if (bufferSince == 0L) bufferSince = now
             val waited = now - bufferSince
             st.stallNote = when {
+                // the engine says the network is failing under it (it keeps trying)
+                player.networkTrouble -> if (waited >= 10_000L) "Can't reach ${Api.name} · Retrying…" else "Reconnecting to ${Api.name}…"
+                navigating -> {
+                    spinner = sinceNav >= NAV_QUIET_MS
+                    null
+                }
                 waited >= 10_000L -> "Can't reach ${Api.name} · Retrying…"
-                waited >= 4_000L -> "Slow connection to ${Api.name}…"
+                // ran dry while playing, or a seek still loading after 4 s
+                waited >= NAV_QUIET_MS -> "Slow connection to ${Api.name}…"
                 else -> null
             }
             // Core Player rebuffers and reconnects by itself: a seek from here would only restart it.
@@ -207,7 +230,7 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
             if (st.stallNote != null && !loading) st.stallNote = null
         }
 
-        st.buffering = stuck
+        st.buffering = spinner
         st.playing = wantPlay // what you asked for: a moment's loading doesn't flip Pause to Play
         st.hasNext = player.hasNextMediaItem()
         if (dur != st.dur) st.dur = dur
@@ -227,6 +250,38 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         }
         st.nextLeft = if (st.offer?.kind == "next") nextLeftMs.coerceIn(0, 10_000) else 0
         lastTick = now
+        warmNext(rawPos, dur)
+        syncMediaSession(shownPos, dur)
+    }
+
+    /**
+     * In an episode's last minute, the next one is made ready in the background (connected, opened, its first
+     * seconds loaded), so Next or the countdown brings its picture up at once: the player takes that session over.
+     * Moving back out of the last stretch lets it go, as does leaving the player.
+     */
+    private fun warmNext(pos: Long, dur: Long) {
+        if (dur <= 0 || !st.firstFrame || st.error != null) return
+        val left = dur - pos
+        warmedNext?.let {
+            if (left > NEXT_WARM_MS + 30_000L) { CorePrewarm.cancel(it); warmedNext = null }
+            return
+        }
+        if (left > NEXT_WARM_MS || !player.hasNextMediaItem()) return
+        if (current?.optString("type") != "episode") return
+        // the very item the player will open next, so it finds this session by its address
+        val media = player.getMediaItemAt(player.nextMediaItemIndex)
+        val uri = media.localConfiguration?.uri ?: return
+        if (uri.scheme == "file" || !CorePlayer.canOpen(uri)) return // a downloaded copy needs no warming
+        warmedNext = uri.toString()
+        // the next episode opens with these same choices (CorePlayer clears only the per-track overrides)
+        CorePrewarm.warm(this, uri.toString(), 0, { authLines(uri) }, CorePlayer.prefLines(player.trackSelectionParameters), CorePlayer.sidecarLines(media))
+    }
+
+    /** Lets the next episode's session go, unless [keep] is the address now playing (the player took it over). */
+    private fun dropWarmNext(keep: String? = null) {
+        val w = warmedNext ?: return
+        warmedNext = null
+        if (w != keep) CorePrewarm.cancel(w)
     }
 
     /** Skip Intro inside the intro; the next-episode card in the credits / last 40 s of an episode. */
@@ -295,7 +350,7 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
     /** The taps have stopped: land on the accumulated target with one seek. */
     private val settle = Runnable {
         val to = st.scrub ?: return@Runnable
-        seekSync(to)
+        if (scrubbedLive) seekSync(to) else skipTo(to)
         st.scrub = null
         refresh()
         if (st.mode == Mode.Full) poke()
@@ -417,6 +472,7 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
     private fun seekSync(to: Long) {
         pendingSeekTo = to
         pendingSeekAt = System.currentTimeMillis()
+        navigatedAt = pendingSeekAt
         st.pos = to
         if (scrubbedLive) {
             scrubbedLive = false
@@ -426,6 +482,21 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         } else {
             player.seekTo(to) // Core Player lands on the keyframe by default
         }
+    }
+
+    /**
+     * The taps' skip, as one move from where the film is: Core Player lands on a keyframe near [to] when there is one
+     * (the picture is there at once) or exactly on it, from memory when it holds it.
+     */
+    private fun skipTo(to: Long) {
+        val delta = to - player.currentPosition
+        pendingSeekTo = to
+        pendingSeekAt = System.currentTimeMillis()
+        navigatedAt = pendingSeekAt
+        st.pos = to
+        if (delta == 0L) return
+        player.skipBy(delta)
+        seeked(to) // not a Media3 seek: no discontinuity is reported for it
     }
 
     override fun next() {
@@ -591,6 +662,7 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         switchedRate = tv && matchRefreshRate(fps)
 
         player = newPlayer()
+        setupMediaSession()
         buildViews()
         currentId = queue[index].optString("id")
         showTitle(queue[index])
@@ -812,6 +884,101 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         st.logo = Api.img(m?.optString("logo")?.ifEmpty { null }, "w500") ?: showLogo
         st.cover =Api.img(m?.optString("backdrop")?.ifEmpty { null }, "w1280")
             ?: Api.img(m?.optString("still")?.ifEmpty { null }, "w780")
+        updateSessionMetadata(j, st.dur)
+    }
+
+    /** Exposes playback state and transport controls to Google Assistant, HDMI-CEC and Google Home remotes. */
+    private fun setupMediaSession() {
+        mediaSession = MediaSession(this, "MediaCore").apply {
+            setCallback(object : MediaSession.Callback() {
+                override fun onPlay() {
+                    if (!released && !player.playWhenReady) togglePlay()
+                }
+                override fun onPause() {
+                    if (!released && player.playWhenReady) togglePlay()
+                }
+                override fun onStop() {
+                    if (!released) finish()
+                }
+                override fun onSeekTo(pos: Long) {
+                    if (released) return
+                    cancelSkip()
+                    seekSync(pos.coerceIn(0, maxOf(0, st.dur - 1000)))
+                    refresh()
+                }
+                override fun onFastForward() {
+                    if (released || st.dur <= 0) return
+                    cancelSkip()
+                    skipTo((player.currentPosition + 10_000L).coerceIn(0, maxOf(0, st.dur - 1000)))
+                    refresh()
+                }
+                override fun onRewind() {
+                    if (released || st.dur <= 0) return
+                    cancelSkip()
+                    skipTo((player.currentPosition - 10_000L).coerceIn(0, maxOf(0, st.dur - 1000)))
+                    refresh()
+                }
+                override fun onSkipToNext() {
+                    if (!released) next()
+                }
+                override fun onSkipToPrevious() {
+                    if (released) return
+                    if (player.currentPosition > 5_000L || !player.hasPreviousMediaItem()) {
+                        startOver()
+                    } else {
+                        report(false)
+                        player.seekToPreviousMediaItem()
+                        poke()
+                    }
+                }
+            }, ui)
+            isActive = true
+        }
+    }
+
+    private fun updateSessionMetadata(j: JSONObject, durMs: Long) {
+        val s = mediaSession ?: return
+        val (title, sub) = titles(j)
+        val b = PlatformMediaMetadata.Builder()
+            .putString(PlatformMediaMetadata.METADATA_KEY_TITLE, title)
+        if (sub.isNotEmpty()) b.putString(PlatformMediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE, sub)
+        if (durMs > 0) b.putLong(PlatformMediaMetadata.METADATA_KEY_DURATION, durMs)
+        s.setMetadata(b.build())
+        lastSessionDur = durMs
+    }
+
+    private fun syncMediaSession(posMs: Long, durMs: Long) {
+        val s = mediaSession ?: return
+        if (durMs > 0 && durMs != lastSessionDur) current?.let { updateSessionMetadata(it, durMs) }
+        val state = when {
+            st.error != null -> PlaybackState.STATE_ERROR
+            player.playbackState == Player.STATE_BUFFERING -> PlaybackState.STATE_BUFFERING
+            player.playbackState == Player.STATE_ENDED -> PlaybackState.STATE_STOPPED
+            player.playWhenReady -> PlaybackState.STATE_PLAYING
+            else -> PlaybackState.STATE_PAUSED
+        }
+        val hasNext = player.hasNextMediaItem()
+        val posJumped = lastSessionPos < 0L || abs(posMs - lastSessionPos) > 2500L
+        if (state == lastSessionState && hasNext == lastSessionHasNext && !posJumped) return
+        lastSessionState = state
+        lastSessionPos = posMs
+        lastSessionHasNext = hasNext
+        var actions = PlaybackState.ACTION_PLAY or
+            PlaybackState.ACTION_PAUSE or
+            PlaybackState.ACTION_PLAY_PAUSE or
+            PlaybackState.ACTION_SEEK_TO or
+            PlaybackState.ACTION_FAST_FORWARD or
+            PlaybackState.ACTION_REWIND or
+            PlaybackState.ACTION_SKIP_TO_PREVIOUS or
+            PlaybackState.ACTION_STOP
+        if (hasNext) actions = actions or PlaybackState.ACTION_SKIP_TO_NEXT
+        val speed = if (state == PlaybackState.STATE_PLAYING) 1f else 0f
+        s.setPlaybackState(
+            PlaybackState.Builder()
+                .setActions(actions)
+                .setState(state, posMs.coerceAtLeast(0L), speed)
+                .build(),
+        )
     }
 
     private val listener = object : Player.Listener {
@@ -825,6 +992,8 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
             current?.let { showTitle(it); loadThumbs(it) }
             buildEpisodes()
             if (changed) {
+                dropWarmNext(keep = item?.localConfiguration?.uri?.toString())
+                navigatedAt = 0L
                 bufferSince = 0L
                 st.stallNote = null
                 autoRetries = 0
@@ -913,6 +1082,7 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         st.stallNote = null
         lastPosSeen = posMs
         lastPosAt = System.currentTimeMillis()
+        lastSessionPos = -1L
     }
 
     private fun report(ended: Boolean) {
@@ -959,25 +1129,11 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         }
     }
 
-    /**
-     * Volume and mute go straight to the system, in every mode (the strip, sheets, errors), on the press
-     * and on every repeat of a held key. Nothing else on screen sees them, so they never reset a timer.
-     */
-    private fun volumeKeys(event: KeyEvent): Boolean {
-        if (event.action != KeyEvent.ACTION_DOWN) return true
-        val how = when (event.keyCode) {
-            KeyEvent.KEYCODE_VOLUME_UP -> AudioManager.ADJUST_RAISE
-            KeyEvent.KEYCODE_VOLUME_DOWN -> AudioManager.ADJUST_LOWER
-            else -> if (event.repeatCount == 0) AudioManager.ADJUST_TOGGLE_MUTE else return true
-        }
-        val audio = getSystemService(AUDIO_SERVICE) as AudioManager
-        audio.adjustSuggestedStreamVolume(how, AudioManager.STREAM_MUSIC, AudioManager.FLAG_SHOW_UI)
-        return true
-    }
-
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        // Volume and mute go straight to the system without waking or poking our overlay,
+        // so holding Volume Up/Down ramps smoothly via Android TV / HDMI-CEC.
         when (event.keyCode) {
-            KeyEvent.KEYCODE_VOLUME_UP, KeyEvent.KEYCODE_VOLUME_DOWN, KeyEvent.KEYCODE_VOLUME_MUTE -> return volumeKeys(event)
+            KeyEvent.KEYCODE_VOLUME_UP, KeyEvent.KEYCODE_VOLUME_DOWN, KeyEvent.KEYCODE_VOLUME_MUTE -> return super.dispatchKeyEvent(event)
         }
         if (tv && st.mode == Mode.Scrub) { scrubKeys(event); return true }
         val down = event.action == KeyEvent.ACTION_DOWN
@@ -1146,6 +1302,10 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
     private fun release() {
         if (released || !::player.isInitialized) return
         released = true
+        mediaSession?.isActive = false
+        mediaSession?.release()
+        mediaSession = null
+        dropWarmNext() // leaving before the next episode: its connection and thread go now
         st.thumbs?.release()
         scope.cancel()
         ui.removeCallbacksAndMessages(null)
@@ -1154,6 +1314,12 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
     }
 
     companion object {
+        /** After a seek or skip: this long with no sign of loading, then a spinner alone until [NAV_NOTE_MS]. */
+        private const val NAV_QUIET_MS = 1_500L
+        private const val NAV_NOTE_MS = 4_000L
+        /** The next episode is made ready this long before the current one ends. */
+        private const val NEXT_WARM_MS = 60_000L
+
         /** A queue too big for the Intent, waiting for the player to pick it up. */
         private var bigQueue: String? = null
 

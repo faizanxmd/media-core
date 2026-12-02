@@ -7,6 +7,11 @@
 //! A queue also keeps what the lane already took, for a while: the *history*. A seek that lands
 //! inside history or inside what is loaded ahead (every ±10 s skip, usually) moves the read
 //! point instead of going back to the file: no network, no waiting (`rebase`).
+//!
+//! After an exact seek over `core://` the server may have left out the pictures before the
+//! target that nothing refers to (they would only be decoded and thrown away). Those packets
+//! still reach the target, but playing *from* among them would stutter: the queue remembers
+//! the target as its `thinned_before`, and no rebase may start playing before it.
 
 use crate::media::Packet;
 use crate::time::Us;
@@ -38,6 +43,9 @@ struct Q {
     ended: bool,
     /// Largest pts pushed.
     last: Option<Us>,
+    /// Pictures before this were thinned out (an exact seek's pre-roll): fit to decode
+    /// through, never to play from.
+    thinned_before: Option<Us>,
 }
 
 impl Q {
@@ -161,6 +169,20 @@ impl Queue {
             q.behind_bytes -= p.data.len();
             q.next -= 1;
         }
+    }
+
+    /// The stream read since the last reset left out pictures before `at` (an exact seek's
+    /// pre-roll, thinned by the server): playing must never start before `at` from it.
+    pub fn thinned_before(&self, gen: u64, at: Us) {
+        let mut q = self.lock();
+        if q.accepts(gen) {
+            q.thinned_before = Some(q.thinned_before.map_or(at, |t| t.max(at)));
+        }
+    }
+
+    /// Whether playing may start at `t` from what is held: false inside a thinned pre-roll.
+    pub fn playable_from(&self, t: Us) -> bool {
+        self.lock().thinned_before.is_none_or(|f| t >= f)
     }
 
     /// Moves the read point to the first packet (history or ahead) for which `start` is true,
@@ -288,6 +310,37 @@ mod tests {
         q.push(pkt(1000, false), 1);
         assert_eq!(q.last(), Some(Us::from_ms(1000)));
         assert!(matches!(q.pop(1, Duration::ZERO), Pop::Stale));
+    }
+
+    #[test]
+    fn a_thinned_preroll_is_never_played_from() {
+        let q = Queue::new(History {
+            time: Us::from_secs(60),
+            bytes: 1 << 20,
+        });
+        q.reset(1);
+        // An exact seek to 1.5 s from the keyframe at 0: the server thinned what is before.
+        q.thinned_before(1, Us::from_ms(1500));
+        for i in 0..30 {
+            q.push(pkt(i * 100, i % 10 == 0), 1);
+        }
+        for _ in 0..25 {
+            q.pop(1, Duration::ZERO);
+        }
+        assert!(!q.playable_from(Us::ZERO));
+        assert!(!q.playable_from(Us::from_ms(1000)));
+        assert!(q.playable_from(Us::from_ms(1500)));
+        assert!(q.playable_from(Us::from_ms(2000)));
+        // Rebases keep it (the same stream); the loader's late generation still sets it.
+        assert!(q.rebase(1, 2, |p| p.pts == Us::from_secs(2)));
+        q.thinned_before(1, Us::from_ms(1200));
+        assert!(!q.playable_from(Us::from_ms(1400)));
+        // A reset is a new stream: everything in it is whole.
+        q.reset(3);
+        assert!(q.playable_from(Us::ZERO));
+        // A generation the queue no longer takes changes nothing.
+        q.thinned_before(2, Us::from_secs(9));
+        assert!(q.playable_from(Us::ZERO));
     }
 
     #[test]

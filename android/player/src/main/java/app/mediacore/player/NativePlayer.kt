@@ -63,6 +63,8 @@ internal object NativePlayer {
     external fun play(h: Long)
     external fun pause(h: Long)
     external fun seek(h: Long, us: Long, exact: Boolean)
+    /** Skips [deltaUs] (±) from where the film is: onto a keyframe near the target when there is one, else exactly. */
+    external fun skip(h: Long, deltaUs: Long)
     /** Shows the keyframe at or before [us] while the viewer drags; end the drag with [commitScrub]. */
     external fun scrub(h: Long, us: Long)
     /** Ends a drag at [us]: playing (or paused) from there, with sound and subtitles in step. */

@@ -47,32 +47,65 @@ impl RefCheck {
     /// True when this start-code access unit is a picture no other picture uses as a reference:
     /// decoding it only matters if it is shown.
     pub fn droppable(self, au: &[u8]) -> bool {
-        for (s, e) in nal::split_annexb(au) {
-            if s >= e {
-                continue;
+        nal::split_annexb(au)
+            .into_iter()
+            .find_map(|(s, e)| self.vcl(au, s, e))
+            .unwrap_or(false)
+    }
+
+    /// `droppable` for a packet as the container holds it: NAL units with `length_size`-byte
+    /// lengths (MP4, Matroska), or start codes (an Annex B stream in Matroska). The lengths are
+    /// tried first and must cover the packet exactly; whatever reads as neither is kept.
+    pub fn droppable_packet(self, au: &[u8], length_size: usize) -> bool {
+        if let Some(nals) = nal::split_length_prefixed(au, length_size) {
+            return nals
+                .into_iter()
+                .find_map(|(s, e)| self.vcl(au, s, e))
+                .unwrap_or(false);
+        }
+        self.droppable(au)
+    }
+
+    /// For the NAL unit at `au[s..e]`: None when it is no picture slice, else whether the
+    /// picture it starts is free to drop.
+    fn vcl(self, au: &[u8], s: usize, e: usize) -> Option<bool> {
+        if s >= e {
+            return None;
+        }
+        let h = au[s];
+        match self {
+            RefCheck::H264 => {
+                let kind = h & 0x1F;
+                (kind == 1 || kind == 5).then_some(kind == 1 && (h >> 5) & 3 == 0)
             }
-            let h = au[s];
-            match self {
-                RefCheck::H264 => {
-                    let kind = h & 0x1F;
-                    if kind == 1 || kind == 5 {
-                        return kind == 1 && (h >> 5) & 3 == 0;
-                    }
-                }
-                RefCheck::Hevc { layers } => {
-                    let kind = (h >> 1) & 0x3F;
-                    if kind <= 31 {
-                        // VCL: even types below 16 are sub-layer non-reference pictures. Only
-                        // within their own layer: a higher layer's pictures may still use
-                        // them, so only the top layer's are free to skip.
-                        let tid = au.get(s + 1).map_or(0, |b| (b & 7).saturating_sub(1));
-                        let top = layers.checked_sub(1).is_some_and(|top| tid == top);
-                        return kind < 16 && kind.is_multiple_of(2) && top;
-                    }
-                }
+            RefCheck::Hevc { layers } => {
+                let kind = (h >> 1) & 0x3F;
+                // VCL: even types below 16 are sub-layer non-reference pictures. Only within
+                // their own layer: a higher layer's pictures may still use them, so only the
+                // top layer's are free to skip.
+                (kind <= 31).then(|| {
+                    let tid = au.get(s + 1).map_or(0, |b| (b & 7).saturating_sub(1));
+                    let top = layers.checked_sub(1).is_some_and(|top| tid == top);
+                    kind < 16 && kind.is_multiple_of(2) && top
+                })
             }
         }
-        false
+    }
+
+    /// How to tell the droppable pictures of track `t` as its container holds them: the check
+    /// and the NAL length size (0: start codes). None when its pictures can't be told apart.
+    pub fn for_track(t: &Track) -> Option<(RefCheck, usize)> {
+        let opt = options(t).ok()?.into_iter().next()?;
+        let refs = opt.refs?;
+        let len = opt
+            .filters
+            .iter()
+            .find_map(|f| match f {
+                FilterKind::AnnexB { length_size } => Some(*length_size),
+                _ => None,
+            })
+            .unwrap_or(0);
+        Some((refs, len))
     }
 }
 
@@ -393,5 +426,23 @@ mod tests {
         // H.264: non-IDR slice with nal_ref_idc 0 is droppable.
         assert!(RefCheck::H264.droppable(&[0, 0, 0, 1, 0x01, 0x88]));
         assert!(!RefCheck::H264.droppable(&[0, 0, 0, 1, 0x41, 0x88]));
+    }
+
+    #[test]
+    fn finds_non_reference_pictures_in_container_packets() {
+        // Length-prefixed (4 bytes): an SEI, then the slice.
+        let lp = |t: u8| vec![0, 0, 0, 3, 39 << 1, 1, 0xAA, 0, 0, 0, 3, t << 1, 1, 0xBB];
+        let one = RefCheck::Hevc { layers: 1 };
+        assert!(one.droppable_packet(&lp(0), 4));
+        assert!(!one.droppable_packet(&lp(1), 4));
+        // H.264 with 2-byte lengths.
+        assert!(RefCheck::H264.droppable_packet(&[0, 2, 0x01, 0x88], 2));
+        assert!(!RefCheck::H264.droppable_packet(&[0, 2, 0x41, 0x88], 2));
+        assert!(!RefCheck::H264.droppable_packet(&[0, 2, 0x65, 0x88], 2));
+        // Start codes in a container (lengths that don't add up): read as Annex B.
+        assert!(RefCheck::H264.droppable_packet(&[0, 0, 0, 1, 0x01, 0x88], 4));
+        assert!(!RefCheck::H264.droppable_packet(&[0, 0, 0, 1, 0x41, 0x88], 4));
+        // Garbage is kept.
+        assert!(!RefCheck::H264.droppable_packet(&[9, 9, 9], 4));
     }
 }

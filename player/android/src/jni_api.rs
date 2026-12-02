@@ -383,6 +383,18 @@ pub extern "system" fn Java_app_mediacore_player_NativePlayer_seek(
     });
 }
 
+/// Skips `delta_us` (±) from where the film is: onto a keyframe near the target when there is
+/// one, else exactly (`Player::skip`).
+#[no_mangle]
+pub extern "system" fn Java_app_mediacore_player_NativePlayer_skip(
+    _e: JNIEnv,
+    _c: JClass,
+    h: jlong,
+    delta_us: jlong,
+) {
+    with(h, |p| p.skip(Us(delta_us)));
+}
+
 /// Shows the keyframe at or before `us` while the viewer drags; end with `commitScrub`.
 #[no_mangle]
 pub extern "system" fn Java_app_mediacore_player_NativePlayer_scrub(

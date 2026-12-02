@@ -29,6 +29,21 @@
 //!                                  ◀──     SEEK_OK{gen, keyframe}  PACKET{gen, keyframe}  (or EOF{gen})
 //! ```
 //!
+//! A SEEK_EXACT is a SEEK for a player that will show nothing before `to` (it decodes from
+//! the keyframe only to reach `to`). The server answers as for SEEK, but leaves out the
+//! pictures before `to` that no other picture refers to: they would be decoded and thrown
+//! away. Keyframes, reference pictures, sound and subtitles all still come, so the picture at
+//! `to` is the very same. Only a server whose MANIFEST lists `FEATURE_SEEK_EXACT` takes it;
+//! the player sends a plain SEEK to any other.
+//!
+//! ```text
+//!  SEEK_EXACT{gen, to}             ──▶
+//!                                  ◀──     SEEK_OK{gen, keyframe}  PACKET{gen, …}…   (pictures before `to` thinned)
+//! ```
+//!
+//! The MANIFEST ends with a `u32` of feature bits. A client that predates it stops reading
+//! before it, and a server that predates it sends none (no features).
+//!
 //! A PACKET's payload is a fixed 45-byte header followed by the packet's bytes, so a reader
 //! can take the bytes straight off the socket into the packet's own buffer.
 //!
@@ -76,6 +91,10 @@ const TAG_SEEK: u8 = 0x03;
 const TAG_CLOSE: u8 = 0x04;
 const TAG_ACK: u8 = 0x05;
 const TAG_SCRUB: u8 = 0x06;
+const TAG_SEEK_EXACT: u8 = 0x07;
+
+/// The server thins the pictures before an exact seek's target (`ClientMsg::SeekExact`).
+pub const FEATURE_SEEK_EXACT: u32 = 1;
 
 const TAG_MANIFEST: u8 = 0x81;
 const TAG_SEEK_OK: u8 = 0x82;
@@ -151,6 +170,12 @@ pub enum ClientMsg {
         gen: u64,
         to: Us,
     },
+    /// A seek for a player that shows nothing before `to`: the server may leave out the
+    /// pictures before `to` nothing refers to. Only to a server with `FEATURE_SEEK_EXACT`.
+    SeekExact {
+        gen: u64,
+        to: Us,
+    },
     Close,
     /// Bytes of server frames taken off the socket since the manifest, in all.
     Ack {
@@ -163,6 +188,8 @@ pub enum ServerMsg {
     Manifest {
         info: MediaInfo,
         keyframes: Vec<Us>,
+        /// `FEATURE_*` bits: what the server takes beyond the first version of the protocol.
+        features: u32,
     },
     SeekOk {
         gen: u64,
@@ -621,6 +648,11 @@ pub fn write_client(w: &mut impl Write, msg: &ClientMsg) -> Result<usize> {
             e.i64(to.0);
             TAG_SCRUB
         }
+        ClientMsg::SeekExact { gen, to } => {
+            e.u64(*gen);
+            e.i64(to.0);
+            TAG_SEEK_EXACT
+        }
         ClientMsg::Close => TAG_CLOSE,
         ClientMsg::Ack { received } => {
             e.u64(*received);
@@ -655,6 +687,10 @@ pub fn read_client(r: &mut impl Read) -> Result<ClientMsg> {
             gen: d.u64()?,
             to: Us(d.i64()?),
         },
+        TAG_SEEK_EXACT => ClientMsg::SeekExact {
+            gen: d.u64()?,
+            to: Us(d.i64()?),
+        },
         TAG_CLOSE => ClientMsg::Close,
         TAG_ACK => ClientMsg::Ack { received: d.u64()? },
         x => {
@@ -670,7 +706,11 @@ pub fn read_client(r: &mut impl Read) -> Result<ClientMsg> {
 pub fn write_server(w: &mut impl Write, msg: &ServerMsg) -> Result<usize> {
     let mut e = Enc::new();
     let tag = match msg {
-        ServerMsg::Manifest { info, keyframes } => {
+        ServerMsg::Manifest {
+            info,
+            keyframes,
+            features,
+        } => {
             e.str(info.container);
             e.opt_us(info.duration);
             e.bool(info.seekable);
@@ -694,6 +734,7 @@ pub fn write_server(w: &mut impl Write, msg: &ServerMsg) -> Result<usize> {
             for kf in keyframes {
                 e.i64(kf.0);
             }
+            e.u32(*features);
             TAG_MANIFEST
         }
         ServerMsg::SeekOk { gen, keyframe } => {
@@ -797,6 +838,8 @@ pub fn read_server(r: &mut impl Read) -> Result<(ServerMsg, usize)> {
             for _ in 0..n {
                 keyframes.push(Us(d.i64()?));
             }
+            // Absent from a server that predates it.
+            let features = if d.0.len() >= 4 { d.u32()? } else { 0 };
             ServerMsg::Manifest {
                 info: MediaInfo {
                     container,
@@ -807,6 +850,7 @@ pub fn read_server(r: &mut impl Read) -> Result<(ServerMsg, usize)> {
                     seekable,
                 },
                 keyframes,
+                features,
             }
         }
         TAG_SEEK_OK => ServerMsg::SeekOk {
@@ -1044,6 +1088,10 @@ mod tests {
                 gen: 0,
                 to: Us::MAX,
             },
+            ClientMsg::SeekExact {
+                gen: 44,
+                to: Us::from_ms(98_765),
+            },
             ClientMsg::Close,
             ClientMsg::Ack { received: 0 },
             ClientMsg::Ack { received: u64::MAX },
@@ -1066,6 +1114,7 @@ mod tests {
         let msg = ServerMsg::Manifest {
             info: info.clone(),
             keyframes: keyframes.clone(),
+            features: FEATURE_SEEK_EXACT,
         };
         assert_eq!(round_trip(&msg), msg);
         // An empty file, and a container name the client doesn't know.
@@ -1076,8 +1125,36 @@ mod tests {
         let msg = ServerMsg::Manifest {
             info: bare,
             keyframes: vec![],
+            features: 0,
         };
         assert_eq!(round_trip(&msg), msg);
+    }
+
+    #[test]
+    fn a_manifest_without_features_reads_as_none() {
+        // What a server from before feature bits sends: the manifest without its last u32.
+        let msg = ServerMsg::Manifest {
+            info: sample_info(),
+            keyframes: vec![Us::ZERO, Us::from_secs(2)],
+            features: FEATURE_SEEK_EXACT,
+        };
+        let mut wire = Vec::new();
+        write_server(&mut wire, &msg).unwrap();
+        wire.truncate(wire.len() - 4);
+        let len = (wire.len() - 5) as u32;
+        wire[1..5].copy_from_slice(&len.to_be_bytes());
+        let (back, _) = read_server(&mut Cursor::new(wire)).unwrap();
+        match back {
+            ServerMsg::Manifest {
+                features,
+                keyframes,
+                ..
+            } => {
+                assert_eq!(features, 0);
+                assert_eq!(keyframes.len(), 2);
+            }
+            m => panic!("{m:?}"),
+        }
     }
 
     #[test]

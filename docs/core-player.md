@@ -68,7 +68,8 @@ the Kotlin side reports them, and the JNI entry points. `player/android/build.sh
 - `DeviceCaps` scans the device's decoders and passthrough formats.
 - `CorePlayer` implements Media3's `Player` interface (through `SimpleBasePlayer`), so PlayerActivity,
   PlayerView and SubtitleView drive Core Player as any Media3 player. `CoreTracks` and `CoreCues`
-  translate track lists and subtitles. `scrubTo` and `commitScrub` drive live scrubbing directly.
+  translate track lists and subtitles. `scrubTo` and `commitScrub` drive live scrubbing directly, and
+  `skipBy` a remote's skips (`Player::skip`).
 - `CorePrewarm` keeps one `Prewarm` (`NativePlayer.prewarmStart`): the TV's title page warms what Play
   would start, and `CorePlayer` takes it over (`NativePlayer.openPrepared`) when it opens the same address.
 
@@ -133,6 +134,20 @@ when the drag ends; steps not yet sent are passed over for the newest one.
 mcplay play "core://…/Film.mkv" --prewarm 5                    # Play after 5 s on the title page
 mcplay play "core://…/Film.mkv" --scrub-burst 3:600:900:20 --commit 5:900
 ```
+
+## Skipping and exact seeks
+
+`Player::skip(delta)` is a remote's ±10 s tap. It lands on the keyframe closest to the target inside a
+window around it (`+6…+14 s` for `+10 s`, `−14…−5 s` for `−10 s`, past or before where the film is), which
+needs one picture decoded; with no keyframe there (no index, or a group of pictures longer than the window)
+it seeks exactly to the target. Either way it is served from the queues when they hold it.
+
+An exact seek over `core://` is a `SEEK_EXACT`, to servers that list `FEATURE_SEEK_EXACT` in their manifest
+(older ones get a plain `SEEK`). The server then leaves out the pictures before the target that nothing refers
+to (`codec::RefCheck`, read on the container's own length-prefixed packets); keyframes, reference pictures,
+sound and subtitles all still come, so the picture at the target is the same. That thinned pre-roll is fit to
+decode through but not to play from, so the video queue remembers it (`Queue::thinned_before`) and a later
+seek that would start playing inside it goes to the server again for the whole pictures.
 
 ## Checks
 

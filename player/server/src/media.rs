@@ -233,16 +233,22 @@ impl Media {
             s.next = None;
             s.done = false;
         }
-        let video = self
-            .manifest
-            .info
-            .of_kind(Kind::Video)
-            .map(|t| t.id)
-            .find(|id| self.main_sel.contains(id));
-        match video {
+        match self.video_track() {
             Some(v) => self.main.scrub_frame(to, v),
             None => Ok((to.max(Us::ZERO), None)),
         }
+    }
+
+    /// The film's picture track, when it is selected.
+    pub fn video_track(&self) -> Option<TrackId> {
+        if !self.main_on {
+            return None;
+        }
+        self.manifest
+            .info
+            .of_kind(Kind::Video)
+            .map(|t| t.id)
+            .find(|id| self.main_sel.contains(id))
     }
 
     fn keyframe_at_start(&self) -> Us {

@@ -139,6 +139,28 @@ pub fn to_annexb(data: &mut Vec<u8>, length_size: usize) -> Result<()> {
     Ok(())
 }
 
+/// The NAL units of a length-prefixed access unit as (header offset, end), or None when the
+/// lengths don't cover the packet exactly (it is something else, start codes perhaps).
+pub fn split_length_prefixed(data: &[u8], length_size: usize) -> Option<Vec<(usize, usize)>> {
+    if !(1..=4).contains(&length_size) {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut p = 0usize;
+    while p < data.len() {
+        let head = data.get(p..p.checked_add(length_size)?)?;
+        let n = head.iter().fold(0usize, |n, &b| (n << 8) | b as usize);
+        let s = p + length_size;
+        let e = s.checked_add(n).filter(|&e| e <= data.len())?;
+        if n == 0 {
+            return None;
+        }
+        out.push((s, e));
+        p = e;
+    }
+    (!out.is_empty()).then_some(out)
+}
+
 /// Iterates NAL units of a start-code access unit as (header byte offset, payload).
 pub fn split_annexb(data: &[u8]) -> Vec<(usize, usize)> {
     let mut out = Vec::new();

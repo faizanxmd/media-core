@@ -49,7 +49,9 @@ impl Wire {
         s.read_exact(&mut magic).unwrap();
         assert_eq!(&magic, proto::MAGIC);
         let (info, keyframes) = match proto::read_server(&mut s).unwrap().0 {
-            ServerMsg::Manifest { info, keyframes } => (info, keyframes),
+            ServerMsg::Manifest {
+                info, keyframes, ..
+            } => (info, keyframes),
             m => panic!("expected a manifest, got {m:?}"),
         };
         Wire { s, info, keyframes }

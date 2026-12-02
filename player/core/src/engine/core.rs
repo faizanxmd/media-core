@@ -20,6 +20,8 @@ pub(super) enum Msg {
     Seek(Us, SeekMode),
     /// A preview frame while the app drags through the film.
     Scrub(Us),
+    /// A skip by this much from where the film is.
+    Skip(Us),
     /// The drag ended here: play on from it.
     CommitScrub(Us, SeekMode),
     Audio(TrackId),

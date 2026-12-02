@@ -110,8 +110,8 @@ pub fn event(e: &Event) -> Option<(i32, String)> {
             ),
         ),
         Event::FirstFrame => (4, "{}".into()),
-        // Media3 has no state for it: the app shows buffering from the phase.
-        Event::Network { .. } => return None,
+        // The network is failing under the player (it keeps trying), or came back.
+        Event::Network { trouble } => (6, format!("{{\"trouble\":{trouble}}}")),
         Event::Error { kind, message } => (
             7,
             format!("{{\"kind\":{},\"message\":{}}}", esc(kind), esc(message)),
@@ -171,6 +171,14 @@ pub fn stats(s: &Snapshot) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn network_trouble_reaches_the_app() {
+        let (k, j) = event(&Event::Network { trouble: true }).unwrap();
+        assert_eq!((k, j.as_str()), (6, "{\"trouble\":true}"));
+        let (_, j) = event(&Event::Network { trouble: false }).unwrap();
+        assert_eq!(j, "{\"trouble\":false}");
+    }
 
     #[test]
     fn escapes() {

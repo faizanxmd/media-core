@@ -80,6 +80,13 @@ class CorePlayer(
     private var firstFrame = false
     private var autoAdvanced = false
 
+    /**
+     * The network is failing under the engine (it keeps trying and plays what it has meanwhile): true from the
+     * engine's word until it says the network is back, or the session changes. A seek's ordinary loading never sets it.
+     */
+    var networkTrouble = false
+        private set
+
     /** The engine's live numbers (decoder, drops, buffer, network rate) for the stats panel. */
     fun stats(): JSONObject? {
         val h = session?.handle?.takeIf { it != 0L } ?: return null
@@ -254,6 +261,26 @@ class CorePlayer(
             s == null -> { restingUs = us; openSession() }
             s.handle == 0L -> s.pendingSeekUs = us
             else -> NativePlayer.commitScrub(s.handle, us, exact)
+        }
+        invalidateState()
+    }
+
+    // ---------- skipping ----------
+
+    /**
+     * A remote's skip of [deltaMs] (±) from where the film is: onto a keyframe near the target when the file has one
+     * there (one picture to decode), else exactly to it, from the buffer when it holds it. Not a Media3 seek: no
+     * discontinuity is reported for it.
+     */
+    fun skipBy(deltaMs: Long) {
+        if (deltaMs == 0L) return
+        val d = deltaMs * 1000
+        ended = false
+        val s = session
+        when {
+            s == null -> { restingUs = (restingUs + d).coerceAtLeast(0); openSession() }
+            s.handle == 0L -> s.pendingSeekUs = ((s.pendingSeekUs ?: s.startUs) + d).coerceAtLeast(0)
+            else -> NativePlayer.skip(s.handle, d)
         }
         invalidateState()
     }
@@ -481,6 +508,7 @@ class CorePlayer(
             s.native.also { s.native = 0L }
         }
         s.handle = 0L
+        networkTrouble = false
         // Returns once the decoders have let go of the surface (quick: it never waits on the network).
         if (h != 0L) NativePlayer.close(h)
         cues = CueGroup.EMPTY_TIME_ZERO
@@ -561,6 +589,7 @@ class CorePlayer(
                 if (w > 0 && h > 0) videoSize = VideoSize(w, h, j.optDouble("aspect", 1.0).toFloat().takeIf { it > 0f } ?: 1f)
             }
             EV_FIRST_FRAME -> firstFrame = true
+            EV_NETWORK -> networkTrouble = j.optBoolean("trouble")
             EV_ERROR -> s.lastError = j.optString("kind") to j.optString("message")
             EV_TRACKS -> {
                 s.audio = j.idOr("audio")
@@ -634,6 +663,7 @@ class CorePlayer(
         private const val EV_PHASE = 2
         private const val EV_VIDEO_SIZE = 3
         private const val EV_FIRST_FRAME = 4
+        private const val EV_NETWORK = 6
         private const val EV_ERROR = 7
         private const val EV_TRACKS = 8
 
