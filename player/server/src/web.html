@@ -1,0 +1,352 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Media Core Engine</title>
+<style>
+  :root{--bg:#0b0d12;--card:#141821;--line:#232938;--text:#eef2f7;--muted:#8a94a6;--accent:#3b82f6;--ok:#22c55e;--warn:#f59e0b;--err:#ef4444}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--text);font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
+  header{display:flex;align-items:center;justify-content:space-between;padding:14px 22px;border-bottom:1px solid var(--line);background:#0f131b;position:sticky;top:0;z-index:10}
+  .brand{font-weight:700;font-size:16px;letter-spacing:.2px;display:flex;align-items:center;gap:10px}
+  .pill{font-size:11px;padding:2px 8px;border-radius:999px;background:#1d2433;color:var(--muted)}
+  .pill.ok{color:var(--ok);background:#12291c}
+  .pill.err{color:var(--err);background:#2d1519}
+  nav{display:flex;gap:6px}
+  nav button{background:none;border:1px solid transparent;color:var(--muted);padding:7px 14px;border-radius:8px;cursor:pointer;font-weight:600}
+  nav button.active{background:#1b2231;color:var(--text);border-color:var(--line)}
+  main{max-width:980px;margin:24px auto;padding:0 18px 60px}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:18px;margin-bottom:16px}
+  h2{margin:0 0 12px;font-size:15px}
+  .row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+  input,select{background:#0d1017;border:1px solid var(--line);color:var(--text);padding:9px 12px;border-radius:8px;font:inherit}
+  input.grow{flex:1;min-width:220px}
+  button.btn{background:var(--accent);color:#fff;border:none;padding:9px 16px;border-radius:8px;font-weight:600;cursor:pointer}
+  button.btn.sec{background:#1d2433;color:var(--text);border:1px solid var(--line)}
+  button.btn.danger{background:#2d1519;color:#fca5a5;border:1px solid #4c1d24}
+  button.btn:disabled{opacity:.5;cursor:default}
+  .list{display:flex;flex-direction:column;gap:10px}
+  .item{display:flex;align-items:center;justify-content:space-between;gap:14px;padding:12px 14px;background:#0e121a;border:1px solid var(--line);border-radius:10px}
+  .meta{color:var(--muted);font-size:12px}
+  .bar{height:6px;background:#1d2433;border-radius:999px;overflow:hidden;margin-top:6px;width:100%}
+  .bar>i{display:block;height:100%;background:var(--accent);transition:width .3s}
+  .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(160px,1fr));gap:14px}
+  .tile{background:#0e121a;border:1px solid var(--line);border-radius:10px;overflow:hidden;display:flex;flex-direction:column}
+  .tile img{width:100%;aspect-ratio:2/3;object-fit:cover;background:#161b26}
+  .tile .info{padding:10px;display:flex;flex-direction:column;gap:4px;flex:1}
+  .tile .t{font-weight:600;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .msg{padding:10px 12px;border-radius:8px;margin-bottom:14px;font-size:13px}
+  .msg.err{background:#2d1519;color:#fca5a5;border:1px solid #4c1d24}
+  .msg.ok{background:#12291c;color:#86efac;border:1px solid #1b432b}
+  .hide{display:none!important}
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span>Media Core Engine</span>
+    <span id="sysBadge" class="pill">connecting…</span>
+  </div>
+  <nav id="nav">
+    <button data-tab="downloads" class="active">Downloads</button>
+    <button data-tab="library">Library</button>
+    <button data-tab="devices">Devices</button>
+    <button data-tab="system">System</button>
+  </nav>
+</header>
+<main>
+  <div id="flash" class="msg hide"></div>
+
+  <!-- Auth / Pairing Gate -->
+  <section id="authView" class="card hide">
+    <h2 id="authTitle">Sign in to Media Core Engine</h2>
+    <p class="meta" id="authHelp">Paste a device key (<code>mc_…</code> or server token) or pair this browser.</p>
+    <div class="row" style="margin-top:12px">
+      <input id="tokInput" class="grow" type="password" placeholder="Bearer token (mc_…)">
+      <button class="btn" id="tokSave">Sign in</button>
+      <button class="btn sec" id="pairBtn">Pair this browser</button>
+    </div>
+    <div id="pairBox" class="hide" style="margin-top:14px">
+      <p>Approve this code on an admin device: <strong id="pairCode" style="font-size:20px;letter-spacing:2px"></strong></p>
+    </div>
+  </section>
+
+  <!-- Downloads -->
+  <section id="tab-downloads">
+    <div class="card">
+      <h2>Add Download (aria2c → library → instant core://)</h2>
+      <div class="row" style="margin-bottom:10px">
+        <input id="dlUrl" class="grow" placeholder="Paste HTTP link or magnet URI…">
+      </div>
+      <div class="row">
+        <select id="dlKind">
+          <option value="movie">Movie</option>
+          <option value="show">TV Show</option>
+        </select>
+        <input id="dlTitle" class="grow" placeholder="Title (e.g. Arrival)">
+        <input id="dlYear" type="number" style="width:96px" placeholder="Year">
+        <input id="dlSeason" type="number" style="width:92px" placeholder="Season" class="hide">
+        <input id="dlEp" type="number" style="width:92px" placeholder="Episode" class="hide">
+        <button class="btn" id="dlAdd">Download</button>
+      </div>
+    </div>
+    <div class="card">
+      <div class="row" style="justify-content:space-between;margin-bottom:10px">
+        <h2 style="margin:0">Jobs</h2>
+        <button class="btn sec" id="btnClear">Clear finished</button>
+      </div>
+      <div id="jobsList" class="list"><div class="meta">No downloads yet.</div></div>
+    </div>
+  </section>
+
+  <!-- Library -->
+  <section id="tab-library" class="hide">
+    <div class="card">
+      <div class="row" style="justify-content:space-between;margin-bottom:12px">
+        <h2 style="margin:0">Library</h2>
+        <button class="btn sec" id="btnTmdbSync">Sync TMDB</button>
+      </div>
+      <div id="libGrid" class="grid"></div>
+    </div>
+  </section>
+
+  <!-- Devices -->
+  <section id="tab-devices" class="hide">
+    <div class="card">
+      <h2>Waiting to Pair</h2>
+      <div id="waitList" class="list"><div class="meta">None waiting.</div></div>
+    </div>
+    <div class="card">
+      <h2>Paired Devices</h2>
+      <div id="devList" class="list"></div>
+    </div>
+  </section>
+
+  <!-- System -->
+  <section id="tab-system" class="hide">
+    <div class="card">
+      <h2>Engine Status</h2>
+      <div id="sysInfo" class="list"></div>
+    </div>
+    <div class="card">
+      <h2>Tools (minimal ingest only)</h2>
+      <div id="toolsInfo" class="list"></div>
+    </div>
+  </section>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+let token = localStorage.getItem('mc_token') || '';
+let activeTab = 'downloads';
+
+function flash(text, ok=true) {
+  const f = $('flash');
+  f.textContent = text;
+  f.className = 'msg ' + (ok ? 'ok' : 'err');
+  setTimeout(() => f.classList.add('hide'), 4500);
+}
+
+async function api(path, method='GET', body=null) {
+  const headers = {};
+  if (token) headers['Authorization'] = 'Bearer ' + token;
+  if (method === 'POST') headers['Content-Type'] = 'application/json';
+  const res = await fetch(path, { method, headers, body: body ? JSON.stringify(body) : (method==='POST'?'{}':undefined) });
+  const data = await res.json().catch(() => ({}));
+  if (res.status === 401) { showAuth(true); throw new Error('Sign in required'); }
+  if (!res.ok) throw new Error(data.error || data.message || ('HTTP ' + res.status));
+  return data;
+}
+
+function showAuth(show) {
+  $('authView').classList.toggle('hide', !show);
+  for (const t of ['downloads','library','devices','system']) {
+    $('tab-' + t).classList.toggle('hide', show || t !== activeTab);
+  }
+}
+
+function switchTab(tab) {
+  activeTab = tab;
+  document.querySelectorAll('#nav button').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
+  if ($('authView').classList.contains('hide')) {
+    for (const t of ['downloads','library','devices','system']) {
+      $('tab-' + t).classList.toggle('hide', t !== tab);
+    }
+  }
+  refresh();
+}
+
+document.querySelectorAll('#nav button').forEach(b => b.onclick = () => switchTab(b.dataset.tab));
+$('dlKind').onchange = () => {
+  const show = $('dlKind').value === 'show';
+  $('dlYear').classList.toggle('hide', show);
+  $('dlSeason').classList.toggle('hide', !show);
+  $('dlEp').classList.toggle('hide', !show);
+};
+
+$('tokSave').onclick = async () => {
+  token = $('tokInput').value.trim();
+  localStorage.setItem('mc_token', token);
+  showAuth(false);
+  await refresh();
+};
+
+$('pairBtn').onclick = async () => {
+  try {
+    const r = await api('/api/v1/pair/start', 'POST', { kind: 'web', name: 'Web Manager' });
+    $('pairCode').textContent = r.code;
+    $('pairBox').classList.remove('hide');
+    const poll = setInterval(async () => {
+      try {
+        const p = await api('/api/v1/pair/poll', 'POST', { poll: r.poll });
+        if (p.state === 'approved') { clearInterval(poll); $('pairBox').classList.add('hide'); showAuth(false); flash('Paired!'); refresh(); }
+        else if (p.state !== 'pending') { clearInterval(poll); flash('Pairing ' + p.state, false); }
+      } catch { clearInterval(poll); }
+    }, 2000);
+  } catch (e) { flash(e.message, false); }
+};
+
+$('dlAdd').onclick = async () => {
+  try {
+    const body = {
+      url: $('dlUrl').value.trim(),
+      kind: $('dlKind').value,
+      title: $('dlTitle').value.trim(),
+      year: parseInt($('dlYear').value || '0', 10) || 0,
+      season: parseInt($('dlSeason').value || '0', 10) || 0,
+      episode: parseInt($('dlEp').value || '0', 10) || 0,
+    };
+    await api('/api/jobs', 'POST', body);
+    $('dlUrl').value = '';
+    flash('Download queued');
+    loadJobs();
+  } catch (e) { flash(e.message, false); }
+};
+
+$('btnClear').onclick = async () => {
+  try { await api('/api/clear', 'POST', {}); loadJobs(); } catch (e) { flash(e.message, false); }
+};
+
+$('btnTmdbSync').onclick = async () => {
+  try {
+    const r = await api('/api/tmdb/sync', 'POST', {});
+    flash('TMDB synced ' + (r.updated || 0) + ' entries');
+    loadLibrary();
+  } catch (e) { flash(e.message, false); }
+};
+
+function fmtBytes(b) {
+  if (!b) return '0 B';
+  const u = ['B','KB','MB','GB','TB'];
+  let i = 0; while (b >= 1024 && i < u.length - 1) { b /= 1024; i++; }
+  return b.toFixed(i ? 1 : 0) + ' ' + u[i];
+}
+
+async function loadJobs() {
+  const r = await api('/api/jobs');
+  const jobs = r.jobs || [];
+  if (!jobs.length) { $('jobsList').innerHTML = '<div class="meta">No downloads yet.</div>'; return; }
+  $('jobsList').innerHTML = jobs.slice().reverse().map(j => {
+    const pct = j.total_bytes ? Math.min(100, Math.round(j.done_bytes * 100 / j.total_bytes)) : (j.state === 'done' ? 100 : 0);
+    const active = ['downloading','paused','queued'].includes(j.state);
+    return `<div class="item">
+      <div style="flex:1;min-width:0">
+        <div><strong>${esc(j.title)}</strong> <span class="pill">${esc(j.state)}</span></div>
+        <div class="meta">${fmtBytes(j.done_bytes)} / ${fmtBytes(j.total_bytes)}${j.speed_bps ? ' · ' + fmtBytes(j.speed_bps) + '/s' : ''}${j.error ? ' · ' + esc(j.error) : ''}</div>
+        <div class="bar"><i style="width:${pct}%"></i></div>
+      </div>
+      <div class="row">
+        ${j.state === 'downloading' ? `<button class="btn sec" onclick="jobAct('${j.id}','pause')">Pause</button>` : ''}
+        ${j.state === 'paused' ? `<button class="btn sec" onclick="jobAct('${j.id}','resume')">Resume</button>` : ''}
+        ${active ? `<button class="btn danger" onclick="jobAct('${j.id}','cancel')">Cancel</button>` : ''}
+      </div>
+    </div>`;
+  }).join('');
+}
+
+window.jobAct = async (id, act) => {
+  try { await api(`/api/jobs/${id}/${act}`, 'POST', {}); loadJobs(); } catch (e) { flash(e.message, false); }
+};
+
+async function loadLibrary() {
+  const r = await api('/api/library');
+  const items = [...(r.movies || []), ...(r.shows || [])];
+  if (!items.length) { $('libGrid').innerHTML = '<div class="meta">Library is empty.</div>'; return; }
+  $('libGrid').innerHTML = items.map(it => {
+    const poster = it.meta && it.meta.poster ? `/api/v1/img/w342${it.meta.poster}` : '';
+    const sub = [it.year || '', it.info && it.info.res || '', it.info && it.info.hdr || ''].filter(Boolean).join(' · ');
+    return `<div class="tile">
+      ${poster ? `<img src="${poster}" loading="lazy">` : `<div style="aspect-ratio:2/3;background:#161b26"></div>`}
+      <div class="info">
+        <div class="t" title="${esc(it.title)}">${esc(it.title)}</div>
+        <div class="meta">${esc(sub || it.type)}</div>
+        <button class="btn danger" style="margin-top:auto;padding:5px 8px;font-size:12px" onclick="delItem('${it.id}','${esc(it.title)}')">Delete</button>
+      </div>
+    </div>`;
+  }).join('');
+}
+
+window.delItem = async (id, title) => {
+  if (!confirm('Delete ' + title + ' from disk?')) return;
+  try { await api('/api/library/delete', 'POST', { id }); flash('Deleted ' + title); loadLibrary(); } catch (e) { flash(e.message, false); }
+};
+
+async function loadDevices() {
+  const r = await api('/api/devices');
+  const w = r.waiting || [], d = r.devices || [];
+  $('waitList').innerHTML = w.length ? w.map(p => `<div class="item">
+    <div><strong>${esc(p.name)}</strong> <span class="pill">${esc(p.kind)}</span><div class="meta">Code ${esc(p.code)} · ${esc(p.address)}</div></div>
+    <div class="row">
+      <button class="btn" onclick="pairAct('${esc(p.code)}','approve','player')">Approve</button>
+      <button class="btn sec" onclick="pairAct('${esc(p.code)}','approve','admin')">As Admin</button>
+      <button class="btn danger" onclick="pairAct('${esc(p.code)}','deny','')">Deny</button>
+    </div>
+  </div>`).join('') : '<div class="meta">None waiting.</div>';
+  $('devList').innerHTML = d.map(x => `<div class="item">
+    <div><strong>${esc(x.name)}</strong> <span class="pill">${esc(x.role)}</span> <span class="pill">${esc(x.kind)}</span></div>
+    <button class="btn danger" onclick="revokeDev('${x.id}')">Revoke</button>
+  </div>`).join('');
+}
+
+window.pairAct = async (code, act, role) => {
+  try { await api('/api/pair/' + act, 'POST', act === 'approve' ? { code, role } : { code }); loadDevices(); } catch (e) { flash(e.message, false); }
+};
+window.revokeDev = async (id) => {
+  try { await api(`/api/devices/${id}/revoke`, 'POST', {}); loadDevices(); } catch (e) { flash(e.message, false); }
+};
+
+async function loadSystem() {
+  const [sys, tl] = await Promise.all([api('/api/system'), api('/api/tools')]);
+  $('sysBadge').textContent = `core://:${sys.core_port} · ${sys.items} items`;
+  $('sysBadge').className = 'pill ok';
+  $('sysInfo').innerHTML = `
+    <div class="item"><span>Server</span><strong>${esc(sys.name)} v${esc(sys.version)}</strong></div>
+    <div class="item"><span>core:// port</span><strong>${sys.core_port}</strong></div>
+    <div class="item"><span>Library items</span><strong>${sys.items}</strong></div>
+    <div class="item"><span>aria2c daemon</span><span class="pill ${sys.aria2_ok?'ok':'err'}">${sys.aria2_ok?'connected':'not connected'}</span></div>
+    <div class="item"><span>TMDB</span><span class="pill ${sys.tmdb_ok?'ok':'err'}">${sys.tmdb_ok?'configured':'no key'}</span></div>`;
+  $('toolsInfo').innerHTML = (tl.tools || []).map(t => `<div class="item">
+    <div><strong>${esc(t.id)}</strong><div class="meta">${esc(t.feature)}</div></div>
+    <span class="pill ${t.installed?'ok':'err'}">${t.installed?'installed':'missing'}</span>
+  </div>`).join('');
+}
+
+function esc(s) { return String(s||'').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+
+async function refresh() {
+  try {
+    await loadSystem();
+    showAuth(false);
+    if (activeTab === 'downloads') await loadJobs();
+    if (activeTab === 'library') await loadLibrary();
+    if (activeTab === 'devices') await loadDevices();
+  } catch (e) {
+    if (e.message !== 'Sign in required') { $('sysBadge').textContent = 'offline'; $('sysBadge').className = 'pill err'; }
+  }
+}
+
+refresh();
+setInterval(() => { if (activeTab === 'downloads' && $('authView').classList.contains('hide')) loadJobs().catch(()=>{}); }, 2500);
+</script>
+</body>
+</html>

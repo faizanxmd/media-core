@@ -50,12 +50,13 @@ pub const ROUTES: &[(&str, &str)] = &[
     ("GET", "/api/tools"),
 ];
 
-/// Reachable without a key (still home network only): finding the server, checking it,
-/// pairing a new device, and claiming first-time setup.
+/// Reachable without a key (still home network only): web shell, finding the server,
+/// checking it, pairing a new device, and claiming first-time setup.
 pub fn open_route(path: &str) -> bool {
     matches!(
         path,
-        "/api/v1/hello"
+        "/" | "/index.html"
+            | "/api/v1/hello"
             | "/api/v1/prove"
             | "/api/v1/pair/start"
             | "/api/v1/pair/poll"
@@ -63,6 +64,8 @@ pub fn open_route(path: &str) -> bool {
             | "/api/setup/claim"
     )
 }
+
+const WEB_HTML: &[u8] = include_bytes!("web.html");
 
 const IMG_SIZES: &[&str] = &[
     "w92", "w154", "w185", "w300", "w342", "w500", "w780", "w1280", "original",
@@ -166,6 +169,11 @@ pub fn handle(core: &Handle, local: SocketAddr, req: &Request) -> Response {
         };
     }
     match parts[..] {
+        [""] | ["index.html"] => {
+            only!("GET");
+            Response::new(200, "text/html; charset=utf-8", WEB_HTML.to_vec())
+                .header("Cache-Control", "no-store")
+        }
         ["api", "v1", "hello"] => {
             only!("GET");
             json(200, &hello(core, local))
