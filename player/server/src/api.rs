@@ -195,6 +195,10 @@ pub fn handle(core: &Handle, local: SocketAddr, req: &Request) -> Response {
                 Err((s, m)) => err(s, m),
             }
         }
+        ["api", "v1", "speedtest"] => {
+            only!("GET");
+            speedtest(req)
+        }
         ["api", "v1", "app"] => {
             only!("GET");
             app_file(app, req, "media-core.json", "application/json")
@@ -885,6 +889,35 @@ fn stream(core: &Handle, req: &Request, id: &str) -> Response {
         );
     }
     r
+}
+
+fn speedtest(req: &Request) -> Response {
+    static BLOCK: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    let chunk: &'static [u8] = BLOCK.get_or_init(|| {
+        // 1 MiB incompressible pseudo-random payload so nothing on the path can compress it.
+        let mut out = vec![0u8; 1 << 20];
+        let mut s: u64 = 0x9e37_79b9_7f4a_7c15;
+        for c in out.as_chunks_mut::<8>().0 {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            *c = s.to_le_bytes();
+        }
+        out
+    });
+    let n = req
+        .query("bytes")
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(1 << 20)
+        .clamp(1 << 20, 50 << 20);
+    Response {
+        status: 200,
+        headers: vec![
+            ("Content-Type".into(), "application/octet-stream".into()),
+            ("Cache-Control".into(), "no-store".into()),
+        ],
+        body: crate::http::Body::Repeat { chunk, len: n },
+    }
 }
 
 fn app_file(app: &crate::app::App, req: &Request, name: &str, mime: &str) -> Response {

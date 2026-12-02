@@ -52,6 +52,11 @@ pub enum Body {
         start: u64,
         len: u64,
     },
+    /// `len` bytes streamed by repeating `chunk` (zero per-request allocation, for `/api/v1/speedtest`).
+    Repeat {
+        chunk: &'static [u8],
+        len: u64,
+    },
 }
 
 pub struct Response {
@@ -86,7 +91,7 @@ impl Response {
     fn len(&self) -> u64 {
         match &self.body {
             Body::Bytes(b) => b.len() as u64,
-            Body::File { len, .. } => *len,
+            Body::File { len, .. } | Body::Repeat { len, .. } => *len,
         }
     }
 }
@@ -265,6 +270,14 @@ pub fn write_response(
             let sent = std::io::copy(&mut file.take(len), w)?;
             if sent != len {
                 return Err(std::io::Error::other("file ended early"));
+            }
+        }
+        Body::Repeat { chunk, mut len } => {
+            w.write_all(h.as_bytes())?;
+            while len > 0 {
+                let n = (len as usize).min(chunk.len());
+                w.write_all(&chunk[..n])?;
+                len -= n as u64;
             }
         }
     }
