@@ -88,8 +88,9 @@ object Api {
         token = prefs.getString("token", "") ?: ""
         prefs.getString("name", null)?.let { name = it }
         corePort = prefs.getInt("core_port", 0)
-        // installs from before the server sent its name or its core port: ask once, quietly
-        if (base.isNotEmpty() && (!prefs.contains("name") || !prefs.contains("core_port"))) {
+        // Always quietly refresh /hello on launch so server name and core_port stay current
+        // (e.g. after switching from Go to core-engine without re-pairing).
+        if (base.isNotEmpty()) {
             http.newCall(Request.Builder().url("$base/api/v1/hello").build()).enqueue(object : okhttp3.Callback {
                 override fun onFailure(call: okhttp3.Call, e: IOException) {}
                 override fun onResponse(call: okhttp3.Call, response: okhttp3.Response) {
