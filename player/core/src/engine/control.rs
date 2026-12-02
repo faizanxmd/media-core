@@ -309,7 +309,10 @@ fn prepared(core: &Arc<Core>, pw: Prewarm) -> (Result<Ctl>, Option<Primed>) {
 
 fn open(core: &Arc<Core>, uri: &str) -> Result<Ctl> {
     // A file, `http://` (we demux its bytes) or `core://` (the server sends packets).
-    let (source, demux) = crate::stream::open(uri, core.opts.http.clone())?;
+    let (source, mut demux) = crate::stream::open(uri, core.opts.http.clone())?;
+    for line in select::adapt(demux.as_mut(), core.platform.as_ref(), &core.opts.prefs) {
+        core.log(&line);
+    }
     open_with(core, source, demux)
 }
 

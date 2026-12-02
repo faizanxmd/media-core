@@ -1,0 +1,450 @@
+//! Tracks the server changes as it sends them (`ClientMsg::Transform`): Dolby Vision 7 as 8.1,
+//! and sound the device can't play decoded to PCM by an ffmpeg child. Packets as they arrive,
+//! seeks, track switches, reconnects and prewarm, and that every ffmpeg child is gone after.
+//!
+//! The sound tests need ffmpeg; without it they say so and pass.
+
+#[path = "../../core/tests/common/mod.rs"]
+mod common;
+mod util;
+
+use common::*;
+use coreplayer::codec::dovi::{self, P7ToP81};
+use coreplayer::codec::{audio::encoding, Transform};
+use coreplayer::container::{self, Demuxer};
+use coreplayer::engine::{Options, Phase, Prewarm};
+use coreplayer::io::{self, HttpOptions};
+use coreplayer::media::{Codec, Kind, Packet};
+use coreplayer::sim::SimConfig;
+use coreplayer::stream::CoreStreamDemuxer;
+use coreplayer::{Error, Us};
+use std::time::{Duration, Instant};
+use util::*;
+
+const DV: &str = "Movies/Dolby (2024)/Dolby (2024).mkv";
+
+/// The tests that start ffmpeg count this process's ffmpeg children: one at a time.
+static FFMPEG_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Whether ffmpeg is here; while the guard lives, no other ffmpeg test runs.
+fn ffmpeg() -> Option<std::sync::MutexGuard<'static, ()>> {
+    let ok = core_engine::audio_decode::available();
+    if !ok {
+        eprintln!("no ffmpeg here: skipped");
+        return None;
+    }
+    Some(FFMPEG_TESTS.lock().unwrap_or_else(|p| p.into_inner()))
+}
+
+/// ffmpeg processes this test process started (the server runs inside it), zombies included.
+fn ffmpeg_children() -> Vec<(u32, char)> {
+    let me = std::process::id();
+    let mut out = Vec::new();
+    for e in std::fs::read_dir("/proc").unwrap().flatten() {
+        let Ok(pid) = e.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            continue;
+        };
+        // pid (comm) state ppid ...
+        let Some(close) = stat.rfind(')') else {
+            continue;
+        };
+        let comm = &stat[stat.find('(').unwrap() + 1..close];
+        let rest: Vec<&str> = stat[close + 2..].split(' ').collect();
+        let (state, ppid) = (
+            rest[0].chars().next().unwrap(),
+            rest[1].parse::<u32>().unwrap(),
+        );
+        if ppid == me && comm == "ffmpeg" {
+            out.push((pid, state));
+        }
+    }
+    out
+}
+
+/// Waits until no ffmpeg child is left (killed and reaped), failing after a while.
+fn no_ffmpeg_left(what: &str) {
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        let left = ffmpeg_children();
+        if left.is_empty() {
+            return;
+        }
+        assert!(
+            Instant::now() < until,
+            "{what}: ffmpeg left behind {left:?}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn open(srv: &core_engine::Handle, path: &str) -> CoreStreamDemuxer {
+    CoreStreamDemuxer::open(&srv.url(path), HttpOptions::default()).unwrap()
+}
+
+/// Every packet up to the end.
+fn read_all(d: &mut dyn Demuxer) -> Vec<Packet> {
+    let mut out = Vec::new();
+    loop {
+        match d.read() {
+            Ok(p) => out.push(p),
+            Err(Error::Eof) => return out,
+            Err(e) => panic!("{e}"),
+        }
+    }
+}
+
+/// Reads until `n` packets of `track` came (or the end).
+fn read_track(d: &mut dyn Demuxer, track: u32, n: usize) -> Vec<Packet> {
+    let mut out = Vec::new();
+    while out.len() < n {
+        match d.read() {
+            Ok(p) if p.track == track => out.push(p),
+            Ok(_) => {}
+            Err(Error::Eof) => break,
+            Err(e) => panic!("{e}"),
+        }
+    }
+    out
+}
+
+fn local(file: &str) -> Box<dyn Demuxer> {
+    container::open(io::open(data(file).to_str().unwrap(), HttpOptions::default()).unwrap())
+        .unwrap()
+}
+
+/// PCM packets of one track: back to back, whole stereo frames, each as long as its bytes.
+fn assert_continuous(ps: &[Packet], rate: i64, frame: usize) {
+    for p in ps {
+        assert_eq!(p.data.len() % frame, 0);
+        let frames = (p.data.len() / frame) as i64;
+        let dur = p.duration.unwrap().0;
+        assert!(
+            (dur - frames * 1_000_000 / rate).abs() <= 1,
+            "{dur} for {frames}"
+        );
+    }
+    for w in ps.windows(2) {
+        assert_eq!(
+            w[0].pts + w[0].duration.unwrap(),
+            w[1].pts,
+            "a gap in the sound"
+        );
+    }
+}
+
+#[test]
+fn the_manifest_lists_what_the_server_can_change() {
+    let lib = Library::new();
+    lib.add("dv-p7.mkv", DV);
+    let srv = lib.serve();
+    let d = open(&srv, DV);
+    assert!(d.can_transform(Transform::DoviP81));
+    assert_eq!(
+        d.can_transform(Transform::AudioPcm),
+        core_engine::audio_decode::available()
+    );
+    // A track that can't be changed so is refused here, before anything is asked.
+    let mut d = d;
+    assert!(d.transform(1, Transform::DoviP81).is_err());
+    assert!(d.transform(9, Transform::AudioPcm).is_err());
+}
+
+#[test]
+fn dolby_vision_7_arrives_as_8_1() {
+    let lib = Library::new();
+    lib.add("dv-p7.mkv", DV);
+    let srv = lib.serve();
+    let mut d = open(&srv, DV);
+    d.transform(0, Transform::DoviP81).unwrap();
+    let dv = d
+        .info()
+        .track(0)
+        .unwrap()
+        .video
+        .clone()
+        .unwrap()
+        .dovi
+        .unwrap();
+    assert_eq!((dv.profile, dv.bl_compat_id, dv.el), (8, 1, false));
+    d.select(&[0]);
+    let got = read_all(&mut d);
+    assert_eq!(got.len(), 40);
+
+    // The very bytes the player's own filter makes of the file.
+    let mut file = local("dv-p7.mkv");
+    file.select(&[0]);
+    let mut f = P7ToP81::new(4);
+    let mut want = read_all(file.as_mut());
+    for p in &mut want {
+        f.convert(&mut p.data);
+    }
+    assert_eq!(f.converted, 40);
+    assert_eq!(got.len(), want.len());
+    for (g, w) in got.iter().zip(&want) {
+        assert_eq!((g.pts, &g.data), (w.pts, &w.data));
+        // No enhancement layer left, and every RPU is 8.1 already.
+        let nals = coreplayer::codec::nal::split_length_prefixed(&g.data, 4).unwrap();
+        for (s, e) in nals {
+            assert_ne!(dovi::nal_type(&g.data[s..e]), Some(dovi::NAL_EL));
+            if dovi::nal_type(&g.data[s..e]) == Some(dovi::NAL_RPU) {
+                assert_eq!(dovi::convert_rpu(&g.data[s..e], &mut None).unwrap(), None);
+            }
+        }
+    }
+    let st = srv.stats();
+    assert_eq!(
+        (st.transforms, st.dovi_rpus, st.dovi_el_dropped),
+        (1, 40, 40)
+    );
+}
+
+#[test]
+fn a_profile_8_tv_plays_profile_7_as_8_1_from_the_server_and_from_a_file() {
+    let lib = Library::new();
+    lib.add("dv-p7.mkv", DV);
+    let srv = lib.serve();
+    // A TV whose Dolby Vision decoder takes profile 8 (0x100) only.
+    let tv = || SimConfig {
+        dolby_vision_profiles: vec![0x100],
+        ..SimConfig::default()
+    };
+    let video_codec = |r: &Run| {
+        let o = r.opened();
+        o.tracks
+            .iter()
+            .find(|t| t.kind == Kind::Video)
+            .unwrap()
+            .codec
+            .clone()
+    };
+    // Over core://: the server converts, the player decodes 8.1 as it comes.
+    let mut r = start_on(&srv.url(DV), Options::default(), tv());
+    r.wait(5.0, "playing", |r| r.phase() == Some(Phase::Ready));
+    assert_eq!(video_codec(&r), "Dolby Vision 8.1");
+    r.wait(5.0, "pictures", |r| r.shown_from(Us::ZERO) >= 10);
+    assert!(srv.stats().dovi_rpus > 0);
+    assert!(r.errors().is_empty(), "{:?}", r.errors());
+    r.close();
+    // A file: the player converts it itself.
+    let mut r = start_on(
+        data("dv-p7.mkv").to_str().unwrap(),
+        Options::default(),
+        tv(),
+    );
+    r.wait(5.0, "playing", |r| r.phase() == Some(Phase::Ready));
+    assert_eq!(video_codec(&r), "Dolby Vision 8.1 (from 7)");
+    r.wait(5.0, "pictures", |r| r.shown_from(Us::ZERO) >= 10);
+    r.close();
+    // A TV that takes profile 7 gets it unchanged: nothing asked of the server.
+    let before = srv.stats().transforms;
+    let mut r = start(&srv.url(DV), Options::default());
+    r.wait(5.0, "playing", |r| r.phase() == Some(Phase::Ready));
+    assert_eq!(video_codec(&r), "Dolby Vision 7");
+    r.close();
+    assert_eq!(srv.stats().transforms, before);
+}
+
+#[test]
+fn sound_arrives_as_pcm_in_step_with_the_film() {
+    let Some(_one_at_a_time) = ffmpeg() else {
+        return;
+    };
+    let lib = Library::new();
+    lib.add("clip.mkv", FILM);
+    let srv = lib.serve();
+    let mut d = open(&srv, FILM);
+    d.transform(1, Transform::AudioPcm).unwrap();
+    let t = d.info().track(1).unwrap().clone();
+    assert!(matches!(
+        t.codec,
+        Codec::Pcm {
+            bits: 16,
+            big_endian: false,
+            float: false,
+            ..
+        }
+    ));
+    let a = t.audio.unwrap();
+    assert_eq!((a.sample_rate, a.channels, a.bits), (48_000, 2, 16));
+    d.select(&[0, 1]);
+    let all = read_all(&mut d);
+    let pcm: Vec<Packet> = all.iter().filter(|p| p.track == 1).cloned().collect();
+    assert_continuous(&pcm, 48_000, 4);
+
+    // It starts where the compressed sound does, and lasts as long.
+    let mut file = local("clip.mkv");
+    file.select(&[1]);
+    let ac3 = read_all(file.as_mut());
+    assert_eq!(pcm[0].pts, ac3[0].pts);
+    let ac3_end = ac3.last().map(|p| p.pts + Us::from_ms(32)).unwrap();
+    let pcm_end = pcm.last().map(|p| p.pts + p.duration.unwrap()).unwrap();
+    assert!(
+        (pcm_end - ac3_end).0.abs() <= 1_000,
+        "PCM ends at {pcm_end}, the sound at {ac3_end}"
+    );
+    // The pictures are untouched, and it isn't silence.
+    assert_eq!(all.iter().filter(|p| p.track == 0).count(), {
+        let mut v = local("clip.mkv");
+        v.select(&[0]);
+        read_all(v.as_mut()).len()
+    });
+    assert!(pcm.iter().any(|p| p.data.iter().any(|&b| b != 0)));
+    let st = srv.stats();
+    assert_eq!(st.pcm_decoders, 1);
+    assert_eq!(st.pcm_packets as usize, pcm.len());
+    drop(d);
+    no_ffmpeg_left("after the end");
+}
+
+#[test]
+fn seeks_and_track_switches_start_new_decoders_and_reap_the_old() {
+    let Some(_one_at_a_time) = ffmpeg() else {
+        return;
+    };
+    let lib = Library::new();
+    lib.add("dual.mkv", FILM);
+    let srv = lib.serve();
+    let mut d = open(&srv, FILM);
+    d.transform(1, Transform::AudioPcm).unwrap();
+    d.transform(2, Transform::AudioPcm).unwrap();
+    d.select(&[0, 1]);
+    for (i, to) in [5_000, 12_000, 3_000].into_iter().enumerate() {
+        let kf = d.seek(Us::from_ms(to)).unwrap();
+        let pcm = read_track(&mut d, 1, 20);
+        assert_eq!(pcm.len(), 20, "seek {i}");
+        assert_continuous(&pcm, 48_000, 4);
+        // From the first sound packet after the keyframe on, not from the start.
+        assert!(
+            pcm[0].pts >= kf - Us::from_ms(100),
+            "{} before {kf}",
+            pcm[0].pts
+        );
+        assert!(
+            pcm[0].pts <= kf + Us::from_ms(100),
+            "{} after {kf}",
+            pcm[0].pts
+        );
+        // One child at a time: the one before the seek is gone (and reaped).
+        let kids = ffmpeg_children();
+        assert!(kids.len() <= 1, "{kids:?}");
+        assert!(kids.iter().all(|&(_, s)| s != 'Z'), "zombie: {kids:?}");
+    }
+    // Switching to the other sound track: its own decoder, the old one stops.
+    d.select(&[0, 2]);
+    d.seek(Us::from_ms(8_000)).unwrap();
+    let pcm = read_track(&mut d, 2, 20);
+    assert_eq!(pcm.len(), 20);
+    assert_continuous(&pcm, 48_000, 4);
+    assert!(ffmpeg_children().len() <= 1);
+    assert_eq!(srv.stats().pcm_decoders, 4);
+    // Leaving mid-stream: the server lets go of everything.
+    drop(d);
+    no_ffmpeg_left("after the player left");
+    let until = Instant::now() + Duration::from_secs(5);
+    while srv.open_connections() > 0 {
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// A TV that can neither decode nor pass on the file's DD.
+fn no_dolby() -> SimConfig {
+    SimConfig {
+        unsupported: vec!["audio/ac3"],
+        passthrough: Vec::new(),
+        ..SimConfig::default()
+    }
+}
+
+#[test]
+fn a_tv_without_the_sounds_decoder_plays_it_as_pcm() {
+    let Some(_one_at_a_time) = ffmpeg() else {
+        return;
+    };
+    let lib = Library::new();
+    lib.add("dual.mkv", FILM);
+    let srv = lib.serve();
+    let mut r = start_on(&srv.url(FILM), Options::default(), no_dolby());
+    r.wait(5.0, "playing", |r| r.phase() == Some(Phase::Ready));
+    let o = r.opened();
+    let dd = o.tracks.iter().find(|t| t.id == 1).unwrap();
+    assert!(dd.playable, "{dd:?}");
+    assert_eq!(dd.codec, "PCM stereo");
+    // AAC plays as it is: only the track that needed it was changed.
+    let aac = o.tracks.iter().find(|t| t.id == 2).unwrap();
+    assert_eq!(aac.codec, "AAC stereo");
+    assert_eq!(srv.stats().transforms, 1);
+    r.wait(5.0, "sound heard", |r| r.last_heard() > Us::from_secs(1));
+    assert!(r.world.lock().unwrap().outputs.contains(&encoding::PCM_16));
+    // Seek, switch to AAC and back: the sound comes each time.
+    r.p()
+        .seek(Us::from_secs(10), coreplayer::engine::SeekMode::Exact);
+    r.wait(5.0, "heard after the seek", |r| {
+        r.last_heard() > Us::from_secs(11)
+    });
+    r.p().select_audio(2);
+    r.wait(5.0, "AAC heard", |r| r.last_heard() > Us::from_secs(12));
+    r.p().select_audio(1);
+    r.wait(5.0, "DD as PCM heard again", |r| {
+        r.last_heard() > Us::from_secs(13)
+    });
+    assert!(r.errors().is_empty(), "{:?}", r.errors());
+    r.close();
+    drop(srv);
+    no_ffmpeg_left("after playing");
+}
+
+#[test]
+fn a_reconnect_asks_for_the_changes_again() {
+    let Some(_one_at_a_time) = ffmpeg() else {
+        return;
+    };
+    let lib = Library::new();
+    lib.add("clip.mkv", FILM);
+    let srv = lib.serve();
+    // The first connection is cut a little way in.
+    let px = proxy(srv.addr(), |n| Leg {
+        cut: (n == 0).then_some(400_000),
+        ..Leg::default()
+    });
+    let mut r = start_on(&px.url(&srv, FILM), Options::default(), no_dolby());
+    r.wait(10.0, "sound well past the cut", |r| {
+        r.last_heard() > Us::from_secs(8)
+    });
+    assert!(px.connections.load(std::sync::atomic::Ordering::SeqCst) >= 2);
+    let st = srv.stats();
+    // Asked on both connections, and decoded on both.
+    assert!(st.transforms >= 2, "{st:?}");
+    assert!(st.pcm_decoders >= 2, "{st:?}");
+    assert!(r.errors().is_empty(), "{:?}", r.errors());
+    r.close();
+    no_ffmpeg_left("after the reconnect");
+}
+
+#[test]
+fn a_prewarmed_session_keeps_its_changes() {
+    let Some(_one_at_a_time) = ffmpeg() else {
+        return;
+    };
+    let lib = Library::new();
+    lib.add("clip.mkv", FILM);
+    let srv = lib.serve();
+    let dev = std::sync::Arc::new(coreplayer::sim::SimPlatform::new(no_dolby()));
+    let pw = Prewarm::start(&srv.url(FILM), dev.clone(), Options::default());
+    pw.wait(Duration::from_secs(5));
+    let mut r = start_prepared(pw, dev, Options::default());
+    r.wait(5.0, "playing", |r| r.phase() == Some(Phase::Ready));
+    assert_eq!(
+        r.opened().tracks.iter().find(|t| t.id == 1).unwrap().codec,
+        "PCM stereo"
+    );
+    r.wait(5.0, "sound heard", |r| r.last_heard() > Us::from_secs(1));
+    // One connection, one request to change the track.
+    assert_eq!(srv.stats().transforms, 1);
+    assert!(r.errors().is_empty(), "{:?}", r.errors());
+    r.close();
+    no_ffmpeg_left("after the prewarmed session");
+}

@@ -6,6 +6,7 @@ use crate::caps::Caps;
 use crate::decoders;
 use crate::mediacodec::Codec;
 use crate::ndk::{self, ANativeWindow};
+use coreplayer::codec::audio::RawPcm;
 use coreplayer::codec::DecoderConfig;
 use coreplayer::platform::{AudioDecoder, AudioFormat, AudioOutput, Platform, VideoDecoder};
 use coreplayer::Result;
@@ -37,9 +38,15 @@ impl Drop for Window {
     }
 }
 
+/// 16-bit PCM needs no decoder: it goes straight to the output (`RawPcm`), so it plays on
+/// every device and takes no MediaCodec instance. Sound a `core://` server decoded comes so.
+fn plain_pcm(cfg: &DecoderConfig) -> bool {
+    cfg.mime == "audio/raw" && cfg.audio.is_some()
+}
+
 impl Platform for Device {
     fn supports(&self, cfg: &DecoderConfig) -> bool {
-        self.caps.candidates(cfg).next().is_some()
+        plain_pcm(cfg) || self.caps.candidates(cfg).next().is_some()
     }
 
     fn video_decoder(&self, cfg: &DecoderConfig) -> Option<Box<dyn VideoDecoder>> {
@@ -62,6 +69,10 @@ impl Platform for Device {
     }
 
     fn audio_decoder(&self, cfg: &DecoderConfig) -> Option<Box<dyn AudioDecoder>> {
+        if plain_pcm(cfg) {
+            ndk::log(ndk::LOG_INFO, &format!("audio: core.pcm for {}", cfg.label));
+            return Some(Box::new(RawPcm::new(cfg)));
+        }
         for d in self.caps.candidates(cfg) {
             match Codec::open(&d.name, cfg, std::ptr::null_mut())
                 .map(|c| decoders::Audio::new(c, cfg))
@@ -101,5 +112,71 @@ impl Platform for Device {
     }
     fn log(&self, line: &str) {
         crate::ndk::log(crate::ndk::LOG_INFO, line);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use coreplayer::codec::{self, Transform};
+    use coreplayer::media::{AudioParams, Codec, Kind, Track};
+    use coreplayer::platform::AudioDecoder;
+    use coreplayer::Us;
+
+    fn truehd() -> Track {
+        Track {
+            id: 1,
+            kind: Kind::Audio,
+            codec: Codec::TrueHd,
+            codec_id: "A_TRUEHD".into(),
+            private: std::sync::Arc::from(Vec::new()),
+            language: "en".into(),
+            name: String::new(),
+            default: true,
+            forced: false,
+            hearing_impaired: false,
+            commentary: false,
+            video: None,
+            audio: Some(AudioParams {
+                sample_rate: 96_000,
+                channels: 8,
+                bits: 24,
+            }),
+        }
+    }
+
+    #[test]
+    fn server_decoded_sound_needs_no_mediacodec() {
+        let mut t = truehd();
+        Transform::AudioPcm.apply_to(&mut t);
+        let cfg = codec::options(&t).unwrap().remove(0);
+        assert!(plain_pcm(&cfg));
+        // 7.1 at 48 kHz, 16-bit: frames of 16 bytes, passed through with their times.
+        let mut d = RawPcm::new(&cfg);
+        let f = d.format().unwrap();
+        assert_eq!((f.encoding, f.sample_rate, f.channels), (2, 48_000, 8));
+        assert!(d.queue(&[1u8; 16 * 10 + 3], Us::from_ms(40)).unwrap());
+        let pcm = d.dequeue(std::time::Duration::ZERO).unwrap().unwrap();
+        assert_eq!((pcm.pts, pcm.data.len()), (Us::from_ms(40), 160));
+        assert!(d.dequeue(std::time::Duration::ZERO).unwrap().is_none());
+        // The source track itself would need a TrueHD decoder.
+        let cfg = codec::options(&truehd()).unwrap().remove(0);
+        assert!(!plain_pcm(&cfg));
+    }
+
+    #[test]
+    fn pcm_slots_fill_and_flush() {
+        let mut t = truehd();
+        Transform::AudioPcm.apply_to(&mut t);
+        let cfg = codec::options(&t).unwrap().remove(0);
+        let mut d = RawPcm::new(&cfg);
+        let mut taken = 0;
+        while d.queue(&[0u8; 32], Us::ZERO).unwrap() {
+            taken += 1;
+            assert!(taken < 100);
+        }
+        assert!(taken > 0);
+        d.flush().unwrap();
+        assert!(d.queue(&[0u8; 32], Us::ZERO).unwrap());
     }
 }

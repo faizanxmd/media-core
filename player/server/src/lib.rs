@@ -13,6 +13,9 @@
 //! Films stay warm in a small cache (`media::Cache`): a parsed film is forked for each new
 //! connection, so opening one again reads nothing from disk, and `Handle::warm` parses a film
 //! ahead of the player asking for it.
+//! A player may ask for a track changed as it is sent (`ClientMsg::Transform`): Dolby
+//! Vision 7 as 8.1 (`coreplayer::codec::dovi`, done here packet by packet), or sound it
+//! can't play decoded to PCM by an `ffmpeg` child (`audio_decode`).
 //! Sound tracks in files beside a film (`Film.mc.en.stereo.m4a`) are offered as more tracks
 //! of the film and merged into its stream in time order.
 
@@ -26,6 +29,7 @@
 pub mod api;
 pub mod app;
 pub mod aria2;
+pub mod audio_decode;
 pub mod auth;
 pub mod catalog;
 pub mod discover;
@@ -44,9 +48,11 @@ pub mod watch;
 pub use app::App;
 pub use auth::same_secret;
 
+use audio_decode::{PcmDecoder, Wake};
 use auth::{home_addr, Auth};
-use coreplayer::codec::RefCheck;
-use coreplayer::media::{Packet, TrackId};
+use coreplayer::codec::dovi::P7ToP81;
+use coreplayer::codec::{nal, RefCheck, Transform};
+use coreplayer::media::{Packet, Track, TrackId};
 use coreplayer::stream::proto::{self, ClientMsg, ErrCode, ServerMsg};
 use coreplayer::{Error, Result, Us};
 use media::{Cache, Media, Warmth};
@@ -141,6 +147,14 @@ pub struct Stats {
     pub window_waits: u64,
     /// The most any connection has had written and not acknowledged.
     pub max_in_flight: u64,
+    /// Tracks changed for a player (`ClientMsg::Transform`).
+    pub transforms: u64,
+    /// Dolby Vision RPUs rewritten as 8.1, and enhancement layer units left out.
+    pub dovi_rpus: u64,
+    pub dovi_el_dropped: u64,
+    /// Sound decoders started (one per track and seek), and PCM packets sent.
+    pub pcm_decoders: u64,
+    pub pcm_packets: u64,
 }
 
 struct Shared {
@@ -414,6 +428,16 @@ impl Shared {
     }
 }
 
+/// What this server takes beyond the first protocol version: exact seeks and Dolby Vision
+/// 8.1 always, decoding sound when ffmpeg is there.
+pub fn features() -> u32 {
+    let mut f = proto::FEATURE_SEEK_EXACT | proto::FEATURE_DV_P81;
+    if audio_decode::available() {
+        f |= proto::FEATURE_AUDIO_PCM;
+    }
+    f
+}
+
 /// Saves watch progress now and then, while the server is there.
 fn saver(shared: Weak<Shared>) {
     let _ = std::thread::Builder::new()
@@ -508,12 +532,20 @@ struct Requests {
     select: Option<Vec<TrackId>>,
     /// The player's latest ACK, and when it came in.
     ack: Option<(u64, Instant)>,
+    /// Tracks to change from now on, in the order asked.
+    transforms: Vec<(TrackId, Transform)>,
+    /// A sound decoder has PCM ready.
+    pcm_ready: bool,
     closed: bool,
 }
 
 impl Requests {
     fn asked(&self) -> bool {
-        self.seek.is_some() || self.select.is_some() || self.closed
+        self.seek.is_some()
+            || self.select.is_some()
+            || !self.transforms.is_empty()
+            || self.pcm_ready
+            || self.closed
     }
 }
 
@@ -605,7 +637,7 @@ fn serve(shared: &Arc<Shared>, conn_id: u64, sock: &TcpStream) -> Result<()> {
         &ServerMsg::Manifest {
             info: manifest.info.clone(),
             keyframes: manifest.keyframes.clone(),
-            features: proto::FEATURE_SEEK_EXACT,
+            features: features(),
         },
     )?;
     w.flush()?;
@@ -624,6 +656,7 @@ fn serve(shared: &Arc<Shared>, conn_id: u64, sock: &TcpStream) -> Result<()> {
             .map_err(Error::Io)?
     };
     let res = send(shared, &mut w, &mut media, &inbox);
+    // Any sound decoders went with `send`: their children are reaped by now.
     // The request reader ends with the socket.
     let _ = sock.shutdown(Shutdown::Both);
     let _ = reader.join();
@@ -643,6 +676,7 @@ fn requests(mut r: BufReader<TcpStream>, inbox: &Inbox) {
             Ok(ClientMsg::Scrub { gen, to }) => q.seek = Some((gen, to, Ask::Scrub)),
             Ok(ClientMsg::SeekExact { gen, to }) => q.seek = Some((gen, to, Ask::Exact)),
             Ok(ClientMsg::Select { tracks }) => q.select = Some(tracks),
+            Ok(ClientMsg::Transform { track, kind }) => q.transforms.push((track, kind)),
             Ok(ClientMsg::Ack { received }) => {
                 let newer = q.ack.is_none_or(|(r, _)| received > r);
                 if newer {
@@ -665,9 +699,18 @@ fn send(
     shared: &Shared,
     w: &mut BufWriter<TcpStream>,
     media: &mut Media,
-    inbox: &Inbox,
+    inbox: &Arc<Inbox>,
 ) -> Result<()> {
     let mut gen = 0u64;
+    let mut changes = Changes::new({
+        let inbox = Arc::downgrade(inbox);
+        Arc::new(move || {
+            if let Some(inbox) = inbox.upgrade() {
+                inbox.lock().pcm_ready = true;
+                inbox.cv.notify_all();
+            }
+        })
+    });
     let mut streaming = false;
     // After an exact seek: the pictures still to leave out.
     let mut thin: Option<Thin> = None;
@@ -683,6 +726,11 @@ fn send(
         s.scrubs += local.scrubs;
         s.thinned += local.thinned;
         s.thinned_bytes += local.thinned_bytes;
+        s.transforms += local.transforms;
+        s.dovi_rpus += local.dovi_rpus;
+        s.dovi_el_dropped += local.dovi_el_dropped;
+        s.pcm_decoders += local.pcm_decoders;
+        s.pcm_packets += local.pcm_packets;
         s.max_in_flight = s.max_in_flight.max(local.max_in_flight);
         for (t, (p, b)) in local.by_track.drain() {
             let e = s.by_track.entry(t).or_default();
@@ -696,10 +744,15 @@ fn send(
         local.scrubs = 0;
         local.thinned = 0;
         local.thinned_bytes = 0;
+        local.transforms = 0;
+        local.dovi_rpus = 0;
+        local.dovi_el_dropped = 0;
+        local.pcm_decoders = 0;
+        local.pcm_packets = 0;
     };
     let res = (|| -> Result<()> {
         loop {
-            let (seek, select) = {
+            let (seek, select, transforms, pcm_ready) = {
                 let mut q = inbox.lock();
                 if let Some((n, at)) = q.ack.take() {
                     flow.ack(n, at);
@@ -727,13 +780,35 @@ fn send(
                     w.flush()?;
                     return Ok(());
                 }
-                (q.seek.take(), q.select.take())
+                let pcm_ready = std::mem::take(&mut q.pcm_ready);
+                (
+                    q.seek.take(),
+                    q.select.take(),
+                    std::mem::take(&mut q.transforms),
+                    pcm_ready,
+                )
             };
+            for (track, kind) in transforms {
+                match changes.add(media, track, kind) {
+                    Ok(()) => local.transforms += 1,
+                    Err(e) => error(w, gen, &e, &mut local, &mut flow)?,
+                }
+            }
             if let Some(tracks) = select {
                 media.select(&tracks);
+                changes.keep_only(&tracks);
             }
             if seek.is_some() {
                 thin = None;
+                // What the decoders still hold belongs before the seek.
+                changes.restart();
+            }
+            if pcm_ready && streaming && seek.is_none() {
+                // Sound decoded since: it goes now, whatever the window says (it is what
+                // was read within it, coming out a little later).
+                for p in changes.ready(&mut local) {
+                    put(w, gen, &p, &mut flow, &mut local)?;
+                }
             }
             if let Some((g, to, Ask::Scrub)) = seek {
                 gen = g;
@@ -746,7 +821,8 @@ fn send(
                         let msg = ServerMsg::SeekOk { gen, keyframe: kf };
                         let mut n = proto::write_server(w, &msg)? as u64;
                         match frame {
-                            Some(p) => {
+                            Some(mut p) => {
+                                changes.video(&mut p, &mut local);
                                 let m = proto::write_packet(w, gen, &p)? as u64;
                                 local.packets_out += 1;
                                 let e = local.by_track.entry(p.track).or_default();
@@ -808,19 +884,18 @@ fn send(
                             continue;
                         }
                     }
-                    let n = proto::write_packet(w, gen, &p)? as u64;
-                    flow.sent_bytes(n, Instant::now());
-                    local.max_in_flight = local.max_in_flight.max(flow.in_flight());
-                    local.bytes_out += n;
-                    local.packets_out += 1;
-                    let e = local.by_track.entry(p.track).or_default();
-                    e.0 += 1;
-                    e.1 += n;
+                    for p in changes.pass(p, &mut local) {
+                        put(w, gen, &p, &mut flow, &mut local)?;
+                    }
                     if local.packets_out >= 256 {
                         flush_stats(&mut local);
                     }
                 }
                 Err(Error::Eof) => {
+                    // The decoders' last sound first.
+                    for p in changes.finish(&mut local) {
+                        put(w, gen, &p, &mut flow, &mut local)?;
+                    }
                     let n = proto::write_server(w, &ServerMsg::Eof { gen })? as u64;
                     flow.sent_bytes(n, Instant::now());
                     local.bytes_out += n;
@@ -835,6 +910,150 @@ fn send(
     })();
     flush_stats(&mut local);
     res
+}
+
+/// Writes one packet and counts it.
+fn put(
+    w: &mut BufWriter<TcpStream>,
+    gen: u64,
+    p: &Packet,
+    flow: &mut flow::Flow,
+    local: &mut Stats,
+) -> Result<()> {
+    let n = proto::write_packet(w, gen, p)? as u64;
+    flow.sent_bytes(n, Instant::now());
+    local.max_in_flight = local.max_in_flight.max(flow.in_flight());
+    local.bytes_out += n;
+    local.packets_out += 1;
+    let e = local.by_track.entry(p.track).or_default();
+    e.0 += 1;
+    e.1 += n;
+    Ok(())
+}
+
+/// The tracks one connection sends changed, and what changes them.
+struct Changes {
+    /// Video tracks sent as Dolby Vision 8.1, each with its converter.
+    dovi: HashMap<TrackId, P7ToP81>,
+    /// Sound tracks sent as PCM; their decoders, made at the first packet after each seek.
+    pcm: HashMap<TrackId, Track>,
+    decoders: HashMap<TrackId, PcmDecoder>,
+    /// Decoders that failed since the last seek: that sound is left out until the next.
+    broken: HashSet<TrackId>,
+    wake: Wake,
+}
+
+/// How long the end of a film waits for a decoder's last sound.
+const PCM_DRAIN: Duration = Duration::from_secs(5);
+
+impl Changes {
+    fn new(wake: Wake) -> Changes {
+        Changes {
+            dovi: HashMap::new(),
+            pcm: HashMap::new(),
+            decoders: HashMap::new(),
+            broken: HashSet::new(),
+            wake,
+        }
+    }
+
+    fn add(&mut self, media: &Media, track: TrackId, kind: Transform) -> Result<()> {
+        let t = media
+            .manifest
+            .info
+            .track(track)
+            .filter(|t| kind.applies(t))
+            .ok_or_else(|| Error::unsupported(format!("can't change track {track} so")))?;
+        match kind {
+            Transform::DoviP81 => {
+                // Annex B when the track has no hvcC to say otherwise.
+                let len = nal::parse_hvcc(&t.private).map_or(0, |h| h.length_size);
+                self.dovi.entry(track).or_insert_with(|| P7ToP81::new(len));
+            }
+            Transform::AudioPcm => {
+                if !audio_decode::available() {
+                    return Err(Error::unsupported("no ffmpeg to decode sound with"));
+                }
+                self.pcm.insert(track, t.clone());
+            }
+        }
+        Ok(())
+    }
+
+    /// After a seek: the decoders start again from the next packet.
+    fn restart(&mut self) {
+        self.decoders.clear();
+        self.broken.clear();
+    }
+
+    /// Only these tracks are sent now: other decoders go.
+    fn keep_only(&mut self, tracks: &[TrackId]) {
+        self.decoders.retain(|t, _| tracks.contains(t));
+    }
+
+    fn video(&mut self, p: &mut Packet, local: &mut Stats) {
+        if let Some(f) = self.dovi.get_mut(&p.track) {
+            let (c, e) = (f.converted, f.el_dropped);
+            f.convert(&mut p.data);
+            local.dovi_rpus += f.converted - c;
+            local.dovi_el_dropped += f.el_dropped - e;
+        }
+    }
+
+    /// What goes out for packet `p`: itself, changed or not, or for a decoded track the PCM
+    /// made so far.
+    fn pass(&mut self, mut p: Packet, local: &mut Stats) -> Vec<Packet> {
+        let Some(t) = self.pcm.get(&p.track) else {
+            self.video(&mut p, local);
+            return vec![p];
+        };
+        if self.broken.contains(&p.track) {
+            return Vec::new();
+        }
+        if !self.decoders.contains_key(&p.track) {
+            match PcmDecoder::start(t, p.pts, self.wake.clone()) {
+                Ok(d) => {
+                    local.pcm_decoders += 1;
+                    self.decoders.insert(p.track, d);
+                }
+                Err(_) => {
+                    self.broken.insert(p.track);
+                    return Vec::new();
+                }
+            }
+        }
+        let d = self.decoders.get_mut(&p.track).expect("just made");
+        if d.feed(&p).is_err() {
+            let id = p.track;
+            self.decoders.remove(&id);
+            self.broken.insert(id);
+            return Vec::new();
+        }
+        let out = d.take();
+        local.pcm_packets += out.len() as u64;
+        out
+    }
+
+    /// PCM every decoder has ready.
+    fn ready(&mut self, local: &mut Stats) -> Vec<Packet> {
+        let mut out = Vec::new();
+        for d in self.decoders.values_mut() {
+            out.extend(d.take());
+        }
+        local.pcm_packets += out.len() as u64;
+        out
+    }
+
+    /// The end of the film: the rest of every decoder's sound, then they go.
+    fn finish(&mut self, local: &mut Stats) -> Vec<Packet> {
+        let mut out = Vec::new();
+        for (_, mut d) in self.decoders.drain() {
+            out.extend(d.finish(PCM_DRAIN));
+        }
+        out.sort_by_key(|p| p.pts);
+        local.pcm_packets += out.len() as u64;
+        out
+    }
 }
 
 fn error(

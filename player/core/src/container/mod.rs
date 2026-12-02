@@ -7,6 +7,7 @@
 pub mod mkv;
 pub mod mp4;
 
+use crate::codec::Transform;
 use crate::error::{Error, Result};
 use crate::io::{Reader, Source};
 use crate::media::{MediaInfo, Packet, TrackId};
@@ -35,6 +36,18 @@ pub trait Demuxer: Send {
 
     /// Only packets of these tracks are returned; others are skipped without copying.
     fn select(&mut self, tracks: &[TrackId]);
+
+    /// Whether the source can change tracks as `kind` on its side (a `core://` server that
+    /// lists the feature). A file can't.
+    fn can_transform(&self, _kind: Transform) -> bool {
+        false
+    }
+
+    /// Has the source send `track` changed as `kind` from now on; `info` then describes the
+    /// track as it will arrive. It lasts through seeks, track switches and reconnects.
+    fn transform(&mut self, _track: TrackId, _kind: Transform) -> Result<()> {
+        Err(Error::unsupported("this source can't transform tracks"))
+    }
 
     /// Keyframe times of the main video track, when the file has an index.
     fn keyframes(&self) -> &[Us] {

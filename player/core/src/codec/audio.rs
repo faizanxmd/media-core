@@ -86,6 +86,44 @@ pub fn dts_exss(f: &[u8]) -> bool {
 /// higher rates): the same time, 1/1200 s, across a family.
 pub const TRUEHD_UNIT: Us = Us(833);
 
+/// The Matroska codec id a server decoding `t` to PCM (`Transform::AudioPcm`) hands its
+/// decoder, with the codec private data it goes with. None for sound it can't decode.
+pub fn matroska_codec(t: &Track) -> Option<(&'static str, Vec<u8>)> {
+    let from_mkv = t.codec_id.starts_with("A_");
+    let private = t.private.to_vec();
+    Some(match &t.codec {
+        Codec::TrueHd => ("A_TRUEHD", Vec::new()),
+        Codec::Dts => ("A_DTS", Vec::new()),
+        Codec::Ac3 => ("A_AC3", Vec::new()),
+        Codec::Eac3 => ("A_EAC3", Vec::new()),
+        Codec::Mp3 => ("A_MPEG/L3", Vec::new()),
+        Codec::Aac => {
+            let csd = if private.is_empty() {
+                let a = t.audio.clone().unwrap_or_default();
+                aac_config(
+                    2,
+                    a.sample_rate.max(8000),
+                    a.sample_rate.max(8000),
+                    a.channels.max(1),
+                )
+            } else {
+                private
+            };
+            ("A_AAC", csd)
+        }
+        // Their private data is laid out differently in MP4: only Matroska's is taken.
+        Codec::Flac if from_mkv => ("A_FLAC", private),
+        Codec::Opus if from_mkv => ("A_OPUS", private),
+        Codec::Vorbis if from_mkv => ("A_VORBIS", private),
+        _ => return None,
+    })
+}
+
+/// Whether a server can decode `t` to PCM for the player.
+pub fn server_decodable(t: &Track) -> bool {
+    matroska_codec(t).is_some()
+}
+
 /// Decoder configs for `t` (PCM output).
 pub fn options(t: &Track) -> Result<Vec<DecoderConfig>> {
     let a = t.audio.clone().unwrap_or_default();
@@ -166,6 +204,62 @@ pub fn options(t: &Track) -> Result<Vec<DecoderConfig>> {
         }
         c => return Err(Error::unsupported(format!("audio codec {}", c.label()))),
     })
+}
+
+/// The "decoder" for 16-bit little-endian PCM (`audio/raw`, after any `Pcm16` filter): the
+/// packets already are what the output takes, so they go straight through with their own
+/// times. No hardware decoder is used up, and nothing is lost or delayed.
+pub struct RawPcm {
+    format: crate::platform::AudioFormat,
+    queue: std::collections::VecDeque<crate::platform::Pcm>,
+}
+
+impl RawPcm {
+    /// Packets held before `queue` says "full", as a hardware decoder's input slots do.
+    const SLOTS: usize = 8;
+
+    pub fn new(cfg: &DecoderConfig) -> RawPcm {
+        let a = cfg.audio.clone().unwrap_or_default();
+        RawPcm {
+            format: crate::platform::AudioFormat {
+                encoding: encoding::PCM_16,
+                sample_rate: a.sample_rate.max(1),
+                channels: a.channels.max(1),
+            },
+            queue: std::collections::VecDeque::new(),
+        }
+    }
+}
+
+impl crate::platform::AudioDecoder for RawPcm {
+    fn name(&self) -> String {
+        "core.pcm".into()
+    }
+    fn queue(&mut self, data: &[u8], pts: Us) -> Result<bool> {
+        if self.queue.len() >= Self::SLOTS {
+            return Ok(false);
+        }
+        // Whole frames only: a torn one would swap the channels of everything after it.
+        let fb = self.format.frame_bytes();
+        let whole = data.len() - data.len() % fb.max(1);
+        if whole > 0 {
+            self.queue.push_back(crate::platform::Pcm {
+                pts,
+                data: data[..whole].to_vec(),
+            });
+        }
+        Ok(true)
+    }
+    fn dequeue(&mut self, _wait: std::time::Duration) -> Result<Option<crate::platform::Pcm>> {
+        Ok(self.queue.pop_front())
+    }
+    fn format(&self) -> Option<crate::platform::AudioFormat> {
+        Some(self.format)
+    }
+    fn flush(&mut self) -> Result<()> {
+        self.queue.clear();
+        Ok(())
+    }
 }
 
 fn channels(n: u16) -> String {

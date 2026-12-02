@@ -169,4 +169,82 @@ mod tests {
         let p5 = hevc(3840, 2160, Some(32), "video/dolby-vision");
         assert!(names(&c, &p5).is_empty());
     }
+
+    fn p7_track() -> coreplayer::media::Track {
+        use coreplayer::media::{Codec, Dovi, Kind, Track};
+        // hvcC: Main 10, 4-byte NAL lengths, no parameter set arrays.
+        let mut hvcc = vec![1u8, 2];
+        hvcc.resize(23, 0);
+        hvcc[21] = 3;
+        Track {
+            id: 0,
+            kind: Kind::Video,
+            codec: Codec::Hevc,
+            codec_id: "V_MPEGH/ISO/HEVC".into(),
+            private: std::sync::Arc::from(hvcc),
+            language: String::new(),
+            name: String::new(),
+            default: true,
+            forced: false,
+            hearing_impaired: false,
+            commentary: false,
+            video: Some(VideoParams {
+                width: 3840,
+                height: 2160,
+                dovi: Some(Dovi {
+                    version_major: 1,
+                    version_minor: 0,
+                    profile: 7,
+                    level: 6,
+                    rpu: true,
+                    el: true,
+                    bl: true,
+                    bl_compat_id: 6,
+                }),
+                ..Default::default()
+            }),
+            audio: None,
+        }
+    }
+
+    fn first_fit(c: &Caps, t: &coreplayer::media::Track) -> DecoderConfig {
+        coreplayer::codec::options(t)
+            .unwrap()
+            .into_iter()
+            .find(|o| c.candidates(o).next().is_some())
+            .unwrap()
+    }
+
+    #[test]
+    fn profile_7_plays_as_8_1_on_a_profile_8_tv() {
+        use coreplayer::codec::{FilterKind, Transform};
+        // The TV's DV decoder lists profile 8 only: 7 is converted here as it plays.
+        let c = caps();
+        let cfg = first_fit(&c, &p7_track());
+        assert_eq!(cfg.profile, Some(0x100));
+        assert_eq!(
+            cfg.filters,
+            [
+                FilterKind::DoviP7ToP81 { length_size: 4 },
+                FilterKind::AnnexB { length_size: 4 }
+            ]
+        );
+        assert_eq!(cfg.label, "Dolby Vision 8.1 (from 7)");
+        // Sent as 8.1 by the server: the same decoder, nothing to convert here.
+        let mut t = p7_track();
+        Transform::DoviP81.apply_to(&mut t);
+        let cfg = first_fit(&c, &t);
+        assert_eq!(cfg.profile, Some(0x100));
+        assert_eq!(cfg.filters, [FilterKind::AnnexB { length_size: 4 }]);
+        // A TV that takes profile 7 gets it as it is.
+        let mut lines: Vec<String> =
+            vec!["video|video/dolby-vision|c2.hw.dv7|3840|2160|128:1;256:1".into()];
+        lines.push("video|video/hevc|c2.hw.hevc|3840|2160|2:183".into());
+        let cfg = first_fit(&Caps::parse(&lines), &p7_track());
+        assert_eq!(cfg.profile, Some(0x80));
+        assert_eq!(cfg.filters, [FilterKind::AnnexB { length_size: 4 }]);
+        // No Dolby Vision at all: the HDR10 base layer.
+        let plain = Caps::parse(&["video|video/hevc|c2.hw.hevc|3840|2160|2:183".to_string()]);
+        assert_eq!(first_fit(&plain, &p7_track()).mime, "video/hevc");
+    }
 }

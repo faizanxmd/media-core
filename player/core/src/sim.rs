@@ -25,6 +25,8 @@ pub struct SimConfig {
     /// Time to decode one video frame.
     pub decode: Duration,
     pub dolby_vision: bool,
+    /// The Dolby Vision profiles (MediaCodec constants) the decoder takes; empty: all.
+    pub dolby_vision_profiles: Vec<i32>,
     pub passthrough: Vec<i32>,
     /// How long after `play` the audio hardware first reports a position.
     pub audio_report_delay: Duration,
@@ -97,6 +99,7 @@ impl Default for SimConfig {
             max_video_decoders: 1,
             max_audio_decoders: 1,
             unsupported: Vec::new(),
+            dolby_vision_profiles: Vec::new(),
         }
     }
 }
@@ -173,8 +176,12 @@ impl Drop for Live {
 
 impl Platform for SimPlatform {
     fn supports(&self, cfg: &DecoderConfig) -> bool {
-        (cfg.mime != "video/dolby-vision" || self.cfg.dolby_vision)
-            && !self.cfg.unsupported.contains(&cfg.mime)
+        let dv_ok = self.cfg.dolby_vision
+            && (self.cfg.dolby_vision_profiles.is_empty()
+                || cfg
+                    .profile
+                    .is_some_and(|p| self.cfg.dolby_vision_profiles.contains(&p)));
+        (cfg.mime != "video/dolby-vision" || dv_ok) && !self.cfg.unsupported.contains(&cfg.mime)
     }
     fn video_decoder(&self, cfg: &DecoderConfig) -> Option<Box<dyn VideoDecoder>> {
         let mut w = self.world.lock().unwrap();

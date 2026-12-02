@@ -6,13 +6,106 @@
 //! for, so "can this play?" has one answer, decided in one place.
 //!
 //! Each option carries the packet filters it needs (`Filter`), applied between demuxer and
-//! decoder: start codes for H.264/HEVC, and in future the Dolby Vision profile 7 rewrite.
+//! decoder: start codes for H.264/HEVC, and the Dolby Vision profile 7 to 8.1 rewrite.
+//!
+//! A `core://` server can change a track on its side (`Transform`): Dolby Vision 7 to 8.1,
+//! or sound the device can't play decoded to PCM. The player then sees the track as it will
+//! arrive, and decodes it as such.
 
 pub mod audio;
+pub mod dovi;
 pub mod nal;
 
 use crate::error::{Error, Result};
 use crate::media::{AudioParams, Codec, Dovi, Kind, Packet, Track, VideoParams};
+
+/// A change a `core://` server makes to a track as it sends it (`ClientMsg::Transform`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Transform {
+    /// Dolby Vision profile 7 sent as 8.1: no enhancement layer, RPUs rewritten.
+    DoviP81,
+    /// Sound decoded on the server and sent as 16-bit little-endian PCM (`pcm_params`).
+    AudioPcm,
+}
+
+impl Transform {
+    /// Wire value.
+    pub fn code(self) -> u8 {
+        match self {
+            Transform::DoviP81 => 1,
+            Transform::AudioPcm => 2,
+        }
+    }
+
+    pub fn from_code(c: u8) -> Option<Transform> {
+        match c {
+            1 => Some(Transform::DoviP81),
+            2 => Some(Transform::AudioPcm),
+            _ => None,
+        }
+    }
+
+    /// Whether this can be done to `t`.
+    pub fn applies(self, t: &Track) -> bool {
+        match self {
+            Transform::DoviP81 => {
+                t.codec == Codec::Hevc
+                    && t.video
+                        .as_ref()
+                        .and_then(|v| v.dovi)
+                        .is_some_and(|d| d.profile == 7)
+            }
+            Transform::AudioPcm => t.kind == Kind::Audio && audio::server_decodable(t),
+        }
+    }
+
+    /// `t` as it arrives once transformed.
+    pub fn apply_to(self, t: &mut Track) {
+        match self {
+            Transform::DoviP81 => {
+                if let Some(d) = t.video.as_mut().and_then(|v| v.dovi.as_mut()) {
+                    d.profile = 8;
+                    d.el = false;
+                    d.bl_compat_id = 1;
+                }
+            }
+            Transform::AudioPcm => {
+                let a = pcm_params(&t.audio.clone().unwrap_or_default());
+                t.codec = Codec::Pcm {
+                    bits: 16,
+                    big_endian: false,
+                    float: false,
+                    signed: true,
+                };
+                t.codec_id = "A_PCM/INT/LIT".into();
+                t.private = std::sync::Arc::from(Vec::new());
+                t.audio = Some(a);
+            }
+        }
+    }
+}
+
+/// The PCM a server decodes a sound track to: its own rate up to 48 kHz (48 kHz above, or
+/// when unknown), and mono, stereo, 5.1 or 7.1, the layouts every output takes in the same
+/// channel order (FL FR FC LFE BL BR SL SR).
+pub fn pcm_params(a: &AudioParams) -> AudioParams {
+    let sample_rate = match a.sample_rate {
+        0 => 48_000,
+        r if r > 48_000 => 48_000,
+        r => r,
+    };
+    let channels = match a.channels {
+        0 | 2 => 2,
+        1 => 1,
+        3..=6 => 6,
+        _ => 8,
+    };
+    AudioParams {
+        sample_rate,
+        channels,
+        bits: 16,
+    }
+}
 
 /// Everything needed to configure one decoder.
 #[derive(Clone, Debug)]
@@ -113,6 +206,9 @@ impl RefCheck {
 pub enum FilterKind {
     /// Length-prefixed NAL units to start codes.
     AnnexB { length_size: usize },
+    /// Dolby Vision profile 7 to 8.1 (`dovi`): enhancement layer dropped, RPUs rewritten.
+    /// `length_size` 0: the packets have start codes. Comes before `AnnexB`.
+    DoviP7ToP81 { length_size: usize },
     /// PCM of another shape to 16-bit little-endian, the one shape every raw decoder takes.
     Pcm16 {
         bits: u8,
@@ -132,6 +228,14 @@ struct AnnexB(usize);
 impl Filter for AnnexB {
     fn apply(&mut self, p: &mut Packet) -> Result<()> {
         nal::to_annexb(&mut p.data, self.0)
+    }
+}
+
+struct DoviP81(dovi::P7ToP81);
+impl Filter for DoviP81 {
+    fn apply(&mut self, p: &mut Packet) -> Result<()> {
+        self.0.convert(&mut p.data);
+        Ok(())
     }
 }
 
@@ -181,6 +285,9 @@ pub fn build_filters(kinds: &[FilterKind]) -> Vec<Box<dyn Filter>> {
         .iter()
         .map(|k| match *k {
             FilterKind::AnnexB { length_size } => Box::new(AnnexB(length_size)) as Box<dyn Filter>,
+            FilterKind::DoviP7ToP81 { length_size } => {
+                Box::new(DoviP81(dovi::P7ToP81::new(length_size)))
+            }
             FilterKind::Pcm16 {
                 bits,
                 big_endian,
@@ -269,6 +376,24 @@ fn video(t: &Track) -> Result<Vec<DecoderConfig>> {
                 if let Some(mut c) = dolby_vision(&d, csd.clone(), filters.clone(), &v, max_input) {
                     c.refs = refs;
                     out.push(c);
+                }
+                // Profile 7 on a TV that only takes 8: converted here as it plays.
+                if d.profile == 7 {
+                    let p81 = Dovi {
+                        profile: 8,
+                        el: false,
+                        bl_compat_id: 1,
+                        ..d
+                    };
+                    let mut f = vec![FilterKind::DoviP7ToP81 {
+                        length_size: h.length_size,
+                    }];
+                    f.extend(filters.iter().copied());
+                    if let Some(mut c) = dolby_vision(&p81, csd.clone(), f, &v, max_input) {
+                        c.refs = refs;
+                        c.label = format!("Dolby Vision 8.1 (from {})", d.label());
+                        out.push(c);
+                    }
                 }
             }
             // Profile 5 has no backward-compatible base layer: without DV it would show wrong colours.

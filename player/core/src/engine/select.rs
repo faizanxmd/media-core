@@ -3,7 +3,8 @@
 use super::core::AudioPath;
 use super::TrackInfo;
 use crate::codec::audio::{audio_options, AudioOption};
-use crate::codec::{self, build_filters, Filter};
+use crate::codec::{self, build_filters, Filter, FilterKind, Transform};
+use crate::container::Demuxer;
 use crate::error::{Error, Result};
 use crate::media::{Kind, MediaInfo, Track, TrackId};
 use crate::platform::{AudioFormat, Platform, VideoDecoder};
@@ -88,6 +89,61 @@ pub(super) fn video(info: &MediaInfo, p: &dyn Platform) -> Option<Result<VideoSe
         "no decoder on this device for {}",
         t.codec.label()
     ))))
+}
+
+/// What the source should change on its side before tracks are chosen, so this device can
+/// play them (only a `core://` server can): Dolby Vision 7 as 8.1 where the device's best
+/// way would otherwise be converting here, and sound it can't play as PCM. Tracks it plays as
+/// they are stay untouched. Returns a log line per change asked.
+pub(super) fn adapt(demux: &mut dyn Demuxer, p: &dyn Platform, prefs: &Prefs) -> Vec<String> {
+    let mut asks: Vec<(TrackId, Transform, String)> = Vec::new();
+    let info = demux.info();
+    if let Some(t) = main_video(info) {
+        let best = codec::options(t)
+            .ok()
+            .and_then(|o| o.into_iter().find(|c| p.supports(c)));
+        let local = best.is_some_and(|c| {
+            c.filters
+                .iter()
+                .any(|f| matches!(f, FilterKind::DoviP7ToP81 { .. }))
+        });
+        if local && Transform::DoviP81.applies(t) && demux.can_transform(Transform::DoviP81) {
+            asks.push((
+                t.id,
+                Transform::DoviP81,
+                format!("track {}: Dolby Vision 7 sent as 8.1 by the server", t.id),
+            ));
+        }
+    }
+    if demux.can_transform(Transform::AudioPcm) {
+        for t in info.of_kind(Kind::Audio) {
+            if playable(t, p, prefs) || !Transform::AudioPcm.applies(t) {
+                continue;
+            }
+            let mut pcm = t.clone();
+            Transform::AudioPcm.apply_to(&mut pcm);
+            if playable(&pcm, p, prefs) {
+                let ch = pcm.audio.as_ref().map_or(0, |a| a.channels);
+                asks.push((
+                    t.id,
+                    Transform::AudioPcm,
+                    format!(
+                        "track {}: {} decoded by the server to PCM ({ch} ch)",
+                        t.id,
+                        t.codec.label()
+                    ),
+                ));
+            }
+        }
+    }
+    let mut done = Vec::new();
+    for (id, kind, line) in asks {
+        match demux.transform(id, kind) {
+            Ok(()) => done.push(line),
+            Err(e) => done.push(format!("track {id}: {kind:?} refused: {e}")),
+        }
+    }
+    done
 }
 
 /// The best way to play audio track `t` here, without creating anything.

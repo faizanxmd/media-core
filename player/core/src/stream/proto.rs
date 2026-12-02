@@ -41,6 +41,16 @@
 //!                                  ◀──     SEEK_OK{gen, keyframe}  PACKET{gen, …}…   (pictures before `to` thinned)
 //! ```
 //!
+//! A TRANSFORM asks the server to change one track as it sends it, from its next packet on
+//! and for the rest of the connection (seeks and track switches keep it): Dolby Vision 7 as
+//! 8.1 (`FEATURE_DV_P81`), or sound decoded to 16-bit little-endian PCM
+//! (`FEATURE_AUDIO_PCM`, in the shape `codec::pcm_params` gives). Only to a server that lists
+//! the feature; the player describes the track to itself as `Transform::apply_to` says.
+//!
+//! ```text
+//!  TRANSFORM{track, kind}          ──▶     (nothing back: the track's packets change)
+//! ```
+//!
 //! The MANIFEST ends with a `u32` of feature bits. A client that predates it stops reading
 //! before it, and a server that predates it sends none (no features).
 //!
@@ -65,6 +75,7 @@
 //! The window is the server's to choose (`WINDOW_FLOOR` at least, so the client's ACK step
 //! can always open it again); the client needs to know nothing about it.
 
+use crate::codec::Transform;
 use crate::error::{Error, Result};
 use crate::media::{
     AudioParams, Chapter, Codec, Color, Dovi, HdrStatic, Kind, MediaInfo, Packet, Track, TrackId,
@@ -92,9 +103,22 @@ const TAG_CLOSE: u8 = 0x04;
 const TAG_ACK: u8 = 0x05;
 const TAG_SCRUB: u8 = 0x06;
 const TAG_SEEK_EXACT: u8 = 0x07;
+const TAG_TRANSFORM: u8 = 0x08;
 
 /// The server thins the pictures before an exact seek's target (`ClientMsg::SeekExact`).
 pub const FEATURE_SEEK_EXACT: u32 = 1;
+/// The server sends a Dolby Vision profile 7 track as 8.1 (`Transform::DoviP81`).
+pub const FEATURE_DV_P81: u32 = 2;
+/// The server decodes a sound track to 16-bit PCM (`Transform::AudioPcm`).
+pub const FEATURE_AUDIO_PCM: u32 = 4;
+
+/// The feature bit a server lists when it can make `t`.
+pub fn feature_of(t: Transform) -> u32 {
+    match t {
+        Transform::DoviP81 => FEATURE_DV_P81,
+        Transform::AudioPcm => FEATURE_AUDIO_PCM,
+    }
+}
 
 const TAG_MANIFEST: u8 = 0x81;
 const TAG_SEEK_OK: u8 = 0x82;
@@ -177,6 +201,11 @@ pub enum ClientMsg {
         to: Us,
     },
     Close,
+    /// Send `track` changed as `kind` says, from now on. Only to a server with the feature.
+    Transform {
+        track: TrackId,
+        kind: Transform,
+    },
     /// Bytes of server frames taken off the socket since the manifest, in all.
     Ack {
         received: u64,
@@ -654,6 +683,11 @@ pub fn write_client(w: &mut impl Write, msg: &ClientMsg) -> Result<usize> {
             TAG_SEEK_EXACT
         }
         ClientMsg::Close => TAG_CLOSE,
+        ClientMsg::Transform { track, kind } => {
+            e.u32(*track);
+            e.u8(kind.code());
+            TAG_TRANSFORM
+        }
         ClientMsg::Ack { received } => {
             e.u64(*received);
             TAG_ACK
@@ -692,6 +726,13 @@ pub fn read_client(r: &mut impl Read) -> Result<ClientMsg> {
             to: Us(d.i64()?),
         },
         TAG_CLOSE => ClientMsg::Close,
+        TAG_TRANSFORM => {
+            let track = d.u32()?;
+            let code = d.u8()?;
+            let kind = Transform::from_code(code)
+                .ok_or_else(|| Error::malformed(format!("unknown transform {code}")))?;
+            ClientMsg::Transform { track, kind }
+        }
         TAG_ACK => ClientMsg::Ack { received: d.u64()? },
         x => {
             return Err(Error::malformed(format!(
@@ -1093,6 +1134,14 @@ mod tests {
                 to: Us::from_ms(98_765),
             },
             ClientMsg::Close,
+            ClientMsg::Transform {
+                track: 0,
+                kind: Transform::DoviP81,
+            },
+            ClientMsg::Transform {
+                track: u32::MAX,
+                kind: Transform::AudioPcm,
+            },
             ClientMsg::Ack { received: 0 },
             ClientMsg::Ack { received: u64::MAX },
         ];
@@ -1244,6 +1293,41 @@ mod tests {
         }
         assert!(ErrCode::Io.into_error(String::new()).is_transient());
         assert!(!ErrCode::Refused.into_error(String::new()).is_transient());
+    }
+
+    #[test]
+    fn transforms_have_fixed_wire_values() {
+        // Wire values are public: TRANSFORM is tag 8, then the track and the kind.
+        let mut wire = Vec::new();
+        write_client(
+            &mut wire,
+            &ClientMsg::Transform {
+                track: 7,
+                kind: Transform::AudioPcm,
+            },
+        )
+        .unwrap();
+        assert_eq!(wire, [0x08, 0, 0, 0, 5, 0, 0, 0, 7, 2]);
+        wire[9] = 1;
+        assert_eq!(
+            read_client(&mut Cursor::new(wire.clone())).unwrap(),
+            ClientMsg::Transform {
+                track: 7,
+                kind: Transform::DoviP81
+            }
+        );
+        // A kind this side doesn't know is refused, not guessed at.
+        wire[9] = 9;
+        assert!(matches!(
+            read_client(&mut Cursor::new(wire)),
+            Err(Error::Malformed(_))
+        ));
+        assert_eq!(
+            (FEATURE_SEEK_EXACT, FEATURE_DV_P81, FEATURE_AUDIO_PCM),
+            (1, 2, 4)
+        );
+        assert_eq!(feature_of(Transform::DoviP81), FEATURE_DV_P81);
+        assert_eq!(feature_of(Transform::AudioPcm), FEATURE_AUDIO_PCM);
     }
 
     #[test]

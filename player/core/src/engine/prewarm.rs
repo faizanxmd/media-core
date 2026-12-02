@@ -19,6 +19,7 @@
 use super::control;
 use super::core::lock;
 use super::loader::{Primed, Roles};
+use super::select;
 use super::Options;
 use crate::container::Demuxer;
 use crate::error::{Error, Result};
@@ -248,6 +249,11 @@ fn work(inner: &Inner, uri: &str, p: &dyn Platform, opts: &Options) -> Result<Wa
         return Err(Error::Cancelled);
     }
     inner.set(PrewarmState::Loading);
+    // As `control` does on open: the tracks the server changes are asked for first, and the
+    // session taken over keeps them.
+    for line in select::adapt(demux.as_mut(), p, &opts.prefs) {
+        p.log(&line);
+    }
     let info = control::film_info(demux.as_ref(), opts);
     let (roles, texts) = control::pick_tracks(&info, p, &opts.prefs);
     demux.select(&roles.read(&texts));

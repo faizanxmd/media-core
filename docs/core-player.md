@@ -28,7 +28,8 @@ Each stage is a trait, and each stage knows only the one before it.
 - **PacketFilter** (`core/src/codec`) reshapes packets for a decoder, for example length-prefixed NAL units
   to Annex B.
 - **Decoder options** (`codec::options`, `codec/audio.rs`) list, in order of preference, the ways a track can
-  be decoded. Dolby Vision 8.1 comes first and falls back to HEVC HDR10. Audio is passed through to the TV
+  be decoded. Dolby Vision 8.1 comes first and falls back to HEVC HDR10. Profile 7 (Blu-ray remuxes) plays
+  as itself on a TV that takes it, and otherwise as 8.1, converted packet by packet (`codec::dovi`). Audio is passed through to the TV
   compressed (DD+, DD, DTS, DTS-HD, TrueHD) when the output takes it, and decoded to PCM otherwise. A new
   codec is one more entry here.
 - **Platform** (`core/src/platform.rs`) is the device: which decoders exist, a video decoder, audio decoders,
@@ -148,6 +149,25 @@ to (`codec::RefCheck`, read on the container's own length-prefixed packets); key
 sound and subtitles all still come, so the picture at the target is the same. That thinned pre-roll is fit to
 decode through but not to play from, so the video queue remembers it (`Queue::thinned_before`) and a later
 seek that would start playing inside it goes to the server again for the whole pictures.
+
+## Tracks the server changes
+
+Before tracks are picked, `select::adapt` asks a `core://` server to change the ones this device would
+otherwise struggle with (`ClientMsg::Transform`, for servers listing the feature):
+
+- Dolby Vision 7 on a TV that takes only profile 8 (`FEATURE_DV_P81`): the server sends it as 8.1,
+  enhancement layer left out and RPUs rewritten exactly as `dovi_tool -m 2` does (checked byte for byte
+  against it in `codec::dovi`'s tests). From a file or `http://` the player does the same itself
+  (`FilterKind::DoviP7ToP81`).
+- Sound the TV can neither pass through nor decode, TrueHD or DTS-HD MA say (`FEATURE_AUDIO_PCM`): the
+  server decodes it with an `ffmpeg` child (`server/src/audio_decode.rs`, fed the track as Matroska on its
+  stdin) and sends 16-bit PCM in the shape `codec::pcm_params` gives. The player plays it as it comes
+  (`RawPcm`, no MediaCodec), trimming to a seek's target sample by sample. Tracks that play as they are
+  stay untouched.
+
+The demuxer describes changed tracks as they arrive (`Transform::apply_to`), asks for the changes again on
+every reconnect, and a prewarmed session keeps them. The server starts a decoder at the first packet after
+each seek, and a seek, a switch of track or the end of the connection kills and reaps it.
 
 ## Checks
 

@@ -13,6 +13,7 @@
 //! back to where it was, and that seek opens a new connection first.
 
 use super::proto::{self, ClientMsg, ErrCode, ServerMsg};
+use crate::codec::Transform;
 use crate::container::Demuxer;
 use crate::error::{Error, Result};
 use crate::io::{ByteSource, Halt, HttpOptions, SourceStats};
@@ -239,6 +240,8 @@ pub struct CoreStreamDemuxer {
     scrubbed: bool,
     /// The current connection's server's `proto::FEATURE_*` bits.
     features: u32,
+    /// Tracks the server changes as it sends them; asked for again on every connection.
+    transforms: Vec<(TrackId, Transform)>,
 }
 
 impl CoreStreamDemuxer {
@@ -272,6 +275,7 @@ impl CoreStreamDemuxer {
             opened: false,
             scrubbed: false,
             features: 0,
+            transforms: Vec::new(),
         };
         let since = Instant::now();
         let mut n = 0u32;
@@ -353,6 +357,18 @@ impl CoreStreamDemuxer {
                 let _ = sock.shutdown(Shutdown::Both);
                 return Err(Error::malformed("the file changed on the server"));
             }
+            // A server that came back without what the tracks were changed with would send
+            // them as the player no longer expects them.
+            let lost = self
+                .transforms
+                .iter()
+                .any(|&(_, k)| features & proto::feature_of(k) == 0);
+            if lost {
+                let _ = sock.shutdown(Shutdown::Both);
+                return Err(Error::unsupported(
+                    "the server can no longer convert this film's tracks",
+                ));
+            }
         } else {
             self.info = info;
             self.keyframes = keyframes;
@@ -407,6 +423,10 @@ impl CoreStreamDemuxer {
         )?;
         if let Some(t) = &self.selected {
             proto::write_client(&mut out, &ClientMsg::Select { tracks: t.clone() })?;
+        }
+        // Before any seek, so no packet comes unchanged. (A first connection has none yet.)
+        for &(track, kind) in &self.transforms {
+            proto::write_client(&mut out, &ClientMsg::Transform { track, kind })?;
         }
         let mut w = sock;
         w.write_all(&out)?;
@@ -615,6 +635,40 @@ impl Demuxer for CoreStreamDemuxer {
 
     fn keyframes(&self) -> &[Us] {
         &self.keyframes
+    }
+
+    fn can_transform(&self, kind: Transform) -> bool {
+        self.features & proto::feature_of(kind) != 0
+    }
+
+    fn transform(&mut self, track: TrackId, kind: Transform) -> Result<()> {
+        if !self.can_transform(kind) {
+            return Err(Error::unsupported("the server can't transform tracks"));
+        }
+        if self.transforms.contains(&(track, kind)) {
+            return Ok(());
+        }
+        let i = self
+            .info
+            .tracks
+            .iter()
+            .position(|t| t.id == track && kind.applies(t))
+            .ok_or_else(|| Error::unsupported("no such track to transform"))?;
+        if self.conn.is_some() {
+            self.send(&ClientMsg::Transform { track, kind })?;
+        }
+        kind.apply_to(&mut self.info.tracks[i]);
+        self.transforms.push((track, kind));
+        // Packets already queued came unchanged: the next seek starts afresh. Before one, the
+        // server has sent nothing of the track yet.
+        let mut st = self.src.lock();
+        let before = st.queue.len();
+        st.queue.retain(|p| p.track != track);
+        if st.queue.len() != before {
+            st.queued = st.queue.iter().map(|p| p.data.len()).sum();
+            self.src.cv.notify_all();
+        }
+        Ok(())
     }
 }
 
