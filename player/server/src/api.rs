@@ -19,6 +19,10 @@ use std::net::{IpAddr, SocketAddr, UdpSocket};
 pub const ROUTES: &[(&str, &str)] = &[
     ("GET", "/api/v1/hello"),
     ("GET", "/api/v1/prove"),
+    ("GET", "/api/v1/app"),
+    ("GET", "/api/v1/app.apk"),
+    ("GET", "/api/v1/phone-app"),
+    ("GET", "/api/v1/phone-app.apk"),
     ("POST", "/api/v1/pair/start"),
     ("POST", "/api/v1/pair/poll"),
     ("GET", "/api/setup/state"),
@@ -58,6 +62,10 @@ pub fn open_route(path: &str) -> bool {
         "/" | "/index.html"
             | "/api/v1/hello"
             | "/api/v1/prove"
+            | "/api/v1/app"
+            | "/api/v1/app.apk"
+            | "/api/v1/phone-app"
+            | "/api/v1/phone-app.apk"
             | "/api/v1/pair/start"
             | "/api/v1/pair/poll"
             | "/api/setup/state"
@@ -186,6 +194,32 @@ pub fn handle(core: &Handle, local: SocketAddr, req: &Request) -> Response {
                 Err((404, m)) => json(404, &map(vec![("ok", false.into()), ("error", m.into())])),
                 Err((s, m)) => err(s, m),
             }
+        }
+        ["api", "v1", "app"] => {
+            only!("GET");
+            app_file(app, req, "media-core.json", "application/json")
+        }
+        ["api", "v1", "app.apk"] => {
+            only!("GET");
+            app_file(
+                app,
+                req,
+                "media-core.apk",
+                "application/vnd.android.package-archive",
+            )
+        }
+        ["api", "v1", "phone-app"] => {
+            only!("GET");
+            app_file(app, req, "media-core-phone.json", "application/json")
+        }
+        ["api", "v1", "phone-app.apk"] => {
+            only!("GET");
+            app_file(
+                app,
+                req,
+                "media-core-phone.apk",
+                "application/vnd.android.package-archive",
+            )
         }
         ["api", "v1", "pair", "start"] => {
             only!("POST");
@@ -849,6 +883,18 @@ fn stream(core: &Handle, req: &Request, id: &str) -> Response {
             "Content-Disposition",
             &format!("attachment; filename=\"{n}\""),
         );
+    }
+    r
+}
+
+fn app_file(app: &crate::app::App, req: &Request, name: &str, mime: &str) -> Response {
+    let Some(state) = &app.state else {
+        return not_found();
+    };
+    let p = state.join("app").join(name);
+    let mut r = serve_file(req, &p, mime);
+    if r.status < 300 {
+        r = r.header("Cache-Control", "no-store");
     }
     r
 }
