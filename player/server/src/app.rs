@@ -1,8 +1,10 @@
 //! What the `core://` server and the apps' API share: the library's catalog, watch progress,
 //! who may come in, and the server's name.
 
+use crate::aria2::Aria2;
 use crate::auth::Auth;
 use crate::catalog::{signature, Catalog};
+use crate::ingest::Ingest;
 use crate::pair::Pairing;
 use crate::tmdb::Tmdb;
 use crate::watch::Watch;
@@ -21,10 +23,14 @@ pub struct App {
     pub auth: Auth,
     pub pairing: Pairing,
     pub tmdb: Option<Tmdb>,
+    pub ingest: Ingest,
     pub watch: Watch,
     catalog: RwLock<Arc<Catalog>>,
     /// The library's signature at the last scan, and when it was last looked at.
     looked: Mutex<(u64, Instant)>,
+    /// Serialises library rescans so concurrent refreshes never race on `mediainfo.json`
+    /// or overwrite a newer catalog with an older scan.
+    scan_mu: Mutex<()>,
 }
 
 impl App {
@@ -35,6 +41,7 @@ impl App {
         auth: Auth,
         name: String,
         tmdb: Option<Tmdb>,
+        aria: Option<Aria2>,
     ) -> App {
         let sig = signature(root, state.as_deref());
         let catalog = Catalog::scan(root, state.as_deref());
@@ -43,6 +50,7 @@ impl App {
             None => Watch::memory(),
         };
         let setup_path = state.as_ref().map(|s| s.join("setup.code"));
+        let ingest = Ingest::new(root.to_path_buf(), state.as_deref(), aria);
         App {
             root: root.to_path_buf(),
             state,
@@ -50,10 +58,23 @@ impl App {
             auth,
             pairing: Pairing::new(setup_path),
             tmdb,
+            ingest,
             watch,
             catalog: RwLock::new(Arc::new(catalog)),
             looked: Mutex::new((sig, Instant::now())),
+            scan_mu: Mutex::new(()),
         }
+    }
+
+    /// Polls `aria2` once; if any download finished placing into the library, refreshes
+    /// the catalog and triggers TMDB sync immediately.
+    pub fn poll_ingest(&self) -> bool {
+        if self.ingest.poll_once() {
+            self.refresh(true);
+            self.sync_tmdb();
+            return true;
+        }
+        false
     }
 
     /// Fetches missing TMDB metadata for the current catalog and refreshes it when updated.
@@ -90,6 +111,7 @@ impl App {
 
     /// Scans the library again if anything changed (or `always`).
     pub fn refresh(&self, always: bool) {
+        let _scan = self.scan_mu.lock().unwrap_or_else(|p| p.into_inner());
         let sig = signature(&self.root, self.state.as_deref());
         {
             let mut l = self.looked.lock().unwrap_or_else(|p| p.into_inner());

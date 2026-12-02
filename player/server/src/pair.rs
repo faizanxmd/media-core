@@ -6,7 +6,7 @@
 //! enough to collect the key.
 
 use crate::auth::{hash_token, rand_bytes, rand_hex, same_secret, Auth};
-use crate::catalog::write_private_file;
+use crate::catalog::write_atomic_private;
 use crate::json::{self, Value};
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -351,12 +351,7 @@ pub fn create_setup_code(path: &Path) -> std::io::Result<String> {
     let mut obj = Value::obj();
     obj.push("hash", hash_token(&code));
     obj.push("expires", expires);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension("code.tmp");
-    write_private_file(&tmp, obj.to_json().as_bytes())?;
-    std::fs::rename(&tmp, path)?;
+    write_atomic_private(path, obj.to_json().as_bytes())?;
     Ok(show_code(&code))
 }
 

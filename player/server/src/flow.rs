@@ -153,7 +153,10 @@ impl Flow {
         let rtt = now.saturating_duration_since(m.at);
         self.min_rtt = Some(self.min_rtt.map_or(rtt, |r| r.min(rtt)));
         let span = now.saturating_duration_since(m.acked_at);
-        if span > Duration::ZERO {
+        let idle_cap = self.min_rtt.map_or(Duration::from_millis(500), |r| {
+            r.saturating_mul(8).max(Duration::from_millis(500))
+        });
+        if span > Duration::ZERO && span <= idle_cap {
             self.add_bw((received - m.acked) as f64 / span.as_secs_f64(), now);
         }
         if let (Some(rtt), Some(bw)) = (self.min_rtt, self.max_bw()) {

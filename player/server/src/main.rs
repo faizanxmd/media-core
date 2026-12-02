@@ -28,6 +28,8 @@ const USAGE: &str = "usage: core-engine --root <library> [--state <dir>] [--devi
   --name             the name the apps list
   --token            a key of its own (or CORE_ENGINE_TOKEN)
   --tmdb-key         TMDB API key or v4 token (or TMDB_KEY, or <state>/tmdb.key)
+  --aria2-url        aria2c JSON-RPC endpoint (or ARIA2_URL, e.g. http://127.0.0.1:6800/jsonrpc)
+  --aria2-secret     aria2c RPC secret (or ARIA2_SECRET)
   --setup-code       generate and print a one-time setup code if unclaimed
   --open             this computer may come in without a key";
 
@@ -45,6 +47,8 @@ fn main() {
     let mut name = None;
     let mut token = std::env::var("CORE_ENGINE_TOKEN").ok();
     let mut tmdb_key = std::env::var("TMDB_KEY").ok();
+    let mut aria2_url = std::env::var("ARIA2_URL").ok();
+    let mut aria2_secret = std::env::var("ARIA2_SECRET").ok();
     let mut setup_code = false;
     let mut open = false;
     let mut args = std::env::args().skip(1);
@@ -62,6 +66,8 @@ fn main() {
             "--name" => name = Some(value()),
             "--token" => token = Some(value()),
             "--tmdb-key" => tmdb_key = Some(value()),
+            "--aria2-url" => aria2_url = Some(value()),
+            "--aria2-secret" => aria2_secret = Some(value()),
             "--setup-code" => setup_code = true,
             "--open" => open = true,
             "-h" | "--help" => {
@@ -80,6 +86,8 @@ fn main() {
     let mut cfg = Config::new(root);
     cfg.token = token;
     cfg.tmdb_key = tmdb_key;
+    cfg.aria2_url = aria2_url;
+    cfg.aria2_secret = aria2_secret;
     cfg.state = cfg_state;
     cfg.devices = devices;
     cfg.open = open;
@@ -109,6 +117,15 @@ fn main() {
                 if n > 0 {
                     eprintln!("core-engine: tmdb synced {n} entries");
                 }
+            });
+    }
+    if core.app().ingest.has_aria2() {
+        let bg = core.clone();
+        let _ = std::thread::Builder::new()
+            .name("core-engine-ingest".into())
+            .spawn(move || loop {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                bg.app().poll_ingest();
             });
     }
     eprintln!(

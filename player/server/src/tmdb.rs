@@ -5,13 +5,13 @@
 //! Zero external HTTP/TLS crates: `http://` (used by offline tests) runs over stdlib
 //! `TcpStream`, and `https://` shells out to `curl` with a 20 s timeout.
 
-use crate::catalog::{write_private_file, Catalog};
+use crate::catalog::{write_atomic_private, Catalog};
 use crate::json::{self, Value};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -69,12 +69,8 @@ impl Tmdb {
         if bytes.is_empty() {
             return None;
         }
-        let _ = std::fs::create_dir_all(&img_dir);
-        let tmp = img_dir.join(format!("{size}_{file}.tmp"));
-        if std::fs::write(&tmp, &bytes).is_ok() && std::fs::rename(&tmp, &dest).is_ok() {
-            return Some(dest);
-        }
-        None
+        write_atomic_private(&dest, &bytes).ok()?;
+        Some(dest)
     }
 
     /// Fetches missing or stale metadata for movies, shows and seasons in `catalog`,
@@ -539,13 +535,7 @@ fn save_map(path: &Path, map: &HashMap<String, Value>) {
     let mut pairs: Vec<(String, Value)> = map.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
     pairs.sort_by(|a, b| a.0.cmp(&b.0));
     let raw = Value::Obj(pairs).to_json();
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let tmp = path.with_extension("json.tmp");
-    if write_private_file(&tmp, raw.as_bytes()).is_ok() {
-        let _ = std::fs::rename(&tmp, path);
-    }
+    let _ = write_atomic_private(path, raw.as_bytes());
 }
 
 fn unix_now() -> i64 {
@@ -579,13 +569,24 @@ fn fetch_bytes(url: &str, bearer: Option<&str>) -> std::io::Result<Vec<u8>> {
 }
 
 fn fetch_https_curl(url: &str, bearer: Option<&str>) -> std::io::Result<Vec<u8>> {
-    let mut cmd = Command::new("curl");
-    cmd.args(["-fsSL", "--max-time", "20"]);
+    // Pass URL and Authorization via stdin (`--config -`) so the API key never appears in `ps`.
+    let mut cfg = format!("url = \"{}\"\n", url.replace('"', "\\\""));
     if let Some(tok) = bearer {
-        cmd.args(["-H", &format!("Authorization: Bearer {tok}")]);
+        cfg.push_str(&format!(
+            "header = \"Authorization: Bearer {}\"\n",
+            tok.replace('"', "\\\"")
+        ));
     }
-    cmd.arg(url);
-    let out = cmd.output()?;
+    let mut child = Command::new("curl")
+        .args(["-fsSL", "--max-time", "20", "--config", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(cfg.as_bytes());
+    }
+    let out = child.wait_with_output()?;
     if !out.status.success() {
         return Err(std::io::Error::other("curl request failed"));
     }
@@ -593,20 +594,26 @@ fn fetch_https_curl(url: &str, bearer: Option<&str>) -> std::io::Result<Vec<u8>>
 }
 
 fn fetch_http(rest: &str, bearer: Option<&str>) -> std::io::Result<Vec<u8>> {
+    const MAX_RESP: usize = 16 << 20;
     let (hostport, path) = match rest.find('/') {
         Some(i) => (&rest[..i], &rest[i..]),
         None => (rest, "/"),
     };
-    let addr = if hostport.contains(':') {
+    let addr_str = if hostport.contains(':') {
         hostport.to_string()
     } else {
         format!("{hostport}:80")
     };
-    let mut sock = TcpStream::connect(&addr)?;
+    let sock_addr = addr_str
+        .to_socket_addrs()?
+        .next()
+        .ok_or_else(|| std::io::Error::other("cannot resolve host"))?;
+    let mut sock = TcpStream::connect_timeout(&sock_addr, Duration::from_secs(5))?;
     sock.set_read_timeout(Some(Duration::from_secs(10)))?;
     sock.set_write_timeout(Some(Duration::from_secs(10)))?;
 
-    let mut req = format!("GET {path} HTTP/1.1\r\nHost: {hostport}\r\nConnection: close\r\n");
+    // HTTP/1.0 avoids Transfer-Encoding: chunked on Connection: close responses.
+    let mut req = format!("GET {path} HTTP/1.0\r\nHost: {hostport}\r\nConnection: close\r\n");
     if let Some(tok) = bearer {
         req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
     }
@@ -639,12 +646,13 @@ fn fetch_http(rest: &str, bearer: Option<&str>) -> std::io::Result<Vec<u8>> {
     }
     let mut body = Vec::new();
     match content_len {
-        Some(n) => {
+        Some(n) if n <= MAX_RESP => {
             body.resize(n, 0);
             reader.read_exact(&mut body)?;
         }
+        Some(_) => return Err(std::io::Error::other("response too large")),
         None => {
-            reader.read_to_end(&mut body)?;
+            reader.take(MAX_RESP as u64).read_to_end(&mut body)?;
         }
     }
     Ok(body)

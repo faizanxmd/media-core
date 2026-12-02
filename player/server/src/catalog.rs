@@ -678,8 +678,12 @@ fn list_dir(dir: &Path) -> Vec<(String, bool)> {
         .flatten()
         .flatten()
         .filter_map(|e| {
+            let ft = e.file_type().ok()?;
+            if ft.is_symlink() || (!ft.is_file() && !ft.is_dir()) {
+                return None;
+            }
             let n = e.file_name().to_str()?.to_string();
-            Some((n, e.file_type().is_ok_and(|t| t.is_dir())))
+            Some((n, ft.is_dir()))
         })
         .collect();
     v.sort();
@@ -781,28 +785,45 @@ fn save_mediainfo_entries(state: &Path, entries: &[(String, i64, i64, Value)]) {
     let mut pairs: Vec<(String, Value)> = map.into_iter().collect();
     pairs.sort_by(|a, b| a.0.cmp(&b.0));
     let raw = Value::Obj(pairs).to_json();
-    let _ = std::fs::create_dir_all(state);
-    let tmp = state.join("mediainfo.json.tmp");
-    if write_private_file(&tmp, raw.as_bytes()).is_ok() {
-        let _ = std::fs::rename(&tmp, &path);
+    let _ = write_atomic_private(&path, raw.as_bytes());
+}
+
+/// Atomically writes `data` to `path` with mode `0600` (on Unix), using a unique temp file
+/// and `sync_all()` before renaming so concurrent writers never collide and power loss never
+/// leaves a truncated state file.
+pub(crate) fn write_atomic_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
     }
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("state");
+    let tmp = path.with_file_name(format!(
+        ".{name}.tmp.{}.{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let res = write_private_file(&tmp, data).and_then(|()| std::fs::rename(&tmp, path));
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
 }
 
 pub(crate) fn write_private_file(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
     #[cfg(unix)]
-    {
-        use std::io::Write;
+    let mut f = {
         use std::os::unix::fs::OpenOptionsExt;
-        let mut f = std::fs::OpenOptions::new()
+        std::fs::OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(true)
             .mode(0o600)
-            .open(path)?;
-        f.write_all(data)
-    }
+            .open(path)?
+    };
     #[cfg(not(unix))]
-    {
-        std::fs::write(path, data)
-    }
+    let mut f = std::fs::File::create(path)?;
+    f.write_all(data)?;
+    f.sync_all()
 }

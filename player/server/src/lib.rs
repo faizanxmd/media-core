@@ -25,12 +25,14 @@
 
 pub mod api;
 pub mod app;
+pub mod aria2;
 pub mod auth;
 pub mod catalog;
 pub mod discover;
 pub mod flow;
 pub mod hash;
 pub mod http;
+pub mod ingest;
 pub mod json;
 pub mod media;
 pub mod mediainfo;
@@ -88,6 +90,9 @@ pub struct Config {
     /// Optional TMDB base URL overrides (for offline tests).
     pub tmdb_api_base: Option<String>,
     pub tmdb_img_base: Option<String>,
+    /// Optional `aria2c` JSON-RPC endpoint and secret (e.g. `http://127.0.0.1:6800/jsonrpc`).
+    pub aria2_url: Option<String>,
+    pub aria2_secret: Option<String>,
 }
 
 impl Config {
@@ -105,6 +110,8 @@ impl Config {
             tmdb_key: None,
             tmdb_api_base: None,
             tmdb_img_base: None,
+            aria2_url: None,
+            aria2_secret: None,
         }
     }
 }
@@ -141,7 +148,7 @@ struct Shared {
     window: flow::Window,
     stats: Mutex<Stats>,
     /// Open connections, to cut them off.
-    conns: Mutex<HashMap<u64, TcpStream>>,
+    conns: Mutex<HashMap<u64, (Option<String>, TcpStream)>>,
     next: AtomicU64,
     stop: AtomicBool,
     log: bool,
@@ -151,7 +158,7 @@ impl Shared {
     fn stats(&self) -> MutexGuard<'_, Stats> {
         self.stats.lock().unwrap_or_else(|p| p.into_inner())
     }
-    fn conns(&self) -> MutexGuard<'_, HashMap<u64, TcpStream>> {
+    fn conns(&self) -> MutexGuard<'_, HashMap<u64, (Option<String>, TcpStream)>> {
         self.conns.lock().unwrap_or_else(|p| p.into_inner())
     }
 }
@@ -193,7 +200,16 @@ impl Server {
             }
             Some(t)
         });
-        let app = Arc::new(App::new(&cfg.root, cfg.state, auth, cfg.name, tmdb));
+        let aria = cfg
+            .aria2_url
+            .filter(|u| !u.trim().is_empty())
+            .map(|u| aria2::Aria2::new(u, cfg.aria2_secret.unwrap_or_default()))
+            .or_else(|| {
+                cfg.state
+                    .as_ref()
+                    .and_then(|s| aria2::Aria2::from_conf(&s.join("aria2.conf")))
+            });
+        let app = Arc::new(App::new(&cfg.root, cfg.state, auth, cfg.name, tmdb, aria));
         Ok(Server {
             listener,
             shared: Arc::new(Shared {
@@ -348,8 +364,17 @@ impl Handle {
 
     /// Cuts every open connection, as a network outage would.
     pub fn drop_connections(&self) {
-        for s in self.shared.conns().values() {
+        for (_, s) in self.shared.conns().values() {
             let _ = s.shutdown(Shutdown::Both);
+        }
+    }
+
+    /// Cuts any active `core://` connections belonging to `device_id` (on revoke).
+    pub fn disconnect_device(&self, device_id: &str) {
+        for (dev, s) in self.shared.conns().values() {
+            if dev.as_deref() == Some(device_id) {
+                let _ = s.shutdown(Shutdown::Both);
+            }
         }
     }
 
@@ -452,11 +477,11 @@ impl Inbox {
 fn connection(shared: Arc<Shared>, sock: TcpStream) {
     let id = shared.next.fetch_add(1, Ordering::Relaxed);
     if let Ok(c) = sock.try_clone() {
-        shared.conns().insert(id, c);
+        shared.conns().insert(id, (None, c));
     }
     shared.stats().connections += 1;
     let peer = sock.peer_addr().ok();
-    let res = serve(&shared, &sock);
+    let res = serve(&shared, id, &sock);
     if shared.log {
         match &res {
             Ok(()) => eprintln!("core-engine: {peer:?} done"),
@@ -467,7 +492,7 @@ fn connection(shared: Arc<Shared>, sock: TcpStream) {
     let _ = sock.shutdown(Shutdown::Both);
 }
 
-fn serve(shared: &Arc<Shared>, sock: &TcpStream) -> Result<()> {
+fn serve(shared: &Arc<Shared>, conn_id: u64, sock: &TcpStream) -> Result<()> {
     sock.set_nodelay(true)?;
     sock.set_read_timeout(Some(HELLO_TIMEOUT))?;
     let mut r = BufReader::new(sock.try_clone()?);
@@ -496,8 +521,16 @@ fn serve(shared: &Arc<Shared>, sock: &TcpStream) -> Result<()> {
         Err(e)
     };
     let peer = sock.peer_addr()?.ip();
-    if !home_addr(peer) || shared.app.auth.check(&auth, peer).is_none() {
+    if !home_addr(peer) {
         return refuse(&mut w, Error::Refused("not allowed".into()));
+    }
+    let Some(who) = shared.app.auth.check(&auth, peer) else {
+        return refuse(&mut w, Error::Refused("not allowed".into()));
+    };
+    if let auth::Who::Device(d) = who {
+        if let Some(entry) = shared.conns().get_mut(&conn_id) {
+            entry.0 = Some(d.id);
+        }
     }
     let film = match shared.film(&path) {
         Ok(f) => f,

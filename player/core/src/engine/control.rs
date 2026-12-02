@@ -95,6 +95,10 @@ struct Ctl {
     dry_since: Instant,
     /// Between the app's first `scrub` and the seek that ends the drag.
     scrubbing: bool,
+    /// True while a scrub preview frame is in flight; further scrub steps coalesce into
+    /// `pending_scrub` so rapid D-pad repeats never flush MediaCodec before a preview lands.
+    scrub_in_flight: bool,
+    pending_scrub: Option<Us>,
     /// When the current scrub step was asked for, and the source's byte count when the last
     /// preview landed (for the stats).
     scrub_at: Instant,
@@ -247,7 +251,8 @@ fn prepared(core: &Arc<Core>, pw: Prewarm) -> (Result<Ctl>, Option<Primed>) {
             match open_with(core, source, demux) {
                 Ok(ctl) => {
                     core.stats().prewarmed = true;
-                    let same = ctl.roles == roles && ctl.clamp(core.opts.start_at) == target;
+                    let same = (ctl.roles.video, ctl.roles.audio) == (roles.video, roles.audio)
+                        && ctl.clamp(core.opts.start_at) == target;
                     if !same {
                         core.log("prewarm chose otherwise: seeking again");
                     }
@@ -430,6 +435,8 @@ fn open_with(core: &Arc<Core>, source: Source, demux: Box<dyn Demuxer>) -> Resul
         loader_dead: None,
         dry_since: Instant::now(),
         scrubbing: false,
+        scrub_in_flight: false,
+        pending_scrub: None,
         scrub_at: Instant::now(),
         scrub_mark: 0,
         scrub_ms_sum: 0,
@@ -670,12 +677,28 @@ impl Ctl {
             self.core.scrubbing.store(true, Ordering::Release);
             self.stop_clock();
             self.scrub_mark = self.source_bytes();
+            if self.phase == Phase::Ended {
+                self.phase = Phase::Buffering;
+                set_phase(&self.core, Phase::Buffering);
+            }
         }
         self.target = to;
         self.core.clock.set(to, now);
         if !self.has_video() {
             return; // nothing to preview: letting go seeks
         }
+        // Coalesce rapid scrub ticks while a preview frame is in flight so hardware decoders
+        // aren't flushed before finishing the frame; dispatch the latest target once it lands.
+        if !first && self.scrub_in_flight && self.scrub_at.elapsed() < Duration::from_millis(250) {
+            self.pending_scrub = Some(to);
+            return;
+        }
+        self.dispatch_scrub(to, first);
+    }
+
+    fn dispatch_scrub(&mut self, to: Us, first: bool) {
+        self.pending_scrub = None;
+        self.scrub_in_flight = true;
         self.gen += 1;
         let gen = self.gen;
         self.stream = gen;
@@ -709,6 +732,7 @@ impl Ctl {
 
     /// The preview of the current step is on screen.
     fn scrub_shown(&mut self, pts: Us) {
+        self.scrub_in_flight = false;
         let ms = self.scrub_at.elapsed().as_millis() as u32;
         let bytes = self.source_bytes();
         let mut st = self.core.stats();
@@ -722,6 +746,9 @@ impl Ctl {
         self.scrub_mark = bytes;
         self.core
             .log(&format!("scrub: picture at {pts} after {ms} ms"));
+        if let Some(next) = self.pending_scrub.take() {
+            self.dispatch_scrub(next, false);
+        }
     }
 
     fn source_bytes(&self) -> u64 {
@@ -734,6 +761,8 @@ impl Ctl {
     /// generations again. Called after the new generation is out, so the lane's one flush
     /// is for it.
     fn end_scrub(&mut self) {
+        self.scrub_in_flight = false;
+        self.pending_scrub = None;
         if std::mem::take(&mut self.scrubbing) {
             self.core.scrubbing.store(false, Ordering::Release);
         }
@@ -904,7 +933,16 @@ impl Ctl {
 
     fn tick(&mut self) {
         // While scrubbing nothing runs dry or ends: the app is choosing where to be.
-        if self.phase == Phase::Failed || self.scrubbing {
+        if self.phase == Phase::Failed {
+            return;
+        }
+        if self.scrubbing {
+            if self.scrub_in_flight && self.scrub_at.elapsed() >= Duration::from_millis(250) {
+                self.scrub_in_flight = false;
+                if let Some(next) = self.pending_scrub.take() {
+                    self.dispatch_scrub(next, false);
+                }
+            }
             return;
         }
         let playing = self.core.playing.load(Ordering::Relaxed);

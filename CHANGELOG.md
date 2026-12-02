@@ -5,6 +5,7 @@ What changed for people using Media Core, newest first. The format follows [Keep
 ## [Unreleased]
 ### Added
 
+- Core Engine (`player/server`): Phase 3B & security hardening — clean `aria2c` + `7z` ingest with atomic placement/rollback and admin routes (`/api/jobs`, `/api/library`, `/api/system`, `/api/tools`), CSRF + `SameSite=Strict` protection, symlink containment, safe season deletion, `fsync`ed atomic state writes, live `core://` revoke disconnect, and scrub frame coalescing for real hardware decoders.
 - Core Engine (`player/server`): Phase 3A — auto `mediainfo` probing via `coreplayer` (no `ffprobe`), full device pairing/setup-claim/session-cookie/role management, and live TMDB metadata sync + on-demand image caching.
 - Core Engine (`player/server`): standalone Rust player server (`:8790` HTTP `/api/v1` + UDP discovery + `:8791` `core://`) with library scanning, atomic `watch.json` progress, home-network gate, `devices.json` Bearer auth and `/api/v1/prove` HMAC, and automatic background pre-warming on item open.
 - Core Engine (`player/server`) & Core Player (`core://`): native binary streaming protocol between engine and player with BBR-style credit flow control, zero-disk-read warm index reuse (`Demuxer::fork`), intent-driven pre-warming (`Prewarm` → `Player::open_prepared`), and live single-keyframe scrubbing (`Player::scrub` / `commit_scrub`).

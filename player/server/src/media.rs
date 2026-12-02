@@ -55,6 +55,7 @@ pub fn sidecars(film: &Path) -> Vec<PathBuf> {
         .into_iter()
         .flatten()
         .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file() && !t.is_symlink()))
         .map(|e| e.path())
         .filter(|p| {
             let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
@@ -62,7 +63,6 @@ pub fn sidecars(film: &Path) -> Vec<PathBuf> {
             name.starts_with(&prefix)
                 && name.len() > prefix.len() + ext.len() + 1
                 && (ext.eq_ignore_ascii_case("m4a") || ext.eq_ignore_ascii_case("mp4"))
-                && p.is_file()
         })
         .collect();
     out.sort();
@@ -203,6 +203,7 @@ impl Media {
     pub fn seek(&mut self, to: Us) -> Result<Us> {
         self.main_next = None;
         self.main_done = false;
+        self.last_pos = 0;
         let kf = if self.fresh && to == Us::MIN {
             self.keyframe_at_start()
         } else if self.main_on || self.sides.iter().all(|s| !s.on) {
@@ -287,7 +288,11 @@ impl Media {
                 .map(|(_, i)| i);
             if let Some(i) = side {
                 let mut p = self.sides[i].next.take().expect("a sidecar packet");
-                p.pos = self.last_pos;
+                p.pos = if self.last_pos == 0 {
+                    self.main_next.as_ref().map_or(0, |m| m.pos)
+                } else {
+                    self.last_pos
+                };
                 return Ok(p);
             }
             if let Some(p) = self.main_next.take() {
@@ -394,8 +399,14 @@ impl Cache {
     pub fn warm(&self, film: &Path) -> Result<()> {
         let sides = sidecars(film);
         let key = Key::of(film, &sides)?;
-        if self.lock().0.iter().any(|e| e.key == key) {
-            return Ok(());
+        {
+            let mut g = self.lock();
+            let (entries, clock) = &mut *g;
+            if let Some(e) = entries.iter_mut().find(|e| e.key == key) {
+                *clock += 1;
+                e.used = *clock;
+                return Ok(());
+            }
         }
         let media = Media::open(film, &sides)?;
         let manifest = media.manifest.clone();
@@ -420,6 +431,7 @@ impl Cache {
     fn insert(&self, key: Key, manifest: &Arc<Manifest>, seed: Option<Media>) {
         let mut g = self.lock();
         let (entries, clock) = &mut *g;
+        *clock += 1;
         entries.retain(|e| e.key.files[0].0 != key.files[0].0 || e.key == key);
         if let Some(e) = entries.iter_mut().find(|e| e.key == key) {
             // Two first opens at once: keep the first, but give it a seed if it has none.

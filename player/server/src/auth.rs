@@ -5,7 +5,7 @@
 //! engine's pairing writes it. This server reads it (again whenever it changes) and never
 //! writes it. A `--token` secret works too, for a server of its own or a test.
 
-use crate::catalog::write_private_file;
+use crate::catalog::write_atomic_private;
 use crate::hash::{hex, hmac_sha256, sha256};
 use crate::json::{self, Value};
 use std::io::Read;
@@ -168,7 +168,9 @@ fn unix_now() -> i64 {
 /// Extracts `mc_session` from a `Cookie` header.
 pub fn session_cookie(cookie: &str) -> Option<&str> {
     for part in cookie.split(';') {
-        let (k, v) = part.trim().split_once('=')?;
+        let Some((k, v)) = part.trim().split_once('=') else {
+            continue;
+        };
         if k.trim() == "mc_session" {
             let v = v.trim();
             if !v.is_empty() {
@@ -197,6 +199,9 @@ struct Loaded {
     /// The file's (modified time, length) when read.
     stamp: Option<(SystemTime, u64)>,
     devices: Vec<Device>,
+    /// True if `devices.json` existed on disk but failed to parse: refuse writes so we
+    /// never treat a damaged file as unclaimed and overwrite it.
+    poisoned: bool,
 }
 
 pub struct Auth {
@@ -232,17 +237,25 @@ impl Auth {
             .map(|m| (m.modified().unwrap_or(SystemTime::UNIX_EPOCH), m.len()));
         if stamp != g.stamp {
             g.stamp = stamp;
-            g.devices = stamp
-                .and_then(|_| std::fs::read_to_string(path).ok())
-                .map(|s| match json::parse(&s) {
-                    Ok(v) => parse_devices(&v),
+            g.poisoned = false;
+            g.devices = match stamp {
+                None => Vec::new(),
+                Some(_) => match std::fs::read_to_string(path) {
+                    Ok(s) => match json::parse(&s) {
+                        Ok(v) => parse_devices(&v),
+                        Err(e) => {
+                            eprintln!("core-engine: {} is damaged: {e}", path.display());
+                            g.poisoned = true;
+                            Vec::new()
+                        }
+                    },
                     Err(e) => {
-                        // Refuse every key rather than guess.
-                        eprintln!("core-engine: {} is damaged: {e}", path.display());
+                        eprintln!("core-engine: reading {}: {e}", path.display());
+                        g.poisoned = true;
                         Vec::new()
                     }
-                })
-                .unwrap_or_default();
+                },
+            };
         }
         g
     }
@@ -262,7 +275,10 @@ impl Auth {
         if !self.required() || (self.open_loopback && peer.to_canonical().is_loopback()) {
             return Some(Who::Local);
         }
-        let tok = auth.strip_prefix("Bearer ")?.trim();
+        let tok = auth
+            .get(..7)
+            .filter(|p| p.eq_ignore_ascii_case("bearer "))
+            .map(|_| auth[7..].trim())?;
         self.check_raw_token(tok)
     }
 
@@ -285,9 +301,14 @@ impl Auth {
         Some(Who::Device(dev.clone()))
     }
 
-    /// Whether at least one device has been paired (the server is claimed).
+    /// Whether at least one non-CLI admin device has been paired (or the file is damaged,
+    /// so we never treat a corrupted `devices.json` as unclaimed and overwrite it).
     pub fn claimed(&self) -> bool {
-        !self.devices().devices.is_empty()
+        let g = self.devices();
+        g.poisoned
+            || g.devices
+                .iter()
+                .any(|d| d.role == "admin" && d.kind != "cli")
     }
 
     /// Returns all paired devices (without hashes).
@@ -304,6 +325,11 @@ impl Auth {
         role: &str,
     ) -> std::io::Result<(String, Device)> {
         let mut g = self.devices();
+        if g.poisoned {
+            return Err(std::io::Error::other(
+                "devices.json is damaged; refusing to overwrite",
+            ));
+        }
         let raw_token = format!("mc_{}", rand_hex(24));
         let now = unix_now();
         let dev = Device {
@@ -321,13 +347,28 @@ impl Auth {
     }
 
     /// Removes a device by id and persists `devices.json`. Returns true if found.
+    /// Refuses to revoke the last non-CLI admin device.
     pub fn revoke_device(&self, id: &str) -> std::io::Result<bool> {
         let mut g = self.devices();
-        let before = g.devices.len();
-        g.devices.retain(|d| d.id != id);
-        if g.devices.len() == before {
-            return Ok(false);
+        if g.poisoned {
+            return Err(std::io::Error::other(
+                "devices.json is damaged; refusing to overwrite",
+            ));
         }
+        let Some(pos) = g.devices.iter().position(|d| d.id == id) else {
+            return Ok(false);
+        };
+        if g.devices[pos].role == "admin" && g.devices[pos].kind != "cli" {
+            let admins = g
+                .devices
+                .iter()
+                .filter(|d| d.role == "admin" && d.kind != "cli")
+                .count();
+            if admins <= 1 {
+                return Err(std::io::Error::other("cannot revoke the last admin device"));
+            }
+        }
+        g.devices.remove(pos);
         self.save_locked(&mut g)?;
         Ok(true)
     }
@@ -336,18 +377,13 @@ impl Auth {
         let Some(path) = &self.devices else {
             return Ok(());
         };
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
         let mut root = Value::obj();
         root.push("v", 1i64);
         root.push(
             "devices",
             Value::Arr(g.devices.iter().map(Device::to_stored_json).collect()),
         );
-        let tmp = path.with_extension("json.tmp");
-        write_private_file(&tmp, root.to_json().as_bytes())?;
-        std::fs::rename(&tmp, path)?;
+        write_atomic_private(path, root.to_json().as_bytes())?;
         g.stamp = std::fs::metadata(path)
             .ok()
             .map(|m| (m.modified().unwrap_or(SystemTime::UNIX_EPOCH), m.len()));

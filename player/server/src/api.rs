@@ -40,6 +40,14 @@ pub const ROUTES: &[(&str, &str)] = &[
     ("POST", "/api/pair/deny"),
     ("POST", "/api/devices/{id}/revoke"),
     ("POST", "/api/tmdb/sync"),
+    ("GET", "/api/jobs"),
+    ("POST", "/api/jobs"),
+    ("POST", "/api/jobs/{id}/{action}"),
+    ("POST", "/api/clear"),
+    ("GET", "/api/library"),
+    ("POST", "/api/library/delete"),
+    ("GET", "/api/system"),
+    ("GET", "/api/tools"),
 ];
 
 /// Reachable without a key (still home network only): finding the server, checking it,
@@ -93,6 +101,26 @@ pub fn handle(core: &Handle, local: SocketAddr, req: &Request) -> Response {
             421,
             "Open this server by its address or its name on the home network",
         );
+    }
+    // CSRF guard on all mutations: reject cross-site fetches and require `application/json`
+    // (forces a CORS preflight that this server never grants).
+    if req.method == "POST" {
+        if req
+            .header("sec-fetch-site")
+            .is_some_and(|s| s.eq_ignore_ascii_case("cross-site"))
+        {
+            return err(403, "cross-site request refused");
+        }
+        let ct = req.header("content-type").unwrap_or("");
+        if !ct
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .eq_ignore_ascii_case("application/json")
+        {
+            return err(415, "Content-Type must be application/json");
+        }
     }
     let app = core.app();
     let who = if open_route(&req.path) {
@@ -220,9 +248,12 @@ pub fn handle(core: &Handle, local: SocketAddr, req: &Request) -> Response {
                 return err(403, "admin");
             }
             match app.auth.revoke_device(id) {
-                Ok(true) => json(200, &map(vec![("ok", true.into())])),
+                Ok(true) => {
+                    core.disconnect_device(id);
+                    json(200, &map(vec![("ok", true.into())]))
+                }
                 Ok(false) => err(404, "device not found"),
-                Err(e) => err(500, &e.to_string()),
+                Err(e) => err(400, &e.to_string()),
             }
         }
         ["api", "tmdb", "sync"] => {
@@ -238,6 +269,104 @@ pub fn handle(core: &Handle, local: SocketAddr, req: &Request) -> Response {
                     ("updated", (updated as i64).into()),
                 ]),
             )
+        }
+        ["api", "jobs"] => {
+            if !who.as_ref().is_some_and(Who::is_admin) {
+                return err(403, "admin");
+            }
+            match method {
+                "GET" => {
+                    let jobs: Vec<Value> = app.ingest.list().iter().map(|j| j.to_json()).collect();
+                    json(200, &map(vec![("jobs", Value::Arr(jobs))]))
+                }
+                "POST" => jobs_add(core, req),
+                _ => err(405, "method not allowed").header("Allow", "GET, POST"),
+            }
+        }
+        ["api", "jobs", id, action] => {
+            only!("POST");
+            if !who.as_ref().is_some_and(Who::is_admin) {
+                return err(403, "admin");
+            }
+            match app.ingest.action(id, action) {
+                Ok(job) => json(200, &map(vec![("ok", true.into()), ("job", job.to_json())])),
+                Err((s, m)) => err(s, &m),
+            }
+        }
+        ["api", "clear"] => {
+            only!("POST");
+            if !who.as_ref().is_some_and(Who::is_admin) {
+                return err(403, "admin");
+            }
+            let cleared = app.ingest.clear_finished();
+            json(
+                200,
+                &map(vec![
+                    ("ok", true.into()),
+                    ("cleared", (cleared as i64).into()),
+                ]),
+            )
+        }
+        ["api", "library"] => {
+            only!("GET");
+            if !who.as_ref().is_some_and(Who::is_admin) {
+                return err(403, "admin");
+            }
+            let c = app.catalog();
+            json(
+                200,
+                &map(vec![
+                    ("movies", list(&c, &app.watch, &c.movies)),
+                    ("shows", list(&c, &app.watch, &c.shows)),
+                ]),
+            )
+        }
+        ["api", "library", "delete"] => {
+            only!("POST");
+            if !who.as_ref().is_some_and(Who::is_admin) {
+                return err(403, "admin");
+            }
+            library_delete(core, req)
+        }
+        ["api", "system"] => {
+            only!("GET");
+            if !who.as_ref().is_some_and(Who::is_admin) {
+                return err(403, "admin");
+            }
+            let c = app.catalog();
+            json(
+                200,
+                &map(vec![
+                    ("name", app.name.as_str().into()),
+                    ("version", env!("CARGO_PKG_VERSION").into()),
+                    ("core_port", core.addr().port().into()),
+                    ("items", (c.len() as i64).into()),
+                    ("jobs_active", (app.ingest.active_count() as i64).into()),
+                    ("aria2_ok", app.ingest.aria2_ok().into()),
+                    (
+                        "tmdb_ok",
+                        app.tmdb.as_ref().is_some_and(|t| t.configured()).into(),
+                    ),
+                ]),
+            )
+        }
+        ["api", "tools"] => {
+            only!("GET");
+            if !who.as_ref().is_some_and(Who::is_admin) {
+                return err(403, "admin");
+            }
+            let tool_obj = |id: &str, feature: &str| {
+                map(vec![
+                    ("id", id.into()),
+                    ("feature", feature.into()),
+                    ("installed", crate::aria2::tool_installed(id).into()),
+                ])
+            };
+            let tools = Value::Arr(vec![
+                tool_obj("aria2c", "Downloading HTTP links and torrents"),
+                tool_obj("7z", "Unpacking zip, rar and 7z archives"),
+            ]);
+            json(200, &map(vec![("tools", tools)]))
         }
         ["api", "v1", "me"] => {
             only!("GET");
@@ -283,8 +412,10 @@ pub fn handle(core: &Handle, local: SocketAddr, req: &Request) -> Response {
                 .zip(n.parse::<usize>().ok())
                 .and_then(|(it, n)| it.subs.get(n));
             match sub {
-                Some(s) => serve_file(req, &s.file, &format!("{}; charset=utf-8", s.mime)),
-                None => not_found(),
+                Some(s) if inside_root(&app.root, &s.file) => {
+                    serve_file(req, &s.file, &format!("{}; charset=utf-8", s.mime))
+                }
+                _ => not_found(),
             }
         }
         ["api", "v1", "stream", id] | ["api", "v1", "stream", id, _] => {
@@ -694,9 +825,13 @@ fn video_mime(ext: &str) -> &'static str {
 
 /// The original file, with byte ranges: the plain HTTP way to play, beside `core://`.
 fn stream(core: &Handle, req: &Request, id: &str) -> Response {
-    let Some(file) = core.app().catalog().get(id).and_then(|it| it.file.clone()) else {
+    let app = core.app();
+    let Some(file) = app.catalog().get(id).and_then(|it| it.file.clone()) else {
         return not_found();
     };
+    if !inside_root(&app.root, &file) {
+        return not_found();
+    }
     let name = file.file_name().and_then(|n| n.to_str()).unwrap_or("");
     let ext = crate::catalog::ext(name);
     let mut r = serve_file(req, &file, video_mime(&ext));
@@ -710,13 +845,20 @@ fn stream(core: &Handle, req: &Request, id: &str) -> Response {
     r
 }
 
+fn inside_root(root: &std::path::Path, file: &std::path::Path) -> bool {
+    let (Ok(r), Ok(f)) = (root.canonicalize(), file.canonicalize()) else {
+        return false;
+    };
+    f.starts_with(&r)
+}
+
 fn read_json_body(req: &Request) -> Result<Value, Response> {
     let text = std::str::from_utf8(&req.body).map_err(|_| err(400, "invalid utf-8 body"))?;
     json::parse(text).map_err(|_| err(400, "invalid json"))
 }
 
 fn session_cookie_header(tok: &str) -> String {
-    format!("mc_session={tok}; HttpOnly; SameSite=Lax; Path=/; Max-Age=31536000")
+    format!("mc_session={tok}; HttpOnly; SameSite=Strict; Path=/; Max-Age=31536000")
 }
 
 fn pair_start(core: &Handle, req: &Request) -> Response {
@@ -829,6 +971,42 @@ fn setup_claim(core: &Handle, req: &Request) -> Response {
         .claim(b.s("code"), b.s("name"), req.peer, &app.auth)
     {
         Ok((tok, out)) => json(200, &out).header("Set-Cookie", &session_cookie_header(&tok)),
+        Err((s, m)) => err(s, &m),
+    }
+}
+
+fn jobs_add(core: &Handle, req: &Request) -> Response {
+    let b = match read_json_body(req) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let new_job = crate::ingest::NewJob {
+        url: b.s("url").to_string(),
+        kind: b.s("kind").to_string(),
+        title: b.s("title").to_string(),
+        year: b.n("year") as i32,
+        season: b.n("season") as i32,
+        episode: b.n("episode") as i32,
+    };
+    match core.app().ingest.add_job(new_job) {
+        Ok(job) => json(200, &map(vec![("ok", true.into()), ("job", job.to_json())])),
+        Err((s, m)) => err(s, &m),
+    }
+}
+
+fn library_delete(core: &Handle, req: &Request) -> Response {
+    let b = match read_json_body(req) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let id = b.s("id");
+    let app = core.app();
+    let cat = app.catalog();
+    match crate::ingest::delete_item(&app.root, &cat, id) {
+        Ok(()) => {
+            app.refresh(true);
+            json(200, &map(vec![("ok", true.into())]))
+        }
         Err((s, m)) => err(s, &m),
     }
 }
