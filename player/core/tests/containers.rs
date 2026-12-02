@@ -263,3 +263,57 @@ fn damage_at_the_end_of_an_mkv_is_its_end() {
     let want: Vec<(u64, Us)> = all.into_iter().filter(|p| p.0 < from as u64 - 2).collect();
     assert_eq!(got, want);
 }
+
+fn data(name: &str) -> Vec<u8> {
+    std::fs::read(format!("{}/tests/data/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap()
+}
+
+fn every_packet(d: &mut dyn Demuxer) -> Vec<coreplayer::media::Packet> {
+    let mut out = Vec::new();
+    loop {
+        match d.read() {
+            Ok(p) => out.push(p),
+            Err(Error::Eof) => return out,
+            Err(e) => panic!("{e}"),
+        }
+    }
+}
+
+#[test]
+fn a_fork_reads_nothing_to_start_and_streams_like_a_fresh_open() {
+    for name in ["clip.mkv", "clip.mp4", "dual.mkv"] {
+        let m = mem(data(name));
+        let mut d = open(&m);
+        let fresh = every_packet(d.as_mut());
+        // Used first: sought, narrowed, read from. The fork starts over regardless.
+        d.seek(Us::from_secs(9)).unwrap();
+        d.select(&[0]);
+        d.read().unwrap();
+        let before = m.reads.lock().unwrap().len();
+        let mut f = d.fork().unwrap_or_else(|| panic!("{name} forks"));
+        assert_eq!(
+            m.reads.lock().unwrap().len(),
+            before,
+            "{name}: forking read the file"
+        );
+        assert_eq!(f.info(), d.info());
+        assert_eq!(f.keyframes(), d.keyframes());
+        assert!(
+            every_packet(f.as_mut()) == fresh,
+            "{name}: a fork's packets differ"
+        );
+        // Each goes its own way: seeking one doesn't move the other.
+        let mut g = d.fork().unwrap();
+        let mut h = d.fork().unwrap();
+        let kf = g.seek(Us::from_secs(13)).unwrap();
+        assert!(kf > Us::from_secs(10), "{name}: {kf}");
+        assert!(h.read().unwrap() == fresh[0], "{name}");
+        assert!(g.read().unwrap().pts >= kf - Us::from_secs(1), "{name}");
+    }
+}
+
+#[test]
+fn a_fragmented_mp4_does_not_fork() {
+    let m = mem(std::fs::read(FRAG).unwrap());
+    assert!(open(&m).fork().is_none());
+}

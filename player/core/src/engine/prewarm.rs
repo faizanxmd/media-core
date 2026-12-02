@@ -1,0 +1,294 @@
+//! Prewarm: the film opened, its tracks picked, sought and its first second or two loaded,
+//! before the app's Play.
+//!
+//! An app starts one when a press of Play is likely soon: a title page opens, an episode
+//! nears its end. A thread of its own connects, opens the film (`MANIFEST` over `core://`),
+//! picks the tracks the player would, seeks to where playing will start, and reads from the
+//! keyframe a little past that point. Then it waits, the session open. Over `core://` the
+//! server holds the film's parsed index all the while (its warm cache), and its stream sits
+//! where the prewarm left it.
+//!
+//! `Player::open_prepared` takes it as it is: no connecting, no `OPEN`, no `MANIFEST`, no
+//! `SEEK`; the packets go to the decoders at once. Play pressed while it is still at work
+//! waits for it rather than starting over. Dropped without Play (the app moved on), it is
+//! halted at once: whatever it was waiting on is cut off, and its thread and connection end.
+//!
+//! Nothing here makes a decoder: the surface to draw on doesn't exist yet on a title page,
+//! and a TV may have one hardware decoder for 4K, which the film playing now may hold.
+
+use super::control;
+use super::core::lock;
+use super::loader::{Primed, Roles};
+use super::Options;
+use crate::container::Demuxer;
+use crate::error::{Error, Result};
+use crate::io::{Halt, Source};
+use crate::media::Packet;
+use crate::platform::Platform;
+use crate::time::Us;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+/// Loaded past the start before the prewarm rests: at least this, and at least what the
+/// player waits for before it starts.
+const AHEAD: Us = Us::from_ms(1500);
+/// Never more than this many bytes held (a 4K remux runs near 10 MB a second).
+const MAX_BYTES: usize = 48 << 20;
+/// How often a wait looks at whether the player closed (it is also woken directly).
+const POLL: Duration = Duration::from_millis(20);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrewarmState {
+    /// Connecting and opening the film.
+    Opening,
+    /// Seeking and loading the start.
+    Loading,
+    /// Ready for Play.
+    Ready,
+    /// It went wrong (or was halted); Play opens the film afresh, or reports why it can't.
+    Failed,
+}
+
+/// What a finished prewarm hands the player.
+pub(super) struct Warm {
+    pub source: Source,
+    pub demux: Box<dyn Demuxer>,
+    /// The tracks it chose, and the start it sought to (clamped as the player does).
+    pub roles: Roles,
+    pub target: Us,
+    pub primed: Primed,
+}
+
+struct Slot {
+    state: PrewarmState,
+    result: Option<Result<Warm>>,
+    /// Media time loaded past the start.
+    loaded: Us,
+}
+
+struct Inner {
+    slot: Mutex<Slot>,
+    cv: Condvar,
+    halt: Arc<Halt>,
+}
+
+impl Inner {
+    fn set(&self, state: PrewarmState) {
+        lock(&self.slot).state = state;
+        self.cv.notify_all();
+    }
+}
+
+/// A playback session being made ready before Play. Drop it to let it go.
+pub struct Prewarm {
+    inner: Arc<Inner>,
+    thread: Option<JoinHandle<()>>,
+    uri: String,
+    start_at: Us,
+    /// Handed to a player: dropping no longer halts it.
+    handed: bool,
+}
+
+impl Prewarm {
+    /// Starts making `uri` ready to play from `opts.start_at` with the tracks `opts.prefs`
+    /// and `platform` would choose. Returns at once; the work goes on in the background.
+    pub fn start(uri: &str, platform: Arc<dyn Platform>, mut opts: Options) -> Prewarm {
+        let halt = Arc::new(Halt::default());
+        opts.http.halt = Some(halt.clone());
+        let inner = Arc::new(Inner {
+            slot: Mutex::new(Slot {
+                state: PrewarmState::Opening,
+                result: None,
+                loaded: Us::ZERO,
+            }),
+            cv: Condvar::new(),
+            halt,
+        });
+        let start_at = opts.start_at;
+        let (i, u) = (inner.clone(), uri.to_string());
+        let thread = std::thread::Builder::new()
+            .name("cp-prewarm".into())
+            .spawn(move || {
+                let run = std::panic::AssertUnwindSafe(|| work(&i, &u, platform.as_ref(), &opts));
+                let res = std::panic::catch_unwind(run)
+                    .unwrap_or_else(|p| Err(Error::from_panic(p.as_ref())));
+                let mut s = lock(&i.slot);
+                s.state = if res.is_ok() {
+                    PrewarmState::Ready
+                } else {
+                    PrewarmState::Failed
+                };
+                s.result = Some(res);
+                i.cv.notify_all();
+            });
+        let inner2 = inner.clone();
+        let thread = match thread {
+            Ok(t) => Some(t),
+            Err(e) => {
+                let mut s = lock(&inner2.slot);
+                s.state = PrewarmState::Failed;
+                s.result = Some(Err(Error::Io(e)));
+                None
+            }
+        };
+        Prewarm {
+            inner,
+            thread,
+            uri: uri.to_string(),
+            start_at,
+            handed: false,
+        }
+    }
+
+    pub fn uri(&self) -> &str {
+        &self.uri
+    }
+
+    /// Where it will start playing (as asked: the player clamps it to the film).
+    pub fn start_at(&self) -> Us {
+        self.start_at
+    }
+
+    pub fn state(&self) -> PrewarmState {
+        lock(&self.inner.slot).state
+    }
+
+    /// Media time loaded past the start so far.
+    pub fn loaded(&self) -> Us {
+        lock(&self.inner.slot).loaded
+    }
+
+    /// Why it failed, once it has.
+    pub fn error(&self) -> Option<String> {
+        match &lock(&self.inner.slot).result {
+            Some(Err(e)) => Some(e.to_string()),
+            _ => None,
+        }
+    }
+
+    /// Waits up to `timeout` for it to be ready (or fail); returns the state then.
+    pub fn wait(&self, timeout: Duration) -> PrewarmState {
+        let end = Instant::now() + timeout;
+        let mut s = lock(&self.inner.slot);
+        while s.result.is_none() {
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            s = self
+                .inner
+                .cv
+                .wait_timeout(s, left.min(POLL))
+                .unwrap_or_else(|p| p.into_inner())
+                .0;
+        }
+        s.state
+    }
+
+    /// The halt its requests run under: the player's from the handover on.
+    pub(super) fn halt(&self) -> Arc<Halt> {
+        self.inner.halt.clone()
+    }
+
+    /// The finished session, waiting for it while `stop` says to go on; None when told to
+    /// stop first. After this, dropping the prewarm doesn't halt what it handed over.
+    pub(super) fn take(mut self, stop: impl Fn() -> bool) -> Option<Result<Warm>> {
+        let res = {
+            let mut s = lock(&self.inner.slot);
+            loop {
+                if let Some(r) = s.result.take() {
+                    break Some(r);
+                }
+                if stop() {
+                    break None;
+                }
+                s = self
+                    .inner
+                    .cv
+                    .wait_timeout(s, POLL)
+                    .unwrap_or_else(|p| p.into_inner())
+                    .0;
+            }
+        };
+        if res.is_some() {
+            self.handed = true;
+            if let Some(t) = self.thread.take() {
+                let _ = t.join(); // it has finished: the result is out
+            }
+        }
+        res
+    }
+}
+
+impl Drop for Prewarm {
+    /// Never waits on the network: the work under way is cut off, and the thread ends on its
+    /// own (at once, unless the system holds it in a connect), dropping the connection.
+    fn drop(&mut self) {
+        if self.handed {
+            return;
+        }
+        self.inner.halt.halt();
+        // A finished prewarm's session lives in the slot: let it go now.
+        let done = lock(&self.inner.slot).result.take();
+        drop(done);
+        if let Some(t) = self.thread.take() {
+            if t.is_finished() {
+                let _ = t.join();
+            }
+        }
+    }
+}
+
+/// Opens, picks, seeks and loads: what `control` would do on Play, up to the decoders.
+fn work(inner: &Inner, uri: &str, p: &dyn Platform, opts: &Options) -> Result<Warm> {
+    let halted = || inner.halt.is_set();
+    let (source, mut demux) = crate::stream::open(uri, opts.http.clone())?;
+    if halted() {
+        return Err(Error::Cancelled);
+    }
+    inner.set(PrewarmState::Loading);
+    let info = control::film_info(demux.as_ref(), opts);
+    let (roles, texts) = control::pick_tracks(&info, p, &opts.prefs);
+    demux.select(&roles.read(&texts));
+    let target = control::clamp(opts.start_at, info.duration);
+    let keyframe = demux.seek(target)?;
+    let lead = roles.video.or(roles.audio);
+    let until = target.max(keyframe) + AHEAD.max(opts.start_after);
+    let cap = MAX_BYTES.min(opts.buffer_bytes / 2);
+    let (mut packets, mut bytes): (Vec<Packet>, usize) = (Vec::new(), 0);
+    let mut ended = false;
+    loop {
+        if halted() {
+            return Err(Error::Cancelled);
+        }
+        let p = match demux.read() {
+            Ok(p) => p,
+            Err(Error::Eof) => {
+                ended = true;
+                break;
+            }
+            Err(e) => return Err(e),
+        };
+        let reached = Some(p.track) == lead && p.pts >= until;
+        if Some(p.track) == lead {
+            lock(&inner.slot).loaded = (p.pts - target).max(Us::ZERO);
+        }
+        bytes += p.data.len();
+        packets.push(p);
+        if reached || bytes >= cap || lead.is_none() {
+            break;
+        }
+    }
+    Ok(Warm {
+        source,
+        demux,
+        roles,
+        target,
+        primed: Primed {
+            keyframe,
+            packets,
+            ended,
+        },
+    })
+}

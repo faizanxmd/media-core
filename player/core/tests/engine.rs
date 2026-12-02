@@ -343,3 +343,34 @@ fn a_keyframe_seek_keeps_decoded_sound_in_sync() {
     );
     r.close();
 }
+
+#[test]
+fn scrubbing_a_local_file_shows_keyframes_then_plays_on() {
+    let mut r = start(MKV, Options::default());
+    r.wait(5.0, "ready", |r| r.phase() == Some(Phase::Ready));
+    r.wait(5.0, "some pictures", |r| r.shown_from(Us::ZERO) >= 12);
+    let flushes = r.world.lock().unwrap().audio_flushes;
+    let heard = r.last_heard();
+    for ms in [4_200, 9_100, 15_900] {
+        let to = Us::from_ms(ms);
+        r.p().scrub(to);
+        // Keyframes every 2 s from 0.005 s.
+        let kf = Us((ms - 5) / 2_000 * 2_000_000 + 5_000);
+        r.wait(2.0, "the preview", |r| {
+            r.world.lock().unwrap().shown.last().map(|s| s.0) == Some(kf)
+        });
+        assert_eq!(r.p().snapshot().position, to);
+    }
+    // The sound held still the whole time, with no flush per step.
+    assert!(r.last_heard() <= heard + Us::from_ms(100));
+    assert!(r.world.lock().unwrap().audio_flushes - flushes <= 1);
+    assert_eq!(r.p().snapshot().stats.scrub_frames, 3);
+    let to = Us::from_ms(15_900);
+    r.p().commit_scrub(to, SeekMode::Exact);
+    r.wait(4.0, "playing on", |r| r.shown_from(to) >= 24);
+    let s = r.p().snapshot();
+    assert!(!s.scrubbing && s.phase == Some(Phase::Ready));
+    assert!(r.last_heard() > to);
+    assert!(r.errors().is_empty(), "{:?}", r.errors());
+    r.close();
+}

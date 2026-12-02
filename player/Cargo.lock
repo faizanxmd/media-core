@@ -37,6 +37,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "core-engine"
+version = "0.1.0"
+dependencies = [
+ "coreplayer",
+]
+
+[[package]]
 name = "coreplayer"
 version = "0.1.0"
 dependencies = [

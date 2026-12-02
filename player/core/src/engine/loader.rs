@@ -20,7 +20,7 @@ pub(super) struct Roles {
 impl Roles {
     /// What the loader reads: the picture, the sound, and every subtitle track in the file
     /// (they are small, and having them all makes switching subtitles instant).
-    fn read(&self, texts: &[TrackId]) -> Vec<TrackId> {
+    pub fn read(&self, texts: &[TrackId]) -> Vec<TrackId> {
         [self.video, self.audio]
             .into_iter()
             .flatten()
@@ -29,9 +29,26 @@ impl Roles {
     }
 }
 
+/// A seek a `Prewarm` already made: the keyframe it landed on and what it read from there.
+pub(super) struct Primed {
+    pub keyframe: Us,
+    pub packets: Vec<Packet>,
+    /// It read to the end of the file.
+    pub ended: bool,
+}
+
+/// Where the loader goes next; a newer one replaces one not started yet.
+enum Job {
+    Seek(u64, Us),
+    /// Only the picture's keyframe at or before the time, for a preview.
+    Scrub(u64, Us),
+    /// A seek already made: its packets go in, and reading carries on from there.
+    Primed(u64, Us, Primed),
+}
+
 #[derive(Default)]
 struct Pending {
-    seek: Option<(u64, Us)>,
+    job: Option<Job>,
     /// A seek served from the queues: carry on reading, under this generation.
     regen: Option<u64>,
     roles: Option<Roles>,
@@ -46,7 +63,16 @@ pub(super) struct LoaderControl {
 
 impl LoaderControl {
     pub fn seek(&self, gen: u64, to: Us) {
-        lock(&self.m).seek = Some((gen, to));
+        self.job(Job::Seek(gen, to));
+    }
+    pub fn scrub(&self, gen: u64, to: Us) {
+        self.job(Job::Scrub(gen, to));
+    }
+    pub fn primed(&self, gen: u64, to: Us, p: Primed) {
+        self.job(Job::Primed(gen, to, p));
+    }
+    fn job(&self, j: Job) {
+        lock(&self.m).job = Some(j);
         self.cv.notify_all();
     }
     pub fn regen(&self, gen: u64) {
@@ -63,7 +89,7 @@ impl LoaderControl {
     }
     fn wait(&self, d: Duration) {
         let g = lock(&self.m);
-        if g.seek.is_none() && g.roles.is_none() && g.regen.is_none() {
+        if g.job.is_none() && g.roles.is_none() && g.regen.is_none() {
             let _ = self.cv.wait_timeout(g, d);
         }
     }
@@ -151,9 +177,9 @@ pub(super) fn run(
         if core.stopping() {
             return;
         }
-        let (seek, new_roles, regen) = {
+        let (job, new_roles, regen) = {
             let mut p = lock(&ctl.m);
-            (p.seek.take(), p.roles.take(), p.regen.take())
+            (p.job.take(), p.roles.take(), p.regen.take())
         };
         if let Some(g) = regen {
             gen = g;
@@ -164,12 +190,42 @@ pub(super) fn run(
         }
         let lead = roles.video.or(roles.audio);
         let mut attempt = None;
-        if let Some((g, to)) = seek {
-            gen = g;
-            from = to;
+        if let Some(job) = job {
             place = Place::default();
             skip = None;
-            attempt = Some(Some(to));
+            match job {
+                Job::Seek(g, to) => {
+                    gen = g;
+                    from = to;
+                    attempt = Some(Some(to));
+                }
+                Job::Scrub(g, to) => {
+                    gen = g;
+                    from = to;
+                    scrub(&core, &mut *demux, &roles, gen, to);
+                    // Nothing more until the drag ends (a seek) or moves (another scrub).
+                    doing = Doing::Idle;
+                    continue;
+                }
+                Job::Primed(g, to, p) => {
+                    gen = g;
+                    from = to;
+                    core.set_keyframe(gen, p.keyframe);
+                    for pk in p.packets {
+                        place.note(&pk, lead);
+                        route(&core, &roles, &texts, pk, gen);
+                    }
+                    doing = if p.ended {
+                        core.video.end(gen);
+                        core.audio.end(gen);
+                        core.subs.end(gen);
+                        core.send(Msg::LoaderEnded { gen });
+                        Doing::Idle
+                    } else {
+                        Doing::Reading
+                    };
+                }
+            }
         } else if let Doing::Retrying { at, seek } = doing {
             let now = Instant::now();
             if now < at {
@@ -228,16 +284,7 @@ pub(super) fn run(
                         core.send(Msg::LoaderOk { gen });
                     }
                     place.note(&p, lead);
-                    let q = if Some(p.track) == roles.video {
-                        &core.video
-                    } else if Some(p.track) == roles.audio {
-                        &core.audio
-                    } else if texts.contains(&p.track) {
-                        &core.subs
-                    } else {
-                        continue;
-                    };
-                    q.push(p, gen);
+                    route(&core, &roles, &texts, p, gen);
                 }
                 Err(Error::Eof) => {
                     core.video.end(gen);
@@ -268,6 +315,41 @@ pub(super) fn run(
                 break;
             }
         }
+    }
+}
+
+/// A packet to its lane's queue (or nowhere, for a track no lane plays).
+fn route(core: &Core, roles: &Roles, texts: &[TrackId], p: Packet, gen: u64) {
+    let q = if Some(p.track) == roles.video {
+        &core.video
+    } else if Some(p.track) == roles.audio {
+        &core.audio
+    } else if texts.contains(&p.track) {
+        &core.subs
+    } else {
+        return;
+    };
+    q.push(p, gen);
+}
+
+/// A preview: the picture's keyframe at or before `to`, alone, and the end of the picture's
+/// queue behind it (a hardware decoder gives up its last picture only at the end of input).
+fn scrub(core: &Core, demux: &mut dyn Demuxer, roles: &Roles, gen: u64, to: Us) {
+    let Some(video) = roles.video else { return };
+    match demux.scrub_frame(to, video) {
+        Ok((kf, frame)) => {
+            // Kept from the packet's own time: the index may round it.
+            let kf = frame.as_ref().map_or(kf, |p| p.pts.min(kf));
+            core.set_keyframe(gen, kf);
+            if let Some(p) = frame {
+                core.video.push(p, gen);
+            }
+            core.video.end(gen);
+        }
+        // A newer scrub or seek cut it short: it's next.
+        Err(Error::Cancelled) => {}
+        // The drag goes on; the seek that ends it reports what's wrong, if it still is.
+        Err(e) => core.log(&format!("scrub to {to}: {e}")),
     }
 }
 

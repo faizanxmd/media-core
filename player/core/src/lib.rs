@@ -24,6 +24,7 @@ pub mod io;
 pub mod media;
 pub mod platform;
 pub mod sim;
+pub mod stream;
 pub mod subtitle;
 pub mod time;
 

@@ -94,6 +94,8 @@ pub struct Halt {
 #[derive(Debug, Default)]
 struct Held {
     sources: Vec<Weak<Inner>>,
+    /// Other sources (a `core://` connection) cancelled the same way.
+    others: Vec<Weak<dyn ByteSource>>,
     /// Sockets of sources still opening.
     opening: HashMap<u64, TcpStream>,
     next: u64,
@@ -102,16 +104,37 @@ struct Held {
 impl Halt {
     pub fn halt(&self) {
         self.set.store(true, Ordering::Release);
-        let sources: Vec<Arc<Inner>> = {
+        let sources: (Vec<Arc<Inner>>, Vec<Arc<dyn ByteSource>>) = {
             let mut h = self.held();
             for sock in h.opening.values() {
                 abort(sock);
             }
-            h.sources.drain(..).filter_map(|w| w.upgrade()).collect()
+            let others: Vec<_> = h.others.drain(..).filter_map(|w| w.upgrade()).collect();
+            (
+                h.sources.drain(..).filter_map(|w| w.upgrade()).collect(),
+                others,
+            )
         };
         // Outside our lock: a source takes its own.
-        for s in sources {
+        for s in sources.0 {
             s.cancel();
+        }
+        for s in sources.1 {
+            s.cancel();
+        }
+    }
+
+    /// Cancels `source` with the rest when halted (and at once, if it already is).
+    pub fn watch_source(&self, source: Weak<dyn ByteSource>) {
+        {
+            let mut h = self.held();
+            h.others.retain(|w| w.strong_count() > 0);
+            h.others.push(source.clone());
+        }
+        if self.is_set() {
+            if let Some(s) = source.upgrade() {
+                s.cancel();
+            }
         }
     }
 

@@ -11,23 +11,35 @@
 //! Each arrow is a queue tagged with a seek generation. A seek is: bump the generation, clear the
 //! queues, point the loader at the keyframe. Lanes see the new generation, flush, and drop what
 //! comes before the target. Control starts the clock when every lane has its first output.
+//!
+//! Two things make it feel quicker than it is:
+//!
+//! - **Prewarm**: on a title page (or near the end of an episode) the app starts a `Prewarm`.
+//!   It opens the film, picks the tracks, seeks to where playing will start and loads the
+//!   first second or two, all before Play. `Player::open_prepared` takes that live session
+//!   as it is, so Play goes straight to the decoders.
+//! - **Scrubbing**: `Player::scrub` shows the keyframe at or before each point the app drags
+//!   to, one picture per step (over `core://` the server sends just that packet), with the
+//!   sound held paused; `Player::commit_scrub` plays on from where the drag ended.
 
 mod audio;
 mod clock;
 mod control;
 mod core;
 mod loader;
+mod prewarm;
 mod queue;
 mod select;
 mod subs;
 mod video;
 
 pub use self::clock::Clock;
+pub use self::prewarm::{Prewarm, PrewarmState};
 pub use self::select::Prefs;
 pub use crate::subtitle::Cue;
 
 use self::core::{lock, Core, Msg};
-use crate::io::HttpOptions;
+use crate::io::{Halt, HttpOptions};
 use crate::media::{Chapter, Kind, TrackId};
 use crate::platform::Platform;
 use crate::time::Us;
@@ -205,6 +217,8 @@ impl<F: Fn(Event) + Send + Sync> Listener for F {
 pub struct Snapshot {
     pub phase: Option<Phase>,
     pub playing: bool,
+    /// Between `Player::scrub` and `commit_scrub` (or a seek).
+    pub scrubbing: bool,
     pub position: Us,
     pub duration: Option<Us>,
     /// Loaded up to here.
@@ -230,11 +244,23 @@ pub struct Stats {
     pub buffer_bytes: u64,
     pub buffer_ahead_ms: i64,
     pub network_rate: u64,
+    /// Bytes the film's source has taken in so far.
+    pub network_bytes: u64,
     pub reconnects: u32,
-    /// Time from open (or seek) to first frame.
+    /// Time from open (or seek) to first frame. With `Player::open_prepared`: from Play.
     pub startup_ms: u32,
     pub last_seek_ms: u32,
     pub video_stalls: u32,
+    /// The player started from a `Prewarm`'s session (false: it opened the film itself).
+    pub prewarmed: bool,
+    /// Preview pictures shown while scrubbing, and how long the last and the slowest took
+    /// from the app's `scrub` to the screen.
+    pub scrub_frames: u32,
+    pub last_scrub_ms: u32,
+    pub max_scrub_ms: u32,
+    pub avg_scrub_ms: f32,
+    /// Bytes taken in while scrubbing (stale reads cut short included).
+    pub scrub_bytes: u64,
 }
 
 pub struct Player {
@@ -250,16 +276,56 @@ impl Player {
         listener: Arc<dyn Listener>,
         opts: Options,
     ) -> Player {
+        let halt = Arc::new(Halt::default());
+        Player::start(
+            control::Start::Uri(uri.to_string()),
+            halt,
+            platform,
+            listener,
+            opts,
+        )
+    }
+
+    /// Plays the session `prewarm` opened: no connecting, no opening, no seeking, and what it
+    /// loaded goes to the decoders at once. Still opening? This waits for it rather than
+    /// starting over. If it failed on the network, the film is opened afresh; any other
+    /// failure is the player's (`Phase::Failed`), as it would have been opening it here.
+    ///
+    /// `opts` should be what the prewarm was started with: a different `start_at` or tracks
+    /// keep the open session but seek it again.
+    pub fn open_prepared(
+        prewarm: Prewarm,
+        platform: Arc<dyn Platform>,
+        listener: Arc<dyn Listener>,
+        opts: Options,
+    ) -> Player {
+        // The prewarm's requests are the player's now: closing the player cuts them off.
+        let halt = prewarm.halt();
+        Player::start(
+            control::Start::Prepared(prewarm),
+            halt,
+            platform,
+            listener,
+            opts,
+        )
+    }
+
+    fn start(
+        start: control::Start,
+        halt: Arc<Halt>,
+        platform: Arc<dyn Platform>,
+        listener: Arc<dyn Listener>,
+        opts: Options,
+    ) -> Player {
         let (tx, rx) = mpsc::channel();
-        let core = Arc::new(Core::new(platform, listener, opts, tx));
+        let core = Arc::new(Core::new(platform, listener, opts, tx, halt));
         // Until the file is open and the clock set, the position is where it will start.
         *lock(&core.asked) = Some(core.opts.start_at);
         let c = core.clone();
-        let uri = uri.to_string();
         let control = std::thread::Builder::new()
             .name("cp-control".into())
             .spawn(move || {
-                let run = std::panic::AssertUnwindSafe(|| control::run(c.clone(), rx, uri));
+                let run = std::panic::AssertUnwindSafe(|| control::run(c.clone(), rx, start));
                 if let Err(p) = std::panic::catch_unwind(run) {
                     c.crashed(crate::Error::from_panic(p.as_ref()));
                 }
@@ -280,6 +346,20 @@ impl Player {
     pub fn seek(&self, to: Us, mode: SeekMode) {
         *lock(&self.core.asked) = Some(to);
         self.core.send(Msg::Seek(to, mode));
+    }
+    /// Shows the keyframe at or before `to` as a preview, while the app drags through the
+    /// film: the sound pauses (once) and the clock stands at `to`. Call it as often as the
+    /// drag moves; a step not yet shown is passed over for a newer one. End the drag with
+    /// `commit_scrub` (or `seek`).
+    pub fn scrub(&self, to: Us) {
+        *lock(&self.core.asked) = Some(to);
+        self.core.send(Msg::Scrub(to));
+    }
+    /// Ends a drag at `to`: playing (or paused, as the app had it) from there, with sound,
+    /// subtitles and the picture in step.
+    pub fn commit_scrub(&self, to: Us, mode: SeekMode) {
+        *lock(&self.core.asked) = Some(to);
+        self.core.send(Msg::CommitScrub(to, mode));
     }
     pub fn select_audio(&self, id: TrackId) {
         self.core.send(Msg::Audio(id));

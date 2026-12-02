@@ -215,7 +215,7 @@ pub struct AudioParams {
     pub bits: u16,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Track {
     pub id: TrackId,
     pub kind: Kind,
@@ -236,7 +236,7 @@ pub struct Track {
 }
 
 /// Everything known about an opened file before any packet is read.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct MediaInfo {
     /// "matroska", "mp4".
     pub container: &'static str,
@@ -257,14 +257,14 @@ impl MediaInfo {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Chapter {
     pub start: Us,
     pub title: String,
 }
 
 /// One compressed frame (or audio access unit) as the container stored it.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct Packet {
     pub track: TrackId,
     pub pts: Us,

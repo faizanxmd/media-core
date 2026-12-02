@@ -12,6 +12,9 @@ use crate::io::{Reader, Source};
 use crate::media::{MediaInfo, Packet, TrackId};
 use crate::time::Us;
 
+/// Packets `Demuxer::scrub_frame` reads looking for the keyframe before it gives up.
+const SCRUB_LOOK: usize = 4096;
+
 pub trait Demuxer: Send {
     fn info(&self) -> &MediaInfo;
 
@@ -28,6 +31,34 @@ pub trait Demuxer: Send {
     /// Keyframe times of the main video track, when the file has an index.
     fn keyframes(&self) -> &[Us] {
         &[]
+    }
+
+    /// A preview while scrubbing: the keyframe of `video` at or before `to`, and that one
+    /// packet alone (None when the track has no keyframe from there on). Afterwards the read
+    /// position is undefined until the next `seek`.
+    ///
+    /// This default seeks and reads up to the keyframe; a demuxer whose packets come over a
+    /// network (`core://`) asks its server for just that packet instead.
+    fn scrub_frame(&mut self, to: Us, video: TrackId) -> Result<(Us, Option<Packet>)> {
+        let kf = self.seek(to)?;
+        // The keyframe is the track's first packet after a seek; other tracks' packets
+        // interleaved before it are passed over, but never a whole film of them.
+        for _ in 0..SCRUB_LOOK {
+            match self.read() {
+                Ok(p) if p.track == video && p.key => return Ok((kf, Some(p))),
+                Ok(_) => {}
+                Err(Error::Eof) => break,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok((kf, None))
+    }
+
+    /// A second demuxer over the same file that shares what opening this one parsed (tracks,
+    /// index), so it reads nothing to get going: at the start, every track selected. None
+    /// when this container can't (it learns its index as it reads).
+    fn fork(&self) -> Option<Box<dyn Demuxer>> {
+        None
     }
 }
 

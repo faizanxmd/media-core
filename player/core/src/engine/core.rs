@@ -18,6 +18,10 @@ use std::time::{Duration, Instant};
 pub(super) enum Msg {
     Play(bool),
     Seek(Us, SeekMode),
+    /// A preview frame while the app drags through the film.
+    Scrub(Us),
+    /// The drag ended here: play on from it.
+    CommitScrub(Us, SeekMode),
     Audio(TrackId),
     Subtitle(Option<TrackId>),
     Stop,
@@ -133,6 +137,10 @@ pub(super) struct Core {
     pub replace_video: AtomicBool,
     /// Control's word to the audio lane: the output should be playing.
     pub audio_run: AtomicBool,
+    /// The app is dragging through the film: only preview pictures move, and the audio lane
+    /// holds still (paused once, flushed once when the drag ends) instead of following
+    /// every preview's generation.
+    pub scrubbing: AtomicBool,
     pub volume: Mutex<f32>,
     /// The sound for the audio lane to pick up at the next generation.
     pub audio_next: Mutex<Option<AudioWant>>,
@@ -148,13 +156,15 @@ pub(super) struct Core {
 }
 
 impl Core {
+    /// `halt` cuts off the film's network requests when the player closes: a new one, or
+    /// the one a `Prewarm` opened the film under.
     pub fn new(
         platform: Arc<dyn Platform>,
         listener: Arc<dyn Listener>,
         mut opts: Options,
         tx: Sender<Msg>,
+        halt: Arc<Halt>,
     ) -> Core {
-        let halt = Arc::new(Halt::default());
         opts.http.halt = Some(halt.clone());
         let video = Queue::new(History {
             time: opts.history,
@@ -194,6 +204,7 @@ impl Core {
             audio_passthrough: AtomicBool::new(false),
             replace_video: AtomicBool::new(false),
             audio_run: AtomicBool::new(false),
+            scrubbing: AtomicBool::new(false),
             volume: Mutex::new(1.0),
             audio_next: Mutex::new(None),
             stats: Mutex::new(Stats::default()),
@@ -321,11 +332,13 @@ impl Core {
         if let Some(src) = lock(&self.source).as_ref() {
             let s = src.stats();
             stats.network_rate = s.rate;
+            stats.network_bytes = s.bytes_in;
             stats.reconnects = s.reconnects;
         }
         Snapshot {
             phase: *lock(&self.phase),
             playing: self.playing.load(Ordering::Relaxed),
+            scrubbing: self.scrubbing.load(Ordering::Relaxed),
             position,
             duration,
             buffered,

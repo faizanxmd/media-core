@@ -3,7 +3,7 @@
 // Each test file uses only some of this.
 #![allow(dead_code)]
 
-use coreplayer::engine::{Event, Options, Phase, Player};
+use coreplayer::engine::{Event, Options, Phase, Player, Prewarm};
 use coreplayer::io::HttpOptions;
 use coreplayer::sim::{SimConfig, SimPlatform, World};
 use coreplayer::Us;
@@ -77,6 +77,29 @@ pub fn start_on(uri: &str, opts: Options, cfg: SimConfig) -> Run {
     let e = events.clone();
     let player = Player::open(
         uri,
+        platform,
+        Arc::new(move |ev: Event| e.lock().unwrap().push(ev)),
+        opts,
+    );
+    Run {
+        player: Some(player),
+        events,
+        world,
+    }
+}
+
+/// A simulated device to prewarm on, then play on with `start_prepared`.
+pub fn sim() -> Arc<SimPlatform> {
+    Arc::new(SimPlatform::new(SimConfig::default()))
+}
+
+/// Presses Play on a prewarmed session, on the device it was prewarmed for.
+pub fn start_prepared(pw: Prewarm, platform: Arc<SimPlatform>, opts: Options) -> Run {
+    let world = platform.world.clone();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let e = events.clone();
+    let player = Player::open_prepared(
+        pw,
         platform,
         Arc::new(move |ev: Event| e.lock().unwrap().push(ev)),
         opts,
@@ -174,6 +197,15 @@ impl Run {
                 _ => None,
             })
             .expect("opened")
+    }
+
+    /// Whether the first picture is up.
+    pub fn first_frame(&self) -> bool {
+        self.events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| matches!(e, Event::FirstFrame))
     }
 
     pub fn shown_from(&self, t: Us) -> usize {

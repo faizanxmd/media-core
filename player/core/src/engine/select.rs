@@ -47,12 +47,24 @@ pub(super) struct VideoSetup {
     pub cfg: codec::DecoderConfig,
 }
 
+/// The main video track: the file's default, or its first.
+fn main_video(info: &MediaInfo) -> Option<&Track> {
+    info.of_kind(Kind::Video)
+        .find(|t| t.default)
+        .or_else(|| info.of_kind(Kind::Video).next())
+}
+
+/// The main video track when this device can decode it, found without making a decoder
+/// (`video` makes one, for the same track).
+pub(super) fn video_track(info: &MediaInfo, p: &dyn Platform) -> Option<TrackId> {
+    let t = main_video(info)?;
+    let ok = codec::options(t).is_ok_and(|o| o.iter().any(|c| p.supports(c)));
+    ok.then_some(t.id)
+}
+
 /// The main video track with the best decoder the device has for it.
 pub(super) fn video(info: &MediaInfo, p: &dyn Platform) -> Option<Result<VideoSetup>> {
-    let t = info
-        .of_kind(Kind::Video)
-        .find(|t| t.default)
-        .or_else(|| info.of_kind(Kind::Video).next())?;
+    let t = main_video(info)?;
     let options = match codec::options(t) {
         Ok(o) => o,
         Err(e) => return Some(Err(e)),

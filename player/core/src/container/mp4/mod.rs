@@ -21,6 +21,7 @@ use crate::io::Reader;
 use crate::media::{Codec, Kind, MediaInfo, Packet, TrackId};
 use crate::time::Us;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 pub struct Mp4Format;
 
@@ -63,9 +64,10 @@ struct Fragments {
 pub struct Mp4 {
     r: Reader,
     info: MediaInfo,
-    defs: Vec<TrackDef>,
-    /// Per player track: its samples, in decode order.
-    samples: Vec<Vec<Sample>>,
+    defs: Arc<[TrackDef]>,
+    /// Per player track: its samples, in decode order (shared with forks until a fragment
+    /// adds to them).
+    samples: Arc<Vec<Vec<Sample>>>,
     /// Per player track: the next sample to read.
     next: Vec<usize>,
     selected: Vec<bool>,
@@ -198,8 +200,8 @@ impl Mp4 {
         let mut m = Mp4 {
             r,
             info,
-            defs,
-            samples,
+            defs: defs.into(),
+            samples: Arc::new(samples),
             next: vec![0; n],
             selected: vec![true; n],
             main,
@@ -408,7 +410,7 @@ impl Mp4 {
                     next_dts,
                 )?;
                 if let Some(i) = self.defs.iter().position(|d| d.file_id == id) {
-                    self.samples[i].extend(list);
+                    Arc::make_mut(&mut self.samples)[i].extend(list);
                 }
             }
             return Ok(true);
@@ -435,7 +437,7 @@ impl Mp4 {
         let look = to - Us::from_ms(250);
         let i = f.index.partition_point(|e| e.0 <= look).saturating_sub(1);
         let (time, at) = f.index[i];
-        for list in &mut self.samples {
+        for list in Arc::make_mut(&mut self.samples) {
             list.clear();
         }
         self.next.fill(0);
@@ -553,6 +555,25 @@ impl Demuxer for Mp4 {
 
     fn keyframes(&self) -> &[Us] {
         &self.keyframes
+    }
+
+    fn fork(&self) -> Option<Box<dyn Demuxer>> {
+        if self.frags.is_some() {
+            return None; // learnt fragment by fragment: a fork would have to learn it again
+        }
+        let n = self.defs.len();
+        Some(Box::new(Mp4 {
+            r: Reader::new(self.r.source().clone()),
+            info: self.info.clone(),
+            defs: self.defs.clone(),
+            samples: self.samples.clone(),
+            next: vec![0; n],
+            selected: vec![true; n],
+            main: self.main,
+            keyframes: self.keyframes.clone(),
+            frags: None,
+            len: self.len,
+        }))
     }
 }
 

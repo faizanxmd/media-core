@@ -2,14 +2,23 @@
 //!
 //!   mcplay play <file|url> [--for 20] [--start 600] [--seek 5:3600 …] [--pause 8:2 …]
 //!                          [--decode-ms 6] [--no-dv] [--no-passthrough] [--audio A:N] [--subs A:N]
-//!                          [--sidecar file.srt]
+//!                          [--sidecar file.srt] [--prewarm 5]
+//!                          [--scrub A:B …] [--scrub-burst A:FROM:TO:N] [--commit A:B]
 //!
 //! `--seek A:B` seeks to B seconds when A seconds have passed; `--pause A:D` pauses at A for D.
+//! Times count from Play.
+//!
+//! `--prewarm S` plays a title page left open for S seconds: the film is prewarmed (opened,
+//! sought, its start loaded) and then Play is pressed; the report says how long Play took to
+//! the first picture. Without it the film is opened at Play, cold.
+//!
+//! `--scrub A:B` drags to B at A (a preview: the keyframe alone); `--scrub-burst A:F:T:N`
+//! drags from F to T in N steps 50 ms apart from A; `--commit A:B` lets go at B and plays on.
 
-use coreplayer::engine::{Event, Listener, Options, Player, SeekMode};
+use coreplayer::engine::{Event, Listener, Options, Player, Prewarm, PrewarmState, SeekMode};
 use coreplayer::sim::{SimConfig, SimPlatform};
 use coreplayer::{Error, Us};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 enum Act {
@@ -17,6 +26,8 @@ enum Act {
     Pause(Duration),
     Audio(u32),
     Subs(u32),
+    Scrub(Us),
+    Commit(Us),
 }
 
 pub fn run(a: &[String]) -> coreplayer::Result<()> {
@@ -31,6 +42,7 @@ pub fn run(a: &[String]) -> coreplayer::Result<()> {
     };
     let mut cfg = SimConfig::default();
     let mut plan: Vec<(f64, Act)> = Vec::new();
+    let mut prewarm: Option<f64> = None;
     let mut i = 1;
     let num = |s: Option<&String>| -> coreplayer::Result<f64> {
         s.and_then(|x| x.parse().ok())
@@ -58,6 +70,37 @@ pub fn run(a: &[String]) -> coreplayer::Result<()> {
             "--pause" => {
                 let (at, d) = pair(a.get(i + 1))?;
                 plan.push((at, Act::Pause(Duration::from_secs_f64(d))));
+            }
+            "--prewarm" => prewarm = Some(num(a.get(i + 1))?),
+            "--scrub" => {
+                let (at, to) = pair(a.get(i + 1))?;
+                plan.push((at, Act::Scrub(Us::from_secs_f64(to))));
+            }
+            "--commit" => {
+                let (at, to) = pair(a.get(i + 1))?;
+                plan.push((at, Act::Commit(Us::from_secs_f64(to))));
+            }
+            "--scrub-burst" => {
+                let bad = || Error::malformed("expected A:FROM:TO:N");
+                let v: Vec<f64> = a
+                    .get(i + 1)
+                    .ok_or_else(bad)?
+                    .split(':')
+                    .map(|x| x.parse().map_err(|_| bad()))
+                    .collect::<coreplayer::Result<_>>()?;
+                let [at, from, to, n] = v[..] else {
+                    return Err(bad());
+                };
+                let n = (n as usize).max(1);
+                for k in 0..n {
+                    let f = if n == 1 {
+                        1.0
+                    } else {
+                        k as f64 / (n - 1) as f64
+                    };
+                    let t = from + (to - from) * f;
+                    plan.push((at + 0.05 * k as f64, Act::Scrub(Us::from_secs_f64(t))));
+                }
             }
             "--audio" => {
                 let (at, t) = pair(a.get(i + 1))?;
@@ -100,8 +143,13 @@ pub fn run(a: &[String]) -> coreplayer::Result<()> {
     let platform = Arc::new(SimPlatform::new(cfg));
     let world = platform.world.clone();
     let t0 = Instant::now();
+    let first_frame: Arc<Mutex<Option<Instant>>> = Arc::default();
+    let ff = first_frame.clone();
     let log: Arc<dyn Listener> = Arc::new(move |e: Event| {
         let t = t0.elapsed().as_secs_f64();
+        if matches!(e, Event::FirstFrame) {
+            ff.lock().unwrap().get_or_insert_with(Instant::now);
+        }
         match e {
             Event::Opened(o) => {
                 println!(
@@ -145,12 +193,42 @@ pub fn run(a: &[String]) -> coreplayer::Result<()> {
             e => println!("{t:7.3}  {e:?}"),
         }
     });
-    let player = Player::open(&uri, platform.clone(), log, opts);
+    let (player, pressed) = match prewarm {
+        Some(wait) => {
+            println!("  0.000  > title page: prewarming");
+            let pw = Prewarm::start(&uri, platform.clone(), opts.clone());
+            let st = pw.wait(Duration::from_secs_f64(wait));
+            if st != PrewarmState::Opening && st != PrewarmState::Loading {
+                println!(
+                    "{:7.3}  prewarm {st:?}, {} loaded{}",
+                    t0.elapsed().as_secs_f64(),
+                    pw.loaded(),
+                    pw.error().map(|e| format!(": {e}")).unwrap_or_default()
+                );
+            }
+            let rest = Duration::from_secs_f64(wait).saturating_sub(t0.elapsed());
+            std::thread::sleep(rest);
+            println!(
+                "{:7.3}  > play (prewarm {:?})",
+                t0.elapsed().as_secs_f64(),
+                pw.state()
+            );
+            let pressed = Instant::now();
+            (
+                Player::open_prepared(pw, platform.clone(), log, opts),
+                pressed,
+            )
+        }
+        None => (
+            Player::open(&uri, platform.clone(), log, opts),
+            Instant::now(),
+        ),
+    };
     let mut next = 0;
     let mut last_print = 0.0;
     let mut paused_until: Option<Instant> = None;
-    while t0.elapsed().as_secs_f64() < secs {
-        let now = t0.elapsed().as_secs_f64();
+    while pressed.elapsed().as_secs_f64() < secs {
+        let now = pressed.elapsed().as_secs_f64();
         if let Some(u) = paused_until {
             if Instant::now() >= u {
                 player.play();
@@ -177,6 +255,14 @@ pub fn run(a: &[String]) -> coreplayer::Result<()> {
                     println!("{now:7.3}  > subtitle track {t}");
                     player.select_subtitle(Some(t));
                 }
+                Act::Scrub(to) => {
+                    println!("{now:7.3}  > scrub {to}");
+                    player.scrub(to);
+                }
+                Act::Commit(to) => {
+                    println!("{now:7.3}  > let go at {to}");
+                    player.commit_scrub(to, SeekMode::Exact);
+                }
             }
             next += 1;
         }
@@ -200,7 +286,31 @@ pub fn run(a: &[String]) -> coreplayer::Result<()> {
     }
     let snap = player.snapshot();
     drop(player);
+    let ff = *first_frame.lock().unwrap();
     report(&world.lock().unwrap(), &snap);
+    match ff {
+        Some(at) => println!(
+            "press Play to first picture: {:.1} ms ({})",
+            at.duration_since(pressed).as_secs_f64() * 1000.0,
+            if snap.stats.prewarmed {
+                "prewarmed"
+            } else {
+                "cold open"
+            }
+        ),
+        None => println!("press Play to first picture: never"),
+    }
+    let s = &snap.stats;
+    if s.scrub_frames > 0 {
+        println!(
+            "scrub: {} previews shown, latency avg {:.1} ms, last {} ms, max {} ms, {:.0} KB each",
+            s.scrub_frames,
+            s.avg_scrub_ms,
+            s.last_scrub_ms,
+            s.max_scrub_ms,
+            s.scrub_bytes as f64 / s.scrub_frames as f64 / 1024.0
+        );
+    }
     Ok(())
 }
 

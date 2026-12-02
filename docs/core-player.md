@@ -83,6 +83,54 @@ cargo run --release -p mcplay -- play http://10.0.0.2:8780/api/v1/stream/abc --s
 `play` reports startup and seek times, dropped frames, A/V sync and frame pacing. `MCPLAY_AUTH` sets the
 Authorization header for a server stream.
 
+## Streaming packets: `core://`
+
+Over HTTP the player fetches a file's bytes and demuxes them itself. `core-engine` (`player/server`) is a
+small Rust server that demuxes on the server instead, with the same demuxers, and sends the player only the
+packets of the tracks it plays, over one TCP connection (`core/src/stream/proto.rs` has the wire format).
+A seek is one message on that connection; every packet carries the seek it belongs to, so stale ones are
+dropped without another round trip. `CoreStreamDemuxer` (`core/src/stream/client.rs`) is just another
+`Demuxer`, so the engine doesn't change, and a dropped connection is picked up again by the loader's
+usual retry. The player acknowledges what it receives and the server keeps only about two
+bandwidth-delay products in flight (`server/src/flow.rs`, measured per connection), so a seek on slow Wi-Fi
+waits behind a few hundred KB of old packets instead of the megabytes TCP's buffers would hold. A parsed
+film is kept and forked for each new connection (`Demuxer::fork`), so opening it again reads nothing from
+disk, and `Handle::warm` parses one ahead of time. Sound tracks in files beside a film
+(`Film.mc.en.stereo.m4a`) show up as more tracks of the film.
+
+```sh
+cargo run --release -p core-engine -- --root /srv/media --listen 0.0.0.0:8781 --token "$TOKEN"
+cargo run --release -p mcplay -- play "core://10.0.0.2:8781/Movies/Film%20(2024)/Film%20(2024).mkv"
+cargo test -p core-engine --test compare -- --nocapture   # http:// against core:// on the test clips
+```
+
+The key can also come from `CORE_ENGINE_TOKEN`, which keeps it out of the process list.
+
+## Instant start: `Prewarm`
+
+An app that expects Play soon (a title page opens, an episode nears its end) starts
+`engine::Prewarm::start(uri, platform, opts)`. On a thread of its own it connects, opens the film, picks
+the tracks the player would (`opts.prefs`), seeks to `opts.start_at` and loads a second or two from the
+keyframe, without making any decoder. `Player::open_prepared(prewarm, …)` then takes that live session:
+no connect, `OPEN`, `MANIFEST` or `SEEK`, and the loaded packets go straight to the decoders. Play pressed
+while it is still opening waits for it; dropping it (the viewer backed out) halts it at once, connection
+and thread included; if it failed on the network the player opens the film afresh, and any other failure
+is reported as an open would report it. It works the same for files and `http://`.
+
+## Live scrubbing
+
+`Player::scrub(to)` shows the keyframe at or before `to` while the viewer drags; call it on every move and
+end with `Player::commit_scrub(to, mode)` (or `seek`). Over `core://` each step is one `SCRUB` message,
+and the server answers with that keyframe alone: no sound, no subtitles, no other pictures, never held
+back by the flow-control window, then nothing until the next request. Other sources use
+`Demuxer::scrub_frame`'s default (seek, read to the keyframe). The sound pauses once and is flushed once
+when the drag ends; steps not yet sent are passed over for the newest one.
+
+```sh
+mcplay play "core://…/Film.mkv" --prewarm 5                    # Play after 5 s on the title page
+mcplay play "core://…/Film.mkv" --scrub-burst 3:600:900:20 --commit 5:900
+```
+
 ## Checks
 
 ```sh

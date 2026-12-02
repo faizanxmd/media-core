@@ -19,6 +19,7 @@ use crate::io::Reader;
 use crate::media::{Chapter, Kind, MediaInfo, Packet, TrackId};
 use crate::time::Us;
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 pub struct Matroska;
 
@@ -60,8 +61,8 @@ pub struct Mkv {
     segment: u64,
     segment_end: Option<u64>,
     first_cluster: u64,
-    cues: Vec<Cue>,
-    keyframes: Vec<Us>,
+    cues: Arc<[Cue]>,
+    keyframes: Arc<[Us]>,
     // Reading state.
     in_cluster: bool,
     cluster_end: Option<u64>,
@@ -115,8 +116,8 @@ impl Mkv {
             segment: seg.data,
             segment_end: seg.end(),
             first_cluster: 0,
-            cues: Vec::new(),
-            keyframes: Vec::new(),
+            cues: Arc::from([]),
+            keyframes: Arc::from([]),
             in_cluster: false,
             cluster_end: None,
             cluster_ts: 0,
@@ -130,6 +131,28 @@ impl Mkv {
         let start = m.first_cluster;
         m.r.jump(start);
         Ok(m)
+    }
+
+    /// A fresh demuxer sharing everything `open` parsed, at the first cluster.
+    fn forked(&self) -> Mkv {
+        let mut r = Reader::new(self.r.source().clone());
+        r.jump(self.first_cluster);
+        Mkv {
+            r,
+            info: self.info.clone(),
+            extra: self.extra.clone(),
+            selected: vec![true; self.info.tracks.len()],
+            scale_ns: self.scale_ns,
+            segment: self.segment,
+            segment_end: self.segment_end,
+            first_cluster: self.first_cluster,
+            cues: self.cues.clone(),
+            keyframes: self.keyframes.clone(),
+            in_cluster: false,
+            cluster_end: None,
+            cluster_ts: 0,
+            pending: VecDeque::new(),
+        }
     }
 
     fn read_header(&mut self) -> Result<()> {
@@ -290,7 +313,7 @@ impl Mkv {
         })?;
         cues.sort_by_key(|c| c.time);
         cues.dedup_by_key(|c| c.time);
-        self.cues = cues;
+        self.cues = cues.into();
         Ok(())
     }
 
@@ -445,5 +468,9 @@ impl Demuxer for Mkv {
 
     fn keyframes(&self) -> &[Us] {
         &self.keyframes
+    }
+
+    fn fork(&self) -> Option<Box<dyn Demuxer>> {
+        Some(Box::new(self.forked()))
     }
 }

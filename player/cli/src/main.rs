@@ -6,12 +6,12 @@
 //!   mcplay bench   <file|url>                  read every packet, report speed
 //!   mcplay play    <file|url> [opts]           run the whole engine on simulated hardware
 //!
-//! A url may carry a key: MCPLAY_AUTH="Bearer …".
+//! A url (http:// or core://host:port/path) may carry a key: MCPLAY_AUTH="Bearer …".
 
 mod play;
 
 use coreplayer::container;
-use coreplayer::io::{self, HttpOptions};
+use coreplayer::io::HttpOptions;
 use coreplayer::media::Kind;
 use coreplayer::{Error, Us};
 use std::process::exit;
@@ -47,7 +47,7 @@ pub fn http_options() -> HttpOptions {
 
 pub fn open(uri: Option<&String>) -> coreplayer::Result<Box<dyn container::Demuxer>> {
     let uri = uri.ok_or_else(|| Error::malformed("no file given"))?;
-    container::open(io::open(uri, http_options())?)
+    Ok(coreplayer::stream::open(uri, http_options())?.1)
 }
 
 fn probe(a: &[String]) -> coreplayer::Result<()> {

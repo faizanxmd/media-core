@@ -3,15 +3,21 @@
 //! Phases: Opening → Buffering → Ready ⇄ Buffering … → Ended (or Failed). Within Ready the
 //! clock runs only while the app wants to play. Every seek, track change and recovery goes
 //! through `seek`, so there is exactly one way the pipeline restarts.
+//!
+//! Scrubbing sits beside that: while the app drags, each step is a generation of its own
+//! that loads one keyframe and nothing else (`scrub`), the clock stands still and the sound
+//! holds; letting go is a seek like any other.
 
 use super::core::{lock, AudioWant, Core, Msg, SeekTarget};
-use super::loader::{self, LoaderControl, Roles};
-use super::select::{self, VideoSetup};
-use super::{audio, subs, video, Event, Opened, Phase, SeekMode};
-use crate::container;
+use super::loader::{self, LoaderControl, Primed, Roles};
+use super::prewarm::{Prewarm, Warm};
+use super::select::{self, Prefs, VideoSetup};
+use super::{audio, subs, video, Event, Opened, Options, Phase, SeekMode};
+use crate::container::Demuxer;
 use crate::error::{Error, Result};
-use crate::io;
-use crate::media::{Kind, MediaInfo};
+use crate::io::Source;
+use crate::media::{Kind, MediaInfo, TrackId};
+use crate::platform::Platform;
 use crate::time::Us;
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
@@ -87,15 +93,33 @@ struct Ctl {
     loader_dead: Option<Error>,
     /// When the current wait for data began (entering Buffering).
     dry_since: Instant,
+    /// Between the app's first `scrub` and the seek that ends the drag.
+    scrubbing: bool,
+    /// When the current scrub step was asked for, and the source's byte count when the last
+    /// preview landed (for the stats).
+    scrub_at: Instant,
+    scrub_mark: u64,
+    scrub_ms_sum: u64,
+}
+
+/// How the player gets its film.
+pub(super) enum Start {
+    Uri(String),
+    /// A session a prewarm opened (or is still opening).
+    Prepared(Prewarm),
 }
 
 /// Restarts of a frozen video decoder in `STALL_WINDOW` before giving up on it.
 const MAX_STALL_RESTARTS: usize = 3;
 const STALL_WINDOW: Duration = Duration::from_secs(30);
 
-pub(super) fn run(core: Arc<Core>, rx: Receiver<Msg>, uri: String) {
+pub(super) fn run(core: Arc<Core>, rx: Receiver<Msg>, start: Start) {
     let opened_at = Instant::now();
-    let mut ctl = match open(&core, &uri) {
+    let (opened, primed) = match start {
+        Start::Uri(uri) => (open(&core, &uri), None),
+        Start::Prepared(pw) => prepared(&core, pw),
+    };
+    let mut ctl = match opened {
         Ok(c) => c,
         Err(e) => {
             // Whatever decoders open() made were dropped on the way out, and its claim on
@@ -116,7 +140,8 @@ pub(super) fn run(core: Arc<Core>, rx: Receiver<Msg>, uri: String) {
     };
     ctl.seek_at = opened_at;
     let start = core.opts.start_at;
-    ctl.seek(start, SeekMode::Exact);
+    // From the prewarm's seek and packets when it made the same choices; else as usual.
+    ctl.seek_from(start, SeekMode::Exact, primed);
     {
         // The clock stands at the start now: it tells the position from here.
         let mut asked = lock(&core.asked);
@@ -156,16 +181,100 @@ fn set_phase(core: &Core, p: Phase) {
     }
 }
 
-fn open(core: &Arc<Core>, uri: &str) -> Result<Ctl> {
-    let source = io::open(uri, core.opts.http.clone())?;
-    *lock(&core.source) = Some(source.clone());
-    let demux = container::open(source)?;
+/// The film as the player sees it: the container's tracks, and the subtitle files beside it.
+pub(super) fn film_info(demux: &dyn Demuxer, opts: &Options) -> MediaInfo {
     let mut info = demux.info().clone();
-    for (i, s) in core.opts.sidecars.iter().enumerate() {
+    for (i, s) in opts.sidecars.iter().enumerate() {
         info.tracks
             .push(s.track(crate::subtitle::SIDECAR_BASE + i as u32));
     }
-    let info = Arc::new(info);
+    info
+}
+
+/// The tracks playing starts with, chosen without making anything (as `open_with` chooses
+/// them), and the subtitle tracks the loader reads.
+pub(super) fn pick_tracks(
+    info: &MediaInfo,
+    p: &dyn Platform,
+    prefs: &Prefs,
+) -> (Roles, Vec<TrackId>) {
+    let audio = select::pick_audio(info, p, prefs);
+    let lang = audio
+        .and_then(|id| info.track(id))
+        .map(|t| t.language.clone());
+    let roles = Roles {
+        video: select::video_track(info, p),
+        audio,
+        subtitle: select::pick_subtitle(info, prefs, lang.as_deref()),
+    };
+    (roles, text_tracks(info))
+}
+
+/// Every subtitle track the player can show: all are loaded, for instant switching.
+fn text_tracks(info: &MediaInfo) -> Vec<TrackId> {
+    info.tracks
+        .iter()
+        .filter(|t| t.kind == Kind::Subtitle && crate::subtitle::supported(&t.codec))
+        .map(|t| t.id)
+        .collect()
+}
+
+/// A time to start or seek to, inside the film.
+pub(super) fn clamp(to: Us, duration: Option<Us>) -> Us {
+    match duration {
+        Some(d) => to.min(d - Us::from_ms(500)).max(Us::ZERO),
+        None => to.max(Us::ZERO),
+    }
+}
+
+/// Takes over a prewarm's session, waiting for it if it's still at work. Its seek and
+/// packets come back for the first seek when it chose as the player does now.
+fn prepared(core: &Arc<Core>, pw: Prewarm) -> (Result<Ctl>, Option<Primed>) {
+    let uri = pw.uri().to_string();
+    let waited = Instant::now();
+    match pw.take(|| core.stopping()) {
+        None | Some(Err(Error::Cancelled)) => (Err(Error::Cancelled), None),
+        Some(Ok(w)) => {
+            let ms = waited.elapsed().as_millis();
+            core.log(&format!("prewarmed session taken over (waited {ms} ms)"));
+            let Warm {
+                source,
+                demux,
+                roles,
+                target,
+                primed,
+            } = w;
+            match open_with(core, source, demux) {
+                Ok(ctl) => {
+                    core.stats().prewarmed = true;
+                    let same = ctl.roles == roles && ctl.clamp(core.opts.start_at) == target;
+                    if !same {
+                        core.log("prewarm chose otherwise: seeking again");
+                    }
+                    (Ok(ctl), same.then_some(primed))
+                }
+                Err(e) => (Err(e), None),
+            }
+        }
+        // The network let it down: the film may open now.
+        Some(Err(e)) if e.is_transient() => {
+            core.log(&format!("prewarm failed ({e}): opening afresh"));
+            (open(core, &uri), None)
+        }
+        Some(Err(e)) => (Err(e), None),
+    }
+}
+
+fn open(core: &Arc<Core>, uri: &str) -> Result<Ctl> {
+    // A file, `http://` (we demux its bytes) or `core://` (the server sends packets).
+    let (source, demux) = crate::stream::open(uri, core.opts.http.clone())?;
+    open_with(core, source, demux)
+}
+
+/// Chooses tracks and decoders for an opened film and starts the threads.
+fn open_with(core: &Arc<Core>, source: Source, demux: Box<dyn Demuxer>) -> Result<Ctl> {
+    *lock(&core.source) = Some(source);
+    let info = Arc::new(film_info(demux.as_ref(), &core.opts));
     *lock(&core.duration) = info.duration;
     let p = core.platform.as_ref();
     let prefs = &core.opts.prefs;
@@ -245,12 +354,7 @@ fn open(core: &Arc<Core>, uri: &str) -> Result<Ctl> {
     };
     {
         let (c, l) = (core.clone(), loader.clone());
-        let texts = info
-            .tracks
-            .iter()
-            .filter(|t| t.kind == Kind::Subtitle && crate::subtitle::supported(&t.codec))
-            .map(|t| t.id)
-            .collect();
+        let texts = text_tracks(&info);
         others.push(spawn(
             "cp-loader",
             Msg::LoaderCrashed,
@@ -325,6 +429,10 @@ fn open(core: &Arc<Core>, uri: &str) -> Result<Ctl> {
         trouble_shown: false,
         loader_dead: None,
         dry_since: Instant::now(),
+        scrubbing: false,
+        scrub_at: Instant::now(),
+        scrub_mark: 0,
+        scrub_ms_sum: 0,
     })
 }
 
@@ -347,7 +455,7 @@ impl Ctl {
     }
 
     fn handle(&mut self, m: Msg) {
-        if let Msg::Seek(to, _) = &m {
+        if let Msg::Seek(to, _) | Msg::Scrub(to) | Msg::CommitScrub(to, _) = &m {
             let mut asked = lock(&self.core.asked);
             if *asked == Some(*to) {
                 *asked = None;
@@ -363,7 +471,8 @@ impl Ctl {
                 let was = self.core.playing.swap(on, Ordering::Relaxed);
                 if on && self.phase == Phase::Ended {
                     self.seek(Us::ZERO, SeekMode::Exact);
-                } else if was != on && self.phase == Phase::Ready {
+                } else if was != on && self.phase == Phase::Ready && !self.scrubbing {
+                    // (While scrubbing the choice waits for the drag to end.)
                     if on {
                         self.start_clock();
                     } else {
@@ -371,7 +480,9 @@ impl Ctl {
                     }
                 }
             }
-            Msg::Seek(to, mode) => {
+            Msg::Scrub(to) => self.scrub(to),
+            // Letting go of a drag is a seek: from the buffer if it can, else the file.
+            Msg::Seek(to, mode) | Msg::CommitScrub(to, mode) => {
                 self.seek_at = Instant::now();
                 // A new place: its network luck starts afresh.
                 self.rebuffers = 0;
@@ -387,6 +498,9 @@ impl Ctl {
             Msg::Audio(id) => self.switch_audio(id),
             Msg::Subtitle(id) => self.switch_subtitle(id),
             Msg::Stop => {}
+            Msg::VideoReady { gen, pts } if gen == self.gen && self.scrubbing => {
+                self.scrub_shown(pts)
+            }
             Msg::VideoReady { gen, pts } if gen == self.gen => {
                 self.video_ready = Some(pts);
                 let ms = self.seek_at.elapsed().as_millis() as u32;
@@ -412,8 +526,9 @@ impl Ctl {
             },
             // After in-buffer seeks the loader may still report under an older generation.
             Msg::LoaderEnded { gen } if gen >= self.stream => self.loader_ended = true,
-            Msg::VideoStall { gen } if gen == self.gen => self.stalled(),
-            Msg::Repaired { kind, gen } if gen == self.gen => {
+            // While scrubbing every step starts the decoder again anyway.
+            Msg::VideoStall { gen } if gen == self.gen && !self.scrubbing => self.stalled(),
+            Msg::Repaired { kind, gen } if gen == self.gen && !self.scrubbing => {
                 self.core
                     .log(&format!("{kind:?} decoder replaced: restarting here"));
                 self.restart();
@@ -540,9 +655,87 @@ impl Ctl {
     }
 
     fn clamp(&self, to: Us) -> Us {
-        match self.info.duration {
-            Some(d) => to.min(d - Us::from_ms(500)).max(Us::ZERO),
-            None => to.max(Us::ZERO),
+        clamp(to, self.info.duration)
+    }
+
+    /// One step of a drag: the keyframe at or before `to`, on screen, alone. The clock
+    /// stands at `to`; the sound pauses at the first step and holds until the drag ends.
+    fn scrub(&mut self, to: Us) {
+        let to = self.clamp(to);
+        let now = self.core.now_ns();
+        let first = !self.scrubbing;
+        if first {
+            self.scrubbing = true;
+            // Before the generation moves: the audio lane must not take it for a seek.
+            self.core.scrubbing.store(true, Ordering::Release);
+            self.stop_clock();
+            self.scrub_mark = self.source_bytes();
+        }
+        self.target = to;
+        self.core.clock.set(to, now);
+        if !self.has_video() {
+            return; // nothing to preview: letting go seeks
+        }
+        self.gen += 1;
+        let gen = self.gen;
+        self.stream = gen;
+        self.core.set_seek(SeekTarget {
+            gen,
+            to,
+            mode: SeekMode::Keyframe,
+            keyframe: None,
+        });
+        self.core.video.reset(gen);
+        self.core.audio.reset(gen);
+        self.core.subs.reset(gen);
+        lock(&self.core.cues).seeked();
+        self.core.gen.store(gen, Ordering::Release);
+        if first {
+            // The loader may be waiting on the network for the film as it played: not wanted
+            // now. Later steps let the one in flight land (it's a picture to show) and the
+            // loader takes the newest step after it.
+            if let Some(src) = lock(&self.core.source).as_ref() {
+                src.interrupt();
+            }
+        }
+        self.loader.scrub(gen, to);
+        self.scrub_at = Instant::now();
+        self.video_ready = None;
+        self.loader_ended = false;
+        self.loader_dead = None;
+        self.video_ended = false;
+        self.started_at = None;
+    }
+
+    /// The preview of the current step is on screen.
+    fn scrub_shown(&mut self, pts: Us) {
+        let ms = self.scrub_at.elapsed().as_millis() as u32;
+        let bytes = self.source_bytes();
+        let mut st = self.core.stats();
+        st.scrub_frames += 1;
+        st.last_scrub_ms = ms;
+        st.max_scrub_ms = st.max_scrub_ms.max(ms);
+        self.scrub_ms_sum += ms as u64;
+        st.avg_scrub_ms = self.scrub_ms_sum as f32 / st.scrub_frames as f32;
+        st.scrub_bytes += bytes.saturating_sub(self.scrub_mark);
+        drop(st);
+        self.scrub_mark = bytes;
+        self.core
+            .log(&format!("scrub: picture at {pts} after {ms} ms"));
+    }
+
+    fn source_bytes(&self) -> u64 {
+        lock(&self.core.source)
+            .as_ref()
+            .map_or(0, |s| s.stats().bytes_in)
+    }
+
+    /// The drag is over (a seek follows, or just happened): the audio lane follows the
+    /// generations again. Called after the new generation is out, so the lane's one flush
+    /// is for it.
+    fn end_scrub(&mut self) {
+        if std::mem::take(&mut self.scrubbing) {
+            self.core.scrubbing.store(false, Ordering::Release);
         }
     }
 
@@ -610,6 +803,7 @@ impl Ctl {
             keyframe: Some(kf),
         });
         self.core.gen.store(new, Ordering::Release);
+        self.end_scrub();
         self.loader.regen(new);
         self.target = to;
         self.mode = mode;
@@ -626,6 +820,12 @@ impl Ctl {
 
     /// The one way the pipeline restarts from the file.
     fn seek(&mut self, to: Us, mode: SeekMode) {
+        self.seek_from(to, mode, None)
+    }
+
+    /// `seek`, or with `primed` the seek a prewarm already made (its packets go straight to
+    /// the queues and the loader reads on from there).
+    fn seek_from(&mut self, to: Us, mode: SeekMode, primed: Option<Primed>) {
         let to = self.clamp(to);
         self.gen += 1;
         let gen = self.gen;
@@ -644,11 +844,17 @@ impl Ctl {
         self.core.subs.reset(gen);
         lock(&self.core.cues).seeked();
         self.core.gen.store(gen, Ordering::Release);
-        // A read for the old place may be waiting on the network: it's not wanted any more.
-        if let Some(src) = lock(&self.core.source).as_ref() {
-            src.interrupt();
+        self.end_scrub();
+        match primed {
+            Some(p) => self.loader.primed(gen, to, p),
+            None => {
+                // A read for the old place may be waiting on the network: not wanted now.
+                if let Some(src) = lock(&self.core.source).as_ref() {
+                    src.interrupt();
+                }
+                self.loader.seek(gen, to);
+            }
         }
-        self.loader.seek(gen, to);
         // The loader tries the file again: it may be back.
         self.loader_dead = None;
         self.target = to;
@@ -697,7 +903,8 @@ impl Ctl {
     }
 
     fn tick(&mut self) {
-        if self.phase == Phase::Failed {
+        // While scrubbing nothing runs dry or ends: the app is choosing where to be.
+        if self.phase == Phase::Failed || self.scrubbing {
             return;
         }
         let playing = self.core.playing.load(Ordering::Relaxed);

@@ -285,6 +285,14 @@ impl Lane {
     }
 
     fn step(&mut self) -> Step<()> {
+        if self.core.scrubbing.load(Ordering::Acquire) {
+            // Every preview is a new generation, but none has sound: the output pauses
+            // (control stopped it) and stays as it is until the drag ends, when the seek that
+            // ends it brings one flush, instead of one per step.
+            self.follow_control();
+            std::thread::sleep(Duration::from_millis(5));
+            return Ok(());
+        }
         let g = self.core.gen();
         if g != self.gen {
             self.reset(g)?;
