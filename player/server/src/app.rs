@@ -3,6 +3,8 @@
 
 use crate::auth::Auth;
 use crate::catalog::{signature, Catalog};
+use crate::pair::Pairing;
+use crate::tmdb::Tmdb;
 use crate::watch::Watch;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
@@ -17,6 +19,8 @@ pub struct App {
     pub state: Option<PathBuf>,
     pub name: String,
     pub auth: Auth,
+    pub pairing: Pairing,
+    pub tmdb: Option<Tmdb>,
     pub watch: Watch,
     catalog: RwLock<Arc<Catalog>>,
     /// The library's signature at the last scan, and when it was last looked at.
@@ -25,22 +29,44 @@ pub struct App {
 
 impl App {
     /// Reads the library and the state folder.
-    pub fn new(root: &Path, state: Option<PathBuf>, auth: Auth, name: String) -> App {
+    pub fn new(
+        root: &Path,
+        state: Option<PathBuf>,
+        auth: Auth,
+        name: String,
+        tmdb: Option<Tmdb>,
+    ) -> App {
         let sig = signature(root, state.as_deref());
         let catalog = Catalog::scan(root, state.as_deref());
         let watch = match &state {
             Some(s) => Watch::load(&s.join("watch.json")),
             None => Watch::memory(),
         };
+        let setup_path = state.as_ref().map(|s| s.join("setup.code"));
         App {
             root: root.to_path_buf(),
             state,
             name,
             auth,
+            pairing: Pairing::new(setup_path),
+            tmdb,
             watch,
             catalog: RwLock::new(Arc::new(catalog)),
             looked: Mutex::new((sig, Instant::now())),
         }
+    }
+
+    /// Fetches missing TMDB metadata for the current catalog and refreshes it when updated.
+    pub fn sync_tmdb(&self) -> usize {
+        let Some(tmdb) = &self.tmdb else {
+            return 0;
+        };
+        let cat = self.catalog();
+        let n = tmdb.sync_catalog(&cat);
+        if n > 0 {
+            self.refresh(true);
+        }
+        n
     }
 
     /// The catalog, scanned again first when the library changed (checked now and then).

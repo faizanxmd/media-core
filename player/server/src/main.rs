@@ -18,15 +18,17 @@ use std::process::exit;
 
 const USAGE: &str = "usage: core-engine --root <library> [--state <dir>] [--devices <file>]
                    [--listen <addr:port>] [--http <addr:port>|off] [--name <name>]
-                   [--token <secret>] [--open]
+                   [--token <secret>] [--tmdb-key <key>] [--setup-code] [--open]
 
   --root, --library  the media library (Movies/, TV Shows/)
-  --state            watch.json, and what the Go engine saved (mediainfo.json, tmdb/)
+  --state            watch.json, devices.json, mediainfo.json, tmdb/
   --devices          paired devices' keys (default: <state>/devices.json)
   --listen           core:// stream address (default 0.0.0.0:8791)
   --http             the apps' API and UDP discovery (default 0.0.0.0:8790; off: none)
   --name             the name the apps list
   --token            a key of its own (or CORE_ENGINE_TOKEN)
+  --tmdb-key         TMDB API key or v4 token (or TMDB_KEY, or <state>/tmdb.key)
+  --setup-code       generate and print a one-time setup code if unclaimed
   --open             this computer may come in without a key";
 
 fn usage() -> ! {
@@ -42,6 +44,8 @@ fn main() {
     let mut http = Some("0.0.0.0:8790".to_string());
     let mut name = None;
     let mut token = std::env::var("CORE_ENGINE_TOKEN").ok();
+    let mut tmdb_key = std::env::var("TMDB_KEY").ok();
+    let mut setup_code = false;
     let mut open = false;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -57,6 +61,8 @@ fn main() {
             }
             "--name" => name = Some(value()),
             "--token" => token = Some(value()),
+            "--tmdb-key" => tmdb_key = Some(value()),
+            "--setup-code" => setup_code = true,
             "--open" => open = true,
             "-h" | "--help" => {
                 println!("{USAGE}");
@@ -73,6 +79,7 @@ fn main() {
     }
     let mut cfg = Config::new(root);
     cfg.token = token;
+    cfg.tmdb_key = tmdb_key;
     cfg.state = cfg_state;
     cfg.devices = devices;
     cfg.open = open;
@@ -87,6 +94,23 @@ fn main() {
         }
     };
     let core = server.handle();
+    if setup_code && !core.app().auth.claimed() {
+        match core.app().pairing.generate_setup_code() {
+            Ok(code) => eprintln!("core-engine: setup code: {code}"),
+            Err(e) => eprintln!("core-engine: setup code: {e}"),
+        }
+    }
+    if core.app().tmdb.as_ref().is_some_and(|t| t.configured()) {
+        let bg = core.clone();
+        let _ = std::thread::Builder::new()
+            .name("core-engine-tmdb".into())
+            .spawn(move || {
+                let n = bg.app().sync_tmdb();
+                if n > 0 {
+                    eprintln!("core-engine: tmdb synced {n} entries");
+                }
+            });
+    }
     eprintln!(
         "core-engine: core:// on {}, {} items in the library",
         core.addr(),

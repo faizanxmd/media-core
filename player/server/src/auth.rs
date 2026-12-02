@@ -5,12 +5,14 @@
 //! engine's pairing writes it. This server reads it (again whenever it changes) and never
 //! writes it. A `--token` secret works too, for a server of its own or a test.
 
+use crate::catalog::write_private_file;
 use crate::hash::{hex, hmac_sha256, sha256};
 use crate::json::{self, Value};
+use std::io::Read;
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
-use std::time::SystemTime;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Loopback, a private home-network address (10/8, 172.16/12, 192.168/16, fc00::/7 but not
 /// Tailscale's fd7a:115c:a1e0::/48) or link-local.
@@ -74,6 +76,31 @@ pub struct Device {
     pub kind: String,
     pub role: String,
     pub hash: String,
+    pub created: i64,
+    pub last_seen: i64,
+}
+
+impl Device {
+    pub fn to_public_json(&self) -> Value {
+        let mut v = Value::obj();
+        v.push("id", self.id.as_str());
+        v.push("name", self.name.as_str());
+        v.push("kind", self.kind.as_str());
+        v.push("role", self.role.as_str());
+        if self.created > 0 {
+            v.push("created", self.created);
+        }
+        if self.last_seen > 0 {
+            v.push("seen", self.last_seen);
+        }
+        v
+    }
+
+    fn to_stored_json(&self) -> Value {
+        let mut v = self.to_public_json();
+        v.push("hash", self.hash.as_str());
+        v
+    }
 }
 
 /// Who a request comes from.
@@ -87,12 +114,28 @@ pub enum Who {
 }
 
 impl Who {
+    pub fn is_admin(&self) -> bool {
+        match self {
+            Who::Device(d) => d.role == "admin",
+            Who::Token => true,
+            Who::Local => true,
+        }
+    }
+
+    pub fn label(&self) -> &str {
+        match self {
+            Who::Device(d) => &d.name,
+            Who::Token => "token",
+            Who::Local => "local",
+        }
+    }
+
     /// `/api/v1/me`.
     pub fn to_json(&self) -> Value {
         let (id, name, role, kind) = match self {
             Who::Device(d) => (&d.id[..], &d.name[..], &d.role[..], &d.kind[..]),
-            Who::Token => ("token", "Token", "player", "cli"),
-            Who::Local => ("local", "This computer", "player", "cli"),
+            Who::Token => ("token", "Token", "admin", "cli"),
+            Who::Local => ("local", "This computer", "admin", "cli"),
         };
         let mut v = Value::obj();
         v.push("id", id);
@@ -101,6 +144,39 @@ impl Who {
         v.push("kind", kind);
         v
     }
+}
+
+/// Fills `buf` with cryptographically random bytes from the OS.
+pub fn rand_bytes(buf: &mut [u8]) {
+    let mut f = std::fs::File::open("/dev/urandom").expect("open /dev/urandom");
+    f.read_exact(buf).expect("read /dev/urandom");
+}
+
+/// Returns `n` random bytes encoded as lowercase hex (`2*n` chars).
+pub fn rand_hex(n: usize) -> String {
+    let mut buf = vec![0u8; n];
+    rand_bytes(&mut buf);
+    hex(&buf)
+}
+
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+/// Extracts `mc_session` from a `Cookie` header.
+pub fn session_cookie(cookie: &str) -> Option<&str> {
+    for part in cookie.split(';') {
+        let (k, v) = part.trim().split_once('=')?;
+        if k.trim() == "mc_session" {
+            let v = v.trim();
+            if !v.is_empty() {
+                return Some(v);
+            }
+        }
+    }
+    None
 }
 
 /// `a == b` in time that doesn't depend on where they differ.
@@ -171,12 +247,26 @@ impl Auth {
         g
     }
 
+    /// Who `auth` (an `Authorization` value, `Bearer …`) or `cookie` (`mc_session=…`) is,
+    /// from `peer`; None: refused.
+    pub fn check_with_cookie(&self, auth: &str, cookie: &str, peer: IpAddr) -> Option<Who> {
+        if let Some(w) = self.check(auth, peer) {
+            return Some(w);
+        }
+        let tok = session_cookie(cookie)?;
+        self.check_raw_token(tok)
+    }
+
     /// Who `auth` (an `Authorization` value, `Bearer …`) is, from `peer`; None: refused.
     pub fn check(&self, auth: &str, peer: IpAddr) -> Option<Who> {
         if !self.required() || (self.open_loopback && peer.to_canonical().is_loopback()) {
             return Some(Who::Local);
         }
         let tok = auth.strip_prefix("Bearer ")?.trim();
+        self.check_raw_token(tok)
+    }
+
+    fn check_raw_token(&self, tok: &str) -> Option<Who> {
         if let Some(t) = &self.token {
             if same_secret(tok.as_bytes(), t.as_bytes()) {
                 return Some(Who::Token);
@@ -186,12 +276,82 @@ impl Auth {
             return None;
         }
         let want = hash_token(tok);
-        self.devices()
+        let mut g = self.devices();
+        let dev = g
             .devices
-            .iter()
-            .find(|d| same_secret(d.hash.as_bytes(), want.as_bytes()))
-            .cloned()
-            .map(Who::Device)
+            .iter_mut()
+            .find(|d| same_secret(d.hash.as_bytes(), want.as_bytes()))?;
+        dev.last_seen = unix_now();
+        Some(Who::Device(dev.clone()))
+    }
+
+    /// Whether at least one device has been paired (the server is claimed).
+    pub fn claimed(&self) -> bool {
+        !self.devices().devices.is_empty()
+    }
+
+    /// Returns all paired devices (without hashes).
+    pub fn list_devices(&self) -> Vec<Device> {
+        self.devices().devices.clone()
+    }
+
+    /// Creates a new paired device, persists `devices.json` atomically (`0600`), and returns
+    /// `(raw_token, device)`.
+    pub fn add_device(
+        &self,
+        name: &str,
+        kind: &str,
+        role: &str,
+    ) -> std::io::Result<(String, Device)> {
+        let mut g = self.devices();
+        let raw_token = format!("mc_{}", rand_hex(24));
+        let now = unix_now();
+        let dev = Device {
+            id: format!("d_{}", rand_hex(6)),
+            name: name.to_string(),
+            kind: kind.to_string(),
+            role: role.to_string(),
+            hash: hash_token(&raw_token),
+            created: now,
+            last_seen: now,
+        };
+        g.devices.push(dev.clone());
+        self.save_locked(&mut g)?;
+        Ok((raw_token, dev))
+    }
+
+    /// Removes a device by id and persists `devices.json`. Returns true if found.
+    pub fn revoke_device(&self, id: &str) -> std::io::Result<bool> {
+        let mut g = self.devices();
+        let before = g.devices.len();
+        g.devices.retain(|d| d.id != id);
+        if g.devices.len() == before {
+            return Ok(false);
+        }
+        self.save_locked(&mut g)?;
+        Ok(true)
+    }
+
+    fn save_locked(&self, g: &mut Loaded) -> std::io::Result<()> {
+        let Some(path) = &self.devices else {
+            return Ok(());
+        };
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut root = Value::obj();
+        root.push("v", 1i64);
+        root.push(
+            "devices",
+            Value::Arr(g.devices.iter().map(Device::to_stored_json).collect()),
+        );
+        let tmp = path.with_extension("json.tmp");
+        write_private_file(&tmp, root.to_json().as_bytes())?;
+        std::fs::rename(&tmp, path)?;
+        g.stamp = std::fs::metadata(path)
+            .ok()
+            .map(|m| (m.modified().unwrap_or(SystemTime::UNIX_EPOCH), m.len()));
+        Ok(())
     }
 
     /// `/api/v1/prove`: HMAC-SHA256 of the nonce `n`, keyed by the hash of the key whose hash
@@ -230,6 +390,8 @@ fn parse_devices(v: &Value) -> Vec<Device> {
             kind: d.s("kind").into(),
             role: d.s("role").into(),
             hash: d.s("hash").into(),
+            created: d.n("created") as i64,
+            last_seen: d.n("seen") as i64,
         })
         .filter(|d| !d.id.is_empty() && !d.hash.is_empty())
         .collect()

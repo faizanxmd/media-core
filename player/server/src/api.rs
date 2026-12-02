@@ -10,6 +10,7 @@ use crate::catalog::{Catalog, Kind};
 use crate::http::{serve_file, Request, Response};
 use crate::json::{self, Value};
 use crate::names::norm_title;
+use crate::pair::PollResult;
 use crate::watch::Watch;
 use crate::Handle;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
@@ -18,6 +19,10 @@ use std::net::{IpAddr, SocketAddr, UdpSocket};
 pub const ROUTES: &[(&str, &str)] = &[
     ("GET", "/api/v1/hello"),
     ("GET", "/api/v1/prove"),
+    ("POST", "/api/v1/pair/start"),
+    ("POST", "/api/v1/pair/poll"),
+    ("GET", "/api/setup/state"),
+    ("POST", "/api/setup/claim"),
     ("GET", "/api/v1/me"),
     ("GET", "/api/v1/home"),
     ("GET", "/api/v1/movies"),
@@ -29,11 +34,26 @@ pub const ROUTES: &[(&str, &str)] = &[
     ("GET", "/api/v1/sub/{id}/{n}"),
     ("GET", "/api/v1/stream/{id}"),
     ("GET", "/api/v1/img/{size}/{file}"),
+    ("GET", "/api/devices"),
+    ("GET", "/api/pair/{code}"),
+    ("POST", "/api/pair/approve"),
+    ("POST", "/api/pair/deny"),
+    ("POST", "/api/devices/{id}/revoke"),
+    ("POST", "/api/tmdb/sync"),
 ];
 
-/// Reachable without a key (still home network only): finding the server, and checking it.
+/// Reachable without a key (still home network only): finding the server, checking it,
+/// pairing a new device, and claiming first-time setup.
 pub fn open_route(path: &str) -> bool {
-    matches!(path, "/api/v1/hello" | "/api/v1/prove")
+    matches!(
+        path,
+        "/api/v1/hello"
+            | "/api/v1/prove"
+            | "/api/v1/pair/start"
+            | "/api/v1/pair/poll"
+            | "/api/setup/state"
+            | "/api/setup/claim"
+    )
 }
 
 const IMG_SIZES: &[&str] = &[
@@ -79,7 +99,8 @@ pub fn handle(core: &Handle, local: SocketAddr, req: &Request) -> Response {
         None
     } else {
         let auth = req.header("authorization").unwrap_or("");
-        match app.auth.check(auth, req.peer) {
+        let cookie = req.header("cookie").unwrap_or("");
+        match app.auth.check_with_cookie(auth, cookie, req.peer) {
             Some(w) => Some(w),
             None => {
                 return json(
@@ -129,6 +150,94 @@ pub fn handle(core: &Handle, local: SocketAddr, req: &Request) -> Response {
                 Err((404, m)) => json(404, &map(vec![("ok", false.into()), ("error", m.into())])),
                 Err((s, m)) => err(s, m),
             }
+        }
+        ["api", "v1", "pair", "start"] => {
+            only!("POST");
+            pair_start(core, req)
+        }
+        ["api", "v1", "pair", "poll"] => {
+            only!("POST");
+            pair_poll(core, req)
+        }
+        ["api", "setup", "state"] => {
+            only!("GET");
+            setup_state(core, req)
+        }
+        ["api", "setup", "claim"] => {
+            only!("POST");
+            setup_claim(core, req)
+        }
+        ["api", "devices"] => {
+            only!("GET");
+            if !who.as_ref().is_some_and(Who::is_admin) {
+                return err(403, "admin");
+            }
+            let devs: Vec<Value> = app
+                .auth
+                .list_devices()
+                .iter()
+                .map(|d| d.to_public_json())
+                .collect();
+            let waiting: Vec<Value> = app.pairing.waiting().iter().map(|p| p.to_json()).collect();
+            json(
+                200,
+                &map(vec![
+                    ("devices", Value::Arr(devs)),
+                    ("waiting", Value::Arr(waiting)),
+                ]),
+            )
+        }
+        ["api", "pair", "approve"] => {
+            only!("POST");
+            if !who.as_ref().is_some_and(Who::is_admin) {
+                return err(403, "admin");
+            }
+            pair_approve(core, req)
+        }
+        ["api", "pair", "deny"] => {
+            only!("POST");
+            if !who.as_ref().is_some_and(Who::is_admin) {
+                return err(403, "admin");
+            }
+            pair_deny(core, req)
+        }
+        ["api", "pair", code] => {
+            only!("GET");
+            if !who.as_ref().is_some_and(Who::is_admin) {
+                return err(403, "admin");
+            }
+            match app.pairing.info(code) {
+                Some(pp) => json(200, &pp.to_json()),
+                None => err(
+                    404,
+                    "No device is waiting with that code. Codes last 10 minutes.",
+                ),
+            }
+        }
+        ["api", "devices", id, "revoke"] => {
+            only!("POST");
+            if !who.as_ref().is_some_and(Who::is_admin) {
+                return err(403, "admin");
+            }
+            match app.auth.revoke_device(id) {
+                Ok(true) => json(200, &map(vec![("ok", true.into())])),
+                Ok(false) => err(404, "device not found"),
+                Err(e) => err(500, &e.to_string()),
+            }
+        }
+        ["api", "tmdb", "sync"] => {
+            only!("POST");
+            if !who.as_ref().is_some_and(Who::is_admin) {
+                return err(403, "admin");
+            }
+            let updated = app.sync_tmdb();
+            json(
+                200,
+                &map(vec![
+                    ("ok", true.into()),
+                    ("updated", (updated as i64).into()),
+                ]),
+            )
         }
         ["api", "v1", "me"] => {
             only!("GET");
@@ -188,7 +297,12 @@ pub fn handle(core: &Handle, local: SocketAddr, req: &Request) -> Response {
             else {
                 return not_found();
             };
-            let p = state.join("tmdb/img").join(format!("{size}_{file}"));
+            let mut p = state.join("tmdb/img").join(format!("{size}_{file}"));
+            if !p.is_file() {
+                if let Some(fetched) = app.tmdb.as_ref().and_then(|t| t.fetch_image(size, file)) {
+                    p = fetched;
+                }
+            }
             let mime = if file.ends_with(".png") {
                 "image/png"
             } else {
@@ -594,4 +708,127 @@ fn stream(core: &Handle, req: &Request, id: &str) -> Response {
         );
     }
     r
+}
+
+fn read_json_body(req: &Request) -> Result<Value, Response> {
+    let text = std::str::from_utf8(&req.body).map_err(|_| err(400, "invalid utf-8 body"))?;
+    json::parse(text).map_err(|_| err(400, "invalid json"))
+}
+
+fn session_cookie_header(tok: &str) -> String {
+    format!("mc_session={tok}; HttpOnly; SameSite=Lax; Path=/; Max-Age=31536000")
+}
+
+fn pair_start(core: &Handle, req: &Request) -> Response {
+    let b = match read_json_body(req) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let host = req.header("host").unwrap_or("localhost");
+    match core
+        .app()
+        .pairing
+        .start(b.s("kind"), b.s("name"), req.peer, host)
+    {
+        Ok(v) => json(200, &v),
+        Err((s, m)) => err(s, m),
+    }
+}
+
+fn pair_poll(core: &Handle, req: &Request) -> Response {
+    let b = match read_json_body(req) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let app = core.app();
+    match app.pairing.poll(b.s("poll"), &app.auth) {
+        Ok(PollResult::Pending) => json(200, &map(vec![("state", "pending".into())])),
+        Ok(PollResult::Denied) => json(200, &map(vec![("state", "denied".into())])),
+        Ok(PollResult::Expired) => json(404, &map(vec![("state", "expired".into())])),
+        Ok(PollResult::Approved {
+            token,
+            role,
+            name,
+            kind,
+        }) => {
+            if kind == "web" {
+                let out = map(vec![
+                    ("state", "approved".into()),
+                    ("role", role.into()),
+                    ("name", name.into()),
+                ]);
+                json(200, &out).header("Set-Cookie", &session_cookie_header(&token))
+            } else {
+                let out = map(vec![
+                    ("state", "approved".into()),
+                    ("role", role.into()),
+                    ("name", name.into()),
+                    ("token", token.into()),
+                ]);
+                json(200, &out)
+            }
+        }
+        Err((s, m)) => err(s, &m),
+    }
+}
+
+fn pair_approve(core: &Handle, req: &Request) -> Response {
+    let b = match read_json_body(req) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    match core
+        .app()
+        .pairing
+        .approve(b.s("code"), b.s("name"), b.s("role"))
+    {
+        Ok(pp) => json(
+            200,
+            &map(vec![("ok", true.into()), ("device", pp.to_json())]),
+        ),
+        Err(m) => err(404, m),
+    }
+}
+
+fn pair_deny(core: &Handle, req: &Request) -> Response {
+    let b = match read_json_body(req) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    if core.app().pairing.deny(b.s("code")) {
+        json(200, &map(vec![("ok", true.into())]))
+    } else {
+        err(
+            404,
+            "No device is waiting with that code. Codes last 10 minutes.",
+        )
+    }
+}
+
+fn setup_state(core: &Handle, req: &Request) -> Response {
+    let app = core.app();
+    let locked = app.pairing.setup_locked_s(req.peer);
+    let mut pairs = vec![
+        ("claimed", app.auth.claimed().into()),
+        ("name", app.name.as_str().into()),
+    ];
+    if locked > 0 {
+        pairs.push(("locked_s", locked.into()));
+    }
+    json(200, &map(pairs))
+}
+
+fn setup_claim(core: &Handle, req: &Request) -> Response {
+    let b = match read_json_body(req) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let app = core.app();
+    match app
+        .pairing
+        .claim(b.s("code"), b.s("name"), req.peer, &app.auth)
+    {
+        Ok((tok, out)) => json(200, &out).header("Set-Cookie", &session_cookie_header(&tok)),
+        Err((s, m)) => err(s, &m),
+    }
 }

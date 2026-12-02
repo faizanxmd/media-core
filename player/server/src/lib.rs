@@ -33,7 +33,10 @@ pub mod hash;
 pub mod http;
 pub mod json;
 pub mod media;
+pub mod mediainfo;
 pub mod names;
+pub mod pair;
+pub mod tmdb;
 pub mod watch;
 
 pub use app::App;
@@ -80,6 +83,11 @@ pub struct Config {
     pub idle_per_film: usize,
     /// Bounds on how much each connection keeps in flight.
     pub window: flow::Window,
+    /// Optional TMDB API key (v3 key or v4 Bearer token). Falls back to `<state>/tmdb.key`.
+    pub tmdb_key: Option<String>,
+    /// Optional TMDB base URL overrides (for offline tests).
+    pub tmdb_api_base: Option<String>,
+    pub tmdb_img_base: Option<String>,
 }
 
 impl Config {
@@ -94,6 +102,9 @@ impl Config {
             cache_films: 64,
             idle_per_film: 2,
             window: flow::Window::default(),
+            tmdb_key: None,
+            tmdb_api_base: None,
+            tmdb_img_base: None,
         }
     }
 }
@@ -171,7 +182,18 @@ impl Server {
             .devices
             .or_else(|| cfg.state.as_ref().map(|s| s.join("devices.json")));
         let auth = Auth::new(cfg.token, devices, cfg.open);
-        let app = Arc::new(App::new(&cfg.root, cfg.state, auth, cfg.name));
+        let tmdb = cfg.state.as_ref().and_then(|st| {
+            let key = cfg
+                .tmdb_key
+                .filter(|k| !k.trim().is_empty())
+                .or_else(|| tmdb::Tmdb::load_key(st))?;
+            let mut t = tmdb::Tmdb::new(st, key);
+            if let (Some(api), Some(img)) = (cfg.tmdb_api_base, cfg.tmdb_img_base) {
+                t = t.with_bases(api, img);
+            }
+            Some(t)
+        });
+        let app = Arc::new(App::new(&cfg.root, cfg.state, auth, cfg.name, tmdb));
         Ok(Server {
             listener,
             shared: Arc::new(Shared {

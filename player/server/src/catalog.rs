@@ -109,6 +109,10 @@ impl Item {
     pub fn playable(&self) -> bool {
         self.file.is_some()
     }
+
+    pub fn folder(&self) -> &str {
+        &self.folder
+    }
 }
 
 #[derive(Default)]
@@ -518,17 +522,29 @@ impl Catalog {
 
         // Details, subtitles beside each video, and what TMDB said.
         let mut dirs: HashMap<PathBuf, Vec<(String, bool)>> = HashMap::new();
+        let mut new_media: Vec<(String, i64, i64, Value)> = Vec::new();
         for it in c.items.iter_mut() {
             let Some(file) = it.file.clone() else {
                 continue;
             };
-            it.info = saved.info(root, &it.rel, it.size, it.added);
+            it.info = saved.info(root, &it.rel, it.size, it.added).or_else(|| {
+                let info = crate::mediainfo::probe_file(&file, it.size)?;
+                if let Some(key) = file.to_str() {
+                    new_media.push((key.to_string(), it.size, it.added, info.clone()));
+                }
+                Some(info)
+            });
             let dir = file.parent().unwrap_or(Path::new("")).to_path_buf();
             let ents = dirs.entry(dir.clone()).or_insert_with(|| list_dir(&dir));
             it.subs = sidecar_subs(&file, ents);
             if let Some(chs) = it.info.as_ref().and_then(|i| i.get("chapters")) {
                 it.intro = chapter_intro(chs.arr());
                 it.credits = chapter_credits(chs.arr());
+            }
+        }
+        if !new_media.is_empty() {
+            if let Some(st) = state {
+                save_mediainfo_entries(st, &new_media);
             }
         }
         let by_title = |c: &Catalog, xs: &mut Vec<usize>| {
@@ -615,6 +631,10 @@ impl Catalog {
 
     pub fn item(&self, i: usize) -> &Item {
         &self.items[i]
+    }
+
+    pub fn items(&self) -> &[Item] {
+        &self.items
     }
 
     pub fn len(&self) -> usize {
@@ -744,4 +764,45 @@ fn chapter_credits(chs: &[Value]) -> Option<(f64, f64)> {
         }
         (t.contains("credits") || t == "ed" || t.contains("ending")).then_some((start, c.n("end")))
     })
+}
+
+/// Atomically merges newly probed `MInfo` entries into `<state>/mediainfo.json`.
+fn save_mediainfo_entries(state: &Path, entries: &[(String, i64, i64, Value)]) {
+    let path = state.join("mediainfo.json");
+    let mut map = as_map(read_json(&path));
+    for (k, size, mtime, info) in entries {
+        let mut e = Value::obj();
+        e.push("size", *size);
+        e.push("mtime", *mtime);
+        e.push("info", info.clone());
+        e.push("v", crate::mediainfo::MI_VERSION);
+        map.insert(k.clone(), e);
+    }
+    let mut pairs: Vec<(String, Value)> = map.into_iter().collect();
+    pairs.sort_by(|a, b| a.0.cmp(&b.0));
+    let raw = Value::Obj(pairs).to_json();
+    let _ = std::fs::create_dir_all(state);
+    let tmp = state.join("mediainfo.json.tmp");
+    if write_private_file(&tmp, raw.as_bytes()).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+pub(crate) fn write_private_file(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        f.write_all(data)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, data)
+    }
 }
