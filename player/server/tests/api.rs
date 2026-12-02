@@ -1,0 +1,470 @@
+//! The apps' API over HTTP: keys, the home-network gate, `prove`, the item JSON, progress,
+//! files with byte ranges, discovery, and item ids on `core://`.
+
+mod util;
+
+use core_engine::api::{open_route, ROUTES};
+use core_engine::catalog::path_id;
+use core_engine::hash::{hex, hmac_sha256};
+use core_engine::{Config, Handle, Server};
+use std::time::Duration;
+use util::*;
+
+const KEY: &str = "mc_made-up-test-key-0001";
+const EP1: &str = "TV Shows/A Show/Season 01/A Show - S01E01.mkv";
+const EP2: &str = "TV Shows/A Show/Season 01/A Show - S01E02.mkv";
+
+/// A library with one film (a real clip), a two-episode show, a subtitle and a cached image,
+/// and a state folder pairing the device `KEY`.
+fn setup(f: impl FnOnce(&mut Config)) -> (Library, Handle, core_engine::http::HttpHandle) {
+    let lib = Library::new();
+    lib.add("clip.mkv", FILM);
+    lib.add("clip.mkv", EP1);
+    lib.add("clip.mp4", EP2);
+    touch(
+        &lib.root,
+        "Movies/A Film (2024)/A Film (2024).en.srt",
+        b"1\n00:00:01,000 --> 00:00:02,000\nHello\n",
+    );
+    let state = lib.dir.join("state");
+    pair_device(&state, KEY, "tv");
+    touch(&state, "tmdb/img/w500_abcdef.jpg", b"\xff\xd8jpeg");
+    let mut cfg = Config::new(&lib.root);
+    cfg.state = Some(state);
+    cfg.name = "Test Library".into();
+    f(&mut cfg);
+    let core = Server::bind("127.0.0.1:0", cfg).unwrap().spawn();
+    let http = serve_http(&core);
+    (lib, core, http)
+}
+
+fn film_id() -> String {
+    path_id(FILM)
+}
+
+#[test]
+fn every_protected_route_needs_a_key() {
+    let (_lib, _core, http) = setup(|_| {});
+    let a = http.addr();
+    for (method, pattern) in ROUTES {
+        let path = pattern
+            .replace("{id}", &film_id())
+            .replace("{n}", "0")
+            .replace("{size}", "w500")
+            .replace("{file}", "abcdef.jpg");
+        if open_route(&path) {
+            continue;
+        }
+        for key in [None, Some("mc_wrong"), Some("not-a-key")] {
+            let r = if *method == "POST" {
+                post_json(a, &path, key, "{}")
+            } else {
+                get(a, &path, key)
+            };
+            assert_eq!(r.status, 401, "{method} {path} with {key:?}");
+            assert_eq!(r.json().s("error"), "pair");
+        }
+    }
+    // Unknown paths under /api/ are behind the key too.
+    assert_eq!(get(a, "/api/v1/nothing", None).status, 401);
+    assert_eq!(get(a, "/api/v1/nothing", Some(KEY)).status, 404);
+    // And with the key, every route answers.
+    let me = get(a, "/api/v1/me", Some(KEY)).json();
+    assert_eq!(
+        (me.s("id"), me.s("name"), me.s("kind"), me.s("role")),
+        ("d_test1", "Living room TV", "tv", "player")
+    );
+    // A device paired after start is let in at once (devices.json read again on change).
+    let (_lib2, _core2, http2) = setup(|_| {});
+    let state = _lib2.dir.join("state");
+    assert_eq!(
+        get(http2.addr(), "/api/v1/me", Some("mc_second-key")).status,
+        401
+    );
+    std::thread::sleep(Duration::from_millis(20));
+    pair_device(&state, "mc_second-key", "phone");
+    assert_eq!(
+        get(http2.addr(), "/api/v1/me", Some("mc_second-key")).status,
+        200
+    );
+    assert_eq!(
+        get(http2.addr(), "/api/v1/me", Some(KEY)).status,
+        401,
+        "revoked"
+    );
+}
+
+#[test]
+fn token_and_open_modes() {
+    let (_lib, _core, http) = setup(|c| c.token = Some("made-up-token".into()));
+    let a = http.addr();
+    assert_eq!(get(a, "/api/v1/home", Some("made-up-token")).status, 200);
+    assert_eq!(
+        get(a, "/api/v1/me", Some("made-up-token")).json().s("id"),
+        "token"
+    );
+    assert_eq!(
+        get(a, "/api/v1/home", Some(KEY)).status,
+        200,
+        "devices still work"
+    );
+    assert_eq!(get(a, "/api/v1/home", Some("made-up-tokeN")).status, 401);
+
+    // --open: this computer needs no key.
+    let (_lib, _core, http) = setup(|c| c.open = true);
+    assert_eq!(get(http.addr(), "/api/v1/home", None).status, 200);
+}
+
+#[test]
+fn the_gate_refuses_names_from_outside() {
+    let (_lib, _core, http) = setup(|_| {});
+    let a = http.addr();
+    let r = request(
+        a,
+        "GET",
+        "/api/v1/hello",
+        &[("Host", "media.example.com:8790")],
+        b"",
+    );
+    assert_eq!(r.status, 421);
+    for host in ["media.local:8790", "mediabox", "10.0.0.2:8790"] {
+        let r = request(a, "GET", "/api/v1/hello", &[("Host", host)], b"");
+        assert_eq!(r.status, 200, "{host}");
+    }
+}
+
+#[test]
+fn hello_and_prove() {
+    let (_lib, core, http) = setup(|_| {});
+    let a = http.addr();
+    let h = get(a, "/api/v1/hello", None).json();
+    assert_eq!(h.s("name"), "Test Library");
+    assert_eq!(h.n("api"), 1.0);
+    assert_eq!(h.n("core_port") as u16, core.addr().port());
+    assert_eq!(h.get("pair").and_then(|p| p.bool()), Some(true));
+    assert!(h.get("lan").is_some());
+
+    // The app checks the server knows its key's hash, without sending the key.
+    let hash = core_engine::auth::hash_token(KEY);
+    let nonce = "0123456789abcdef-nonce";
+    let r = get(
+        a,
+        &format!("/api/v1/prove?k={}&n={nonce}", &hash[..16]),
+        None,
+    );
+    assert_eq!(r.status, 200);
+    assert_eq!(
+        r.json().s("mac"),
+        hex(&hmac_sha256(hash.as_bytes(), nonce.as_bytes()))
+    );
+    let r = get(
+        a,
+        &format!("/api/v1/prove?k=ffffffffffffffff&n={nonce}"),
+        None,
+    );
+    assert_eq!(r.status, 404);
+    assert_eq!(get(a, "/api/v1/prove?k=abc&n=short", None).status, 400);
+}
+
+#[test]
+fn library_lists_and_items_as_the_apps_read_them() {
+    let (_lib, _core, http) = setup(|_| {});
+    let a = http.addr();
+    let movies = get(a, "/api/v1/movies", Some(KEY)).json();
+    let items = movies.get("items").unwrap().arr();
+    assert_eq!(items.len(), 1);
+    let m = &items[0];
+    assert_eq!(
+        (m.s("id"), m.s("type"), m.s("title"), m.n("year")),
+        (film_id().as_str(), "movie", "A Film", 2024.0)
+    );
+    assert_eq!(m.get("subs").unwrap().arr()[0].s("label"), "English");
+    assert!(m.get("watch").is_none());
+
+    let shows = get(a, "/api/v1/shows", Some(KEY)).json();
+    let s = &shows.get("items").unwrap().arr()[0];
+    assert_eq!(
+        (s.s("type"), s.n("count"), s.n("unseen")),
+        ("show", 2.0, 2.0)
+    );
+    assert!(s.get("seasons").is_none(), "lists are shallow");
+
+    // A show's page: its seasons, their episodes, and what Play starts.
+    let page = get(
+        a,
+        &format!("/api/v1/item/{}", path_id("TV Shows/A Show")),
+        Some(KEY),
+    )
+    .json();
+    let seasons = page.get("item").unwrap().get("seasons").unwrap().arr();
+    let eps = seasons[0].get("episodes").unwrap().arr();
+    assert_eq!(eps.len(), 2);
+    assert_eq!(eps[0].s("id"), path_id(EP1));
+    assert_eq!(page.get("up_next").unwrap().s("id"), path_id(EP1));
+    // An episode's page names the next one.
+    let ep = get(a, &format!("/api/v1/item/{}", path_id(EP1)), Some(KEY)).json();
+    assert_eq!(ep.get("next").unwrap().s("id"), path_id(EP2));
+    assert_eq!(ep.get("item").unwrap().n("episode"), 1.0);
+
+    let r = get(a, "/api/v1/item/000000000000", Some(KEY));
+    assert_eq!(r.status, 404);
+    assert_eq!(r.json().s("error"), "not in the library (rescanned?)");
+
+    let found = get(a, "/api/v1/search?q=a+film", Some(KEY)).json();
+    assert_eq!(found.get("items").unwrap().arr().len(), 1);
+    let none = get(a, "/api/v1/search?q=nothing", Some(KEY)).json();
+    assert!(none.get("items").unwrap().arr().is_empty());
+
+    let home = get(a, "/api/v1/home", Some(KEY)).json();
+    for k in ["continue", "recent", "movies", "shows", "downloading"] {
+        assert!(home.get(k).is_some(), "{k}");
+    }
+    assert_eq!(home.get("recent").unwrap().arr().len(), 2);
+}
+
+#[test]
+fn progress_and_watched() {
+    let (lib, core, http) = setup(|_| {});
+    let a = http.addr();
+    let id = film_id();
+    let body = format!(r#"{{"id":"{id}","pos":120000,"dur":19000000}}"#);
+    let s = post_json(a, "/api/v1/progress", Some(KEY), &body).json();
+    assert_eq!(
+        (s.n("pos"), s.get("watched").unwrap().bool()),
+        (120000.0, Some(false))
+    );
+    let home = get(a, "/api/v1/home", Some(KEY)).json();
+    let cont = home.get("continue").unwrap().arr();
+    assert_eq!(cont[0].s("id"), id);
+    assert_eq!(cont[0].get("watch").unwrap().n("pos"), 120000.0);
+
+    // Not JSON, not an item, not a film.
+    let r = request(
+        a,
+        "POST",
+        "/api/v1/progress",
+        &[
+            ("Authorization", &format!("Bearer {KEY}")),
+            ("Content-Type", "text/plain"),
+        ],
+        body.as_bytes(),
+    );
+    assert_eq!(r.status, 415);
+    assert_eq!(
+        post_json(a, "/api/v1/progress", Some(KEY), "{oops").status,
+        400
+    );
+    let r = post_json(
+        a,
+        "/api/v1/progress",
+        Some(KEY),
+        r#"{"id":"000000000000","pos":1}"#,
+    );
+    assert_eq!(
+        (r.status, r.json().s("error").to_string()),
+        (404, "unknown item".into())
+    );
+    let show = path_id("TV Shows/A Show");
+    let r = post_json(
+        a,
+        "/api/v1/progress",
+        Some(KEY),
+        &format!(r#"{{"id":"{show}","pos":1}}"#),
+    );
+    assert_eq!(r.status, 404);
+    assert_eq!(get(a, "/api/v1/progress", Some(KEY)).status, 405);
+
+    // A whole show marked watched: every episode, and the show has none unseen.
+    let r = post_json(
+        a,
+        "/api/v1/watched",
+        Some(KEY),
+        &format!(r#"{{"id":"{show}","watched":true}}"#),
+    );
+    let v = r.json();
+    assert_eq!(v.get("ok").unwrap().bool(), Some(true));
+    assert!(v.get("item").unwrap().get("unseen").is_none());
+    let ep = get(a, &format!("/api/v1/item/{}", path_id(EP2)), Some(KEY)).json();
+    assert_eq!(
+        ep.get("item")
+            .unwrap()
+            .get("watch")
+            .unwrap()
+            .get("watched")
+            .unwrap()
+            .bool(),
+        Some(true)
+    );
+
+    // Saved where the Go engine keeps it, readable by it.
+    core.shutdown();
+    let saved = std::fs::read_to_string(lib.dir.join("state/watch.json")).unwrap();
+    let v = core_engine::json::parse(&saved).unwrap();
+    assert_eq!(v.get(&id).unwrap().n("pos"), 120000.0);
+    assert_eq!(
+        v.get(&path_id(EP1)).unwrap().get("watched").unwrap().bool(),
+        Some(true)
+    );
+}
+
+#[test]
+fn files_with_byte_ranges() {
+    let (lib, _core, http) = setup(|_| {});
+    let a = http.addr();
+    let k = format!("Bearer {KEY}");
+    let auth = ("Authorization", k.as_str());
+    let whole = std::fs::read(lib.root.join(FILM)).unwrap();
+    let id = film_id();
+
+    let r = request(a, "GET", &format!("/api/v1/stream/{id}"), &[auth], b"");
+    assert_eq!((r.status, r.body.len()), (200, whole.len()));
+    assert_eq!(r.header("content-type"), Some("video/x-matroska"));
+    assert_eq!(r.header("accept-ranges"), Some("bytes"));
+    assert!(r.body == whole);
+
+    let r = request(
+        a,
+        "GET",
+        &format!("/api/v1/stream/{id}"),
+        &[auth, ("Range", "bytes=100-199")],
+        b"",
+    );
+    assert_eq!(r.status, 206);
+    assert_eq!(r.body, &whole[100..200]);
+    assert_eq!(
+        r.header("content-range"),
+        Some(format!("bytes 100-199/{}", whole.len()).as_str())
+    );
+    let r = request(
+        a,
+        "GET",
+        &format!("/api/v1/stream/{id}/A%20Film.mkv"),
+        &[auth, ("Range", "bytes=-10")],
+        b"",
+    );
+    assert_eq!(r.body, &whole[whole.len() - 10..]);
+    let r = request(
+        a,
+        "GET",
+        &format!("/api/v1/stream/{id}"),
+        &[auth, ("Range", "bytes=999999999-")],
+        b"",
+    );
+    assert_eq!(r.status, 416);
+    let r = request(a, "HEAD", &format!("/api/v1/stream/{id}"), &[auth], b"");
+    assert_eq!(r.status, 200);
+    assert_eq!(
+        r.header("content-length"),
+        Some(whole.len().to_string().as_str())
+    );
+    assert!(r.body.is_empty());
+    assert_eq!(get(a, "/api/v1/stream/000000000000", Some(KEY)).status, 404);
+
+    let r = get(a, &format!("/api/v1/sub/{id}/0"), Some(KEY));
+    assert_eq!(r.status, 200);
+    assert_eq!(
+        r.header("content-type"),
+        Some("application/x-subrip; charset=utf-8")
+    );
+    assert!(r.text().contains("Hello"));
+    assert_eq!(
+        get(a, &format!("/api/v1/sub/{id}/1"), Some(KEY)).status,
+        404
+    );
+
+    let r = get(a, "/api/v1/img/w500/abcdef.jpg", Some(KEY));
+    assert_eq!(
+        (r.status, r.header("content-type")),
+        (200, Some("image/jpeg"))
+    );
+    assert!(r.header("cache-control").unwrap().contains("immutable"));
+    for bad in [
+        "/api/v1/img/w501/abcdef.jpg",
+        "/api/v1/img/w500/abc.jpg",
+        "/api/v1/img/w500/..%2Fdevices.json",
+        "/api/v1/img/w500/nothere.jpg",
+    ] {
+        assert_eq!(get(a, bad, Some(KEY)).status, 404, "{bad}");
+    }
+}
+
+#[test]
+fn keep_alive_serves_several_requests_on_one_connection() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let (_lib, _core, http) = setup(|_| {});
+    let mut s = std::net::TcpStream::connect(http.addr()).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut r = BufReader::new(s.try_clone().unwrap());
+    for _ in 0..3 {
+        write!(s, "GET /api/v1/hello HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+        let mut line = String::new();
+        r.read_line(&mut line).unwrap();
+        assert!(line.starts_with("HTTP/1.1 200"), "{line}");
+        let mut len = 0;
+        loop {
+            line.clear();
+            r.read_line(&mut line).unwrap();
+            if line == "\r\n" {
+                break;
+            }
+            if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                len = v.trim().parse().unwrap();
+            }
+        }
+        let mut body = vec![0; len];
+        r.read_exact(&mut body).unwrap();
+    }
+}
+
+#[test]
+fn discovery_answers_with_hello() {
+    let (_lib, core, http) = setup(|_| {});
+    let at = http.addr();
+    let c = core.clone();
+    let d = core_engine::discover::Discover::spawn("127.0.0.1:0".parse().unwrap(), move || {
+        core_engine::api::hello(&c, at).to_json()
+    })
+    .unwrap();
+    let s = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    s.send_to(b"something else", d.addr()).unwrap();
+    s.send_to(core_engine::discover::PROBE, d.addr()).unwrap();
+    let mut buf = [0u8; 2048];
+    let (n, _) = s.recv_from(&mut buf).unwrap();
+    let v = core_engine::json::parse(std::str::from_utf8(&buf[..n]).unwrap()).unwrap();
+    assert_eq!(v.s("name"), "Test Library");
+    assert_eq!(v.n("core_port") as u16, core.addr().port());
+}
+
+/// `core://host/<item id>` plays the item's file, with the same keys as the API.
+#[test]
+fn core_stream_opens_items_by_id_with_device_keys() {
+    use coreplayer::io::HttpOptions;
+    let (_lib, core, _http) = setup(|_| {});
+    let with = |key: &str| HttpOptions {
+        headers: vec![("Authorization".into(), format!("Bearer {key}"))],
+        ..HttpOptions::default()
+    };
+    let url = core.url(&film_id());
+    let (_, d) = coreplayer::stream::open(&url, with(KEY)).expect("opens by id");
+    assert!(d.info().duration.is_some());
+    // By path, as before.
+    assert!(coreplayer::stream::open(&core.url(FILM), with(KEY)).is_ok());
+    // Without a known key, or for an id not in the library: refused.
+    assert!(coreplayer::stream::open(&url, with("mc_wrong")).is_err());
+    assert!(coreplayer::stream::open(&url, HttpOptions::default()).is_err());
+    assert!(coreplayer::stream::open(&core.url("000000000000"), with(KEY)).is_err());
+    assert!(core.stats().refused >= 3);
+}
+
+/// A file added after start is found on the next look.
+#[test]
+fn new_files_show_up() {
+    let (lib, core, http) = setup(|_| {});
+    let rel = "Movies/New One (2025)/New One (2025).mkv";
+    lib.add("clip.mkv", rel);
+    // The id resolves on core:// at once (an unknown id makes it look again).
+    assert!(core.warm(&path_id(rel)).is_ok());
+    let movies = get(http.addr(), "/api/v1/movies", Some(KEY)).json();
+    assert_eq!(movies.get("items").unwrap().arr().len(), 2);
+}

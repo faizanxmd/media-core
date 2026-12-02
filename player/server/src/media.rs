@@ -463,6 +463,19 @@ impl Cache {
         }
     }
 
+    /// The details of `film` as parsed, when it's cached and unchanged since.
+    pub fn manifest(&self, film: &Path) -> Option<Arc<Manifest>> {
+        let key = Key::of(film, &sidecars(film)).ok()?;
+        let g = self.lock();
+        g.0.iter()
+            .find(|e| e.key == key)
+            .map(|e| e.manifest.clone())
+    }
+
+    pub fn has(&self, film: &Path) -> bool {
+        self.manifest(film).is_some()
+    }
+
     /// Films cached right now.
     pub fn len(&self) -> usize {
         self.lock().0.len()

@@ -1,0 +1,597 @@
+//! The apps' API (`/api/v1`), wire-compatible with the Go engine's (`engine/player.go`,
+//! `docs/api.md`): the same item JSON, the same progress rules, the same keys.
+//!
+//! Every route needs a device key but `hello` and `prove`, and every request must come from
+//! the home network. Opening an item's page parses its film ahead on the `core://` side, so
+//! Play starts on a film already in memory.
+
+use crate::auth::{home_addr, home_host, Who};
+use crate::catalog::{Catalog, Kind};
+use crate::http::{serve_file, Request, Response};
+use crate::json::{self, Value};
+use crate::names::norm_title;
+use crate::watch::Watch;
+use crate::Handle;
+use std::net::{IpAddr, SocketAddr, UdpSocket};
+
+/// Every route (method, pattern), for the docs and the tests.
+pub const ROUTES: &[(&str, &str)] = &[
+    ("GET", "/api/v1/hello"),
+    ("GET", "/api/v1/prove"),
+    ("GET", "/api/v1/me"),
+    ("GET", "/api/v1/home"),
+    ("GET", "/api/v1/movies"),
+    ("GET", "/api/v1/shows"),
+    ("GET", "/api/v1/search"),
+    ("GET", "/api/v1/item/{id}"),
+    ("POST", "/api/v1/progress"),
+    ("POST", "/api/v1/watched"),
+    ("GET", "/api/v1/sub/{id}/{n}"),
+    ("GET", "/api/v1/stream/{id}"),
+    ("GET", "/api/v1/img/{size}/{file}"),
+];
+
+/// Reachable without a key (still home network only): finding the server, and checking it.
+pub fn open_route(path: &str) -> bool {
+    matches!(path, "/api/v1/hello" | "/api/v1/prove")
+}
+
+const IMG_SIZES: &[&str] = &[
+    "w92", "w154", "w185", "w300", "w342", "w500", "w780", "w1280", "original",
+];
+
+fn json(status: u16, v: &Value) -> Response {
+    let mut body = v.to_json().into_bytes();
+    body.push(b'\n');
+    Response::new(status, "application/json", body).header("Cache-Control", "no-store")
+}
+
+/// A JSON object from pairs, keys sorted (as Go writes a map).
+fn map(mut pairs: Vec<(&str, Value)>) -> Value {
+    pairs.sort_by(|a, b| a.0.cmp(b.0));
+    Value::Obj(pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
+}
+
+fn err(status: u16, msg: &str) -> Response {
+    json(
+        status,
+        &map(vec![("ok", false.into()), ("error", msg.into())]),
+    )
+}
+
+fn not_found() -> Response {
+    Response::text(404, "404 page not found")
+}
+
+/// One request: the network, the key, then the route.
+pub fn handle(core: &Handle, local: SocketAddr, req: &Request) -> Response {
+    if !home_addr(req.peer) {
+        return Response::text(403, "This server is only open to its home network");
+    }
+    if !req.header("host").is_none_or(home_host) {
+        return Response::text(
+            421,
+            "Open this server by its address or its name on the home network",
+        );
+    }
+    let app = core.app();
+    let who = if open_route(&req.path) {
+        None
+    } else {
+        let auth = req.header("authorization").unwrap_or("");
+        match app.auth.check(auth, req.peer) {
+            Some(w) => Some(w),
+            None => {
+                return json(
+                    401,
+                    &map(vec![
+                        ("ok", false.into()),
+                        ("error", "pair".into()),
+                        (
+                            "message",
+                            "This device isn't paired with the server.".into(),
+                        ),
+                    ]),
+                )
+            }
+        }
+    };
+    let method = if req.method == "HEAD" {
+        "GET"
+    } else {
+        &req.method
+    };
+    let parts: Vec<&str> = req.path.trim_start_matches('/').split('/').collect();
+    let known = |m: &str| {
+        if method == m {
+            None
+        } else {
+            Some(err(405, "method not allowed").header("Allow", m))
+        }
+    };
+    macro_rules! only {
+        ($m:expr) => {
+            if let Some(r) = known($m) {
+                return r;
+            }
+        };
+    }
+    match parts[..] {
+        ["api", "v1", "hello"] => {
+            only!("GET");
+            json(200, &hello(core, local))
+        }
+        ["api", "v1", "prove"] => {
+            only!("GET");
+            let (k, n) = (req.query("k").unwrap_or(""), req.query("n").unwrap_or(""));
+            match app.auth.prove(k, n) {
+                Ok(mac) => json(200, &map(vec![("mac", mac.into())])),
+                Err((404, m)) => json(404, &map(vec![("ok", false.into()), ("error", m.into())])),
+                Err((s, m)) => err(s, m),
+            }
+        }
+        ["api", "v1", "me"] => {
+            only!("GET");
+            json(200, &who.unwrap_or(Who::Local).to_json())
+        }
+        ["api", "v1", "home"] => {
+            only!("GET");
+            home(&app.catalog(), &app.watch)
+        }
+        ["api", "v1", "movies"] => {
+            only!("GET");
+            let c = app.catalog();
+            json(200, &map(vec![("items", list(&c, &app.watch, &c.movies))]))
+        }
+        ["api", "v1", "shows"] => {
+            only!("GET");
+            let c = app.catalog();
+            json(200, &map(vec![("items", list(&c, &app.watch, &c.shows))]))
+        }
+        ["api", "v1", "search"] => {
+            only!("GET");
+            let c = app.catalog();
+            let hits = search(&c, req.query("q").unwrap_or(""));
+            json(200, &map(vec![("items", list(&c, &app.watch, &hits))]))
+        }
+        ["api", "v1", "item", id] => {
+            only!("GET");
+            item(core, id)
+        }
+        ["api", "v1", "progress"] => {
+            only!("POST");
+            progress(core, req)
+        }
+        ["api", "v1", "watched"] => {
+            only!("POST");
+            watched(core, req)
+        }
+        ["api", "v1", "sub", id, n] => {
+            only!("GET");
+            let c = app.catalog();
+            let sub = c
+                .get(id)
+                .zip(n.parse::<usize>().ok())
+                .and_then(|(it, n)| it.subs.get(n));
+            match sub {
+                Some(s) => serve_file(req, &s.file, &format!("{}; charset=utf-8", s.mime)),
+                None => not_found(),
+            }
+        }
+        ["api", "v1", "stream", id] | ["api", "v1", "stream", id, _] => {
+            only!("GET");
+            stream(core, req, id)
+        }
+        ["api", "v1", "img", size, file] => {
+            only!("GET");
+            let (Some(state), true) = (&app.state, IMG_SIZES.contains(&size) && img_name(file))
+            else {
+                return not_found();
+            };
+            let p = state.join("tmdb/img").join(format!("{size}_{file}"));
+            let mime = if file.ends_with(".png") {
+                "image/png"
+            } else {
+                "image/jpeg"
+            };
+            let mut r = serve_file(req, &p, mime);
+            if r.status < 300 {
+                r = r.header("Cache-Control", "public, max-age=31536000, immutable");
+            }
+            r
+        }
+        _ => not_found(),
+    }
+}
+
+/// A TMDB image file name: `[A-Za-z0-9_-]{5,64}\.(jpg|png)`.
+fn img_name(f: &str) -> bool {
+    let Some((stem, ext)) = f.rsplit_once('.') else {
+        return false;
+    };
+    (ext == "jpg" || ext == "png")
+        && (5..=64).contains(&stem.len())
+        && stem
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// This machine's home-network address the way out goes (no packet is sent to find it).
+fn lan_ip(local: SocketAddr) -> Option<IpAddr> {
+    let ip = local.ip();
+    if !ip.is_unspecified() && !ip.is_loopback() {
+        return Some(ip);
+    }
+    let s = UdpSocket::bind("0.0.0.0:0").ok()?;
+    s.connect("192.0.2.1:9").ok()?; // a documentation address: only picks a route
+    Some(s.local_addr().ok()?.ip())
+}
+
+/// `hello`, and what UDP discovery answers: name, addresses, API version, and the port of
+/// the `core://` stream.
+pub fn hello(core: &Handle, local: SocketAddr) -> Value {
+    let lan: Vec<Value> = lan_ip(local)
+        .filter(|ip| matches!(ip, IpAddr::V4(v) if v.is_private()))
+        .map(|ip| Value::from(format!("http://{}", SocketAddr::new(ip, local.port()))))
+        .into_iter()
+        .collect();
+    map(vec![
+        ("name", core.app().name.as_str().into()),
+        ("lan", lan.into()),
+        ("api", 1i32.into()),
+        ("pair", core.app().auth.required().into()),
+        ("version", env!("CARGO_PKG_VERSION").into()),
+        ("core_port", core.addr().port().into()),
+    ])
+}
+
+/// What a response holds of an item.
+#[derive(Clone, Copy, Default)]
+struct Shape {
+    /// Seasons and episodes inside (`decorate(it, true)`).
+    deep: bool,
+    /// Episodes carry their show's artwork and logo (`withShow`).
+    with_show: bool,
+    /// No cast (`slimCast`).
+    slim: bool,
+    /// No chapters (poster rows and grids).
+    no_chapters: bool,
+}
+
+/// An item as JSON, with its watch state (`decorate` in Go), fields in Go's order.
+fn item_json(c: &Catalog, w: &Watch, i: usize, shape: Shape) -> Value {
+    let it = c.item(i);
+    let mut meta = it.meta.clone();
+    let mut show = it.show.clone();
+    if shape.with_show && it.kind == Kind::Episode {
+        if let Some(sm) = c.get(&it.show_id).and_then(|s| s.meta.as_ref()) {
+            let mut m = meta.take().unwrap_or_else(Value::obj);
+            for k in ["backdrop", "poster", "cert"] {
+                if m.s(k).is_empty() && !sm.s(k).is_empty() {
+                    m.set(k, sm.s(k));
+                }
+            }
+            match sm.s("logo") {
+                "" => m.remove("logo"),
+                l => m.set("logo", l),
+            }
+            meta = Some(crate::catalog::tmeta(&m));
+            show = sm.s("title").to_string();
+        }
+    }
+    if shape.slim {
+        if let Some(m) = meta.as_mut() {
+            m.remove("cast");
+        }
+    }
+    let mut info = it.info.clone();
+    if shape.no_chapters {
+        if let Some(i) = info.as_mut() {
+            i.remove("chapters");
+        }
+    }
+    let mut v = Value::obj();
+    v.push("id", it.id.as_str());
+    v.push("type", it.kind.name());
+    v.push("title", it.title.as_str());
+    if it.year != 0 {
+        v.push("year", it.year);
+    }
+    if !it.show_id.is_empty() {
+        v.push("show_id", it.show_id.as_str());
+    }
+    if !show.is_empty() {
+        v.push("show", show);
+    }
+    if it.season != 0 {
+        v.push("season", it.season);
+    }
+    if it.episode != 0 {
+        v.push("episode", it.episode);
+    }
+    v.push("added", it.added);
+    if it.size != 0 {
+        v.push("size", it.size);
+    }
+    if let Some(i) = info {
+        v.push("info", i);
+    }
+    if !it.subs.is_empty() {
+        let subs = it
+            .subs
+            .iter()
+            .map(|s| {
+                let mut o = Value::obj();
+                if !s.lang.is_empty() {
+                    o.push("lang", s.lang.as_str());
+                }
+                o.push("label", s.label.as_str());
+                o.push("mime", s.mime);
+                if s.forced {
+                    o.push("forced", true);
+                }
+                o
+            })
+            .collect::<Vec<_>>();
+        v.push("subs", subs);
+    }
+    let span = |(a, b): (f64, f64)| map(vec![("start", a.into()), ("end", b.into())]);
+    if let Some(s) = it.intro {
+        v.push("intro", span(s));
+    }
+    if let Some(s) = it.credits {
+        v.push("credits", span(s));
+    }
+    if it.count != 0 {
+        v.push("count", it.count);
+    }
+    if let Some(m) = meta {
+        v.push("meta", m);
+    }
+    if let Some(s) = w.get(&it.id) {
+        v.push("watch", s.to_json());
+    }
+    if matches!(it.kind, Kind::Show | Kind::Season) {
+        let unseen = c
+            .episodes_of(i)
+            .iter()
+            .filter(|&&e| w.get(&c.item(e).id).is_none_or(|s| !s.watched))
+            .count();
+        if unseen != 0 {
+            v.push("unseen", unseen);
+        }
+        if shape.deep && it.kind == Kind::Show && !it.seasons.is_empty() {
+            let deep = Shape {
+                deep: true,
+                ..Shape::default()
+            };
+            let s: Vec<Value> = it
+                .seasons
+                .iter()
+                .map(|&s| item_json(c, w, s, deep))
+                .collect();
+            v.push("seasons", s);
+        }
+        if shape.deep && it.kind == Kind::Season && !it.eps.is_empty() {
+            let e: Vec<Value> = it
+                .eps
+                .iter()
+                .map(|&e| item_json(c, w, e, Shape::default()))
+                .collect();
+            v.push("episodes", e);
+        }
+    }
+    v
+}
+
+/// Poster rows and grids: no chapters, no cast.
+fn list(c: &Catalog, w: &Watch, xs: &[usize]) -> Value {
+    let shape = Shape {
+        slim: true,
+        no_chapters: true,
+        ..Shape::default()
+    };
+    Value::Arr(xs.iter().map(|&i| item_json(c, w, i, shape)).collect())
+}
+
+fn home(c: &Catalog, w: &Watch) -> Response {
+    let cont: Vec<Value> = w
+        .continue_row(c)
+        .into_iter()
+        .map(|i| {
+            let shape = Shape {
+                with_show: true,
+                ..Shape::default()
+            };
+            item_json(c, w, i, shape)
+        })
+        .collect();
+    // Recently added: films by file date, shows by their newest episode.
+    let mut recent: Vec<usize> = c.movies.iter().chain(&c.shows).copied().collect();
+    recent.sort_by_key(|&i| std::cmp::Reverse(c.item(i).added));
+    recent.truncate(20);
+    let slim = Shape {
+        slim: true,
+        ..Shape::default()
+    };
+    let recent: Vec<Value> = recent.iter().map(|&i| item_json(c, w, i, slim)).collect();
+    json(
+        200,
+        &map(vec![
+            ("continue", cont.into()),
+            ("recent", recent.into()),
+            ("movies", list(c, w, &c.movies)),
+            ("shows", list(c, w, &c.shows)),
+            // Nothing downloads here; Go writes its empty list as null.
+            ("downloading", Value::Null),
+        ]),
+    )
+}
+
+/// Films and shows whose title, TMDB title or cast holds the words asked for.
+fn search(c: &Catalog, q: &str) -> Vec<usize> {
+    let q = norm_title(q);
+    if q.is_empty() {
+        return Vec::new();
+    }
+    c.movies
+        .iter()
+        .chain(&c.shows)
+        .copied()
+        .filter(|&i| {
+            let it = c.item(i);
+            let mut t = norm_title(&it.title);
+            if let Some(m) = &it.meta {
+                t += " ";
+                t += &norm_title(m.s("title"));
+                for p in m.get("cast").map(Value::arr).unwrap_or_default() {
+                    t += " ";
+                    t += &norm_title(p.s("name"));
+                }
+            }
+            t.contains(&q)
+        })
+        .collect()
+}
+
+fn item(core: &Handle, id: &str) -> Response {
+    let app = core.app();
+    let c = app.catalog();
+    let w = &app.watch;
+    let Some(i) = c.index(id) else {
+        return err(404, "not in the library (rescanned?)");
+    };
+    let it = c.item(i);
+    let full = Shape {
+        deep: true,
+        with_show: true,
+        ..Shape::default()
+    };
+    let small = Shape {
+        with_show: true,
+        ..Shape::default()
+    };
+    let mut out = vec![("item", item_json(&c, w, i, full))];
+    // What Play would start: parse its film now, so it's in memory when Play is pressed.
+    let mut play = it.playable().then_some(i);
+    if it.kind == Kind::Episode {
+        if let Some(n) = c.next_episode(i) {
+            out.push(("next", item_json(&c, w, n, small)));
+        }
+    }
+    if matches!(it.kind, Kind::Show | Kind::Season) {
+        // The big Play button: the episode in progress, or the next one not seen.
+        let eps = c.episodes_of(i);
+        let pick = w
+            .carry_on(&c, &eps)
+            .map(|p| p.0)
+            .or_else(|| {
+                eps.iter()
+                    .copied()
+                    .find(|&e| w.get(&c.item(e).id).is_none_or(|s| !s.watched))
+            })
+            .or_else(|| eps.first().copied());
+        if let Some(p) = pick {
+            out.push(("up_next", item_json(&c, w, p, small)));
+            play = Some(p);
+        }
+    }
+    if let Some(p) = play {
+        core.prewarm(&c.item(p).id);
+    }
+    json(200, &map(out))
+}
+
+/// The JSON body of a POST (`readJSON` in Go).
+fn body(req: &Request) -> Result<Value, Response> {
+    if !req
+        .header("content-type")
+        .is_some_and(|t| t.starts_with("application/json"))
+    {
+        return Err(err(415, "send JSON (Content-Type: application/json)"));
+    }
+    let s = std::str::from_utf8(&req.body).map_err(|_| err(400, "bad JSON: not UTF-8"))?;
+    match json::parse(s) {
+        Ok(v @ Value::Obj(_)) => Ok(v),
+        Ok(_) => Err(err(400, "bad JSON: expected an object")),
+        Err(e) => Err(err(400, &format!("bad JSON: {e}"))),
+    }
+}
+
+fn progress(core: &Handle, req: &Request) -> Response {
+    let b = match body(req) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let app = core.app();
+    let id = b.s("id");
+    if !app.catalog().get(id).is_some_and(|it| it.playable()) {
+        return err(404, "unknown item");
+    }
+    let ended = b.get("ended").and_then(Value::bool).unwrap_or(false);
+    let s = app
+        .watch
+        .progress(id, b.n("pos") as i64, b.n("dur") as i64, ended, b.n("at"));
+    json(200, &s.to_json())
+}
+
+fn watched(core: &Handle, req: &Request) -> Response {
+    let b = match body(req) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let app = core.app();
+    let c = app.catalog();
+    let Some(i) = c.index(b.s("id")) else {
+        return err(404, "unknown item");
+    };
+    let ids: Vec<&str> = c
+        .episodes_of(i)
+        .iter()
+        .map(|&e| c.item(e).id.as_str())
+        .collect();
+    let on = b.get("watched").and_then(Value::bool).unwrap_or(false);
+    app.watch.set_watched(&ids, on);
+    let full = Shape {
+        deep: true,
+        with_show: true,
+        ..Shape::default()
+    };
+    json(
+        200,
+        &map(vec![
+            ("ok", true.into()),
+            ("item", item_json(&c, &app.watch, i, full)),
+        ]),
+    )
+}
+
+fn video_mime(ext: &str) -> &'static str {
+    match ext {
+        "mkv" => "video/x-matroska",
+        "mp4" | "m4v" => "video/mp4",
+        "webm" => "video/webm",
+        "avi" => "video/x-msvideo",
+        "mov" => "video/quicktime",
+        "ts" | "m2ts" => "video/mp2t",
+        _ => "application/octet-stream",
+    }
+}
+
+/// The original file, with byte ranges: the plain HTTP way to play, beside `core://`.
+fn stream(core: &Handle, req: &Request, id: &str) -> Response {
+    let Some(file) = core.app().catalog().get(id).and_then(|it| it.file.clone()) else {
+        return not_found();
+    };
+    let name = file.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let ext = crate::catalog::ext(name);
+    let mut r = serve_file(req, &file, video_mime(&ext));
+    if r.status < 300 && req.query("dl").is_some_and(|d| !d.is_empty()) {
+        let n = name.replace('"', "");
+        r = r.header(
+            "Content-Disposition",
+            &format!("attachment; filename=\"{n}\""),
+        );
+    }
+    r
+}

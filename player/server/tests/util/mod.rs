@@ -147,3 +147,122 @@ pub fn threads_named(prefix: &str) -> usize {
         })
         .count()
 }
+
+/// Writes `bytes` to `rel` under `root`, making its folders.
+pub fn touch(root: &Path, rel: &str, bytes: &[u8]) {
+    let to = root.join(rel);
+    std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+    std::fs::write(to, bytes).unwrap();
+}
+
+/// An HTTP response, read whole.
+pub struct Resp {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl Resp {
+    pub fn header(&self, k: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(k))
+            .map(|(_, v)| v.as_str())
+    }
+
+    pub fn json(&self) -> core_engine::json::Value {
+        let s = std::str::from_utf8(&self.body).unwrap();
+        core_engine::json::parse(s).unwrap_or_else(|e| panic!("{e}: {s}"))
+    }
+
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+}
+
+/// One request on a connection of its own.
+pub fn request(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> Resp {
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let mut req = format!("{method} {path} HTTP/1.1\r\nConnection: close\r\n");
+    if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("host")) {
+        req.push_str(&format!("Host: {addr}\r\n"));
+    }
+    for (k, v) in headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    if !body.is_empty() {
+        req.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
+    req.push_str("\r\n");
+    s.write_all(req.as_bytes()).unwrap();
+    s.write_all(body).unwrap();
+    let mut raw = Vec::new();
+    s.read_to_end(&mut raw).unwrap();
+    let end = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("a full response head");
+    let head = std::str::from_utf8(&raw[..end]).unwrap();
+    let mut lines = head.split("\r\n");
+    let status = lines
+        .next()
+        .unwrap()
+        .split(' ')
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let headers: Vec<(String, String)> = lines
+        .map(|l| {
+            let (k, v) = l.split_once(':').unwrap();
+            (k.trim().to_string(), v.trim().to_string())
+        })
+        .collect();
+    let body = raw[end + 4..].to_vec();
+    let r = Resp {
+        status,
+        headers,
+        body,
+    };
+    if method != "HEAD" {
+        let n: usize = r.header("content-length").unwrap().parse().unwrap();
+        assert_eq!(n, r.body.len(), "Content-Length");
+    }
+    r
+}
+
+pub fn get(addr: SocketAddr, path: &str, key: Option<&str>) -> Resp {
+    let auth = key.map(|k| format!("Bearer {k}"));
+    let h: Vec<(&str, &str)> = auth.iter().map(|a| ("Authorization", a.as_str())).collect();
+    request(addr, "GET", path, &h, b"")
+}
+
+pub fn post_json(addr: SocketAddr, path: &str, key: Option<&str>, body: &str) -> Resp {
+    let auth = key.map(|k| format!("Bearer {k}"));
+    let mut h: Vec<(&str, &str)> = auth.iter().map(|a| ("Authorization", a.as_str())).collect();
+    h.push(("Content-Type", "application/json"));
+    request(addr, "POST", path, &h, body.as_bytes())
+}
+
+/// The apps' API in front of `core`, on a port of its own.
+pub fn serve_http(core: &Handle) -> core_engine::http::HttpHandle {
+    core_engine::http::Http::bind("127.0.0.1:0", core.clone())
+        .unwrap()
+        .spawn()
+}
+
+/// A made-up device key, and `devices.json` holding its hash, in `state`.
+pub fn pair_device(state: &Path, key: &str, kind: &str) {
+    let hash = core_engine::auth::hash_token(key);
+    let body = format!(
+        r#"{{"v":1,"devices":[{{"id":"d_test1","name":"Living room TV","kind":"{kind}","role":"player","hash":"{hash}","created":1,"seen":1}}]}}"#
+    );
+    touch(state, "devices.json", body.as_bytes());
+}

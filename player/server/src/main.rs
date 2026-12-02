@@ -1,37 +1,84 @@
-//! core-engine: serves a media library to Core Player over `core://`.
+//! core-engine: Media Core's player server. One process serves the library to Core Player
+//! over `core://` and to the apps over HTTP (`/api/v1`), and answers UDP discovery.
 //!
-//!   core-engine --root <dir> [--listen <addr:port>] [--token <secret>]
+//!   core-engine --root <library> [--state <dir>] [--devices <file>]
+//!               [--listen <addr:port>] [--http <addr:port>|off] [--name <name>]
+//!               [--token <secret>] [--open]
 //!
-//! The token can also come from CORE_ENGINE_TOKEN (keeps it out of the process list).
+//! A key is needed from every device: one from `devices.json` (in the state folder unless
+//! `--devices` says where), or the `--token` secret (also from CORE_ENGINE_TOKEN, which keeps
+//! it out of the process list). `--open` lets this computer in without one. With none of
+//! these, the server refuses to start.
 
+use core_engine::discover::Discover;
+use core_engine::http::Http;
 use core_engine::{Config, Server};
+use std::path::PathBuf;
 use std::process::exit;
 
+const USAGE: &str = "usage: core-engine --root <library> [--state <dir>] [--devices <file>]
+                   [--listen <addr:port>] [--http <addr:port>|off] [--name <name>]
+                   [--token <secret>] [--open]
+
+  --root, --library  the media library (Movies/, TV Shows/)
+  --state            watch.json, and what the Go engine saved (mediainfo.json, tmdb/)
+  --devices          paired devices' keys (default: <state>/devices.json)
+  --listen           core:// stream address (default 0.0.0.0:8791)
+  --http             the apps' API and UDP discovery (default 0.0.0.0:8790; off: none)
+  --name             the name the apps list
+  --token            a key of its own (or CORE_ENGINE_TOKEN)
+  --open             this computer may come in without a key";
+
 fn usage() -> ! {
-    eprintln!("usage: core-engine --root <dir> [--listen <addr:port>] [--token <secret>]");
+    eprintln!("{USAGE}");
     exit(2)
 }
 
 fn main() {
     let mut root = None;
-    let mut listen = format!("127.0.0.1:{}", coreplayer::stream::proto::DEFAULT_PORT);
+    let mut cfg_state = None;
+    let mut devices = None;
+    let mut listen = format!("0.0.0.0:{}", coreplayer::stream::proto::DEFAULT_PORT);
+    let mut http = Some("0.0.0.0:8790".to_string());
+    let mut name = None;
     let mut token = std::env::var("CORE_ENGINE_TOKEN").ok();
+    let mut open = false;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         let mut value = || args.next().unwrap_or_else(|| usage());
         match a.as_str() {
-            "--root" => root = Some(value()),
+            "--root" | "--library" => root = Some(value()),
+            "--state" => cfg_state = Some(PathBuf::from(value())),
+            "--devices" => devices = Some(PathBuf::from(value())),
             "--listen" => listen = value(),
+            "--http" => {
+                let v = value();
+                http = (v != "off").then_some(v);
+            }
+            "--name" => name = Some(value()),
             "--token" => token = Some(value()),
-            "-h" | "--help" => usage(),
+            "--open" => open = true,
+            "-h" | "--help" => {
+                println!("{USAGE}");
+                exit(0)
+            }
             _ => usage(),
         }
     }
     let Some(root) = root else { usage() };
-    let cfg = Config {
-        token,
-        ..Config::new(root)
-    };
+    token = token.filter(|t| !t.is_empty());
+    if token.is_none() && cfg_state.is_none() && devices.is_none() && !open {
+        eprintln!("core-engine: give --state (paired devices), --token or --open");
+        exit(2);
+    }
+    let mut cfg = Config::new(root);
+    cfg.token = token;
+    cfg.state = cfg_state;
+    cfg.devices = devices;
+    cfg.open = open;
+    if let Some(n) = name {
+        cfg.name = n;
+    }
     let server = match Server::bind(&listen, cfg) {
         Ok(s) => s.logging(),
         Err(e) => {
@@ -39,6 +86,33 @@ fn main() {
             exit(1)
         }
     };
-    eprintln!("core-engine: serving on {}", server.local_addr());
+    let core = server.handle();
+    eprintln!(
+        "core-engine: core:// on {}, {} items in the library",
+        core.addr(),
+        core.app().catalog().len()
+    );
+    let mut _discover = None;
+    if let Some(addr) = http {
+        let h = match Http::bind(&addr, core.clone()) {
+            Ok(h) => h,
+            Err(e) => {
+                eprintln!("core-engine: {addr}: {e}");
+                exit(1)
+            }
+        };
+        let at = h.local_addr();
+        eprintln!("core-engine: apps' API on http://{at}");
+        let info = {
+            let core = core.clone();
+            move || core_engine::api::hello(&core, at).to_json()
+        };
+        // Discovery is a nicety: the server carries on without it.
+        match Discover::spawn(at, info) {
+            Ok(d) => _discover = Some(d),
+            Err(e) => eprintln!("core-engine: discovery on {at}: {e}"),
+        }
+        h.spawn();
+    }
     server.run();
 }

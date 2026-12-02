@@ -16,19 +16,40 @@
 //! Sound tracks in files beside a film (`Film.mc.en.stereo.m4a`) are offered as more tracks
 //! of the film and merged into its stream in time order.
 
-pub mod flow;
-pub mod media;
+//!
+//! Phase 2 makes it the whole player server in one process: the library's catalog
+//! (`catalog`), watch progress (`watch`), the home-network gate and device keys (`auth`), the
+//! apps' HTTP API (`http`, `api`) and UDP discovery (`discover`). A `core://` address names an
+//! item by its id (`core://host:8791/<id>`), or a file by its path inside the library; opening
+//! an item's page over HTTP parses its file ahead (`Handle::prewarm`), so Play finds it ready.
 
+pub mod api;
+pub mod app;
+pub mod auth;
+pub mod catalog;
+pub mod discover;
+pub mod flow;
+pub mod hash;
+pub mod http;
+pub mod json;
+pub mod media;
+pub mod names;
+pub mod watch;
+
+pub use app::App;
+pub use auth::same_secret;
+
+use auth::{home_addr, Auth};
 use coreplayer::media::TrackId;
 use coreplayer::stream::proto::{self, ClientMsg, ErrCode, ServerMsg};
 use coreplayer::{Error, Result, Us};
 use media::{Cache, Media, Warmth};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 /// How long a new connection may take to say hello and name its file.
@@ -42,8 +63,17 @@ const WRITE_BUFFER: usize = 16 << 10;
 pub struct Config {
     /// The library: every path a player asks for is inside it.
     pub root: PathBuf,
-    /// When set, a player must send `Bearer <token>`.
+    /// A secret a player may send as `Bearer <token>`.
     pub token: Option<String>,
+    /// The state folder: `watch.json`, and what the Go engine saved about the library
+    /// (`mediainfo.json`, `tmdb/`). Without one, progress lives in memory.
+    pub state: Option<PathBuf>,
+    /// The paired devices' keys (default: `devices.json` in the state folder).
+    pub devices: Option<PathBuf>,
+    /// Loopback may come in without a key (development and tests).
+    pub open: bool,
+    /// The server's name, as the apps list it.
+    pub name: String,
     /// Films whose manifest is kept warm.
     pub cache_films: usize,
     /// Opened copies of each film kept ready for the next connection.
@@ -57,6 +87,10 @@ impl Config {
         Config {
             root: root.into(),
             token: None,
+            state: None,
+            devices: None,
+            open: false,
+            name: "Media Core".into(),
             cache_films: 64,
             idle_per_film: 2,
             window: flow::Window::default(),
@@ -87,9 +121,12 @@ pub struct Stats {
 }
 
 struct Shared {
+    /// The library, resolved (every file served is inside it).
     root: PathBuf,
-    token: Option<String>,
+    app: Arc<App>,
     cache: Cache,
+    /// Films being parsed ahead right now.
+    warming: Mutex<HashSet<PathBuf>>,
     window: flow::Window,
     stats: Mutex<Stats>,
     /// Open connections, to cut them off.
@@ -130,12 +167,18 @@ impl Server {
             )));
         }
         let listener = TcpListener::bind(addr)?;
+        let devices = cfg
+            .devices
+            .or_else(|| cfg.state.as_ref().map(|s| s.join("devices.json")));
+        let auth = Auth::new(cfg.token, devices, cfg.open);
+        let app = Arc::new(App::new(&cfg.root, cfg.state, auth, cfg.name));
         Ok(Server {
             listener,
             shared: Arc::new(Shared {
                 root,
-                token: cfg.token.filter(|t| !t.is_empty()),
+                app,
                 cache: Cache::new(cfg.cache_films, cfg.idle_per_film),
+                warming: Mutex::default(),
                 window: cfg.window.sane(),
                 stats: Mutex::default(),
                 conns: Mutex::default(),
@@ -167,6 +210,7 @@ impl Server {
 
     /// Serves until `Handle::shutdown`.
     pub fn run(self) {
+        saver(Arc::downgrade(&self.shared));
         for s in self.listener.incoming() {
             if self.shared.stop.load(Ordering::Acquire) {
                 break;
@@ -222,11 +266,62 @@ impl Handle {
         self.shared.cache.len()
     }
 
-    /// Parses `path` (relative to the root) now, so the player's open of it finds it ready:
-    /// for a title the player is about to start (it's selected, or next in a series).
-    pub fn warm(&self, path: &str) -> Result<()> {
-        let film = resolve(&self.shared.root, path)?;
+    /// The catalog, progress and keys this server shares with its HTTP API.
+    pub fn app(&self) -> &Arc<App> {
+        &self.shared.app
+    }
+
+    /// Parses an item's film (`what`: its id, or a path inside the library) now, so the
+    /// player's open of it finds it ready: for a title the player is about to start (its page
+    /// is open, or it's next in a series).
+    pub fn warm(&self, what: &str) -> Result<()> {
+        let film = self.shared.film(what)?;
         self.shared.cache.warm(&film)
+    }
+
+    /// `warm` on a thread of its own, once at a time per film; returns at once.
+    pub fn prewarm(&self, what: &str) {
+        let Ok(film) = self.shared.film(what) else {
+            return;
+        };
+        if !self.shared.warming().insert(film.clone()) {
+            return;
+        }
+        let shared = self.shared.clone();
+        let spawned = std::thread::Builder::new()
+            .name("core-engine-warm".into())
+            .spawn({
+                let film = film.clone();
+                move || {
+                    if let Err(e) = shared.cache.warm(&film) {
+                        if shared.log {
+                            eprintln!("core-engine: warming {}: {e}", film.display());
+                        }
+                    }
+                    shared.warming().remove(&film);
+                }
+            });
+        if spawned.is_err() {
+            self.shared.warming().remove(&film);
+        }
+    }
+
+    /// Films being parsed ahead right now.
+    pub fn warming(&self) -> usize {
+        self.shared.warming().len()
+    }
+
+    /// Whether `what`'s film is parsed and cached.
+    pub fn is_warm(&self, what: &str) -> bool {
+        self.shared
+            .film(what)
+            .is_ok_and(|f| self.shared.cache.has(&f))
+    }
+
+    /// The details of `what`'s film, when it's cached (nothing is read for it).
+    pub fn manifest(&self, what: &str) -> Option<Arc<media::Manifest>> {
+        let film = self.shared.film(what).ok()?;
+        self.shared.cache.manifest(&film)
     }
 
     /// Cuts every open connection, as a network outage would.
@@ -236,22 +331,50 @@ impl Handle {
         }
     }
 
-    /// Stops accepting and cuts every connection.
+    /// Stops accepting and cuts every connection; progress not saved yet is saved.
     pub fn shutdown(&self) {
         self.shared.stop.store(true, Ordering::Release);
+        self.shared.app.watch.flush();
         self.drop_connections();
         // Wake the accept loop.
         let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(200));
     }
 }
 
-/// `a == b` in time that doesn't depend on where they differ.
-pub fn same_secret(a: &[u8], b: &[u8]) -> bool {
-    let mut diff = (a.len() ^ b.len()) as u8 | u8::from(a.len() != b.len());
-    for i in 0..a.len().max(b.len()) {
-        diff |= a.get(i).copied().unwrap_or(0) ^ b.get(i).copied().unwrap_or(0xff);
+impl Shared {
+    fn warming(&self) -> MutexGuard<'_, HashSet<PathBuf>> {
+        self.warming.lock().unwrap_or_else(|p| p.into_inner())
     }
-    diff == 0
+
+    /// The file `what` names: an item id from the catalog, or a path inside the library.
+    fn film(&self, what: &str) -> Result<PathBuf> {
+        let id = what.trim_start_matches('/');
+        if app::is_item_id(id) {
+            if let Some(f) = self.app.file_of(id) {
+                return f
+                    .canonicalize()
+                    .ok()
+                    .filter(|r| r.starts_with(&self.root) && r.is_file())
+                    .ok_or_else(|| Error::Refused("no such file".into()));
+            }
+        }
+        resolve(&self.root, what)
+    }
+}
+
+/// Saves watch progress now and then, while the server is there.
+fn saver(shared: Weak<Shared>) {
+    let _ = std::thread::Builder::new()
+        .name("core-engine-save".into())
+        .spawn(move || loop {
+            std::thread::sleep(Duration::from_secs(1));
+            let Some(s) = shared.upgrade() else { return };
+            if s.stop.load(Ordering::Acquire) {
+                s.app.watch.flush();
+                return;
+            }
+            s.app.watch.flush_if_due();
+        });
 }
 
 /// The file `asked` names under `root`, refusing anything that would leave it: `..`, an
@@ -350,13 +473,11 @@ fn serve(shared: &Arc<Shared>, sock: &TcpStream) -> Result<()> {
         w.flush()?;
         Err(e)
     };
-    if let Some(t) = &shared.token {
-        let want = format!("Bearer {t}");
-        if !same_secret(auth.as_bytes(), want.as_bytes()) {
-            return refuse(&mut w, Error::Refused("not allowed".into()));
-        }
+    let peer = sock.peer_addr()?.ip();
+    if !home_addr(peer) || shared.app.auth.check(&auth, peer).is_none() {
+        return refuse(&mut w, Error::Refused("not allowed".into()));
     }
-    let film = match resolve(&shared.root, &path) {
+    let film = match shared.film(&path) {
         Ok(f) => f,
         Err(e) => return refuse(&mut w, e),
     };
@@ -605,15 +726,6 @@ fn error(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn secrets_compare_exactly() {
-        assert!(same_secret(b"Bearer abc", b"Bearer abc"));
-        assert!(!same_secret(b"Bearer abc", b"Bearer abd"));
-        assert!(!same_secret(b"Bearer ab", b"Bearer abc"));
-        assert!(!same_secret(b"", b"x"));
-        assert!(same_secret(b"", b""));
-    }
 
     #[test]
     fn paths_stay_inside_the_root() {
