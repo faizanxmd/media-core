@@ -29,7 +29,17 @@ A personal media server and custom video player, built in Rust and Kotlin for yo
   - [`android/player`](android/player): Kotlin bridge for `libcoreplayer.so`.
   - [`android/core`](android/core): shared API, models, offline copies, and thumbnails.
 
-## Quick start (dev)
+## Install
+
+On Linux (with systemd) or macOS:
+
+```sh
+curl -fsSL https://github.com/faizanxmd/media-core/releases/latest/download/install.sh | sh
+```
+
+It downloads the single `core-engine` binary, verifies its SHA-256 checksum, starts the service, and prints the browser URL (plus one-time setup code) for the embedded GUI Manager.
+
+## Quick start (from source)
 
 ```sh
 cd player

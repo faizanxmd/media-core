@@ -31,7 +31,13 @@ const USAGE: &str = "usage: core-engine --root <library> [--state <dir>] [--devi
   --aria2-url        aria2c JSON-RPC endpoint (or ARIA2_URL, e.g. http://127.0.0.1:6800/jsonrpc)
   --aria2-secret     aria2c RPC secret (or ARIA2_SECRET)
   --setup-code       generate and print a one-time setup code if unclaimed
-  --open             this computer may come in without a key";
+  --open             this computer may come in without a key
+  -V, --version      print version and exit";
+
+const VERSION: &str = match option_env!("CORE_ENGINE_VERSION") {
+    Some(v) => v,
+    None => env!("CARGO_PKG_VERSION"),
+};
 
 fn usage() -> ! {
     eprintln!("{USAGE}");
@@ -70,6 +76,10 @@ fn main() {
             "--aria2-secret" => aria2_secret = Some(value()),
             "--setup-code" => setup_code = true,
             "--open" => open = true,
+            "-V" | "--version" => {
+                println!("core-engine {VERSION}");
+                exit(0)
+            }
             "-h" | "--help" => {
                 println!("{USAGE}");
                 exit(0)

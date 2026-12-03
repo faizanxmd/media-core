@@ -52,6 +52,10 @@ jobs:
           v=1.7.12
           curl -sSfL "https://github.com/rhysd/actionlint/releases/download/v$v/actionlint_${v}_linux_amd64.tar.gz" | tar -xz actionlint
           ./actionlint
+      - name: Shell scripts (shellcheck + dash)
+        run: |
+          shellcheck -s sh install.sh
+          sh -n install.sh
 
   private:
     runs-on: ubuntu-24.04
