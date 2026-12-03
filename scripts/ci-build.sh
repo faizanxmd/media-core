@@ -54,10 +54,10 @@ fi
 before=$(latest_run)
 gh workflow run "$WORKFLOW" --ref main -f what="$what"
 id=""
-for _ in $(seq 30); do
+for _ in $(seq 45); do
   sleep 2
   id=$(latest_run)
-  [ "$id" != "$before" ] && break
+  [ -n "$id" ] && [ "$id" != "$before" ] && break
   id=""
 done
 [ -n "$id" ] || { echo "the build didn't appear on GitHub" >&2; exit 1; }
