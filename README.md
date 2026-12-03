@@ -36,14 +36,15 @@ Each [release](https://github.com/faizanxmd/media-core/releases/latest) has the 
 
 ## The parts
 
-- [`engine/`](engine): the server, in Go with only the standard library. It downloads, files and streams the library, and includes the website ([`engine/web`](engine/web)).
-- [`android/app`](android/app): the Android TV app, Kotlin with Jetpack Compose and Media3.
-- [`android/phone`](android/phone): the phone app, with downloads for offline.
-- [`android/core`](android/core): what both apps use to talk to the server.
+- [`player/`](player): Core Player and `core-engine` in Rust — the custom MKV/MP4 player engine ([`player/core`](player/core)), its Android MediaCodec/AudioTrack binding ([`player/android`](player/android)), and the `core://` packet streaming server ([`player/server`](player/server)) with in-flight Dolby Vision Profile 7 → 8.1 conversion and on-the-fly audio decoding.
+- [`engine/`](engine): the Go server (standard library only) and web app ([`engine/web`](engine/web)).
+- [`android/app`](android/app): the Android TV app, Kotlin with Jetpack Compose and Core Player ([`android/player`](android/player)).
+- [`android/phone`](android/phone): the phone app, with offline downloads.
+- [`android/core`](android/core): shared API, models, offline storage, and thumbnails used by both apps.
 
 ## Docs
 
-[Setup](docs/setup.md) · [How it works](docs/architecture.md) · [API](docs/api.md) · [Away from home](docs/remote.md) · [Development](docs/development.md) · [Security](SECURITY.md) · [Contributing](CONTRIBUTING.md) · [Operating, for AI agents](docs/operating.md) · [Coding, for AI agents](AGENTS.md)
+[Setup](docs/setup.md) · [How it works](docs/architecture.md) · [Core Player](docs/core-player.md) · [API](docs/api.md) · [Away from home](docs/remote.md) · [Development](docs/development.md) · [Security](SECURITY.md) · [Contributing](CONTRIBUTING.md) · [Operating, for AI agents](docs/operating.md) · [Coding, for AI agents](AGENTS.md)
 
 ## Credits
 
