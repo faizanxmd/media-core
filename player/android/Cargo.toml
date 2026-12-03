@@ -1,0 +1,19 @@
+[package]
+name = "coreplayer-android"
+description = "Core Player's Android binding: NDK MediaCodec, AudioTrack and JNI"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+# libcoreplayer.so, as Kotlin loads it. It shares the engine crate's name, so its doc tests
+# (it has none) would see two `coreplayer`s.
+name = "coreplayer"
+crate-type = ["cdylib", "rlib"]
+doctest = false
+
+[dependencies]
+coreplayer = { path = "../core" }
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"

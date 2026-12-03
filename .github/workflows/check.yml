@@ -1,0 +1,73 @@
+# Runs on every push and pull request: Rust workspace checks, Android compile (debug, unsigned),
+# workflow lint, and a scan for secrets and private details.
+name: Check
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  player:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Toolchain and ffmpeg
+        run: |
+          rustup component add rustfmt clippy
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg >/dev/null
+      - name: Format, clippy, and test
+        working-directory: player
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+          cargo test
+
+  apps:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+      - name: Rust for Core Player
+        # the runner has rustup and the NDK (ANDROID_NDK_HOME); player/android/build.sh does the rest
+        run: rustup target add armv7-linux-androideabi aarch64-linux-android
+      - name: Compile (no signing, nothing published)
+        working-directory: android
+        run: ./gradlew --no-daemon --stacktrace :core:compileDebugKotlin :app:compileDebugKotlin :phone:compileDebugKotlin
+
+  lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Workflows (actionlint)
+        run: |
+          v=1.7.12
+          curl -sSfL "https://github.com/rhysd/actionlint/releases/download/v$v/actionlint_${v}_linux_amd64.tar.gz" | tar -xz actionlint
+          ./actionlint
+
+  private:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Private details
+        env:
+          # one string per line; set it under Settings > Secrets > Actions
+          DENYLIST: ${{ secrets.MEDIA_CORE_DENYLIST }}
+        run: |
+          printf '%s\n' "$DENYLIST" > "$RUNNER_TEMP/denylist"
+          MEDIA_CORE_DENYLIST="$RUNNER_TEMP/denylist" scripts/check-private.sh --all
+      - name: Secrets (gitleaks)
+        run: |
+          v=8.21.2
+          curl -sSfL "https://github.com/gitleaks/gitleaks/releases/download/v$v/gitleaks_${v}_linux_x64.tar.gz" | tar -xz gitleaks
+          ./gitleaks git --redact --no-banner .

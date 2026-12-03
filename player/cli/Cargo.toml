@@ -1,0 +1,9 @@
+[package]
+name = "mcplay"
+description = "Probe, dump and play media files with Core Player on a desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+coreplayer = { path = "../core" }

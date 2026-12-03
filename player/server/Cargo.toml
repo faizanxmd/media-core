@@ -1,0 +1,17 @@
+[package]
+name = "core-engine"
+description = "Media Core's packet streaming server: demuxes library files and sends Core Player only the packets it plays"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "core_engine"
+path = "src/lib.rs"
+
+[[bin]]
+name = "core-engine"
+path = "src/main.rs"
+
+[dependencies]
+coreplayer = { path = "../core" }

@@ -1,0 +1,13 @@
+# Changelog
+
+What changed for people using Media Core, newest first. Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+
+## [Unreleased]
+
+### Added
+
+- **`core-engine` (`player/server`):** standalone Rust server (`:8790` HTTP API + embedded Manager UI + UDP discovery, `:8791` `core://` binary packet streaming) with BBR-style flow control, warm index reuse, background pre-warming, live single-keyframe scrubbing, built-in `mediainfo` probing, TMDB sync, device pairing, `aria2c`/`7z` ingest, APK self-update routes, and `/api/v1/speedtest`.
+- **Core Player (`player/core`, `player/android`, `android/player`):** custom Rust video player wired directly into the Android TV app over `core://` — hardware MKV/MP4 decoding, Dolby Vision, audio passthrough, text and Blu-ray PGS subtitles, title-page pre-warming, and live frame scrubbing.
+- **Dolby Vision Profile 7 → 8.1:** pure-Rust in-flight converter (on `core-engine` over `core://`, or locally for files) so Profile 7 UHD Blu-ray remuxes play in Dolby Vision on Profile 8 TVs.
+- **In-flight server audio decode:** unsupported audio tracks (TrueHD, DTS-HD MA, etc.) decode to 16-bit PCM on `core-engine` via `ffmpeg` and play straight to `AudioTrack`, while supported tracks stay untouched passthrough.
+- **TV navigation & remote:** smart keyframe-window ±10 s skips, server-side reference-frame pruning for exact seeks, quiet loading states, next-episode pre-warming, smooth native Volume Up/Down hold, and `MediaSession` controls for Google Assistant and HDMI-CEC.

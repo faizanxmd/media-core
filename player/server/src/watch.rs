@@ -1,0 +1,307 @@
+//! Watch progress: the one record every app reads (`engine/watch.go`, same rules, same
+//! `watch.json`).
+//!
+//! An item is in exactly one of three states: not started (pos 0, not watched), part-way
+//! (pos > 0, not watched) or finished (pos 0, watched). A rewatch is part-way again; `plays`
+//! keeps the history. Progress ticks only mark the record dirty; it is written at most every
+//! 15 s (and at once for a finish or a change by hand), through a temporary file and a rename,
+//! so a reader never sees half a file.
+
+use crate::catalog::Catalog;
+use crate::json::{self, Value};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// Progress ticks are saved at most this often.
+pub const FLUSH_EVERY: Duration = Duration::from_secs(15);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct WState {
+    /// Milliseconds; 0 when finished or never started.
+    pub pos: i64,
+    /// Milliseconds, as the player reported it.
+    pub dur: i64,
+    pub watched: bool,
+    pub plays: i64,
+    /// Last activity, unix seconds.
+    pub at: f64,
+}
+
+impl WState {
+    pub fn to_json(self) -> Value {
+        let mut v = Value::obj();
+        v.push("pos", self.pos);
+        if self.dur != 0 {
+            v.push("dur", self.dur);
+        }
+        v.push("watched", self.watched);
+        if self.plays != 0 {
+            v.push("plays", self.plays);
+        }
+        v.push("at", self.at);
+        v
+    }
+
+    fn from_json(v: &Value) -> WState {
+        WState {
+            pos: v.n("pos") as i64,
+            dur: v.n("dur") as i64,
+            watched: v.get("watched").and_then(Value::bool).unwrap_or(false),
+            plays: v.n("plays") as i64,
+            at: v.n("at"),
+        }
+    }
+
+    /// Started and not finished.
+    pub fn part_way(&self) -> bool {
+        self.pos > 0 && !self.watched
+    }
+}
+
+/// Unix seconds, to the millisecond (as Go's `now()`).
+pub fn now() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_millis() as f64 / 1000.0)
+}
+
+struct Inner {
+    m: BTreeMap<String, WState>,
+    dirty: bool,
+    written: Instant,
+}
+
+pub struct Watch {
+    inner: Mutex<Inner>,
+    path: Option<PathBuf>,
+    /// The file was there but couldn't be read: never overwrite it.
+    readonly: bool,
+}
+
+impl Watch {
+    /// Progress kept in memory only (no state folder).
+    pub fn memory() -> Watch {
+        Watch {
+            inner: Mutex::new(Inner {
+                m: BTreeMap::new(),
+                dirty: false,
+                written: Instant::now(),
+            }),
+            path: None,
+            readonly: false,
+        }
+    }
+
+    /// Reads `watch.json` (missing: nothing watched yet).
+    pub fn load(path: &Path) -> Watch {
+        let mut w = Watch::memory();
+        w.path = Some(path.to_path_buf());
+        match std::fs::read_to_string(path) {
+            Ok(s) => match json::parse(&s) {
+                Ok(Value::Obj(entries)) => {
+                    let mut g = w.lock();
+                    for (id, v) in entries {
+                        if matches!(v, Value::Obj(_)) {
+                            g.m.insert(id, WState::from_json(&v));
+                        } else {
+                            g.dirty = true; // a null entry: dropped, as Go's repair does
+                        }
+                    }
+                    // Watched with a position was a rewatch left part-way: it's part-way.
+                    let mut fixed = false;
+                    for s in g.m.values_mut() {
+                        if s.watched && s.pos > 0 {
+                            s.watched = false;
+                            fixed = true;
+                        }
+                    }
+                    g.dirty |= fixed;
+                }
+                _ => {
+                    eprintln!(
+                        "core-engine: {} is damaged; progress will not be saved",
+                        path.display()
+                    );
+                    w.readonly = true;
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                eprintln!(
+                    "core-engine: {}: {e}; progress will not be saved",
+                    path.display()
+                );
+                w.readonly = true;
+            }
+        }
+        w
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub fn get(&self, id: &str) -> Option<WState> {
+        self.lock().m.get(id).copied()
+    }
+
+    /// A position report from the player. Past 90% (or a reported end) counts as watched.
+    /// `at` is when it happened, for a report saved offline and sent later (0: now); one
+    /// older than what is known is dropped, so a phone coming back online can't undo what was
+    /// watched elsewhere since.
+    pub fn progress(&self, id: &str, pos: i64, dur: i64, ended: bool, at: f64) -> WState {
+        let out = {
+            let mut g = self.lock();
+            let s = g.m.entry(id.to_string()).or_default();
+            if at > 0.0 && at < s.at {
+                return *s;
+            }
+            let at = if at <= 0.0 { now() } else { at };
+            let pos = pos.max(0);
+            s.dur = s.dur.max(dur);
+            if ended || (s.dur > 0 && pos >= s.dur * 9 / 10) {
+                if !s.watched {
+                    s.plays += 1; // once per viewing
+                }
+                (s.watched, s.pos, s.at) = (true, 0, at);
+            } else if pos < 20_000 && s.pos == 0 {
+                // Opened and closed straight away: stays off Continue Watching.
+            } else {
+                (s.watched, s.pos, s.at) = (false, pos, at);
+            }
+            let out = *s;
+            g.dirty = true;
+            out
+        };
+        if out.watched {
+            self.flush();
+        }
+        out
+    }
+
+    /// Marks items watched or not, by hand.
+    pub fn set_watched(&self, ids: &[&str], watched: bool) {
+        {
+            let mut g = self.lock();
+            let t = now();
+            for id in ids {
+                let s = g.m.entry(id.to_string()).or_default();
+                if watched && !s.watched {
+                    s.plays += 1;
+                }
+                (s.watched, s.pos, s.at) = (watched, 0, t);
+            }
+            g.dirty = true;
+        }
+        self.flush();
+    }
+
+    /// Writes the record if anything changed.
+    pub fn flush(&self) {
+        let mut g = self.lock();
+        if !g.dirty || self.readonly {
+            return;
+        }
+        let Some(path) = &self.path else {
+            g.dirty = false;
+            return;
+        };
+        let mut v = Value::obj();
+        for (id, s) in &g.m {
+            v.push(id, s.to_json());
+        }
+        match write_atomic(path, v.to_json().as_bytes()) {
+            Ok(()) => {
+                g.dirty = false;
+                g.written = Instant::now();
+            }
+            Err(e) => eprintln!("core-engine: saving {}: {e}", path.display()),
+        }
+    }
+
+    /// Writes the record if it changed and the last write was long enough ago.
+    pub fn flush_if_due(&self) {
+        let due = {
+            let g = self.lock();
+            g.dirty && g.written.elapsed() >= FLUSH_EVERY
+        };
+        if due {
+            self.flush();
+        }
+    }
+
+    /// Where you left off in these episodes, and when: the one played last if it's part-way,
+    /// else the next one not seen yet.
+    pub fn carry_on(&self, cat: &Catalog, eps: &[usize]) -> Option<(usize, f64)> {
+        let g = self.lock();
+        let get = |i: usize| g.m.get(&cat.item(i).id);
+        let mut last = (0.0, None::<(usize, WState)>);
+        for (n, &e) in eps.iter().enumerate() {
+            if let Some(s) = get(e) {
+                if (s.watched || s.pos > 0) && s.at >= last.0 {
+                    last = (s.at, Some((n, *s)));
+                }
+            }
+        }
+        let (at, (n, s)) = (last.0, last.1?);
+        if s.pos > 0 {
+            return Some((eps[n], at));
+        }
+        eps[n + 1..]
+            .iter()
+            .find(|&&e| get(e).is_none_or(|s| !s.watched))
+            .map(|&e| (e, at))
+    }
+
+    /// Continue Watching: films part-way through, and where you are in each show you're
+    /// working through (dropped after four months untouched), newest activity first.
+    pub fn continue_row(&self, cat: &Catalog) -> Vec<usize> {
+        let mut out: Vec<(usize, f64)> = Vec::new();
+        for &m in &cat.movies {
+            if let Some(s) = self.get(&cat.item(m).id).filter(WState::part_way) {
+                out.push((m, s.at));
+            }
+        }
+        let t = now();
+        for &sh in &cat.shows {
+            if let Some((ep, last)) = self.carry_on(cat, &cat.episodes_of(sh)) {
+                if t - last <= 120.0 * 86400.0 {
+                    out.push((ep, last));
+                }
+            }
+        }
+        out.sort_by(|a, b| b.1.total_cmp(&a.1));
+        out.into_iter().map(|e| e.0).collect()
+    }
+}
+
+/// Writes `path` whole or not at all: a temporary file beside it, readable only by this user,
+/// then a rename over it.
+pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let res = (|| {
+        let mut f = opts.open(&tmp)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, path)
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
+}

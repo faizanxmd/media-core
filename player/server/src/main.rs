@@ -1,0 +1,159 @@
+//! core-engine: Media Core's player server. One process serves the library to Core Player
+//! over `core://` and to the apps over HTTP (`/api/v1`), and answers UDP discovery.
+//!
+//!   core-engine --root <library> [--state <dir>] [--devices <file>]
+//!               [--listen <addr:port>] [--http <addr:port>|off] [--name <name>]
+//!               [--token <secret>] [--open]
+//!
+//! A key is needed from every device: one from `devices.json` (in the state folder unless
+//! `--devices` says where), or the `--token` secret (also from CORE_ENGINE_TOKEN, which keeps
+//! it out of the process list). `--open` lets this computer in without one. With none of
+//! these, the server refuses to start.
+
+use core_engine::discover::Discover;
+use core_engine::http::Http;
+use core_engine::{Config, Server};
+use std::path::PathBuf;
+use std::process::exit;
+
+const USAGE: &str = "usage: core-engine --root <library> [--state <dir>] [--devices <file>]
+                   [--listen <addr:port>] [--http <addr:port>|off] [--name <name>]
+                   [--token <secret>] [--tmdb-key <key>] [--setup-code] [--open]
+
+  --root, --library  the media library (Movies/, TV Shows/)
+  --state            watch.json, devices.json, mediainfo.json, tmdb/
+  --devices          paired devices' keys (default: <state>/devices.json)
+  --listen           core:// stream address (default 0.0.0.0:8791)
+  --http             the apps' API and UDP discovery (default 0.0.0.0:8790; off: none)
+  --name             the name the apps list
+  --token            a key of its own (or CORE_ENGINE_TOKEN)
+  --tmdb-key         TMDB API key or v4 token (or TMDB_KEY, or <state>/tmdb.key)
+  --aria2-url        aria2c JSON-RPC endpoint (or ARIA2_URL, e.g. http://127.0.0.1:6800/jsonrpc)
+  --aria2-secret     aria2c RPC secret (or ARIA2_SECRET)
+  --setup-code       generate and print a one-time setup code if unclaimed
+  --open             this computer may come in without a key";
+
+fn usage() -> ! {
+    eprintln!("{USAGE}");
+    exit(2)
+}
+
+fn main() {
+    let mut root = None;
+    let mut cfg_state = None;
+    let mut devices = None;
+    let mut listen = format!("0.0.0.0:{}", coreplayer::stream::proto::DEFAULT_PORT);
+    let mut http = Some("0.0.0.0:8790".to_string());
+    let mut name = None;
+    let mut token = std::env::var("CORE_ENGINE_TOKEN").ok();
+    let mut tmdb_key = std::env::var("TMDB_KEY").ok();
+    let mut aria2_url = std::env::var("ARIA2_URL").ok();
+    let mut aria2_secret = std::env::var("ARIA2_SECRET").ok();
+    let mut setup_code = false;
+    let mut open = false;
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
+        let mut value = || args.next().unwrap_or_else(|| usage());
+        match a.as_str() {
+            "--root" | "--library" => root = Some(value()),
+            "--state" => cfg_state = Some(PathBuf::from(value())),
+            "--devices" => devices = Some(PathBuf::from(value())),
+            "--listen" => listen = value(),
+            "--http" => {
+                let v = value();
+                http = (v != "off").then_some(v);
+            }
+            "--name" => name = Some(value()),
+            "--token" => token = Some(value()),
+            "--tmdb-key" => tmdb_key = Some(value()),
+            "--aria2-url" => aria2_url = Some(value()),
+            "--aria2-secret" => aria2_secret = Some(value()),
+            "--setup-code" => setup_code = true,
+            "--open" => open = true,
+            "-h" | "--help" => {
+                println!("{USAGE}");
+                exit(0)
+            }
+            _ => usage(),
+        }
+    }
+    let Some(root) = root else { usage() };
+    token = token.filter(|t| !t.is_empty());
+    if token.is_none() && cfg_state.is_none() && devices.is_none() && !open {
+        eprintln!("core-engine: give --state (paired devices), --token or --open");
+        exit(2);
+    }
+    let mut cfg = Config::new(root);
+    cfg.token = token;
+    cfg.tmdb_key = tmdb_key;
+    cfg.aria2_url = aria2_url;
+    cfg.aria2_secret = aria2_secret;
+    cfg.state = cfg_state;
+    cfg.devices = devices;
+    cfg.open = open;
+    if let Some(n) = name {
+        cfg.name = n;
+    }
+    let server = match Server::bind(&listen, cfg) {
+        Ok(s) => s.logging(),
+        Err(e) => {
+            eprintln!("core-engine: {e}");
+            exit(1)
+        }
+    };
+    let core = server.handle();
+    if setup_code && !core.app().auth.claimed() {
+        match core.app().pairing.generate_setup_code() {
+            Ok(code) => eprintln!("core-engine: setup code: {code}"),
+            Err(e) => eprintln!("core-engine: setup code: {e}"),
+        }
+    }
+    if core.app().tmdb.as_ref().is_some_and(|t| t.configured()) {
+        let bg = core.clone();
+        let _ = std::thread::Builder::new()
+            .name("core-engine-tmdb".into())
+            .spawn(move || {
+                let n = bg.app().sync_tmdb();
+                if n > 0 {
+                    eprintln!("core-engine: tmdb synced {n} entries");
+                }
+            });
+    }
+    if core.app().ingest.has_aria2() {
+        let bg = core.clone();
+        let _ = std::thread::Builder::new()
+            .name("core-engine-ingest".into())
+            .spawn(move || loop {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                bg.app().poll_ingest();
+            });
+    }
+    eprintln!(
+        "core-engine: core:// on {}, {} items in the library",
+        core.addr(),
+        core.app().catalog().len()
+    );
+    let mut _discover = None;
+    if let Some(addr) = http {
+        let h = match Http::bind(&addr, core.clone()) {
+            Ok(h) => h,
+            Err(e) => {
+                eprintln!("core-engine: {addr}: {e}");
+                exit(1)
+            }
+        };
+        let at = h.local_addr();
+        eprintln!("core-engine: apps' API on http://{at}");
+        let info = {
+            let core = core.clone();
+            move || core_engine::api::hello(&core, at).to_json()
+        };
+        // Discovery is a nicety: the server carries on without it.
+        match Discover::spawn(at, info) {
+            Ok(d) => _discover = Some(d),
+            Err(e) => eprintln!("core-engine: discovery on {at}: {e}"),
+        }
+        h.spawn();
+    }
+    server.run();
+}

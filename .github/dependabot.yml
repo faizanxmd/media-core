@@ -1,0 +1,24 @@
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: gradle
+    directory: /android
+    schedule:
+      interval: monthly
+    groups:
+      agp:
+        patterns:
+          - "com.android.application"
+          - "com.android.library"
+      coil:
+        patterns:
+          - "io.coil-kt.coil3:*"
+    ignore:
+      # AGP 9.x requires a Gradle 9 + Kotlin plugin migration
+      - dependency-name: "com.android.application"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "com.android.library"
+        update-types: ["version-update:semver-major"]

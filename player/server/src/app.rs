@@ -1,0 +1,146 @@
+//! What the `core://` server and the apps' API share: the library's catalog, watch progress,
+//! who may come in, and the server's name.
+
+use crate::aria2::Aria2;
+use crate::auth::Auth;
+use crate::catalog::{signature, Catalog};
+use crate::ingest::Ingest;
+use crate::pair::Pairing;
+use crate::tmdb::Tmdb;
+use crate::watch::Watch;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
+
+/// How often a request may look for changes in the library (a handful of folder stats).
+const LOOK_EVERY: Duration = Duration::from_secs(10);
+
+pub struct App {
+    /// The library, as given (state files name paths under it this way).
+    pub root: PathBuf,
+    pub state: Option<PathBuf>,
+    pub name: String,
+    pub auth: Auth,
+    pub pairing: Pairing,
+    pub tmdb: Option<Tmdb>,
+    pub ingest: Ingest,
+    pub watch: Watch,
+    catalog: RwLock<Arc<Catalog>>,
+    /// The library's signature at the last scan, and when it was last looked at.
+    looked: Mutex<(u64, Instant)>,
+    /// Serialises library rescans so concurrent refreshes never race on `mediainfo.json`
+    /// or overwrite a newer catalog with an older scan.
+    scan_mu: Mutex<()>,
+}
+
+impl App {
+    /// Reads the library and the state folder.
+    pub fn new(
+        root: &Path,
+        state: Option<PathBuf>,
+        auth: Auth,
+        name: String,
+        tmdb: Option<Tmdb>,
+        aria: Option<Aria2>,
+    ) -> App {
+        let sig = signature(root, state.as_deref());
+        let catalog = Catalog::scan(root, state.as_deref());
+        let watch = match &state {
+            Some(s) => Watch::load(&s.join("watch.json")),
+            None => Watch::memory(),
+        };
+        let setup_path = state.as_ref().map(|s| s.join("setup.code"));
+        let ingest = Ingest::new(root.to_path_buf(), state.as_deref(), aria);
+        App {
+            root: root.to_path_buf(),
+            state,
+            name,
+            auth,
+            pairing: Pairing::new(setup_path),
+            tmdb,
+            ingest,
+            watch,
+            catalog: RwLock::new(Arc::new(catalog)),
+            looked: Mutex::new((sig, Instant::now())),
+            scan_mu: Mutex::new(()),
+        }
+    }
+
+    /// Polls `aria2` once; if any download finished placing into the library, refreshes
+    /// the catalog and triggers TMDB sync immediately.
+    pub fn poll_ingest(&self) -> bool {
+        if self.ingest.poll_once() {
+            self.refresh(true);
+            self.sync_tmdb();
+            return true;
+        }
+        false
+    }
+
+    /// Fetches missing TMDB metadata for the current catalog and refreshes it when updated.
+    pub fn sync_tmdb(&self) -> usize {
+        let Some(tmdb) = &self.tmdb else {
+            return 0;
+        };
+        let cat = self.catalog();
+        let n = tmdb.sync_catalog(&cat);
+        if n > 0 {
+            self.refresh(true);
+        }
+        n
+    }
+
+    /// The catalog, scanned again first when the library changed (checked now and then).
+    pub fn catalog(&self) -> Arc<Catalog> {
+        let due = {
+            let mut l = self.looked.lock().unwrap_or_else(|p| p.into_inner());
+            let due = l.1.elapsed() >= LOOK_EVERY;
+            if due {
+                l.1 = Instant::now();
+            }
+            due
+        };
+        if due {
+            self.refresh(false);
+        }
+        self.catalog
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// Scans the library again if anything changed (or `always`).
+    pub fn refresh(&self, always: bool) {
+        let _scan = self.scan_mu.lock().unwrap_or_else(|p| p.into_inner());
+        let sig = signature(&self.root, self.state.as_deref());
+        {
+            let mut l = self.looked.lock().unwrap_or_else(|p| p.into_inner());
+            if !always && sig == l.0 {
+                return;
+            }
+            l.0 = sig;
+        }
+        let fresh = Arc::new(Catalog::scan(&self.root, self.state.as_deref()));
+        *self.catalog.write().unwrap_or_else(|p| p.into_inner()) = fresh;
+    }
+
+    /// The video an item id names (films and episodes).
+    pub fn file_of(&self, id: &str) -> Option<PathBuf> {
+        let lookup = |c: &Catalog| c.get(id).and_then(|it| it.file.clone());
+        lookup(&self.catalog()).or_else(|| {
+            // Perhaps it was only just added: look once more, now.
+            if !is_item_id(id) {
+                return None;
+            }
+            self.refresh(false);
+            lookup(&self.catalog.read().unwrap_or_else(|p| p.into_inner()))
+        })
+    }
+}
+
+/// An item id: 12 lower-case hex digits.
+pub fn is_item_id(s: &str) -> bool {
+    s.len() == 12
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}

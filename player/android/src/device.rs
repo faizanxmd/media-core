@@ -1,0 +1,182 @@
+//! The Android device as the engine sees it: which decoders exist (scanned once in Kotlin from
+//! MediaCodecList), which audio can pass straight through, and the screen to draw on.
+
+use crate::audio_out::JavaAudioOut;
+use crate::caps::Caps;
+use crate::decoders;
+use crate::mediacodec::Codec;
+use crate::ndk::{self, ANativeWindow};
+use coreplayer::codec::audio::RawPcm;
+use coreplayer::codec::DecoderConfig;
+use coreplayer::platform::{AudioDecoder, AudioFormat, AudioOutput, Platform, VideoDecoder};
+use coreplayer::Result;
+use jni::objects::GlobalRef;
+use jni::JavaVM;
+use std::sync::Arc;
+use std::time::Duration;
+
+pub struct Device {
+    pub caps: Caps,
+    pub vm: Arc<JavaVM>,
+    /// None for a prewarm's device: it picks tracks but never opens sound.
+    pub bridge: Option<GlobalRef>,
+    pub window: Window,
+}
+
+/// The ANativeWindow for the app's Surface, released once nothing uses it.
+pub struct Window(pub *mut ANativeWindow);
+// SAFETY: ANativeWindow is reference-counted and thread-safe; we only pass it to MediaCodec.
+unsafe impl Send for Window {}
+unsafe impl Sync for Window {}
+
+impl Drop for Window {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: acquired with ANativeWindow_fromSurface, released once.
+            unsafe { ndk::ANativeWindow_release(self.0) };
+        }
+    }
+}
+
+/// 16-bit PCM needs no decoder: it goes straight to the output (`RawPcm`), so it plays on
+/// every device and takes no MediaCodec instance. Sound a `core://` server decoded comes so.
+fn plain_pcm(cfg: &DecoderConfig) -> bool {
+    cfg.mime == "audio/raw" && cfg.audio.is_some()
+}
+
+impl Platform for Device {
+    fn supports(&self, cfg: &DecoderConfig) -> bool {
+        plain_pcm(cfg) || self.caps.candidates(cfg).next().is_some()
+    }
+
+    fn video_decoder(&self, cfg: &DecoderConfig) -> Option<Box<dyn VideoDecoder>> {
+        for d in self.caps.candidates(cfg) {
+            match Codec::open(&d.name, cfg, self.window.0).map(|c| decoders::Video::new(c, cfg)) {
+                Ok(v) => {
+                    ndk::log(
+                        ndk::LOG_INFO,
+                        &format!("video: {} for {}", d.name, cfg.label),
+                    );
+                    return Some(Box::new(v));
+                }
+                Err(e) => ndk::log(
+                    ndk::LOG_WARN,
+                    &format!("video: {} refused {}: {e}", d.name, cfg.label),
+                ),
+            }
+        }
+        None
+    }
+
+    fn audio_decoder(&self, cfg: &DecoderConfig) -> Option<Box<dyn AudioDecoder>> {
+        if plain_pcm(cfg) {
+            ndk::log(ndk::LOG_INFO, &format!("audio: core.pcm for {}", cfg.label));
+            return Some(Box::new(RawPcm::new(cfg)));
+        }
+        for d in self.caps.candidates(cfg) {
+            match Codec::open(&d.name, cfg, std::ptr::null_mut())
+                .map(|c| decoders::Audio::new(c, cfg))
+            {
+                Ok(a) => {
+                    ndk::log(
+                        ndk::LOG_INFO,
+                        &format!("audio: {} for {}", d.name, cfg.label),
+                    );
+                    return Some(Box::new(a));
+                }
+                Err(e) => ndk::log(
+                    ndk::LOG_WARN,
+                    &format!("audio: {} refused {}: {e}", d.name, cfg.label),
+                ),
+            }
+        }
+        None
+    }
+
+    fn passthrough(&self, encoding: i32, _rate: u32, channels: u16) -> bool {
+        self.caps
+            .passthrough
+            .iter()
+            .any(|(e, ch)| *e == encoding && channels <= *ch)
+    }
+
+    fn audio_output(&self, f: &AudioFormat) -> Result<Box<dyn AudioOutput>> {
+        let Some(bridge) = &self.bridge else {
+            return Err(coreplayer::Error::Platform("no audio output yet".into()));
+        };
+        Ok(Box::new(JavaAudioOut::open(self.vm.clone(), bridge, f)?))
+    }
+
+    fn vsync(&self) -> Duration {
+        Duration::from_nanos(self.caps.vsync_ns)
+    }
+    fn log(&self, line: &str) {
+        crate::ndk::log(crate::ndk::LOG_INFO, line);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use coreplayer::codec::{self, Transform};
+    use coreplayer::media::{AudioParams, Codec, Kind, Track};
+    use coreplayer::platform::AudioDecoder;
+    use coreplayer::Us;
+
+    fn truehd() -> Track {
+        Track {
+            id: 1,
+            kind: Kind::Audio,
+            codec: Codec::TrueHd,
+            codec_id: "A_TRUEHD".into(),
+            private: std::sync::Arc::from(Vec::new()),
+            language: "en".into(),
+            name: String::new(),
+            default: true,
+            forced: false,
+            hearing_impaired: false,
+            commentary: false,
+            video: None,
+            audio: Some(AudioParams {
+                sample_rate: 96_000,
+                channels: 8,
+                bits: 24,
+            }),
+        }
+    }
+
+    #[test]
+    fn server_decoded_sound_needs_no_mediacodec() {
+        let mut t = truehd();
+        Transform::AudioPcm.apply_to(&mut t);
+        let cfg = codec::options(&t).unwrap().remove(0);
+        assert!(plain_pcm(&cfg));
+        // 7.1 at 48 kHz, 16-bit: frames of 16 bytes, passed through with their times.
+        let mut d = RawPcm::new(&cfg);
+        let f = d.format().unwrap();
+        assert_eq!((f.encoding, f.sample_rate, f.channels), (2, 48_000, 8));
+        assert!(d.queue(&[1u8; 16 * 10 + 3], Us::from_ms(40)).unwrap());
+        let pcm = d.dequeue(std::time::Duration::ZERO).unwrap().unwrap();
+        assert_eq!((pcm.pts, pcm.data.len()), (Us::from_ms(40), 160));
+        assert!(d.dequeue(std::time::Duration::ZERO).unwrap().is_none());
+        // The source track itself would need a TrueHD decoder.
+        let cfg = codec::options(&truehd()).unwrap().remove(0);
+        assert!(!plain_pcm(&cfg));
+    }
+
+    #[test]
+    fn pcm_slots_fill_and_flush() {
+        let mut t = truehd();
+        Transform::AudioPcm.apply_to(&mut t);
+        let cfg = codec::options(&t).unwrap().remove(0);
+        let mut d = RawPcm::new(&cfg);
+        let mut taken = 0;
+        while d.queue(&[0u8; 32], Us::ZERO).unwrap() {
+            taken += 1;
+            assert!(taken < 100);
+        }
+        assert!(taken > 0);
+        d.flush().unwrap();
+        assert!(d.queue(&[0u8; 32], Us::ZERO).unwrap());
+    }
+}

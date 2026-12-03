@@ -1,0 +1,23 @@
+# Core Player: Media Core's own video player.
+# core    platform-free engine: reading bytes, containers, codecs, timing, subtitles
+# android the TV/phone binding: MediaCodec, AudioTrack and JNI
+# cli     mcplay, a host tool that probes, dumps and plays files on mint with simulated hardware
+# server  core-engine, the packet streaming server (core://) Core Player can read from
+[workspace]
+resolver = "2"
+members = ["core", "cli", "android", "server"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+panic = "unwind"
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
