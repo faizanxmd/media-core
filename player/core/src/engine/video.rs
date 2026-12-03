@@ -35,7 +35,9 @@ struct Lane {
     gen: u64,
     keep_from: Option<Us>,
     waiting_key: bool,
-    pending: Option<Packet>,
+    pending: Option<Arc<Packet>>,
+    /// Reusable buffer for filtered packets (avoids per-frame heap allocation on 4K streams).
+    scratch: Vec<u8>,
     held: VecDeque<(usize, Us)>,
     ready_sent: bool,
     input_ended: bool,
@@ -63,6 +65,7 @@ pub(super) fn run(core: Arc<Core>, setup: VideoSetup, aspect: f32, _hw: HwToken)
         keep_from: None,
         waiting_key: true,
         pending: None,
+        scratch: Vec::new(),
         held: VecDeque::new(),
         ready_sent: false,
         input_ended: false,
@@ -211,7 +214,7 @@ impl Lane {
             let p = match self.pending.take() {
                 Some(p) => p,
                 None => {
-                    let mut p = match self.core.video.pop(self.gen, Duration::ZERO) {
+                    let p = match self.core.video.pop(self.gen, Duration::ZERO) {
                         Pop::Packet(p) => p,
                         Pop::Ended => {
                             if !self.input_ended && self.s.decoder.queue_end()? {
@@ -228,21 +231,49 @@ impl Lane {
                         continue;
                     }
                     self.waiting_key = false;
-                    // A damaged packet is skipped up to the next keyframe, not the end of playback.
-                    if self
-                        .s
-                        .filters
-                        .iter_mut()
-                        .try_for_each(|f| f.apply(&mut p))
-                        .is_err()
-                    {
-                        self.core.stats().frames_skipped += 1;
-                        self.waiting_key = true;
-                        continue;
-                    }
+                    let p = if self.s.filters.is_empty() {
+                        p
+                    } else {
+                        let mut owned = match Arc::try_unwrap(p) {
+                            Ok(owned) => owned,
+                            Err(shared) => {
+                                // Reuse `scratch` capacity so high-bitrate 4K frames don't
+                                // allocate/free a fresh buffer on every frame.
+                                let mut buf = std::mem::take(&mut self.scratch);
+                                buf.clear();
+                                buf.extend_from_slice(&shared.data);
+                                Packet {
+                                    track: shared.track,
+                                    pts: shared.pts,
+                                    dts: shared.dts,
+                                    duration: shared.duration,
+                                    key: shared.key,
+                                    data: buf,
+                                    pos: shared.pos,
+                                }
+                            }
+                        };
+                        // A damaged packet is skipped up to the next keyframe, not the end of playback.
+                        if self
+                            .s
+                            .filters
+                            .iter_mut()
+                            .try_for_each(|f| f.apply(&mut owned))
+                            .is_err()
+                        {
+                            self.scratch = owned.data;
+                            self.core.stats().frames_skipped += 1;
+                            self.waiting_key = true;
+                            continue;
+                        }
+                        Arc::new(owned)
+                    };
                     // On the way to an exact target, pictures nothing refers to need not be decoded.
                     if let (Some(k), Some(r)) = (self.keep_from, self.s.refs) {
                         if p.pts < k && !p.key && r.droppable(&p.data) {
+                            if let Ok(owned) = Arc::try_unwrap(p) {
+                                self.scratch = owned.data;
+                            }
                             self.core.stats().frames_skipped += 1;
                             continue;
                         }
@@ -251,6 +282,11 @@ impl Lane {
                 }
             };
             if self.s.decoder.queue(&p.data, p.pts, p.key)? {
+                if !self.s.filters.is_empty() {
+                    if let Ok(owned) = Arc::try_unwrap(p) {
+                        self.scratch = owned.data;
+                    }
+                }
                 moved = true;
             } else {
                 self.pending = Some(p);

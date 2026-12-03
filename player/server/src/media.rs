@@ -84,7 +84,8 @@ fn open_file(p: &Path) -> Result<Box<dyn Demuxer>> {
         .to_str()
         .ok_or_else(|| Error::Refused("the file's name isn't UTF-8".into()))?;
     let src: Source = Arc::new(FileSource::open(path)?);
-    container::open(src)
+    // 256 KiB read chunks: 4x fewer pread syscalls on 4K remuxes.
+    container::open_with_chunk(src, 256 * 1024)
 }
 
 impl Media {

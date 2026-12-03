@@ -11,3 +11,7 @@ What changed for people using Media Core, newest first. Follows [Keep a Changelo
 - **Dolby Vision Profile 7 → 8.1:** pure-Rust in-flight converter (on `core-engine` over `core://`, or locally for files) so Profile 7 UHD Blu-ray remuxes play in Dolby Vision on Profile 8 TVs.
 - **In-flight server audio decode:** unsupported audio tracks (TrueHD, DTS-HD MA, etc.) decode to 16-bit PCM on `core-engine` via `ffmpeg` and play straight to `AudioTrack`, while supported tracks stay untouched passthrough.
 - **TV navigation & remote:** smart keyframe-window ±10 s skips, server-side reference-frame pruning for exact seeks, quiet loading states, next-episode pre-warming, smooth native Volume Up/Down hold, and `MediaSession` controls for Google Assistant and HDMI-CEC.
+
+### Changed
+
+- **Zero-copy & throughput foundation (`player/core`, `player/server`):** in-place Dolby Vision Profile 7 → 8.1 compaction (base-layer NALs stay untouched), `Arc<Packet>` zero-copy packet queues with reusable video filter scratch buffers, vectored `writev` framing on HTTP and `core://`, 256 KiB server file/demuxer I/O with Linux `posix_fadvise` sequential/seek read-ahead, bounded HTTP (128) and `core://` (64) connection caps, and fat-LTO release builds.

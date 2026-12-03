@@ -82,7 +82,7 @@ use crate::media::{
     VideoParams,
 };
 use crate::time::Us;
-use std::io::{Read, Write};
+use std::io::{IoSlice, Read, Write};
 use std::sync::Arc;
 
 pub const MAGIC: &[u8; 4] = b"COR1";
@@ -818,8 +818,30 @@ pub fn write_packet(w: &mut impl Write, gen: u64, p: &Packet) -> Result<usize> {
     put(&p.duration.unwrap_or(Us::ZERO).0.to_be_bytes());
     put(&p.pos.to_be_bytes());
     put(&[flags]);
-    w.write_all(&head)?;
-    w.write_all(&p.data)?;
+    let mut a: &[u8] = &head;
+    let mut b: &[u8] = &p.data;
+    while !a.is_empty() || !b.is_empty() {
+        let n = if a.is_empty() {
+            w.write(b)?
+        } else if b.is_empty() {
+            w.write(a)?
+        } else {
+            w.write_vectored(&[IoSlice::new(a), IoSlice::new(b)])?
+        };
+        if n == 0 {
+            return Err(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "failed to write core-stream packet",
+            )));
+        }
+        if n <= a.len() {
+            a = &a[n..];
+        } else {
+            let rem = n - a.len();
+            a = &[];
+            b = &b[rem..];
+        }
+    }
     Ok(5 + len)
 }
 

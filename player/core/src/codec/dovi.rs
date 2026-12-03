@@ -613,6 +613,10 @@ impl P7ToP81 {
     }
 
     /// Converts one access unit in place.
+    ///
+    /// In real Profile 7 streams the base-layer picture precedes the enhancement layer and RPU,
+    /// so everything before the first EL/RPU unit stays untouched in place (zero allocation and
+    /// zero copy of the base layer).
     pub fn convert(&mut self, data: &mut Vec<u8>) {
         let prefixed = (1..=4).contains(&self.length_size);
         let (nals, annexb) = match prefixed
@@ -622,18 +626,113 @@ impl P7ToP81 {
             Some(n) => (n, false),
             None => (super::nal::split_annexb(data), true),
         };
-        if nals.is_empty()
-            || !nals
-                .iter()
-                .any(|&(s, e)| s < e && matches!(nal_type(&data[s..e]), Some(NAL_RPU | NAL_EL)))
-        {
+        let Some(first_mod) = nals
+            .iter()
+            .position(|&(s, e)| s < e && matches!(nal_type(&data[s..e]), Some(NAL_RPU | NAL_EL)))
+        else {
             return;
-        }
+        };
         let max = if annexb || self.length_size >= 4 {
             u32::MAX as usize
         } else {
             (1usize << (8 * self.length_size)) - 1
         };
+
+        // Fast in-place path for length-prefixed access units (MKV/MP4): keep all leading
+        // base-layer NALs untouched in `data` and compact only from `first_mod` onward.
+        if !annexb {
+            let ls = self.length_size;
+            let mut w = nals[first_mod].0 - ls;
+            let mut overflow_from = None;
+            for (idx, &(s, e)) in nals.iter().enumerate().skip(first_mod) {
+                if s >= e {
+                    continue;
+                }
+                let nal = &data[s..e];
+                match nal_type(nal) {
+                    Some(NAL_EL) => {
+                        self.el_dropped += 1;
+                    }
+                    Some(NAL_RPU) => {
+                        let replaced = match convert_rpu(nal, &mut self.seq) {
+                            Ok(Some(n)) if n.len() <= max => {
+                                self.converted += 1;
+                                Some(n)
+                            }
+                            Ok(_) => None,
+                            Err(_) => {
+                                self.failed += 1;
+                                None
+                            }
+                        };
+                        let unit_len = replaced.as_ref().map_or(e - s, Vec::len);
+                        let need = ls + unit_len;
+                        // Ensure writing won't overwrite any subsequent unread NAL.
+                        let limit = nals.get(idx + 1).map_or(data.len(), |&(ns, _)| ns - ls);
+                        if w + need > limit {
+                            // Rare case: rewritten RPU expanded past the next NAL's start.
+                            let mut tail = Vec::with_capacity(data.len() - w + need);
+                            let unit = replaced.as_deref().unwrap_or(&data[s..e]);
+                            write_len_prefix(&mut tail, ls, unit.len());
+                            tail.extend_from_slice(unit);
+                            overflow_from = Some((idx + 1, tail));
+                            break;
+                        }
+                        if let Some(new_rpu) = replaced {
+                            write_len_prefix_at(&mut data[w..w + ls], new_rpu.len());
+                            data[w + ls..w + need].copy_from_slice(&new_rpu);
+                        } else if w != s - ls {
+                            data.copy_within(s - ls..e, w);
+                        }
+                        w += need;
+                    }
+                    _ => {
+                        let span = e - (s - ls);
+                        if w != s - ls {
+                            data.copy_within(s - ls..e, w);
+                        }
+                        w += span;
+                    }
+                }
+            }
+            if let Some((next_idx, mut tail)) = overflow_from {
+                for &(s, e) in &nals[next_idx..] {
+                    if s >= e {
+                        continue;
+                    }
+                    let nal = &data[s..e];
+                    let new;
+                    let unit: &[u8] = match nal_type(nal) {
+                        Some(NAL_EL) => {
+                            self.el_dropped += 1;
+                            continue;
+                        }
+                        Some(NAL_RPU) => match convert_rpu(nal, &mut self.seq) {
+                            Ok(Some(n)) if n.len() <= max => {
+                                self.converted += 1;
+                                new = n;
+                                &new
+                            }
+                            Ok(_) => nal,
+                            Err(_) => {
+                                self.failed += 1;
+                                nal
+                            }
+                        },
+                        _ => nal,
+                    };
+                    write_len_prefix(&mut tail, ls, unit.len());
+                    tail.extend_from_slice(unit);
+                }
+                data.truncate(w);
+                data.extend_from_slice(&tail);
+            } else {
+                data.truncate(w);
+            }
+            return;
+        }
+
+        // Annex B path (start codes).
         let mut out = Vec::with_capacity(data.len());
         for (s, e) in nals {
             if s >= e {
@@ -660,17 +759,27 @@ impl P7ToP81 {
                 },
                 _ => nal,
             };
-            if annexb {
-                out.extend_from_slice(&[0, 0, 0, 1]);
-            } else {
-                let n = unit.len() as u64;
-                for i in (0..self.length_size).rev() {
-                    out.push((n >> (8 * i)) as u8);
-                }
-            }
+            out.extend_from_slice(&[0, 0, 0, 1]);
             out.extend_from_slice(unit);
         }
         *data = out;
+    }
+}
+
+#[inline]
+fn write_len_prefix(out: &mut Vec<u8>, length_size: usize, len: usize) {
+    let n = len as u64;
+    for i in (0..length_size).rev() {
+        out.push((n >> (8 * i)) as u8);
+    }
+}
+
+#[inline]
+fn write_len_prefix_at(dst: &mut [u8], len: usize) {
+    let n = len as u64;
+    let ls = dst.len();
+    for (idx, b) in dst.iter_mut().enumerate() {
+        *b = (n >> (8 * (ls - 1 - idx))) as u8;
     }
 }
 
@@ -1235,5 +1344,28 @@ pub(crate) mod tests {
             let out = convert_rpu(&nal, &mut seq).unwrap().unwrap();
             assert_eq!(&out[2..], &want[..], "RPU {i}");
         }
+    }
+
+    #[test]
+    fn length_prefixed_conversion_compacts_in_place_without_reallocating() {
+        let mut vcl = vec![1 << 1, 1];
+        vcl.resize(4096, 0xAB);
+        let el = vec![NAL_EL << 1, 1, 0x7E, 0x55, 0x66, 0x77];
+        let rpu = Rpu::default();
+        let (p7, p8) = (rpu.nal(false), rpu.nal(true));
+
+        let mut au = lp(&[&vcl, &el, &p7], 4);
+        let ptr_before = au.as_ptr();
+        let mut conv = P7ToP81::new(4);
+        conv.convert(&mut au);
+        assert_eq!(au, lp(&[&vcl, &p8], 4));
+        assert_eq!(au.as_ptr(), ptr_before, "base layer must stay in place");
+
+        // Interleaved EL and RPU before VCL also compacts cleanly.
+        let mut interleaved = lp(&[&el, &p7, &vcl], 4);
+        let ptr2 = interleaved.as_ptr();
+        conv.convert(&mut interleaved);
+        assert_eq!(interleaved, lp(&[&p8, &vcl], 4));
+        assert_eq!(interleaved.as_ptr(), ptr2);
     }
 }

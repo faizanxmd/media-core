@@ -94,6 +94,11 @@ pub trait Format: Sync {
 pub static FORMATS: &[&dyn Format] = &[&mkv::Matroska, &mp4::Mp4Format];
 
 pub fn open(src: Source) -> Result<Box<dyn Demuxer>> {
+    open_with_chunk(src, 64 * 1024)
+}
+
+/// Opens a container with a custom `Reader` refill chunk size (e.g. 256 KiB for local server files).
+pub fn open_with_chunk(src: Source, chunk: usize) -> Result<Box<dyn Demuxer>> {
     let mut head = vec![0u8; 4096];
     let mut got = 0;
     while got < head.len() {
@@ -110,7 +115,7 @@ pub fn open(src: Source) -> Result<Box<dyn Demuxer>> {
         .filter(|(score, _)| *score > 0)
         .max_by_key(|(score, _)| *score);
     match best {
-        Some((_, f)) => f.open(Reader::new(src)),
+        Some((_, f)) => f.open(Reader::with_chunk(src, chunk)),
         None => Err(Error::unsupported("container not recognised")),
     }
 }

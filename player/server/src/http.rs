@@ -4,9 +4,9 @@
 
 use crate::Handle;
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, IoSlice, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,8 +14,41 @@ use std::time::Duration;
 const IDLE: Duration = Duration::from_secs(60);
 const MAX_LINE: u64 = 8 << 10;
 const MAX_HEADERS: usize = 64;
-/// The biggest request body taken (`readJSON` in Go).
+/// The biggest request body taken.
 pub const MAX_BODY: usize = 1 << 20;
+/// Cap on simultaneous HTTP connections so a burst can never exhaust OS threads or FDs.
+const MAX_HTTP_CONNS: usize = 128;
+/// Streaming buffer for `Body::File` (256 KiB: 32x fewer syscalls than `io::copy`'s 8 KiB).
+const FILE_COPY_BUF: usize = 256 << 10;
+
+/// Writes two slices with `write_vectored` (one `writev` syscall, zero combined allocation).
+fn write_pair(w: &mut impl Write, a: &[u8], b: &[u8]) -> std::io::Result<()> {
+    let mut a = a;
+    let mut b = b;
+    while !a.is_empty() || !b.is_empty() {
+        let n = if a.is_empty() {
+            w.write(b)?
+        } else if b.is_empty() {
+            w.write(a)?
+        } else {
+            w.write_vectored(&[IoSlice::new(a), IoSlice::new(b)])?
+        };
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "failed to write whole response",
+            ));
+        }
+        if n <= a.len() {
+            a = &a[n..];
+        } else {
+            let rem = n - a.len();
+            a = &[];
+            b = &b[rem..];
+        }
+    }
+    Ok(())
+}
 
 pub struct Request {
     pub method: String,
@@ -255,21 +288,25 @@ pub fn write_response(
     }
     match resp.body {
         Body::Bytes(b) => {
-            let mut all = h.into_bytes();
-            all.extend_from_slice(&b);
-            w.write_all(&all)?;
+            write_pair(w, h.as_bytes(), &b)?;
         }
         Body::File {
             mut file,
             start,
-            len,
+            mut len,
         } => {
             use std::io::Seek;
             w.write_all(h.as_bytes())?;
             file.seek(std::io::SeekFrom::Start(start))?;
-            let sent = std::io::copy(&mut file.take(len), w)?;
-            if sent != len {
-                return Err(std::io::Error::other("file ended early"));
+            let mut buf = vec![0u8; FILE_COPY_BUF.min(len as usize).max(1)];
+            while len > 0 {
+                let want = (len as usize).min(buf.len());
+                let n = file.read(&mut buf[..want])?;
+                if n == 0 {
+                    return Err(std::io::Error::other("file ended early"));
+                }
+                w.write_all(&buf[..n])?;
+                len -= n as u64;
             }
         }
         Body::Repeat { chunk, mut len } => {
@@ -313,15 +350,32 @@ impl Http {
 
     pub fn run(self) {
         let addr = self.local_addr();
+        let active = Arc::new(AtomicUsize::new(0));
         for s in self.listener.incoming() {
             if self.stop.load(Ordering::Acquire) {
                 break;
             }
-            let Ok(s) = s else { continue };
+            let Ok(mut s) = s else { continue };
+            if active.fetch_add(1, Ordering::AcqRel) >= MAX_HTTP_CONNS {
+                active.fetch_sub(1, Ordering::AcqRel);
+                let _ = write_response(&mut s, false, Response::text(503, "server busy"), false);
+                let _ = s.shutdown(Shutdown::Both);
+                continue;
+            }
+            struct Guard(Arc<AtomicUsize>);
+            impl Drop for Guard {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::AcqRel);
+                }
+            }
+            let guard = Guard(active.clone());
             let core = self.core.clone();
             let _ = std::thread::Builder::new()
                 .name("core-engine-http".into())
-                .spawn(move || connection(&core, addr, s));
+                .spawn(move || {
+                    let _g = guard;
+                    connection(&core, addr, s);
+                });
         }
     }
 

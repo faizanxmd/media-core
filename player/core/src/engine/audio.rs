@@ -47,8 +47,27 @@ enum Fault {
 
 type Step<T> = std::result::Result<T, Fault>;
 
+/// Audio bytes waiting to go to the output: either a shared packet straight from the queue
+/// (zero-copy passthrough) or a newly decoded PCM buffer.
+enum ChunkBuf {
+    Shared(Arc<Packet>),
+    Owned(Vec<u8>),
+}
+
+impl ChunkBuf {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            ChunkBuf::Shared(p) => &p.data,
+            ChunkBuf::Owned(v) => v,
+        }
+    }
+    fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+}
+
 struct Chunk {
-    data: Vec<u8>,
+    data: ChunkBuf,
     pts: Us,
     /// How long all of `data` plays.
     dur: Us,
@@ -71,7 +90,7 @@ struct Lane {
     /// Gaps still on their way to the speakers: (played position they are heard at, size).
     gaps: VecDeque<(Us, Us)>,
     chunk: Option<Chunk>,
-    pending: Option<Packet>,
+    pending: Option<Arc<Packet>>,
     running: bool,
     volume: f32,
     ready_sent: bool,
@@ -394,9 +413,9 @@ impl Lane {
                     return Ok(true); // before the target
                 }
                 self.chunk = Some(Chunk {
-                    data: p.data,
                     pts: p.pts,
                     dur,
+                    data: ChunkBuf::Shared(p),
                     at: 0,
                 });
                 Ok(true)
@@ -456,17 +475,22 @@ impl Lane {
             let p = match self.pending.take() {
                 Some(p) => p,
                 None => match self.core.audio.pop(self.gen, Duration::ZERO) {
-                    Pop::Packet(mut p) => {
-                        // A packet the filters can't make sense of is skipped, not the sound.
-                        if filters
-                            .iter_mut()
-                            .try_for_each(|f| f.apply(&mut p))
-                            .is_err()
-                        {
-                            moved = true;
-                            continue;
+                    Pop::Packet(p) => {
+                        if filters.is_empty() {
+                            p
+                        } else {
+                            let mut owned = Arc::unwrap_or_clone(p);
+                            // A packet the filters can't make sense of is skipped, not the sound.
+                            if filters
+                                .iter_mut()
+                                .try_for_each(|f| f.apply(&mut owned))
+                                .is_err()
+                            {
+                                moved = true;
+                                continue;
+                            }
+                            Arc::new(owned)
                         }
-                        p
                     }
                     Pop::Ended => {
                         self.input_ended = true;
@@ -502,7 +526,7 @@ impl Lane {
                 let frames = (data.len() / fmt.frame_bytes().max(1)) as i64;
                 let dur = Us(frames * 1_000_000 / fmt.sample_rate.max(1) as i64);
                 self.chunk = Some(Chunk {
-                    data,
+                    data: ChunkBuf::Owned(data),
                     pts,
                     dur,
                     at: 0,
@@ -572,7 +596,12 @@ impl Lane {
         // Time of the first unwritten byte, and how long the rest plays.
         let pts = chunk.pts + Us(chunk.dur.0 * chunk.at as i64 / len as i64);
         let dur = Us(chunk.dur.0 * left as i64 / len as i64);
-        let n = match out.write(&chunk.data[chunk.at..], pts, dur, Duration::from_millis(8)) {
+        let n = match out.write(
+            &chunk.data.as_slice()[chunk.at..],
+            pts,
+            dur,
+            Duration::from_millis(8),
+        ) {
             Ok(n) => n,
             Err(e) => return self.output_failed(e),
         };

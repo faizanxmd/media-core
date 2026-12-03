@@ -69,7 +69,9 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 /// Small packets (sound, subtitles) are gathered up to this before going to the socket; a
 /// picture is usually bigger and goes straight through. Whatever is gathered goes out before
 /// the sender waits for anything.
-const WRITE_BUFFER: usize = 16 << 10;
+const WRITE_BUFFER: usize = 64 << 10;
+/// Cap on simultaneous `core://` streaming connections.
+const MAX_CORE_CONNS: usize = 64;
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -273,6 +275,10 @@ impl Server {
                 break;
             }
             let Ok(s) = s else { continue };
+            if self.shared.conns().len() >= MAX_CORE_CONNS {
+                let _ = s.shutdown(Shutdown::Both);
+                continue;
+            }
             let shared = self.shared.clone();
             let _ = std::thread::Builder::new()
                 .name("core-engine-conn".into())

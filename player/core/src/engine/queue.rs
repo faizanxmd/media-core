@@ -16,11 +16,11 @@
 use crate::media::Packet;
 use crate::time::Us;
 use std::collections::VecDeque;
-use std::sync::{Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
 pub enum Pop {
-    Packet(Packet),
+    Packet(Arc<Packet>),
     /// Nothing yet.
     Empty,
     /// The loader reached the end of the file for this generation.
@@ -31,7 +31,7 @@ pub enum Pop {
 
 #[derive(Default)]
 struct Q {
-    items: VecDeque<Packet>,
+    items: VecDeque<Arc<Packet>>,
     /// Index in `items` of the next packet to hand out; everything before it is history.
     next: usize,
     ahead_bytes: usize,
@@ -108,7 +108,7 @@ impl Queue {
         }
         q.ahead_bytes += p.data.len();
         q.last = Some(q.last.map_or(p.pts, |l| l.max(p.pts)));
-        q.items.push_back(p);
+        q.items.push_back(Arc::new(p));
         self.cv.notify_all();
     }
 
@@ -144,12 +144,13 @@ impl Queue {
         let n = q.items[i].data.len();
         q.ahead_bytes -= n;
         let p = if self.history.bytes == 0 {
-            // No history kept: hand the packet over without copying.
+            // No history kept: hand the packet over without retaining a reference.
             q.next -= 1;
             q.items.pop_front().unwrap()
         } else {
+            // O(1) atomic refcount bump instead of cloning the packet payload.
             q.behind_bytes += n;
-            let p = q.items[i].clone();
+            let p = Arc::clone(&q.items[i]);
             self.trim(&mut q);
             p
         };
@@ -187,12 +188,17 @@ impl Queue {
 
     /// Moves the read point to the first packet (history or ahead) for which `start` is true,
     /// and the queue to `new_gen`. False (and nothing changed) when no packet qualifies.
-    pub fn rebase(&self, from_gen: u64, new_gen: u64, start: impl FnMut(&Packet) -> bool) -> bool {
+    pub fn rebase(
+        &self,
+        from_gen: u64,
+        new_gen: u64,
+        mut start: impl FnMut(&Packet) -> bool,
+    ) -> bool {
         let mut q = self.lock();
         if q.gen != from_gen {
             return false;
         }
-        let Some(i) = q.items.iter().position(start) else {
+        let Some(i) = q.items.iter().position(|p| start(p)) else {
             return false;
         };
         self.read_from(&mut q, i, new_gen);
@@ -202,10 +208,19 @@ impl Queue {
     /// Like `rebase`, but with no packet qualifying the read point goes past everything held:
     /// the queue still moves to `new_gen` and keeps taking the loader's stream (a reset would
     /// drop what the loader pushes before it hears of the new generation).
-    pub fn rebase_or_end(&self, from_gen: u64, new_gen: u64, start: impl FnMut(&Packet) -> bool) {
+    pub fn rebase_or_end(
+        &self,
+        from_gen: u64,
+        new_gen: u64,
+        mut start: impl FnMut(&Packet) -> bool,
+    ) {
         let mut q = self.lock();
         if q.gen == from_gen {
-            let i = q.items.iter().position(start).unwrap_or(q.items.len());
+            let i = q
+                .items
+                .iter()
+                .position(|p| start(p))
+                .unwrap_or(q.items.len());
             self.read_from(&mut q, i, new_gen);
         }
     }
@@ -231,11 +246,12 @@ impl Queue {
         if q.gen != gen {
             return None;
         }
-        Some(f(&mut q.items.iter()))
+        let mut it = q.items.iter().map(|p| p.as_ref());
+        Some(f(&mut it))
     }
 
-    /// Copies of the packets already taken (the history) that `want` picks, for `gen`.
-    pub fn taken(&self, gen: u64, want: impl Fn(&Packet) -> bool) -> Vec<Packet> {
+    /// Shared handles to the packets already taken (the history) that `want` picks, for `gen`.
+    pub fn taken(&self, gen: u64, want: impl Fn(&Packet) -> bool) -> Vec<Arc<Packet>> {
         let q = self.lock();
         if q.gen != gen {
             return Vec::new();
