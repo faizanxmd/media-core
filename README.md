@@ -25,7 +25,7 @@ A personal media server and custom video player, built in Rust and Kotlin for yo
   - [`player/cli`](player/cli): `mcplay`, host CLI for probing and simulated playback testing.
 - [`android/`](android): Kotlin + Jetpack Compose apps —
   - [`android/app`](android/app): Android TV app (wired to Core Player).
-  - [`android/phone`](android/phone): Android phone app.
+  - [`android/phone`](android/phone): Android phone app (wired to Core Player + offline downloads).
   - [`android/player`](android/player): Kotlin bridge for `libcoreplayer.so`.
   - [`android/core`](android/core): shared API, models, offline copies, and thumbnails.
 
@@ -43,4 +43,4 @@ cargo build --release -p core-engine
 
 ## License
 
-Licensed under the [MIT License](LICENSE). Compiled Android APKs for the phone app currently bundle Jellyfin's `media3-ffmpeg-decoder` (GPL-3.0).
+Licensed under the [MIT License](LICENSE).

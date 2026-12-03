@@ -27,6 +27,7 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -47,6 +48,7 @@ import app.mediacore.core.Offline
 import app.mediacore.core.Person
 import app.mediacore.core.hm
 import app.mediacore.core.objects
+import app.mediacore.player.CorePrewarm
 import coil3.compose.AsyncImage
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -81,6 +83,10 @@ fun TitleScreen(nav: Nav, id: String) {
     val upNext = remember(d) { d.optJSONObject("up_next")?.let(Item::parse) }
     val show = main.isShow
     val target = if (show || main.type == "season") upNext else main
+    DisposableEffect(target?.id) {
+        val warmed = target?.let { PlayerActivity.prewarm(ctx, it) }
+        onDispose { if (warmed != null) CorePrewarm.cancel(warmed) }
+    }
     val play = { fromStart: Boolean ->
         if (target != null) {
             if (target.isEpisode) scope.launch { playEpisode(ctx, target, fromStart) }

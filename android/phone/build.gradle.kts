@@ -21,7 +21,7 @@ android {
         targetSdk = 36
         versionCode = vCode
         versionName = vName
-        // the FFmpeg audio decoder ships native code per ABI
+        // Core Player ships libcoreplayer.so per ABI (phones are arm64)
         ndk { abiFilters += ((findProperty("abis") as String?) ?: "arm64-v8a").split(",") }
     }
 
@@ -56,17 +56,15 @@ kotlin { compilerOptions { jvmTarget.set(JvmTarget.JVM_17) } }
 
 dependencies {
     implementation(project(":core"))
+    implementation(project(":player"))
     val media3 = "1.8.0"
     implementation(platform("androidx.compose:compose-bom:2025.09.00"))
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.foundation:foundation")
     implementation("androidx.compose.material3:material3")
     implementation("androidx.activity:activity-compose:1.10.1")
-    implementation("androidx.media3:media3-exoplayer:$media3")
+    // PlayerView and SubtitleView only: Core Player (:player) does the playing
     implementation("androidx.media3:media3-ui:$media3")
-    implementation("androidx.media3:media3-datasource-okhttp:$media3")
-    // Jellyfin's build of Media3's FFmpeg extension: decodes DTS, TrueHD, etc. when the phone can't
-    implementation("org.jellyfin.media3:media3-ffmpeg-decoder:$media3+1")
     implementation("io.coil-kt.coil3:coil-compose:3.3.0")
     implementation("io.coil-kt.coil3:coil-network-okhttp:3.3.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
