@@ -249,7 +249,7 @@ fn download_place_play_and_delete_end_to_end() {
     let srv = Server::bind("127.0.0.1:0", cfg).unwrap().spawn();
     let http = Http::bind("127.0.0.1:0", srv.clone()).unwrap().spawn();
 
-    // 1. /api/tools lists ONLY aria2c and 7z (zero ffmpeg/ffprobe/dovi_tool).
+    // 1. /api/tools lists aria2c, 7z, and ffmpeg (for in-flight audio decode).
     let (st, body) = req(http.addr(), "GET", "/api/tools", "");
     assert_eq!(st, 200);
     let tools: Vec<String> = json::parse(&body)
@@ -260,18 +260,27 @@ fn download_place_play_and_delete_end_to_end() {
         .iter()
         .map(|t| t.s("id").to_string())
         .collect();
-    assert_eq!(tools, vec!["aria2c", "7z"]);
+    assert_eq!(tools, vec!["aria2c", "7z", "ffmpeg"]);
 
-    // 2. /api/system reports aria2_ok = true.
+    // 2. /api/system reports aria2_ok = true and live engine telemetry fields.
     let (st, body) = req(http.addr(), "GET", "/api/system", "");
     assert_eq!(st, 200);
+    let sys = json::parse(&body).unwrap();
+    assert_eq!(sys.get("aria2_ok").and_then(Value::bool), Some(true));
+    assert!(sys.get("connections").is_some());
+    assert!(sys.get("cached_films").is_some());
+    assert!(sys.get("bytes_out").is_some());
+
+    // 2b. POST /api/library/rescan works for admin and GET / serves the GUI Manager.
+    let (st, body) = req(http.addr(), "POST", "/api/library/rescan", "{}");
+    assert_eq!(st, 200);
     assert_eq!(
-        json::parse(&body)
-            .unwrap()
-            .get("aria2_ok")
-            .and_then(Value::bool),
+        json::parse(&body).unwrap().get("ok").and_then(Value::bool),
         Some(true)
     );
+    let (st, html) = req(http.addr(), "GET", "/", "");
+    assert_eq!(st, 200);
+    assert!(html.contains("Claim Server") && html.contains("Android Apps"));
 
     // 3. Queue a movie download via POST /api/jobs, test pause + resume, then complete.
     let (st, body) = req(

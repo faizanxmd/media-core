@@ -50,6 +50,7 @@ pub const ROUTES: &[(&str, &str)] = &[
     ("POST", "/api/clear"),
     ("GET", "/api/library"),
     ("POST", "/api/library/delete"),
+    ("POST", "/api/library/rescan"),
     ("GET", "/api/system"),
     ("GET", "/api/tools"),
 ];
@@ -374,12 +375,28 @@ pub fn handle(core: &Handle, local: SocketAddr, req: &Request) -> Response {
             }
             library_delete(core, req)
         }
+        ["api", "library", "rescan"] => {
+            only!("POST");
+            if !who.as_ref().is_some_and(Who::is_admin) {
+                return err(403, "admin");
+            }
+            app.refresh(true);
+            let c = app.catalog();
+            json(
+                200,
+                &map(vec![
+                    ("ok", true.into()),
+                    ("items", (c.len() as i64).into()),
+                ]),
+            )
+        }
         ["api", "system"] => {
             only!("GET");
             if !who.as_ref().is_some_and(Who::is_admin) {
                 return err(403, "admin");
             }
             let c = app.catalog();
+            let st = core.stats();
             json(
                 200,
                 &map(vec![
@@ -388,6 +405,9 @@ pub fn handle(core: &Handle, local: SocketAddr, req: &Request) -> Response {
                     ("core_port", core.addr().port().into()),
                     ("items", (c.len() as i64).into()),
                     ("jobs_active", (app.ingest.active_count() as i64).into()),
+                    ("connections", (core.open_connections() as i64).into()),
+                    ("cached_films", (core.cached_films() as i64).into()),
+                    ("bytes_out", (st.bytes_out as i64).into()),
                     ("aria2_ok", app.ingest.aria2_ok().into()),
                     (
                         "tmdb_ok",
@@ -411,6 +431,10 @@ pub fn handle(core: &Handle, local: SocketAddr, req: &Request) -> Response {
             let tools = Value::Arr(vec![
                 tool_obj("aria2c", "Downloading HTTP links and torrents"),
                 tool_obj("7z", "Unpacking zip, rar and 7z archives"),
+                tool_obj(
+                    "ffmpeg",
+                    "In-flight audio decoding (TrueHD / DTS-HD MA → PCM)",
+                ),
             ]);
             json(200, &map(vec![("tools", tools)]))
         }
