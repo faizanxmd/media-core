@@ -404,36 +404,18 @@ pub fn place_downloaded(root: &Path, incoming: &Path, job: &Job) -> Result<Vec<S
                 .arg(arc)
                 .output()
                 .map_err(|e| format!("7z list failed: {e}"))?;
-            if !list.status.success() {
+            // 7z exit 0 = ok, 1 = non-fatal warning (e.g. Zip64 header quirk); >=2 = fatal.
+            if !matches!(list.status.code(), Some(0 | 1)) {
                 return Err("7z archive inspection failed (encrypted or corrupt)".into());
             }
             let listing = String::from_utf8_lossy(&list.stdout);
-            for line in listing.lines() {
-                if let Some(p) = line.strip_prefix("Path = ") {
-                    if p.starts_with('/')
-                        || p.starts_with('\\')
-                        || p.split(['/', '\\']).any(|seg| seg == "..")
-                    {
-                        return Err(format!("unsafe archive path: {p}"));
-                    }
-                } else if let Some(attr) = line.strip_prefix("Attributes = ") {
-                    if attr.contains('l') || attr.contains('L') {
-                        return Err("archive contains symbolic links (refused)".into());
-                    }
-                }
-            }
+            validate_7z_slt_listing(&listing)?;
             let status = Command::new("7z")
-                .args([
-                    "x",
-                    "-y",
-                    "-p-",
-                    "-snl0",
-                    &format!("-o{}", unpack_dir.display()),
-                ])
+                .args(["x", "-y", "-p-", &format!("-o{}", unpack_dir.display())])
                 .arg(arc)
                 .output()
                 .map_err(|e| format!("7z failed to start: {e}"))?;
-            if !status.status.success() {
+            if !matches!(status.status.code(), Some(0 | 1)) {
                 let stderr = String::from_utf8_lossy(&status.stderr);
                 return Err(format!("7z unpack failed: {}", stderr.trim()));
             }
@@ -735,8 +717,67 @@ fn sanitize_component(s: &str) -> String {
         .to_string()
 }
 
+fn validate_7z_slt_listing(listing: &str) -> Result<(), String> {
+    let mut in_entries = false;
+    for line in listing.lines() {
+        if !in_entries {
+            if line.trim() == "----------" {
+                in_entries = true;
+            }
+            continue;
+        }
+        if let Some(p) = line.strip_prefix("Path = ") {
+            if p.starts_with('/')
+                || p.starts_with('\\')
+                || p.split(['/', '\\']).any(|seg| seg == "..")
+            {
+                return Err(format!("unsafe archive path: {p}"));
+            }
+        } else if let Some(attr) = line.strip_prefix("Attributes = ") {
+            if attr.contains('l') || attr.contains('L') {
+                return Err("archive contains symbolic links (refused)".into());
+            }
+        }
+    }
+    Ok(())
+}
+
 fn unix_now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_7z_slt_listing;
+
+    #[test]
+    fn ignores_archive_header_path_and_allows_safe_entries() {
+        let listing = "\
+Listing archive: /srv/media/.incoming/j_123/show.zip
+
+--
+Path = /srv/media/.incoming/j_123/show.zip
+Type = zip
+
+----------
+Path = Show.S01/Show.S01E01.mkv
+Folder = -
+Attributes = 
+";
+        assert!(validate_7z_slt_listing(listing).is_ok());
+    }
+
+    #[test]
+    fn rejects_traversal_absolute_and_symlink_entries() {
+        let traversal = "----------\nPath = ../evil.mkv\n";
+        assert!(validate_7z_slt_listing(traversal).is_err());
+
+        let absolute = "----------\nPath = /etc/passwd\n";
+        assert!(validate_7z_slt_listing(absolute).is_err());
+
+        let symlink = "----------\nPath = link.mkv\nAttributes = L\n";
+        assert!(validate_7z_slt_listing(symlink).is_err());
+    }
 }
