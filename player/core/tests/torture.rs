@@ -528,7 +528,13 @@ fn settles(r: &mut Run, what: &str) {
     r.p().seek(to, SeekMode::Exact);
     r.wait(10.0, &format!("{what}: playing after the last seek"), |r| {
         let s = r.p().snapshot();
-        s.phase == Some(Phase::Ready) && s.playing && s.position > to + Us::from_ms(1_500)
+        if !(s.phase == Some(Phase::Ready) && s.playing && s.position > to + Us::from_ms(1_500)) {
+            return false;
+        }
+        let w = r.world.lock().unwrap();
+        w.shown[from..]
+            .iter()
+            .any(|f| (to - Us::from_ms(42)..to + Us::from_ms(200)).contains(&f.0))
     });
     let settled = t.elapsed();
     let w = r.world.lock().unwrap();
