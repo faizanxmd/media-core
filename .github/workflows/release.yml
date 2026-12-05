@@ -45,12 +45,6 @@ jobs:
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             asset: core-engine-linux-arm64
-          - os: macos-15
-            target: aarch64-apple-darwin
-            asset: core-engine-darwin-arm64
-          - os: macos-15
-            target: x86_64-apple-darwin
-            asset: core-engine-darwin-amd64
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
@@ -132,9 +126,12 @@ jobs:
         run: |
           cp install.sh assets/
           cd assets
+          mv media-core.apk Media-Core-Android-TV.apk
+          mv media-core-phone.apk Media-Core-Android-Phone.apk
+          rm -f media-core.json media-core-phone.json
           ls -lh
-          for f in core-engine-linux-amd64 core-engine-linux-arm64 core-engine-darwin-amd64 \
-                   core-engine-darwin-arm64 install.sh media-core.apk media-core.json media-core-phone.apk media-core-phone.json Media-Core-macOS.dmg; do
+          for f in core-engine-linux-amd64 core-engine-linux-arm64 install.sh \
+                   Media-Core-Android-TV.apk Media-Core-Android-Phone.apk Media-Core-macOS.dmg; do
             test -s "$f" || { echo "missing $f"; exit 1; }
           done
           sha256sum -- * > ../SHA256SUMS && mv ../SHA256SUMS . && cat SHA256SUMS
