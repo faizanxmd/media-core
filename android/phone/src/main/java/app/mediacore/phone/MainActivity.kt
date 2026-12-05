@@ -10,6 +10,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.viewModels
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.runtime.getValue
@@ -18,11 +19,10 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.core.content.FileProvider
+import androidx.lifecycle.ViewModel
 import app.mediacore.core.Api
 import app.mediacore.core.Home
-import app.mediacore.core.Item
 import app.mediacore.core.Offline
-import app.mediacore.core.Speed
 import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.MainScope
@@ -34,13 +34,17 @@ import org.json.JSONObject
 
 sealed interface Screen {
     data object Home : Screen
-    data object Films : Screen
-    data object Shows : Screen
-    data object Search : Screen
+    data object Downloads : Screen
+    data object Manage : Screen
     data class Detail(val id: String) : Screen
 }
 
-enum class Tab { Home, Films, Shows, Search }
+enum class Tab { Home, Downloads, Manage }
+
+/** Who this phone is to the server, from /api/v1/me: an admin phone also runs the server from here. */
+data class Me(val id: String, val name: String, val role: String) {
+    val admin get() = role == "admin"
+}
 
 /** App-wide state that must outlive a screen (so Back lands where you were, as you left it). */
 class Nav {
@@ -48,49 +52,73 @@ class Nav {
     var refresh by mutableIntStateOf(0) // bumped when we come back from the player
     var home by mutableStateOf<Home?>(null)
     var homeJson: String? = null // what [home] was parsed from: an identical answer changes nothing on screen
-    val homeList = LazyListState()
-    val grids = mutableMapOf<String, LazyGridState>() // each grid's scroll
-    val lists = mutableMapOf<String, List<Item>>() // each grid's last answer, shown at once
+    val homeGrid = LazyGridState()
+    val downloadsList = LazyListState()
+    val manageList = LazyListState()
     val titles = mutableMapOf<String, JSONObject>() // each title page's last answer
     var query = ""
+    var filter by mutableIntStateOf(0) // Home's library: All, Films, Shows
+    var downloadsTab by mutableIntStateOf(0) // Server, On Phone
+    var jobs by mutableStateOf<List<JSONObject>?>(null) // the server's downloads, last seen
     var update by mutableStateOf(false) // a newer app build is on the server
+    var me by mutableStateOf<Me?>(null)
+    var adding by mutableStateOf<String?>(null) // the Add sheet: null closed, else the link it opens with ("" for none)
+    var visible by mutableStateOf(false) // the app is on screen: pollers run only then
+    var waitingPairs by mutableIntStateOf(0) // devices asking to pair (a dot on Manage)
+    var activeJobs by mutableIntStateOf(0) // server downloads under way (a dot on Downloads)
+    var collapsed by mutableStateOf(false) // the floating pill folded to one circle
+
+    val admin: Boolean get() = me?.admin == true
 
     val tab: Tab get() = when (stack.lastOrNull { it !is Screen.Detail }) {
-        Screen.Films -> Tab.Films
-        Screen.Shows -> Tab.Shows
-        Screen.Search -> Tab.Search
+        Screen.Downloads -> Tab.Downloads
+        Screen.Manage -> Tab.Manage
         else -> Tab.Home
     }
 
-    /** Bottom bar: Home is always underneath, so Back from a tab lands on Home. */
+    /** The pill: Home is always underneath, so Back from a tab lands on Home. */
     fun go(t: Tab) {
+        if (t == tab && stack.size == (if (t == Tab.Home) 1 else 2)) return
         stack.clear()
         stack.add(Screen.Home)
         when (t) {
-            Tab.Films -> stack.add(Screen.Films)
-            Tab.Shows -> stack.add(Screen.Shows)
-            Tab.Search -> stack.add(Screen.Search)
+            Tab.Downloads -> stack.add(Screen.Downloads)
+            Tab.Manage -> stack.add(Screen.Manage)
             Tab.Home -> {}
         }
+        collapsed = false
     }
 
     fun open(s: Screen) { stack.add(s) }
     fun back() { if (stack.size > 1) stack.removeAt(stack.lastIndex) }
 }
 
+/** Holds [Nav] across anything that rebuilds the activity, with its scroll positions and caches. */
+class NavModel : ViewModel() {
+    val nav = Nav()
+}
+
+/** The first web or magnet link in shared text ("Look at this https://…"), without trailing punctuation. */
+fun sharedLink(text: String?): String? {
+    if (text.isNullOrBlank()) return null
+    val m = Regex("""(magnet:\?\S+|https?://\S+)""", RegexOption.IGNORE_CASE).find(text) ?: return null
+    return m.value.trimEnd('.', ',', ')', ']', '>', '"', '\'', ';')
+}
+
 class MainActivity : ComponentActivity() {
-    private val nav = Nav()
+    private val model: NavModel by viewModels()
+    private val nav get() = model.nav
     private val scope = MainScope()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         Api.init(this)
         Api.connect(intent?.data)
-        Speed.start(this) // measures this connection in the background, for Original or Light
         Offline.init(this)
         // always light icons: the app is dark whatever the phone's own theme is
         val bars = SystemBarStyle.dark(Color.TRANSPARENT)
         enableEdgeToEdge(statusBarStyle = bars, navigationBarStyle = bars)
+        if (savedInstanceState == null) takeShare(intent)
         setContent { AppTheme { if (Api.needsPair) PairScreen { nav.refresh++ } else Root(nav, ::installUpdate) } }
     }
 
@@ -104,18 +132,30 @@ class MainActivity : ComponentActivity() {
     }
 
     // the connect link while the app is already open: start over with its addresses
-    override fun onNewIntent(intent: android.content.Intent) {
+    override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         if (Api.connect(intent.data)) nav.refresh++
+        takeShare(intent)
+    }
+
+    /** A link shared from another app (Chrome, Telegram): straight to Downloads, with the Add sheet filled in. */
+    private fun takeShare(intent: Intent?) {
+        if (intent?.action != Intent.ACTION_SEND) return
+        val link = sharedLink(intent.getStringExtra(Intent.EXTRA_TEXT)) ?: return
+        nav.adding = link
+        nav.downloadsTab = 0
+        nav.go(Tab.Downloads)
     }
 
     override fun onPause() {
         super.onPause()
+        nav.visible = false
         ui.removeCallbacks(keepUp)
     }
 
     override fun onResume() {
         super.onResume()
+        nav.visible = true
         keepUp.run()
         scope.launch { checkUpdate() }
     }

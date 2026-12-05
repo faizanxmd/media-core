@@ -1,0 +1,260 @@
+package app.mediacore.phone
+
+import android.widget.Toast
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.em
+import androidx.compose.ui.unit.sp
+import app.mediacore.core.Api
+import app.mediacore.core.objects
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import org.json.JSONObject
+
+/**
+ * Manage: on an admin phone, the server's pairing requests, what's playing, its devices and library; on any phone,
+ * which server this is and the app's version.
+ */
+@Composable
+fun ManageScreen(nav: Nav, onUpdate: () -> Unit) {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val admin = nav.admin
+    var waiting by remember { mutableStateOf<List<JSONObject>>(emptyList()) }
+    var devices by remember { mutableStateOf<List<JSONObject>?>(null) }
+    var playing by remember { mutableStateOf<List<JSONObject>>(emptyList()) }
+    var system by remember { mutableStateOf<JSONObject?>(null) }
+    var poke by remember { mutableIntStateOf(0) }
+    LaunchedEffect(admin, nav.visible, poke) {
+        var n = 0
+        while (admin && nav.visible) {
+            runCatching {
+                val d = Api.get("/api/devices")
+                devices = d.optJSONArray("devices").objects()
+                waiting = d.optJSONArray("waiting").objects()
+                nav.waitingPairs = waiting.size
+            }
+            runCatching { playing = Api.get("/api/playing").optJSONArray("playing").objects() }
+            if (n++ % 10 == 0) runCatching { system = Api.get("/api/system") }
+            delay(3000)
+        }
+    }
+    fun post(path: String, body: JSONObject, done: String? = null) = scope.launch {
+        try {
+            Api.post(path, body)
+            if (done != null) Toast.makeText(ctx, done, Toast.LENGTH_SHORT).show()
+        } catch (e: Exception) {
+            Toast.makeText(ctx, e.message ?: Api.unreachable, Toast.LENGTH_LONG).show()
+        }
+        poke++
+    }
+
+    var revoking by remember { mutableStateOf<JSONObject?>(null) }
+    var unpairing by remember { mutableStateOf(false) }
+    var switching by remember { mutableStateOf(false) }
+
+    LazyColumn(Modifier.fillMaxSize(), state = nav.manageList, contentPadding = PaddingValues(bottom = 140.dp)) {
+        item("title") { PageTitle("Manage") }
+        if (admin) {
+            if (waiting.isNotEmpty()) {
+                item("pair-label") { GroupLabel("Waiting to pair", Modifier.padding(top = 0.dp)) }
+                items(waiting, key = { "pair-" + it.optString("code") }) { p ->
+                    PairCard(
+                        p,
+                        onApprove = { post("/api/pair/approve", JSONObject().put("code", p.optString("code")).put("name", p.optString("name")).put("role", "player"), "${p.optString("name")} paired") },
+                        onAdmin = { post("/api/pair/approve", JSONObject().put("code", p.optString("code")).put("name", p.optString("name")).put("role", "admin"), "${p.optString("name")} paired as admin") },
+                        onDeny = { post("/api/pair/deny", JSONObject().put("code", p.optString("code"))) },
+                    )
+                }
+            }
+            if (playing.isNotEmpty()) {
+                item("playing-label") { GroupLabel("Now playing") }
+                item("playing") {
+                    Group(playing) { p ->
+                        val what = if (p.has("show")) "${p.optString("show")} · S${p.optInt("season")} E${p.optInt("episode")}" else p.optString("title")
+                        GroupRow(p.optString("device")) { RowQuiet(what) }
+                    }
+                }
+            }
+            item("devices-label") { GroupLabel("Devices") }
+            item("devices") {
+                val list = devices
+                if (list == null) EmptyNote("Loading…")
+                else Group(list) { d ->
+                    val self = d.optString("id") == nav.me?.id
+                    GroupRow(if (self) "This phone" else d.optString("name"), sub = if (self) d.optString("name") else kindName(d.optString("kind"))) {
+                        RowQuiet(d.optString("role").replaceFirstChar { it.uppercase() })
+                        if (!self) RowAction("Revoke", red = true) { revoking = d }
+                    }
+                }
+            }
+            item("library-label") { GroupLabel("Library") }
+            item("library") {
+                Group(listOf(0, 1)) { i ->
+                    if (i == 0) JobLine("Rescan library") {
+                        val r = Api.post("/api/library/rescan", JSONObject())
+                        "${r.optInt("items")} items"
+                    } else JobLine("Sync metadata") {
+                        val r = Api.post("/api/tmdb/sync", JSONObject())
+                        when (val n = r.optInt("updated")) {
+                            0 -> "Up to date"
+                            1 -> "1 updated"
+                            else -> "$n updated"
+                        }
+                    }
+                }
+            }
+        }
+        item("server-label") { GroupLabel("Server") }
+        item("server") {
+            val version = system?.optString("version")?.ifEmpty { null }
+            val engineNews = system?.optJSONObject("update")?.let { u -> if (u.optBoolean("available")) u.optString("latest") else null }
+            Group(listOf(0, 1, 2)) { i ->
+                when (i) {
+                    0 -> GroupRow(
+                        Api.name,
+                        sub = listOfNotNull(version?.let { "v$it" }, engineNews?.let { "v$it available" }, if (admin) "Admin" else "Player").joinToString(" · "),
+                    ) { RowAction("Switch server") { switching = true } }
+                    1 -> GroupRow("App", sub = "v${BuildConfig.VERSION_NAME}") {
+                        if (nav.update) WhitePill("Update", height = 36.dp, onClick = onUpdate)
+                        else RowAction("Check") {
+                            scope.launch {
+                                val code = runCatching { Api.get("/api/v1/phone-app").optInt("version_code") }.getOrNull()
+                                when {
+                                    code == null -> Toast.makeText(ctx, Api.unreachable, Toast.LENGTH_SHORT).show()
+                                    code > BuildConfig.VERSION_CODE -> nav.update = true
+                                    else -> Toast.makeText(ctx, "You have the latest app", Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                        }
+                    }
+                    else -> GroupRow("Unpair this phone", titleColor = Red, onClick = { unpairing = true })
+                }
+            }
+        }
+    }
+
+    revoking?.let { d ->
+        ConfirmSheet(
+            "Revoke ${d.optString("name")}?", "It stops working with ${Api.name} at once, and has to pair again to come back.", "Revoke",
+            onConfirm = { post("/api/devices/${d.optString("id")}/revoke", JSONObject(), "${d.optString("name")} revoked") },
+            onDismiss = { revoking = null },
+        )
+    }
+    if (unpairing) ConfirmSheet(
+        "Unpair this phone?", "It forgets its key for ${Api.name}. To use it again, it pairs with a new code.", "Unpair",
+        onConfirm = { Api.unpair(); nav.me = null }, onDismiss = { unpairing = false },
+    )
+    if (switching) SwitchServerSheet(onDone = { nav.me = null; nav.home = null; nav.homeJson = null; nav.titles.clear(); nav.refresh++ }) { switching = false }
+}
+
+/** A device asking to pair: its name, its code large, and the three answers. */
+@Composable
+private fun PairCard(p: JSONObject, onApprove: () -> Unit, onAdmin: () -> Unit, onDeny: () -> Unit) {
+    Column(
+        Modifier.padding(start = 16.dp, end = 16.dp, bottom = 10.dp).fillMaxWidth().clip(GroupShape).background(Raised)
+            .padding(start = 18.dp, end = 18.dp, top = 20.dp, bottom = 16.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Text(p.optString("name").ifEmpty { kindName(p.optString("kind")) }, style = Type.Heading.copy(fontWeight = W650), textAlign = TextAlign.Center, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(
+            p.optString("code").replace('-', ' '),
+            style = Type.Display.figures().copy(fontSize = 36.sp, lineHeight = 38.sp, fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold, letterSpacing = 0.16.em),
+            modifier = Modifier.padding(top = 12.dp),
+        )
+        Row(Modifier.fillMaxWidth().padding(top = 20.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            WhitePill("Approve", Modifier.weight(1f), height = 46.dp, onClick = onApprove)
+            GreyPill("As Admin", onClick = onAdmin)
+            Text("Deny", style = Type.Label.copy(color = Red), modifier = Modifier.clip(GroupShape).tap(onClick = onDeny).padding(horizontal = 12.dp, vertical = 13.dp))
+        }
+    }
+}
+
+/** A library action: tap it, a small ring while it runs, then what came of it for a few seconds. */
+@Composable
+private fun JobLine(title: String, run: suspend () -> String) {
+    val scope = rememberCoroutineScope()
+    var busy by remember { mutableStateOf(false) }
+    var said by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
+    GroupRow(title, onClick = {
+        if (!busy) scope.launch {
+            busy = true
+            said = try { run() to false } catch (e: Exception) { (e.message ?: Api.unreachable) to true }
+            busy = false
+            delay(4000)
+            said = null
+        }
+    }) {
+        val s = said
+        when {
+            busy -> LoadingRing(size = 18.dp)
+            s != null -> RowQuiet(s.first, if (s.second) Red else Muted)
+            else -> Icon(AppIcons.Chevron, null, tint = Faint, modifier = Modifier.size(18.dp))
+        }
+    }
+}
+
+/** Another server: type its address, or look on this network again. */
+@Composable
+private fun SwitchServerSheet(onDone: () -> Unit, onDismiss: () -> Unit) {
+    var address by remember { mutableStateOf("") }
+    var err by remember { mutableStateOf<String?>(null) }
+    fun connect() {
+        if (!Api.useAddress(address)) {
+            err = "That isn't an address"
+            return
+        }
+        onDone()
+        onDismiss()
+    }
+    Sheet(onDismiss, "Switch server") {
+        Text("Connected to ${Api.name}. Another server asks this phone to pair with it.", style = Type.Body.copy(color = Muted))
+        Field(
+            address, { address = it; err = null }, "Its address, like 10.0.0.20",
+            modifier = Modifier.padding(top = 16.dp), keyboard = androidx.compose.ui.text.input.KeyboardType.Uri,
+            ime = androidx.compose.ui.text.input.ImeAction.Go,
+            onIme = { connect() },
+        )
+        err?.let { Text(it, style = Type.Sub.copy(color = Red), modifier = Modifier.padding(top = 10.dp)) }
+        WhitePill("Connect", Modifier.fillMaxWidth().padding(top = 18.dp), enabled = address.isNotBlank()) { connect() }
+        GreyPill("Find on this network", Modifier.fillMaxWidth().padding(top = 8.dp), height = 50.dp, bg = Overlay, color = Ink) {
+            Api.findAgain()
+            onDone()
+            onDismiss()
+        }
+    }
+}
+
+private fun kindName(kind: String) = when (kind) {
+    "tv" -> "TV"
+    "phone" -> "Phone"
+    "web" -> "Browser"
+    "cli" -> "Computer"
+    else -> kind.replaceFirstChar { it.uppercase() }
+}

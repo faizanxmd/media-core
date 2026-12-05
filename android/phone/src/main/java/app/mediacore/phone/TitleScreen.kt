@@ -1,6 +1,8 @@
 package app.mediacore.phone
 
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -9,18 +11,25 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -38,10 +47,21 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import app.mediacore.core.Api
 import app.mediacore.core.Item
 import app.mediacore.core.Offline
@@ -55,6 +75,12 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+
+/** The title page's picture: clear at the top under the buttons, then down into the page. */
+private val DetailMelt = Brush.verticalGradient(
+    0f to Base.copy(alpha = 0.6f), 0.12f to Base.copy(alpha = 0.25f), 0.24f to Base.copy(alpha = 0f), 0.4f to Base.copy(alpha = 0f),
+    0.58f to Base.copy(alpha = 0.35f), 0.76f to Base.copy(alpha = 0.78f), 0.91f to Base.copy(alpha = 0.96f), 1f to Base,
+)
 
 /** A film's or a show's page: the same block for both; films end with the cast, shows with episodes. */
 @Composable
@@ -82,7 +108,8 @@ fun TitleScreen(nav: Nav, id: String) {
     val main = remember(d) { Item.parse(d.getJSONObject("item")) }
     val upNext = remember(d) { d.optJSONObject("up_next")?.let(Item::parse) }
     val show = main.isShow
-    val target = if (show || main.type == "season") upNext else main
+    val queue = remember(main) { episodeQueue(main) }
+    val target = if (show || main.type == "season") upNext ?: queue.firstOrNull() else main
     DisposableEffect(target?.id) {
         val warmed = target?.let { PlayerActivity.prewarm(ctx, it) }
         onDispose { if (warmed != null) CorePrewarm.cancel(warmed) }
@@ -103,139 +130,287 @@ fun TitleScreen(nav: Nav, id: String) {
         Unit
     }
     var details by remember(id) { mutableStateOf(false) }
-    val resumable = target != null && target.pos > 0 && !target.watched && target.durMs > target.pos
+    var fixing by remember(id) { mutableStateOf(false) }
+    var deleting by remember(id) { mutableStateOf(false) }
+    var dropping by remember(id) { mutableStateOf<Pair<Item, Boolean>?>(null) } // an offline copy to take back, and whether it is complete
+    var offlineBump by remember(id) { mutableIntStateOf(0) } // wakes the download watchers after a change
+    var season by remember(main.id) {
+        mutableIntStateOf(main.seasons.indexOfFirst { s -> upNext != null && s.episodes.any { it.id == upNext.id } }.coerceAtLeast(0))
+    }
+    val onOffline = { it: Item, s: Offline.State? ->
+        if (s == null) scope.launch { Offline.download(it); offlineBump++ } else dropping = it to s.done
+        Unit
+    }
+    val bottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding() + 40.dp
 
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).navigationBarsPadding().padding(bottom = 24.dp)) {
-        Box(Modifier.fillMaxWidth()) {
-            Hero(main.backdrop)
-            Box(
-                Modifier.statusBarsPadding().padding(start = 8.dp, top = 8.dp).size(ButtonHeight).tap { nav.back() },
-                contentAlignment = Alignment.Center,
-            ) {
-                Box(Modifier.size(40.dp).clip(CardShape).background(Base.copy(alpha = 0.72f)), contentAlignment = Alignment.Center) {
-                    Icon(AppIcons.Back, "Back", tint = Ink, modifier = Modifier.size(24.dp))
+    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = bottom)) {
+        item("head") {
+            Head(
+                nav, main, target, show, allWatched, offlineBump,
+                onPlay = play, onWatched = { setWatched(!allWatched) }, onDetails = { details = true },
+                onOffline = onOffline, onFix = { fixing = true }, onDelete = { deleting = true },
+            )
+        }
+        if (show && main.seasons.isNotEmpty()) {
+            item("seasons") {
+                Pills(
+                    main.seasons.map { it.title }, season,
+                    Modifier.horizontalScroll(rememberScrollState()).padding(start = 22.dp, end = 22.dp, top = 34.dp, bottom = 18.dp),
+                ) { season = it }
+            }
+            items(main.seasons.getOrNull(season)?.episodes.orEmpty(), key = { it.id }) { ep ->
+                EpisodeRow(ep, offlineBump, onOffline) {
+                    PlayerActivity.play(ctx, queue, queue.indexOfFirst { it.id == ep.id }.coerceAtLeast(0))
                 }
             }
-            Column(Modifier.padding(top = heroHeight() - HeroOverlap).padding(horizontal = Side)) {
-                TitleMark(main.logo, main.displayTitle)
-                Text(
-                    (listOf(if (show) "Show" else "Film") + main.meta?.genres.orEmpty().take(2) + listOfNotNull(main.meta?.cert?.ifEmpty { null })).joinToString(" · "),
-                    style = Type.Meta, color = Muted, modifier = Modifier.padding(top = 12.dp),
-                )
-                val ep = if (show) target else null
-                if (ep != null) Text("S${ep.season}, E${ep.episode} · ${ep.title}", style = Type.Label, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 12.dp))
-                val story = ep?.meta?.overview?.ifEmpty { null } ?: main.meta?.overview.orEmpty()
-                if (story.isNotEmpty()) Text(story, style = Type.Body, color = Muted, maxLines = 3, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = if (ep != null) 4.dp else 12.dp))
-                val len = (target ?: main).let { t -> t.durMs.takeIf { it > 0 } ?: ((t.meta?.runtime ?: 0) * 60000L) }
-                val facts = listOfNotNull(if (ep == null) main.displayYear.takeIf { it > 0 }?.toString() else null, len.takeIf { it > 0 }?.let(::hm)) + formats(target?.info ?: main.info)
-                if (facts.isNotEmpty()) Text(facts.joinToString(" · "), style = Type.Meta, color = Muted, modifier = Modifier.padding(top = 8.dp))
-                Row(Modifier.padding(top = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    PlayButton(playLabel(target), Modifier.weight(1f)) { play(false) }
-                    if (resumable) ToolButton(AppIcons.Replay, "Start over") { play(true) }
-                    ToolButton(AppIcons.Check, if (allWatched) "Mark unwatched" else "Mark watched", on = allWatched, tint = Muted) { setWatched(!allWatched) }
-                    if (target != null) DownloadButton(target)
-                    ToolButton(AppIcons.Info, "Details") { details = true }
+        } else if (!show) {
+            item("cast") { Cast(main.meta?.cast.orEmpty()) }
+        }
+    }
+
+    if (details) DetailsPage(target ?: main) { details = false }
+    if (fixing) FixMatchSheet(main, onDismiss = { fixing = false }) {
+        fixing = false
+        nav.refresh++
+        scope.launch { load() }
+    }
+    if (deleting) ConfirmSheet(
+        "Delete ${main.displayTitle}?",
+        "This removes its files from ${Api.name}'s disk, for every device. It can't be undone.",
+        "Delete from disk",
+        onConfirm = {
+            scope.launch {
+                try {
+                    Api.post("/api/library/delete", JSONObject().put("id", main.id))
+                    nav.titles.remove(id)
+                    nav.refresh++
+                    Toast.makeText(ctx, "${main.displayTitle} deleted", Toast.LENGTH_SHORT).show()
+                    nav.back()
+                } catch (e: Exception) {
+                    Toast.makeText(ctx, e.message ?: Api.unreachable, Toast.LENGTH_LONG).show()
+                }
+            }
+        },
+        onDismiss = { deleting = false },
+    )
+    dropping?.let { (it, done) ->
+        ConfirmSheet(
+            if (done) "Remove from this phone?" else "Stop this download?",
+            if (done) "${it.showTitle} will stream from ${Api.name} again." else "What's downloaded so far is thrown away.",
+            if (done) "Remove" else "Stop download",
+            onConfirm = { Offline.remove(it.id); offlineBump++ },
+            onDismiss = { dropping = null },
+        )
+    }
+}
+
+/** The picture, then the name, one quiet line of facts, two lines of story, Resume, and three round actions. */
+@Composable
+private fun Head(
+    nav: Nav, main: Item, target: Item?, show: Boolean, allWatched: Boolean, bump: Int,
+    onPlay: (Boolean) -> Unit, onWatched: () -> Unit, onDetails: () -> Unit,
+    onOffline: (Item, Offline.State?) -> Unit, onFix: () -> Unit, onDelete: () -> Unit,
+) {
+    val heroH = (LocalConfiguration.current.screenWidthDp * 1.08f).dp
+    var menu by remember { mutableStateOf(false) }
+    Box(Modifier.fillMaxWidth()) {
+        Box(Modifier.fillMaxWidth().height(heroH)) {
+            AsyncImage(main.banner ?: main.wide, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+            Box(Modifier.fillMaxSize().background(DetailMelt))
+        }
+        Row(Modifier.fillMaxWidth().statusBarsPadding().padding(start = 16.dp, end = 16.dp, top = 8.dp)) {
+            RoundButton(AppIcons.BackLine, "Back", bg = Base.copy(alpha = 0.42f)) { nav.back() }
+            Spacer(Modifier.weight(1f))
+            if (nav.admin) Box {
+                RoundButton(AppIcons.More, "More", bg = Base.copy(alpha = 0.42f)) { menu = true }
+                DropdownMenu(menu, { menu = false }, shape = RoundedCornerShape(14.dp), containerColor = Overlay, tonalElevation = 0.dp, shadowElevation = 8.dp) {
+                    DropdownMenuItem(text = { Text("Fix match", style = Type.Label) }, onClick = { menu = false; onFix() })
+                    DropdownMenuItem(text = { Text("Delete from disk", style = Type.Label.copy(color = Red)) }, onClick = { menu = false; onDelete() })
                 }
             }
         }
-        if (show) Episodes(main, upNext) else Cast(main.meta?.cast.orEmpty())
+        Column(Modifier.padding(top = heroH - 112.dp).padding(horizontal = 22.dp)) {
+            BigTitle(main.displayTitle, light = false)
+            val len = if (show) 0L else main.durMs.takeIf { it > 0 } ?: ((main.meta?.runtime ?: 0) * 60000L)
+            val facts = listOfNotNull(main.displayYear.takeIf { it > 0 }?.toString(), len.takeIf { it > 0 }?.let(::hm)) +
+                formats(target?.info ?: main.info).take(2)
+            if (facts.isNotEmpty()) Text(facts.joinToString(" · "), style = Type.Body.figures().copy(fontSize = 13.5.sp, color = Muted), modifier = Modifier.padding(top = 14.dp))
+            val story = main.meta?.overview.orEmpty()
+            if (story.isNotEmpty()) Text(
+                story, style = Type.Body.copy(color = Ink.copy(alpha = 0.68f), lineHeight = 21.sp),
+                maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 12.dp),
+            )
+            val left = timeLeft(target)
+            val ep = if (target?.isEpisode == true) " ${target.code}" else ""
+            WhitePill(
+                (if (left != null) "Resume" else "Play") + ep,
+                Modifier.fillMaxWidth().padding(top = 22.dp),
+                icon = AppIcons.PlayFill, quiet = left, height = 54.dp, enabled = target != null,
+            ) { onPlay(false) }
+            Row(Modifier.fillMaxWidth().padding(top = 22.dp), horizontalArrangement = Arrangement.SpaceAround) {
+                QuickAction(AppIcons.ReplayLine, "Replay") { onPlay(true) }
+                QuickAction(AppIcons.Watched, "Watched", on = allWatched, onClick = onWatched)
+                if (!show && target != null) {
+                    val s = offlineState(target.id, bump)
+                    QuickAction(null, if (s?.done == true) "On phone" else "Download", glyph = { OfflineGlyph(s, 52.dp) }) { onOffline(target, s) }
+                }
+                QuickAction(AppIcons.InfoLine, "Details", onClick = onDetails)
+            }
+        }
     }
-    if (details) DetailsPage(target ?: main) { details = false }
 }
 
-/** Saves what Play would start for watching with no connection. Downloaded or under way, it offers to take it back. */
+/** A round 52 dp button with its word under it. [on] is a state that stays, like watched. */
 @Composable
-private fun DownloadButton(item: Item) {
-    val scope = rememberCoroutineScope()
-    var state by remember(item.id) { mutableStateOf<Offline.State?>(null) }
-    var menu by remember(item.id) { mutableStateOf(false) }
-    var asked by remember(item.id) { mutableIntStateOf(0) } // a press wakes the watcher below
-    LaunchedEffect(item.id, asked) {
+private fun QuickAction(icon: androidx.compose.ui.graphics.vector.ImageVector?, label: String, on: Boolean = false, glyph: (@Composable () -> Unit)? = null, onClick: () -> Unit) {
+    Column(Modifier.width(76.dp).tap(onClick = onClick), horizontalAlignment = Alignment.CenterHorizontally) {
+        Box(Modifier.size(52.dp).clip(CircleShape).background(if (on) Ink else Raised), contentAlignment = Alignment.Center) {
+            if (icon != null) Icon(icon, null, tint = if (on) Base else Ink, modifier = Modifier.size(21.dp))
+            glyph?.invoke()
+        }
+        Text(label, style = Type.Caption.copy(fontSize = 11.5.sp, fontWeight = FontWeight.Medium, color = Muted), maxLines = 1, modifier = Modifier.padding(top = 8.dp))
+    }
+}
+
+/** Number and name, one quiet line, and the episode's own download control. */
+@Composable
+private fun EpisodeRow(ep: Item, bump: Int, onOffline: (Item, Offline.State?) -> Unit, onClick: () -> Unit) {
+    val s = offlineState(ep.id, bump)
+    Row(
+        Modifier.fillMaxWidth().tap(onClick = onClick).padding(horizontal = 22.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        Art(ep.wide, ep.title, Modifier.width(128.dp).aspectRatio(16f / 9f)) { if (!ep.watched) CardProgress(ep.progress) }
+        Column(Modifier.weight(1f)) {
+            Text("${ep.episode}. ${ep.title}", style = Type.Card.copy(fontSize = 14.5.sp), maxLines = 2, overflow = TextOverflow.Ellipsis)
+            val (sub, lit) = when {
+                s?.done == true -> "On phone" to true
+                s != null -> "${(s.progress * 100).toInt()}%" to true
+                ep.watched -> "Watched" to false
+                ep.pos > 0 && ep.durMs > ep.pos -> "${hm(ep.durMs - ep.pos)} left" to false
+                ep.durMs > 0 -> hm(ep.durMs) to false
+                else -> "" to false
+            }
+            if (sub.isNotEmpty()) Text(sub, style = Type.Sub.figures().copy(color = if (lit) Muted else Faint), modifier = Modifier.padding(top = 3.dp))
+        }
+        Box(Modifier.size(36.dp).clip(CircleShape).tap { onOffline(ep, s) }, contentAlignment = Alignment.Center) { OfflineGlyph(s, 36.dp) }
+    }
+}
+
+/** Downloaded: a white check. Under way: a ring filling, with a stop mark. Otherwise: the download arrow. */
+@Composable
+private fun OfflineGlyph(s: Offline.State?, box: Dp) {
+    when {
+        s?.done == true -> Icon(AppIcons.CheckLine, "Downloaded", tint = Ink, modifier = Modifier.size(19.dp))
+        s != null -> Box(Modifier.size(box), contentAlignment = Alignment.Center) {
+            val ring = if (box > 40.dp) 34.dp else 32.dp
+            Canvas(Modifier.size(ring)) {
+                val w = 2.dp.toPx()
+                val r = Size(size.width - w, size.height - w)
+                drawArc(Color.White.copy(alpha = 0.14f), 0f, 360f, false, Offset(w / 2, w / 2), r, style = Stroke(w))
+                drawArc(Ink, -90f, 360f * s.progress.coerceIn(0.02f, 1f), false, Offset(w / 2, w / 2), r, style = Stroke(w, cap = StrokeCap.Round))
+            }
+            Icon(AppIcons.X, "Stop download", tint = Ink, modifier = Modifier.size(12.dp))
+        }
+        else -> Icon(AppIcons.DownloadLine, "Download", tint = if (box > 40.dp) Ink else Muted, modifier = Modifier.size(19.dp))
+    }
+}
+
+/** An item's offline copy, watched every second while it's still coming down. */
+@Composable
+private fun offlineState(id: String, bump: Int): Offline.State? {
+    var state by remember(id) { mutableStateOf<Offline.State?>(null) }
+    LaunchedEffect(id, bump) {
         while (true) {
-            val s = withContext(Dispatchers.IO) { Offline.state(item.id) }
+            val s = withContext(Dispatchers.IO) { Offline.state(id) }
             state = s
             if (s == null || s.done) break
             delay(1000)
         }
     }
-    val s = state
-    Box {
-        Box(contentAlignment = Alignment.BottomStart) {
-            ToolButton(if (s?.done == true) AppIcons.Downloaded else AppIcons.Download, if (s?.done == true) "Downloaded" else "Download") {
-                if (s == null) scope.launch { Offline.download(item); asked++ } else menu = true
-            }
-            if (s != null && !s.done) Box(Modifier.padding(horizontal = 8.dp, vertical = 6.dp).width(32.dp * s.progress.coerceIn(0.05f, 1f)).height(2.dp).background(Ink))
-        }
-        DropdownMenu(menu, { menu = false }, shape = CardShape, containerColor = Raised, tonalElevation = 0.dp, shadowElevation = 0.dp) {
-            DropdownMenuItem(
-                text = { Text(if (s?.done == true) "Remove download" else "Cancel download", style = Type.Label) },
-                onClick = { menu = false; Offline.remove(item.id); asked++ },
-            )
-        }
-    }
+    return state
 }
 
-@Composable
-private fun Episodes(main: Item, upNext: Item?) {
-    if (main.seasons.isEmpty()) return
-    val ctx = LocalContext.current
-    var season by remember(main.id) {
-        mutableIntStateOf(main.seasons.indexOfFirst { s -> upNext != null && s.episodes.any { it.id == upNext.id } }.coerceAtLeast(0))
-    }
-    Column(Modifier.padding(top = 24.dp)) {
-        Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = Side), horizontalArrangement = Arrangement.spacedBy(24.dp)) {
-            main.seasons.forEachIndexed { i, s ->
-                Column(Modifier.width(androidx.compose.foundation.layout.IntrinsicSize.Max).tap { season = i }) {
-                    Text(s.title, style = Type.Label, color = if (i == season) Ink else Muted, maxLines = 1, modifier = Modifier.padding(vertical = 8.dp))
-                    Spacer(Modifier.fillMaxWidth().height(2.dp).background(if (i == season) Ink else Base))
-                }
-            }
-        }
-        Spacer(Modifier.height(8.dp))
-        val queue = remember(main) { episodeQueue(main) }
-        main.seasons.getOrNull(season)?.episodes.orEmpty().forEach { ep ->
-            EpisodeRow(ep) { PlayerActivity.play(ctx, queue, queue.indexOfFirst { it.id == ep.id }.coerceAtLeast(0)) }
-        }
-    }
-}
-
-/** Number and name, and how long; the story stays with the title block. */
-@Composable
-private fun EpisodeRow(ep: Item, onClick: () -> Unit) {
-    Row(Modifier.fillMaxWidth().tap(onClick = onClick).padding(horizontal = Side, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-        Box(Modifier.width(128.dp).aspectRatio(16f / 9f).clip(CardShape).background(Raised)) {
-            AsyncImage(ep.wide, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
-            if (!ep.watched) CardProgress(ep.progress)
-        }
-        Column(Modifier.padding(start = 12.dp).weight(1f)) {
-            Text("${ep.episode}. ${ep.title}", style = Type.Label, maxLines = 2, overflow = TextOverflow.Ellipsis)
-            val sub = when {
-                ep.watched -> "Watched"
-                ep.pos > 0 && ep.durMs > ep.pos -> "${hm(ep.durMs - ep.pos)} left"
-                ep.durMs > 0 -> hm(ep.durMs)
-                else -> ""
-            }
-            if (sub.isNotEmpty()) Text(sub, style = Type.Meta, color = Muted, modifier = Modifier.padding(top = 4.dp))
-        }
-    }
-}
-
-/** Square faces with names under them. */
+/** Round faces with names under them. */
 @Composable
 private fun Cast(cast: List<Person>) {
     if (cast.isEmpty()) return
-    Column(Modifier.padding(top = 24.dp)) {
-        RowTitle("Cast", Modifier.padding(start = Side))
-        LazyRow(contentPadding = PaddingValues(horizontal = Side), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+    Column {
+        SectionTitle("Cast")
+        LazyRow(contentPadding = PaddingValues(horizontal = Side), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
             items(cast.take(12)) { p ->
-                Column(Modifier.width(88.dp)) {
-                    Box(Modifier.size(88.dp).clip(CardShape).background(Raised), contentAlignment = Alignment.Center) {
+                Column(Modifier.width(76.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                    Box(Modifier.size(72.dp).clip(CircleShape).background(Raised), contentAlignment = Alignment.Center) {
                         val photo = Api.img(p.photo.ifEmpty { null }, "w185")
                         if (photo != null) AsyncImage(photo, p.name, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
                         else Text(p.name.split(" ").mapNotNull { it.firstOrNull()?.toString() }.take(2).joinToString(""), style = Type.Label, color = Muted)
                     }
                     Text(p.name, style = Type.Meta, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 8.dp))
-                    if (p.role.isNotEmpty()) Text(p.role, style = Type.Meta, color = Muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    if (p.role.isNotEmpty()) Text(p.role, style = Type.Sub, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
+        }
+    }
+}
+
+// ---------- admin: fix the TMDB match ----------
+
+/** Searches TMDB for the right title and pins the item to the one picked. */
+@Composable
+private fun FixMatchSheet(item: Item, onDismiss: () -> Unit, onDone: () -> Unit) {
+    val scope = rememberCoroutineScope()
+    var q by remember { mutableStateOf(item.title.ifEmpty { item.displayTitle }) }
+    var results by remember { mutableStateOf<List<JSONObject>?>(null) }
+    var busy by remember { mutableStateOf(false) }
+    var err by remember { mutableStateOf<String?>(null) }
+    suspend fun search() {
+        if (q.isBlank()) return
+        busy = true
+        err = null
+        try {
+            val kind = if (item.isShow) "show" else "movie"
+            results = Api.get("/api/tmdb/search?kind=$kind&q=" + java.net.URLEncoder.encode(q.trim(), "UTF-8")).optJSONArray("results").objects()
+        } catch (e: Exception) {
+            err = e.message ?: Api.unreachable
+        }
+        busy = false
+    }
+    LaunchedEffect(Unit) { search() }
+    Sheet(onDismiss, "Fix match") {
+        Field(
+            q, { q = it }, "Title", ime = ImeAction.Search, onIme = { scope.launch { search() } },
+            trailing = { IconTap(AppIcons.SearchLine, "Search", tint = Ink) { scope.launch { search() } } },
+        )
+        err?.let { Text(it, style = Type.Sub.copy(color = Red), modifier = Modifier.padding(top = 12.dp)) }
+        Column(Modifier.padding(top = 12.dp).heightIn(max = 420.dp).verticalScroll(rememberScrollState())) {
+            val r = results
+            when {
+                busy && r == null -> Box(Modifier.fillMaxWidth().padding(24.dp), contentAlignment = Alignment.Center) { LoadingRing() }
+                r != null && r.isEmpty() -> Text("TMDB has nothing by that name.", style = Type.Body.copy(color = Muted), modifier = Modifier.padding(vertical = 16.dp))
+                else -> r.orEmpty().forEach { m ->
+                    val name = m.optString("title")
+                    val year = m.optInt("year").takeIf { it > 0 }
+                    Row(
+                        Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).tap {
+                            scope.launch {
+                                try {
+                                    Api.post("/api/library/match", JSONObject().put("id", item.id).put("tmdb", m.optLong("tmdb")))
+                                    onDone()
+                                } catch (e: Exception) {
+                                    err = e.message ?: Api.unreachable
+                                }
+                            }
+                        }.padding(vertical = 8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Art(Api.img(m.optString("poster").ifEmpty { null }, "w154"), name, Modifier.width(46.dp).aspectRatio(2f / 3f), RoundedCornerShape(6.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(listOfNotNull(name, year?.toString()).joinToString(" · "), style = Type.Row, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            val ov = m.optString("overview")
+                            if (ov.isNotEmpty()) Text(ov, style = Type.Sub, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 2.dp))
+                        }
+                    }
                 }
             }
         }

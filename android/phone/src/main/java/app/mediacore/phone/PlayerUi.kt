@@ -73,14 +73,13 @@ private const val ScreenWidthMs = 360_000L
 /** Pictures this far apart either side of the big one, so the strip shows where you're heading. */
 private const val StripStepMs = 30_000L
 
-private val Speeds = listOf(0.75f, 1f, 1.25f, 1.5f, 2f)
-
 /**
  * Nothing on screen while playing. A tap shows the controls, a double tap on either side skips 10 s
  * and further taps add up, and a sideways drag anywhere moves through the film with the picture strip.
  */
 @Composable
 fun PlayerOverlay(st: PlayerState, a: PlayerActions, onChrome: (Boolean) -> Unit) {
+    if (st.inPip) return
     val chrome = st.mode != Mode.Hidden
     val full = st.mode == Mode.Full && st.sheet == null
     LaunchedEffect(full) { onChrome(full) }
@@ -112,7 +111,6 @@ fun PlayerOverlay(st: PlayerState, a: PlayerActions, onChrome: (Boolean) -> Unit
         }
 
         when (st.sheet) {
-            Sheet.Speed -> Panel("Speed", Speeds.map { s -> TrackOption(speedLabel(s), "", s == st.speed) { a.setSpeed(s) } }, a)
             Sheet.Audio -> Panel("Audio", st.audio, a)
             Sheet.Subtitles -> Panel("Subtitles", st.text, a)
             Sheet.Episodes -> Panel("Episodes", st.episodes, a)
@@ -224,8 +222,9 @@ private fun QuietLoading(on: Boolean, modifier: Modifier) {
 @Composable
 private fun Controls(st: PlayerState, a: PlayerActions) {
     val scrubbing = st.mode == Mode.Scrub
+    val hasStrip = st.thumbs?.ready == true
     val rest by animateFloatAsState(if (scrubbing) 0f else 1f, tween(Motion.FadeInMs), label = "rest")
-    val dim by animateFloatAsState(if (scrubbing) 0.72f else 0f, tween(Motion.FadeInMs), label = "dim")
+    val dim by animateFloatAsState(if (scrubbing && hasStrip) 0.72f else 0f, tween(Motion.FadeInMs), label = "dim")
     Box(Modifier.fillMaxSize()) {
         Box(Modifier.fillMaxSize().graphicsLayer { alpha = rest }.background(Brush.verticalGradient(0f to Base.copy(alpha = 0.64f), 0.3f to Base.copy(alpha = 0.3f), 0.6f to Base.copy(alpha = 0.3f), 1f to Base.copy(alpha = 0.8f))))
         Box(Modifier.fillMaxSize().graphicsLayer { alpha = dim }.background(Base))
@@ -240,7 +239,7 @@ private fun Controls(st: PlayerState, a: PlayerActions) {
                 Text(st.title, style = Type.Heading, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 if (st.sub.isNotEmpty()) Text(st.sub, style = Type.Meta, color = Muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
-            if (st.dur > 0) Text("Ends " + endsAt(LocalContext.current, ((st.dur - st.pos) / st.speed).toLong()), style = Type.Meta.figures(), modifier = Modifier.padding(end = 12.dp))
+            if (st.dur > 0) Text("Ends " + endsAt(LocalContext.current, (st.dur - st.pos).coerceAtLeast(0L)), style = Type.Meta.figures(), modifier = Modifier.padding(end = 12.dp))
         }
 
         Row(
@@ -258,10 +257,12 @@ private fun Controls(st: PlayerState, a: PlayerActions) {
                 TimeText(st)
                 Spacer(Modifier.weight(1f))
                 if (st.episodes.size > 1) Control(AppIcons.Episodes, "Episodes", enabled = !scrubbing) { a.openSheet(Sheet.Episodes) }
-                Row(Modifier.height(ButtonHeight).tap(enabled = !scrubbing) { a.openSheet(Sheet.Speed) }.padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Icon(AppIcons.Speed, "Speed", tint = Ink, modifier = Modifier.size(24.dp))
-                    if (st.speed != 1f) Text(speedLabel(st.speed), style = Type.Label.figures(), modifier = Modifier.padding(start = 4.dp))
-                }
+                Control(
+                    if (st.zoomed) AppIcons.AspectFit else AppIcons.AspectFill,
+                    if (st.zoomed) "Fit screen" else "Fill screen",
+                    enabled = !scrubbing,
+                    onClick = a::toggleZoom,
+                )
                 Control(AppIcons.Audio, "Audio", enabled = !scrubbing) { a.openSheet(Sheet.Audio) }
                 Control(AppIcons.Subtitles, "Subtitles", enabled = !scrubbing) { a.openSheet(Sheet.Subtitles) }
                 if (st.hasNext) Control(AppIcons.SkipNext, "Next episode", enabled = !scrubbing, onClick = a::next)

@@ -1,13 +1,21 @@
 package app.mediacore.phone
 
+import android.app.PictureInPictureParams
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
 import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.util.Rational
 import android.view.KeyEvent
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -17,6 +25,7 @@ import androidx.activity.OnBackPressedCallback
 import androidx.annotation.OptIn
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
+import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -73,6 +82,64 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
     private var scrubbedLive = false
     private var lastLiveMs = -1L
     private val scope = MainScope()
+    private val audioManager by lazy { getSystemService(AUDIO_SERVICE) as AudioManager }
+    private var focusRequest: AudioFocusRequest? = null
+    private var resumeOnFocus = false
+    private var noisyRegistered = false
+
+    private val noisyReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY && !released && ::player.isInitialized && player.playWhenReady) {
+                player.pause()
+                if (!st.inPip) showFull()
+            }
+        }
+    }
+
+    private val focusListener = AudioManager.OnAudioFocusChangeListener { change ->
+        if (released || !::player.isInitialized) return@OnAudioFocusChangeListener
+        when (change) {
+            AudioManager.AUDIOFOCUS_LOSS -> {
+                resumeOnFocus = false
+                if (player.playWhenReady) {
+                    player.pause()
+                    if (!st.inPip) showFull()
+                }
+            }
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+                if (player.playWhenReady) {
+                    resumeOnFocus = true
+                    player.pause()
+                }
+            }
+            AudioManager.AUDIOFOCUS_GAIN -> {
+                if (resumeOnFocus) {
+                    resumeOnFocus = false
+                    player.play()
+                }
+            }
+        }
+    }
+
+    private fun requestAudioFocus(): Boolean {
+        val req = focusRequest ?: AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
+                    .build(),
+            )
+            .setOnAudioFocusChangeListener(focusListener, ui)
+            .build()
+            .also { focusRequest = it }
+        return audioManager.requestAudioFocus(req) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+    }
+
+    private fun abandonAudioFocus() {
+        resumeOnFocus = false
+        focusRequest?.let { audioManager.abandonAudioFocusRequest(it) }
+    }
 
     private val current get() = queue.firstOrNull { it.optString("id") == currentId }
 
@@ -180,9 +247,10 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         if (st.scrub != null && st.mode != Mode.Scrub) commitScrub()
         if (player.playbackState == Player.STATE_ENDED) player.seekTo(0)
         if (player.playWhenReady) {
+            resumeOnFocus = false
             player.pause()
             showFull() // paused: title, bar and menu stay up
-        } else {
+        } else if (requestAudioFocus()) {
             player.play()
             if (st.mode == Mode.Full) poke()
         }
@@ -286,7 +354,6 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         when (s) {
             Sheet.Audio, Sheet.Subtitles -> buildTrackOptions(player.currentTracks)
             Sheet.Episodes -> buildEpisodes()
-            Sheet.Speed -> {}
         }
         st.sheet = s
         ui.removeCallbacks(autoHide)
@@ -298,9 +365,9 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         poke()
     }
 
-    override fun setSpeed(speed: Float) {
-        player.setPlaybackSpeed(speed)
-        st.speed = speed
+    override fun toggleZoom() {
+        st.zoomed = !st.zoomed
+        view.resizeMode = if (st.zoomed) AspectRatioFrameLayout.RESIZE_MODE_ZOOM else AspectRatioFrameLayout.RESIZE_MODE_FIT
         poke()
     }
 
@@ -358,14 +425,40 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
 
     // ---------- lifecycle ----------
 
-    override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        WindowCompat.setDecorFitsSystemWindows(window, false)
+    private fun hideSystemBars() {
         WindowInsetsControllerCompat(window, window.decorView).apply {
             hide(WindowInsetsCompat.Type.systemBars())
             systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         }
+    }
+
+    private fun videoAspectRatio(): Rational {
+        val sz = player.videoSize
+        if (sz.width <= 0 || sz.height <= 0) return Rational(16, 9)
+        val w = (sz.width * sz.pixelWidthHeightRatio).toInt().coerceAtLeast(1)
+        val h = sz.height
+        val r = w.toDouble() / h.toDouble()
+        // Android PiP requires ratio between 1:2.39 and 2.39:1
+        return when {
+            r > 2.35 -> Rational(235, 100)
+            r < 0.43 -> Rational(43, 100)
+            else -> Rational(w, h)
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        hideSystemBars()
+
+        ContextCompat.registerReceiver(
+            this,
+            noisyReceiver,
+            IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY),
+            ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
+        noisyRegistered = true
 
         Api.init(this)
         Offline.init(this)
@@ -414,7 +507,9 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         }
         player.setMediaItems(items, index, pos)
         player.prepare()
-        player.playWhenReady = true
+        if (requestAudioFocus()) {
+            player.playWhenReady = true
+        }
     }
 
     // ---------- per-show audio/subtitle language memory ----------
@@ -663,6 +758,35 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         setContentView(root)
     }
 
+    override fun onResume() {
+        super.onResume()
+        if (!st.inPip) hideSystemBars()
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        if (!released && ::player.isInitialized && player.isPlaying && st.error == null) {
+            runCatching {
+                enterPictureInPictureMode(
+                    PictureInPictureParams.Builder()
+                        .setAspectRatio(videoAspectRatio())
+                        .build(),
+                )
+            }
+        }
+    }
+
+    override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        st.inPip = isInPictureInPictureMode
+        if (isInPictureInPictureMode) {
+            st.mode = Mode.Hidden
+            st.sheet = null
+        } else {
+            hideSystemBars()
+        }
+    }
+
     override fun onPause() {
         super.onPause()
         report(false)
@@ -671,8 +795,15 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
     override fun onStop() {
         super.onStop()
         report(false)
-        release()
-        finish()
+        if (isFinishing) {
+            release()
+        } else if (!released && ::player.isInitialized) {
+            if (player.playWhenReady) {
+                resumeOnFocus = false
+                player.pause()
+            }
+            if (!st.inPip) showFull()
+        }
     }
 
     override fun onDestroy() {
@@ -681,6 +812,11 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
     }
 
     private fun release() {
+        if (noisyRegistered) {
+            noisyRegistered = false
+            runCatching { unregisterReceiver(noisyReceiver) }
+        }
+        abandonAudioFocus()
         if (released || !::player.isInitialized) return
         released = true
         dropWarmedNext()

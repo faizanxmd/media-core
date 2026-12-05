@@ -31,6 +31,12 @@
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="mediacore" android:host="connect" />
             </intent-filter>
+            <!-- a web link or magnet shared from another app (Chrome, Telegram): opens Downloads' Add sheet with it -->
+            <intent-filter android:label="Download with Media Core">
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
         </activity>
 
         <activity
@@ -39,7 +45,7 @@
             android:theme="@style/Theme.Player"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|navigation|uiMode"
             android:screenOrientation="sensorLandscape"
-            android:supportsPictureInPicture="false" />
+            android:supportsPictureInPicture="true" />
 
         <provider
             android:name="androidx.core.content.FileProvider"

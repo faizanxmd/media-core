@@ -71,7 +71,7 @@ fun PairScreen(onPaired: () -> Unit) {
             Spacer(Modifier.height(12.dp))
             val c = code
             Text(
-                if (c != null) "On the server's website, go to Settings, Devices and enter this code."
+                if (c != null) "On the server's website, open the Devices tab and approve this code."
                 else "Getting a code from ${Api.name}…",
                 style = Type.Body, color = Muted, textAlign = TextAlign.Center,
             )

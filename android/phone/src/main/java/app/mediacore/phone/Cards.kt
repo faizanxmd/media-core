@@ -9,7 +9,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -17,88 +16,135 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.em
+import androidx.compose.ui.unit.sp
 import app.mediacore.core.Info
 import app.mediacore.core.Item
 import app.mediacore.core.hm
 import coil3.compose.AsyncImage
 
-/** The picture at the top of Home and every title page: 4:3 across the screen, under the status bar. */
-@Composable
-fun heroHeight(): Dp = LocalConfiguration.current.screenWidthDp.dp * 3 / 4
+/** The picture melts into the page: clear at the top, the ground colour at the bottom, in soft steps. */
+val HeroMelt = Brush.verticalGradient(
+    0f to Base.copy(alpha = 0.5f), 0.18f to Base.copy(alpha = 0f), 0.34f to Base.copy(alpha = 0f),
+    0.48f to Base.copy(alpha = 0.22f), 0.62f to Base.copy(alpha = 0.6f), 0.76f to Base.copy(alpha = 0.86f),
+    0.9f to Base.copy(alpha = 0.97f), 1f to Base,
+)
 
-/** How far the words climb up into the hero, over its fade. */
-val HeroOverlap = 72.dp
-
-@Composable
-fun Hero(url: String?, modifier: Modifier = Modifier) {
-    Box(modifier.fillMaxWidth().height(heroHeight())) {
-        AsyncImage(url, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
-        Box(Modifier.fillMaxSize().background(Brush.verticalGradient(0.45f to Base.copy(alpha = 0f), 1f to Base)))
-    }
+/** A full-span grid item that ignores the grid's side padding, so it runs edge to edge. */
+fun Modifier.bleed(side: Dp): Modifier = layout { m, c ->
+    val extra = (side * 2).roundToPx()
+    val w = c.maxWidth + extra
+    val p = m.measure(c.copy(minWidth = w, maxWidth = w))
+    layout(c.maxWidth, p.height) { p.place(-extra / 2, 0) }
 }
 
-/** Title art if there is some, else the name. */
+/** Big tracked capitals, the way a title card sets them: "DUNE" over a smaller "PART TWO" after a colon. */
 @Composable
-fun TitleMark(logo: String?, name: String) {
-    if (logo != null) {
-        AsyncImage(
-            logo, name, Modifier.fillMaxWidth(0.55f).height(HeroOverlap),
-            contentScale = ContentScale.Fit, alignment = Alignment.BottomStart,
+fun BigTitle(name: String, modifier: Modifier = Modifier, center: Boolean = false, light: Boolean = true) {
+    val main = name.substringBefore(": ").uppercase()
+    val second = name.substringAfter(": ", "").uppercase()
+    val size = when {
+        main.length <= 8 -> if (light) 46 else 40
+        main.length <= 14 -> if (light) 34 else 32
+        else -> 26
+    }
+    val align = if (center) TextAlign.Center else TextAlign.Start
+    Column(modifier) {
+        Text(
+            main,
+            style = TextStyle(
+                fontFamily = Inter, color = Color(0xFFFFF8F0), fontSize = size.sp, lineHeight = (size * 1.08).sp,
+                fontWeight = if (light) FontWeight.Light else FontWeight.Bold, letterSpacing = if (light) 0.22.em else 0.12.em,
+                textAlign = align,
+            ),
+            maxLines = 3, overflow = TextOverflow.Ellipsis, modifier = Modifier.fillMaxWidth(),
         )
-    } else {
-        Text(name, style = Type.Display, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        if (second.isNotEmpty()) Text(
+            second,
+            style = TextStyle(fontFamily = Inter, color = Ink.copy(alpha = 0.8f), fontSize = 13.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 0.45.em, textAlign = align),
+            maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
+        )
     }
 }
 
-/** Flat and white, flush on the picture's bottom edge. */
+/** A hairline of progress on a picture's bottom edge: faint track, white fill. */
 @Composable
 fun BoxScope.CardProgress(f: Float) {
     if (f <= 0f) return
-    Box(Modifier.align(Alignment.BottomStart).fillMaxWidth(f).height(3.dp).background(Ink))
+    Box(Modifier.align(Alignment.BottomStart).fillMaxWidth().height(2.dp).background(Color.White.copy(alpha = 0.22f))) {
+        Box(Modifier.fillMaxWidth(f).height(2.dp).background(Ink))
+    }
 }
 
-/** A poster carries its own name; words only when there's no picture. */
+/** A picture with no border: the art is the card. Its name only when there's no picture. */
+@Composable
+fun Art(url: String?, name: String, modifier: Modifier = Modifier, shape: Shape = CardShape, content: @Composable BoxScope.() -> Unit = {}) {
+    Box(modifier.clip(shape).background(Raised)) {
+        if (url != null) AsyncImage(url, name, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+        else Text(name, style = Type.Meta.copy(color = Muted), maxLines = 3, overflow = TextOverflow.Ellipsis, modifier = Modifier.align(Alignment.BottomStart).padding(8.dp))
+        content()
+    }
+}
+
+/** A poster carries its own name. */
 @Composable
 fun PosterCard(item: Item, modifier: Modifier = Modifier, onClick: () -> Unit) {
-    Box(modifier.aspectRatio(2f / 3f).clip(CardShape).background(Raised).tap(onClick = onClick)) {
-        val p = item.poster
-        if (p != null) AsyncImage(p, item.displayTitle, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
-        else Text(item.displayTitle, style = Type.Meta, modifier = Modifier.align(Alignment.BottomStart).padding(8.dp))
+    Art(item.poster, item.displayTitle, modifier.aspectRatio(2f / 3f).tap(onClick = onClick)) {
         if (!item.watched) CardProgress(item.progress)
     }
 }
 
-/** A 16:9 picture with the name under it, and what's left. */
+/** Continue Watching: a 16:9 picture, its progress on the edge, the name and where you are under it. */
 @Composable
 fun WideCard(item: Item, modifier: Modifier = Modifier, onClick: () -> Unit) {
-    Column(modifier.width(240.dp).tap(onClick = onClick)) {
-        Box(Modifier.fillMaxWidth().aspectRatio(16f / 9f).clip(CardShape).background(Raised)) {
-            AsyncImage(item.wide, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
-            CardProgress(item.progress)
-        }
-        Text(item.showTitle, style = Type.Label, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 8.dp))
-        val left = item.durMs - item.pos
-        val sub = listOfNotNull(
-            if (item.isEpisode) "S${item.season}, E${item.episode}" else null,
-            if (item.pos > 0 && left > 0) "${hm(left)} left" else null,
-        ).joinToString(" · ")
-        if (sub.isNotEmpty()) Text(sub, style = Type.Meta, color = Muted, maxLines = 1)
+    Column(modifier.width(256.dp).tap(onClick = onClick)) {
+        Art(item.wide, item.showTitle, Modifier.fillMaxWidth().aspectRatio(16f / 9f), ArtShape) { CardProgress(item.progress) }
+        Text(item.showTitle, style = Type.Card, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 11.dp))
+        Text(whereAt(item), style = Type.Sub.figures(), maxLines = 1, modifier = Modifier.padding(top = 3.dp))
     }
 }
 
-/** A row's title. */
+/** On This Phone: a small poster with its name. */
 @Composable
-fun RowTitle(text: String, modifier: Modifier = Modifier) {
-    Text(text, style = Type.Heading, modifier = modifier.padding(bottom = 12.dp))
+fun PhoneCard(item: Item, modifier: Modifier = Modifier, onClick: () -> Unit) {
+    Column(modifier.width(104.dp).tap(onClick = onClick)) {
+        Art(item.poster, item.showTitle, Modifier.fillMaxWidth().aspectRatio(2f / 3f))
+        Text(
+            if (item.isEpisode) "${item.showTitle} · ${item.code}" else item.displayTitle,
+            style = Type.Small, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 8.dp),
+        )
+    }
 }
 
-/** Clears the status bar on a page with no hero. */
-fun Modifier.pageTop(): Modifier = statusBarsPadding().padding(top = Side)
+/** "S2 · E4" for an episode, else the time left. */
+fun whereAt(item: Item): String {
+    val left = item.durMs - item.pos
+    return when {
+        item.isEpisode -> item.code
+        item.pos > 0 && left > 0 -> "${hm(left)} left"
+        else -> item.displayYear.takeIf { it > 0 }?.toString().orEmpty()
+    }
+}
+
+/** The time left when there's something to resume, else null. */
+fun timeLeft(item: Item?): String? =
+    if (item != null && item.pos > 0 && !item.watched && item.durMs > item.pos) "${hm(item.durMs - item.pos)} left" else null
+
+/** A row's title. */
+@Composable
+fun SectionTitle(text: String, modifier: Modifier = Modifier) {
+    Text(text, style = Type.Section, modifier = modifier.padding(start = Side, end = Side, top = 34.dp, bottom = 14.dp))
+}
 
 /** "4K · Dolby Vision · DTS-HD MA": only the formats that are a reason to pick it. */
 fun formats(i: Info?): List<String> {

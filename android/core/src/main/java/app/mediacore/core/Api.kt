@@ -237,6 +237,15 @@ object Api {
         prefs.edit().putString("base", "").putStringSet("known", addresses).remove("name").remove("core_port").apply()
     }
 
+    /** Forgets the server's addresses: the next request looks for a server on the home network again. */
+    fun findAgain() = forget(emptySet())
+
+    /** Drops this device's key: the app shows its pairing screen and pairs again, with this server or another. */
+    fun unpair() {
+        setToken("")
+        needsPair = true
+    }
+
     /** True while a search for the server is running (the offline screen waits for it before trying again). */
     val searching: Boolean get() = discoverLock.isLocked
 

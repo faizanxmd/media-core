@@ -3,6 +3,8 @@ package app.mediacore.phone
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathFillType
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.addPathNodes
 import androidx.compose.ui.unit.dp
@@ -16,7 +18,8 @@ object AppIcons {
     val Info: ImageVector by lazy { icon("Info", 24f, "M12 2a10 10 0 1 1 0 20 10 10 0 0 1 0-20Zm0 8.5a.75.75 0 0 0-.75.75v5a.75.75 0 0 0 1.5 0v-5a.75.75 0 0 0-.75-.75ZM12 9a1 1 0 1 0 0-2 1 1 0 0 0 0 2Z") }
     val Audio: ImageVector by lazy { icon("Audio", 24f, "M12 2C6.47715 2 2 6.47715 2 12C2 17.5228 6.47715 22 12 22C17.5228 22 22 17.5228 22 12C22 6.47715 17.5228 2 12 2ZM11 8.75V15.25C11 15.6642 10.6642 16 10.25 16C9.83579 16 9.5 15.6642 9.5 15.25V8.75C9.5 8.33579 9.83579 8 10.25 8C10.6642 8 11 8.33579 11 8.75ZM17 8.75V15.25C17 15.6642 16.6642 16 16.25 16C15.8358 16 15.5 15.6642 15.5 15.25V8.75C15.5 8.33579 15.8358 8 16.25 8C16.6642 8 17 8.33579 17 8.75ZM14 10.25V13.75C14 14.1642 13.6642 14.5 13.25 14.5C12.8358 14.5 12.5 14.1642 12.5 13.75V10.25C12.5 9.83579 12.8358 9.5 13.25 9.5C13.6642 9.5 14 9.83579 14 10.25ZM8 10.75V13.25C8 13.6642 7.66421 14 7.25 14C6.83579 14 6.5 13.6642 6.5 13.25V10.75C6.5 10.3358 6.83579 10 7.25 10C7.66421 10 8 10.3358 8 10.75Z") }
     val Subtitles: ImageVector by lazy { icon("Subtitles", 24f, "M2 7.25C2 5.45 3.46 4 5.25 4h13.5C20.55 4 22 5.46 22 7.25v9.5c0 1.8-1.46 3.25-3.25 3.25H5.25A3.25 3.25 0 0 1 2 16.75v-9.5Zm3 6c0 .41.34.75.75.75h7.5a.75.75 0 0 0 0-1.5h-7.5a.75.75 0 0 0-.75.75Zm10.75-.75a.75.75 0 0 0 0 1.5h2.5a.75.75 0 0 0 0-1.5h-2.5ZM5 16.25c0 .41.34.75.75.75h3.5a.75.75 0 0 0 0-1.5h-3.5a.75.75 0 0 0-.75.75Zm6.75-.75a.75.75 0 0 0 0 1.5h6.5a.75.75 0 0 0 0-1.5h-6.5Z") }
-    val Speed: ImageVector by lazy { icon("Speed", 24f, "M11 3.56V5a1 1 0 1 0 2 0V3.56A8.5 8.5 0 0 1 20.44 11H19a1 1 0 1 0 0 2h1.44a8.5 8.5 0 0 1-2.24 4.74.75.75 0 1 0 1.1 1.02A9.92 9.92 0 0 0 22 12a10 10 0 0 0-20 0 9.92 9.92 0 0 0 2.7 6.76.75.75 0 1 0 1.1-1.02A8.5 8.5 0 0 1 3.56 13H5a1 1 0 1 0 0-2H3.56c.19-1.6.82-3.06 1.76-4.26l.97.97a1 1 0 0 0 1.42-1.42l-.97-.97A8.46 8.46 0 0 1 11 3.56Zm5.76 3.07a.65.65 0 0 0-.8.02l-.23.18a396.1 396.1 0 0 0-4.21 3.6 37.86 37.86 0 0 0-1.1 1.05c-.66.8-.52 1.98.3 2.62.83.64 2.03.5 2.68-.3a37.18 37.18 0 0 0 .78-1.3 152.48 152.48 0 0 0 2.62-4.85l.13-.24a.61.61 0 0 0-.17-.78Z") }
+    val AspectFill: ImageVector by lazy { icon("AspectFill", 24f, "M4 9V5a1 1 0 0 1 1-1h4a1 1 0 1 1 0 2H6v3a1 1 0 1 1-2 0Zm16 0V5a1 1 0 0 0-1-1h-4a1 1 0 1 0 0 2h3v3a1 1 0 1 0 2 0ZM4 15v4a1 1 0 0 0 1 1h4a1 1 0 1 0 0-2H6v-3a1 1 0 1 0-2 0Zm16 0v4a1 1 0 0 1-1 1h-4a1 1 0 1 1 0-2h3v-3a1 1 0 1 1 2 0Z") }
+    val AspectFit: ImageVector by lazy { icon("AspectFit", 24f, "M9 4a1 1 0 0 1 1 1v4a1 1 0 0 1-1 1H5a1 1 0 1 1 0-2h3V5a1 1 0 0 1 1-1Zm6 0a1 1 0 0 0-1 1v4a1 1 0 0 0 1 1h4a1 1 0 1 0 0-2h-3V5a1 1 0 0 0-1-1ZM9 20a1 1 0 0 0 1-1v-4a1 1 0 0 0-1-1H5a1 1 0 1 0 0 2h3v3a1 1 0 0 0 1 1Zm6 0a1 1 0 0 1-1-1v-4a1 1 0 0 1 1-1h4a1 1 0 1 1 0 2h-3v3a1 1 0 0 1-1 1Z") }
     val Episodes: ImageVector by lazy { icon("Episodes", 24f, "M5.25 3A3.25 3.25 0 0 0 2 6.25v9c0 1.8 1.46 3.25 3.25 3.25h10.5c1.8 0 3.25-1.46 3.25-3.25v-9C19 4.45 17.54 3 15.75 3H5.25ZM8 13.25v-5.5c0-.6.66-.95 1.15-.63l4.62 2.96c.31.2.31.64 0 .84l-4.62 2.96A.75.75 0 0 1 8 13.25ZM7.75 21c-1.15 0-2.16-.6-2.74-1.5h11.24A3.75 3.75 0 0 0 20 15.75V6.01c.9.58 1.5 1.59 1.5 2.74v7c0 2.9-2.35 5.25-5.25 5.25h-8.5Z") }
     val SkipNext: ImageVector by lazy { icon("SkipNext", 24f, "M3 4.75c0-1.4 1.58-2.24 2.74-1.44l10.5 7.2c1 .68 1.01 2.17 0 2.87l-10.5 7.3A1.75 1.75 0 0 1 3 19.25V4.75Zm18-1a.75.75 0 0 0-1.5 0v16.5a.75.75 0 0 0 1.5 0V3.75Z") }
     val SkipAhead: ImageVector by lazy { icon("SkipAhead", 24f, "M13.97 4.36A1.5 1.5 0 0 0 11.5 5.5v4L5.47 4.35A1.5 1.5 0 0 0 3 5.51V18.5c0 .88.7 1.48 1.46 1.5h.09c.32 0 .64-.12.92-.36l6.03-5.13v3.99a1.5 1.5 0 0 0 2.47 1.14l7.41-6.3c.82-.7.82-1.97 0-2.67l-7.4-6.3Z") }
@@ -32,6 +35,55 @@ object AppIcons {
     val Downloaded: ImageVector by lazy { icon("Downloaded", 24f, "M12 2C17.5228 2 22 6.47715 22 12C22 17.5228 17.5228 22 12 22C6.47715 22 2 17.5228 2 12C2 6.47715 6.47715 2 12 2ZM15.2197 8.96967L10.75 13.4393L8.78033 11.4697C8.48744 11.1768 8.01256 11.1768 7.71967 11.4697C7.42678 11.7626 7.42678 12.2374 7.71967 12.5303L10.2197 15.0303C10.5126 15.3232 10.9874 15.3232 11.2803 15.0303L16.2803 10.0303C16.5732 9.73744 16.5732 9.26256 16.2803 8.96967C15.9874 8.67678 15.5126 8.67678 15.2197 8.96967Z") }
     val Skip10Back: ImageVector by lazy { icon("Skip10Back", 24f, "M3 2.25C2.44772 2.25 2 2.69772 2 3.25V9C2 9.55228 2.44772 10 3 10H8.25C8.80228 10 9.25 9.55228 9.25 9C9.25 8.44772 8.80228 8 8.25 8H4.86322C5.84764 6.82148 7.07149 5.88667 8.54543 5.43056C10.5599 4.80719 12.6883 4.86076 14.6512 5.5909C16.6322 6.3278 18.4615 7.82215 19.373 9.48443C19.6385 9.96869 20.2463 10.146 20.7306 9.88048C21.2149 9.61495 21.3922 9.00712 21.1267 8.52286C19.9517 6.38003 17.7122 4.59567 15.3485 3.71639C12.9665 2.83033 10.3848 2.76779 7.9542 3.51995C6.37802 4.00769 5.0679 4.8994 4 5.97875V3.25C4 2.69772 3.55228 2.25 3 2.25ZM9.75015 12C9.75015 11.5806 9.48843 11.2057 9.0947 11.0612C8.70097 10.9167 8.2589 11.0333 7.98758 11.3531C7.91356 11.4403 7.84033 11.5288 7.76611 11.6185C7.25079 12.2412 6.68817 12.921 5.48566 13.6425C5.01208 13.9266 4.85851 14.5409 5.14266 15.0145C5.42681 15.4881 6.04107 15.6416 6.51465 15.3575C6.9978 15.0676 7.40387 14.7762 7.75015 14.4929V19.9998C7.75015 20.5521 8.19795 20.9998 8.75028 20.9998C9.30252 20.9997 9.75015 20.552 9.75015 19.9998V12ZM16.25 11C14.8639 11 13.8505 11.6354 13.2417 12.6611C12.678 13.6107 12.5 14.8223 12.5 16C12.5 17.1777 12.678 18.3893 13.2417 19.3389C13.8505 20.3646 14.8639 21 16.25 21C17.6361 21 18.6495 20.3646 19.2583 19.3389C19.822 18.3893 20 17.1777 20 16C20 14.8223 19.822 13.6107 19.2583 12.6611C18.6495 11.6354 17.6361 11 16.25 11ZM14.5 16C14.5 14.9686 14.6658 14.1802 14.9615 13.682C15.212 13.26 15.5736 13 16.25 13C16.9264 13 17.288 13.26 17.5385 13.682C17.8342 14.1802 18 14.9686 18 16C18 17.0314 17.8342 17.8198 17.5385 18.318C17.288 18.74 16.9264 19 16.25 19C15.5736 19 15.212 18.74 14.9615 18.318C14.6658 17.8198 14.5 17.0314 14.5 16Z") }
     val Skip10Forward: ImageVector by lazy { icon("Skip10Forward", 24f, "M21 2.25C21.5523 2.25 22 2.69772 22 3.25001V9.00005C22 9.55234 21.5523 10.0001 21 10.0001H15.75C15.1977 10.0001 14.75 9.55234 14.75 9.00005C14.75 8.44777 15.1977 8.00005 15.75 8.00005H19.1369C18.1525 6.82145 16.9286 5.88657 15.4546 5.43043C13.4401 4.80706 11.3117 4.86063 9.34883 5.59077C7.3678 6.32768 5.53848 7.82204 4.62703 9.48433C4.3615 9.9686 3.75367 10.1459 3.2694 9.88039C2.78514 9.61486 2.60782 9.00703 2.87335 8.52276C4.04829 6.37991 6.28776 4.59554 8.65155 3.71625C11.0335 2.83019 13.6152 2.76764 16.0458 3.51981C17.622 4.00755 18.9321 4.89926 20 5.97863V3.25001C20 2.69772 20.4477 2.25 21 2.25ZM9.0947 11.0611C9.48843 11.2056 9.75015 11.5805 9.75015 11.9999V19.9998C9.75015 20.552 9.30252 20.9997 8.75028 20.9998C8.19795 20.9998 7.75015 20.5521 7.75015 19.9998V14.4929C7.40387 14.7762 6.9978 15.0675 6.51465 15.3574C6.04107 15.6416 5.42681 15.488 5.14266 15.0144C4.85851 14.5409 5.01208 13.9266 5.48566 13.6424C6.68817 12.9209 7.25079 12.2411 7.76611 11.6184C7.84033 11.5288 7.91356 11.4403 7.98758 11.353C8.2589 11.0332 8.70097 10.9166 9.0947 11.0611ZM13.2417 12.6611C13.8505 11.6354 14.8639 10.9999 16.25 10.9999C17.6361 10.9999 18.6495 11.6354 19.2583 12.6611C19.822 13.6106 20 14.8222 20 16C20 17.1777 19.822 18.3893 19.2583 19.3389C18.6495 20.3645 17.6361 21 16.25 21C14.8639 21 13.8505 20.3645 13.2417 19.3389C12.678 18.3893 12.5 17.1777 12.5 16C12.5 14.8222 12.678 13.6106 13.2417 12.6611ZM14.9615 13.682C14.6658 14.1801 14.5 14.9686 14.5 16C14.5 17.0314 14.6658 17.8198 14.9615 18.318C15.212 18.74 15.5736 19 16.25 19C16.9264 19 17.288 18.74 17.5385 18.318C17.8342 17.8198 18 17.0314 18 16C18 14.9686 17.8342 14.1801 17.5385 13.682C17.288 13.2599 16.9264 12.9999 16.25 12.9999C15.5736 12.9999 15.212 13.2599 14.9615 13.682Z") }
+
+    // ---------- the v4 line set (notes/phone-mockups.html): 24-unit strokes, filled twins for the active tab ----------
+    private const val HOME = "M4 10.4 12 4l8 6.4V19a1 1 0 0 1-1 1h-4.25v-5.5h-5.5V20H5a1 1 0 0 1-1-1z"
+    val NavHome: ImageVector by lazy { line("NavHome", L(HOME)) }
+    val NavHomeOn: ImageVector by lazy { line("NavHomeOn", L(HOME, fill = true)) }
+    val NavDownloads: ImageVector by lazy { line("NavDownloads", L("M12 4v11m0 0-4.5-4.5M12 15l4.5-4.5M5 19.5h14")) }
+    val NavDownloadsOn: ImageVector by lazy {
+        line("NavDownloadsOn", L("M12 4v8.5", w = 2.4f), L("M7 10.6h10L12 16z", fill = true, w = 1.4f), L("M5.9 18.3h12.2a1.3 1.3 0 0 1 0 2.6H5.9a1.3 1.3 0 0 1 0-2.6z", fill = true, w = 0f))
+    }
+    val NavManage: ImageVector by lazy { line("NavManage", L("M4.5 7h9.5M18.5 7h1M4.5 17h1.5M10.5 17h9"), L(circle(16.2f, 7f, 2.2f)), L(circle(8.2f, 17f, 2.2f))) }
+    val NavManageOn: ImageVector by lazy {
+        line("NavManageOn", L("M4.5 7h9M19 7h.5M4.5 17h1M11 17h8.5", w = 2.2f), L(circle(16.2f, 7f, 2.7f), fill = true), L(circle(8.2f, 17f, 2.7f), fill = true))
+    }
+    val PlayFill: ImageVector by lazy { line("PlayFill", L("M7.5 5.2v13.6a.6.6 0 0 0 .9.5l11-6.8a.6.6 0 0 0 0-1L8.4 4.7a.6.6 0 0 0-.9.5z", fill = true, w = 0f)) }
+    val PauseLine: ImageVector by lazy { line("PauseLine", L("M8.5 5.5v13M15.5 5.5v13")) }
+    val X: ImageVector by lazy { line("X", L("M6.5 6.5l11 11M17.5 6.5l-11 11")) }
+    val Plus: ImageVector by lazy { line("Plus", L("M12 5v14M5 12h14", w = 2.2f)) }
+    val CheckLine: ImageVector by lazy { line("CheckLine", L("m5 12.5 4.5 4.5L19 7.5", w = 2.1f)) }
+    val ReplayLine: ImageVector by lazy { line("ReplayLine", L("M4.5 12a7.5 7.5 0 1 0 2.2-5.3M4.5 4.5v4h4")) }
+    val Watched: ImageVector by lazy { line("Watched", L(circle(12f, 12f, 8.2f)), L("m8.3 12.2 2.5 2.5 4.9-5")) }
+    val InfoLine: ImageVector by lazy { line("InfoLine", L(circle(12f, 12f, 8.2f)), L("M12 11v5.2M12 7.9v.1")) }
+    val More: ImageVector by lazy { line("More", L(circle(12f, 5.5f, 1.7f), fill = true, w = 0f), L(circle(12f, 12f, 1.7f), fill = true, w = 0f), L(circle(12f, 18.5f, 1.7f), fill = true, w = 0f)) }
+    val BackLine: ImageVector by lazy { line("BackLine", L("M19 12H5.5m5.5-6.5L4.5 12l6.5 6.5")) }
+    val SearchLine: ImageVector by lazy { line("SearchLine", L(circle(11f, 11f, 6.3f)), L("m15.8 15.8 4 4")) }
+    val Chevron: ImageVector by lazy { line("Chevron", L("m9.5 6 6 6-6 6")) }
+    val DownloadLine: ImageVector by lazy { line("DownloadLine", L("M12 4v11m0 0-4.5-4.5M12 15l4.5-4.5M5 19.5h14")) }
+    val Magnet: ImageVector by lazy { line("Magnet", L("M6 4v8a6 6 0 0 0 12 0V4h-4v8a2 2 0 0 1-4 0V4zM6 8h4M14 8h4")) }
+    val Link: ImageVector by lazy { line("Link", L("M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1")) }
+    val Tv2: ImageVector by lazy { line("Tv2", L("M4.8 5h14.4A1.8 1.8 0 0 1 21 6.8v8.4a1.8 1.8 0 0 1-1.8 1.8H4.8A1.8 1.8 0 0 1 3 15.2V6.8A1.8 1.8 0 0 1 4.8 5zM8.5 20.3h7")) }
+    val Phone2: ImageVector by lazy { line("Phone2", L("M9.2 3h5.6A2.2 2.2 0 0 1 17 5.2v13.6a2.2 2.2 0 0 1-2.2 2.2H9.2A2.2 2.2 0 0 1 7 18.8V5.2A2.2 2.2 0 0 1 9.2 3zM11 17.8h2")) }
+
+    /** One part of a line icon: stroked (width [w]) and/or filled. */
+    private class L(val d: String, val fill: Boolean = false, val w: Float = 1.7f)
+
+    private fun circle(cx: Float, cy: Float, r: Float) = "M${cx - r} ${cy}a$r $r 0 1 0 ${2 * r} 0a$r $r 0 1 0 ${-2 * r} 0z"
+
+    private fun line(name: String, vararg parts: L): ImageVector =
+        ImageVector.Builder(name, 24.dp, 24.dp, 24f, 24f).apply {
+            parts.forEach { p ->
+                addPath(
+                    addPathNodes(p.d),
+                    fill = if (p.fill) SolidColor(Color.Black) else null,
+                    stroke = if (p.w > 0f) SolidColor(Color.Black) else null,
+                    strokeLineWidth = p.w,
+                    strokeLineCap = StrokeCap.Round,
+                    strokeLineJoin = StrokeJoin.Round,
+                )
+            }
+        }.build()
 
     /** A path starting with "!" fills even-odd. */
     private fun icon(name: String, box: Float, vararg paths: String): ImageVector =

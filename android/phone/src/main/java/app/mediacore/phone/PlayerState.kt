@@ -13,7 +13,7 @@ import app.mediacore.core.ThumbStore
  * Full: title, bar and controls (paused, or asked for with a tap).
  */
 enum class Mode { Hidden, Scrub, Full }
-enum class Sheet { Speed, Audio, Subtitles, Episodes }
+enum class Sheet { Audio, Subtitles, Episodes }
 
 /** Everything the player overlay shows; the activity writes it, Compose reads it. */
 class PlayerState {
@@ -27,7 +27,8 @@ class PlayerState {
     var dur by mutableLongStateOf(0L)
     var scrub by mutableStateOf<Long?>(null) // where you'll land while still skipping or scrubbing
     var skipped by mutableIntStateOf(0) // seconds the last few double taps add up to; shows the small mark
-    var speed by mutableStateOf(1f)
+    var zoomed by mutableStateOf(false)
+    var inPip by mutableStateOf(false)
     var title by mutableStateOf("")
     var sub by mutableStateOf("") // year, or "S1, E2 · Its title"
     var cover by mutableStateOf<String?>(null)
@@ -55,10 +56,8 @@ interface PlayerActions {
     fun takeOffer()
     fun openSheet(s: Sheet)
     fun closeSheet()
-    fun setSpeed(speed: Float)
+    fun toggleZoom()
     fun tapped()
     fun retry()
     fun close()
 }
-
-fun speedLabel(s: Float) = (if (s == s.toInt().toFloat()) "${s.toInt()}" else "$s") + "×"
