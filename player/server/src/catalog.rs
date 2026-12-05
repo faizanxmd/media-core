@@ -750,7 +750,12 @@ fn chapter_intro(chs: &[Value]) -> Option<(f64, f64)> {
     chs.iter().find_map(|c| {
         let t = c.s("title").to_lowercase();
         let (a, b) = (c.n("start"), c.n("end"));
-        ((t.contains("intro") || t.contains("opening") || t == "op")
+        ((t.contains("intro")
+            || t.contains("opening")
+            || t.contains("title sequence")
+            || t.contains("main title")
+            || t == "op"
+            || t == "theme")
             && b - a >= 5.0
             && b - a <= 240.0)
             .then_some((a, b))
@@ -766,7 +771,12 @@ fn chapter_credits(chs: &[Value]) -> Option<(f64, f64)> {
         if t.contains("opening") || (runtime > 0.0 && start < runtime * 0.25) {
             return None;
         }
-        (t.contains("credits") || t == "ed" || t.contains("ending")).then_some((start, c.n("end")))
+        (t.contains("credits")
+            || t == "ed"
+            || t.contains("ending")
+            || t.contains("outro")
+            || t.contains("end titles"))
+        .then_some((start, c.n("end")))
     })
 }
 

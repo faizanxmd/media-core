@@ -138,6 +138,21 @@ fn main() {
                 bg.app().poll_ingest();
             });
     }
+    if core.app().state.is_some() {
+        let bg = core.clone();
+        let _ = std::thread::Builder::new()
+            .name("core-engine-thumbs".into())
+            .spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(15));
+                loop {
+                    let n = bg.app().generate_thumbs();
+                    if n > 0 {
+                        eprintln!("core-engine: generated scrub thumbs for {n} item(s)");
+                    }
+                    std::thread::sleep(std::time::Duration::from_secs(600));
+                }
+            });
+    }
     eprintln!(
         "core-engine: core:// on {}, {} items in the library",
         core.addr(),

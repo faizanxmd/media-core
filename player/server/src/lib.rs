@@ -49,7 +49,9 @@ pub mod media;
 pub mod mediainfo;
 pub mod names;
 pub mod pair;
+pub mod profiles;
 pub mod system;
+pub mod thumbs;
 pub mod tmdb;
 pub mod watch;
 
@@ -526,7 +528,7 @@ fn saver(shared: Weak<Shared>) {
                 s.app.watch.flush();
                 return;
             }
-            s.app.watch.flush_if_due();
+            s.app.profiles.flush_if_due();
         });
 }
 

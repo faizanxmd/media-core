@@ -11,6 +11,7 @@ use crate::http::{serve_file, Request, Response};
 use crate::json::{self, Value};
 use crate::names::norm_title;
 use crate::pair::PollResult;
+use crate::thumbs::Thumbs;
 use crate::watch::Watch;
 use crate::Handle;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
@@ -28,6 +29,7 @@ pub const ROUTES: &[(&str, &str)] = &[
     ("GET", "/api/setup/state"),
     ("POST", "/api/setup/claim"),
     ("GET", "/api/v1/me"),
+    ("GET", "/api/v1/profiles"),
     ("GET", "/api/v1/home"),
     ("GET", "/api/v1/movies"),
     ("GET", "/api/v1/shows"),
@@ -36,8 +38,12 @@ pub const ROUTES: &[(&str, &str)] = &[
     ("POST", "/api/v1/progress"),
     ("POST", "/api/v1/watched"),
     ("GET", "/api/v1/sub/{id}/{n}"),
+    ("GET", "/api/v1/thumbs/{id}"),
     ("GET", "/api/v1/stream/{id}"),
     ("GET", "/api/v1/img/{size}/{file}"),
+    ("POST", "/api/profiles"),
+    ("POST", "/api/profiles/{id}/rename"),
+    ("POST", "/api/profiles/{id}/delete"),
     ("GET", "/api/devices"),
     ("GET", "/api/pair/{code}"),
     ("POST", "/api/pair/approve"),
@@ -499,33 +505,86 @@ pub fn handle(core: &Handle, local: SocketAddr, req: &Request) -> Response {
             ]);
             json(200, &map(vec![("tools", tools)]))
         }
+        ["api", "profiles"] => {
+            only!("POST");
+            if !who.as_ref().is_some_and(Who::is_admin) {
+                return err(403, "admin");
+            }
+            let b = match read_json_body(req) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            match app.profiles.create(b.s("name")) {
+                Ok(p) => json(200, &p.to_json()),
+                Err(e) => err(400, &e),
+            }
+        }
+        ["api", "profiles", id, "rename"] => {
+            only!("POST");
+            if !who.as_ref().is_some_and(Who::is_admin) {
+                return err(403, "admin");
+            }
+            let b = match read_json_body(req) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            match app.profiles.rename(id, b.s("name")) {
+                Ok(p) => json(200, &p.to_json()),
+                Err(e) => err(400, &e),
+            }
+        }
+        ["api", "profiles", id, "delete"] => {
+            only!("POST");
+            if !who.as_ref().is_some_and(Who::is_admin) {
+                return err(403, "admin");
+            }
+            match app.profiles.delete(id) {
+                Ok(()) => json(200, &map(vec![("ok", true.into())])),
+                Err(e) => err(400, &e),
+            }
+        }
         ["api", "v1", "me"] => {
             only!("GET");
             json(200, &who.unwrap_or(Who::Local).to_json())
         }
+        ["api", "v1", "profiles"] => {
+            only!("GET");
+            let list: Vec<Value> = app.profiles.list().iter().map(|p| p.to_json()).collect();
+            json(200, &map(vec![("profiles", Value::Arr(list))]))
+        }
         ["api", "v1", "home"] => {
             only!("GET");
-            home(&app.catalog(), &app.watch)
+            let w = watch_for(app, req);
+            home(&app.catalog(), &w, &app.thumbs)
         }
         ["api", "v1", "movies"] => {
             only!("GET");
             let c = app.catalog();
-            json(200, &map(vec![("items", list(&c, &app.watch, &c.movies))]))
+            let w = watch_for(app, req);
+            json(
+                200,
+                &map(vec![("items", list(&c, &w, &app.thumbs, &c.movies))]),
+            )
         }
         ["api", "v1", "shows"] => {
             only!("GET");
             let c = app.catalog();
-            json(200, &map(vec![("items", list(&c, &app.watch, &c.shows))]))
+            let w = watch_for(app, req);
+            json(
+                200,
+                &map(vec![("items", list(&c, &w, &app.thumbs, &c.shows))]),
+            )
         }
         ["api", "v1", "search"] => {
             only!("GET");
             let c = app.catalog();
+            let w = watch_for(app, req);
             let hits = search(&c, req.query("q").unwrap_or(""));
-            json(200, &map(vec![("items", list(&c, &app.watch, &hits))]))
+            json(200, &map(vec![("items", list(&c, &w, &app.thumbs, &hits))]))
         }
         ["api", "v1", "item", id] => {
             only!("GET");
-            item(core, id)
+            item(core, req, id)
         }
         ["api", "v1", "progress"] => {
             only!("POST");
@@ -534,6 +593,19 @@ pub fn handle(core: &Handle, local: SocketAddr, req: &Request) -> Response {
         ["api", "v1", "watched"] => {
             only!("POST");
             watched(core, req)
+        }
+        ["api", "v1", "thumbs", id] => {
+            only!("GET");
+            match app.thumbs.file_of(id) {
+                Some(p) => {
+                    let mut r = serve_file(req, &p, "application/octet-stream");
+                    if r.status < 300 {
+                        r = r.header("Cache-Control", "public, max-age=31536000, immutable");
+                    }
+                    r
+                }
+                None => not_found(),
+            }
         }
         ["api", "v1", "sub", id, n] => {
             only!("GET");
@@ -635,7 +707,14 @@ struct Shape {
 }
 
 /// An item as JSON, with its watch state (`decorate` in Go), fields in Go's order.
-fn item_json(c: &Catalog, w: &Watch, i: usize, shape: Shape) -> Value {
+fn watch_for(app: &crate::app::App, req: &Request) -> std::sync::Arc<Watch> {
+    let id = req
+        .header("x-media-core-profile")
+        .or_else(|| req.query("profile"));
+    app.watch_for(id)
+}
+
+fn item_json(c: &Catalog, w: &Watch, thumbs: &Thumbs, i: usize, shape: Shape) -> Value {
     let it = c.item(i);
     let mut meta = it.meta.clone();
     let mut show = it.show.clone();
@@ -718,6 +797,12 @@ fn item_json(c: &Catalog, w: &Watch, i: usize, shape: Shape) -> Value {
     if let Some(s) = it.credits {
         v.push("credits", span(s));
     }
+    if it.playable() {
+        let n = thumbs.count(&it.id);
+        if n > 0 {
+            v.push("thumbs", n as i64);
+        }
+    }
     if it.count != 0 {
         v.push("count", it.count);
     }
@@ -744,7 +829,7 @@ fn item_json(c: &Catalog, w: &Watch, i: usize, shape: Shape) -> Value {
             let s: Vec<Value> = it
                 .seasons
                 .iter()
-                .map(|&s| item_json(c, w, s, deep))
+                .map(|&s| item_json(c, w, thumbs, s, deep))
                 .collect();
             v.push("seasons", s);
         }
@@ -752,7 +837,7 @@ fn item_json(c: &Catalog, w: &Watch, i: usize, shape: Shape) -> Value {
             let e: Vec<Value> = it
                 .eps
                 .iter()
-                .map(|&e| item_json(c, w, e, Shape::default()))
+                .map(|&e| item_json(c, w, thumbs, e, Shape::default()))
                 .collect();
             v.push("episodes", e);
         }
@@ -761,16 +846,20 @@ fn item_json(c: &Catalog, w: &Watch, i: usize, shape: Shape) -> Value {
 }
 
 /// Poster rows and grids: no chapters, no cast.
-fn list(c: &Catalog, w: &Watch, xs: &[usize]) -> Value {
+fn list(c: &Catalog, w: &Watch, thumbs: &Thumbs, xs: &[usize]) -> Value {
     let shape = Shape {
         slim: true,
         no_chapters: true,
         ..Shape::default()
     };
-    Value::Arr(xs.iter().map(|&i| item_json(c, w, i, shape)).collect())
+    Value::Arr(
+        xs.iter()
+            .map(|&i| item_json(c, w, thumbs, i, shape))
+            .collect(),
+    )
 }
 
-fn home(c: &Catalog, w: &Watch) -> Response {
+fn home(c: &Catalog, w: &Watch, thumbs: &Thumbs) -> Response {
     let cont: Vec<Value> = w
         .continue_row(c)
         .into_iter()
@@ -779,7 +868,7 @@ fn home(c: &Catalog, w: &Watch) -> Response {
                 with_show: true,
                 ..Shape::default()
             };
-            item_json(c, w, i, shape)
+            item_json(c, w, thumbs, i, shape)
         })
         .collect();
     // Recently added: films by file date, shows by their newest episode.
@@ -790,14 +879,17 @@ fn home(c: &Catalog, w: &Watch) -> Response {
         slim: true,
         ..Shape::default()
     };
-    let recent: Vec<Value> = recent.iter().map(|&i| item_json(c, w, i, slim)).collect();
+    let recent: Vec<Value> = recent
+        .iter()
+        .map(|&i| item_json(c, w, thumbs, i, slim))
+        .collect();
     json(
         200,
         &map(vec![
             ("continue", cont.into()),
             ("recent", recent.into()),
-            ("movies", list(c, w, &c.movies)),
-            ("shows", list(c, w, &c.shows)),
+            ("movies", list(c, w, thumbs, &c.movies)),
+            ("shows", list(c, w, thumbs, &c.shows)),
             // Nothing downloads here; Go writes its empty list as null.
             ("downloading", Value::Null),
         ]),
@@ -830,10 +922,10 @@ fn search(c: &Catalog, q: &str) -> Vec<usize> {
         .collect()
 }
 
-fn item(core: &Handle, id: &str) -> Response {
+fn item(core: &Handle, req: &Request, id: &str) -> Response {
     let app = core.app();
     let c = app.catalog();
-    let w = &app.watch;
+    let w = watch_for(app, req);
     let Some(i) = c.index(id) else {
         return err(404, "not in the library (rescanned?)");
     };
@@ -847,12 +939,12 @@ fn item(core: &Handle, id: &str) -> Response {
         with_show: true,
         ..Shape::default()
     };
-    let mut out = vec![("item", item_json(&c, w, i, full))];
+    let mut out = vec![("item", item_json(&c, &w, &app.thumbs, i, full))];
     // What Play would start: parse its film now, so it's in memory when Play is pressed.
     let mut play = it.playable().then_some(i);
     if it.kind == Kind::Episode {
         if let Some(n) = c.next_episode(i) {
-            out.push(("next", item_json(&c, w, n, small)));
+            out.push(("next", item_json(&c, &w, &app.thumbs, n, small)));
         }
     }
     if matches!(it.kind, Kind::Show | Kind::Season) {
@@ -868,7 +960,7 @@ fn item(core: &Handle, id: &str) -> Response {
             })
             .or_else(|| eps.first().copied());
         if let Some(p) = pick {
-            out.push(("up_next", item_json(&c, w, p, small)));
+            out.push(("up_next", item_json(&c, &w, &app.thumbs, p, small)));
             play = Some(p);
         }
     }
@@ -905,9 +997,8 @@ fn progress(core: &Handle, req: &Request) -> Response {
         return err(404, "unknown item");
     }
     let ended = b.get("ended").and_then(Value::bool).unwrap_or(false);
-    let s = app
-        .watch
-        .progress(id, b.n("pos") as i64, b.n("dur") as i64, ended, b.n("at"));
+    let w = watch_for(app, req);
+    let s = w.progress(id, b.n("pos") as i64, b.n("dur") as i64, ended, b.n("at"));
     json(200, &s.to_json())
 }
 
@@ -927,7 +1018,8 @@ fn watched(core: &Handle, req: &Request) -> Response {
         .map(|&e| c.item(e).id.as_str())
         .collect();
     let on = b.get("watched").and_then(Value::bool).unwrap_or(false);
-    app.watch.set_watched(&ids, on);
+    let w = watch_for(app, req);
+    w.set_watched(&ids, on);
     let full = Shape {
         deep: true,
         with_show: true,
@@ -937,7 +1029,7 @@ fn watched(core: &Handle, req: &Request) -> Response {
         200,
         &map(vec![
             ("ok", true.into()),
-            ("item", item_json(&c, &app.watch, i, full)),
+            ("item", item_json(&c, &w, &app.thumbs, i, full)),
         ]),
     )
 }
@@ -1184,7 +1276,7 @@ fn admin_library(core: &Handle) -> Value {
     };
     let one = |i: usize| {
         let it = c.item(i);
-        let mut v = item_json(&c, &app.watch, i, shape);
+        let mut v = item_json(&c, &app.watch, &app.thumbs, i, shape);
         let (state, pinned) = match &matches {
             None => ("off", false),
             Some(m) => match m.get(it.folder()) {
@@ -1259,7 +1351,7 @@ fn library_match(core: &Handle, req: &Request) -> Response {
     let c = app.catalog();
     let item = c
         .index(&id)
-        .map(|i| item_json(&c, &app.watch, i, Shape::default()))
+        .map(|i| item_json(&c, &app.watch, &app.thumbs, i, Shape::default()))
         .unwrap_or(Value::Null);
     json(200, &map(vec![("ok", true.into()), ("item", item)]))
 }

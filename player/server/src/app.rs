@@ -7,7 +7,9 @@ use crate::catalog::{signature, Catalog};
 use crate::events::Events;
 use crate::ingest::Ingest;
 use crate::pair::Pairing;
+use crate::profiles::Profiles;
 use crate::system::{Cpu, Updates};
+use crate::thumbs::Thumbs;
 use crate::tmdb::Tmdb;
 use crate::watch::Watch;
 use std::path::{Path, PathBuf};
@@ -26,7 +28,9 @@ pub struct App {
     pub pairing: Pairing,
     pub tmdb: Option<Tmdb>,
     pub ingest: Ingest,
-    pub watch: Watch,
+    pub watch: Arc<Watch>,
+    pub profiles: Profiles,
+    pub thumbs: Thumbs,
     /// Recent problems, for the admin page.
     pub events: Arc<Events>,
     /// How busy the processors are (`/api/system`).
@@ -55,10 +59,12 @@ impl App {
     ) -> App {
         let sig = signature(root, state.as_deref());
         let catalog = Catalog::scan(root, state.as_deref());
-        let watch = match &state {
+        let watch = Arc::new(match &state {
             Some(s) => Watch::load(&s.join("watch.json")),
             None => Watch::memory(),
-        };
+        });
+        let profiles = Profiles::load(state.as_deref(), watch.clone());
+        let thumbs = Thumbs::new(state.as_deref());
         let setup_path = state.as_ref().map(|s| s.join("setup.code"));
         let events = Arc::new(Events::load(state.as_deref()));
         let ingest = Ingest::new(root.to_path_buf(), state.as_deref(), aria, events.clone());
@@ -71,6 +77,8 @@ impl App {
             tmdb,
             ingest,
             watch,
+            profiles,
+            thumbs,
             events,
             cpu: Cpu::default(),
             updates: Arc::new(Updates::new("")),
@@ -146,6 +154,16 @@ impl App {
         }
         let fresh = Arc::new(Catalog::scan(&self.root, self.state.as_deref()));
         *self.catalog.write().unwrap_or_else(|p| p.into_inner()) = fresh;
+    }
+
+    /// Watch progress store for the requested profile id (defaulting to the primary profile).
+    pub fn watch_for(&self, profile: Option<&str>) -> Arc<Watch> {
+        self.profiles.watch_for(profile)
+    }
+
+    /// Generates missing scrub thumbnail strips for the current catalog.
+    pub fn generate_thumbs(&self) -> usize {
+        self.thumbs.generate_missing(&self.catalog())
     }
 
     /// The video an item id names (films and episodes).
