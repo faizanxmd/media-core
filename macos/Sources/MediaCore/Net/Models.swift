@@ -3,6 +3,16 @@ import Foundation
 // The apps' API as core-engine sends it (docs/api.md). Every field is optional: the server
 // leaves out what it doesn't know, and older servers have fewer fields.
 
+struct ProfileInfo: Codable, Hashable, Identifiable {
+    var id: String
+    var name: String
+    var `default`: Bool?
+}
+
+struct ProfileList: Codable {
+    var profiles: [ProfileInfo]
+}
+
 struct Span: Codable, Hashable {
     var start: Double
     var end: Double

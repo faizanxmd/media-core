@@ -49,8 +49,14 @@ fun ManageScreen(nav: Nav, onUpdate: () -> Unit) {
     var waiting by remember { mutableStateOf<List<JSONObject>>(emptyList()) }
     var devices by remember { mutableStateOf<List<JSONObject>?>(null) }
     var playing by remember { mutableStateOf<List<JSONObject>>(emptyList()) }
+    var profiles by remember { mutableStateOf<List<JSONObject>>(emptyList()) }
+    var activeProfile by remember { mutableStateOf(Api.profileId) }
     var system by remember { mutableStateOf<JSONObject?>(null) }
     var poke by remember { mutableIntStateOf(0) }
+    LaunchedEffect(nav.visible, poke) {
+        if (!nav.visible) return@LaunchedEffect
+        runCatching { profiles = Api.get("/api/v1/profiles").optJSONArray("profiles").objects() }
+    }
     LaunchedEffect(admin, nav.visible, poke) {
         var n = 0
         while (admin && nav.visible) {
@@ -76,6 +82,8 @@ fun ManageScreen(nav: Nav, onUpdate: () -> Unit) {
     }
 
     var revoking by remember { mutableStateOf<JSONObject?>(null) }
+    var deletingProfile by remember { mutableStateOf<JSONObject?>(null) }
+    var addingProfile by remember { mutableStateOf(false) }
     var unpairing by remember { mutableStateOf(false) }
     var switching by remember { mutableStateOf(false) }
 
@@ -131,6 +139,38 @@ fun ManageScreen(nav: Nav, onUpdate: () -> Unit) {
                 }
             }
         }
+        if (profiles.isNotEmpty() || admin) {
+            item("profiles-label") { GroupLabel("Profiles") }
+            item("profiles") {
+                val rows = profiles + if (admin) listOf(JSONObject().put("_add", true)) else emptyList()
+                Group(rows) { p ->
+                    if (p.optBoolean("_add")) {
+                        GroupRow("Add profile", onClick = { addingProfile = true }) {
+                            Icon(AppIcons.Plus, null, tint = Muted, modifier = Modifier.size(18.dp))
+                        }
+                    } else {
+                        val id = p.optString("id")
+                        val on = id == activeProfile
+                        GroupRow(
+                            p.optString("name"),
+                            onClick = {
+                                if (!on) {
+                                    Api.setProfile(id)
+                                    activeProfile = id
+                                    nav.home = null
+                                    nav.homeJson = null
+                                    nav.titles.clear()
+                                    nav.refresh++
+                                }
+                            },
+                        ) {
+                            if (on) Icon(AppIcons.Check, null, tint = Ink, modifier = Modifier.size(18.dp))
+                            if (admin && !p.optBoolean("default")) RowAction("Remove", red = true) { deletingProfile = p }
+                        }
+                    }
+                }
+            }
+        }
         item("server-label") { GroupLabel("Server") }
         item("server") {
             val version = system?.optString("version")?.ifEmpty { null }
@@ -171,7 +211,50 @@ fun ManageScreen(nav: Nav, onUpdate: () -> Unit) {
         "Unpair this phone?", "It forgets its key for ${Api.name}. To use it again, it pairs with a new code.", "Unpair",
         onConfirm = { Api.unpair(); nav.me = null }, onDismiss = { unpairing = false },
     )
+    deletingProfile?.let { p ->
+        ConfirmSheet(
+            "Remove ${p.optString("name")}?", "Its watch progress on ${Api.name} will be deleted.", "Remove",
+            onConfirm = {
+                val id = p.optString("id")
+                if (activeProfile == id) {
+                    Api.setProfile("default")
+                    activeProfile = "default"
+                    nav.home = null
+                    nav.homeJson = null
+                    nav.titles.clear()
+                    nav.refresh++
+                }
+                post("/api/profiles/$id/delete", JSONObject(), "${p.optString("name")} removed")
+            },
+            onDismiss = { deletingProfile = null },
+        )
+    }
+    if (addingProfile) AddProfileSheet(
+        onAdd = { name -> post("/api/profiles", JSONObject().put("name", name), "$name added") },
+        onDismiss = { addingProfile = false },
+    )
     if (switching) SwitchServerSheet(onDone = { nav.me = null; nav.home = null; nav.homeJson = null; nav.titles.clear(); nav.refresh++ }) { switching = false }
+}
+
+@Composable
+private fun AddProfileSheet(onAdd: (String) -> Unit, onDismiss: () -> Unit) {
+    var name by remember { mutableStateOf("") }
+    var err by remember { mutableStateOf<String?>(null) }
+    fun submit() {
+        val clean = name.trim()
+        if (clean.isEmpty()) { err = "Enter a name"; return }
+        onAdd(clean)
+        onDismiss()
+    }
+    Sheet(onDismiss) {
+        Text("New profile", style = Type.Title)
+        Field(name, { name = it; err = null }, "Name (e.g. Grandma)", Modifier.padding(top = 18.dp), onGo = ::submit)
+        err?.let { Text(it, style = Type.Sub.copy(color = Red), modifier = Modifier.padding(top = 8.dp)) }
+        Row(Modifier.fillMaxWidth().padding(top = 20.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            GreyPill("Cancel", Modifier.weight(1f), onClick = onDismiss)
+            WhitePill("Add", Modifier.weight(1f), onClick = ::submit)
+        }
+    }
 }
 
 /** A device asking to pair: its name, its code large, and the three answers. */

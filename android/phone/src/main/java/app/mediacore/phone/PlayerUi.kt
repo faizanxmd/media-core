@@ -222,9 +222,8 @@ private fun QuietLoading(on: Boolean, modifier: Modifier) {
 @Composable
 private fun Controls(st: PlayerState, a: PlayerActions) {
     val scrubbing = st.mode == Mode.Scrub
-    val hasStrip = st.thumbs?.ready == true
     val rest by animateFloatAsState(if (scrubbing) 0f else 1f, tween(Motion.FadeInMs), label = "rest")
-    val dim by animateFloatAsState(if (scrubbing && hasStrip) 0.72f else 0f, tween(Motion.FadeInMs), label = "dim")
+    val dim by animateFloatAsState(if (scrubbing) 0.35f else 0f, tween(Motion.FadeInMs), label = "dim")
     Box(Modifier.fillMaxSize()) {
         Box(Modifier.fillMaxSize().graphicsLayer { alpha = rest }.background(Brush.verticalGradient(0f to Base.copy(alpha = 0.64f), 0.3f to Base.copy(alpha = 0.3f), 0.6f to Base.copy(alpha = 0.3f), 1f to Base.copy(alpha = 0.8f))))
         Box(Modifier.fillMaxSize().graphicsLayer { alpha = dim }.background(Base))
@@ -320,46 +319,37 @@ private fun Timeline(st: PlayerState, a: PlayerActions) {
     }
 }
 
-/** The picture you'd land on, large and centred, its neighbours beside it, and the time. */
+/** Single floating preview rectangle above the scrub position, plus the timestamp. */
 @Composable
 private fun BoxScope.ScrubView(st: PlayerState) {
     val store = st.thumbs
-    // new pictures only when the position crosses a 10 s step, however fast the time runs
     val step by remember { derivedStateOf { (st.scrub ?: st.pos) / 10_000 } }
-    Column(
-        Modifier.align(Alignment.BottomCenter).safeDrawingPadding().padding(bottom = 80.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
+    val frac = if (st.dur > 0) ((st.scrub ?: st.pos).toFloat() / st.dur.toFloat()).coerceIn(0f, 1f) else 0f
+    androidx.compose.foundation.layout.BoxWithConstraints(
+        Modifier.align(Alignment.BottomStart).safeDrawingPadding().padding(horizontal = 24.dp, vertical = 72.dp).fillMaxWidth(),
     ) {
-        if (store != null && store.ready) {
-            val here = step * 10_000
-            val base = here / StripStepMs * StripStepMs
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                StripPicture(store, base - 2 * StripStepMs, st.dur, Modifier.width(112.dp))
-                StripPicture(store, base - StripStepMs, st.dur, Modifier.width(112.dp))
-                StripPicture(store, here, st.dur, Modifier.width(320.dp).border(2.dp, Ink, CardShape), big = true)
-                StripPicture(store, base + StripStepMs, st.dur, Modifier.width(112.dp))
-                StripPicture(store, base + 2 * StripStepMs, st.dur, Modifier.width(112.dp))
+        val boxW = 192.dp
+        val x = ((maxWidth - boxW) * frac).coerceIn(0.dp, (maxWidth - boxW).coerceAtLeast(0.dp))
+        Column(
+            Modifier.padding(start = x).width(boxW),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            if (store != null && store.ready) {
+                Box(
+                    Modifier.fillMaxWidth().aspectRatio(16f / 9f)
+                        .clip(CardShape).background(Raised).border(1.5.dp, Ink, CardShape),
+                ) {
+                    ThumbPicture(store, step * 10_000)
+                }
             }
+            ScrubTime(st)
         }
-        ScrubTime(st)
     }
 }
 
 @Composable
 private fun ScrubTime(st: PlayerState) {
-    Text(clock(st.scrub ?: st.pos), style = Type.Title.figures(), modifier = Modifier.padding(top = 12.dp))
-}
-
-@Composable
-private fun StripPicture(store: ThumbStore, ms: Long, dur: Long, modifier: Modifier, big: Boolean = false) {
-    val inFilm = ms in 0..dur
-    Box(
-        modifier.aspectRatio(16f / 9f)
-            .graphicsLayer { alpha = if (inFilm) (if (big) 1f else 0.6f) else 0f }
-            .clip(CardShape).background(Raised),
-    ) {
-        if (inFilm) ThumbPicture(store, ms)
-    }
+    Text(clock(st.scrub ?: st.pos), style = Type.Label.figures(), modifier = Modifier.padding(top = 8.dp))
 }
 
 /** A scrub picture; the previous one stays up until this one is read, so nothing flashes empty. */

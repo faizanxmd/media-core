@@ -34,17 +34,37 @@ struct TrackInfo: Identifiable, Hashable {
         playable = j["playable"] as? Bool ?? true
     }
 
-    /// "English · DD+ 5.1 · Commentary".
+    /// Clean human-readable label (strips release/site junk like "- XDMovies.com" and noisy subtitle codec tags).
     var label: String {
         var parts: [String] = []
         let language = Locale.current.localizedString(forLanguageCode: lang) ?? lang
         if !language.isEmpty { parts.append(language.capitalized) }
-        if !name.isEmpty, name.lowercased() != language.lowercased() { parts.append(name) }
-        if !codec.isEmpty { parts.append(codec) }
+        let cleaned = Self.cleanName(name)
+        if !cleaned.isEmpty, cleaned.lowercased() != language.lowercased() { parts.append(cleaned) }
+        let isSub = kind == "sub" || kind == "text" || kind == "subtitle"
+        if !isSub, !codec.isEmpty { parts.append(codec) }
         if forced { parts.append("Forced") }
         if sdh { parts.append("SDH") }
         if commentary { parts.append("Commentary") }
         return parts.isEmpty ? "Track \(id)" : parts.joined(separator: " · ")
+    }
+
+    private static func cleanName(_ raw: String) -> String {
+        guard !raw.isEmpty else { return "" }
+        var s = raw
+        let patterns = [
+            #"(?i)https?://\S+"#,
+            #"(?i)\b(?:www\.)?[a-z0-9-]+\.(?:com|org|net|cc|to|in|tv|me|xyz|info|io|co|club|pro|site|online)\b"#,
+            #"(?i)\b(?:srt|ass|ssa|vtt|subrip|pgs|sub)\b"#,
+            #"\(\s*\)|\[\s*\]"#,
+            #"\s*[-–—|·•]+\s*$"#,
+            #"^\s*[-–—|·•]+\s*"#,
+            #"\s{2,}"#,
+        ]
+        for p in patterns {
+            s = s.replacingOccurrences(of: p, with: p == #"\s{2,}"# ? " " : "", options: .regularExpression)
+        }
+        return s.trimmingCharacters(in: CharacterSet(charactersIn: " -–—|·•"))
     }
 }
 

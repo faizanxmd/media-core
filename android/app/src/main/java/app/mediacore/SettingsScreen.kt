@@ -46,6 +46,7 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalContext
 import app.mediacore.core.Api
+import app.mediacore.core.objects
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.Request
@@ -81,7 +82,29 @@ fun SettingsScreen(nav: Nav) {
         art.show(ArtSpec(pic, ArtStyle.Blurred), Move.Screen)
     }
     val all = Look
-    val requesters = remember { all.associate { it.key to FocusRequester() } }
+    var profiles by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
+    LaunchedEffect(Unit) {
+        val list = runCatching {
+            Api.get("/api/v1/profiles").optJSONArray("profiles").objects()
+                .map { it.optString("id") to it.optString("name") }
+                .filter { it.first.isNotEmpty() && it.second.isNotEmpty() }
+        }.getOrDefault(emptyList())
+        profiles = list
+    }
+    val profileSetting = remember(profiles) {
+        if (profiles.size < 2) null
+        else {
+            val curName = profiles.firstOrNull { it.first == Api.profileId }?.second ?: profiles.first().second
+            Setting("profile_ui", "Profile", profiles.map { it.second }, curName) { picked ->
+                val id = profiles.firstOrNull { it.second == picked }?.first ?: "default"
+                Api.setProfile(id)
+                nav.home = null
+                nav.homeJson = null
+                nav.refresh++
+            }
+        }
+    }
+    val requesters = remember { (all.map { it.key } + "profile_ui").associateWith { FocusRequester() } }
     LaunchedEffect(Unit) { withFrameNanos { }; runCatching { requesters.getValue(all.first().key).requestFocus() } }
     LaunchedEffect(nav.offline) {
         if (!nav.offline) { withFrameNanos { }; runCatching { requesters.getValue(all.first().key).requestFocus() } }
@@ -91,7 +114,11 @@ fun SettingsScreen(nav: Nav) {
         Text("Settings", style = ts(60, 68, 700, track = -0.015f), modifier = Modifier.offset(EDGE.px, 110.px))
         // the rows' words line up with the edge; a focused row's white reaches 24 px out from them
         Column(Modifier.offset((EDGE - 24).px, 210.px).width(940.px)) {
-            Section("Look", top = 0)
+            if (profileSetting != null) {
+                Section("Who's watching", top = 0)
+                SettingRow(profileSetting, prefs, requesters.getValue("profile_ui"), up = null)
+            }
+            Section("Look", top = if (profileSetting != null) 32 else 0)
             Look.forEach { s -> SettingRow(s, prefs, requesters.getValue(s.key), up = null) }
         }
         Connection(nav, Modifier.offset(1180.px, 210.px).width(660.px))

@@ -88,25 +88,60 @@ struct SidebarRow: View {
     }
 }
 
-/// The server's name with a light that says whether it answers (foot of the sidebar).
+/// The server's name with a light that says whether it answers (foot of the sidebar), plus profile switcher.
 struct ConnectionPill: View {
     @EnvironmentObject private var app: AppModel
 
     var body: some View {
-        HStack(spacing: 7) {
-            Circle()
-                .fill(app.serverReachable ? Color.green : Color.orange)
-                .frame(width: 7, height: 7)
-                .shadow(color: (app.serverReachable ? Color.green : Color.orange).opacity(0.7), radius: 3)
-            Text(app.serverName.isEmpty ? "Media Core" : app.serverName)
-                .font(.callout.weight(.medium))
-            if app.isAdmin {
-                Text("ADMIN").font(.system(size: 9, weight: .bold)).tracking(0.6).foregroundStyle(Theme.secondary)
+        VStack(alignment: .leading, spacing: 6) {
+            if app.profiles.count > 1 {
+                Menu {
+                    ForEach(app.profiles) { p in
+                        Button {
+                            app.selectProfile(p.id)
+                        } label: {
+                            if p.id == app.profileID {
+                                Label(p.name, systemImage: "checkmark")
+                            } else {
+                                Text(p.name)
+                            }
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "person.circle")
+                            .symbolRenderingMode(.monochrome)
+                            .foregroundStyle(Theme.secondary)
+                        Text(app.profiles.first(where: { $0.id == app.profileID })?.name ?? "Default")
+                            .font(.callout.weight(.medium))
+                            .foregroundStyle(Theme.paper)
+                        Spacer()
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.caption2)
+                            .foregroundStyle(Theme.tertiary)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Theme.surface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                }
+                .menuStyle(.borderlessButton)
             }
+            HStack(spacing: 7) {
+                Circle()
+                    .fill(app.serverReachable ? Color.green : Color.orange)
+                    .frame(width: 7, height: 7)
+                    .shadow(color: (app.serverReachable ? Color.green : Color.orange).opacity(0.7), radius: 3)
+                Text(app.serverName.isEmpty ? "Media Core" : app.serverName)
+                    .font(.callout.weight(.medium))
+                if app.isAdmin {
+                    Text("ADMIN").font(.system(size: 9, weight: .bold)).tracking(0.6).foregroundStyle(Theme.secondary)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4)
+            .help(app.serverReachable ? "Connected to \(app.api?.base.absoluteString ?? "")" : "The server isn't answering")
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 4)
-        .help(app.serverReachable ? "Connected to \(app.api?.base.absoluteString ?? "")" : "The server isn't answering")
+        .task(id: app.reloadToken) { await app.refreshProfiles() }
     }
 }
 

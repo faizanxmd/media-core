@@ -202,74 +202,157 @@ private struct HUD: View {
     @ObservedObject var model: PlayerModel
 
     var body: some View {
-        VStack {
-            HStack(alignment: .top) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(model.title).font(.title3.weight(.semibold))
-                    if let s = model.subtitle { Text(s).font(.callout).foregroundStyle(Theme.secondary) }
-                }
-                .padding(.horizontal, 18).padding(.vertical, 10)
-                .glassPanel(cornerRadius: 14)
+        ZStack {
+            // Subtle edge scrims so white controls stay legible on bright scenes.
+            VStack(spacing: 0) {
+                LinearGradient(colors: [.black.opacity(0.55), .clear], startPoint: .top, endPoint: .bottom)
+                    .frame(height: 110)
                 Spacer()
-                Button { model.window?.close() } label: {
-                    Image(systemName: "xmark").font(.system(size: 14, weight: .semibold)).frame(width: 36, height: 36)
+                LinearGradient(colors: [.clear, .black.opacity(0.72)], startPoint: .top, endPoint: .bottom)
+                    .frame(height: 190)
+            }
+            .allowsHitTesting(false)
+
+            // Center Apple TV transport controls: Back 10s, Play/Pause, Forward 10s.
+            HStack(spacing: 40) {
+                Button { model.skip(seconds: -10) } label: {
+                    Image(systemName: "gobackward.10")
+                        .font(.system(size: 22, weight: .semibold))
+                        .frame(width: 54, height: 54)
                 }
                 .buttonStyle(.plain)
                 .glassCircle()
-                .help("Close (Esc)")
+                .help("Back 10 s (←)")
+
+                Button { model.togglePlay() } label: {
+                    Image(systemName: model.playing ? "pause.fill" : "play.fill")
+                        .font(.system(size: 30, weight: .semibold))
+                        .frame(width: 72, height: 72)
+                }
+                .buttonStyle(.plain)
+                .glassCircle()
+                .help("Play/Pause (Space)")
+
+                Button { model.skip(seconds: 10) } label: {
+                    Image(systemName: "goforward.10")
+                        .font(.system(size: 22, weight: .semibold))
+                        .frame(width: 54, height: 54)
+                }
+                .buttonStyle(.plain)
+                .glassCircle()
+                .help("Forward 10 s (→)")
             }
-            .padding(.top, 34)
-            .padding(.horizontal, 22)
-            Spacer()
-            VStack(spacing: 10) {
-                Timeline(model: model)
-                HStack(spacing: 14) {
-                    control(model.playing ? "pause.fill" : "play.fill", size: 20, help: "Play/Pause (Space)") { model.togglePlay() }
-                    control("gobackward.10", help: "Back 10 s (←)") { model.skip(seconds: -10) }
-                    control("goforward.10", help: "Forward 10 s (→)") { model.skip(seconds: 10) }
-                    Text("\(Format.clock(ms: model.shownMs)) / \(Format.clock(ms: model.durationMs))")
-                        .font(.callout.monospacedDigit())
-                        .foregroundStyle(Theme.secondary)
+
+            // Top bar + bottom Apple TV bar.
+            VStack {
+                HStack(alignment: .center) {
+                    HStack(spacing: 4) {
+                        control("xmark", size: 13, help: "Close (Esc)") { model.window?.close() }
+                        control(
+                            model.isFullScreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
+                            size: 13,
+                            help: "Full Screen (F)",
+                        ) { model.toggleFullScreen() }
+                    }
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 3)
+                    .glassPanel(cornerRadius: 18)
+
                     Spacer()
-                    if model.next != nil {
-                        control("forward.end.fill", help: "Next Episode") { model.playNext() }
-                    }
-                    control("speaker.wave.2", help: "Audio (A)") { model.showAudio.toggle(); model.showSubtitles = false }
-                        .popover(isPresented: $model.showAudio, arrowEdge: .top) {
-                            TrackList(title: "Audio", tracks: model.audioTracks, selected: model.audioID, allowOff: false) {
-                                if let t = $0 { model.selectAudio(t) }
-                                model.showAudio = false
-                            }
-                        }
-                    control(model.textID == nil ? "captions.bubble" : "captions.bubble.fill", help: "Subtitles (S)") {
-                        model.showSubtitles.toggle(); model.showAudio = false
-                    }
-                    .popover(isPresented: $model.showSubtitles, arrowEdge: .top) {
-                        TrackList(title: "Subtitles", tracks: model.textTracks, selected: model.textID, allowOff: true) {
-                            model.selectSubtitle($0)
-                            model.showSubtitles = false
-                        }
-                    }
-                    HStack(spacing: 6) {
+
+                    // Top-right Apple TV Volume capsule.
+                    HStack(spacing: 8) {
+                        Slider(
+                            value: Binding(
+                                get: { Double(model.muted ? 0 : model.volume) },
+                                set: { model.setVolume(Float($0)) },
+                            ),
+                            in: 0...1,
+                        )
+                        .frame(width: 104)
+                        .controlSize(.small)
+                        .tint(.white)
                         Button { model.toggleMute() } label: {
-                            Image(systemName: volumeSymbol).frame(width: 20)
+                            Image(systemName: volumeSymbol)
+                                .font(.system(size: 13, weight: .semibold))
+                                .frame(width: 22, height: 22)
                         }
                         .buttonStyle(.plain)
                         .help("Mute (M)")
-                        Slider(value: Binding(get: { Double(model.muted ? 0 : model.volume) },
-                                              set: { model.setVolume(Float($0)) }), in: 0...1)
-                            .frame(width: 90)
-                            .controlSize(.small)
                     }
-                    control(model.isFullScreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
-                            help: "Full Screen (F)") { model.toggleFullScreen() }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 7)
+                    .glassPanel(cornerRadius: 18)
                 }
+                .padding(.top, 36)
+                .padding(.horizontal, 22)
+
+                Spacer()
+
+                // Bottom title + grouped track pill, then full-width Apple TV timeline capsule.
+                VStack(spacing: 12) {
+                    HStack(alignment: .bottom) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(model.title)
+                                .font(.system(size: 22, weight: .bold))
+                                .lineLimit(1)
+                            if let s = model.subtitle {
+                                Text(s)
+                                    .font(.callout)
+                                    .foregroundStyle(.white.opacity(0.72))
+                                    .lineLimit(1)
+                            }
+                        }
+                        Spacer()
+                        HStack(spacing: 4) {
+                            control(model.textID == nil ? "captions.bubble" : "captions.bubble.fill", size: 15, help: "Subtitles (S)") {
+                                model.showSubtitles.toggle(); model.showAudio = false
+                            }
+                            .popover(isPresented: $model.showSubtitles, arrowEdge: .top) {
+                                TrackList(title: "Subtitles", tracks: model.textTracks, selected: model.textID, allowOff: true) {
+                                    model.selectSubtitle($0)
+                                    model.showSubtitles = false
+                                }
+                            }
+
+                            control("waveform", size: 15, help: "Audio (A)") {
+                                model.showAudio.toggle(); model.showSubtitles = false
+                            }
+                            .popover(isPresented: $model.showAudio, arrowEdge: .top) {
+                                TrackList(title: "Audio", tracks: model.audioTracks, selected: model.audioID, allowOff: false) {
+                                    if let t = $0 { model.selectAudio(t) }
+                                    model.showAudio = false
+                                }
+                            }
+
+                            if model.next != nil {
+                                control("forward.end.fill", size: 14, help: "Next Episode") { model.playNext() }
+                            }
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .glassPanel(cornerRadius: 18)
+                    }
+
+                    // Full-width Apple TV timeline capsule: elapsed · track · -remaining
+                    HStack(spacing: 14) {
+                        Text(Format.clock(ms: model.shownMs))
+                            .font(.caption.monospacedDigit().weight(.medium))
+                            .foregroundStyle(.white.opacity(0.75))
+                            .frame(minWidth: 52, alignment: .leading)
+                        Timeline(model: model)
+                        Text("-\(Format.clock(ms: max(0, model.durationMs - model.shownMs)))")
+                            .font(.caption.monospacedDigit().weight(.medium))
+                            .foregroundStyle(.white.opacity(0.75))
+                            .frame(minWidth: 56, alignment: .trailing)
+                    }
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 10)
+                    .glassPanel(cornerRadius: 20)
+                }
+                .padding(.horizontal, 22)
+                .padding(.bottom, 20)
             }
-            .padding(.horizontal, 22)
-            .padding(.vertical, 16)
-            .glassPanel(cornerRadius: 22)
-            .padding(.horizontal, 22)
-            .padding(.bottom, 20)
         }
         .foregroundStyle(.white)
     }
@@ -283,7 +366,7 @@ private struct HUD: View {
         Button(action: action) {
             Image(systemName: symbol)
                 .font(.system(size: size, weight: .semibold))
-                .frame(width: 34, height: 34)
+                .frame(width: 32, height: 32)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -291,7 +374,8 @@ private struct HUD: View {
     }
 }
 
-/// The scrubbing bar: drag to see keyframes live, let go to play from there.
+/// The Apple TV scrubbing bar: hover anywhere with the pointer for a single thumbnail preview,
+/// drag/click to seek.
 private struct Timeline: View {
     @ObservedObject var model: PlayerModel
     @State private var hoverX: CGFloat?
@@ -302,20 +386,42 @@ private struct Timeline: View {
             let total = Double(max(1, model.durationMs))
             let played = CGFloat(Double(model.shownMs) / total) * w
             let loaded = CGFloat(Double(model.bufferedMs) / total) * w
+            let previewX: CGFloat? = model.scrubMs != nil ? played : hoverX
             ZStack(alignment: .leading) {
-                Capsule().fill(.white.opacity(0.18)).frame(height: 5)
-                Capsule().fill(.white.opacity(0.32)).frame(width: min(w, max(0, loaded)), height: 5)
-                Capsule().fill(Theme.accent).frame(width: min(w, max(0, played)), height: 5)
+                Capsule().fill(.white.opacity(0.20)).frame(height: 5)
+                Capsule().fill(.white.opacity(0.34)).frame(width: min(w, max(0, loaded)), height: 5)
+                Capsule().fill(.white).frame(width: min(w, max(0, played)), height: 5)
                 Circle().fill(.white)
-                    .frame(width: model.scrubMs != nil ? 16 : 12, height: model.scrubMs != nil ? 16 : 12)
-                    .shadow(radius: 3)
-                    .offset(x: min(w, max(0, played)) - (model.scrubMs != nil ? 8 : 6))
-                if let x = hoverX, model.scrubMs == nil {
-                    Text(Format.clock(ms: Int64(Double(x / w) * total)))
-                        .font(.caption.monospacedDigit())
-                        .padding(.horizontal, 6).padding(.vertical, 2)
-                        .glassPanel(cornerRadius: 6)
-                        .offset(x: min(max(0, x - 24), w - 52), y: -22)
+                    .frame(width: model.scrubMs != nil ? 15 : 13, height: model.scrubMs != nil ? 15 : 13)
+                    .shadow(color: .black.opacity(0.5), radius: 3)
+                    .offset(x: min(w, max(0, played)) - (model.scrubMs != nil ? 7.5 : 6.5))
+
+                if let px = previewX, model.durationMs > 0 {
+                    let targetMs = model.scrubMs ?? Int64(Double(min(max(0, px), w) / w) * total)
+                    let boxW: CGFloat = 200
+                    let clampedX = min(max(0, px - boxW / 2), max(0, w - boxW))
+                    VStack(spacing: 6) {
+                        if model.thumbsReady, let img = model.thumb(atMs: targetMs) {
+                            Image(nsImage: img)
+                                .resizable()
+                                .aspectRatio(16 / 9, contentMode: .fill)
+                                .frame(width: boxW, height: 112)
+                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .strokeBorder(.white.opacity(0.28), lineWidth: 1),
+                                )
+                                .shadow(color: .black.opacity(0.65), radius: 14, y: 6)
+                        }
+                        Text(Format.clock(ms: targetMs))
+                            .font(.caption.monospacedDigit().weight(.semibold))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .glassPanel(cornerRadius: 8)
+                    }
+                    .frame(width: boxW)
+                    .offset(x: clampedX, y: model.thumbsReady ? -84 : -28)
+                    .allowsHitTesting(false)
                 }
             }
             .frame(height: 22)
@@ -359,7 +465,7 @@ private struct TrackList: View {
     private func row(_ label: String, on: Bool, enabled: Bool, _ action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack {
-                Image(systemName: "checkmark").opacity(on ? 1 : 0).foregroundStyle(Theme.accent)
+                Image(systemName: "checkmark").opacity(on ? 1 : 0).foregroundStyle(.white)
                 Text(label).lineLimit(1)
                 Spacer()
             }

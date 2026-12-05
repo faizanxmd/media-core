@@ -63,12 +63,32 @@ final class AppModel: ObservableObject {
     @Published var serverReachable = true
     /// This device's id on the server (`/api/v1/me`), so it isn't offered for removal.
     @Published var deviceID: String?
+    @Published var profiles: [ProfileInfo] = []
+    @Published var profileID: String = UserDefaults.standard.string(forKey: "profile") ?? "default"
 
     private var pairTask: Task<Void, Never>?
     private let defaults = UserDefaults.standard
 
     var isAdmin: Bool { role == "admin" }
     var deviceName: String { Host.current().localizedName ?? "Mac" }
+
+    func selectProfile(_ id: String) {
+        profileID = id
+        defaults.set(id, forKey: "profile")
+        api?.profileID = id
+        reloadToken += 1
+    }
+
+    func refreshProfiles() async {
+        guard let api else { return }
+        if let list = try? await api.profiles() {
+            profiles = list
+            if !list.contains(where: { $0.id == profileID }) {
+                profileID = "default"
+                api.profileID = "default"
+            }
+        }
+    }
 
     /// Starts from the last server, else looks for one.
     func start() async {
@@ -95,7 +115,9 @@ final class AppModel: ObservableObject {
         serverName = hello.name ?? base.host ?? "Media Core"
         corePort = (1...65535).contains(hello.core_port ?? 0) ? hello.core_port! : 0
         let key = Keychain.key(for: origin)
-        api = APIClient(base: base, token: key)
+        let client = APIClient(base: base, token: key)
+        client.profileID = profileID
+        api = client
         if key == nil {
             if hello.pair == false {
                 connection = .ready
@@ -181,7 +203,9 @@ final class AppModel: ObservableObject {
     private func paired(token: String, role: String) {
         guard let base = api?.base else { return }
         Keychain.setKey(token, for: base.absoluteString)
-        api = APIClient(base: base, token: token)
+        let client = APIClient(base: base, token: token)
+        client.profileID = profileID
+        api = client
         self.role = role
         connection = .ready
         reloadToken += 1

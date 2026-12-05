@@ -47,7 +47,12 @@ object Api {
             val tok = token
             val o = origin(req.url)
             if (tok.isEmpty() || !isServer(o) || proven(o, tok) != Proof.OK) chain.proceed(req)
-            else chain.proceed(req.newBuilder().header("Authorization", "Bearer $tok").build())
+            else {
+                val b = req.newBuilder().header("Authorization", "Bearer $tok")
+                val p = profileId
+                if (p.isNotEmpty() && p != "default") b.header("X-Media-Core-Profile", p)
+                chain.proceed(b.build())
+            }
         }
         .build()
 
@@ -74,6 +79,9 @@ object Api {
         private set
     /** This device's key ("mc_…"), from pairing. Empty until the server has approved this device. */
     @Volatile private var token: String = ""
+    /** Active household profile id ("default" uses the primary watch.json). */
+    @Volatile var profileId: String = "default"
+        private set
     /** The server wants a key this app hasn't got: the app shows its pairing screen until this turns false. */
     var needsPair by mutableStateOf(false)
         private set
@@ -86,6 +94,7 @@ object Api {
         prefs = ctx.getSharedPreferences("media-core", Context.MODE_PRIVATE)
         base = prefs.getString("base", "") ?: ""
         token = prefs.getString("token", "") ?: ""
+        profileId = prefs.getString("profile", "default")?.ifEmpty { "default" } ?: "default"
         prefs.getString("name", null)?.let { name = it }
         corePort = prefs.getInt("core_port", 0)
         // Always quietly refresh /hello on launch so server name and core_port stay current
@@ -98,6 +107,30 @@ object Api {
                 }
             })
         }
+    }
+
+    /** Switches the active household profile (stored on this device). */
+    fun setProfile(id: String) {
+        val clean = id.trim().ifEmpty { "default" }
+        profileId = clean
+        if (::prefs.isInitialized) prefs.edit().putString("profile", clean).apply()
+    }
+
+    /** Strips site/release junk (e.g. "- XDMovies.com", URLs, trailing separators) from track labels. */
+    fun cleanTrackLabel(raw: String?): String {
+        if (raw.isNullOrBlank()) return ""
+        var s = raw
+            .replace(Regex("""(?i)https?://\S+"""), "")
+            .replace(Regex("""(?i)\b(?:www\.)?[a-z0-9-]+\.(?:com|org|net|cc|to|in|tv|me|xyz|info|io|co|club|pro|site|online)\b"""), "")
+            .replace(Regex("""(?i)\b(?:srt|ass|ssa|vtt|subrip|pgs|sub)\b"""), "")
+            .replace(Regex("""\s*[-–—|·•]+\s*$"""), "")
+            .replace(Regex("""^\s*[-–—|·•]+\s*"""), "")
+            .replace(Regex("""\s*[-–—|·•]\s*[-–—|·•]+\s*"""), " · ")
+            .replace(Regex("""\s{2,}"""), " ")
+            .trim()
+        // Strip empty parentheses/brackets left behind after removing a domain
+        s = s.replace(Regex("""\(\s*\)|\[\s*]"""), "").trim()
+        return s.trim(' ', '-', '–', '—', '|', '·', '•')
     }
 
     /** The name at the start of a sentence: "The server is offline", "the server is offline". */

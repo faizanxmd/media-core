@@ -241,6 +241,8 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
 
     private fun liveScrub(ms: Long?) {
         if (ms == null) return
+        // When scrub thumbnails are ready, keep the main video still while the preview box updates.
+        if (st.thumbs?.ready == true) return
         if (lastLiveMs >= 0L && abs(ms - lastLiveMs) < 500L) return
         lastLiveMs = ms
         scrubbedLive = true
@@ -503,7 +505,8 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         val name = code?.takeIf { it.isNotEmpty() && it != "und" }
             ?.let { Locale.forLanguageTag(it).getDisplayLanguage(Locale.getDefault()) }
             ?.takeIf { it.isNotEmpty() && it != code }
-        return name ?: label?.substringBefore('|')?.trim()?.takeIf { it.isNotEmpty() } ?: "Unknown"
+        val clean = Api.cleanTrackLabel(label?.substringBefore('|'))
+        return name ?: clean.takeIf { it.isNotEmpty() } ?: "Unknown"
     }
 
     private fun audioDetail(f: Format): String {
@@ -536,8 +539,19 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
     }
 
     private fun textDetail(f: Format): String {
-        val label = f.label.orEmpty()
+        val label = Api.cleanTrackLabel(f.label)
+        val lang = f.language?.takeIf { it.isNotEmpty() && it != "und" }
+            ?.let { Locale.forLanguageTag(it).getDisplayLanguage(Locale.getDefault()) }
+            .orEmpty()
+        val extra = label.takeIf {
+            it.isNotEmpty() &&
+                !it.equals(lang, ignoreCase = true) &&
+                !it.contains("forced", ignoreCase = true) &&
+                !it.contains("commentary", ignoreCase = true) &&
+                !Regex("""(?i)\b(sdh|cc|hi)\b""").containsMatchIn(it)
+        }
         return listOfNotNull(
+            extra,
             "Forced".takeIf { f.selectionFlags and C.SELECTION_FLAG_FORCED != 0 || label.contains("forced", ignoreCase = true) },
             "SDH".takeIf { f.roleFlags and C.ROLE_FLAG_DESCRIBES_MUSIC_AND_SOUND != 0 || Regex("""(?i)\b(sdh|cc|hi)\b""").containsMatchIn(label) },
             "Commentary".takeIf { label.contains("commentary", ignoreCase = true) },

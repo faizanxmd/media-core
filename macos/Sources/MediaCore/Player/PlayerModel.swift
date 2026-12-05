@@ -31,11 +31,14 @@ final class PlayerModel: ObservableObject, CoreEngineDelegate {
     @Published var showStats = false
     @Published var stats = ""
     @Published var upNextCountdown: Int?
+    @Published var thumbsReady = false
 
     let app: AppModel
     private(set) var request: PlayRequest
     private(set) var engine: CoreEngine!
     weak var window: NSWindow?
+    private var thumbStrip: ThumbStrip?
+    private var thumbTask: Task<Void, Never>?
 
     private var ticker: Timer?
     private var lastReport = Date.distantPast
@@ -78,6 +81,26 @@ final class PlayerModel: ObservableObject, CoreEngineDelegate {
         return durationMs - positionMs < 30_000 || phase == "ended"
     }
 
+    func thumb(atMs ms: Int64) -> NSImage? {
+        thumbStrip?.image(atMs: ms)
+    }
+
+    private func loadThumbs(_ id: String) {
+        thumbTask?.cancel()
+        thumbStrip = nil
+        thumbsReady = false
+        guard let api = app.api else { return }
+        thumbTask = Task { [weak self] in
+            guard let data = try? await api.thumbsData(id), !Task.isCancelled else { return }
+            let strip = ThumbStrip(data: data)
+            await MainActor.run {
+                guard let self, !self.closed else { return }
+                self.thumbStrip = strip
+                self.thumbsReady = strip != nil
+            }
+        }
+    }
+
     // ---- opening ----
 
     func start() async {
@@ -88,6 +111,7 @@ final class PlayerModel: ObservableObject, CoreEngineDelegate {
         if let stashed {
             item = stashed
             open()
+            loadThumbs(stashed.id)
             began()
         }
         do {
@@ -97,6 +121,7 @@ final class PlayerModel: ObservableObject, CoreEngineDelegate {
             if stashed == nil {
                 item = page.item
                 open()
+                loadThumbs(page.item.id)
                 began()
             } else if item?.id == page.item.id {
                 item = page.item
@@ -435,5 +460,55 @@ final class NowPlaying {
     /// Keeps the elapsed time current, every few seconds.
     func position(_ m: PlayerModel) {
         if Date().timeIntervalSince(lastPush) > 5 { update(m) }
+    }
+}
+
+/// Parses an `MCT1` binary thumbnail strip from `/api/v1/thumbs/{id}` and decodes frames on demand.
+private final class ThumbStrip {
+    private let data: Data
+    private let everySecs: Int
+    private let offsets: [Int]
+    private let cache = NSCache<NSNumber, NSImage>()
+
+    init?(data: Data) {
+        guard data.count >= 12,
+              data[0] == 0x4D, data[1] == 0x43, data[2] == 0x54, data[3] == 0x31 else { return nil } // "MCT1"
+        let every = Self.readI32(data, 4)
+        let n = Self.readI32(data, 8)
+        guard every > 0, n > 0 else { return nil }
+        let tableEnd = 12 + (n + 1) * 8
+        guard data.count >= tableEnd else { return nil }
+        var offs: [Int] = []
+        offs.reserveCapacity(n + 1)
+        for i in 0...n {
+            let o = Self.readI64(data, 12 + i * 8)
+            guard o >= tableEnd, o <= data.count else { return nil }
+            offs.append(o)
+        }
+        self.data = data
+        self.everySecs = every
+        self.offsets = offs
+        cache.countLimit = 48
+    }
+
+    func image(atMs ms: Int64) -> NSImage? {
+        let count = offsets.count - 1
+        guard count > 0 else { return nil }
+        let idx = max(0, min(count - 1, Int(ms / 1000) / everySecs))
+        let key = NSNumber(value: idx)
+        if let hit = cache.object(forKey: key) { return hit }
+        let start = offsets[idx], end = offsets[idx + 1]
+        guard end > start else { return nil }
+        guard let img = NSImage(data: data.subdata(in: start..<end)) else { return nil }
+        cache.setObject(img, forKey: key)
+        return img
+    }
+
+    private static func readI32(_ d: Data, _ at: Int) -> Int {
+        Int(Int32(bigEndian: d.subdata(in: at..<(at + 4)).withUnsafeBytes { $0.load(as: Int32.self) }))
+    }
+
+    private static func readI64(_ d: Data, _ at: Int) -> Int {
+        Int(Int64(bigEndian: d.subdata(in: at..<(at + 8)).withUnsafeBytes { $0.load(as: Int64.self) }))
     }
 }

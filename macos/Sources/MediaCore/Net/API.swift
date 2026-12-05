@@ -27,6 +27,7 @@ enum APIError: LocalizedError {
 final class APIClient: @unchecked Sendable {
     let base: URL
     let token: String?
+    var profileID: String = "default"
     private let session: URLSession
 
     init(base: URL, token: String?) {
@@ -49,6 +50,7 @@ final class APIClient: @unchecked Sendable {
         var r = URLRequest(url: url(path))
         r.httpMethod = method
         if let a = authorization { r.setValue(a, forHTTPHeaderField: "Authorization") }
+        if !profileID.isEmpty, profileID != "default" { r.setValue(profileID, forHTTPHeaderField: "X-Media-Core-Profile") }
         if let body {
             r.httpBody = body
             r.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -111,6 +113,8 @@ final class APIClient: @unchecked Sendable {
 
     func hello() async throws -> Hello { try await get("/api/v1/hello") }
     func me() async throws -> Me { try await get("/api/v1/me") }
+    func profiles() async throws -> [ProfileInfo] { try await get("/api/v1/profiles", as: ProfileList.self).profiles }
+    func thumbsData(_ id: String) async throws -> Data { try await imageData(url("/api/v1/thumbs/\(escape(id))")) }
     func home() async throws -> HomeFeed { try await get("/api/v1/home") }
     func movies() async throws -> [Item] { try await get("/api/v1/movies", as: ItemList.self).items ?? [] }
     func shows() async throws -> [Item] { try await get("/api/v1/shows", as: ItemList.self).items ?? [] }

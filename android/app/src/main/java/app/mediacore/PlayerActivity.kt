@@ -399,6 +399,8 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
      */
     private fun liveScrub(ms: Long?) {
         if (ms == null || ms == lastLiveMs) return
+        // When scrub thumbnails are ready, keep the picture still under the Netflix-style strip.
+        if (st.thumbs?.ready == true) return
         lastLiveMs = ms
         scrubbedLive = true
         player.scrubTo(ms)
@@ -826,7 +828,8 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         val name = code?.takeIf { it.isNotEmpty() && it != "und" }
             ?.let { Locale.forLanguageTag(it).getDisplayLanguage(Locale.getDefault()) }
             ?.takeIf { it.isNotEmpty() && it != code }
-        return name ?: label?.substringBefore('|')?.trim()?.takeIf { it.isNotEmpty() } ?: "Unknown"
+        val clean = Api.cleanTrackLabel(label?.substringBefore('|'))
+        return name ?: clean.takeIf { it.isNotEmpty() } ?: "Unknown"
     }
 
     /** "Dolby Digital+ 5.1": what it is, never a file's raw track title. */
@@ -861,7 +864,7 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
 
     /** "SDH", "Forced": only what tells two subtitle tracks apart. */
     private fun textDetail(f: Format): String {
-        val label = f.label.orEmpty()
+        val label = Api.cleanTrackLabel(f.label)
         return listOfNotNull(
             "Forced".takeIf { f.selectionFlags and C.SELECTION_FLAG_FORCED != 0 || label.contains("forced", ignoreCase = true) },
             "SDH".takeIf { f.roleFlags and C.ROLE_FLAG_DESCRIBES_MUSIC_AND_SOUND != 0 || Regex("""(?i)\b(sdh|cc|hi)\b""").containsMatchIn(label) },
