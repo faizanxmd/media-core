@@ -31,7 +31,7 @@ extern "C" {
 typedef struct CorePlayer CorePlayer;
 typedef struct CorePrewarm CorePrewarm;
 
-/* `on_event` kinds; the JSON each carries is in docs/core-player.md ("macOS"). */
+/* `on_event` kinds and their JSON payloads. */
 enum {
     CORE_EVENT_OPENED = 1,      /* {duration, video, audio, text, tracks[], chapters[], keyframes} */
     CORE_EVENT_PHASE = 2,       /* {phase: "opening"|"buffering"|"ready"|"ended"|"failed"} */

@@ -1,7 +1,6 @@
-//! The apps' API (`/api/v1`), wire-compatible with the Go engine's (`engine/player.go`,
-//! `docs/api.md`): the same item JSON, the same progress rules, the same keys.
+//! The HTTP API (`/api/v1/*` for apps, `/api/*` for admin).
 //!
-//! Every route needs a device key but `hello` and `prove`, and every request must come from
+//! Every route needs a device key except `open_route`, and every request must come from
 //! the home network. Opening an item's page parses its film ahead on the `core://` side, so
 //! Play starts on a film already in memory.
 
@@ -20,6 +19,7 @@ use std::net::{IpAddr, SocketAddr, UdpSocket};
 pub const ROUTES: &[(&str, &str)] = &[
     ("GET", "/api/v1/hello"),
     ("GET", "/api/v1/prove"),
+    ("GET", "/api/v1/speedtest"),
     ("GET", "/api/v1/app"),
     ("GET", "/api/v1/app.apk"),
     ("GET", "/api/v1/phone-app"),

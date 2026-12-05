@@ -172,6 +172,10 @@ impl Watch {
                 (s.watched, s.pos, s.at) = (false, pos, at);
             }
             let out = *s;
+            debug_assert!(
+                !(out.watched && out.pos > 0),
+                "watch state cannot be both finished and part-way"
+            );
             g.dirty = true;
             out
         };

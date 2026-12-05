@@ -22,7 +22,7 @@ enum APIError: LocalizedError {
     }
 }
 
-/// The apps' API on core-engine (`/api/v1/…`, docs/api.md) and, for admin devices, its admin
+/// The apps' API on core-engine (`/api/v1/…`, see `player/server/src/api.rs`) and, for admin devices, its admin
 /// routes (`/api/…`). JSON in, JSON out, the device key as `Authorization: Bearer`.
 final class APIClient: @unchecked Sendable {
     let base: URL

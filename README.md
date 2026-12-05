@@ -51,7 +51,7 @@ cargo build --release -p core-engine
 
 ## Docs
 
-[Vision](VISION.md) · [Core Player](docs/core-player.md) · [Architecture](docs/architecture.md) · [API](docs/api.md) · [Changelog](CHANGELOG.md) · [Security](SECURITY.md) · [Contributing](CONTRIBUTING.md) · [For AI agents](AGENTS.md)
+[Changelog](CHANGELOG.md) · [Security](SECURITY.md) · [Contributing](CONTRIBUTING.md) · [For AI agents](AGENTS.md)
 
 ## License
 

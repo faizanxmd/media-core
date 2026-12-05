@@ -1,6 +1,6 @@
 import Foundation
 
-// The apps' API as core-engine sends it (docs/api.md). Every field is optional: the server
+// The apps' API as core-engine sends it (`player/server/src/api.rs`). Every field is optional: the server
 // leaves out what it doesn't know, and older servers have fewer fields.
 
 struct ProfileInfo: Codable, Hashable, Identifiable {

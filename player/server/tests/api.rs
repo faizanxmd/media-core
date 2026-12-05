@@ -51,7 +51,9 @@ fn every_protected_route_needs_a_key() {
             .replace("{id}", &film_id())
             .replace("{n}", "0")
             .replace("{size}", "w500")
-            .replace("{file}", "abcdef.jpg");
+            .replace("{file}", "abcdef.jpg")
+            .replace("{code}", "ABCDEF")
+            .replace("{action}", "pause");
         if open_route(&path) {
             continue;
         }
@@ -467,4 +469,75 @@ fn new_files_show_up() {
     assert!(core.warm(&path_id(rel)).is_ok());
     let movies = get(http.addr(), "/api/v1/movies", Some(KEY)).json();
     assert_eq!(movies.get("items").unwrap().arr().len(), 2);
+}
+
+/// Every non-open `/api/*` route outside `/api/v1/*` requires an admin key (403 for a player key).
+#[test]
+fn every_admin_route_rejects_player_key() {
+    let (_lib, _core, http) = setup(|_| {});
+    let a = http.addr();
+    for (method, pattern) in ROUTES {
+        let path = pattern
+            .replace("{id}", &film_id())
+            .replace("{n}", "0")
+            .replace("{size}", "w500")
+            .replace("{file}", "abcdef.jpg")
+            .replace("{code}", "ABCDEF")
+            .replace("{action}", "pause");
+        if open_route(&path) || path.starts_with("/api/v1/") {
+            continue;
+        }
+        let r = if *method == "POST" {
+            post_json(a, &path, Some(KEY), "{}")
+        } else {
+            get(a, &path, Some(KEY))
+        };
+        assert_eq!(r.status, 403, "{method} {path} must reject player key");
+        assert_eq!(r.json().s("error"), "admin", "{method} {path}");
+    }
+}
+
+/// Every `["api", ...]` match arm in `api::handle()` must be registered in `api::ROUTES`,
+/// so no route can silently bypass the auth and admin-role checks above.
+#[test]
+fn every_handled_api_route_is_in_routes_table() {
+    let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/api.rs"))
+        .expect("read src/api.rs");
+    let start = src
+        .find("match parts[..]")
+        .expect("match parts[..] in api.rs");
+    let body = &src[start..];
+    let end = body.find("\n    }\n").expect("end of match parts[..]");
+    let match_block = &body[..end];
+
+    let registered: std::collections::HashSet<&str> = ROUTES.iter().map(|(_, p)| *p).collect();
+    for line in match_block.lines() {
+        let t = line.trim();
+        if !t.starts_with("[\"api\",") || !t.contains("=>") {
+            continue;
+        }
+        let pat = t
+            .split("=>")
+            .next()
+            .unwrap()
+            .split('|')
+            .next()
+            .unwrap()
+            .trim();
+        let inner = pat.trim_start_matches('[').trim_end_matches(']');
+        let mut segs = Vec::new();
+        for seg in inner.split(',') {
+            let s = seg.trim();
+            if let Some(lit) = s.strip_prefix('"').and_then(|x| x.strip_suffix('"')) {
+                segs.push(lit.to_string());
+            } else {
+                segs.push(format!("{{{s}}}"));
+            }
+        }
+        let route = format!("/{}", segs.join("/"));
+        assert!(
+            registered.contains(route.as_str()),
+            "handled route `{route}` is missing from api::ROUTES"
+        );
+    }
 }

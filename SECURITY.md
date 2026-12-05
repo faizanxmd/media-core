@@ -32,11 +32,11 @@ The downloader (aria2) listens on localhost only, with a random password.
 - **Its own user.** The server runs as your user and can write wherever that user can. The settings and keys are protected by file permissions (0600), not encryption: anyone who can read that user's files can read `cli.token` and is an admin.
 - **Hostile media files.** ffmpeg, aria2 and 7-Zip aren't sandboxed. A booby-trapped file or archive is handled by them as your user.
 - **Other web services on the same computer.** Browsers send cookies to every port of a host name, so another web service on the server's own name and address would receive the browser's key. Don't run untrusted web services on the same computer under the same name.
-- **Use away from home.** Not in version 1. A future add-on will plug in through a single hook ([docs/remote.md](docs/remote.md)) with its own protection.
+- **Use away from home.** Not supported; Media Core is home-LAN only.
 
 ## Don't
 
-- Forward ports 8780 or 8790 on the router. The server refuses outside addresses anyway, but don't rely on one check.
+- Forward ports 8790 or 8791 on the router. The server refuses outside addresses anyway, but don't rely on one check.
 - Put a reverse proxy in front of it without understanding the address and host checks: a proxy on the same computer makes every request look local.
 - Run it as root. `install` refuses to.
 
@@ -46,11 +46,11 @@ Every release has a `SHA256SUMS` covering all its files (the one-line install an
 
 ```sh
 sha256sum -c SHA256SUMS --ignore-missing
-gh attestation verify media-core-engine-linux-amd64 --repo faizanxmd/media-core
+gh attestation verify core-engine-linux-amd64 --repo faizanxmd/media-core
 ```
 
 The apps are signed with one key for every release. Its certificate's SHA-256 fingerprint is printed in the log of every release build (`apksigner verify --print-certs`); Android refuses an update signed with any other key.
 
 ## Supported versions
 
-Only the latest release gets security fixes. `media-core-engine upgrade` installs it.
+Only the latest release gets security fixes. Re-run `install.sh` to upgrade `core-engine`.
