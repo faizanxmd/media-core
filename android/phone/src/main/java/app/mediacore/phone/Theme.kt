@@ -17,6 +17,9 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.draggable
+import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -55,11 +58,13 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -82,6 +87,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.launch
 
 // The phone's look: monochrome graphite and white (notes/phone-mockups.html, v4). A value that isn't here doesn't get used.
 val Base = Color(0xFF0B0C0F) // every page
@@ -360,6 +366,9 @@ fun Sheet(onDismiss: () -> Unit, title: String? = null, content: @Composable Col
         onDispose { Sheets.open-- }
     }
     val shown = remember { MutableTransitionState(false).apply { targetState = true } }
+    val scope = rememberCoroutineScope()
+    val dragY = remember { Animatable(0f) }
+    val dismissPx = with(LocalDensity.current) { 88.dp.toPx() }
     Box(Modifier.fillMaxSize()) {
         AnimatedVisibility(shown, enter = fadeIn(tween(Motion.FadeInMs))) {
             Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.6f)).clickable(remember { MutableInteractionSource() }, null, onClick = onDismiss))
@@ -369,7 +378,22 @@ fun Sheet(onDismiss: () -> Unit, title: String? = null, content: @Composable Col
             enter = slideInVertically(spring(0.9f, 500f)) { it } + fadeIn(tween(Motion.FadeInMs)),
         ) {
             Column(
-                Modifier.fillMaxWidth().clip(RoundedCornerShape(topStart = 26.dp, topEnd = 26.dp)).background(Raised)
+                Modifier.fillMaxWidth()
+                    .graphicsLayer { translationY = dragY.value.coerceAtLeast(0f) }
+                    .clip(RoundedCornerShape(topStart = 26.dp, topEnd = 26.dp)).background(Raised)
+                    .draggable(
+                        orientation = Orientation.Vertical,
+                        state = rememberDraggableState { delta ->
+                            scope.launch { dragY.snapTo((dragY.value + delta).coerceAtLeast(0f)) }
+                        },
+                        onDragStopped = { velocity ->
+                            if (dragY.value > dismissPx || velocity > 900f) {
+                                onDismiss()
+                            } else {
+                                scope.launch { dragY.animateTo(0f, spring(Motion.Damping, Motion.Stiffness)) }
+                            }
+                        },
+                    )
                     .clickable(remember { MutableInteractionSource() }, null) {}
                     .navigationBarsPadding().imePadding().padding(start = 20.dp, end = 20.dp, bottom = 20.dp),
             ) {
