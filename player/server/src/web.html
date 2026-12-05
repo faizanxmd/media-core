@@ -205,6 +205,14 @@ td.y,td.f{color:var(--ink2)}
 .spec dd div+div{margin-top:3px}
 .spec dd .mono{font:12.5px var(--mono);color:var(--ink2)}
 .spec dd .q{color:var(--ink3)}
+.about{max-width:62ch;margin-top:14px;color:var(--ink2);font-size:13.5px;line-height:1.6}
+.season{cursor:pointer;user-select:none;border-radius:4px}
+.season .sh{display:flex;align-items:center;gap:8px;color:var(--ink2);font-weight:500}
+.season .sh i{font-style:normal;width:10px;color:var(--ink3)}
+.season .sh .q{color:var(--ink3);font-weight:400}
+.season:hover .sh,.season:focus-visible .sh{color:var(--ink)}
+.season:focus-visible{outline:1px solid var(--line3);outline-offset:2px}
+.season .d{cursor:default}
 
 /* ---------- lists ---------- */
 .list>.row{display:grid;align-items:center;gap:20px;min-height:58px;border-bottom:1px solid var(--line);padding:0 4px}
@@ -434,6 +442,7 @@ try { mode = localStorage.getItem('mc_mode') === 'wall' ? 'wall' : 'index'; } ca
 let tab = 'library', openId = null, signed = false;
 let lib = [], libFilter = 'all', jobs = [], sys = null, waiting = [], devices = [];
 const showFmt = new Map(); // show id -> format from its first episode
+const seasonsOpen = new Map(); // show id -> Set of expanded season numbers
 
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 function bytes(n) {
@@ -892,28 +901,60 @@ function openItem(id) {
         <p class="meta">${meta}</p>
         <div class="actions" id="rActs"></div>
         <div id="rMatch"></div>
-        ${show ? `<div id="rShow"><div class="skel" style="height:120px;margin-top:36px"></div></div>` : specHtml(it)}
+        ${show ? `<div id="rShow"><div class="skel" style="height:120px;margin-top:36px"></div></div>` : `${aboutHtml(it)}<div id="rSpec">${specHtml(it)}</div>`}
       </div></div>`;
   pics($('record'));
   paintActs(it);
   if (nm || fixOpen) paintMatch(it);
+  if (!show && it.info) api('/api/v1/item/' + encodeURIComponent(id)).then(d => {
+    const full = d.item || d;
+    if (openId === id && $('rSpec') && full.info?.chapters?.length) $('rSpec').innerHTML = specHtml({ ...it, info: { ...it.info, chapters: full.info.chapters } });
+  }).catch(() => {});
   if (show) api('/api/v1/item/' + encodeURIComponent(id)).then(d => {
     if (openId !== id || !$('rShow')) return;
     const full = d.item || d;
     $('rShow').innerHTML = missHtml(it, full) + `<section class="sec"><h3>Episodes</h3>${epsHtml(full)}</section>`;
     wireDeletes(it, full);
+    wireSeasons(it);
   }).catch(err => { if ($('rShow')) $('rShow').innerHTML = `<div class="none" style="margin-top:36px">${esc(err.message)}</div>`; });
 }
 const LANG = { en: 'English', eng: 'English', und: 'Unknown' };
 const MIME = { 'application/x-subrip': 'SRT', 'text/vtt': 'WebVTT', 'text/x-ssa': 'ASS', 'text/x-ass': 'ASS' };
+// Width over height, snapped to the ratios films are actually framed in.
+function aspect(w, h) {
+  if (!w || !h) return '';
+  const r = w / h;
+  const near = x => Math.abs(r - x) < 0.025;
+  return near(2.35) ? '2.35:1' : r > 2.36 && r < 2.43 ? '2.39:1' : near(1.85) ? '1.85:1'
+    : near(16 / 9) ? '16:9' : near(4 / 3) ? '4:3' : r.toFixed(2) + ':1';
+}
+const fpsOf = f => f ? `${+f.toFixed(3)} fps` : '';
+// A track's own title, only when it says something the codec line doesn't.
+function trackLine(t, title) {
+  const words = (title || '').toLowerCase().match(/[a-z0-9.+]+/g) || [];
+  const extra = words.some(w => !t.toLowerCase().includes(w));
+  return esc(t) + (extra ? `<span class="q"> · ${esc(title)}</span>` : '');
+}
+// TMDB's side of a film: the story, plus genre, director and rating.
+function aboutHtml(it) {
+  const m = it.meta || {};
+  const row = (k, v) => v ? `<dt>${k}</dt><dd>${v}</dd>` : '';
+  const list = x => esc((Array.isArray(x) ? x : x ? [x] : []).join(', '));
+  const rating = [m.rating ? `<span class="num">${Number(m.rating).toFixed(1)}</span><span class="q"> / 10</span>` : '', m.cert ? esc(m.cert) : '']
+    .filter(Boolean).join('<span class="q"> · </span>');
+  const rows = row('Genre', list(m.genres)) + row('Director', list(m.director)) + row('Rating', rating);
+  if (!m.overview && !rows) return '';
+  return `<section class="sec"><h3>Details</h3>${m.overview ? `<p class="about">${esc(m.overview)}</p>` : ''}${rows ? `<dl class="spec" style="margin-top:12px">${rows}</dl>` : ''}</section>`;
+}
 // The probed file: picture, every sound track, subtitles and the file's own name.
 function specHtml(it) {
   const i = it.info;
   if (!i && !it.file) return '';
   const row = (k, v) => v ? `<dt>${k}</dt><dd>${v}</dd>` : '';
-  const video = i ? [i.vcodec, i.w && i.h ? `${i.w}×${i.h}` : i.res, i.hdr, i.mbps ? `${i.mbps} Mb/s` : '']
-    .filter(Boolean).map(esc).join('<span class="sep q"> · </span>') : '';
-  const audio = (i?.tracks?.length ? i.tracks : i?.audio ? [i.audio] : []).map(t => `<div>${esc(t)}</div>`).join('');
+  const dot = '<span class="sep q"> · </span>';
+  const video = i ? [i.vcodec, i.hdr, i.mbps ? `${i.mbps} Mb/s` : ''].filter(Boolean).map(esc).join(dot) : '';
+  const picture = i ? [i.w && i.h ? `${i.w}×${i.h}` : i.res, aspect(i.w, i.h), fpsOf(i.fps)].filter(Boolean).map(esc).join(dot) : '';
+  const audio = (i?.tracks?.length ? i.tracks : i?.audio ? [i.audio] : []).map((t, n) => `<div>${trackLine(t, i.track_titles?.[n])}</div>`).join('');
   // Inside the file: languages, and the format when there's only one kind to name.
   const inner = (i?.subs || []).map(l => LANG[l] || l);
   const image = i?.pgs && inner.length === 1;
@@ -921,8 +962,11 @@ function specHtml(it) {
     ...inner.map(l => `<div>${esc(l)}${image ? '<span class="q"> · PGS</span>' : ''}</div>`),
     ...(it.subs || []).map(x => `<div>${esc(x.label || LANG[x.lang] || x.lang || 'Unknown')}<span class="q"> · ${esc(MIME[x.mime] || 'External')}${x.forced ? ' · Forced' : ''}</span></div>`),
   ].join('') || '<span class="q">None</span>';
+  // A zero-length marker at the very end isn't a chapter anyone can jump to.
+  const chapters = (i?.chapters || []).filter(c => c.end - c.start > 1).length;
+  const ext = (it.file || '').match(/\.([a-z0-9]{2,4})$/i)?.[1] || i?.container || '';
   return `<section class="sec"><h3>Media</h3><dl class="spec">
-    ${row('Video', video)}${row('Audio', audio)}${i ? row('Subtitles', subs) : ''}${row('File', it.file ? `<span class="mono">${esc(it.file)}</span>` : '')}
+    ${row('Video', video)}${row('Picture', picture)}${row('Audio', audio)}${i ? row('Subtitles', subs) : ''}${row('Chapters', chapters ? `<span class="num">${chapters}</span>` : '')}${row('Container', esc(ext.toUpperCase()))}${row('File', it.file ? `<span class="mono">${esc(it.file)}</span>` : '')}
   </dl></section>`;
 }
 // Aired episodes that aren't here, by season: a season with nothing on disk is one line.
@@ -935,11 +979,34 @@ function missHtml(it, full) {
     have.get(g.season) ? `<span class="miss">${g.episodes.map(e => `<span>S${pad(g.season)}E${pad(e)}</span>`).join('')}</span>`
       : `<span class="v num">Missing all ${g.episodes.length}</span>`}</div>`).join('')}</section>`;
 }
+// Seasons fold: the first one starts open, the rest closed, and the choice sticks per show.
 function epsHtml(full) {
   if (!full.seasons?.length) return '<div class="none" style="margin-top:14px">None</div>';
-  return full.seasons.map(s => `<div class="season"><span>Season ${s.season ?? ''}</span><span class="spacer"></span>${s.id && s.size ? `<span class="d"><button class="tlink red" type="button" data-del="${esc(s.id)}" data-size="${s.size}" data-what="Season ${s.season}">Delete season · <span class="num">${bytes(s.size)}</span></button></span>` : ''}</div>` + (s.episodes || []).map(e =>
+  if (!seasonsOpen.has(full.id)) seasonsOpen.set(full.id, new Set([String(full.seasons[0].season)]));
+  const open = seasonsOpen.get(full.id);
+  return full.seasons.map(s => {
+    const n = (s.episodes || []).length, on = open.has(String(s.season));
+    return `<div class="season" role="button" tabindex="0" aria-expanded="${on}" data-season="${esc(String(s.season ?? ''))}"><span class="sh"><i aria-hidden="true">${on ? '▾' : '▸'}</i>Season ${s.season ?? ''}<span class="q">· <span class="num">${n}</span> episode${n === 1 ? '' : 's'}</span></span><span class="spacer"></span>${s.id && s.size ? `<span class="d"><button class="tlink red" type="button" data-del="${esc(s.id)}" data-size="${s.size}" data-what="Season ${s.season}">Delete season · <span class="num">${bytes(s.size)}</span></button></span>` : ''}</div><div class="eps"${on ? '' : ' hidden'}>` + (s.episodes || []).map(e =>
     `<div class="ep"><span class="c">E${pad(e.episode)}</span><span class="n">${esc(e.meta?.title || e.title || '')}</span><span class="s num">${esc([fmtOf(e.info), e.size ? bytes(e.size) : ''].filter(Boolean).join(' · '))}</span>`
-    + `<span class="d">${e.id && e.size ? `<button class="tlink red" type="button" data-del="${esc(e.id)}" data-size="${e.size}" data-what="S${pad(s.season)}E${pad(e.episode)}" aria-label="Delete S${pad(s.season)}E${pad(e.episode)}">Delete</button>` : ''}</span></div>`).join('')).join('');
+    + `<span class="d">${e.id && e.size ? `<button class="tlink red" type="button" data-del="${esc(e.id)}" data-size="${e.size}" data-what="S${pad(s.season)}E${pad(e.episode)}" aria-label="Delete S${pad(s.season)}E${pad(e.episode)}">Delete</button>` : ''}</span></div>`).join('') + '</div>';
+  }).join('');
+}
+function wireSeasons(show) {
+  const open = seasonsOpen.get(show.id);
+  $('rShow').querySelectorAll('.season').forEach(h => {
+    const flip = () => {
+      const on = h.getAttribute('aria-expanded') !== 'true', key = h.dataset.season;
+      h.setAttribute('aria-expanded', on);
+      h.querySelector('.sh i').textContent = on ? '▾' : '▸';
+      h.nextElementSibling.hidden = !on;
+      if (open) on ? open.add(key) : open.delete(key);
+    };
+    h.onclick = flip;
+    h.onkeydown = e => { if (e.target === h && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); flip(); } };
+    // Delete season and its inline confirm never fold the season.
+    const d = h.querySelector('.d');
+    if (d) { d.onclick = e => e.stopPropagation(); d.onkeydown = e => e.stopPropagation(); }
+  });
 }
 // One-step confirm in place: the button turns into "Delete <size>" + Keep.
 function wireDeletes(show, full) {
