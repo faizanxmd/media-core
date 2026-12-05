@@ -3,749 +3,1009 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#141518">
 <title>Media Core</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230b0e14'/%3E%3Cpath d='M11 9.5l12 6.5-12 6.5V9.5z' fill='%233b82f6'/%3E%3C/svg%3E">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23141518'/%3E%3Crect x='7' y='9' width='18' height='14' rx='2' fill='none' stroke='%2388c9a8' stroke-width='2.4'/%3E%3Cpath d='M14 13l5 3-5 3z' fill='%2388c9a8'/%3E%3C/svg%3E">
 <style>
-  :root{
-    --bg:#090b10;--bg2:#0e1118;--card:#121620;--card2:#171c29;--line:#222838;--line2:#2e364a;
-    --text:#f1f5f9;--muted:#8b95a8;--accent:#3b82f6;--accent-h:#2563eb;
-    --ok:#22c55e;--ok-bg:#0f281a;--warn:#f59e0b;--warn-bg:#2a1f0d;--err:#ef4444;--err-bg:#2c1418;
-    --dv:#a855f7;--dv-bg:#241436;--hdr:#38bdf8;--hdr-bg:#0f2536;
-  }
-  *{box-sizing:border-box}
-  html,body{margin:0;background:var(--bg);color:var(--text);font:14px/1.5 -apple-system,BlinkMacSystemFont,"Inter","Segoe UI",Roboto,sans-serif;-webkit-font-smoothing:antialiased}
-  .num{font-variant-numeric:tabular-nums}
-  a{color:inherit;text-decoration:none}
+:root{
+  --ground:#141518;--raise:#1b1c20;--raise2:#222429;--sunk:#0f1013;
+  --rule:#2a2c32;--rule2:#373a42;
+  --ink:#ecebe6;--ink2:#a9a8a2;--ink3:#908f89;
+  --go:#88c9a8;--go-ink:#0f2219;--go-wash:rgba(136,201,168,.12);
+  --tape:#e7b555;--tape-wash:rgba(231,181,85,.13);
+  --stop:#ee7a69;--stop-wash:rgba(238,122,105,.13);
+  --r:8px;--r2:12px;
+  --ease:cubic-bezier(.16,1,.3,1);
+  --sans:ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;
+  --mono:ui-monospace,"SF Mono","Cascadia Mono",Menlo,Consolas,monospace;
+}
+*{box-sizing:border-box}
+html{background:var(--ground);color-scheme:dark;scrollbar-color:var(--rule2) var(--ground)}
+body{margin:0;background:var(--ground);color:var(--ink);font:14px/1.5 var(--sans);-webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility}
+::selection{background:var(--go);color:var(--go-ink)}
+:focus-visible{outline:2px solid var(--go);outline-offset:2px;border-radius:4px}
+button,input,select{font:inherit;color:inherit}
+button{cursor:pointer;touch-action:manipulation;-webkit-tap-highlight-color:transparent}
+button:disabled{cursor:default;opacity:.5}
+a{color:var(--go);text-underline-offset:3px}
+h1,h2,h3{margin:0;font-weight:600;letter-spacing:-.01em;text-wrap:balance}
+.num{font-variant-numeric:tabular-nums}
+.hide{display:none!important}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+svg.i{width:16px;height:16px;flex:none;fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
 
-  header{position:sticky;top:0;z-index:20;background:rgba(9,11,16,.88);backdrop-filter:blur(12px);border-bottom:1px solid var(--line)}
-  .hbar{max-width:1160px;margin:0 auto;padding:12px 20px;display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap}
-  .brand{display:flex;align-items:center;gap:10px;font-weight:700;font-size:15px;letter-spacing:-.1px}
-  .brand svg{width:24px;height:24px;flex-shrink:0}
-  nav{display:flex;gap:4px;flex-wrap:wrap}
-  nav button{background:none;border:1px solid transparent;color:var(--muted);padding:7px 13px;border-radius:8px;cursor:pointer;font:600 13px/1 inherit;display:inline-flex;align-items:center;gap:6px;transition:all .15s}
-  nav button:hover{color:var(--text);background:var(--card)}
-  nav button.active{background:var(--card2);color:var(--text);border-color:var(--line)}
-  .badge{font-size:11px;font-weight:700;padding:1px 6px;border-radius:999px;background:var(--accent);color:#fff}
-  .badge.warn{background:var(--warn);color:#111}
+/* status strip */
+.strip{height:30px;display:flex;align-items:center;gap:22px;padding:0 24px;background:var(--sunk);border-bottom:1px solid var(--rule);font-size:12px;color:var(--ink2);white-space:nowrap;overflow:hidden}
+.strip .cell{display:flex;align-items:center;gap:8px}
+.strip b{color:var(--ink);font-weight:500}
+.meter{width:72px;height:4px;border-radius:2px;background:var(--rule2);overflow:hidden}
+.meter i{display:block;height:100%;background:var(--ink2)}
+.meter.low i{background:var(--stop)}
+.strip .push{margin-left:auto}
+.dot{width:7px;height:7px;border-radius:50%;background:var(--ink3);flex:none}
+.dot.go{background:var(--go)}.dot.tape{background:var(--tape)}.dot.stop{background:var(--stop)}
+.pairflag{display:flex;align-items:center;gap:6px;color:var(--tape);background:var(--tape-wash);border:0;border-radius:99px;padding:2px 10px;font-size:12px}
 
-  .pill{font-size:11px;font-weight:600;padding:3px 9px;border-radius:999px;background:var(--card2);color:var(--muted);border:1px solid var(--line);display:inline-flex;align-items:center;gap:5px;white-space:nowrap}
-  .pill.ok{color:var(--ok);background:var(--ok-bg);border-color:#1a422b}
-  .pill.err{color:#fca5a5;background:var(--err-bg);border-color:#4d1f26}
-  .pill.warn{color:#fcd34d;background:var(--warn-bg);border-color:#523a14}
-  .pill.dv{color:#d8b4fe;background:var(--dv-bg);border-color:#4a2574}
-  .pill.hdr{color:#7dd3fc;background:var(--hdr-bg);border-color:#1c4766}
-  .dot{width:6px;height:6px;border-radius:50%;background:currentColor}
+/* header */
+.top{position:sticky;top:0;z-index:30;background:rgba(20,21,24,.94);backdrop-filter:saturate(1.2) blur(10px);border-bottom:1px solid var(--rule)}
+.bar{display:flex;align-items:center;gap:28px;padding:0 24px;height:56px}
+.brand{display:flex;align-items:center;gap:10px;font-weight:600;font-size:15px;letter-spacing:-.01em}
+.brand svg{width:22px;height:22px}
+nav{display:flex;gap:2px;height:100%}
+nav a{display:flex;align-items:center;gap:7px;padding:0 12px;height:100%;color:var(--ink2);text-decoration:none;font-weight:500;border-bottom:2px solid transparent;margin-bottom:-1px}
+nav a:hover{color:var(--ink)}
+nav a[aria-current=page]{color:var(--ink);border-bottom-color:var(--go)}
+.count{min-width:18px;padding:0 5px;border-radius:9px;background:var(--raise2);color:var(--ink2);font-size:11px;line-height:18px;text-align:center}
+.count.tape{background:var(--tape);color:#20180a}
+.add{margin-left:auto;display:flex;align-items:center;gap:8px;width:min(440px,40vw);height:34px;padding:0 4px 0 11px;background:var(--raise);border:1px solid var(--rule);border-radius:var(--r);transition:border-color .2s}
+.add:focus-within{border-color:var(--go)}
+.add svg{color:var(--ink3)}
+.add input{flex:1;min-width:0;background:none;border:0;outline:0;font-size:13px}
+.add input::placeholder{color:var(--ink3)}
+kbd{font:11px var(--mono);color:var(--ink3);border:1px solid var(--rule2);border-radius:4px;padding:1px 5px}
 
-  main{max-width:1160px;margin:24px auto;padding:0 20px 72px}
-  .card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:18px 20px;margin-bottom:16px}
-  .card-h{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:14px;flex-wrap:wrap}
-  h2{margin:0;font-size:15px;font-weight:600;letter-spacing:-.1px}
-  h3{margin:0 0 8px;font-size:13px;font-weight:600;color:var(--muted);text-transform:uppercase;letter-spacing:.5px}
-  .meta{color:var(--muted);font-size:12px}
+/* layout */
+main{padding:28px 24px 80px;max-width:1480px;margin:0 auto}
+.head{display:flex;align-items:flex-end;gap:16px;margin-bottom:20px;flex-wrap:wrap}
+.head h1{font-size:22px}
+.head .sub{color:var(--ink2);font-size:13px}
+.head .tools{margin-left:auto;display:flex;gap:8px;align-items:center}
 
-  .row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
-  input,select{background:var(--bg2);border:1px solid var(--line);color:var(--text);padding:9px 12px;border-radius:9px;font:inherit;outline:none;transition:border-color .15s}
-  input:focus,select:focus{border-color:var(--accent)}
-  input.grow{flex:1;min-width:200px}
+/* controls */
+.btn{display:inline-flex;align-items:center;gap:7px;height:32px;padding:0 13px;border-radius:var(--r);border:1px solid var(--rule2);background:var(--raise);font-size:13px;font-weight:500;white-space:nowrap;transition:background .15s,border-color .15s}
+.btn:hover:not(:disabled){background:var(--raise2);border-color:#454852}
+.btn.go{background:var(--go);border-color:var(--go);color:var(--go-ink)}
+.btn.go:hover:not(:disabled){background:#9dd6b8;border-color:#9dd6b8}
+.btn.stop{color:var(--stop);border-color:rgba(238,122,105,.35);background:transparent}
+.btn.stop:hover:not(:disabled){background:var(--stop-wash);border-color:var(--stop)}
+.btn.stop.solid{background:var(--stop);border-color:var(--stop);color:#2a0d08}
+.btn.ghost{border-color:transparent;background:transparent;color:var(--ink2)}
+.btn.ghost:hover:not(:disabled){color:var(--ink);background:var(--raise)}
+.btn.sm{height:28px;padding:0 10px;font-size:12px}
+.btn.icon{width:32px;padding:0;justify-content:center}
+.field{height:34px;padding:0 11px;background:var(--raise);border:1px solid var(--rule);border-radius:var(--r);outline:0;font-size:13px;min-width:0}
+.field:focus{border-color:var(--go)}
+.field::placeholder{color:var(--ink3)}
+.chips{display:flex;gap:6px;flex-wrap:wrap}
+.chip{display:inline-flex;align-items:center;gap:7px;height:30px;padding:0 12px;border-radius:99px;border:1px solid var(--rule);background:transparent;color:var(--ink2);font-size:13px;font-weight:500}
+.chip:hover{color:var(--ink);border-color:var(--rule2)}
+.chip[aria-pressed=true]{background:var(--ink);border-color:var(--ink);color:var(--ground)}
+.chip[aria-pressed=true] .count{background:rgba(0,0,0,.14);color:inherit}
+.chip .count.tape{background:var(--tape);color:#20180a}
+.libbar{display:flex;gap:12px;align-items:center;margin-bottom:22px;flex-wrap:wrap}
+.libbar .field{width:240px}
 
-  .btn{background:var(--accent);color:#fff;border:1px solid transparent;padding:8px 15px;border-radius:9px;font:600 13px/1.2 inherit;cursor:pointer;display:inline-flex;align-items:center;gap:6px;transition:all .15s}
-  .btn:hover{background:var(--accent-h)}
-  .btn.sec{background:var(--card2);color:var(--text);border-color:var(--line)}
-  .btn.sec:hover{border-color:var(--line2);background:#1d2435}
-  .btn.danger{background:var(--err-bg);color:#fca5a5;border-color:#4d1f26}
-  .btn.danger:hover{background:#3c181e}
-  .btn.sm{padding:6px 11px;font-size:12px}
-  .btn:disabled{opacity:.45;cursor:default}
+/* poster grid */
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(148px,1fr));gap:26px 18px}
+.tile{all:unset;display:flex;flex-direction:column;gap:9px;cursor:pointer;min-width:0}
+.tile:focus-visible{outline:2px solid var(--go);outline-offset:4px;border-radius:var(--r)}
+.art{position:relative;aspect-ratio:2/3;border-radius:var(--r);overflow:hidden;background:var(--raise);box-shadow:0 1px 2px rgba(0,0,0,.4),0 8px 20px -10px rgba(0,0,0,.6);transition:transform .35s var(--ease),box-shadow .35s var(--ease)}
+.tile:hover .art{transform:translateY(-3px);box-shadow:0 2px 4px rgba(0,0,0,.4),0 16px 30px -12px rgba(0,0,0,.75)}
+.art img{width:100%;height:100%;object-fit:cover;display:block}
+.blank{position:absolute;inset:0;display:flex;flex-direction:column;justify-content:flex-end;padding:12px;background:var(--raise);border:1px dashed var(--rule2);border-radius:var(--r)}
+.blank b{font-size:15px;font-weight:600;line-height:1.25;color:var(--ink);word-break:break-word}
+.blank span{font-size:12px;color:var(--ink3);margin-top:4px}
+.flags{position:absolute;left:8px;top:8px;right:8px;display:flex;gap:5px;flex-wrap:wrap}
+.flag{display:inline-flex;align-items:center;gap:5px;height:22px;padding:0 8px;border-radius:6px;font-size:11px;font-weight:600;background:rgba(15,16,19,.86);color:var(--ink);backdrop-filter:blur(4px)}
+.flag.tape{background:var(--tape);color:#20180a}
+.flag.stop{background:var(--stop);color:#2a0d08}
+.cap{display:flex;flex-direction:column;gap:1px;min-width:0}
+.cap b{font-weight:500;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.cap span{font-size:12px;color:var(--ink3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.cap .big{color:var(--ink2)}
+.empty{padding:64px 0;text-align:center;color:var(--ink2)}
+.empty b{display:block;color:var(--ink);font-size:15px;font-weight:600;margin-bottom:4px}
 
-  .seg{display:inline-flex;background:var(--bg2);border:1px solid var(--line);border-radius:9px;padding:2px}
-  .seg button{background:none;border:none;color:var(--muted);padding:6px 12px;border-radius:7px;font:600 12px/1 inherit;cursor:pointer}
-  .seg button.active{background:var(--card2);color:var(--text)}
+/* lists (downloads, devices, events) */
+.rows{border-top:1px solid var(--rule)}
+.row{display:grid;align-items:center;gap:16px;padding:14px 4px;border-bottom:1px solid var(--rule)}
+.job{grid-template-columns:minmax(0,1fr) 210px auto}
+.job .t{font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.job .m{font-size:12px;color:var(--ink2);margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.job .m.stop{color:var(--stop);white-space:normal}
+.track{height:6px;border-radius:3px;background:var(--rule);overflow:hidden}
+.track i{display:block;height:100%;background:var(--go);transition:width .6s var(--ease)}
+.track.paused i{background:var(--ink3)}
+.track.done i{background:var(--rule2)}
+.track.failed i{background:var(--stop)}
+.pct{font-size:12px;color:var(--ink2);margin-top:5px;display:flex;justify-content:space-between}
+.acts{display:flex;gap:6px;justify-content:flex-end}
+.state{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--ink2)}
+.dropzone{display:flex;gap:10px;margin-bottom:28px}
+.dropzone .field{flex:1;height:42px;font-size:14px}
+.dropzone .btn{height:42px;padding:0 18px}
+.hint{font-size:12px;color:var(--ink3);margin:-18px 0 26px}
 
-  .toast{position:fixed;bottom:22px;right:22px;z-index:50;padding:11px 16px;border-radius:10px;font-size:13px;font-weight:500;box-shadow:0 12px 32px rgba(0,0,0,.45);border:1px solid var(--line);background:var(--card2);color:var(--text);max-width:380px;transition:opacity .2s,transform .2s}
-  .toast.ok{border-color:#1a422b;background:var(--ok-bg);color:#86efac}
-  .toast.err{border-color:#4d1f26;background:var(--err-bg);color:#fca5a5}
+.section{margin-top:36px}
+.section:first-child{margin-top:0}
+.section>h2{font-size:15px;margin-bottom:12px;display:flex;align-items:center;gap:10px}
+.section>h2 .btn{margin-left:auto}
+.dev{grid-template-columns:28px minmax(0,1fr) auto auto}
+.dev .ic{color:var(--ink2)}
+.dev .t{font-weight:500}
+.dev .m{font-size:12px;color:var(--ink3)}
+.role{font-size:12px;color:var(--ink2);border:1px solid var(--rule2);border-radius:99px;padding:1px 9px}
+.role.admin{color:var(--go);border-color:rgba(136,201,168,.4)}
+.ask{grid-template-columns:28px minmax(0,1fr) auto;background:var(--tape-wash);border-radius:var(--r);border:0;padding:14px 12px;margin-bottom:8px}
+.ask .ic{color:var(--tape)}
+.code{font:600 15px var(--mono);letter-spacing:.08em}
 
-  .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(168px,1fr));gap:16px}
-  .tile{background:var(--bg2);border:1px solid var(--line);border-radius:12px;overflow:hidden;display:flex;flex-direction:column;cursor:pointer;transition:transform .16s,border-color .16s}
-  .tile:hover{transform:translateY(-2px);border-color:var(--line2)}
-  .poster{position:relative;width:100%;aspect-ratio:2/3;background:#141926;overflow:hidden}
-  .poster img{width:100%;height:100%;object-fit:cover;display:block}
-  .poster .ph{width:100%;height:100%;display:flex;align-items:center;justify-content:center;color:var(--muted);font-size:28px;font-weight:700;background:linear-gradient(135deg,#141926,#0e121c)}
-  .poster .tags{position:absolute;top:8px;left:8px;display:flex;gap:4px;flex-wrap:wrap}
-  .tile .info{padding:10px 11px 12px;display:flex;flex-direction:column;gap:3px}
-  .tile .t{font-weight:600;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+/* system */
+.cols{display:grid;grid-template-columns:minmax(0,1.15fr) minmax(0,1fr);gap:48px}
+.gauges{display:grid;grid-template-columns:repeat(3,1fr);gap:0;border:1px solid var(--rule);border-radius:var(--r2);overflow:hidden}
+.gauge{padding:16px 18px;border-right:1px solid var(--rule)}
+.gauge:last-child{border-right:0}
+.gauge .k{font-size:12px;color:var(--ink2)}
+.gauge .v{font-size:22px;font-weight:600;letter-spacing:-.01em;margin:4px 0 10px}
+.gauge .v small{font-size:13px;color:var(--ink2);font-weight:400;margin-left:4px}
+.gauge .meter{width:100%;height:5px}
+.gauge .s{font-size:12px;color:var(--ink3);margin-top:8px}
+.kv{display:grid;grid-template-columns:150px 1fr;row-gap:10px;column-gap:16px;font-size:13px}
+.kv dt{color:var(--ink2)}
+.kv dd{margin:0;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.play{grid-template-columns:minmax(0,1fr) 120px}
+.play .t{font-weight:500}
+.play .m{font-size:12px;color:var(--ink3)}
+.ev{grid-template-columns:86px 72px minmax(0,1fr);font-size:13px;padding:10px 4px;align-items:start}
+.ev time{color:var(--ink3)}
+.ev .kind{color:var(--stop);font-size:12px}
+.ev .msg{word-break:break-word}
+.update{display:flex;align-items:center;gap:12px;padding:12px 14px;border-radius:var(--r);background:var(--go-wash);margin-bottom:18px;font-size:13px}
+.update a{margin-left:auto}
 
-  .list{display:flex;flex-direction:column;gap:10px}
-  .item{display:flex;align-items:center;justify-content:space-between;gap:14px;padding:12px 14px;background:var(--bg2);border:1px solid var(--line);border-radius:10px;flex-wrap:wrap}
-  .bar{height:6px;background:var(--card2);border-radius:999px;overflow:hidden;margin-top:8px;width:100%}
-  .bar>i{display:block;height:100%;background:var(--accent);transition:width .3s}
-  .bar.ok>i{background:var(--ok)}
-  .bar.err>i{background:var(--err)}
+/* drawer */
+.scrim{position:fixed;inset:0;z-index:50;background:rgba(5,6,8,.55);opacity:0;transition:opacity .25s}
+.scrim.open{opacity:1}
+.drawer{position:fixed;top:0;right:0;bottom:0;z-index:51;width:min(560px,100vw);background:var(--raise);border-left:1px solid var(--rule);box-shadow:-24px 0 60px -20px rgba(0,0,0,.6);display:flex;flex-direction:column;transform:translateX(100%);transition:transform .38s var(--ease);overscroll-behavior:contain}
+.drawer.open{transform:none}
+.dhead{display:flex;gap:18px;padding:22px 22px 18px;border-bottom:1px solid var(--rule)}
+.dhead .art{width:96px;flex:none;box-shadow:none}
+.dhead .art .blank b{font-size:12px}
+.dhead h2{font-size:19px;line-height:1.25}
+.dhead .facts{font-size:13px;color:var(--ink2);margin-top:6px}
+.dhead .close{margin-left:auto;align-self:flex-start}
+.dbody{flex:1;overflow:auto;padding:20px 22px 28px}
+.dbody h3{font-size:13px;font-weight:600;color:var(--ink2);margin:26px 0 10px}
+.dbody h3:first-child{margin-top:0}
+.over{color:var(--ink2);font-size:13px;line-height:1.6;max-width:62ch;margin:0}
+.notice{display:flex;gap:10px;align-items:flex-start;padding:12px 14px;border-radius:var(--r);font-size:13px;margin-bottom:18px}
+.notice.tape{background:var(--tape-wash);color:#f2d49a}
+.notice.tape svg{color:var(--tape);margin-top:2px}
+.specs{display:grid;grid-template-columns:110px 1fr;row-gap:6px;font-size:13px;margin:0}
+.specs dt{color:var(--ink3)}
+.specs dd{margin:0}
+.miss{display:flex;flex-wrap:wrap;gap:6px}
+.miss span{font:12px var(--mono);padding:2px 7px;border-radius:5px;background:var(--tape-wash);color:#f2d49a}
+.eps{font-size:13px}
+.eps .s{color:var(--ink2);margin:12px 0 4px;font-size:12px}
+.eps .e{display:grid;grid-template-columns:64px minmax(0,1fr) auto;gap:10px;padding:5px 0;border-bottom:1px solid var(--rule)}
+.eps .e span:nth-child(2){white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.eps .e span:first-child,.eps .e span:last-child{color:var(--ink3);font-family:var(--mono);font-size:12px}
+.find{display:flex;gap:8px;margin-bottom:12px}
+.find .field{flex:1}
+.find .yr{flex:none;width:76px}
+.hits{display:flex;flex-direction:column;gap:6px}
+.hit{all:unset;display:grid;grid-template-columns:46px minmax(0,1fr) auto;gap:12px;align-items:center;padding:8px;border-radius:var(--r);border:1px solid var(--rule);cursor:pointer}
+.hit:hover{border-color:var(--rule2);background:var(--raise2)}
+.hit:focus-visible{outline:2px solid var(--go);outline-offset:1px}
+.hit img,.hit .ph{width:46px;aspect-ratio:2/3;border-radius:4px;object-fit:cover;background:var(--sunk)}
+.hit b{font-weight:500}
+.hit p{margin:2px 0 0;font-size:12px;color:var(--ink3);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.hit .cur{font-size:11px;color:var(--go)}
+.dfoot{display:flex;gap:8px;align-items:center;padding:14px 22px;border-top:1px solid var(--rule);background:var(--raise)}
+.dfoot .say{font-size:13px;color:var(--ink2);margin-right:auto}
+.dfoot .say b{color:var(--stop)}
 
-  .stats{display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:12px}
-  .stat{background:var(--bg2);border:1px solid var(--line);border-radius:11px;padding:13px 15px}
-  .stat .k{font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:.4px}
-  .stat .v{font-size:18px;font-weight:700;margin-top:4px}
+/* pairing pop-up + toasts */
+.dock{position:fixed;right:20px;bottom:20px;z-index:60;display:flex;flex-direction:column;gap:10px;align-items:flex-end;pointer-events:none}
+.pop{pointer-events:auto;width:340px;background:var(--raise2);border:1px solid var(--rule2);border-radius:var(--r2);box-shadow:0 18px 50px -12px rgba(0,0,0,.7);padding:16px;animation:rise .4s var(--ease)}
+.pop .h{display:flex;gap:10px;align-items:center;font-weight:600}
+.pop .h svg{color:var(--tape)}
+.pop .m{font-size:12px;color:var(--ink2);margin:6px 0 12px}
+.pop .acts{justify-content:flex-start}
+.toast{pointer-events:auto;display:flex;align-items:center;gap:12px;max-width:420px;padding:10px 14px;border-radius:var(--r);background:var(--ink);color:var(--ground);font-size:13px;font-weight:500;box-shadow:0 12px 30px -10px rgba(0,0,0,.6);animation:rise .35s var(--ease)}
+.toast.bad{background:var(--stop);color:#2a0d08}
+.toast button{all:unset;cursor:pointer;font-weight:600;text-decoration:underline;text-underline-offset:3px}
+@keyframes rise{from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:none}}
 
-  .apps-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:16px}
-  .app-card{background:var(--bg2);border:1px solid var(--line);border-radius:12px;padding:18px;display:flex;flex-direction:column;gap:10px}
+/* gate */
+.gate{max-width:420px;margin:12vh auto 0;padding:0 24px}
+.gate h1{font-size:22px;margin:18px 0 6px}
+.gate p{color:var(--ink2);margin:0 0 22px;font-size:14px}
+.gate .stack{display:flex;flex-direction:column;gap:10px}
+.gate .field{height:40px;font-size:14px}
+.gate .btn{height:40px;justify-content:center}
+.gate .or{display:flex;align-items:center;gap:12px;color:var(--ink3);font-size:12px;margin:14px 0}
+.gate .or:before,.gate .or:after{content:"";flex:1;height:1px;background:var(--rule)}
+.bigcode{font:600 30px var(--mono);letter-spacing:.12em;text-align:center;padding:18px;border:1px dashed var(--rule2);border-radius:var(--r2);margin-top:6px}
+.wait{font-size:13px;color:var(--ink2);text-align:center;margin-top:10px}
 
-  .modal-bg{position:fixed;inset:0;z-index:40;background:rgba(4,6,10,.76);backdrop-filter:blur(6px);display:flex;align-items:center;justify-content:center;padding:20px}
-  .modal{background:var(--card);border:1px solid var(--line2);border-radius:16px;width:100%;max-width:740px;max-height:88vh;overflow-y:auto;box-shadow:0 24px 64px rgba(0,0,0,.6)}
-  .modal-hero{position:relative;min-height:170px;background:#121723;padding:20px 22px;display:flex;align-items:flex-end;gap:18px;background-size:cover;background-position:center}
-  .modal-hero::before{content:"";position:absolute;inset:0;background:linear-gradient(180deg,rgba(18,22,32,.35),rgba(18,22,32,.97))}
-  .modal-hero>*{position:relative;z-index:1}
-  .modal-poster{width:92px;aspect-ratio:2/3;border-radius:8px;object-fit:cover;border:1px solid var(--line2);flex-shrink:0;background:#171d2c}
-  .modal-body{padding:18px 22px 22px;display:flex;flex-direction:column;gap:16px}
-  .modal-close{position:absolute;top:14px;right:14px;z-index:2;background:rgba(9,11,16,.7);border:1px solid var(--line2);color:var(--text);width:32px;height:32px;border-radius:8px;cursor:pointer;font-size:16px}
-  .ep-list{display:flex;flex-direction:column;gap:6px;max-height:280px;overflow-y:auto}
-  .ep{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:9px 12px;background:var(--bg2);border:1px solid var(--line);border-radius:8px;font-size:13px}
+.skel{background:linear-gradient(90deg,var(--raise) 0,var(--raise2) 50%,var(--raise) 100%);background-size:200% 100%;animation:sh 1.4s infinite linear;border-radius:var(--r)}
+@keyframes sh{to{background-position:-200% 0}}
 
-  .auth-wrap{max-width:460px;margin:48px auto}
-  .code-big{font-size:28px;font-weight:800;letter-spacing:4px;padding:12px 18px;background:var(--bg2);border:1px solid var(--line2);border-radius:10px;display:inline-block;margin:10px 0}
-  .hide{display:none!important}
-  @media (max-width:640px){
-    .hbar{padding:10px 14px}
-    main{padding:0 14px 60px}
-    .grid{grid-template-columns:repeat(auto-fill,minmax(136px,1fr));gap:12px}
-  }
+@media (max-width:900px){
+  .bar{gap:14px;padding:0 16px;flex-wrap:wrap;height:auto;padding-top:10px}
+  nav{order:3;width:100%;height:44px;overflow-x:auto}
+  .add{width:auto;flex:1}
+  main{padding:20px 16px 80px}
+  .strip{padding:0 16px;gap:14px}
+  .strip .opt{display:none}
+  .cols{grid-template-columns:1fr;gap:32px}
+  .job{grid-template-columns:minmax(0,1fr) auto}
+  .job>div:nth-child(2){grid-column:1/-1;order:3}
+  .grid{grid-template-columns:repeat(auto-fill,minmax(118px,1fr));gap:20px 12px}
+  .gauges{grid-template-columns:1fr}
+  .gauge{border-right:0;border-bottom:1px solid var(--rule)}
+  .add kbd{display:none}
+  .field,.add input{font-size:16px}
+}
+@media (prefers-reduced-motion:reduce){*,*:before,*:after{animation-duration:.01ms!important;transition-duration:.01ms!important}}
 </style>
 </head>
 <body>
-<header>
-  <div class="hbar">
-    <div class="brand">
-      <svg viewBox="0 0 32 32" fill="none" aria-hidden="true">
-        <rect width="32" height="32" rx="8" fill="#171c29" stroke="#2e364a"/>
-        <path d="M12 9.5L23.5 16L12 22.5V9.5Z" fill="#3b82f6"/>
-      </svg>
-      <span id="srvName">Media Core</span>
-      <span id="sysBadge" class="pill"><span class="dot"></span>connecting…</span>
-    </div>
-    <nav id="nav">
-      <button data-tab="library" class="active">Library</button>
-      <button data-tab="downloads">Downloads <span id="navJobs" class="badge hide">0</span></button>
-      <button data-tab="devices">Devices <span id="navWait" class="badge warn hide">0</span></button>
-      <button data-tab="apps">Apps</button>
-      <button data-tab="system">System</button>
-    </nav>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 14a4.5 4.5 0 0 0 6.4 0l3-3a4.5 4.5 0 0 0-6.4-6.4l-1 1"/><path d="M14 10a4.5 4.5 0 0 0-6.4 0l-3 3a4.5 4.5 0 0 0 6.4 6.4l1-1"/></symbol>
+  <symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></symbol>
+  <symbol id="i-down" viewBox="0 0 24 24"><path d="M12 4v11m-5-5 5 5 5-5M5 20h14"/></symbol>
+  <symbol id="i-pause" viewBox="0 0 24 24"><path d="M9 5v14M15 5v14"/></symbol>
+  <symbol id="i-play" viewBox="0 0 24 24"><path d="M7 5l12 7-12 7z"/></symbol>
+  <symbol id="i-tv" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="12" rx="2"/><path d="M8 21h8"/></symbol>
+  <symbol id="i-phone" viewBox="0 0 24 24"><rect x="7" y="3" width="10" height="18" rx="2"/><path d="M11 18h2"/></symbol>
+  <symbol id="i-laptop" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="10" rx="1.5"/><path d="M3 19h18"/></symbol>
+  <symbol id="i-key" viewBox="0 0 24 24"><circle cx="8" cy="15" r="4"/><path d="M11 12l8-8m-3 3 2 2"/></symbol>
+  <symbol id="i-warn" viewBox="0 0 24 24"><path d="M12 4 2.5 20h19z"/><path d="M12 10v4m0 3h0"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6"/><path d="m20 20-4.5-4.5"/></symbol>
+  <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 0-14.6-4.5L4 8m0-4v4h4M4 13a8 8 0 0 0 14.6 4.5L20 16m0 4v-4h-4"/></symbol>
+  <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16M10 11v6m4-6v6M6 7l1 13h10l1-13M9 7V4h6v3"/></symbol>
+  <symbol id="i-logo" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2.5"/><path d="M10 9.2v5.6l4.8-2.8z" fill="currentColor" stroke="none"/></symbol>
+</svg>
+
+<div id="app" class="hide">
+  <div class="strip" role="status" aria-live="off">
+    <span class="cell"><span>Disk</span><span class="meter" id="sDiskBar"><i style="width:0"></i></span><b class="num" id="sDisk">–</b><span>free</span></span>
+    <span class="cell" id="sDl"><span class="dot"></span><span>No downloads</span></span>
+    <span class="cell opt" id="sPlay"></span>
+    <span class="cell push opt" id="sVer"></span>
+    <button class="pairflag hide" id="sPair" type="button"><svg class="i" aria-hidden="true"><use href="#i-key"/></svg><span></span></button>
   </div>
-</header>
-
-<main>
-  <!-- First-run Setup Gate -->
-  <section id="setupView" class="card auth-wrap hide">
-    <h2>Welcome to Media Core</h2>
-    <p class="meta" style="margin:6px 0 14px">Enter the one-time setup code printed by <code>core-engine</code> to claim admin access on this browser.</p>
-    <div class="list">
-      <input id="setupCode" placeholder="Setup code (e.g. XXXX-XXXX)" autocomplete="off">
-      <input id="setupName" placeholder="Browser name" value="Web Manager">
-      <button class="btn" id="setupSubmit">Claim Server</button>
+  <header class="top">
+    <div class="bar">
+      <div class="brand"><svg class="i" aria-hidden="true" style="color:var(--go)"><use href="#i-logo"/></svg><span id="srvName">Media Core</span></div>
+      <nav aria-label="Sections">
+        <a href="#library" data-tab="library">Library</a>
+        <a href="#downloads" data-tab="downloads">Downloads <span class="count hide" id="nDl"></span></a>
+        <a href="#devices" data-tab="devices">Devices <span class="count tape hide" id="nDev"></span></a>
+        <a href="#system" data-tab="system">System <span class="count hide" id="nSys"></span></a>
+      </nav>
+      <form class="add" id="addForm" autocomplete="off">
+        <svg class="i" aria-hidden="true"><use href="#i-link"/></svg>
+        <label class="sr" for="addUrl">Download link</label>
+        <input id="addUrl" name="url" type="text" inputmode="url" spellcheck="false" placeholder="Paste a link or magnet to download…">
+        <kbd id="pasteKey" title="Paste a link anywhere on the page">Ctrl V</kbd>
+      </form>
     </div>
-  </section>
+  </header>
 
-  <!-- Auth / Pairing Gate -->
-  <section id="authView" class="card auth-wrap hide">
-    <h2>Sign in to Media Core</h2>
-    <p class="meta" style="margin:6px 0 14px">Pair this browser from an existing admin device, or sign in with a device key.</p>
-    <div class="list">
-      <div class="row">
-        <input id="tokInput" class="grow" type="password" placeholder="Device key (mc_…)">
-        <button class="btn" id="tokSave">Sign in</button>
+  <main id="main">
+    <section id="tab-library" hidden>
+      <div class="head">
+        <h1>Library</h1>
+        <span class="sub num" id="libSum"></span>
+        <div class="tools">
+          <button class="btn ghost sm" id="btnRescan" type="button"><svg class="i" aria-hidden="true"><use href="#i-refresh"/></svg>Rescan folders</button>
+        </div>
       </div>
-      <div class="row">
-        <button class="btn sec" id="pairBtn">Pair this browser</button>
+      <div class="libbar">
+        <label class="sr" for="libQ">Search the library</label>
+        <input class="field" id="libQ" type="search" placeholder="Search titles…" autocomplete="off">
+        <div class="chips" id="libChips" role="group" aria-label="Show">
+          <button class="chip" type="button" data-f="all" aria-pressed="true">Everything</button>
+          <button class="chip" type="button" data-f="movie" aria-pressed="false">Films</button>
+          <button class="chip" type="button" data-f="show" aria-pressed="false">Shows</button>
+          <button class="chip" type="button" data-f="match" aria-pressed="false">Needs a match <span class="count" id="cMatch">0</span></button>
+          <button class="chip" type="button" data-f="missing" aria-pressed="false">Missing episodes <span class="count" id="cMiss">0</span></button>
+          <button class="chip" type="button" data-f="big" aria-pressed="false">Biggest files</button>
+        </div>
       </div>
-      <div id="pairBox" class="hide">
-        <div class="meta">Approve this code on an admin device (Devices tab):</div>
-        <div id="pairCode" class="code-big num"></div>
-      </div>
-    </div>
-  </section>
+      <div class="grid" id="grid"></div>
+    </section>
 
-  <!-- Library -->
-  <section id="tab-library">
-    <div class="card">
-      <div class="card-h">
-        <div class="row" style="flex:1;min-width:220px">
-          <input id="libSearch" class="grow" placeholder="Search movies & shows…" style="max-width:340px">
-          <div class="seg" id="libFilter">
-            <button data-f="all" class="active">All</button>
-            <button data-f="movie">Movies</button>
-            <button data-f="show">Shows</button>
+    <section id="tab-downloads" hidden>
+      <div class="head">
+        <h1>Downloads</h1>
+        <span class="sub num" id="dlSum"></span>
+        <div class="tools"><button class="btn ghost sm" id="btnClear" type="button">Clear finished</button></div>
+      </div>
+      <form class="dropzone" id="dlForm" autocomplete="off">
+        <label class="sr" for="dlUrl">Download link</label>
+        <input class="field" id="dlUrl" type="text" inputmode="url" spellcheck="false" placeholder="https://… or magnet:?…">
+        <button class="btn go" type="submit"><svg class="i" aria-hidden="true"><use href="#i-down"/></svg>Download</button>
+      </form>
+      <p class="hint">The engine names it and files it under Films or TV Shows. If it can't tell what it is, it still downloads and shows up under Needs a match.</p>
+      <div class="rows" id="jobs"></div>
+    </section>
+
+    <section id="tab-devices" hidden>
+      <div class="section" id="askSec">
+        <h2>Asking to join</h2>
+        <div id="asks"></div>
+      </div>
+      <div class="section">
+        <h2>Paired devices</h2>
+        <div class="rows" id="devs"></div>
+      </div>
+    </section>
+
+    <section id="tab-system" hidden>
+      <div id="upd"></div>
+      <div class="cols">
+        <div>
+          <div class="section">
+            <h2>This machine</h2>
+            <div class="gauges" id="gauges"></div>
+          </div>
+          <div class="section">
+            <h2>Watching now</h2>
+            <div class="rows" id="playing"></div>
+          </div>
+          <div class="section">
+            <h2>Recent problems <button class="btn ghost sm hide" id="btnEvClear" type="button">Clear</button></h2>
+            <div class="rows" id="events"></div>
           </div>
         </div>
-        <div class="row">
-          <button class="btn sec sm" id="btnRescan">Rescan</button>
-          <button class="btn sec sm" id="btnTmdbSync">Sync TMDB</button>
+        <div>
+          <div class="section">
+            <h2>Engine</h2>
+            <dl class="kv num" id="engine"></dl>
+          </div>
+          <div class="section">
+            <h2>Helpers</h2>
+            <dl class="kv" id="tools"></dl>
+          </div>
+          <div class="section">
+            <h2>Upkeep</h2>
+            <div style="display:flex;gap:8px;flex-wrap:wrap">
+              <button class="btn" id="btnSync" type="button"><svg class="i" aria-hidden="true"><use href="#i-refresh"/></svg>Refresh TMDB details</button>
+              <button class="btn" id="btnRescan2" type="button"><svg class="i" aria-hidden="true"><use href="#i-refresh"/></svg>Rescan folders</button>
+            </div>
+          </div>
         </div>
       </div>
-      <div id="libGrid" class="grid"></div>
-    </div>
-  </section>
-
-  <!-- Downloads -->
-  <section id="tab-downloads" class="hide">
-    <div class="card">
-      <div class="card-h">
-        <h2>Add Download</h2>
-        <span class="meta">Tip: paste any HTTP link or magnet anywhere on the page</span>
-      </div>
-      <div class="row" style="margin-bottom:10px">
-        <input id="dlUrl" class="grow" placeholder="Paste HTTP link or magnet URI…">
-      </div>
-      <div class="row">
-        <select id="dlKind">
-          <option value="movie">Movie</option>
-          <option value="show">TV Show</option>
-        </select>
-        <input id="dlTitle" class="grow" placeholder="Title (e.g. Arrival)">
-        <input id="dlYear" type="number" style="width:96px" placeholder="Year">
-        <input id="dlSeason" type="number" style="width:92px" placeholder="Season" class="hide">
-        <input id="dlEp" type="number" style="width:92px" placeholder="Episode" class="hide">
-        <button class="btn" id="dlAdd">Download</button>
-      </div>
-    </div>
-    <div class="card">
-      <div class="card-h">
-        <h2>Jobs</h2>
-        <button class="btn sec sm" id="btnClear">Clear finished</button>
-      </div>
-      <div id="jobsList" class="list"><div class="meta">No downloads yet.</div></div>
-    </div>
-  </section>
-
-  <!-- Devices -->
-  <section id="tab-devices" class="hide">
-    <div class="card">
-      <div class="card-h"><h2>Waiting to Pair</h2></div>
-      <div id="waitList" class="list"><div class="meta">No devices waiting.</div></div>
-    </div>
-    <div class="card">
-      <div class="card-h"><h2>Paired Devices</h2></div>
-      <div id="devList" class="list"></div>
-    </div>
-  </section>
-
-  <!-- Apps -->
-  <section id="tab-apps" class="hide">
-    <div class="card">
-      <div class="card-h">
-        <h2>Android Apps</h2>
-        <span class="meta">Served directly by this engine · updates install in-app</span>
-      </div>
-      <div id="appsGrid" class="apps-grid"></div>
-    </div>
-  </section>
-
-  <!-- System -->
-  <section id="tab-system" class="hide">
-    <div class="card">
-      <div class="card-h">
-        <h2>Engine Telemetry</h2>
-        <button class="btn sec sm" id="btnSignOut">Sign out</button>
-      </div>
-      <div id="sysStats" class="stats"></div>
-    </div>
-    <div class="card">
-      <div class="card-h"><h2>System Tools</h2></div>
-      <div id="toolsInfo" class="list"></div>
-    </div>
-  </section>
-</main>
-
-<!-- Item Detail Modal -->
-<div id="modalBg" class="modal-bg hide">
-  <div class="modal" id="modalBox"></div>
+    </section>
+  </main>
 </div>
 
-<div id="toast" class="toast hide"></div>
+<section class="gate hide" id="setupView">
+  <svg class="i" aria-hidden="true" style="width:34px;height:34px;color:var(--go)"><use href="#i-logo"/></svg>
+  <h1>Claim this server</h1>
+  <p>Media Core printed a setup code in its log when it started. Enter it here to make this browser the first admin.</p>
+  <form class="stack" id="setupForm" autocomplete="off">
+    <label class="sr" for="setupCode">Setup code</label>
+    <input class="field num" id="setupCode" placeholder="Setup code" spellcheck="false">
+    <label class="sr" for="setupName">Name for this browser</label>
+    <input class="field" id="setupName" placeholder="Name for this browser" value="Laptop">
+    <button class="btn go" type="submit">Claim this server</button>
+  </form>
+</section>
+
+<section class="gate hide" id="authView">
+  <svg class="i" aria-hidden="true" style="width:34px;height:34px;color:var(--go)"><use href="#i-logo"/></svg>
+  <h1>Sign in to <span id="gateName">Media Core</span></h1>
+  <p>Pair this browser, then approve it from a device that's already an admin.</p>
+  <div class="stack">
+    <button class="btn go" id="pairBtn" type="button">Pair this browser</button>
+    <div id="pairBox" class="hide">
+      <div class="bigcode num" id="pairCode"></div>
+      <div class="wait" id="pairWait">Waiting for approval…</div>
+    </div>
+  </div>
+  <div class="or">or use a device key</div>
+  <form class="stack" id="keyForm" autocomplete="off">
+    <label class="sr" for="keyInput">Device key</label>
+    <input class="field" id="keyInput" type="password" placeholder="Device key">
+    <button class="btn" type="submit">Sign in with key</button>
+  </form>
+</section>
+
+<div class="scrim hide" id="scrim"></div>
+<aside class="drawer" id="drawer" aria-hidden="true" role="dialog" aria-modal="true" aria-labelledby="dTitle"></aside>
+<div class="dock" id="dock" aria-live="polite"></div>
 
 <script>
+'use strict';
 const $ = id => document.getElementById(id);
-const TABS = ['library','downloads','devices','apps','system'];
-let token = localStorage.getItem('mc_token') || '';
-let activeTab = location.hash.slice(1);
-if (!TABS.includes(activeTab)) activeTab = 'library';
-let libItems = [];
-let libKind = 'all';
-let toastTimer = null;
-let signedIn = false;
+const TABS = ['library', 'downloads', 'devices', 'system'];
+let token = '';
+try { token = localStorage.getItem('mc_token') || ''; } catch {}
+const fromHash = () => { const h = location.hash.slice(1); return h.startsWith('/pair/') ? 'devices' : h; };
+let tab = TABS.includes(fromHash()) ? fromHash() : 'library';
+let signed = false;
+let lib = [], libFilter = 'all', jobs = [], sys = null, waiting = [], devices = [];
+let openId = null;
+const seenAsks = new Set();
 
-function esc(s) {
-  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const icon = n => `<svg class="i" aria-hidden="true"><use href="#i-${n}"/></svg>`;
+function bytes(n) {
+  n = Number(n) || 0;
+  if (n < 1024) return n + ' B';
+  const u = ['KB','MB','GB','TB','PB']; let i = -1;
+  do { n /= 1024; i++; } while (n >= 1024 && i < u.length - 1);
+  return (n >= 100 ? n.toFixed(0) : n >= 10 ? n.toFixed(1) : n.toFixed(2)) + ' ' + u[i];
 }
-
-function fmtBytes(b) {
-  if (!b || b < 0) return '0 B';
-  const u = ['B','KB','MB','GB','TB'];
-  let i = 0; while (b >= 1024 && i < u.length - 1) { b /= 1024; i++; }
-  return b.toFixed(i ? 1 : 0) + ' ' + u[i];
+function dur(s) {
+  s = Math.max(0, Math.round(s));
+  const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60);
+  if (h) return `${h} h ${m} min`;
+  if (m) return `${m} min`;
+  return `${s} s`;
 }
-
-function fmtDur(sec) {
-  if (!sec || sec <= 0) return '';
-  const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60);
-  return h ? `${h}h ${m}m` : `${m}m`;
+function ago(t) {
+  const s = Math.floor(Date.now() / 1000 - t);
+  if (s < 60) return 'just now';
+  if (s < 3600) return Math.floor(s / 60) + ' min ago';
+  if (s < 86400) return Math.floor(s / 3600) + ' h ago';
+  const d = new Date(t * 1000);
+  return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
 }
+const pad = n => String(n).padStart(2, '0');
+const img = (p, size = 'w342') => p ? `/api/v1/img/${size}${p.startsWith('/') ? p : '/' + p}` : '';
 
-function flash(text, ok = true) {
-  const t = $('toast');
-  t.textContent = text;
-  t.className = 'toast ' + (ok ? 'ok' : 'err');
-  clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => t.classList.add('hide'), 3800);
+function toast(text, opts = {}) {
+  const el = document.createElement('div');
+  el.className = 'toast' + (opts.bad ? ' bad' : '');
+  el.setAttribute('role', opts.bad ? 'alert' : 'status');
+  el.innerHTML = `<span>${esc(text)}</span>`;
+  if (opts.action) {
+    const b = document.createElement('button');
+    b.type = 'button'; b.textContent = opts.action;
+    b.onclick = () => { opts.onAction(); el.remove(); };
+    el.appendChild(b);
+  }
+  $('dock').appendChild(el);
+  setTimeout(() => el.remove(), opts.bad ? 7000 : 5000);
 }
 
 async function api(path, method = 'GET', body = null, { raw = false } = {}) {
   const headers = {};
-  if (token) headers['Authorization'] = 'Bearer ' + token;
+  if (token) headers.Authorization = 'Bearer ' + token;
   if (method === 'POST') headers['Content-Type'] = 'application/json';
-  const res = await fetch(path, {
-    method,
-    headers,
-    credentials: 'same-origin',
-    body: body ? JSON.stringify(body) : (method === 'POST' ? '{}' : undefined),
-  });
+  const res = await fetch(path, { method, headers, credentials: 'same-origin',
+    body: method === 'POST' ? JSON.stringify(body || {}) : undefined });
   const data = await res.json().catch(() => ({}));
   if (raw) return { ok: res.ok, status: res.status, data };
-  if (res.status === 401) {
-    signedIn = false;
-    await checkGate();
-    throw new Error('Sign in required');
-  }
-  if (!res.ok) throw new Error(data.error || data.message || ('HTTP ' + res.status));
+  if (res.status === 401 || (res.status === 403 && !signed)) { signed = false; await gate(); throw new Error('signin'); }
+  if (!res.ok) throw new Error(data.error || data.message || 'The server answered ' + res.status);
   return data;
 }
 
-function showGate(mode) {
-  $('setupView').classList.toggle('hide', mode !== 'setup');
-  $('authView').classList.toggle('hide', mode !== 'auth');
-  const gated = mode !== null;
-  for (const t of TABS) {
-    $('tab-' + t).classList.toggle('hide', gated || t !== activeTab);
-  }
+/* ---------- gate ---------- */
+function showOnly(which) {
+  $('app').classList.toggle('hide', which !== 'app');
+  $('setupView').classList.toggle('hide', which !== 'setup');
+  $('authView').classList.toggle('hide', which !== 'auth');
 }
-
-async function checkGate() {
+async function gate() {
   try {
     const r = await api('/api/setup/state', 'GET', null, { raw: true });
-    if (r.ok && r.data && r.data.name) $('srvName').textContent = r.data.name;
-    if (r.ok && r.data && r.data.claimed === false) {
-      showGate('setup');
-      return;
-    }
+    if (r.data?.name) $('gateName').textContent = r.data.name;
+    if (r.ok && r.data?.claimed === false) return showOnly('setup');
   } catch {}
-  showGate('auth');
+  showOnly('auth');
 }
-
-function switchTab(tab) {
-  if (!TABS.includes(tab)) return;
-  activeTab = tab;
-  location.hash = tab;
-  document.querySelectorAll('#nav button').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
-  if (signedIn) {
-    showGate(null);
-    loadTab(tab);
-  }
-}
-
-document.querySelectorAll('#nav button').forEach(b => b.onclick = () => switchTab(b.dataset.tab));
-document.querySelectorAll('#libFilter button').forEach(b => b.onclick = () => {
-  libKind = b.dataset.f;
-  document.querySelectorAll('#libFilter button').forEach(x => x.classList.toggle('active', x === b));
-  renderLibrary();
-});
-$('libSearch').oninput = () => renderLibrary();
-
-$('dlKind').onchange = () => {
-  const show = $('dlKind').value === 'show';
-  $('dlYear').classList.toggle('hide', show);
-  $('dlSeason').classList.toggle('hide', !show);
-  $('dlEp').classList.toggle('hide', !show);
-};
-
-// Paste a link anywhere to jump straight to Downloads
-document.addEventListener('paste', e => {
-  if (!signedIn || ['INPUT','TEXTAREA','SELECT'].includes(document.activeElement?.tagName)) return;
-  const txt = (e.clipboardData?.getData('text') || '').trim();
-  if (/^(https?:\/\/|magnet:\?)/i.test(txt)) {
-    $('dlUrl').value = txt;
-    if (!$('dlTitle').value.trim()) $('dlTitle').value = guessTitle(txt);
-    switchTab('downloads');
-    $('dlTitle').focus();
-    flash('Link pasted into Downloads');
-  }
-});
-
-function guessTitle(url) {
+$('setupForm').onsubmit = async e => {
+  e.preventDefault();
   try {
-    if (url.startsWith('magnet:')) {
-      const dn = new URLSearchParams(url.split('?')[1] || '').get('dn');
-      if (dn) return dn.replace(/[._]+/g, ' ').replace(/\b(19|20)\d{2}\b.*$/, '').trim();
-    }
-    const seg = decodeURIComponent(new URL(url).pathname.split('/').pop() || '');
-    return seg.replace(/\.[a-z0-9]{2,4}$/i, '').replace(/[._]+/g, ' ').replace(/\b(19|20)\d{2}\b.*$/, '').trim();
-  } catch { return ''; }
-}
-
-$('setupSubmit').onclick = async () => {
-  try {
-    const code = $('setupCode').value.trim();
-    const name = $('setupName').value.trim() || 'Web Manager';
-    await api('/api/setup/claim', 'POST', { code, name });
-    flash('Server claimed!');
-    await refresh();
-  } catch (e) { flash(e.message, false); }
+    await api('/api/setup/claim', 'POST', { code: $('setupCode').value.trim(), name: $('setupName').value.trim() || 'Laptop' });
+    toast('This browser is now the admin');
+    start();
+  } catch (err) { if (err.message !== 'signin') toast(err.message, { bad: true }); }
 };
-
-$('tokSave').onclick = async () => {
-  token = $('tokInput').value.trim();
-  if (token) localStorage.setItem('mc_token', token);
-  await refresh();
+$('keyForm').onsubmit = async e => {
+  e.preventDefault();
+  token = $('keyInput').value.trim();
+  try { if (token) localStorage.setItem('mc_token', token); } catch {}
+  start();
 };
-
-$('btnSignOut').onclick = () => {
-  token = '';
-  localStorage.removeItem('mc_token');
-  signedIn = false;
-  showGate('auth');
-  flash('Signed out');
-};
-
+let pairTimer = null;
 $('pairBtn').onclick = async () => {
   try {
-    const r = await api('/api/v1/pair/start', 'POST', { kind: 'web', name: 'Web Manager' });
+    const r = await api('/api/v1/pair/start', 'POST', { kind: 'web', name: 'Admin site' });
     $('pairCode').textContent = r.code;
+    $('pairWait').textContent = 'Waiting for approval…';
     $('pairBox').classList.remove('hide');
-    const poll = setInterval(async () => {
-      try {
-        const p = await api('/api/v1/pair/poll', 'POST', { poll: r.poll });
-        if (p.state === 'approved') {
-          clearInterval(poll);
-          $('pairBox').classList.add('hide');
-          flash('Browser paired!');
-          await refresh();
-        } else if (p.state !== 'pending') {
-          clearInterval(poll);
-          $('pairBox').classList.add('hide');
-          flash('Pairing ' + p.state, false);
-        }
-      } catch { clearInterval(poll); }
+    $('pairBtn').classList.add('hide');
+    clearInterval(pairTimer);
+    pairTimer = setInterval(async () => {
+      const p = await api('/api/v1/pair/poll', 'POST', { poll: r.poll }, { raw: true }).catch(() => null);
+      const st = p?.data?.state;
+      if (st === 'approved') { clearInterval(pairTimer); start(); }
+      else if (st && st !== 'pending') {
+        clearInterval(pairTimer);
+        $('pairWait').textContent = st === 'denied' ? 'That request was turned down.' : 'The code ran out. Try again.';
+        $('pairBtn').classList.remove('hide');
+        $('pairBtn').textContent = 'Get a new code';
+      }
     }, 2000);
-  } catch (e) { flash(e.message, false); }
+  } catch (err) { toast(err.message, { bad: true }); }
 };
 
-$('dlAdd').onclick = async () => {
+/* ---------- tabs ---------- */
+function go(t) {
+  if (!TABS.includes(t)) t = 'library';
+  tab = t;
+  if (t === 'devices') document.querySelectorAll('.pop').forEach(el => el.remove());
+  for (const x of TABS) $('tab-' + x).hidden = x !== t;
+  document.querySelectorAll('nav a').forEach(a => a.dataset.tab === t ? a.setAttribute('aria-current', 'page') : a.removeAttribute('aria-current'));
+  load(t);
+}
+window.addEventListener('hashchange', () => go(fromHash()));
+
+async function load(t) {
   try {
-    const url = $('dlUrl').value.trim();
-    const body = {
-      url,
-      kind: $('dlKind').value,
-      title: $('dlTitle').value.trim() || guessTitle(url),
-      year: parseInt($('dlYear').value || '0', 10) || 0,
-      season: parseInt($('dlSeason').value || '0', 10) || 0,
-      episode: parseInt($('dlEp').value || '0', 10) || 0,
-    };
-    await api('/api/jobs', 'POST', body);
-    $('dlUrl').value = '';
-    $('dlTitle').value = '';
-    flash('Download queued');
-    loadJobs();
-  } catch (e) { flash(e.message, false); }
-};
-
-$('btnClear').onclick = async () => {
-  try {
-    const r = await api('/api/clear', 'POST', {});
-    flash(`Cleared ${r.cleared || 0} finished job(s)`);
-    loadJobs();
-  } catch (e) { flash(e.message, false); }
-};
-
-$('btnRescan').onclick = async () => {
-  const btn = $('btnRescan');
-  btn.disabled = true;
-  try {
-    const r = await api('/api/library/rescan', 'POST', {});
-    flash(`Library rescanned (${r.items || 0} items)`);
-    await Promise.all([loadLibrary(), loadSystem()]);
-  } catch (e) { flash(e.message, false); }
-  finally { btn.disabled = false; }
-};
-
-$('btnTmdbSync').onclick = async () => {
-  const btn = $('btnTmdbSync');
-  btn.disabled = true;
-  try {
-    const r = await api('/api/tmdb/sync', 'POST', {});
-    flash(`TMDB synced ${r.updated || 0} item(s)`);
-    await loadLibrary();
-  } catch (e) { flash(e.message, false); }
-  finally { btn.disabled = false; }
-};
-
-async function loadLibrary() {
-  const r = await api('/api/library');
-  libItems = [
-    ...(r.movies || []).map(x => ({ ...x, _kind: 'movie' })),
-    ...(r.shows || []).map(x => ({ ...x, _kind: 'show' })),
-  ];
-  renderLibrary();
+    if (t === 'library') await loadLibrary();
+    if (t === 'downloads') { await loadJobs(); }
+    if (t === 'devices') await loadDevices();
+    if (t === 'system') await loadSystem();
+  } catch (err) { if (err.message !== 'signin') toast(err.message, { bad: true }); }
 }
 
-function renderLibrary() {
-  const q = $('libSearch').value.trim().toLowerCase();
-  const filtered = libItems.filter(it => {
-    if (libKind !== 'all' && it._kind !== libKind) return false;
-    if (q && !String(it.title || '').toLowerCase().includes(q)) return false;
-    return true;
-  });
-  if (!filtered.length) {
-    $('libGrid').innerHTML = `<div class="meta">${libItems.length ? 'No matches.' : 'Library is empty. Drop media into Movies or TV Shows and hit Rescan.'}</div>`;
-    return;
+/* ---------- status strip ---------- */
+async function loadStrip() {
+  sys = await api('/api/system');
+  $('srvName').textContent = sys.name || 'Media Core';
+  document.title = (sys.name || 'Media Core') + ' · admin';
+  const d = sys.machine?.disk;
+  if (d?.total) {
+    const free = d.free / d.total;
+    $('sDisk').textContent = bytes(d.free);
+    $('sDiskBar').querySelector('i').style.width = ((1 - free) * 100).toFixed(1) + '%';
+    $('sDiskBar').classList.toggle('low', free < 0.08);
+    $('sDiskBar').title = `${bytes(d.total - d.free)} of ${bytes(d.total)} used`;
   }
-  $('libGrid').innerHTML = filtered.map(it => {
-    const poster = it.meta?.poster ? `/api/v1/img/w342${it.meta.poster}` : '';
-    const hdr = it.info?.hdr || '';
-    const res = it.info?.res || '';
-    const tags = [];
-    if (res) tags.push(`<span class="pill">${esc(res)}</span>`);
-    if (/vision|dv/i.test(hdr)) tags.push(`<span class="pill dv">DV</span>`);
-    else if (hdr) tags.push(`<span class="pill hdr">${esc(hdr)}</span>`);
-    const sub = it._kind === 'show'
-      ? [it.year || '', it.seasons ? `${it.seasons} season${it.seasons>1?'s':''}` : 'Show'].filter(Boolean).join(' · ')
-      : [it.year || '', it.info?.audio || ''].filter(Boolean).join(' · ');
-    return `<div class="tile" onclick="openItem('${esc(it.id)}')">
-      <div class="poster">
-        ${poster ? `<img src="${poster}" loading="lazy" alt="">` : `<div class="ph">${esc((it.title||'?')[0].toUpperCase())}</div>`}
-        ${tags.length ? `<div class="tags">${tags.join('')}</div>` : ''}
-      </div>
-      <div class="info">
-        <div class="t" title="${esc(it.title)}">${esc(it.title)}</div>
-        <div class="meta">${esc(sub || it._kind)}</div>
-      </div>
-    </div>`;
-  }).join('');
+  const n = sys.playing || 0;
+  $('sPlay').innerHTML = n ? `<span class="dot go"></span><span>${n} watching</span>` : '';
+  $('sVer').innerHTML = sys.update?.available
+    ? `<a href="#system">Update ${esc(sys.update.latest)} is out</a>`
+    : `<span class="num">v${esc(sys.version)}</span>`;
+  const p = sys.problems || 0;
+  $('nSys').textContent = p; $('nSys').classList.toggle('hide', !p);
+}
+function paintStripJobs() {
+  const live = jobs.filter(j => ['downloading', 'queued', 'unpacking', 'paused'].includes(j.state));
+  const speed = live.reduce((a, j) => a + (j.state === 'downloading' ? j.speed_bps || 0 : 0), 0);
+  $('nDl').textContent = live.length; $('nDl').classList.toggle('hide', !live.length);
+  $('sDl').innerHTML = live.length
+    ? `<span class="dot go"></span><a href="#downloads" style="color:inherit;text-decoration:none"><b class="num">${live.length}</b> downloading${speed ? ` · <b class="num">${bytes(speed)}/s</b>` : ''}</a>`
+    : `<span class="dot"></span><span>No downloads</span>`;
+}
+function paintAsks() {
+  $('nDev').textContent = waiting.length; $('nDev').classList.toggle('hide', !waiting.length);
+  const f = $('sPair');
+  f.classList.toggle('hide', !waiting.length);
+  f.querySelector('span').textContent = waiting.length === 1 ? `${waiting[0].name} wants to pair` : `${waiting.length} devices want to pair`;
+  // pop-up for each new request, on any page
+  document.querySelectorAll('.pop').forEach(el => { if (!waiting.some(w => w.code === el.dataset.code)) el.remove(); });
+  for (const w of waiting) {
+    if (seenAsks.has(w.code) || tab === 'devices') continue;
+    seenAsks.add(w.code);
+    const el = document.createElement('div');
+    el.className = 'pop'; el.dataset.code = w.code; el.setAttribute('role', 'alertdialog');
+    el.setAttribute('aria-label', `${w.name} wants to pair`);
+    el.innerHTML = `<div class="h">${icon(kindIcon(w.kind))}<span>${esc(w.name)} wants to pair</span></div>
+      <div class="m">Code <span class="code" style="font-size:12px">${esc(w.code)}</span> · ${esc(w.address)}. Check the same code shows on the device.</div>
+      <div class="acts">
+        <button class="btn go sm" data-a="player">Allow</button>
+        <button class="btn sm" data-a="admin">Allow as admin</button>
+        <button class="btn ghost sm" data-a="deny">Deny</button>
+      </div>`;
+    el.querySelectorAll('button').forEach(b => b.onclick = () => answer(w.code, b.dataset.a, w.name));
+    $('dock').prepend(el);
+  }
+}
+$('sPair').onclick = () => { location.hash = 'devices'; };
+const kindIcon = k => /tv/i.test(k) ? 'tv' : /phone|mobile|android/i.test(k) ? 'phone' : 'laptop';
+
+async function answer(code, act, name) {
+  try {
+    if (act === 'deny') await api('/api/pair/deny', 'POST', { code });
+    else await api('/api/pair/approve', 'POST', { code, role: act });
+    document.querySelectorAll('.pop').forEach(el => el.dataset.code === code && el.remove());
+    toast(act === 'deny' ? `Turned down ${name}` : `${name} can now use Media Core`);
+    await pollDevices();
+    if (tab === 'devices') loadDevices();
+  } catch (err) { toast(err.message, { bad: true }); }
 }
 
-window.openItem = async (id) => {
+/* ---------- downloads ---------- */
+async function addLink(url) {
+  url = (url || '').trim().replace(/[)\].,;>]+$/, '');
+  if (!/^(https?:\/\/|magnet:\?)/i.test(url)) { toast('That isn\'t a web link or magnet link', { bad: true }); return false; }
   try {
-    const it = await api('/api/v1/item/' + encodeURIComponent(id));
-    const bg = it.meta?.backdrop ? `background-image:url('/api/v1/img/w780${it.meta.backdrop}')` : '';
-    const poster = it.meta?.poster ? `/api/v1/img/w342${it.meta.poster}` : '';
-    const pills = [];
-    if (it.year) pills.push(`<span class="pill">${esc(it.year)}</span>`);
-    if (it.meta?.rating) pills.push(`<span class="pill ok">★ ${Number(it.meta.rating).toFixed(1)}</span>`);
-    if (it.info?.res) pills.push(`<span class="pill">${esc(it.info.res)}</span>`);
-    if (it.info?.hdr) pills.push(`<span class="pill ${/vision|dv/i.test(it.info.hdr)?'dv':'hdr'}">${esc(it.info.hdr)}</span>`);
-    if (it.info?.duration) pills.push(`<span class="pill num">${fmtDur(it.info.duration)}</span>`);
-    if (it.size) pills.push(`<span class="pill num">${fmtBytes(it.size)}</span>`);
+    const r = await api('/api/jobs', 'POST', { url });
+    const j = r.job || {};
+    toast(`Downloading ${j.title || 'link'}`, { action: 'Cancel', onAction: () => jobAct(j.id, 'cancel') });
+    await loadJobs();
+    return true;
+  } catch (err) { if (err.message !== 'signin') toast(err.message, { bad: true }); return false; }
+}
+$('addForm').onsubmit = async e => { e.preventDefault(); if (await addLink($('addUrl').value)) $('addUrl').value = ''; };
+$('dlForm').onsubmit = async e => { e.preventDefault(); if (await addLink($('dlUrl').value)) $('dlUrl').value = ''; };
+document.addEventListener('paste', e => {
+  if (!signed) return;
+  const a = document.activeElement;
+  if (a && (a.tagName === 'INPUT' || a.tagName === 'TEXTAREA' || a.isContentEditable)) return;
+  const t = (e.clipboardData?.getData('text') || '').trim();
+  if (/^(https?:\/\/|magnet:\?)/i.test(t)) { e.preventDefault(); addLink(t); }
+});
 
-    let extra = '';
-    if (it.seasons && it.seasons.length) {
-      extra = `<div><h3>Seasons & Episodes</h3><div class="ep-list">${it.seasons.map(s =>
-        (s.episodes || []).map(ep => `<div class="ep">
-          <div><strong>S${String(s.number).padStart(2,'0')}E${String(ep.episode).padStart(2,'0')}</strong> ${esc(ep.title || '')}</div>
-          <div class="meta num">${esc([ep.info?.res, ep.info?.hdr, ep.size ? fmtBytes(ep.size) : ''].filter(Boolean).join(' · '))}</div>
-        </div>`).join('')
-      ).join('')}</div></div>`;
-    } else if (it.info) {
-      const tracks = [];
-      if (it.info.video) tracks.push(`<div class="item"><span>Video</span><strong>${esc(it.info.video)} ${esc(it.info.res||'')} ${esc(it.info.hdr||'')}</strong></div>`);
-      if (it.info.audio) tracks.push(`<div class="item"><span>Audio</span><strong>${esc(it.info.audio)}</strong></div>`);
-      if (it.subs && it.subs.length) tracks.push(`<div class="item"><span>Subtitles</span><strong>${it.subs.length} sidecar(s)</strong></div>`);
-      if (tracks.length) extra = `<div><h3>Media Info</h3><div class="list">${tracks.join('')}</div></div>`;
-    }
-
-    $('modalBox').innerHTML = `
-      <div class="modal-hero" style="${bg}">
-        <button class="modal-close" onclick="closeModal()" aria-label="Close">×</button>
-        ${poster ? `<img class="modal-poster" src="${poster}" alt="">` : ''}
-        <div>
-          <h2 style="font-size:20px;margin-bottom:6px">${esc(it.title)}</h2>
-          <div class="row" style="gap:6px">${pills.join('')}</div>
-        </div>
-      </div>
-      <div class="modal-body">
-        ${it.meta?.overview ? `<p style="margin:0;color:#cbd5e1;line-height:1.6">${esc(it.meta.overview)}</p>` : ''}
-        ${extra}
-        <div class="row" style="justify-content:flex-end;border-top:1px solid var(--line);padding-top:14px">
-          <button class="btn danger sm" onclick="delItem('${esc(it.id)}','${esc(it.title)}')">Delete from disk</button>
-          <button class="btn sec sm" onclick="closeModal()">Close</button>
-        </div>
-      </div>`;
-    $('modalBg').classList.remove('hide');
-  } catch (e) { flash(e.message, false); }
-};
-
-window.closeModal = () => $('modalBg').classList.add('hide');
-$('modalBg').onclick = e => { if (e.target === $('modalBg')) closeModal(); };
-document.addEventListener('keydown', e => { if (e.key === 'Escape') closeModal(); });
-
-window.delItem = async (id, title) => {
-  if (!confirm(`Delete "${title}" from disk? This cannot be undone.`)) return;
-  try {
-    await api('/api/library/delete', 'POST', { id });
-    closeModal();
-    flash('Deleted ' + title);
-    await Promise.all([loadLibrary(), loadSystem()]);
-  } catch (e) { flash(e.message, false); }
-};
-
+const STATE = { downloading: 'Downloading', queued: 'Waiting', paused: 'Paused', unpacking: 'Unpacking', done: 'Done', failed: 'Failed', cancelled: 'Cancelled' };
 async function loadJobs() {
   const r = await api('/api/jobs');
-  const jobs = r.jobs || [];
-  const activeCount = jobs.filter(j => ['downloading','paused','queued','unpacking'].includes(j.state)).length;
-  $('navJobs').textContent = activeCount;
-  $('navJobs').classList.toggle('hide', !activeCount);
-  if (!jobs.length) {
-    $('jobsList').innerHTML = '<div class="meta">No downloads yet.</div>';
-    return;
-  }
-  $('jobsList').innerHTML = jobs.slice().reverse().map(j => {
-    const pct = j.total_bytes ? Math.min(100, Math.round(j.done_bytes * 100 / j.total_bytes)) : (j.state === 'done' ? 100 : 0);
-    const active = ['downloading','paused','queued'].includes(j.state);
-    const barCls = j.state === 'done' ? 'bar ok' : (j.state === 'failed' ? 'bar err' : 'bar');
-    const pillCls = j.state === 'done' ? 'pill ok' : (j.state === 'failed' ? 'pill err' : 'pill');
-    const eta = j.speed_bps > 0 && j.total_bytes > j.done_bytes
-      ? ' · ' + fmtDur(Math.round((j.total_bytes - j.done_bytes) / j.speed_bps)) + ' left' : '';
-    return `<div class="item">
-      <div style="flex:1;min-width:220px">
-        <div class="row" style="gap:8px"><strong>${esc(j.title)}</strong> <span class="${pillCls}">${esc(j.state)}</span></div>
-        <div class="meta num" style="margin-top:3px">${fmtBytes(j.done_bytes)} / ${fmtBytes(j.total_bytes)}${j.speed_bps ? ' · ' + fmtBytes(j.speed_bps) + '/s' : ''}${eta}${j.error ? ' · ' + esc(j.error) : ''}</div>
-        <div class="${barCls}"><i style="width:${pct}%"></i></div>
+  jobs = (r.jobs || []).slice().sort((a, b) => (b.created || 0) - (a.created || 0));
+  paintStripJobs();
+  if (tab === 'downloads') paintJobs();
+}
+function paintJobs() {
+  const live = jobs.filter(j => ['downloading', 'queued', 'unpacking', 'paused'].includes(j.state)).length;
+  $('dlSum').textContent = jobs.length ? `${live} running · ${jobs.length - live} finished` : '';
+  $('btnClear').classList.toggle('hide', jobs.length === live);
+  if (!jobs.length) { $('jobs').innerHTML = `<div class="empty"><b>Nothing downloading</b>Paste a link above, or anywhere on the page.</div>`; return; }
+  $('jobs').innerHTML = jobs.map(j => {
+    const pct = j.total_bytes ? Math.min(100, j.done_bytes * 100 / j.total_bytes) : (j.state === 'done' ? 100 : 0);
+    const left = j.state === 'downloading' && j.speed_bps > 0 && j.total_bytes > j.done_bytes ? dur((j.total_bytes - j.done_bytes) / j.speed_bps) + ' left' : '';
+    const where = j.placed?.length ? j.placed[0] : '';
+    const ep = j.season ? ` · S${pad(j.season)}${j.episode ? 'E' + pad(j.episode) : ''}` : '';
+    const sub = j.state === 'failed'
+      ? `<div class="m stop">${esc(j.error || 'Failed')}</div>`
+      : `<div class="m" title="${esc(where || j.url)}">${esc(where ? 'Saved to ' + where : j.url)}</div>`;
+    const dot = { downloading: 'go', unpacking: 'go', failed: 'stop', paused: 'tape' }[j.state] || '';
+    return `<div class="row job">
+      <div><div class="t">${esc(j.title || 'Download')}${j.year ? ` <span style="color:var(--ink3);font-weight:400">${j.year}</span>` : ''}${esc(ep)}</div>${sub}</div>
+      <div>
+        <div class="track ${esc(j.state)}"><i style="width:${pct.toFixed(1)}%"></i></div>
+        <div class="pct num"><span class="state"><span class="dot ${dot}"></span>${STATE[j.state] || esc(j.state)}</span><span>${j.state === 'downloading' && j.speed_bps ? bytes(j.speed_bps) + '/s · ' : ''}${left || (j.total_bytes ? bytes(j.total_bytes) : '')}</span></div>
       </div>
-      <div class="row">
-        ${j.state === 'downloading' ? `<button class="btn sec sm" onclick="jobAct('${j.id}','pause')">Pause</button>` : ''}
-        ${j.state === 'paused' ? `<button class="btn sec sm" onclick="jobAct('${j.id}','resume')">Resume</button>` : ''}
-        ${active ? `<button class="btn danger sm" onclick="jobAct('${j.id}','cancel')">Cancel</button>` : ''}
+      <div class="acts">
+        ${j.state === 'downloading' || j.state === 'queued' ? `<button class="btn icon sm" title="Pause" aria-label="Pause ${esc(j.title)}" onclick="jobAct('${esc(j.id)}','pause')">${icon('pause')}</button>` : ''}
+        ${j.state === 'paused' ? `<button class="btn icon sm" title="Resume" aria-label="Resume ${esc(j.title)}" onclick="jobAct('${esc(j.id)}','resume')">${icon('play')}</button>` : ''}
+        ${['downloading', 'queued', 'paused'].includes(j.state) ? `<button class="btn icon sm stop" title="Cancel" aria-label="Cancel ${esc(j.title)}" onclick="jobAct('${esc(j.id)}','cancel')">${icon('x')}</button>` : ''}
       </div>
     </div>`;
   }).join('');
 }
-
 window.jobAct = async (id, act) => {
-  try { await api(`/api/jobs/${id}/${act}`, 'POST', {}); loadJobs(); } catch (e) { flash(e.message, false); }
+  try { await api(`/api/jobs/${encodeURIComponent(id)}/${act}`, 'POST'); await loadJobs(); }
+  catch (err) { toast(err.message, { bad: true }); }
+};
+$('btnClear').onclick = async () => {
+  try { const r = await api('/api/clear', 'POST'); toast(`Cleared ${r.cleared || 0} finished`); await loadJobs(); }
+  catch (err) { toast(err.message, { bad: true }); }
 };
 
-async function loadDevices() {
-  const r = await api('/api/devices');
-  const w = r.waiting || [], d = r.devices || [];
-  $('navWait').textContent = w.length;
-  $('navWait').classList.toggle('hide', !w.length);
-  $('waitList').innerHTML = w.length ? w.map(p => `<div class="item">
-    <div><strong>${esc(p.name)}</strong> <span class="pill">${esc(p.kind)}</span><div class="meta num">Code ${esc(p.code)} · ${esc(p.address)}</div></div>
-    <div class="row">
-      <button class="btn sm" onclick="pairAct('${esc(p.code)}','approve','player')">Approve</button>
-      <button class="btn sec sm" onclick="pairAct('${esc(p.code)}','approve','admin')">As Admin</button>
-      <button class="btn danger sm" onclick="pairAct('${esc(p.code)}','deny','')">Deny</button>
-    </div>
-  </div>`).join('') : '<div class="meta">No devices waiting.</div>';
-  $('devList').innerHTML = d.length ? d.map(x => `<div class="item">
-    <div class="row" style="gap:8px"><strong>${esc(x.name)}</strong> <span class="pill">${esc(x.role)}</span> <span class="pill">${esc(x.kind)}</span></div>
-    <button class="btn danger sm" onclick="revokeDev('${esc(x.id)}','${esc(x.name)}')">Revoke</button>
-  </div>`).join('') : '<div class="meta">No paired devices yet.</div>';
+/* ---------- library ---------- */
+async function loadLibrary() {
+  if (!lib.length) $('grid').innerHTML = Array.from({ length: 14 }, () => `<div><div class="skel" style="aspect-ratio:2/3"></div><div class="skel" style="height:12px;margin-top:10px;width:70%"></div></div>`).join('');
+  const r = await api('/api/library');
+  lib = [...(r.movies || []), ...(r.shows || [])];
+  paintLibrary();
 }
-
-window.pairAct = async (code, act, role) => {
-  try {
-    await api('/api/pair/' + act, 'POST', act === 'approve' ? { code, role } : { code });
-    flash(act === 'approve' ? 'Device approved' : 'Request denied');
-    loadDevices();
-  } catch (e) { flash(e.message, false); }
-};
-
-window.revokeDev = async (id, name) => {
-  if (!confirm(`Revoke "${name}"? Active streams will disconnect.`)) return;
-  try {
-    await api(`/api/devices/${id}/revoke`, 'POST', {});
-    flash('Revoked ' + name);
-    loadDevices();
-  } catch (e) { flash(e.message, false); }
-};
-
-async function loadApps() {
-  const [tv, ph] = await Promise.all([
-    api('/api/v1/app', 'GET', null, { raw: true }),
-    api('/api/v1/phone-app', 'GET', null, { raw: true }),
-  ]);
-  const card = (title, desc, res, href) => {
-    const avail = res.ok && res.data && res.data.version_name;
-    return `<div class="app-card">
-      <div class="row" style="justify-content:space-between">
-        <strong>${title}</strong>
-        <span class="pill ${avail?'ok':''}">${avail ? 'v' + esc(res.data.version_name) : 'not published'}</span>
-      </div>
-      <div class="meta">${desc}</div>
-      ${avail ? `<div class="meta num">Size: ${fmtBytes(res.data.size)} · Build ${esc(res.data.version_code)}</div>
-        <div style="margin-top:4px"><a class="btn sm" href="${href}">Download APK</a></div>` : ''}
-    </div>`;
-  };
-  $('appsGrid').innerHTML =
-    card('Android TV', 'Core Player over core:// · 4K Dolby Vision 7→8.1 · Audio passthrough & PCM', tv, '/api/v1/app.apk') +
-    card('Android Phone', 'Watch on your phone with offline downloads', ph, '/api/v1/phone-app.apk');
-}
-
-async function loadSystem() {
-  const [sys, tl] = await Promise.all([api('/api/system'), api('/api/tools')]);
-  $('srvName').textContent = sys.name || 'Media Core';
-  const activeStr = sys.connections ? ` · ${sys.connections} live` : '';
-  $('sysBadge').innerHTML = `<span class="dot"></span>core://:${sys.core_port} · ${sys.items} items${activeStr}`;
-  $('sysBadge').className = 'pill ok num';
-  $('navJobs').textContent = sys.jobs_active || 0;
-  $('navJobs').classList.toggle('hide', !sys.jobs_active);
-  $('sysStats').innerHTML = `
-    <div class="stat"><div class="k">Engine</div><div class="v num">v${esc(sys.version)}</div></div>
-    <div class="stat"><div class="k">core:// Port</div><div class="v num">:${sys.core_port}</div></div>
-    <div class="stat"><div class="k">Library Items</div><div class="v num">${sys.items}</div></div>
-    <div class="stat"><div class="k">Live Streams</div><div class="v num">${sys.connections || 0}</div></div>
-    <div class="stat"><div class="k">Warm Cache</div><div class="v num">${sys.cached_films || 0} film(s)</div></div>
-    <div class="stat"><div class="k">Streamed</div><div class="v num">${fmtBytes(sys.bytes_out || 0)}</div></div>
-    <div class="stat"><div class="k">aria2c</div><div class="v"><span class="pill ${sys.aria2_ok?'ok':'err'}">${sys.aria2_ok?'connected':'offline'}</span></div></div>
-    <div class="stat"><div class="k">TMDB</div><div class="v"><span class="pill ${sys.tmdb_ok?'ok':'warn'}">${sys.tmdb_ok?'configured':'no key'}</span></div></div>`;
-  $('toolsInfo').innerHTML = (tl.tools || []).map(t => `<div class="item">
-    <div><strong>${esc(t.id)}</strong><div class="meta">${esc(t.feature)}</div></div>
-    <span class="pill ${t.installed?'ok':'err'}">${t.installed?'installed':'missing'}</span>
-  </div>`).join('');
-}
-
-async function loadTab(tab) {
-  if (tab === 'library') await loadLibrary();
-  if (tab === 'downloads') await loadJobs();
-  if (tab === 'devices') await loadDevices();
-  if (tab === 'apps') await loadApps();
-  if (tab === 'system') await loadSystem();
-}
-
-async function refresh() {
-  try {
-    await loadSystem();
-    signedIn = true;
-    showGate(null);
-    document.querySelectorAll('#nav button').forEach(b => b.classList.toggle('active', b.dataset.tab === activeTab));
-    await loadTab(activeTab);
-    // Keep waiting-device badge fresh quietly
-    api('/api/devices').then(r => {
-      const n = (r.waiting || []).length;
-      $('navWait').textContent = n;
-      $('navWait').classList.toggle('hide', !n);
-    }).catch(() => {});
-  } catch (e) {
-    if (e.message !== 'Sign in required') {
-      $('sysBadge').innerHTML = '<span class="dot"></span>offline';
-      $('sysBadge').className = 'pill err';
-    }
+const needsMatch = it => it.match === 'none' || it.match === 'pending';
+const nameOf = it => it.meta?.title || it.title || 'Untitled';
+function paintLibrary() {
+  const films = lib.filter(i => i.type === 'movie').length, shows = lib.length - films;
+  const total = lib.reduce((a, i) => a + (i.size || 0), 0);
+  $('libSum').textContent = lib.length ? `${films} films · ${shows} shows · ${bytes(total)}` : '';
+  const nm = lib.filter(needsMatch).length, ms = lib.filter(i => i.missing_count).length;
+  $('cMatch').textContent = nm; $('cMatch').classList.toggle('tape', nm > 0);
+  $('cMiss').textContent = ms;
+  const q = $('libQ').value.trim().toLowerCase();
+  let list = lib.filter(it => {
+    if (libFilter === 'movie' && it.type !== 'movie') return false;
+    if (libFilter === 'show' && it.type !== 'show') return false;
+    if (libFilter === 'match' && !needsMatch(it)) return false;
+    if (libFilter === 'missing' && !it.missing_count) return false;
+    if (q && !(nameOf(it) + ' ' + it.title).toLowerCase().includes(q)) return false;
+    return true;
+  });
+  if (libFilter === 'big') list.sort((a, b) => (b.size || 0) - (a.size || 0));
+  else if (libFilter === 'missing') list.sort((a, b) => b.missing_count - a.missing_count);
+  else list.sort((a, b) => (b.added || 0) - (a.added || 0));
+  if (!list.length) {
+    const msg = !lib.length ? ['The library is empty', 'Paste a link to download something, or put files in the Films and TV Shows folders.']
+      : libFilter === 'match' ? ['Everything is matched', 'Every film and show has its TMDB details.']
+      : libFilter === 'missing' ? ['No gaps', 'Every show has all its aired episodes.']
+      : ['Nothing found', 'Try a different search.'];
+    $('grid').innerHTML = `<div class="empty" style="grid-column:1/-1"><b>${msg[0]}</b>${msg[1]}</div>`;
+    return;
   }
+  $('grid').innerHTML = list.map(it => {
+    const p = img(it.meta?.poster);
+    const flags = [];
+    if (needsMatch(it)) flags.push(`<span class="flag tape">${it.match === 'pending' ? 'Not looked up' : 'No match'}</span>`);
+    if (it.missing_count) flags.push(`<span class="flag tape">${it.missing_count} missing</span>`);
+    if (it.info?.res === '4K') flags.push(`<span class="flag">4K</span>`);
+    const sub = libFilter === 'big'
+      ? `<span class="big num">${bytes(it.size)}</span>`
+      : `<span class="num">${[it.year || '', it.type === 'show' ? (it.count ? it.count + ' episodes' : 'Show') : bytes(it.size)].filter(Boolean).join(' · ')}</span>`;
+    return `<button class="tile" type="button" data-id="${esc(it.id)}">
+      <div class="art">${p ? `<img src="${esc(p)}" alt="" loading="lazy" decoding="async">` : `<div class="blank"><b>${esc(it.title)}</b><span>${it.type === 'show' ? 'Show' : 'Film'}${it.year ? ' · ' + it.year : ''}</span></div>`}
+        ${flags.length ? `<div class="flags">${flags.join('')}</div>` : ''}</div>
+      <div class="cap"><b title="${esc(nameOf(it))}">${esc(nameOf(it))}</b>${sub}</div>
+    </button>`;
+  }).join('');
+}
+$('grid').onclick = e => { const t = e.target.closest('.tile'); if (t) openItem(t.dataset.id); };
+$('libQ').oninput = paintLibrary;
+$('libChips').onclick = e => {
+  const b = e.target.closest('.chip'); if (!b) return;
+  libFilter = b.dataset.f;
+  document.querySelectorAll('#libChips .chip').forEach(x => x.setAttribute('aria-pressed', x === b));
+  paintLibrary();
+};
+async function rescan(btn) {
+  btn.disabled = true;
+  try { const r = await api('/api/library/rescan', 'POST'); toast(`Found ${r.items || 0} items`); lib = []; if (tab === 'library') await loadLibrary(); }
+  catch (err) { toast(err.message, { bad: true }); }
+  finally { btn.disabled = false; }
+}
+$('btnRescan').onclick = () => rescan($('btnRescan'));
+$('btnRescan2').onclick = () => rescan($('btnRescan2'));
+
+/* ---------- item drawer ---------- */
+let lastFocus = null;
+function openDrawer(html) {
+  lastFocus = document.activeElement;
+  const d = $('drawer');
+  d.innerHTML = html;
+  $('scrim').classList.remove('hide');
+  requestAnimationFrame(() => { $('scrim').classList.add('open'); d.classList.add('open'); });
+  d.setAttribute('aria-hidden', 'false');
+  setTimeout(() => d.querySelector('.close')?.focus(), 60);
+}
+function closeDrawer() {
+  const d = $('drawer');
+  if (!d.classList.contains('open')) return;
+  d.classList.remove('open'); $('scrim').classList.remove('open');
+  d.setAttribute('aria-hidden', 'true'); openId = null;
+  setTimeout(() => $('scrim').classList.add('hide'), 260);
+  lastFocus?.focus?.();
+}
+$('scrim').onclick = closeDrawer;
+document.addEventListener('keydown', e => { if (e.key === 'Escape') closeDrawer(); });
+
+async function openItem(id) {
+  const base = lib.find(i => i.id === id);
+  if (!base) return;
+  openId = id;
+  openDrawer(drawerHtml(base, null));
+  wireDrawer(base);
+  try {
+    const full = await api('/api/v1/item/' + encodeURIComponent(id));
+    if (openId !== id) return;
+    $('dEps') && ($('dEps').innerHTML = epsHtml(full));
+  } catch {}
+}
+function drawerHtml(it) {
+  const p = img(it.meta?.poster);
+  const facts = [it.year, it.type === 'show' ? (it.count ? it.count + ' episodes' : 'Show') : (it.info?.dur ? dur(it.info.dur) : ''), bytes(it.size)].filter(Boolean).join(' · ');
+  const nm = needsMatch(it);
+  const specs = [];
+  if (it.info?.res) specs.push(['Picture', [it.info.res, it.info.hdr].filter(Boolean).join(' · ')]);
+  if (it.info?.vcodec) specs.push(["Video", [it.info.vcodec, it.info.w && it.info.h ? it.info.w + "×" + it.info.h : ""].filter(Boolean).join(" · ")]);
+  if (it.info?.audio) specs.push(['Audio', it.info.audio]);
+  if (it.subs?.length) specs.push(['Subtitles', it.subs.map(s => s.label || s.lang).join(', ')]);
+  specs.push(['Match', it.match === 'ok' ? (it.pinned ? 'Picked by hand' : 'Found on TMDB') : it.match === 'off' ? 'TMDB has no key' : it.match === 'pending' ? 'Not looked up yet' : 'Nothing on TMDB fits']);
+  return `
+  <div class="dhead">
+    <div class="art">${p ? `<img src="${esc(p)}" alt="">` : `<div class="blank"><b>${esc(it.title)}</b></div>`}</div>
+    <div style="min-width:0">
+      <h2 id="dTitle">${esc(nameOf(it))}</h2>
+      <div class="facts num">${esc(facts)}</div>
+      ${it.meta?.title && it.meta.title !== it.title ? `<div class="facts">Folder name: ${esc(it.title)}</div>` : ''}
+    </div>
+    <button class="btn icon ghost close" type="button" aria-label="Close" onclick="closeDrawer()">${icon('x')}</button>
+  </div>
+  <div class="dbody">
+    ${nm ? `<div class="notice tape">${icon('warn')}<span>The engine couldn't tell which ${it.type === 'show' ? 'show' : 'film'} this is, so it has no poster or details. Pick the right one below.</span></div>` : ''}
+    ${it.meta?.overview ? `<p class="over">${esc(it.meta.overview)}</p>` : ''}
+    ${it.missing?.length ? `<h3>Missing episodes</h3><div class="miss">${it.missing.flatMap(s => s.episodes.map(e => `<span>S${pad(s.season)}E${pad(e)}</span>`)).join('')}</div>` : ''}
+    <h3>${nm ? 'Find the right title' : 'Wrong title? Match it again'}</h3>
+    <form class="find" id="dFind" autocomplete="off">
+      <label class="sr" for="dQ">Title</label><input class="field" id="dQ" value="${esc(it.title)}">
+      <label class="sr" for="dY">Year</label><input class="field yr num" id="dY" inputmode="numeric" placeholder="Year" value="${it.year || ''}">
+      <button class="btn" type="submit">${icon('search')}Search</button>
+    </form>
+    <div class="hits" id="dHits">${nm ? '<div class="skel" style="height:72px"></div>' : ''}</div>
+    ${specs.length ? `<h3>File</h3><dl class="specs">${specs.map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join('')}</dl>` : ''}
+    ${it.type === 'show' ? `<h3>Episodes</h3><div class="eps" id="dEps"><div class="skel" style="height:90px"></div></div>` : ''}
+  </div>
+  <div class="dfoot" id="dFoot">
+    <span class="say"></span>
+    <button class="btn stop" type="button" id="dDel">${icon('trash')}Delete…</button>
+  </div>`;
+}
+function epsHtml(full) {
+  if (!full.seasons?.length) return '<div style="color:var(--ink3)">No episodes on disk.</div>';
+  return full.seasons.map(s => `<div class="s">Season ${s.season ?? s.number ?? ''}</div>` + (s.episodes || []).map(e =>
+    `<div class="e"><span>E${pad(e.episode)}</span><span>${esc(e.meta?.title || e.title || '')}</span><span class="num">${e.size ? bytes(e.size) : ''}</span></div>`).join('')).join('');
+}
+function wireDrawer(it) {
+  const search = async () => {
+    const box = $('dHits');
+    box.innerHTML = '<div class="skel" style="height:72px"></div>';
+    const q = $('dQ').value.trim(), y = $('dY').value.trim();
+    try {
+      const r = await api(`/api/tmdb/search?kind=${it.type === 'show' ? 'show' : 'movie'}&q=${encodeURIComponent(q)}${y ? '&year=' + encodeURIComponent(y) : ''}`);
+      if (openId !== it.id) return;
+      const res = r.results || [];
+      box.innerHTML = res.length ? res.slice(0, 8).map(h => `<button class="hit" type="button" data-t="${h.tmdb}">
+        ${h.poster ? `<img src="${esc(img(h.poster, 'w92'))}" alt="" loading="lazy">` : '<span class="ph"></span>'}
+        <span style="min-width:0"><b>${esc(h.title)}</b> <span style="color:var(--ink3)">${h.year || ''}</span><p>${esc(h.overview || '')}</p></span>
+        <span class="cur">Use this</span></button>`).join('')
+        : `<div style="color:var(--ink2);font-size:13px">Nothing on TMDB for “${esc(q)}”. Try fewer words, or drop the year.</div>`;
+      box.querySelectorAll('.hit').forEach(b => b.onclick = () => pick(it, Number(b.dataset.t), b));
+    } catch (err) { box.innerHTML = `<div style="color:var(--stop);font-size:13px">${esc(err.message)}</div>`; }
+  };
+  $('dFind').onsubmit = e => { e.preventDefault(); search(); };
+  if (needsMatch(it)) search();
+  $('dDel').onclick = () => askDelete(it);
+}
+async function pick(it, tmdb, btn) {
+  btn.disabled = true; btn.querySelector('.cur').textContent = 'Matching…';
+  try {
+    await api('/api/library/match', 'POST', { id: it.id, tmdb });
+    toast('Matched');
+    lib = []; await loadLibrary();
+    const fresh = lib.find(i => i.id === it.id);
+    if (fresh && openId === it.id) { $('drawer').innerHTML = drawerHtml(fresh); wireDrawer(fresh); openItem(fresh.id); }
+  } catch (err) { btn.disabled = false; btn.querySelector('.cur').textContent = 'Use this'; toast(err.message, { bad: true }); }
+}
+function askDelete(it) {
+  const f = $('dFoot');
+  f.querySelector('.say').innerHTML = `Delete <b class="num">${bytes(it.size)}</b> from disk? This can't be undone.`;
+  f.querySelector('#dDel').outerHTML = `<button class="btn ghost" type="button" id="dKeep">Keep it</button><button class="btn stop solid" type="button" id="dYes">Delete ${esc(bytes(it.size))}</button>`;
+  $('dYes').focus();
+  $('dKeep').onclick = () => { f.querySelector('.say').innerHTML = ''; $('dKeep').remove(); $('dYes').outerHTML = `<button class="btn stop" type="button" id="dDel">${icon('trash')}Delete…</button>`; $('dDel').onclick = () => askDelete(it); };
+  $('dYes').onclick = async () => {
+    $('dYes').disabled = true;
+    try {
+      await api('/api/library/delete', 'POST', { id: it.id });
+      closeDrawer(); toast(`Deleted ${nameOf(it)} · freed ${bytes(it.size)}`);
+      lib = lib.filter(i => i.id !== it.id); paintLibrary(); loadStrip().catch(() => {});
+    } catch (err) { $('dYes').disabled = false; toast(err.message, { bad: true }); }
+  };
 }
 
-refresh();
+/* ---------- devices ---------- */
+async function pollDevices() {
+  const r = await api('/api/devices');
+  waiting = r.waiting || []; devices = r.devices || [];
+  paintAsks();
+}
+async function loadDevices() {
+  await pollDevices();
+  $('askSec').classList.toggle('hide', !waiting.length);
+  $('asks').innerHTML = waiting.map(w => `<div class="row ask">
+    <span class="ic">${icon(kindIcon(w.kind))}</span>
+    <div><div class="t" style="font-weight:500">${esc(w.name)}</div><div style="font-size:12px;color:var(--ink2)">Code <span class="code" style="font-size:12px">${esc(w.code)}</span> · ${esc(w.address)}</div></div>
+    <div class="acts">
+      <button class="btn go sm" onclick="answer('${esc(w.code)}','player','${esc(w.name)}')">Allow</button>
+      <button class="btn sm" onclick="answer('${esc(w.code)}','admin','${esc(w.name)}')">Allow as admin</button>
+      <button class="btn ghost sm" onclick="answer('${esc(w.code)}','deny','${esc(w.name)}')">Deny</button>
+    </div></div>`).join('');
+  $('devs').innerHTML = devices.length ? devices.map(d => `<div class="row dev" data-id="${esc(d.id)}">
+    <span class="ic">${icon(kindIcon(d.kind))}</span>
+    <div><div class="t">${esc(d.name)}</div><div class="m">${d.seen ? 'Last seen ' + ago(d.seen) : d.created ? 'Paired ' + ago(d.created) : esc(d.kind)}</div></div>
+    <span class="role ${d.role === 'admin' ? 'admin' : ''}">${d.role === 'admin' ? 'Admin' : 'Watch only'}</span>
+    <span class="acts"><button class="btn ghost sm" onclick="revoke(this,'${esc(d.id)}','${esc(d.name)}')">Remove</button></span>
+  </div>`).join('') : `<div class="empty"><b>No devices yet</b>Open Media Core on the TV or phone; it will ask to pair here.</div>`;
+}
+window.answer = answer;
+window.revoke = async (btn, id, name) => {
+  if (btn.dataset.sure !== '1') {
+    btn.dataset.sure = '1'; btn.textContent = `Remove ${name}?`; btn.className = 'btn stop solid sm';
+    setTimeout(() => { if (btn.isConnected && btn.dataset.sure === '1') { btn.dataset.sure = ''; btn.textContent = 'Remove'; btn.className = 'btn ghost sm'; } }, 4000);
+    return;
+  }
+  try { await api(`/api/devices/${encodeURIComponent(id)}/revoke`, 'POST'); toast(`${name} removed. It will need to pair again.`); loadDevices(); }
+  catch (err) { toast(err.message, { bad: true }); }
+};
+
+/* ---------- system ---------- */
+async function loadSystem() {
+  const [, pl, ev, tl] = await Promise.all([loadStrip(), api('/api/playing'), api('/api/events'), api('/api/tools')]);
+  const m = sys.machine || {}, d = m.disk || {}, mem = m.memory || {};
+  const u = sys.update || {};
+  $('upd').innerHTML = u.available ? `<div class="update"><span class="dot go"></span><span>Media Core ${esc(u.latest)} is out. You're on ${esc(sys.version)}.</span><a href="https://github.com/faizanxmd/media-core/releases/latest" target="_blank" rel="noopener">See what's new</a></div>` : '';
+  const pctUsed = (a, b) => b ? Math.min(100, (a / b) * 100) : 0;
+  $('gauges').innerHTML = `
+    <div class="gauge"><div class="k">Disk free</div><div class="v num">${bytes(d.free)}<small>of ${bytes(d.total)}</small></div>
+      <div class="meter ${d.total && d.free / d.total < .08 ? 'low' : ''}"><i style="width:${pctUsed(d.total - d.free, d.total)}%"></i></div>
+      <div class="s num">Library uses ${bytes(sys.library_bytes)}</div></div>
+    <div class="gauge"><div class="k">Memory</div><div class="v num">${bytes(mem.total - mem.available)}<small>of ${bytes(mem.total)}</small></div>
+      <div class="meter"><i style="width:${pctUsed(mem.total - mem.available, mem.total)}%"></i></div>
+      <div class="s num">Engine uses ${bytes(mem.engine)}</div></div>
+    <div class="gauge"><div class="k">Processor</div><div class="v num">${Math.round(m.cpu || 0)}<small>%</small></div>
+      <div class="meter"><i style="width:${Math.min(100, m.cpu || 0)}%"></i></div>
+      <div class="s num">Load ${(m.load ?? 0).toFixed ? (m.load || 0).toFixed(2) : esc(m.load)} on ${m.cpus || '?'} cores</div></div>`;
+  const plays = pl.playing || [];
+  $('playing').innerHTML = plays.length ? plays.map(p => {
+    const what = p.show ? `${p.show} · S${pad(p.season)}E${pad(p.episode)}` : p.title;
+    const prog = p.dur ? Math.min(100, p.pos * 100 / p.dur) : 0;
+    return `<div class="row play"><div><div class="t">${esc(what)}</div><div class="m">${esc(p.device)} · started ${ago(p.since)}</div></div>
+      <div>${p.dur ? `<div class="track"><i style="width:${prog}%"></i></div><div class="pct num"><span>${dur(p.pos)}</span><span>${dur(p.dur)}</span></div>` : ''}</div></div>`;
+  }).join('') : `<div style="color:var(--ink3);font-size:13px;padding:12px 4px">Nobody is watching.</div>`;
+  const evs = (ev.events || []).slice().sort((a, b) => b.at - a.at);
+  $('btnEvClear').classList.toggle('hide', !evs.length);
+  $('events').innerHTML = evs.length ? evs.slice(0, 30).map(e => `<div class="row ev"><time class="num" datetime="${new Date(e.at * 1000).toISOString()}">${ago(e.at)}</time><span class="kind">${esc(e.kind)}</span><span class="msg">${esc(e.message)}</span></div>`).join('')
+    : `<div style="color:var(--ink3);font-size:13px;padding:12px 4px">No problems lately.</div>`;
+  const up = sys.uptime || 0;
+  $('engine').innerHTML = `
+    <dt>Version</dt><dd>${esc(sys.version)}${u.available ? '' : u.latest ? ' <span style="color:var(--ink3)">· up to date</span>' : u.failed ? ' <span style="color:var(--ink3)">· couldn\'t check for updates</span>' : ''}</dd>
+    <dt>Running for</dt><dd>${up > 86400 ? Math.floor(up / 86400) + ' days' : dur(up)}</dd>
+    <dt>Library</dt><dd>${sys.movies} films · ${sys.shows} shows</dd>
+    <dt>Apps connect on</dt><dd>port ${sys.core_port}</dd>
+    <dt>Sent to apps</dt><dd>${bytes(sys.bytes_out)}</dd>
+    <dt>Downloader</dt><dd><span class="dot ${sys.aria2_ok ? 'go' : 'stop'}"></span>${sys.aria2_ok ? 'Running' : 'Not running'}</dd>
+    <dt>TMDB</dt><dd><span class="dot ${sys.tmdb_ok ? 'go' : 'tape'}"></span>${sys.tmdb_ok ? 'Connected' : 'No API key'}</dd>`;
+  $('tools').innerHTML = (tl.tools || []).map(t => `<dt><code style="font:12px var(--mono)">${esc(t.id)}</code></dt><dd><span class="dot ${t.installed ? 'go' : 'stop'}"></span>${esc(t.feature)}${t.installed ? '' : ' (missing)'}</dd>`).join('');
+}
+$('btnEvClear').onclick = async () => { try { await api('/api/events/clear', 'POST'); loadSystem(); } catch (err) { toast(err.message, { bad: true }); } };
+$('btnSync').onclick = async () => {
+  const b = $('btnSync'); b.disabled = true;
+  try { const r = await api('/api/tmdb/sync', 'POST'); toast(`Updated ${r.updated || 0} titles`); lib = []; }
+  catch (err) { toast(err.message, { bad: true }); } finally { b.disabled = false; }
+};
+
+if (/Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent)) $('pasteKey').textContent = '⌘V';
+
+/* ---------- start ---------- */
+async function start() {
+  try {
+    await loadStrip();
+  } catch (err) {
+    if (err.message !== 'signin') { showOnly('auth'); toast('Can\'t reach the server: ' + err.message, { bad: true }); }
+    return;
+  }
+  signed = true;
+  clearInterval(pairTimer);
+  showOnly('app');
+  go(tab);
+  loadJobs().catch(() => {});
+  pollDevices().catch(() => {});
+}
+let tick = 0;
 setInterval(() => {
-  if (!signedIn) return;
-  if (activeTab === 'downloads') loadJobs().catch(() => {});
-  else if (activeTab === 'system') loadSystem().catch(() => {});
-  else if (activeTab === 'devices') loadDevices().catch(() => {});
-}, 2500);
+  if (!signed || document.hidden) return;
+  tick++;
+  loadJobs().catch(() => {});
+  if (tick % 2 === 0) pollDevices().then(() => { if (tab === 'devices') loadDevices(); }).catch(() => {});
+  if (tick % 3 === 0) (tab === 'system' ? loadSystem() : loadStrip()).catch(() => {});
+}, 2000);
+document.addEventListener('visibilitychange', () => { if (!document.hidden && signed) { loadJobs().catch(() => {}); pollDevices().catch(() => {}); } });
+start();
 </script>
 </body>
 </html>

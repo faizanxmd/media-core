@@ -280,7 +280,7 @@ fn download_place_play_and_delete_end_to_end() {
     );
     let (st, html) = req(http.addr(), "GET", "/", "");
     assert_eq!(st, 200);
-    assert!(html.contains("Claim Server") && html.contains("Android Apps"));
+    assert!(html.contains("Claim this server") && html.contains("Needs a match"));
 
     // 3. Queue a movie download via POST /api/jobs, test pause + resume, then complete.
     let (st, body) = req(
