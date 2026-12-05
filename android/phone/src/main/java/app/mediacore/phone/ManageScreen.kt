@@ -248,7 +248,7 @@ private fun AddProfileSheet(onAdd: (String) -> Unit, onDismiss: () -> Unit) {
     }
     Sheet(onDismiss) {
         Text("New profile", style = Type.Title)
-        Field(name, { name = it; err = null }, "Name (e.g. Grandma)", Modifier.padding(top = 18.dp), onGo = ::submit)
+        Field(name, { name = it; err = null }, "Name (e.g. Grandma)", Modifier.padding(top = 18.dp), onIme = ::submit)
         err?.let { Text(it, style = Type.Sub.copy(color = Red), modifier = Modifier.padding(top = 8.dp)) }
         Row(Modifier.fillMaxWidth().padding(top = 20.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             GreyPill("Cancel", Modifier.weight(1f), onClick = onDismiss)
