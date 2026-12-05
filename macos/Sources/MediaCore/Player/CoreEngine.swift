@@ -185,11 +185,23 @@ private final class CallbackBox {
                                                  formatDescription: format, sampleTiming: &timing,
                                                  sampleBufferOut: &sample)
         guard let sample else { return }
-        if renderer.requiresFlushToResumeDecoding { renderer.flush() }
+        if atNs <= 0, let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: true) {
+            let dict = unsafeBitCast(CFArrayGetValueAtIndex(attachments, 0), to: CFMutableDictionary.self)
+            CFDictionarySetValue(
+                dict,
+                Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
+                Unmanaged.passUnretained(kCFBooleanTrue).toOpaque(),
+            )
+        }
+        if renderer.status == .failed || renderer.requiresFlushToResumeDecoding {
+            renderer.flush()
+        }
         renderer.enqueue(sample)
     }
 
     func flush() {
+        lock.lock()
+        defer { lock.unlock() }
         renderer.flush()
     }
 }

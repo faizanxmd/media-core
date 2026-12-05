@@ -1,16 +1,11 @@
 package app.mediacore.phone
 
 import android.app.PictureInPictureParams
-import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import android.content.IntentFilter
 import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
-import android.media.AudioAttributes
-import android.media.AudioFocusRequest
-import android.media.AudioManager
 import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
@@ -25,7 +20,6 @@ import androidx.activity.OnBackPressedCallback
 import androidx.annotation.OptIn
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
-import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -82,64 +76,6 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
     private var scrubbedLive = false
     private var lastLiveMs = -1L
     private val scope = MainScope()
-    private val audioManager by lazy { getSystemService(AUDIO_SERVICE) as AudioManager }
-    private var focusRequest: AudioFocusRequest? = null
-    private var resumeOnFocus = false
-    private var noisyRegistered = false
-
-    private val noisyReceiver = object : BroadcastReceiver() {
-        override fun onReceive(context: Context?, intent: Intent?) {
-            if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY && !released && ::player.isInitialized && player.playWhenReady) {
-                player.pause()
-                if (!st.inPip) showFull()
-            }
-        }
-    }
-
-    private val focusListener = AudioManager.OnAudioFocusChangeListener { change ->
-        if (released || !::player.isInitialized) return@OnAudioFocusChangeListener
-        when (change) {
-            AudioManager.AUDIOFOCUS_LOSS -> {
-                resumeOnFocus = false
-                if (player.playWhenReady) {
-                    player.pause()
-                    if (!st.inPip) showFull()
-                }
-            }
-            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
-            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
-                if (player.playWhenReady) {
-                    resumeOnFocus = true
-                    player.pause()
-                }
-            }
-            AudioManager.AUDIOFOCUS_GAIN -> {
-                if (resumeOnFocus) {
-                    resumeOnFocus = false
-                    player.play()
-                }
-            }
-        }
-    }
-
-    private fun requestAudioFocus(): Boolean {
-        val req = focusRequest ?: AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
-            .setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
-                    .build(),
-            )
-            .setOnAudioFocusChangeListener(focusListener, ui)
-            .build()
-            .also { focusRequest = it }
-        return audioManager.requestAudioFocus(req) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
-    }
-
-    private fun abandonAudioFocus() {
-        resumeOnFocus = false
-        focusRequest?.let { audioManager.abandonAudioFocusRequest(it) }
-    }
 
     private val current get() = queue.firstOrNull { it.optString("id") == currentId }
 
@@ -247,10 +183,9 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         if (st.scrub != null && st.mode != Mode.Scrub) commitScrub()
         if (player.playbackState == Player.STATE_ENDED) player.seekTo(0)
         if (player.playWhenReady) {
-            resumeOnFocus = false
             player.pause()
             showFull() // paused: title, bar and menu stay up
-        } else if (requestAudioFocus()) {
+        } else {
             player.play()
             if (st.mode == Mode.Full) poke()
         }
@@ -452,14 +387,6 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         WindowCompat.setDecorFitsSystemWindows(window, false)
         hideSystemBars()
 
-        ContextCompat.registerReceiver(
-            this,
-            noisyReceiver,
-            IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY),
-            ContextCompat.RECEIVER_NOT_EXPORTED,
-        )
-        noisyRegistered = true
-
         Api.init(this)
         Offline.init(this)
         val rawQueue = intent.getStringExtra("queue") ?: bigQueue.also { bigQueue = null } ?: "[]"
@@ -507,9 +434,7 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         }
         player.setMediaItems(items, index, pos)
         player.prepare()
-        if (requestAudioFocus()) {
-            player.playWhenReady = true
-        }
+        player.playWhenReady = true
     }
 
     // ---------- per-show audio/subtitle language memory ----------
@@ -799,7 +724,6 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
             release()
         } else if (!released && ::player.isInitialized) {
             if (player.playWhenReady) {
-                resumeOnFocus = false
                 player.pause()
             }
             if (!st.inPip) showFull()
@@ -812,11 +736,6 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
     }
 
     private fun release() {
-        if (noisyRegistered) {
-            noisyRegistered = false
-            runCatching { unregisterReceiver(noisyReceiver) }
-        }
-        abandonAudioFocus()
         if (released || !::player.isInitialized) return
         released = true
         dropWarmedNext()

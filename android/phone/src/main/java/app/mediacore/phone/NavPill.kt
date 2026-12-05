@@ -1,12 +1,7 @@
 package app.mediacore.phone
 
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.scaleIn
-import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -64,20 +59,18 @@ private val tabs = listOf(
 /**
  * Home · Downloads · Manage, icons only, in a floating 50 dp capsule. Tap a tab or slide a thumb across it.
  * Scrolling down folds it into one circle at the bottom left showing the active tab; a tap or scrolling up opens
- * it. On Downloads (admin) it moves left to sit beside the white + button.
+ * it. Position and collapsed state stay identical across every tab.
  */
 @Composable
 fun BoxScope.FloatingNav(nav: Nav) {
     val haptic = LocalHapticFeedback.current
     val active = nav.tab.ordinal
-    val side = nav.tab == Tab.Downloads && nav.admin
     val spec = spring<Float>(Motion.Damping, Motion.Stiffness)
     val fold by animateFloatAsState(if (nav.collapsed) 1f else 0f, spec, label = "fold")
     val at by animateFloatAsState(active.toFloat(), spec, label = "at")
-    val left by animateFloatAsState(if (side) 1f else 0f, spec, label = "side")
 
     BoxWithConstraints(Modifier.align(Alignment.BottomStart).fillMaxWidth().navigationBarsPadding().padding(bottom = 14.dp).height(PillHeight)) {
-        val open = lerp((maxWidth - PillWidth) / 2, Edge, left)
+        val open = (maxWidth - PillWidth) / 2
         val x = lerp(open, Edge, fold)
         Box(
             Modifier.offset(x = x).width(lerp(PillWidth, PillHeight, fold)).height(PillHeight)
@@ -144,20 +137,5 @@ fun BoxScope.FloatingNav(nav: Nav) {
                 }
             }
         }
-    }
-
-    // Downloads' white +: paste or type a link for the server
-    AnimatedVisibility(
-        side,
-        modifier = Modifier.align(Alignment.BottomEnd).navigationBarsPadding().padding(end = Edge, bottom = 14.dp),
-        enter = scaleIn(spring(Motion.Damping, Motion.Stiffness)) + fadeIn(),
-        exit = scaleOut() + fadeOut(),
-    ) {
-        Box(
-            Modifier.size(PillHeight).shadow(14.dp, CircleShape, ambientColor = Color.Black, spotColor = Color.Black)
-                .clip(CircleShape).background(Ink).tap { nav.downloadsTab = 0; nav.adding = "" }
-                .semantics { contentDescription = "Add a download" },
-            contentAlignment = Alignment.Center,
-        ) { Icon(AppIcons.Plus, null, tint = Base, modifier = Modifier.size(22.dp)) }
     }
 }

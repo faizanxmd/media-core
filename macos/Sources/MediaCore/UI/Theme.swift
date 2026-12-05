@@ -1,15 +1,15 @@
 import SwiftUI
 
-/// Media Core's restrained cinema look: near-black, one blue, white type.
+/// Media Core's restrained monochrome Graphite look: deep ground, crisp white type.
 enum Theme {
-    static let background = Color(red: 0.035, green: 0.039, blue: 0.051)
-    static let surface = Color(red: 0.075, green: 0.082, blue: 0.105)
-    static let raised = Color(red: 0.11, green: 0.12, blue: 0.15)
-    static let accent = Color(red: 0.227, green: 0.361, blue: 0.973)   // #3A5CF8, the mark's lamp
-    static let accentHi = Color(red: 0.498, green: 0.635, blue: 1.0)   // #7FA2FF
-    static let paper = Color(red: 0.957, green: 0.961, blue: 0.973)   // #F4F5F8, the mark's ring
-    static let secondary = Color.white.opacity(0.62)
-    static let tertiary = Color.white.opacity(0.38)
+    static let background = Color(red: 0.043, green: 0.047, blue: 0.059) // #0B0C0F
+    static let surface = Color(red: 0.075, green: 0.082, blue: 0.106)    // #13151B
+    static let raised = Color(red: 0.110, green: 0.122, blue: 0.153)     // #1C1F27
+    static let accent = Color(red: 0.431, green: 0.549, blue: 0.984)     // #6E8CFB
+    static let accentHi = Color(red: 0.486, green: 0.608, blue: 1.0)   // #7C9BFF
+    static let paper = Color(red: 0.949, green: 0.957, blue: 0.973)      // #F2F4F8
+    static let secondary = Color(red: 0.608, green: 0.631, blue: 0.682)  // #9BA1AE
+    static let tertiary = Color(red: 0.408, green: 0.439, blue: 0.494)   // #68707E
     static let hairline = Color.white.opacity(0.08)
 }
 
@@ -45,30 +45,43 @@ extension View {
     }
 }
 
-/// The O of the wordmark: a machined ring around a blue lamp (android/brand/mark.svg).
+/// Machined graphite disc mark (matches the Graphite admin site & mobile app).
 struct DiscMark: View {
     var size: CGFloat = 28
 
     var body: some View {
         Canvas { ctx, sz in
-            let s = min(sz.width, sz.height) / 108
+            let s = min(sz.width, sz.height)
             let c = CGPoint(x: sz.width / 2, y: sz.height / 2)
-            func circle(_ r: CGFloat) -> Path {
-                Path(ellipseIn: CGRect(x: c.x - r * s, y: c.y - r * s, width: 2 * r * s, height: 2 * r * s))
-            }
-            ctx.fill(circle(20.114), with: .radialGradient(
-                Gradient(colors: [Theme.accent.opacity(0.7), Theme.accent.opacity(0)]),
-                center: c, startRadius: 0, endRadius: 20.114 * s))
-            var ring = circle(30)
-            ring.addPath(Path(ellipseIn: CGRect(x: c.x - 18.499 * s, y: c.y - 20.114 * s,
-                                                width: 36.998 * s, height: 40.228 * s)))
-            ctx.fill(ring, with: .linearGradient(
-                Gradient(colors: [Theme.paper, Color(white: 0.74)]),
-                startPoint: CGPoint(x: c.x, y: c.y - 30 * s), endPoint: CGPoint(x: c.x, y: c.y + 30 * s)),
-                     style: FillStyle(eoFill: true))
-            ctx.fill(circle(11.403), with: .radialGradient(
-                Gradient(colors: [Theme.accentHi, Theme.accent, Color(red: 0.114, green: 0.224, blue: 0.953)]),
-                center: c, startRadius: 0, endRadius: 11.403 * s))
+            let outer = Path(ellipseIn: CGRect(x: c.x - s / 2, y: c.y - s / 2, width: s, height: s))
+            ctx.fill(outer, with: .conicGradient(
+                Gradient(colors: [
+                    Color(red: 0.165, green: 0.176, blue: 0.200),
+                    Color(red: 0.553, green: 0.573, blue: 0.612),
+                    Color(red: 0.169, green: 0.180, blue: 0.204),
+                    Color(red: 0.090, green: 0.098, blue: 0.114),
+                    Color(red: 0.435, green: 0.455, blue: 0.494),
+                    Color(red: 0.812, green: 0.827, blue: 0.855),
+                    Color(red: 0.290, green: 0.306, blue: 0.337),
+                    Color(red: 0.086, green: 0.094, blue: 0.110),
+                    Color(red: 0.361, green: 0.376, blue: 0.412),
+                    Color(red: 0.165, green: 0.176, blue: 0.200),
+                ]),
+                center: c,
+                angle: .degrees(20),
+            ))
+            ctx.stroke(outer, with: .color(.white.opacity(0.22)), lineWidth: max(0.5, s * 0.018))
+            let wellR = s * 0.23
+            let well = Path(ellipseIn: CGRect(x: c.x - wellR, y: c.y - wellR, width: wellR * 2, height: wellR * 2))
+            ctx.fill(well, with: .radialGradient(
+                Gradient(colors: [Color(red: 0.086, green: 0.094, blue: 0.114), Color(red: 0.027, green: 0.031, blue: 0.039)]),
+                center: CGPoint(x: c.x, y: c.y - wellR * 0.18), startRadius: 0, endRadius: wellR))
+            ctx.stroke(well, with: .color(.white.opacity(0.24)), lineWidth: max(0.5, s * 0.018))
+            let coreR = s * 0.13
+            let core = Path(ellipseIn: CGRect(x: c.x - coreR, y: c.y - coreR, width: coreR * 2, height: coreR * 2))
+            ctx.fill(core, with: .radialGradient(
+                Gradient(colors: [Color(white: 0.94), Color(white: 0.62), Color(white: 0.26)]),
+                center: CGPoint(x: c.x - coreR * 0.25, y: c.y - coreR * 0.25), startRadius: 0, endRadius: coreR))
         }
         .frame(width: size, height: size)
         .accessibilityHidden(true)

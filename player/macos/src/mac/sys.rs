@@ -1,7 +1,12 @@
 //! The few CoreFoundation, CoreMedia, CoreVideo, VideoToolbox and AudioToolbox calls the
 //! binding makes, declared by hand (as `player/android/src/ndk.rs` does for the NDK).
 
-#![allow(non_upper_case_globals, non_snake_case, clippy::upper_case_acronyms)]
+#![allow(
+    dead_code,
+    non_upper_case_globals,
+    non_snake_case,
+    clippy::upper_case_acronyms
+)]
 
 use std::ffi::c_void;
 

@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -33,6 +34,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
@@ -101,7 +104,23 @@ fun DownloadsScreen(nav: Nav) {
     }
 
     LazyColumn(Modifier.fillMaxSize(), state = nav.downloadsList, contentPadding = PaddingValues(bottom = 140.dp)) {
-        item("title") { PageTitle("Downloads") }
+        item("title") {
+            Row(
+                Modifier.fillMaxWidth().padding(end = 20.dp),
+                verticalAlignment = Alignment.Bottom,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                PageTitle("Downloads")
+                if (admin) {
+                    Box(
+                        Modifier.size(38.dp).clip(CircleShape).background(Ink)
+                            .tap { nav.downloadsTab = 0; nav.adding = "" }
+                            .semantics { contentDescription = "Add a download" },
+                        contentAlignment = Alignment.Center,
+                    ) { Icon(AppIcons.Plus, null, tint = Base, modifier = Modifier.size(20.dp)) }
+                }
+            }
+        }
         item("seg") {
             if (admin) Segmented(listOf("Server", "On Phone"), nav.downloadsTab, Modifier.padding(start = 16.dp, end = 16.dp, top = 22.dp, bottom = 20.dp)) { nav.downloadsTab = it }
             else Spacer(Modifier.height(22.dp))

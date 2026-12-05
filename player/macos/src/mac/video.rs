@@ -16,11 +16,19 @@ use coreplayer::{Error, Result, Us};
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-/// Decoded pictures (waiting, or held by the engine) before `queue` says "full", as a
-/// MediaCodec's output slots do.
-const MAX_DECODED: usize = 10;
+/// Decoded pictures (waiting, or held by the engine) before `queue` says "full".
+/// Sized well above the reorder window so B-frame pyramids never starve the decoder.
+const MAX_DECODED: usize = 20;
+/// Pictures buffered in PTS order before releasing the earliest one.
+/// VideoToolbox delivers decoded frames in decode order (I, P, B, B...), not presentation
+/// order; holding 6 frames guarantees monotonic PTS output for H.264/HEVC B-frame pyramids
+/// (~15 ms extra latency on Apple Silicon).
+const REORDER_DEPTH: usize = 6;
+/// If no new packet has been queued for this long and nothing is in flight (single-frame
+/// scrub or a short pause), flush whatever is in the reorder buffer immediately.
+const REORDER_IDLE: Duration = Duration::from_millis(25);
 /// Pictures inside VideoToolbox. Above the deepest reordering HEVC allows (16), so the
 /// decoder never waits for input this holds back.
 const MAX_IN_FLIGHT: usize = 24;
@@ -78,7 +86,9 @@ extern "C" fn on_output(
             q.errors = 0;
             // SAFETY: a valid image buffer for the call; we keep our own reference.
             let buffer = Owned(unsafe { CFRetain(image) });
-            q.ready.push_back(Picture { buffer, pts });
+            // Insert in presentation (PTS) order: VideoToolbox callbacks arrive in decode order.
+            let pos = q.ready.partition_point(|p| p.pts <= pts);
+            q.ready.insert(pos, Picture { buffer, pts });
         }
     }
     drop(q);
@@ -216,6 +226,7 @@ pub struct VtDecoder {
     size: Option<(u32, u32)>,
     ended: bool,
     end_sent: bool,
+    last_queue: Instant,
     buf: Vec<u8>,
 }
 
@@ -249,6 +260,7 @@ impl VtDecoder {
             size: None,
             ended: false,
             end_sent: false,
+            last_queue: Instant::now(),
             buf: Vec::with_capacity(cfg.max_input.min(8 << 20)),
         })
     }
@@ -341,8 +353,7 @@ impl VtDecoder {
             VTDecompressionSessionDecodeFrame(
                 s.session,
                 sample.ptr() as CMSampleBufferRef,
-                kVTDecodeFrame_EnableAsynchronousDecompression
-                    | kVTDecodeFrame_EnableTemporalProcessing,
+                kVTDecodeFrame_EnableAsynchronousDecompression,
                 gen as *mut c_void,
                 &mut info,
             )
@@ -394,7 +405,10 @@ impl VideoDecoder for VtDecoder {
             return Ok(true);
         }
         match self.decode(pts)? {
-            0 => Ok(true),
+            0 => {
+                self.last_queue = Instant::now();
+                Ok(true)
+            }
             st if st == kVTInvalidSessionErr || st == kVTVideoDecoderMalfunctionErr => {
                 // The session died (the Mac slept, or the GPU changed): a new one, once.
                 if let Some(p) = self.params.clone() {
@@ -426,7 +440,18 @@ impl VideoDecoder for VtDecoder {
 
     fn dequeue(&mut self, wait: Duration) -> Result<Option<VideoOut>> {
         let mut q = self.shared.lock();
-        if q.ready.is_empty() && !(self.ended && q.in_flight == 0) && !wait.is_zero() {
+        let can_pop = |q: &Queue, ended: bool, last_queue: Instant| -> bool {
+            if q.ready.is_empty() {
+                return false;
+            }
+            q.ready.len() >= REORDER_DEPTH
+                || (ended && q.in_flight == 0)
+                || (q.in_flight == 0 && last_queue.elapsed() >= REORDER_IDLE)
+        };
+        if !can_pop(&q, self.ended, self.last_queue)
+            && !(self.ended && q.in_flight == 0)
+            && !wait.is_zero()
+        {
             q = self
                 .shared
                 .cv
@@ -434,7 +459,8 @@ impl VideoDecoder for VtDecoder {
                 .map(|(g, _)| g)
                 .unwrap_or_else(|p| p.into_inner().0);
         }
-        if let Some(front) = q.ready.front() {
+        if can_pop(&q, self.ended, self.last_queue) {
+            let front = q.ready.front().expect("checked non-empty");
             let p = front.buffer.ptr() as CVImageBufferRef;
             // SAFETY: a pixel buffer we hold a reference to.
             let size = unsafe {
