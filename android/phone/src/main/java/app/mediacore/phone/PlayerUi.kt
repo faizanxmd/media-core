@@ -44,6 +44,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
@@ -230,29 +233,51 @@ private fun Controls(st: PlayerState, a: PlayerActions) {
         if (scrubbing) ScrubView(st)
 
         Row(
-            Modifier.align(Alignment.TopStart).safeDrawingPadding().padding(horizontal = 12.dp, vertical = 8.dp).fillMaxWidth().graphicsLayer { alpha = rest },
+            Modifier.align(Alignment.TopStart).safeDrawingPadding().padding(horizontal = 20.dp, vertical = 14.dp).fillMaxWidth().graphicsLayer { alpha = rest },
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Control(AppIcons.Back, "Back", enabled = !scrubbing, onClick = a::close)
-            Column(Modifier.padding(start = 4.dp).weight(1f)) {
+            CircleControl(AppIcons.Back, "Back", buttonDp = 40, iconDp = 22, enabled = !scrubbing, onClick = a::close)
+            Column(Modifier.padding(start = 12.dp).weight(1f)) {
                 Text(st.title, style = Type.Heading, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 if (st.sub.isNotEmpty()) Text(st.sub, style = Type.Meta, color = Muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
-            if (st.dur > 0) Text("Ends " + endsAt(LocalContext.current, (st.dur - st.pos).coerceAtLeast(0L)), style = Type.Meta.figures(), modifier = Modifier.padding(end = 12.dp))
+            if (st.dur > 0) {
+                Text(
+                    "Ends " + endsAt(LocalContext.current, (st.dur - st.pos).coerceAtLeast(0L)),
+                    style = Type.Meta.figures(),
+                    color = Ink.copy(alpha = 0.88f),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(Base.copy(alpha = 0.45f))
+                        .border(0.75.dp, Rim, RoundedCornerShape(999.dp))
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                )
+            }
         }
 
         Row(
             Modifier.align(Alignment.Center).graphicsLayer { alpha = rest },
-            horizontalArrangement = Arrangement.spacedBy(48.dp), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(36.dp), verticalAlignment = Alignment.CenterVertically,
         ) {
-            Control(AppIcons.Skip10Back, "Back 10 seconds", 40, !scrubbing) { a.skip(-1) }
-            Control(if (st.playing) AppIcons.Pause else AppIcons.Play, if (st.playing) "Pause" else "Play", 56, !scrubbing, onClick = a::togglePlay)
-            Control(AppIcons.Skip10Forward, "Forward 10 seconds", 40, !scrubbing) { a.skip(1) }
+            CircleControl(AppIcons.Skip10Back, "Back 10 seconds", buttonDp = 54, iconDp = 28, enabled = !scrubbing) { a.skip(-1) }
+            CircleControl(
+                if (st.playing) AppIcons.Pause else AppIcons.Play,
+                if (st.playing) "Pause" else "Play",
+                buttonDp = 70,
+                iconDp = 34,
+                enabled = !scrubbing,
+                onClick = a::togglePlay,
+            )
+            CircleControl(AppIcons.Skip10Forward, "Forward 10 seconds", buttonDp = 54, iconDp = 28, enabled = !scrubbing) { a.skip(1) }
         }
 
-        Column(Modifier.align(Alignment.BottomCenter).safeDrawingPadding().padding(horizontal = 24.dp).fillMaxWidth()) {
+        Column(Modifier.align(Alignment.BottomCenter).safeDrawingPadding().padding(horizontal = 24.dp, vertical = 8.dp).fillMaxWidth()) {
             Timeline(st, a)
-            Row(Modifier.fillMaxWidth().height(ButtonHeight).graphicsLayer { alpha = rest }, verticalAlignment = Alignment.CenterVertically) {
+            Row(
+                Modifier.fillMaxWidth().height(ButtonHeight).graphicsLayer { alpha = rest },
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
                 TimeText(st)
                 Spacer(Modifier.weight(1f))
                 if (st.episodes.size > 1) Control(AppIcons.Episodes, "Episodes", enabled = !scrubbing) { a.openSheet(Sheet.Episodes) }
@@ -264,15 +289,44 @@ private fun Controls(st: PlayerState, a: PlayerActions) {
                 )
                 Control(AppIcons.Audio, "Audio", enabled = !scrubbing) { a.openSheet(Sheet.Audio) }
                 Control(AppIcons.Subtitles, "Subtitles", enabled = !scrubbing) { a.openSheet(Sheet.Subtitles) }
-                if (st.hasNext) Control(AppIcons.SkipNext, "Next episode", enabled = !scrubbing, onClick = a::next)
+                if (st.hasNext) {
+                    Row(
+                        Modifier
+                            .height(34.dp)
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(Ink)
+                            .tap(!scrubbing, a::next)
+                            .padding(horizontal = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Text("Next", style = Type.Label, color = Base)
+                        Icon(AppIcons.SkipNext, null, tint = Base, modifier = Modifier.size(16.dp))
+                    }
+                }
             }
         }
     }
 }
 
 @Composable
-private fun Control(icon: ImageVector, label: String, size: Int = 24, enabled: Boolean = true, onClick: () -> Unit) {
-    Box(Modifier.size((size + 24).dp).tap(enabled, onClick), contentAlignment = Alignment.Center) {
+private fun CircleControl(icon: ImageVector, label: String, buttonDp: Int, iconDp: Int, enabled: Boolean = true, onClick: () -> Unit) {
+    Box(
+        Modifier
+            .size(buttonDp.dp)
+            .clip(CircleShape)
+            .background(Base.copy(alpha = 0.45f))
+            .border(0.75.dp, Rim, CircleShape)
+            .tap(enabled, onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(icon, label, tint = Ink, modifier = Modifier.size(iconDp.dp))
+    }
+}
+
+@Composable
+private fun Control(icon: ImageVector, label: String, size: Int = 22, enabled: Boolean = true, onClick: () -> Unit) {
+    Box(Modifier.size((size + 20).dp).clip(CircleShape).tap(enabled, onClick), contentAlignment = Alignment.Center) {
         Icon(icon, label, tint = Ink, modifier = Modifier.size(size.dp))
     }
 }
@@ -309,13 +363,16 @@ private fun Timeline(st: PlayerState, a: PlayerActions) {
         },
     ) {
         val dur = st.dur.coerceAtLeast(1).toFloat()
-        val at = (st.scrub ?: st.pos) / dur * size.width
-        val buf = st.buffered / dur * size.width
+        val at = ((st.scrub ?: st.pos) / dur * size.width).coerceIn(0f, size.width)
+        val buf = (st.buffered / dur * size.width).coerceIn(0f, size.width)
         val px = thick.toPx()
-        val y = (size.height - px) / 2
-        drawRect(Ink.copy(alpha = 0.28f), Offset(0f, y), Size(size.width, px))
-        drawRect(Ink.copy(alpha = 0.18f), Offset(0f, y), Size(buf.coerceIn(0f, size.width), px))
-        drawRect(Ink, Offset(0f, y), Size(at.coerceIn(0f, size.width), px))
+        val r = CornerRadius(px / 2f, px / 2f)
+        val y = (size.height - px) / 2f
+        drawRoundRect(Ink.copy(alpha = 0.24f), Offset(0f, y), Size(size.width, px), r)
+        if (buf > 0f) drawRoundRect(Ink.copy(alpha = 0.22f), Offset(0f, y), Size(buf, px), r)
+        if (at > 0f) drawRoundRect(Ink, Offset(0f, y), Size(at, px), r)
+        val thumbR = if (st.mode == Mode.Scrub) 8.dp.toPx() else 6.dp.toPx()
+        drawCircle(Ink, radius = thumbR, center = Offset(at.coerceIn(thumbR, (size.width - thumbR).coerceAtLeast(thumbR)), size.height / 2f))
     }
 }
 

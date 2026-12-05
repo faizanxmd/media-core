@@ -93,6 +93,22 @@ extension View {
         self.background(.ultraThinMaterial, in: Circle())
         #endif
     }
+
+    /// A capsule glass pill (floating top search / nav pills).
+    @ViewBuilder
+    func glassCapsule() -> some View {
+        #if compiler(>=6.2)
+        if #available(macOS 26, *) {
+            self.glassEffect(.regular.interactive(), in: .capsule)
+        } else {
+            self.background(.ultraThinMaterial, in: Capsule())
+                .overlay(Capsule().strokeBorder(Theme.hairline))
+        }
+        #else
+        self.background(.ultraThinMaterial, in: Capsule())
+            .overlay(Capsule().strokeBorder(Theme.hairline))
+        #endif
+    }
 }
 
 /// Machined graphite disc mark (matches the Graphite admin site & mobile app).

@@ -18,7 +18,7 @@ struct MediaCoreApp: App {
                 .frame(minWidth: 900, minHeight: 580)
         }
         .defaultSize(width: 1280, height: 820)
-        .windowToolbarStyle(.unified)
+        .windowStyle(.hiddenTitleBar)
         .commands {
             CommandGroup(after: .toolbar) {
                 Button("Refresh") { app.reload() }

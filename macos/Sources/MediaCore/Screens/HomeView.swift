@@ -36,7 +36,6 @@ struct HomeView: View {
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .navigationTitle("Home")
         .reloading(app) {
             guard let api = app.api else { return }
             do { feed = try await api.home(); failed = nil } catch { if feed == nil { failed = error.localizedDescription }; throw error }

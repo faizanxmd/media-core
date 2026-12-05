@@ -4,6 +4,13 @@ What changed for people using Media Core, newest first. Follows [Keep a Changelo
 
 ## [Unreleased]
 
+## [2.0.1] - 2026-12-05
+
+### Changed
+
+- **Mac app (`macos/`):** removed the sidebar and opaque top titlebar so hero artwork bleeds edge-to-edge under the traffic lights with a floating transparent Liquid Glass search pill and compact top controls.
+- **Phone player (`android/phone`):** refreshed the landscape HUD with translucent circular transport controls, rounded capsule scrub bar with white thumb dot, `Ends` pill, and crisp white `Next` pill.
+
 ## [2.0.0] - 2026-12-05
 
 ### Added

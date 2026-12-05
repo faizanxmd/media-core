@@ -4,144 +4,171 @@ enum Route: Hashable {
     case item(String)
 }
 
-/// The library window: sidebar, toolbar with search, and the selected place.
+/// The library window: full-bleed artwork with no sidebar and no opaque top bar —
+/// just a floating Liquid Glass search pill (plus compact admin/profile controls when needed).
 struct MainView: View {
     @EnvironmentObject private var app: AppModel
-    @State private var place: Place? = .home
+    @State private var place: Place = .home
     @State private var query = ""
     @State private var path = NavigationPath()
 
+    private var searching: Bool { !query.trimmingCharacters(in: .whitespaces).isEmpty }
+
     var body: some View {
-        NavigationSplitView {
-            List(selection: $place) {
-                Section {
-                    ForEach([Place.home, .movies, .shows]) { p in
-                        SidebarRow(place: p, selected: place == p).tag(Place?.some(p))
-                    }
-                }
-                if app.isAdmin {
-                    Section("Admin") {
-                        ForEach([Place.downloads, .devices, .server]) { p in
-                            SidebarRow(place: p, selected: place == p).tag(Place?.some(p))
-                        }
-                    }
-                }
-            }
-            .listStyle(.sidebar)
-            .tint(Color(white: 0.34)) // neutral graphite selection, not the system accent
-            .safeAreaInset(edge: .top) {
-                Wordmark(size: 12).frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 18).padding(.vertical, 10)
-            }
-            .safeAreaInset(edge: .bottom) {
-                ConnectionPill().frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 10).padding(.bottom, 10)
-            }
-            .navigationSplitViewColumnWidth(min: 190, ideal: 220, max: 280)
-        } detail: {
+        ZStack(alignment: .top) {
             NavigationStack(path: $path) {
                 Group {
-                    if !query.trimmingCharacters(in: .whitespaces).isEmpty {
+                    if searching {
                         SearchView(query: query)
+                            .padding(.top, 56)
                     } else {
-                        switch place ?? .home {
-                        case .home: HomeView()
-                        case .movies: LibraryView(kind: .movies)
-                        case .shows: LibraryView(kind: .shows)
-                        case .downloads: DownloadsView()
-                        case .devices: DevicesView()
-                        case .server: ServerView()
+                        switch place {
+                        case .home, .movies, .shows:
+                            HomeView()
+                        case .downloads:
+                            DownloadsView().padding(.top, 56)
+                        case .devices:
+                            DevicesView().padding(.top, 56)
+                        case .server:
+                            ServerView().padding(.top, 56)
                         }
                     }
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Theme.background)
                 .navigationDestination(for: Route.self) { r in
                     switch r {
-                    case .item(let id): DetailView(id: id)
+                    case .item(let id):
+                        DetailView(id: id)
+                            .navigationBarBackButtonHidden(true)
                     }
                 }
             }
-            .background(Theme.background)
+            .ignoresSafeArea(edges: .top)
+
+            floatingTopBar
         }
-        .searchable(text: $query, placement: .toolbar, prompt: "Films, shows and people")
-        .toolbar {
-            ToolbarItem(placement: .primaryAction) {
-                Button { app.reload() } label: { Label("Refresh", systemImage: "arrow.clockwise") }
-                    .help("Load the library again (⌘R)")
-            }
-        }
+        .background(Theme.background.ignoresSafeArea())
         .onChange(of: place) { path = NavigationPath() }
-        .onChange(of: app.isAdmin) { if !app.isAdmin, place?.adminOnly == true { place = .home } }
-    }
-}
-
-/// A sidebar entry whose icon stays monochrome white/grey, whatever accent colour macOS is set to.
-struct SidebarRow: View {
-    let place: Place
-    let selected: Bool
-
-    var body: some View {
-        Label {
-            Text(place.title)
-        } icon: {
-            Image(systemName: place.symbol)
-                .symbolRenderingMode(.monochrome)
-                .foregroundStyle(selected ? Theme.paper : Theme.secondary)
-        }
-    }
-}
-
-/// The server's name with a light that says whether it answers (foot of the sidebar), plus profile switcher.
-struct ConnectionPill: View {
-    @EnvironmentObject private var app: AppModel
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            if app.profiles.count > 1 {
-                Menu {
-                    ForEach(app.profiles) { p in
-                        Button {
-                            app.selectProfile(p.id)
-                        } label: {
-                            if p.id == app.profileID {
-                                Label(p.name, systemImage: "checkmark")
-                            } else {
-                                Text(p.name)
-                            }
-                        }
-                    }
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "person.circle")
-                            .symbolRenderingMode(.monochrome)
-                            .foregroundStyle(Theme.secondary)
-                        Text(app.profiles.first(where: { $0.id == app.profileID })?.name ?? "Default")
-                            .font(.callout.weight(.medium))
-                            .foregroundStyle(Theme.paper)
-                        Spacer()
-                        Image(systemName: "chevron.up.chevron.down")
-                            .font(.caption2)
-                            .foregroundStyle(Theme.tertiary)
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background(Theme.surface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                }
-                .menuStyle(.borderlessButton)
-            }
-            HStack(spacing: 7) {
-                Circle()
-                    .fill(app.serverReachable ? Color.green : Color.orange)
-                    .frame(width: 7, height: 7)
-                    .shadow(color: (app.serverReachable ? Color.green : Color.orange).opacity(0.7), radius: 3)
-                Text(app.serverName.isEmpty ? "Media Core" : app.serverName)
-                    .font(.callout.weight(.medium))
-                if app.isAdmin {
-                    Text("ADMIN").font(.system(size: 9, weight: .bold)).tracking(0.6).foregroundStyle(Theme.secondary)
-                }
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 4)
-            .help(app.serverReachable ? "Connected to \(app.api?.base.absoluteString ?? "")" : "The server isn't answering")
-        }
+        .onChange(of: app.isAdmin) { if !app.isAdmin, place.adminOnly { place = .home } }
         .task(id: app.reloadToken) { await app.refreshProfiles() }
+    }
+
+    /// Transparent Liquid Glass controls floating over the top of the window (clear of traffic lights).
+    private var floatingTopBar: some View {
+        HStack(spacing: 10) {
+            if !path.isEmpty {
+                Button {
+                    path.removeLast()
+                } label: {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(Theme.paper)
+                        .frame(width: 32, height: 32)
+                        .glassCircle()
+                }
+                .buttonStyle(.plain)
+                .help("Back")
+            } else if app.isAdmin {
+                adminSwitcher
+            }
+
+            Spacer(minLength: 12)
+
+            if app.profiles.count > 1 {
+                profileMenu
+            }
+
+            searchPill
+
+            Button { app.reload() } label: {
+                Image(systemName: "arrow.clockwise")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(Theme.paper)
+                    .frame(width: 32, height: 32)
+                    .glassCircle()
+            }
+            .buttonStyle(.plain)
+            .help("Refresh library (⌘R)")
+        }
+        .padding(.leading, 82)
+        .padding(.trailing, 18)
+        .padding(.top, 12)
+    }
+
+    private var adminSwitcher: some View {
+        HStack(spacing: 2) {
+            ForEach([Place.home, .downloads, .devices, .server]) { p in
+                let active = !searching && place == p
+                Button {
+                    query = ""
+                    place = p
+                } label: {
+                    Text(p == .devices ? "Devices" : p.title)
+                        .font(.callout.weight(active ? .semibold : .medium))
+                        .foregroundStyle(active ? Theme.ink : Theme.paper.opacity(0.88))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(active ? Theme.paper : Color.clear, in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(3)
+        .glassCapsule()
+    }
+
+    private var searchPill: some View {
+        HStack(spacing: 7) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(Theme.paper.opacity(0.75))
+            TextField("Search films & shows", text: $query)
+                .textFieldStyle(.plain)
+                .font(.callout)
+                .foregroundStyle(Theme.paper)
+                .frame(width: 190)
+            if !query.isEmpty {
+                Button { query = "" } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 13))
+                        .foregroundStyle(Theme.secondary)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .glassCapsule()
+    }
+
+    private var profileMenu: some View {
+        Menu {
+            ForEach(app.profiles) { p in
+                Button {
+                    app.selectProfile(p.id)
+                } label: {
+                    if p.id == app.profileID {
+                        Label(p.name, systemImage: "checkmark")
+                    } else {
+                        Text(p.name)
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "person.fill")
+                    .font(.system(size: 11.5))
+                Text(app.profiles.first(where: { $0.id == app.profileID })?.name ?? "Default")
+                    .font(.callout.weight(.medium))
+            }
+            .foregroundStyle(Theme.paper)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6.5)
+            .glassCapsule()
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
     }
 }
 
@@ -158,7 +185,8 @@ extension View {
     func reloading(_ app: AppModel, _ load: @escaping () async throws -> Void) -> some View {
         task(id: app.reloadToken) {
             do { try await load(); app.serverReachable = true } catch is CancellationError {
-            } catch { app.handle(error) }
+                // View went away; ignore.
+            } catch { app.serverReachable = false }
         }
     }
 }

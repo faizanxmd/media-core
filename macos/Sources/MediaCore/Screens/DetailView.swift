@@ -41,7 +41,6 @@ struct DetailView: View {
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .navigationTitle(item?.displayTitle ?? "")
         .reloading(app) {
             guard let api = app.api else { return }
             do {
