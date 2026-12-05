@@ -469,6 +469,19 @@ function ago(t) {
   const d = new Date(t * 1000);
   return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
 }
+// Images need the same sign-in as the API. A paired browser has a cookie, so plain
+// src works; a browser signed in with a key fetches each image with its header.
+const blobs = new Map();
+const seen = new IntersectionObserver(es => es.forEach(e => { if (e.isIntersecting) { seen.unobserve(e.target); fill(e.target); } }), { rootMargin: '400px' });
+async function fill(el) {
+  const u = el.dataset.src;
+  if (!token) { el.src = u; return; }
+  try {
+    if (!blobs.has(u)) blobs.set(u, fetch(u, { headers: { Authorization: 'Bearer ' + token } }).then(r => r.ok ? r.blob() : Promise.reject()).then(b => URL.createObjectURL(b)));
+    el.src = await blobs.get(u);
+  } catch { blobs.delete(u); }
+}
+function pics(root) { root.querySelectorAll('img[data-src]:not([src])').forEach(el => seen.observe(el)); }
 const pad = n => String(n).padStart(2, '0');
 const img = (p, size = 'w342') => p ? `/api/v1/img/${size}${p.startsWith('/') ? p : '/' + p}` : '';
 
@@ -750,11 +763,12 @@ function paintLibrary() {
       ? `<span class="big num">${bytes(it.size)}</span>`
       : `<span class="num">${[it.year || '', it.type === 'show' ? (it.count ? it.count + ' episodes' : 'Show') : bytes(it.size)].filter(Boolean).join(' · ')}</span>`;
     return `<button class="tile" type="button" data-id="${esc(it.id)}">
-      <div class="art">${p ? `<img src="${esc(p)}" alt="" loading="lazy" decoding="async">` : `<div class="blank"><b>${esc(it.title)}</b><span>${it.type === 'show' ? 'Show' : 'Film'}${it.year ? ' · ' + it.year : ''}</span></div>`}
+      <div class="art">${p ? `<img data-src="${esc(p)}" alt="" decoding="async">` : `<div class="blank"><b>${esc(it.title)}</b><span>${it.type === 'show' ? 'Show' : 'Film'}${it.year ? ' · ' + it.year : ''}</span></div>`}
         ${flags.length ? `<div class="flags">${flags.join('')}</div>` : ''}</div>
       <div class="cap"><b title="${esc(nameOf(it))}">${esc(nameOf(it))}</b>${sub}</div>
     </button>`;
   }).join('');
+  pics($('grid'));
 }
 $('grid').onclick = e => { const t = e.target.closest('.tile'); if (t) openItem(t.dataset.id); };
 $('libQ').oninput = paintLibrary;
@@ -779,6 +793,7 @@ function openDrawer(html) {
   lastFocus = document.activeElement;
   const d = $('drawer');
   d.innerHTML = html;
+  pics(d);
   $('scrim').classList.remove('hide');
   requestAnimationFrame(() => { $('scrim').classList.add('open'); d.classList.add('open'); });
   d.setAttribute('aria-hidden', 'false');
@@ -819,7 +834,7 @@ function drawerHtml(it) {
   specs.push(['Match', it.match === 'ok' ? (it.pinned ? 'Picked by hand' : 'Found on TMDB') : it.match === 'off' ? 'TMDB has no key' : it.match === 'pending' ? 'Not looked up yet' : 'Nothing on TMDB fits']);
   return `
   <div class="dhead">
-    <div class="art">${p ? `<img src="${esc(p)}" alt="">` : `<div class="blank"><b>${esc(it.title)}</b></div>`}</div>
+    <div class="art">${p ? `<img data-src="${esc(p)}" alt="">` : `<div class="blank"><b>${esc(it.title)}</b></div>`}</div>
     <div style="min-width:0">
       <h2 id="dTitle">${esc(nameOf(it))}</h2>
       <div class="facts num">${esc(facts)}</div>
@@ -861,10 +876,11 @@ function wireDrawer(it) {
       if (openId !== it.id) return;
       const res = r.results || [];
       box.innerHTML = res.length ? res.slice(0, 8).map(h => `<button class="hit" type="button" data-t="${h.tmdb}">
-        ${h.poster ? `<img src="${esc(img(h.poster, 'w92'))}" alt="" loading="lazy">` : '<span class="ph"></span>'}
+        ${h.poster ? `<img data-src="${esc(img(h.poster, 'w92'))}" alt="">` : '<span class="ph"></span>'}
         <span style="min-width:0"><b>${esc(h.title)}</b> <span style="color:var(--ink3)">${h.year || ''}</span><p>${esc(h.overview || '')}</p></span>
         <span class="cur">Use this</span></button>`).join('')
         : `<div style="color:var(--ink2);font-size:13px">Nothing on TMDB for “${esc(q)}”. Try fewer words, or drop the year.</div>`;
+      pics(box);
       box.querySelectorAll('.hit').forEach(b => b.onclick = () => pick(it, Number(b.dataset.t), b));
     } catch (err) { box.innerHTML = `<div style="color:var(--stop);font-size:13px">${esc(err.message)}</div>`; }
   };
@@ -879,7 +895,7 @@ async function pick(it, tmdb, btn) {
     toast('Matched');
     lib = []; await loadLibrary();
     const fresh = lib.find(i => i.id === it.id);
-    if (fresh && openId === it.id) { $('drawer').innerHTML = drawerHtml(fresh); wireDrawer(fresh); openItem(fresh.id); }
+    if (fresh && openId === it.id) { $('drawer').innerHTML = drawerHtml(fresh); pics($('drawer')); wireDrawer(fresh); openItem(fresh.id); }
   } catch (err) { btn.disabled = false; btn.querySelector('.cur').textContent = 'Use this'; toast(err.message, { bad: true }); }
 }
 function askDelete(it) {
