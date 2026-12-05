@@ -1168,8 +1168,8 @@ fn jobs_add(core: &Handle, req: &Request) -> Response {
 
 /// The library for the admin page: each film and show as the apps see it, plus whether
 /// TMDB matched it (`match`: `ok`, `none` when nothing fitted, `pending` before the first
-/// lookup, `off` without a TMDB key), whether that was set by hand, and a show's aired
-/// episodes that aren't here (`missing`).
+/// lookup, `off` without a TMDB key), whether that was set by hand, a film's file name
+/// (`file`, no folders), and a show's aired episodes that aren't here (`missing`).
 fn admin_library(core: &Handle) -> Value {
     let app = core.app();
     let c = app.catalog();
@@ -1194,6 +1194,9 @@ fn admin_library(core: &Handle) -> Value {
             },
         };
         v.push("match", state);
+        if let Some(name) = it.file.as_ref().and_then(|f| f.file_name()) {
+            v.push("file", name.to_string_lossy().as_ref());
+        }
         if pinned {
             v.push("pinned", true);
         }

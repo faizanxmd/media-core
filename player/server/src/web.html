@@ -44,10 +44,13 @@ a:hover{text-decoration:underline;text-underline-offset:3px}
 .hair.low i{background:var(--red)}
 .status .pair{gap:12px;background:linear-gradient(90deg,var(--blue-wash),transparent 85%)}
 .status .pair .dot{width:6px;height:6px;border-radius:50%;background:var(--blue)}
-.tlink{font-size:12px;font-weight:500;padding:3px 8px;border-radius:4px;color:var(--ink2)}
+.tlink{white-space:nowrap;font-size:12px;font-weight:500;padding:3px 8px;border-radius:4px;color:var(--ink2)}
 .tlink:hover:not(:disabled){background:rgba(255,255,255,.06);color:var(--ink)}
 .tlink.pri{color:var(--blue2)}
 .tlink.red{color:var(--red)}
+.status #sDl{min-width:0;max-width:min(640px,60vw)}
+.status #sDl>span{min-width:0;overflow:hidden;text-overflow:ellipsis}
+.status #sDl .hair i{background:var(--blue)}
 .status .ver{margin-left:auto;color:var(--ink3);font-size:11.5px}
 
 /* ---------- shell ---------- */
@@ -118,7 +121,12 @@ tbody td{height:60px;padding:0 12px;border-bottom:1px solid var(--line);white-sp
 tbody tr{cursor:pointer}
 tbody tr:hover td{background:rgba(255,255,255,.022)}
 .c-th{width:56px;padding-right:0}
-.c-y{width:72px}.c-f{width:120px}.c-s{width:210px}.c-st{width:120px;text-align:right}
+.c-y{width:72px}.c-f{width:110px}.c-s{width:200px}.c-a{width:96px}.c-st{width:120px;text-align:right}
+thead th button{display:inline-flex;align-items:center;gap:5px;height:24px;margin-left:-4px;padding:0 4px;border-radius:4px;font:inherit;color:inherit}
+thead th button:hover{color:var(--ink2)}
+thead th button[aria-sort]{color:var(--ink)}
+thead th button i{font-style:normal;font-size:9px;width:8px;color:var(--ink2)}
+td.a{color:var(--ink3);font-size:12.5px}
 .thumb{position:relative;width:32px;height:48px;border-radius:3px;overflow:hidden;background:var(--g2);box-shadow:0 0 0 1px var(--line2)}
 .thumb img,.card .p img,.rec .poster img,.cand .cp img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;display:block}
 td.t{font-weight:500}
@@ -168,14 +176,35 @@ td.y,td.f{color:var(--ink2)}
 .cand b{display:block;color:var(--ink);font-weight:500;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .cand span{display:block;font-size:12px;color:var(--ink3);margin-top:2px}
 .matchbar{display:flex;align-items:center;gap:14px;margin-top:18px}
-.miss{display:flex;flex-wrap:wrap;gap:6px;margin-top:14px}
-.miss span{font:12px var(--mono);padding:3px 8px;border-radius:4px;background:var(--g1);border:1px solid var(--line);color:var(--amber)}
-.season{font-size:12px;color:var(--ink3);margin:18px 0 4px}
-.season:first-child{margin-top:14px}
-.ep{display:grid;grid-template-columns:52px minmax(0,1fr) auto;gap:12px;align-items:center;height:34px;border-bottom:1px solid var(--line);font-size:13px}
+.mrow{display:grid;grid-template-columns:88px minmax(0,1fr);gap:12px;align-items:baseline;padding:9px 0;border-bottom:1px solid var(--line);font-size:13px}
+.mrow:first-child{margin-top:4px}
+.mrow .k{color:var(--ink2)}
+.mrow .v{color:var(--amber)}
+.miss{display:flex;flex-wrap:wrap;gap:6px}
+.miss span{font:12px var(--mono);padding:2px 7px;border-radius:4px;background:var(--g1);border:1px solid var(--line);color:var(--amber)}
+.season{display:flex;align-items:center;gap:10px;min-height:28px;font-size:12px;color:var(--ink3);margin:18px 0 2px}
+.season:first-child{margin-top:12px}
+.season .spacer{flex:1}
+.season .d{display:flex;gap:2px}
+.season .tlink{color:var(--ink3);font-weight:400}
+.season .tlink:hover{color:var(--red);background:var(--red-wash)}
+.ep{display:grid;grid-template-columns:52px minmax(0,1fr) auto minmax(64px,auto);gap:12px;align-items:center;height:36px;border-bottom:1px solid var(--line);font-size:13px}
 .ep .c{font:12px var(--mono);color:var(--ink3)}
 .ep .n{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.ep .s{font-size:12.5px;color:var(--ink3)}
+.ep .s{font-size:12.5px;color:var(--ink3);white-space:nowrap}
+.ep .d{display:flex;justify-content:flex-end;gap:2px}
+.ep .d .tlink{opacity:0;color:var(--ink3);font-weight:400}
+.ep:hover .d .tlink,.ep:focus-within .d .tlink,.ep .d.sure .tlink{opacity:1}
+.ep .d .tlink:hover{color:var(--red);background:var(--red-wash)}
+.season .tlink[data-keep]:hover,.ep .d .tlink[data-keep]:hover{color:var(--ink);background:rgba(255,255,255,.06)}
+.tlink.red.sure,.ep .d .tlink.red.sure,.season .tlink.red.sure{background:var(--red);color:#1a0808;font-weight:600}
+.spec{display:grid;grid-template-columns:88px minmax(0,1fr);margin-top:4px;font-size:13px}
+.spec dt,.spec dd{padding:9px 0;border-bottom:1px solid var(--line)}
+.spec dt{color:var(--ink3)}
+.spec dd{color:var(--ink);min-width:0;overflow-wrap:anywhere}
+.spec dd div+div{margin-top:3px}
+.spec dd .mono{font:12.5px var(--mono);color:var(--ink2)}
+.spec dd .q{color:var(--ink3)}
 
 /* ---------- lists ---------- */
 .list>.row{display:grid;align-items:center;gap:20px;min-height:58px;border-bottom:1px solid var(--line);padding:0 4px}
@@ -209,6 +238,10 @@ td.y,td.f{color:var(--ink2)}
 .code{font-family:var(--mono);color:var(--ink);letter-spacing:.12em}
 
 /* ---------- system ---------- */
+.warns{display:flex;flex-direction:column;margin-bottom:18px;border:1px solid rgba(217,164,65,.28);border-radius:8px;background:rgba(217,164,65,.05)}
+.warns .line{border:0;padding:0 14px;min-height:38px;color:var(--ink)}
+.warns .line+.line{border-top:1px solid var(--line)}
+.warns .x{color:var(--ink2)}
 .gauges{display:grid;grid-template-columns:repeat(3,1fr);border:1px solid var(--line);border-radius:8px;background:var(--g1)}
 .gauge{padding:20px 22px 22px}
 .gauge+.gauge{border-left:1px solid var(--line)}
@@ -231,6 +264,10 @@ td.y,td.f{color:var(--ink2)}
 /* ---------- toast ---------- */
 .dock{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);z-index:60;display:flex;flex-direction:column;gap:8px;align-items:center;pointer-events:none}
 .toast{pointer-events:auto;display:flex;align-items:center;gap:14px;max-width:min(520px,calc(100vw - 32px));padding:10px 12px 10px 16px;border-radius:7px;background:var(--g3);border:1px solid var(--line2);box-shadow:0 18px 40px -16px rgba(0,0,0,.9);font-size:13px;animation:rise .18s ease-out}
+.toast.go{cursor:pointer;text-align:left}
+.toast.go:hover{border-color:var(--line3)}
+.toast.go b{font-weight:500;color:var(--ink)}
+.toast.go span{color:var(--ink2)}
 .toast.bad{border-color:rgba(217,107,107,.5);color:#f1c4c4}
 @keyframes rise{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
 
@@ -264,7 +301,8 @@ td.y,td.f{color:var(--ink2)}
   main{overflow:visible}
   .pane{padding:20px 16px 48px}
   .add,.search{width:100%}
-  .c-y,.c-f,.c-s{display:none}
+  .c-y,.c-f,.c-s,.c-a{display:none}
+  .ep{grid-template-columns:44px minmax(0,1fr) auto}.ep .s{display:none}.ep .d .tlink{opacity:1}
   .rec{grid-template-columns:1fr;gap:20px}.rec .poster{width:140px}
   .gauges,.cols{grid-template-columns:1fr}
   .gauge+.gauge{border-left:0;border-top:1px solid var(--line)}
@@ -330,6 +368,7 @@ td.y,td.f{color:var(--ink2)}
 
       <section id="tab-system" class="pane" hidden>
         <div class="head"><h1>System</h1></div>
+        <div class="warns hide" id="warns" role="alert"></div>
         <div class="gauges" id="gauges"></div>
         <div class="cols">
           <div><div class="lbl">Watching now</div><div id="playing"></div></div>
@@ -381,9 +420,16 @@ td.y,td.f{color:var(--ink2)}
 'use strict';
 const $ = id => document.getElementById(id);
 const TABS = ['library', 'downloads', 'devices', 'system'];
+const SORTS = {
+  title: (a, b) => nameOf(a).localeCompare(nameOf(b)),
+  year: (a, b) => (Number(yearOf(a)) || 0) - (Number(yearOf(b)) || 0),
+  size: (a, b) => (a.size || 0) - (b.size || 0),
+  added: (a, b) => (a.added || 0) - (b.added || 0),
+};
 let token = '';
 try { token = localStorage.getItem('mc_token') || ''; } catch {}
-let mode = 'index';
+let mode = 'index', sortBy = null; // sortBy: {k: 'title'|'year'|'size'|'added', dir: 1|-1}, or a filter's own order
+try { const v = JSON.parse(localStorage.getItem('mc_sort') || 'null'); if (v && SORTS[v.k]) sortBy = v; } catch {}
 try { mode = localStorage.getItem('mc_mode') === 'wall' ? 'wall' : 'index'; } catch {}
 let tab = 'library', openId = null, signed = false;
 let lib = [], libFilter = 'all', jobs = [], sys = null, waiting = [], devices = [];
@@ -418,6 +464,14 @@ function ago(t) {
   if (s < 86400) return Math.floor(s / 3600) + ' h ago';
   return when(t);
 }
+function addedOn(t) {
+  if (!t) return '';
+  const d = new Date(t * 1000), now = new Date();
+  const days = Math.round((new Date(now.toDateString()) - new Date(d.toDateString())) / 864e5);
+  if (days <= 0) return 'Today';
+  if (days < 7) return days + 'd ago';
+  return d.toLocaleDateString(undefined, d.getFullYear() === now.getFullYear() ? { month: 'short', day: 'numeric' } : { month: 'short', year: 'numeric' });
+}
 const pad = n => String(n).padStart(2, '0');
 const img = (p, size = 'w342') => p ? `/api/v1/img/${size}${p.startsWith('/') ? p : '/' + p}` : '';
 const ICON = {
@@ -446,10 +500,11 @@ const art = (it, size) => {
 };
 
 function toast(text, opts = {}) {
-  const el = document.createElement('div');
-  el.className = 'toast' + (opts.bad ? ' bad' : '');
+  const el = document.createElement(opts.go ? 'button' : 'div');
+  el.className = 'toast' + (opts.bad ? ' bad' : '') + (opts.go ? ' go' : '');
   el.setAttribute('role', opts.bad ? 'alert' : 'status');
-  el.innerHTML = `<span>${esc(text)}</span>`;
+  el.innerHTML = opts.html || `<span>${esc(text)}</span>`;
+  if (opts.go) { el.type = 'button'; el.onclick = () => { opts.go(); el.remove(); }; }
   if (opts.action) {
     const b = document.createElement('button');
     b.type = 'button'; b.className = 'tlink pri'; b.textContent = opts.action;
@@ -457,7 +512,7 @@ function toast(text, opts = {}) {
     el.appendChild(b);
   }
   $('dock').appendChild(el);
-  setTimeout(() => el.remove(), opts.bad ? 7000 : 4000);
+  setTimeout(() => el.remove(), opts.bad ? 7000 : opts.go ? 9000 : 4000);
 }
 
 async function api(path, method = 'GET', body = null, { raw = false } = {}) {
@@ -567,9 +622,15 @@ async function loadStrip() {
 const LIVE = ['downloading', 'queued', 'unpacking', 'paused'];
 function paintStripJobs() {
   const live = jobs.filter(j => LIVE.includes(j.state));
-  const speed = live.reduce((a, j) => a + (j.state === 'downloading' ? j.speed_bps || 0 : 0), 0);
   $('sDl').classList.toggle('hide', !live.length);
-  $('sDl').innerHTML = live.length ? `<span><b class="num">${live.length}</b> downloading${speed ? ` · <span class="num">${bytes(speed)}/s</span>` : ''}</span>` : '';
+  if (!live.length) { $('sDl').innerHTML = ''; return; }
+  const speed = live.reduce((a, j) => a + (j.state === 'downloading' ? j.speed_bps || 0 : 0), 0);
+  const tot = live.reduce((a, j) => a + (j.total_bytes || 0), 0), got = live.reduce((a, j) => a + (j.done_bytes || 0), 0);
+  const pct = tot ? Math.min(100, got * 100 / tot) : 0;
+  const what = live.length === 1 ? `<b>${jobName(live[0])}</b>` : `<b class="num">${live.length}</b>`;
+  const verb = live.length === 1 && live[0].state !== 'downloading' ? STATE[live[0].state] : 'Downloading';
+  $('sDl').innerHTML = `<span>${verb} ${what}${tot ? ` · <span class="num">${Math.floor(pct)}%</span>` : ''}${speed ? ` · <span class="num">${bytes(speed)}/s</span>` : ''}</span>`
+    + (tot ? `<span class="hair"><i style="width:${pct.toFixed(1)}%"></i></span>` : '');
 }
 function paintAsks() {
   const s = $('sPair');
@@ -593,36 +654,77 @@ async function answer(code, act, name) {
 window.answer = answer;
 
 /* ---------- downloads ---------- */
-async function addLink(url) {
-  url = (url || '').trim().replace(/[)\].,;>]+$/, '');
-  if (!/^(https?:\/\/|magnet:\?)/i.test(url)) { toast('Not a web or magnet link', { bad: true }); return false; }
-  try {
-    const r = await api('/api/jobs', 'POST', { url });
-    const j = r.job || {};
-    toast(`Downloading ${j.title || 'link'}`, { action: 'Cancel', onAction: () => jobAct(j.id, 'cancel') });
-    await loadJobs();
-    return true;
-  } catch (err) { fail(err); return false; }
+const LINK = /^(https?:\/\/\S|magnet:\?)/i;
+// Every web or magnet link in a pasted block, in order, once each.
+const linksIn = text => [...new Set(String(text || '').split(/\s+/).map(u => u.replace(/^[<(\[]+|[)\].,;>]+$/g, '')).filter(u => LINK.test(u)))];
+async function addLinks(text) {
+  const urls = linksIn(text);
+  if (!urls.length) { toast('Not a web or magnet link', { bad: true }); return false; }
+  if (urls.length === 1) {
+    try {
+      const r = await api('/api/jobs', 'POST', { url: urls[0] });
+      const j = r.job || {};
+      track(j);
+      toast(`Downloading ${j.title || 'link'}`, { action: 'Cancel', onAction: () => jobAct(j.id, 'cancel') });
+      await loadJobs();
+      return true;
+    } catch (err) { fail(err); return false; }
+  }
+  let ok = 0, last = null;
+  for (const url of urls) {
+    try { const r = await api('/api/jobs', 'POST', { url }); track(r.job); ok++; }
+    catch (err) { last = err; if (err.message === 'signin') return false; }
+  }
+  if (ok) toast(`Queued ${ok} download${ok === 1 ? '' : 's'}${ok < urls.length ? ` · ${urls.length - ok} failed` : ''}`, ok < urls.length ? { bad: true } : {});
+  else fail(last);
+  await loadJobs().catch(() => {});
+  return ok > 0;
 }
-document.querySelectorAll('form[data-add]').forEach(f => f.onsubmit = async e => {
-  e.preventDefault();
+document.querySelectorAll('form[data-add]').forEach(f => {
   const i = f.querySelector('input');
-  if (await addLink(i.value)) i.value = '';
+  f.onsubmit = async e => { e.preventDefault(); if (await addLinks(i.value)) i.value = ''; };
+  // A one-line input drops the line breaks of a pasted list: queue a list straight away.
+  i.addEventListener('paste', e => {
+    const t = e.clipboardData?.getData('text') || '';
+    if (linksIn(t).length > 1) { e.preventDefault(); addLinks(t).then(ok => { if (ok) i.value = ''; }); }
+  });
 });
+const typing = el => el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || el.isContentEditable);
 document.addEventListener('paste', e => {
-  if (!signed) return;
-  const a = document.activeElement;
-  if (a && (a.tagName === 'INPUT' || a.tagName === 'TEXTAREA' || a.isContentEditable)) return;
-  const t = (e.clipboardData?.getData('text') || '').trim();
-  if (/^(https?:\/\/|magnet:\?)/i.test(t)) { e.preventDefault(); addLink(t); }
+  if (!signed || typing(document.activeElement)) return;
+  const t = e.clipboardData?.getData('text') || '';
+  if (linksIn(t).length) { e.preventDefault(); addLinks(t); }
 });
 
 const STATE = { queued: 'Waiting', paused: 'Paused', unpacking: 'Unpacking', done: 'Done', failed: 'Failed', cancelled: 'Cancelled' };
+// Jobs seen running; when one finishes, the library reloads and a toast opens the title.
+const running = new Set();
+function track(j) { if (j?.id && j.state !== 'done' && j.state !== 'failed' && j.state !== 'cancelled') running.add(j.id); }
+const base = p => String(p || '').split('/').pop();
+function landed(j) {
+  const files = (j.placed || []).map(base);
+  const t = (j.title || '').toLowerCase();
+  return lib.find(it => it.file && files.includes(it.file))
+    || lib.find(it => it.type === (j.season ? 'show' : 'movie') && t && [it.title, nameOf(it)].some(x => x.toLowerCase() === t) && (!j.year || !yearOf(it) || yearOf(it) === j.year))
+    || null;
+}
 async function loadJobs() {
   const r = await api('/api/jobs');
   jobs = (r.jobs || []).slice().sort((a, b) => (b.created || 0) - (a.created || 0));
+  const fresh = jobs.filter(j => running.has(j.id) && !LIVE.includes(j.state));
+  for (const j of jobs) if (LIVE.includes(j.state)) running.add(j.id); else running.delete(j.id);
   paintStripJobs();
   if (tab === 'downloads') paintJobs();
+  const done = fresh.filter(j => j.state === 'done');
+  if (done.length) {
+    showFmt.clear();
+    await loadLibrary().catch(() => {});
+    for (const j of done) {
+      const it = landed(j);
+      const name = it ? nameOf(it) : j.title || 'Download';
+      toast('', { html: `<span>Added · <b>${esc(name)}</b></span>`, go: () => { location.hash = it ? 'library/' + encodeURIComponent(it.id) : 'library'; } });
+    }
+  }
 }
 const jobName = j => esc(j.title || 'Download') + (j.year ? ` (${j.year})` : '') + (j.season ? ` · S${pad(j.season)}${j.episode ? 'E' + pad(j.episode) : ''}` : '');
 function paintJobs() {
@@ -672,7 +774,8 @@ function filtered(f, q = '') {
     if (q && !(nameOf(it) + ' ' + it.title + ' ' + yearOf(it)).toLowerCase().includes(q)) return false;
     return true;
   });
-  if (f === 'big') list.sort((a, b) => (b.size || 0) - (a.size || 0));
+  if (sortBy) list.sort((a, b) => sortBy.dir * SORTS[sortBy.k](a, b) || SORTS.title(a, b));
+  else if (f === 'big') list.sort((a, b) => (b.size || 0) - (a.size || 0));
   else if (f === 'missing') list.sort((a, b) => b.missing_count - a.missing_count);
   else list.sort((a, b) => nameOf(a).localeCompare(nameOf(b)));
   return list;
@@ -687,6 +790,7 @@ function paintFilters() {
 $('filters').onclick = e => {
   const b = e.target.closest('button'); if (!b) return;
   libFilter = b.dataset.f;
+  if (libFilter === 'big' || libFilter === 'missing') sortBy = null;
   if (location.hash !== '#library') location.hash = 'library'; else { paintFilters(); paintLibrary(); }
 };
 document.querySelectorAll('.seg2 button').forEach(b => b.onclick = () => {
@@ -727,17 +831,33 @@ function paintLibrary() {
         return `<button class="card" type="button" data-id="${esc(it.id)}"><div class="p">${art(it)}${f ? `<span class="flag">${f}</span>` : ''}</div>
           <div class="tt" title="${esc(nameOf(it))}">${esc(nameOf(it))}</div><div class="mt num">${[yearOf(it), bytes(it.size)].filter(Boolean).join(' · ')}</div></button>`;
       }).join('')}</div>`
-    : `<table><thead><tr><th class="c-th"></th><th>Title</th><th class="c-y">Year</th><th class="c-f">Format</th><th class="c-s">Size</th><th class="c-st"></th></tr></thead><tbody>${list.map(it => {
+    : `<table><thead><tr><th class="c-th"></th>${th('title', 'Title')}${th('year', 'Year', 'c-y')}<th class="c-f">Format</th>${th('size', 'Size', 'c-s')}${th('added', 'Added', 'c-a')}<th class="c-st"></th></tr></thead><tbody>${list.map(it => {
         const f = flagOf(it);
         return `<tr data-id="${esc(it.id)}" tabindex="0"><td class="c-th"><div class="thumb">${art(it, 'w92')}</div></td>
           <td class="t" title="${esc(nameOf(it))}">${esc(nameOf(it))}</td>
           <td class="y num c-y">${yearOf(it)}</td><td class="f c-f">${esc(fmt(it))}</td>
           <td class="c-s"><div class="size"><span class="hair"><i style="width:${((it.size || 0) / max * 100).toFixed(1)}%"></i></span><span class="num">${bytes(it.size)}</span></div></td>
+          <td class="a num c-a" title="${it.added ? esc(new Date(it.added * 1000).toLocaleString()) : ''}">${addedOn(it.added)}</td>
           <td class="c-st">${f ? `<span class="att">${f}</span>` : ''}</td></tr>`;
       }).join('')}</tbody></table>`;
   pics($('libBody'));
 }
-$('libBody').onclick = e => { const t = e.target.closest('[data-id]'); if (t) location.hash = 'library/' + encodeURIComponent(t.dataset.id); };
+function th(k, label, cls = '') {
+  const on = sortBy?.k === k;
+  return `<th class="${cls}"><button type="button" data-sort="${k}"${on ? ` aria-sort="${sortBy.dir > 0 ? 'ascending' : 'descending'}"` : ''}>${label}<i aria-hidden="true">${on ? (sortBy.dir > 0 ? '▲' : '▼') : ''}</i></button></th>`;
+}
+$('libBody').onclick = e => {
+  const s = e.target.closest('[data-sort]');
+  if (s) {
+    const k = s.dataset.sort;
+    // First click: names A→Z, numbers biggest/newest first. Then flip.
+    sortBy = sortBy?.k === k ? { k, dir: -sortBy.dir } : { k, dir: k === 'title' ? 1 : -1 };
+    try { localStorage.setItem('mc_sort', JSON.stringify(sortBy)); } catch {}
+    paintLibrary();
+    return;
+  }
+  const t = e.target.closest('[data-id]'); if (t) location.hash = 'library/' + encodeURIComponent(t.dataset.id);
+};
 $('libBody').onkeydown = e => { const t = e.target.closest('tr[data-id]'); if (t && e.key === 'Enter') location.hash = 'library/' + encodeURIComponent(t.dataset.id); };
 
 /* ---------- item record ---------- */
@@ -759,8 +879,8 @@ function openItem(id) {
   const prev = idx > 0 ? list[idx - 1] : null, next = idx >= 0 ? list[idx + 1] : null;
   const nm = needsMatch(it), show = it.type === 'show';
   const meta = (show
-    ? [yearOf(it), it.count ? it.count + ' episodes' : '', bytes(it.size), showFmt.get(it.id)]
-    : [yearOf(it), it.info?.dur ? dur(it.info.dur) : '', bytes(it.size), fmtOf(it.info), it.info?.audio]
+    ? [yearOf(it), it.count ? it.count + ' episodes' : '', bytes(it.size)]
+    : [yearOf(it), it.info?.dur ? dur(it.info.dur) : '', bytes(it.size)]
   ).filter(Boolean).map(x => `<span class="num">${esc(x)}</span>`).join('<span class="sep">·</span>');
   const step = (x, l, ic) => `<button class="ib" type="button" aria-label="${l}" ${x ? `onclick="location.hash='library/${esc(encodeURIComponent(x.id))}'"` : 'disabled'}>${ic}</button>`;
   $('record').innerHTML = `
@@ -772,13 +892,77 @@ function openItem(id) {
         <p class="meta">${meta}</p>
         <div class="actions" id="rActs"></div>
         <div id="rMatch"></div>
-        ${it.missing_count ? `<section class="sec"><h3>Missing <span class="num">${it.missing_count}</span></h3><div class="miss">${(it.missing || []).flatMap(s => s.episodes.map(e => `<span>S${pad(s.season)}E${pad(e)}</span>`)).join('')}</div></section>` : ''}
-        ${show ? `<section class="sec"><h3>Episodes</h3><div id="rEps"><div class="skel" style="height:90px;margin-top:14px"></div></div></section>` : ''}
+        ${show ? `<div id="rShow"><div class="skel" style="height:120px;margin-top:36px"></div></div>` : specHtml(it)}
       </div></div>`;
   pics($('record'));
   paintActs(it);
   if (nm || fixOpen) paintMatch(it);
-  if (show) api('/api/v1/item/' + encodeURIComponent(id)).then(d => { if (openId === id && $('rEps')) $('rEps').innerHTML = epsHtml(d.item || d); }).catch(() => {});
+  if (show) api('/api/v1/item/' + encodeURIComponent(id)).then(d => {
+    if (openId !== id || !$('rShow')) return;
+    const full = d.item || d;
+    $('rShow').innerHTML = missHtml(it, full) + `<section class="sec"><h3>Episodes</h3>${epsHtml(full)}</section>`;
+    wireDeletes(it, full);
+  }).catch(err => { if ($('rShow')) $('rShow').innerHTML = `<div class="none" style="margin-top:36px">${esc(err.message)}</div>`; });
+}
+const LANG = { en: 'English', eng: 'English', und: 'Unknown' };
+const MIME = { 'application/x-subrip': 'SRT', 'text/vtt': 'WebVTT', 'text/x-ssa': 'ASS', 'text/x-ass': 'ASS' };
+// The probed file: picture, every sound track, subtitles and the file's own name.
+function specHtml(it) {
+  const i = it.info;
+  if (!i && !it.file) return '';
+  const row = (k, v) => v ? `<dt>${k}</dt><dd>${v}</dd>` : '';
+  const video = i ? [i.vcodec, i.w && i.h ? `${i.w}×${i.h}` : i.res, i.hdr, i.mbps ? `${i.mbps} Mb/s` : '']
+    .filter(Boolean).map(esc).join('<span class="sep q"> · </span>') : '';
+  const audio = (i?.tracks?.length ? i.tracks : i?.audio ? [i.audio] : []).map(t => `<div>${esc(t)}</div>`).join('');
+  // Inside the file: languages, and the format when there's only one kind to name.
+  const inner = (i?.subs || []).map(l => LANG[l] || l);
+  const image = i?.pgs && inner.length === 1;
+  const subs = [
+    ...inner.map(l => `<div>${esc(l)}${image ? '<span class="q"> · PGS</span>' : ''}</div>`),
+    ...(it.subs || []).map(x => `<div>${esc(x.label || LANG[x.lang] || x.lang || 'Unknown')}<span class="q"> · ${esc(MIME[x.mime] || 'External')}${x.forced ? ' · Forced' : ''}</span></div>`),
+  ].join('') || '<span class="q">None</span>';
+  return `<section class="sec"><h3>Media</h3><dl class="spec">
+    ${row('Video', video)}${row('Audio', audio)}${i ? row('Subtitles', subs) : ''}${row('File', it.file ? `<span class="mono">${esc(it.file)}</span>` : '')}
+  </dl></section>`;
+}
+// Aired episodes that aren't here, by season: a season with nothing on disk is one line.
+function missHtml(it, full) {
+  const gaps = (it.missing || []).filter(g => g.episodes?.length);
+  if (!gaps.length) return '';
+  const have = new Map((full.seasons || []).map(s => [s.season, (s.episodes || []).length]));
+  const n = gaps.reduce((a, g) => a + g.episodes.length, 0);
+  return `<section class="sec"><h3>Missing <span class="num">${n}</span></h3>${gaps.map(g => `<div class="mrow"><span class="k">Season ${g.season}</span>${
+    have.get(g.season) ? `<span class="miss">${g.episodes.map(e => `<span>S${pad(g.season)}E${pad(e)}</span>`).join('')}</span>`
+      : `<span class="v num">Missing all ${g.episodes.length}</span>`}</div>`).join('')}</section>`;
+}
+function epsHtml(full) {
+  if (!full.seasons?.length) return '<div class="none" style="margin-top:14px">None</div>';
+  return full.seasons.map(s => `<div class="season"><span>Season ${s.season ?? ''}</span><span class="spacer"></span>${s.id && s.size ? `<span class="d"><button class="tlink red" type="button" data-del="${esc(s.id)}" data-size="${s.size}" data-what="Season ${s.season}">Delete season · <span class="num">${bytes(s.size)}</span></button></span>` : ''}</div>` + (s.episodes || []).map(e =>
+    `<div class="ep"><span class="c">E${pad(e.episode)}</span><span class="n">${esc(e.meta?.title || e.title || '')}</span><span class="s num">${esc([fmtOf(e.info), e.size ? bytes(e.size) : ''].filter(Boolean).join(' · '))}</span>`
+    + `<span class="d">${e.id && e.size ? `<button class="tlink red" type="button" data-del="${esc(e.id)}" data-size="${e.size}" data-what="S${pad(s.season)}E${pad(e.episode)}" aria-label="Delete S${pad(s.season)}E${pad(e.episode)}">Delete</button>` : ''}</span></div>`).join('')).join('');
+}
+// One-step confirm in place: the button turns into "Delete <size>" + Keep.
+function wireDeletes(show, full) {
+  $('rShow').querySelectorAll('[data-del]').forEach(b => b.onclick = () => {
+    const box = b.parentElement, was = box.innerHTML, size = Number(b.dataset.size), what = b.dataset.what;
+    box.classList.add('sure');
+    box.innerHTML = `<button class="tlink red sure" type="button" data-yes>Delete <span class="num">${bytes(size)}</span></button><button class="tlink" type="button" data-keep>Keep</button>`;
+    const yes = box.querySelector('[data-yes]');
+    yes.focus();
+    const keep = () => { box.classList.remove('sure'); box.innerHTML = was; wireDeletes(show, full); };
+    box.querySelector('[data-keep]').onclick = keep;
+    yes.onclick = async () => {
+      yes.disabled = true;
+      try {
+        await api('/api/library/delete', 'POST', { id: b.dataset.del });
+        toast(`Deleted ${nameOf(show)} ${what} · ${bytes(size)} freed`);
+        showFmt.delete(show.id);
+        loadStrip().catch(() => {});
+        await loadLibrary();
+        if (!lib.some(x => x.id === show.id)) location.hash = 'library';
+      } catch (err) { if (yes.isConnected) keep(); fail(err); }
+    };
+  });
 }
 function paintActs(it) {
   const a = $('rActs');
@@ -800,11 +984,6 @@ function paintActs(it) {
       } catch (err) { $('rYes').disabled = false; fail(err); }
     };
   };
-}
-function epsHtml(full) {
-  if (!full.seasons?.length) return '<div class="none" style="margin-top:14px">None</div>';
-  return full.seasons.map(s => `<div class="season">Season ${s.season ?? ''}</div>` + (s.episodes || []).map(e =>
-    `<div class="ep"><span class="c">E${pad(e.episode)}</span><span class="n">${esc(e.meta?.title || e.title || '')}</span><span class="s num">${e.size ? bytes(e.size) : ''}</span></div>`).join('')).join('');
 }
 function paintMatch(it) {
   const box = $('rMatch');
@@ -847,12 +1026,26 @@ async function pick(it, tmdb) {
     await loadLibrary();
   } catch (err) { if ($('rUse')) $('rUse').disabled = false; fail(err); }
 }
+// Keys: / search, 1-4 sections, ←/→ step through titles, Esc clears search or goes back.
 document.addEventListener('keydown', e => {
-  if (tab !== 'library' || !openId) return;
+  if (!signed || e.ctrlKey || e.metaKey || e.altKey) return;
   const t = e.target;
-  if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) return;
-  if (e.key === 'Escape') { location.hash = 'library'; return; }
-  if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+  if (t === $('libQ') && e.key === 'Escape') { $('libQ').value = ''; $('libQ').blur(); paintLibrary(); return; }
+  if (typing(t)) return;
+  if (e.key === '/') {
+    e.preventDefault();
+    if (tab !== 'library' || openId) location.hash = 'library';
+    requestAnimationFrame(() => $('libQ').focus());
+    return;
+  }
+  if (/^[1-4]$/.test(e.key)) { location.hash = TABS[e.key - 1]; return; }
+  if (tab !== 'library') return;
+  if (e.key === 'Escape') {
+    if (openId) location.hash = 'library';
+    else if ($('libQ').value) { $('libQ').value = ''; paintLibrary(); }
+    return;
+  }
+  if (!openId || (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight')) return;
   const list = filtered(libFilter, $('libQ').value), i = list.findIndex(x => x.id === openId);
   const to = list[e.key === 'ArrowLeft' ? i - 1 : i + 1];
   if (i >= 0 && to) location.hash = 'library/' + encodeURIComponent(to.id);
@@ -893,8 +1086,16 @@ window.revoke = async (btn, id, name) => {
 
 /* ---------- system ---------- */
 async function loadSystem() {
-  const [, pl, ev] = await Promise.all([loadStrip(), api('/api/playing'), api('/api/events')]);
+  const [, pl, ev, tl] = await Promise.all([loadStrip(), api('/api/playing'), api('/api/events'), api('/api/tools').catch(() => null)]);
   const m = sys.machine || {}, d = m.disk || {}, mem = m.memory || {};
+  // Silent while healthy: a row only for a missing tool, TMDB without a key, or a full disk.
+  const warns = [];
+  for (const t of tl?.tools || []) if (!t.installed) warns.push(['err', `${t.id} is missing`, t.feature]);
+  if (sys.aria2_ok === false && (tl?.tools || []).find(t => t.id === 'aria2c')?.installed) warns.push(['err', 'aria2c isn\'t answering', 'Downloads wait']);
+  if (sys.tmdb_ok === false) warns.push(['', 'TMDB is off', 'No key']);
+  if (d.total && d.free < 15 * 1024 ** 3) warns.push([d.free < 5 * 1024 ** 3 ? 'err' : '', `${bytes(d.free)} free`, 'Disk']);
+  $('warns').classList.toggle('hide', !warns.length);
+  $('warns').innerHTML = warns.map(([c, t, x]) => `<div class="line"><span class="msg ${c}">${esc(t)}</span><span class="x">${esc(x || '')}</span></div>`).join('');
   const memUsed = (mem.total || 0) - (mem.available || 0);
   const bar = (p, low) => `<span class="hair ${low ? 'low' : ''}"><i style="width:${Math.min(100, Math.max(0, p)).toFixed(1)}%"></i></span>`;
   $('gauges').innerHTML = `

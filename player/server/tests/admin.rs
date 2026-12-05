@@ -185,6 +185,8 @@ fn matching_strict_by_itself_by_hand_when_asked_and_missing_episodes() {
     let lib = get(a, "/api/library", Some(ADMIN)).json();
     let movies = lib.get("movies").unwrap();
     assert_eq!(find(movies, "Arrival").s("match"), "ok");
+    // The file name alone, never the folders above it.
+    assert_eq!(find(movies, "Arrival").s("file"), "Arrival (2016).mkv");
     // TMDB's first answer for a home video is an unrelated film: left for a person.
     let ghost = find(movies, "ghost.of.the.thing");
     assert_eq!(ghost.s("match"), "none");
