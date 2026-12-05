@@ -40,7 +40,19 @@ struct HomeView: View {
         .reloading(app) {
             guard let api = app.api else { return }
             do { feed = try await api.home(); failed = nil } catch { if feed == nil { failed = error.localizedDescription }; throw error }
+            await warmHero()
         }
+        .onAppear {
+            // Back from a film's page (which let the warm-up go): warm the hero again.
+            if let id = feed.flatMap(heroItem)?.id, let i = ItemStash.shared.get(id) { PlayerModel.prewarm(app: app, item: i) }
+        }
+    }
+
+    /// Gets the hero ready to play, so its Play / Resume starts as fast as on the film's page.
+    private func warmHero() async {
+        guard let api = app.api, let hero = feed.flatMap(heroItem), hero.isPlayable,
+              let page = try? await api.item(hero.id) else { return }
+        PlayerModel.prewarm(app: app, item: page.item)
     }
 
     private func heroItem(_ f: HomeFeed) -> Item? {
@@ -83,9 +95,8 @@ struct Hero: View {
                                         startPoint: .leading, endPoint: .center))
             VStack(alignment: .leading, spacing: 12) {
                 if let logo = app.api?.image(item.meta?.logo, size: "w500") {
-                    RemoteImage(url: logo, contentMode: .fit)
+                    RemoteImage(url: logo, contentMode: .fit, placeholder: false)
                         .frame(maxWidth: 380, maxHeight: 120, alignment: .bottomLeading)
-                        .background(Color.clear)
                 } else {
                     Text(item.isEpisode ? (item.show ?? item.displayTitle) : item.displayTitle)
                         .font(.system(size: 44, weight: .bold))
@@ -98,14 +109,11 @@ struct Hero: View {
                     Button { PlayAction(open: openWindow)(item.id) } label: {
                         Label(item.inProgress ? "Resume" : "Play", systemImage: "play.fill").frame(minWidth: 96)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.large)
-                    .tint(Theme.accent)
+                    .buttonStyle(.primaryPill)
                     NavigationLink(value: Route.item(item.isEpisode ? (item.show_id ?? item.id) : item.id)) {
                         Label("Details", systemImage: "info.circle")
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.large)
+                    .buttonStyle(.graphitePill)
                 }
                 .padding(.top, 4)
             }

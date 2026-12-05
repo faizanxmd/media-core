@@ -34,7 +34,7 @@ struct Card<Content: View>: View {
             Label {
                 Text(title).font(.headline)
             } icon: {
-                if let symbol { Image(systemName: symbol).foregroundStyle(Theme.accent) }
+                if let symbol { Image(systemName: symbol).foregroundStyle(Theme.paper) }
             }
             content()
         }
@@ -66,8 +66,7 @@ struct DownloadsView: View {
                             if let s = NSPasteboard.general.string(forType: .string) { link = s }
                         }
                         Button("Add", action: add)
-                            .buttonStyle(.borderedProminent)
-                            .tint(Theme.accent)
+                            .buttonStyle(.primaryPillSmall)
                             .disabled(link.trimmingCharacters(in: .whitespaces).isEmpty || adding)
                     }
                     Text(message ?? "The server reads the title, year and episode from the link and the files.")
@@ -135,7 +134,7 @@ struct JobRow: View {
                     Spacer()
                     Text(status).font(.caption.monospacedDigit()).foregroundStyle(Theme.secondary)
                 }
-                if !job.isFinished { ProgressView(value: job.fraction).tint(Theme.accent) }
+                if !job.isFinished { ProgressView(value: job.fraction).tint(Theme.paper) }
                 if let e = job.error, !e.isEmpty { Text(e).font(.caption).foregroundStyle(.orange).lineLimit(2) }
             }
             HStack(spacing: 4) {
@@ -171,8 +170,9 @@ struct JobRow: View {
         switch job.state {
         case "done": return .green
         case "failed": return .orange
-        case "cancelled", "paused": return Theme.tertiary
-        default: return Theme.accent
+        case "paused": return Color(red: 0.96, green: 0.68, blue: 0.20) // amber
+        case "cancelled": return Theme.tertiary
+        default: return Theme.paper
         }
     }
 
@@ -210,13 +210,14 @@ struct DevicesView: View {
                     }
                     ForEach(waiting) { w in
                         HStack(spacing: 14) {
-                            Image(systemName: kindSymbol(w.kind)).font(.title2).foregroundStyle(Theme.accent).frame(width: 30)
+                            Image(systemName: kindSymbol(w.kind)).font(.title2).foregroundStyle(Theme.paper).frame(width: 30)
                             VStack(alignment: .leading) {
                                 Text(w.name ?? "New device").font(.body.weight(.medium))
                                 Text("\(w.code) · \(w.address ?? "")").font(.caption.monospaced()).foregroundStyle(Theme.tertiary)
                             }
                             Spacer()
                             Button("Deny", role: .destructive) { act { try await $0.deny(code: w.code) } }
+                                .tint(.red)
                             Menu("Approve") {
                                 Button("As Player") { act { try await $0.approve(code: w.code, role: "player") } }
                                 Button("As Admin") { act { try await $0.approve(code: w.code, role: "admin") } }
@@ -235,7 +236,7 @@ struct DevicesView: View {
                                 HStack {
                                     Text(d.name ?? d.id).font(.body.weight(.medium))
                                     if d.id == app.deviceID {
-                                        Text("This Mac").font(.caption2.weight(.bold)).foregroundStyle(Theme.accentHi)
+                                        Text("This Mac").font(.caption2.weight(.bold)).foregroundStyle(Theme.paper)
                                     }
                                 }
                                 Text(detail(d)).font(.caption).foregroundStyle(Theme.tertiary)
@@ -243,6 +244,7 @@ struct DevicesView: View {
                             Spacer()
                             if d.id != app.deviceID {
                                 Button("Remove", role: .destructive) { act { try await $0.revoke(d.id) } }
+                                    .tint(.red)
                             }
                         }
                         .padding(.vertical, 4)
@@ -348,7 +350,7 @@ struct ServerView: View {
                             if let pos = p.pos, let dur = p.dur, dur > 0 {
                                 Text("\(Format.clock(ms: pos)) / \(Format.clock(ms: dur))")
                                     .font(.callout.monospacedDigit()).foregroundStyle(Theme.secondary)
-                                ProgressView(value: Double(pos), total: Double(dur)).frame(width: 120).tint(Theme.accent)
+                                ProgressView(value: Double(pos), total: Double(dur)).frame(width: 120).tint(Theme.paper)
                             }
                         }
                     }
@@ -397,7 +399,7 @@ struct ServerView: View {
                 Text("\(Format.bytes(used)) of \(Format.bytes(total))").monospacedDigit()
             }
             .font(.callout)
-            ProgressView(value: Double(used), total: Double(total)).tint(Double(used) / Double(total) > 0.9 ? .orange : Theme.accent)
+            ProgressView(value: Double(used), total: Double(total)).tint(Double(used) / Double(total) > 0.9 ? .orange : Theme.paper)
         }
     }
 }

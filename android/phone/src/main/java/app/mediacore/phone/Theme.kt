@@ -463,8 +463,8 @@ fun Disc(size: Dp, modifier: Modifier = Modifier) {
         drawCircle(Brush.radialGradient(listOf(Color(0xFF16181D), Color(0xFF07080A)), center = center, radius = r * 0.46f), radius = r * 0.46f)
         drawCircle(
             Brush.radialGradient(
-                0f to Color.White, 0.22f to Color(0xFFD9DDE4), 0.55f to Color(0xFF8D939E), 0.85f to Color(0xFF3A3E47), 1f to Color(0xFF1C1F25),
-                center = Offset(center.x - r * 0.07f, center.y - r * 0.09f), radius = r * 0.26f,
+                0.06f to Color(0xFFE8EEFF), 0.14f to Color(0xFF9DB4FF), 0.40f to Color(0xFF5677F5), 0.72f to Color(0xFF2A3FC4), 1f to Color(0xFF16226E),
+                center = Offset(center.x - r * 0.07f, center.y - r * 0.09f), radius = r * 0.28f,
             ),
             radius = r * 0.26f,
         )

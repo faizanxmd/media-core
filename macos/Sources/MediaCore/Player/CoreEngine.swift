@@ -324,3 +324,25 @@ final class PrewarmStore {
         warm = nil
     }
 }
+
+/// Full items the library screens already loaded, so a player window can open the film
+/// at once instead of first asking the server for it again (it still asks, in parallel,
+/// for what plays next).
+@MainActor
+final class ItemStash {
+    static let shared = ItemStash()
+    private var items: [String: (item: Item, at: Date)] = [:]
+
+    func put(_ item: Item) {
+        items[item.id] = (item, Date())
+        if items.count > 32 {
+            items = items.filter { Date().timeIntervalSince($0.value.at) < 120 }
+        }
+    }
+
+    /// The item, if it was stashed in the last two minutes (its resume point is still good).
+    func get(_ id: String) -> Item? {
+        guard let e = items[id], Date().timeIntervalSince(e.at) < 120 else { return nil }
+        return e.item
+    }
+}

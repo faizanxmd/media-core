@@ -65,11 +65,9 @@ struct DetailView: View {
         return item.seasons?.first?.id
     }
 
-    private func startMs(_ t: Item) -> Int64 { t.inProgress ? max(0, t.positionMs - 3000) : 0 }
-
     private func prewarm() {
-        guard let t = playTarget, let opts = PlayerModel.options(app: app, item: t, startMs: startMs(t)) else { return }
-        PrewarmStore.shared.start(key: PlayerModel.prewarmKey(t.id, startMs(t)), options: opts)
+        guard let t = playTarget else { return }
+        PlayerModel.prewarm(app: app, item: t)
     }
 
     private func play(_ t: Item, fromStart: Bool = false) {
@@ -97,7 +95,7 @@ struct DetailView: View {
                     .shadow(color: .black.opacity(0.5), radius: 20, y: 10)
                 VStack(alignment: .leading, spacing: 12) {
                     if let logo = app.api?.image(item.meta?.logo, size: "w500") {
-                        RemoteImage(url: logo, contentMode: .fit)
+                        RemoteImage(url: logo, contentMode: .fit, placeholder: false)
                             .frame(maxWidth: 420, maxHeight: 130, alignment: .bottomLeading)
                     } else {
                         Text(item.displayTitle).font(.system(size: 42, weight: .bold)).lineLimit(2)
@@ -152,23 +150,21 @@ struct DetailView: View {
                 Button { play(t) } label: {
                     Label(playLabel(t, show: item.isShow), systemImage: "play.fill").frame(minWidth: 110)
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(Theme.accent)
-                .controlSize(.large)
+                .buttonStyle(.primaryPill)
                 .keyboardShortcut(.defaultAction)
                 if t.inProgress {
                     Button { play(t, fromStart: true) } label: { Label("Start Over", systemImage: "backward.end.fill") }
-                        .buttonStyle(.bordered).controlSize(.large)
+                        .buttonStyle(.graphitePill)
                 }
             }
             Button { toggleWatched(item) } label: {
                 Label(item.watched ? "Watched" : "Mark Watched",
                       systemImage: item.watched ? "checkmark.circle.fill" : "checkmark.circle")
             }
-            .buttonStyle(.bordered).controlSize(.large)
+            .buttonStyle(.graphitePill)
             if specsItem(item).info != nil {
                 Button { showSpecs = true } label: { Label("Technical Details", systemImage: "info.circle") }
-                    .buttonStyle(.bordered).controlSize(.large)
+                    .buttonStyle(.graphitePill)
             }
         }
         .padding(.top, 6)
@@ -239,7 +235,7 @@ struct EpisodeRow: View {
                     HStack {
                         Text("\(episode.episode ?? 0). \(episode.title)").font(.headline).lineLimit(1)
                         if episode.watched {
-                            Image(systemName: "checkmark.circle.fill").foregroundStyle(Theme.accent)
+                            Image(systemName: "checkmark.circle.fill").foregroundStyle(Theme.paper)
                         }
                         Spacer()
                         if episode.durationMs > 0 {

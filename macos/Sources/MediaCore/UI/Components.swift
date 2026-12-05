@@ -6,11 +6,14 @@ struct RemoteImage: View {
     @EnvironmentObject private var app: AppModel
     let url: URL?
     var contentMode: ContentMode = .fill
+    /// The graphite fill behind artwork while it loads. Off for title logos: they are
+    /// transparent PNGs and must sit straight on the backdrop with no box behind them.
+    var placeholder = true
     @State private var image: NSImage?
 
     var body: some View {
         ZStack {
-            Theme.raised
+            if placeholder { Theme.raised } else { Color.clear }
             if let image {
                 Image(nsImage: image)
                     .resizable()
@@ -36,9 +39,9 @@ struct Badge: View {
             .tracking(0.4)
             .padding(.horizontal, 5)
             .padding(.vertical, 2)
-            .background(text == "DV" ? AnyShapeStyle(Theme.accent) : AnyShapeStyle(.black.opacity(0.62)),
+            .background(text == "DV" ? AnyShapeStyle(Theme.paper) : AnyShapeStyle(.black.opacity(0.62)),
                         in: RoundedRectangle(cornerRadius: 4, style: .continuous))
-            .foregroundStyle(.white)
+            .foregroundStyle(text == "DV" ? Theme.ink : .white)
     }
 }
 
@@ -49,7 +52,7 @@ struct ProgressLine: View {
         GeometryReader { g in
             ZStack(alignment: .leading) {
                 Capsule().fill(.white.opacity(0.22))
-                Capsule().fill(Theme.accent).frame(width: max(height, g.size.width * value))
+                Capsule().fill(Theme.paper).frame(width: max(height, g.size.width * value))
             }
         }
         .frame(height: height)
@@ -74,13 +77,14 @@ struct PosterCard: View {
                     if item.watched {
                         Image(systemName: "checkmark.circle.fill")
                             .symbolRenderingMode(.palette)
-                            .foregroundStyle(.white, Theme.accent)
+                            .foregroundStyle(Theme.ink, Theme.paper)
                             .padding(7)
                     } else if let n = item.unseen, n > 0, item.isShow {
                         Text("\(n)")
                             .font(.caption2.weight(.bold).monospacedDigit())
+                            .foregroundStyle(Theme.ink)
                             .padding(.horizontal, 6).padding(.vertical, 2)
-                            .background(Theme.accent, in: Capsule())
+                            .background(Theme.paper, in: Capsule())
                             .padding(7)
                     }
                 }
@@ -98,7 +102,7 @@ struct PosterCard: View {
                 }
                 .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(hover ? Theme.accent.opacity(0.9) : Theme.hairline, lineWidth: hover ? 2 : 1))
+                    .strokeBorder(hover ? Theme.paper.opacity(0.85) : Theme.hairline, lineWidth: hover ? 2 : 1))
                 .shadow(color: .black.opacity(hover ? 0.55 : 0.3), radius: hover ? 18 : 6, y: hover ? 12 : 4)
                 .scaleEffect(hover ? 1.04 : 1)
             VStack(alignment: .leading, spacing: 1) {
@@ -146,7 +150,7 @@ struct WideCard: View {
                 }
                 .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(hover ? Theme.accent.opacity(0.9) : Theme.hairline, lineWidth: hover ? 2 : 1))
+                    .strokeBorder(hover ? Theme.paper.opacity(0.85) : Theme.hairline, lineWidth: hover ? 2 : 1))
                 .shadow(color: .black.opacity(hover ? 0.5 : 0.25), radius: hover ? 16 : 5, y: hover ? 10 : 3)
                 .scaleEffect(hover ? 1.03 : 1)
             VStack(alignment: .leading, spacing: 1) {

@@ -24,4 +24,9 @@ What changed for people using Media Core, newest first. Follows [Keep a Changelo
 
 ### Changed
 
+- **Mac app look:** the library, title pages, connect screen and admin pages are now fully monochrome Graphite: white pill buttons for Play, Resume and Add, graphite pills for the rest, red only for Deny and Remove, amber for paused downloads. Sidebar icons stay white and grey whatever accent colour macOS uses, title logos sit straight on the backdrop with no dark box, and the server's status light moved from the toolbar to the foot of the sidebar so the back button stands alone. The player window is unchanged.
+- **Mac playback starts sooner:** the first picture after opening a film or seeking shows as soon as it's decoded instead of waiting for six more behind it, a seek no longer waits for pictures it's about to throw away, the hero on Home is made ready to play like a title page's, and the player window opens a title the library already loaded without asking the server first.
+- **HDR on phones:** the phone player asks for the screen's HDR mode, so HDR10 and Dolby Vision reach full brightness on HDR phones.
+- **New app icons:** the Mac, phone and TV apps (and the TV banner) use the machined Graphite disc instead of the blue lamp. The Mac build also makes a drag-to-Applications `Media-Core-macOS.dmg`.
+
 - **Zero-copy & throughput foundation (`player/core`, `player/server`):** in-place Dolby Vision Profile 7 → 8.1 compaction (base-layer NALs stay untouched), `Arc<Packet>` zero-copy packet queues with reusable video filter scratch buffers, vectored `writev` framing on HTTP and `core://`, 256 KiB server file/demuxer I/O with Linux `posix_fadvise` sequential/seek read-ahead, bounded HTTP (128) and `core://` (64) connection caps, and fat-LTO release builds.

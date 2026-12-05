@@ -82,16 +82,32 @@ final class PlayerModel: ObservableObject, CoreEngineDelegate {
 
     func start() async {
         guard let api = app.api else { error = "Not connected to a server."; return }
+        // An item the library screens just loaded opens at once (matching what they
+        // prewarmed); the server is asked again alongside, for what plays next.
+        let stashed = ItemStash.shared.get(request.itemID)
+        if let stashed {
+            item = stashed
+            open()
+            began()
+        }
         do {
             let page = try await api.item(request.itemID)
-            item = page.item
+            if closed { return }
             next = page.next
+            if stashed == nil {
+                item = page.item
+                open()
+                began()
+            } else if item?.id == page.item.id {
+                item = page.item
+            }
         } catch {
             app.handle(error)
-            self.error = error.localizedDescription
-            return
+            if stashed == nil { self.error = error.localizedDescription }
         }
-        open()
+    }
+
+    private func began() {
         ticker = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.tick() }
         }
@@ -103,8 +119,8 @@ final class PlayerModel: ObservableObject, CoreEngineDelegate {
     /// Where Play starts: as asked, else where it was left (from the start once watched).
     private var startMs: Int64 {
         if let s = request.startMs { return s }
-        guard let item, item.inProgress else { return 0 }
-        return max(0, item.positionMs - 3000)
+        guard let item else { return 0 }
+        return Self.resumeMs(item)
     }
 
     static func options(app: AppModel, item: Item, startMs: Int64) -> OpenOptions? {
@@ -119,6 +135,18 @@ final class PlayerModel: ObservableObject, CoreEngineDelegate {
     }
 
     static func prewarmKey(_ id: String, _ startMs: Int64) -> String { "\(id)@\(startMs / 1000)" }
+
+    /// Where Play (no start asked) begins for `item`: where it was left, less 3 s.
+    static func resumeMs(_ item: Item) -> Int64 { item.inProgress ? max(0, item.positionMs - 3000) : 0 }
+
+    /// Gets `item` (a full one, from its item page) ready to play: the engine opens and buffers
+    /// it, and the player window takes it over without asking the server first.
+    static func prewarm(app: AppModel, item: Item) {
+        let ms = resumeMs(item)
+        guard let opts = options(app: app, item: item, startMs: ms) else { return }
+        ItemStash.shared.put(item)
+        PrewarmStore.shared.start(key: prewarmKey(item.id, ms), options: opts)
+    }
 
     private func open() {
         guard let item, let opts = Self.options(app: app, item: item, startMs: startMs) else {

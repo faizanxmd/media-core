@@ -1,5 +1,6 @@
 # Builds the macOS app on a real Mac: Core Player's engine (player/macos), the SwiftUI app
-# (macos/) and "Media Core.app", uploaded as an artifact. Ad-hoc signed, not notarized.
+# (macos/) and "Media Core.app", uploaded as a drag-to-Applications .dmg and a .zip. Ad-hoc
+# signed, not notarized.
 name: macOS app
 
 on:
@@ -48,8 +49,18 @@ jobs:
         run: UNIVERSAL=1 macos/build.sh
       - name: Zip
         run: ditto -c -k --keepParent "macos/build/Media Core.app" "macos/build/Media-Core-macOS.zip"
+      - name: Disk image (drag to Applications)
+        run: |
+          stage=$(mktemp -d)
+          ditto "macos/build/Media Core.app" "$stage/Media Core.app"
+          ln -s /Applications "$stage/Applications"
+          hdiutil create -volname "Media Core" -srcfolder "$stage" -fs HFS+ -format UDZO -ov \
+            "macos/build/Media-Core-macOS.dmg"
+          hdiutil verify "macos/build/Media-Core-macOS.dmg"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: Media-Core-macOS
-          path: macos/build/Media-Core-macOS.zip
+          path: |
+            macos/build/Media-Core-macOS.dmg
+            macos/build/Media-Core-macOS.zip
           if-no-files-found: error

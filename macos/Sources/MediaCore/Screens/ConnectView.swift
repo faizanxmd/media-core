@@ -34,7 +34,7 @@ struct ConnectView: View {
                 ForEach(found) { s in
                     Button { connect(s.addresses) } label: {
                         HStack(spacing: 12) {
-                            Image(systemName: "server.rack").font(.title3).foregroundStyle(Theme.accent)
+                            Image(systemName: "server.rack").font(.title3).foregroundStyle(Theme.paper)
                             VStack(alignment: .leading) {
                                 Text(s.name).font(.body.weight(.medium))
                                 Text(s.addresses.first ?? "").font(.caption.monospaced()).foregroundStyle(Theme.tertiary)
@@ -55,6 +55,7 @@ struct ConnectView: View {
                         .textFieldStyle(.roundedBorder)
                         .onSubmit { connect([address]) }
                     Button("Connect") { connect([address]) }
+                        .buttonStyle(.primaryPillSmall)
                         .keyboardShortcut(.defaultAction)
                         .disabled(address.trimmingCharacters(in: .whitespaces).isEmpty || busy)
                 }

@@ -1,8 +1,48 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Made by android/brand/make_icons.py: the machined Graphite disc (a metal ring, a dark well,
+     a bright hub), the same one the apps draw. -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
     android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
-    <!-- the O of the Media Core wordmark: a ring around a solid core -->
-    <path android:strokeColor="#FFF4F5F8" android:strokeWidth="8.75"
-        android:pathData="M28.38,54a25.62,25.62 0 1,0 51.24,0a25.62,25.62 0 1,0 -51.24,0" />
-    <path android:fillColor="#FF1E3AB8"
-        android:pathData="M44.37,54a9.63,9.63 0 1,0 19.26,0a9.63,9.63 0 1,0 -19.26,0" />
+    <group android:rotation="20" android:pivotX="54" android:pivotY="54">
+        <path android:pathData="M23,54.0a31,31 0 1,0 62,0a31,31 0 1,0 -62,0Z">
+            <aapt:attr name="android:fillColor">
+                <gradient android:type="sweep" android:centerX="54" android:centerY="54">
+                <item android:offset="0" android:color="#FF2A2D33" />
+                <item android:offset="0.078" android:color="#FF8D929C" />
+                <item android:offset="0.194" android:color="#FF2B2E34" />
+                <item android:offset="0.333" android:color="#FF17191D" />
+                <item android:offset="0.472" android:color="#FF6F747E" />
+                <item android:offset="0.556" android:color="#FFCFD3DA" />
+                <item android:offset="0.653" android:color="#FF4A4E56" />
+                <item android:offset="0.806" android:color="#FF16181C" />
+                <item android:offset="0.93" android:color="#FF5C6069" />
+                <item android:offset="1" android:color="#FF2A2D33" />
+                </gradient>
+            </aapt:attr>
+        </path>
+    </group>
+    <path android:strokeColor="#38FFFFFF" android:strokeWidth="1.116" android:pathData="M23.558,54.0a30.442,30.442 0 1,0 60.884,0a30.442,30.442 0 1,0 -60.884,0Z" />
+    <path android:pathData="M39.74,54.0a14.26,14.26 0 1,0 28.52,0a14.26,14.26 0 1,0 -28.52,0Z">
+        <aapt:attr name="android:fillColor">
+            <gradient android:type="radial" android:centerX="54" android:centerY="51.433"
+                android:gradientRadius="14.26">
+                <item android:offset="0" android:color="#FF16181D" />
+                <item android:offset="1" android:color="#FF07080A" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <path android:strokeColor="#3DFFFFFF" android:strokeWidth="1.116" android:pathData="M39.74,54.0a14.26,14.26 0 1,0 28.52,0a14.26,14.26 0 1,0 -28.52,0Z" />
+    <path android:pathData="M45.94,54.0a8.06,8.06 0 1,0 16.12,0a8.06,8.06 0 1,0 -16.12,0Z">
+        <aapt:attr name="android:fillColor">
+            <gradient android:type="radial" android:centerX="51.985"
+                android:centerY="51.985" android:gradientRadius="10.075">
+                <item android:offset="0.06" android:color="#FFE8EEFF" />
+                <item android:offset="0.14" android:color="#FF9DB4FF" />
+                <item android:offset="0.4" android:color="#FF5677F5" />
+                <item android:offset="0.72" android:color="#FF2A3FC4" />
+                <item android:offset="1" android:color="#FF16226E" />
+            </gradient>
+        </aapt:attr>
+    </path>
 </vector>

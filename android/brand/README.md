@@ -1,11 +1,12 @@
 # Media Core brand
 
-`wordmark.svg` is the logo and `mark.svg` its O, which is also the app icon. `make_logo.py <Montserrat[wght].ttf>` draws
-both and the TV banner (`app/src/main/res/drawable-xhdpi/banner.png`), fitted to whole pixels at the launcher's 320 x 180.
-The font isn't kept here; get it from google/fonts.
+The mark is the machined Graphite disc: a brushed-metal ring, a dark well and a bright hub. The apps draw it in code
+(phone `Disc` in `Theme.kt`, Mac `DiscMark` in `Theme.swift`, the site's `.disc`). `make_icons.py` (Pillow) draws the
+launcher icons for both Android apps (`ic_foreground.xml` / `ic_background.xml`, PNG fallbacks in `mipmap-*`) and the TV
+banner (`app/src/main/res/drawable-xhdpi/banner.png`); `macos/scripts/make_icon.swift` draws the Mac icon from the same numbers.
 
-The app icon (`ic_foreground.xml`, one copy in each app), the web icon (`web/icon.svg`) and the engine's PNG icons (`icon.go`) repeat the mark's
-numbers by hand.
+`wordmark.svg` and `mark.svg` (and `make_logo.py <Montserrat[wght].ttf>`, which drew them and the old banner) are the
+earlier blue-lamp logo, kept for reference; running `make_logo.py` again would overwrite the new banner.
 
 Third-party:
 - Source Sans 3, SIL Open Font License 1.1, Copyright 2010-2020 Adobe, with Reserved Font Name 'Source'. The TV app's type (`res/font/source_sans.ttf`, the variable font, weights 200-900); licence text in `android/app/brand-fonts-OFL.txt`.

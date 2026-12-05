@@ -3,6 +3,7 @@ package app.mediacore.phone
 import android.app.PictureInPictureParams
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
@@ -384,6 +385,9 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        // HDR window mode: on an HDR phone screen, HDR10 and Dolby Vision get the panel's full
+        // HDR brightness instead of being squeezed into the SDR range (no effect on SDR screens).
+        window.colorMode = ActivityInfo.COLOR_MODE_HDR
         WindowCompat.setDecorFitsSystemWindows(window, false)
         hideSystemBars()
 

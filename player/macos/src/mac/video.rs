@@ -24,7 +24,9 @@ const MAX_DECODED: usize = 20;
 /// Pictures buffered in PTS order before releasing the earliest one.
 /// VideoToolbox delivers decoded frames in decode order (I, P, B, B...), not presentation
 /// order; holding 6 frames guarantees monotonic PTS output for H.264/HEVC B-frame pyramids
-/// (~15 ms extra latency on Apple Silicon).
+/// (~15 ms extra latency on Apple Silicon). Not lower: x265's slower presets use 8-B
+/// pyramids that reorder 4 deep, which 4 would show out of order. The first picture after
+/// an open or a seek skips this wait (see `VtDecoder::lead`), so the depth never delays a start.
 const REORDER_DEPTH: usize = 6;
 /// If no new packet has been queued for this long and nothing is in flight (single-frame
 /// scrub or a short pause), flush whatever is in the reorder buffer immediately.
@@ -75,9 +77,11 @@ extern "C" fn on_output(
     // after which no callback comes.
     let shared = unsafe { &*(refcon as *const Shared) };
     let mut q = shared.lock();
-    q.in_flight = q.in_flight.saturating_sub(1);
     let stale = frame_refcon as usize != q.gen;
     if !stale {
+        // Only this generation's pictures count: a flush resets the count without waiting
+        // for the old ones, which are dropped here as they land.
+        q.in_flight = q.in_flight.saturating_sub(1);
         if status != 0 || image.is_null() {
             if flags & kVTDecodeInfo_FrameDropped == 0 {
                 q.errors += 1;
@@ -228,6 +232,13 @@ pub struct VtDecoder {
     end_sent: bool,
     last_queue: Instant,
     buf: Vec<u8>,
+    /// True from an open or a flush until the first picture is sent to VideoToolbox.
+    fresh: bool,
+    /// The PTS of the keyframe that started this run, until it is shown. It goes out at once
+    /// instead of waiting for `REORDER_DEPTH` pictures behind it: in a closed GOP nothing
+    /// after it is shown earlier, and an open GOP's leading pictures fall before the seek
+    /// target, so the engine drops them anyway.
+    lead: Option<i64>,
 }
 
 impl VtDecoder {
@@ -262,6 +273,8 @@ impl VtDecoder {
             end_sent: false,
             last_queue: Instant::now(),
             buf: Vec::with_capacity(cfg.max_input.min(8 << 20)),
+            fresh: true,
+            lead: None,
         })
     }
 
@@ -379,7 +392,7 @@ impl VideoDecoder for VtDecoder {
         )
     }
 
-    fn queue(&mut self, data: &[u8], pts: Us, _key: bool) -> Result<bool> {
+    fn queue(&mut self, data: &[u8], pts: Us, key: bool) -> Result<bool> {
         {
             let q = self.shared.lock();
             if q.errors >= MAX_ERRORS {
@@ -407,6 +420,9 @@ impl VideoDecoder for VtDecoder {
         match self.decode(pts)? {
             0 => {
                 self.last_queue = Instant::now();
+                if std::mem::take(&mut self.fresh) && key {
+                    self.lead = Some(pts.0);
+                }
                 Ok(true)
             }
             st if st == kVTInvalidSessionErr || st == kVTVideoDecoderMalfunctionErr => {
@@ -440,11 +456,13 @@ impl VideoDecoder for VtDecoder {
 
     fn dequeue(&mut self, wait: Duration) -> Result<Option<VideoOut>> {
         let mut q = self.shared.lock();
+        let lead = self.lead;
         let can_pop = |q: &Queue, ended: bool, last_queue: Instant| -> bool {
-            if q.ready.is_empty() {
+            let Some(front) = q.ready.front() else {
                 return false;
-            }
-            q.ready.len() >= REORDER_DEPTH
+            };
+            lead == Some(front.pts)
+                || q.ready.len() >= REORDER_DEPTH
                 || (ended && q.in_flight == 0)
                 || (q.in_flight == 0 && last_queue.elapsed() >= REORDER_IDLE)
         };
@@ -479,6 +497,7 @@ impl VideoDecoder for VtDecoder {
             let pic = q.ready.pop_front().expect("front was there");
             let pts = Us(pic.pts);
             drop(q);
+            self.lead = None;
             let index = self.shown.put(pic);
             return Ok(Some(VideoOut::Frame { index, pts }));
         }
@@ -498,17 +517,17 @@ impl VideoDecoder for VtDecoder {
     }
 
     fn flush(&mut self) -> Result<()> {
-        // Pictures still in flight belong to the old generation and are dropped as they land.
-        self.shared.lock().gen += 1;
-        if let Some(s) = &self.session {
-            s.drain();
-        }
+        // Pictures still in flight belong to the old generation and are dropped as they land
+        // (`on_output`), so a seek doesn't wait for VideoToolbox to finish decoding them.
         {
             let mut q = self.shared.lock();
+            q.gen += 1;
             q.ready.clear();
             q.in_flight = 0;
             q.errors = 0;
         }
+        self.fresh = true;
+        self.lead = None;
         self.shown.clear();
         self.ended = false;
         self.end_sent = false;

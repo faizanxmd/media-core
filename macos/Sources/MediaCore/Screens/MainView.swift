@@ -16,20 +16,24 @@ struct MainView: View {
             List(selection: $place) {
                 Section {
                     ForEach([Place.home, .movies, .shows]) { p in
-                        Label(p.title, systemImage: p.symbol).tag(Place?.some(p))
+                        SidebarRow(place: p, selected: place == p).tag(Place?.some(p))
                     }
                 }
                 if app.isAdmin {
                     Section("Admin") {
                         ForEach([Place.downloads, .devices, .server]) { p in
-                            Label(p.title, systemImage: p.symbol).tag(Place?.some(p))
+                            SidebarRow(place: p, selected: place == p).tag(Place?.some(p))
                         }
                     }
                 }
             }
             .listStyle(.sidebar)
+            .tint(Color(white: 0.34)) // neutral graphite selection, not the system accent
             .safeAreaInset(edge: .top) {
                 Wordmark(size: 12).frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 18).padding(.vertical, 10)
+            }
+            .safeAreaInset(edge: .bottom) {
+                ConnectionPill().frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 10).padding(.bottom, 10)
             }
             .navigationSplitViewColumnWidth(min: 190, ideal: 220, max: 280)
         } detail: {
@@ -58,7 +62,6 @@ struct MainView: View {
         }
         .searchable(text: $query, placement: .toolbar, prompt: "Films, shows and people")
         .toolbar {
-            ToolbarItem(placement: .navigation) { ConnectionPill() }
             ToolbarItem(placement: .primaryAction) {
                 Button { app.reload() } label: { Label("Refresh", systemImage: "arrow.clockwise") }
                     .help("Load the library again (⌘R)")
@@ -69,7 +72,23 @@ struct MainView: View {
     }
 }
 
-/// The server's name with a light that says whether it answers.
+/// A sidebar entry whose icon stays monochrome white/grey, whatever accent colour macOS is set to.
+struct SidebarRow: View {
+    let place: Place
+    let selected: Bool
+
+    var body: some View {
+        Label {
+            Text(place.title)
+        } icon: {
+            Image(systemName: place.symbol)
+                .symbolRenderingMode(.monochrome)
+                .foregroundStyle(selected ? Theme.paper : Theme.secondary)
+        }
+    }
+}
+
+/// The server's name with a light that says whether it answers (foot of the sidebar).
 struct ConnectionPill: View {
     @EnvironmentObject private var app: AppModel
 
@@ -82,7 +101,7 @@ struct ConnectionPill: View {
             Text(app.serverName.isEmpty ? "Media Core" : app.serverName)
                 .font(.callout.weight(.medium))
             if app.isAdmin {
-                Text("ADMIN").font(.system(size: 9, weight: .bold)).tracking(0.6).foregroundStyle(Theme.accentHi)
+                Text("ADMIN").font(.system(size: 9, weight: .bold)).tracking(0.6).foregroundStyle(Theme.secondary)
             }
         }
         .padding(.horizontal, 10)
