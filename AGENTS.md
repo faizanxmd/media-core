@@ -8,6 +8,8 @@ Rules for changing this code. If a `CLAUDE.local.md` sits next to this file, rea
 - `player/server`: `core-engine`, the standalone Rust streaming & library server (`:8790` HTTP + `:8791` `core://`).
 - `player/android`: Android NDK MediaCodec, AudioTrack, and JNI binding (`libcoreplayer.so`).
 - `player/cli`: `mcplay`, host test CLI.
+- `player/macos`: macOS VideoToolbox, CoreAudio and C API (`libcoreplayer_macos.a`, header in `include/`).
+- `macos`: the SwiftUI Mac app (`macos/build.sh` makes `Media Core.app`; Swift only builds on a Mac or in CI).
 - `android/core`: shared Kotlin code (API, models, offline copies, thumbnails).
 - `android/player`: Kotlin bridge to `libcoreplayer.so`.
 - `android/app` (TV) and `android/phone`: Compose UI and screens.

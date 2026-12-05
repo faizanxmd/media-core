@@ -1124,7 +1124,7 @@ async function pollDevices() {
   waiting = r.waiting || []; devices = r.devices || [];
   paintAsks();
 }
-const KIND = { tv: 'TV', phone: 'Phone', web: 'Browser', cli: 'Command line' };
+const KIND = { tv: 'TV', phone: 'Phone', macos: 'Mac', web: 'Browser', cli: 'Command line' };
 async function loadDevices() {
   await pollDevices();
   $('asks').innerHTML = waiting.map(w => `<div class="pending">

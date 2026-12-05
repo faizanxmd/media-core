@@ -11,7 +11,7 @@ Finding the server: besides `hello`, the apps send the UDP message `media-core?`
 | Route | What |
 | --- | --- |
 | `GET /api/v1/hello` | name, `lan` addresses, `remote` addresses (when an add-on serves them), `api`, `pair`, `version`, the TV app's version |
-| `POST /api/v1/pair/start` `{kind: tv\|phone\|web, name}` | a code to show: `{code, poll, url, expires_in, interval}` |
+| `POST /api/v1/pair/start` `{kind: tv\|phone\|macos\|web, name}` | a code to show: `{code, poll, url, expires_in, interval}` |
 | `POST /api/v1/pair/poll` `{poll}` | `{state: pending\|approved\|denied\|expired}`; on approved, an app gets `{token, role, name}` once (a browser gets its cookie instead) |
 | `GET /api/v1/prove?k=<16 hex>&n=<nonce>` | `{mac}`: HMAC-SHA256 of the nonce, keyed by the hash of the key whose hash starts with k; 404 if none. Lets an app check the server before sending its key |
 | `GET /api/setup/state` | `{claimed, name, locked_s?}` |

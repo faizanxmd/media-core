@@ -59,6 +59,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "coreplayer-macos"
+version = "0.1.0"
+dependencies = [
+ "coreplayer",
+]
+
+[[package]]
 name = "jni"
 version = "0.21.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

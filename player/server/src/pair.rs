@@ -112,8 +112,9 @@ impl Pairing {
         let def_name = match kind {
             "tv" => "TV",
             "phone" => "Phone",
+            "macos" => "Mac",
             "web" => "Browser",
-            _ => return Err((400, "kind must be tv, phone or web")),
+            _ => return Err((400, "kind must be tv, phone, macos or web")),
         };
         let ip = peer.to_canonical().to_string();
         let mut g = self.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -434,5 +435,20 @@ mod tests {
         let c = rand_code(6);
         assert_eq!(c.len(), 6);
         assert!(c.bytes().all(|b| CODE_ALPHABET.contains(&b)));
+    }
+
+    #[test]
+    fn a_mac_can_pair_and_unknown_kinds_cannot() {
+        let p = Pairing::new(None);
+        let peer: IpAddr = "10.0.0.5".parse().unwrap();
+        let v = p.start("macos", "", peer, "10.0.0.2:8790").unwrap();
+        assert!(!v.s("poll").is_empty());
+        let waiting = p.waiting();
+        assert_eq!(waiting.len(), 1);
+        assert_eq!(
+            (waiting[0].kind.as_str(), waiting[0].name.as_str()),
+            ("macos", "Mac")
+        );
+        assert!(p.start("toaster", "", peer, "10.0.0.2:8790").is_err());
     }
 }

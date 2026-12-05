@@ -1,0 +1,411 @@
+import AppKit
+import CCorePlayer
+import Combine
+import Foundation
+import MediaPlayer
+
+/// One player window: the film, its state for the HUD, and what it reports to the server.
+@MainActor
+final class PlayerModel: ObservableObject, CoreEngineDelegate {
+    @Published var item: Item?
+    @Published var next: Item?
+    @Published var phase = "opening"
+    @Published var playing = false
+    @Published var positionMs: Int64 = 0
+    @Published var durationMs: Int64 = 0
+    @Published var bufferedMs: Int64 = 0
+    @Published var scrubMs: Int64?
+    @Published var audioTracks: [TrackInfo] = []
+    @Published var textTracks: [TrackInfo] = []
+    @Published var audioID: Int32?
+    @Published var textID: Int32?
+    @Published var cues: [CuePiece] = []
+    @Published var videoSize = CGSize(width: 16, height: 9)
+    @Published var error: String?
+    @Published var networkTrouble = false
+    @Published var volume: Float = 1
+    @Published var muted = false
+    @Published var hudVisible = true
+    @Published var showAudio = false
+    @Published var showSubtitles = false
+    @Published var showStats = false
+    @Published var stats = ""
+    @Published var upNextCountdown: Int?
+
+    let app: AppModel
+    private(set) var request: PlayRequest
+    private(set) var engine: CoreEngine!
+    weak var window: NSWindow?
+
+    private var ticker: Timer?
+    private var lastReport = Date.distantPast
+    private var lastActivity = Date()
+    private var upNextTimer: Timer?
+    private var activity: NSObjectProtocol?
+    private var closed = false
+    private let nowPlaying = NowPlaying()
+
+    init(app: AppModel, request: PlayRequest) {
+        self.app = app
+        self.request = request
+        engine = CoreEngine(delegate: self)
+        volume = Float(UserDefaults.standard.object(forKey: "volume") as? Double ?? 1)
+    }
+
+    var title: String {
+        guard let item else { return "Media Core" }
+        if item.isEpisode { return "\(item.show ?? item.title) · \(item.episodeCode)" }
+        return item.displayTitle
+    }
+
+    var subtitle: String? {
+        guard let item, item.isEpisode else { return nil }
+        return item.title
+    }
+
+    var shownMs: Int64 { scrubMs ?? positionMs }
+
+    var skipIntro: Span? {
+        guard let s = item?.intro, scrubMs == nil else { return nil }
+        let p = Double(positionMs) / 1000
+        return p >= s.start && p < s.end - 1 ? s : nil
+    }
+
+    /// The next episode shows once the credits start (or in the last 30 s).
+    var upNextVisible: Bool {
+        guard next != nil, durationMs > 0, scrubMs == nil else { return false }
+        if let c = item?.credits, Double(positionMs) / 1000 >= c.start { return true }
+        return durationMs - positionMs < 30_000 || phase == "ended"
+    }
+
+    // ---- opening ----
+
+    func start() async {
+        guard let api = app.api else { error = "Not connected to a server."; return }
+        do {
+            let page = try await api.item(request.itemID)
+            item = page.item
+            next = page.next
+        } catch {
+            app.handle(error)
+            self.error = error.localizedDescription
+            return
+        }
+        open()
+        ticker = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.tick() }
+        }
+        activity = ProcessInfo.processInfo.beginActivity(options: [.idleDisplaySleepDisabled, .userInitiated],
+                                                         reason: "Playing a film")
+        nowPlaying.attach(self)
+    }
+
+    /// Where Play starts: as asked, else where it was left (from the start once watched).
+    private var startMs: Int64 {
+        if let s = request.startMs { return s }
+        guard let item, item.inProgress else { return 0 }
+        return max(0, item.positionMs - 3000)
+    }
+
+    static func options(app: AppModel, item: Item, startMs: Int64) -> OpenOptions? {
+        guard let url = app.playbackURL(item.id) else { return nil }
+        let langs = Locale.preferredLanguages.compactMap { Locale(identifier: $0).language.languageCode?.identifier }
+        let audio = UserDefaults.standard.stringArray(forKey: "audioLanguages") ?? Array(langs.prefix(2))
+        let subsOn = UserDefaults.standard.object(forKey: "subtitlesOn") as? Bool
+        return OpenOptions(url: url, authorization: app.api?.authorization, startMs: startMs,
+                           audioLanguages: audio.isEmpty ? ["en"] : audio,
+                           subtitleLanguages: subsOn == true ? (audio.isEmpty ? ["en"] : audio) : [],
+                           subtitlesOn: subsOn, sidecars: app.sidecars(item))
+    }
+
+    static func prewarmKey(_ id: String, _ startMs: Int64) -> String { "\(id)@\(startMs / 1000)" }
+
+    private func open() {
+        guard let item, let opts = Self.options(app: app, item: item, startMs: startMs) else {
+            error = "This server can't stream that."
+            return
+        }
+        phase = "opening"
+        positionMs = startMs
+        durationMs = item.durationMs
+        cues = []
+        error = nil
+        if let warm = PrewarmStore.shared.take(key: Self.prewarmKey(item.id, startMs)) {
+            engine.openPrepared(warm, opts)
+        } else {
+            engine.open(opts)
+        }
+        engine.setVolume(muted ? 0 : volume)
+        engine.play()
+        playing = true
+        nowPlaying.update(self)
+    }
+
+    /// Plays the next episode in this window.
+    func playNext() {
+        guard let n = next else { return }
+        report(ended: true)
+        cancelUpNext()
+        request = PlayRequest(itemID: n.id, startMs: 0)
+        item = nil
+        next = nil
+        Task { await reloadAndOpen() }
+    }
+
+    private func reloadAndOpen() async {
+        guard let api = app.api else { return }
+        if let page = try? await api.item(request.itemID) {
+            item = page.item
+            next = page.next
+            open()
+        }
+    }
+
+    func close() {
+        guard !closed else { return }
+        closed = true
+        report(ended: phase == "ended")
+        ticker?.invalidate()
+        upNextTimer?.invalidate()
+        engine.stop()
+        nowPlaying.detach()
+        if let a = activity { ProcessInfo.processInfo.endActivity(a) }
+        app.reloadToken += 1
+    }
+
+    // ---- the engine ----
+
+    func engineEvent(_ kind: Int32, _ j: [String: Any]) {
+        switch Int(kind) {
+        case Int(CORE_EVENT_OPENED):
+            if let d = (j["duration"] as? NSNumber)?.int64Value, d > 0 {
+                durationMs = d / 1000
+            }
+            let tracks = (j["tracks"] as? [[String: Any]] ?? []).compactMap(TrackInfo.init)
+            audioTracks = tracks.filter { $0.kind == "audio" }
+            textTracks = tracks.filter { $0.kind == "text" }
+            audioID = (j["audio"] as? Int).map(Int32.init)
+            textID = (j["text"] as? Int).map(Int32.init)
+        case Int(CORE_EVENT_PHASE):
+            let p = j["phase"] as? String ?? phase
+            phase = p
+            if p == "ended" { ended() }
+            nowPlaying.update(self)
+        case Int(CORE_EVENT_VIDEO_SIZE):
+            let w = j["width"] as? Double ?? 16, h = j["height"] as? Double ?? 9
+            let aspect = j["aspect"] as? Double ?? 0
+            videoSize = CGSize(width: aspect > 0 ? h * aspect : w, height: h)
+        case Int(CORE_EVENT_NETWORK):
+            networkTrouble = j["trouble"] as? Bool ?? false
+        case Int(CORE_EVENT_ERROR):
+            error = j["message"] as? String ?? "Playback failed."
+        case Int(CORE_EVENT_TRACKS):
+            audioID = (j["audio"] as? Int).map(Int32.init)
+            textID = (j["text"] as? Int).map(Int32.init)
+        default:
+            break
+        }
+    }
+
+    func engineCues(_ c: [CuePiece]) { cues = c }
+
+    private func tick() {
+        if let s = engine.snapshot() {
+            if scrubMs == nil { positionMs = s.position_us / 1000 }
+            if s.duration_us > 0 { durationMs = s.duration_us / 1000 }
+            bufferedMs = s.buffered_us / 1000
+            playing = s.playing
+        }
+        if playing, Date().timeIntervalSince(lastReport) > 10 { report(ended: false) }
+        if playing, hudVisible, scrubMs == nil, !showAudio, !showSubtitles,
+           Date().timeIntervalSince(lastActivity) > 3 {
+            hudVisible = false
+            NSCursor.setHiddenUntilMouseMoves(true)
+        }
+        if showStats, Int(Date().timeIntervalSince1970 * 10) % 5 == 0 { stats = engine.stats() ?? "" }
+        nowPlaying.position(self)
+    }
+
+    /// Tells the server where the film is (`/api/v1/progress`).
+    func report(ended: Bool) {
+        guard let item, let api = app.api, durationMs > 0, positionMs > 0 || ended else { return }
+        lastReport = Date()
+        api.progress(id: item.id, posMs: ended ? durationMs : positionMs, durMs: durationMs, ended: ended)
+    }
+
+    private func ended() {
+        report(ended: true)
+        playing = false
+        if next != nil {
+            upNextCountdown = 10
+            upNextTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, let n = self.upNextCountdown else { return }
+                    if n <= 1 { self.playNext() } else { self.upNextCountdown = n - 1 }
+                }
+            }
+        } else {
+            window?.close()
+        }
+    }
+
+    func cancelUpNext() {
+        upNextTimer?.invalidate()
+        upNextTimer = nil
+        upNextCountdown = nil
+    }
+
+    // ---- controls ----
+
+    func poke() {
+        lastActivity = Date()
+        if !hudVisible { hudVisible = true }
+    }
+
+    func togglePlay() {
+        poke()
+        if playing { engine.pause(); playing = false; report(ended: false) } else { engine.play(); playing = true }
+        nowPlaying.update(self)
+    }
+
+    func play() { if !playing { togglePlay() } }
+    func pause() { if playing { togglePlay() } }
+
+    func skip(seconds: Int64) {
+        poke()
+        engine.skip(ms: seconds * 1000)
+        positionMs = max(0, min(durationMs, positionMs + seconds * 1000))
+    }
+
+    func seek(toMs ms: Int64) {
+        poke()
+        engine.seek(ms: ms)
+        positionMs = ms
+    }
+
+    func scrub(toMs ms: Int64) {
+        poke()
+        let t = max(0, min(durationMs, ms))
+        scrubMs = t
+        engine.scrub(ms: t)
+    }
+
+    func endScrub() {
+        guard let t = scrubMs else { return }
+        engine.commitScrub(ms: t)
+        positionMs = t
+        scrubMs = nil
+    }
+
+    func setVolume(_ v: Float) {
+        volume = max(0, min(1, v))
+        muted = false
+        engine.setVolume(volume)
+        UserDefaults.standard.set(Double(volume), forKey: "volume")
+        poke()
+    }
+
+    func toggleMute() {
+        muted.toggle()
+        engine.setVolume(muted ? 0 : volume)
+        poke()
+    }
+
+    func selectAudio(_ t: TrackInfo) {
+        engine.selectAudio(t.id)
+        audioID = t.id
+        if !t.lang.isEmpty { UserDefaults.standard.set([t.lang], forKey: "audioLanguages") }
+    }
+
+    func selectSubtitle(_ t: TrackInfo?) {
+        engine.selectSubtitle(t?.id)
+        textID = t?.id
+        UserDefaults.standard.set(t != nil, forKey: "subtitlesOn")
+        if t == nil { cues = [] }
+    }
+
+    func toggleFullScreen() { window?.toggleFullScreen(nil) }
+
+    var isFullScreen: Bool { window?.styleMask.contains(.fullScreen) == true }
+
+    /// The player's keys; true when handled.
+    func key(_ e: NSEvent) -> Bool {
+        if e.modifierFlags.intersection([.command, .control, .option]) != [] { return false }
+        switch e.keyCode {
+        case 49: togglePlay()                                   // space
+        case 123: skip(seconds: -10)                            // ←
+        case 124: skip(seconds: 10)                             // →
+        case 126: setVolume(volume + 0.1)                       // ↑
+        case 125: setVolume(volume - 0.1)                       // ↓
+        case 53:                                                // esc
+            if showAudio || showSubtitles { showAudio = false; showSubtitles = false }
+            else if isFullScreen { toggleFullScreen() } else { window?.close() }
+        default:
+            switch e.charactersIgnoringModifiers?.lowercased() {
+            case "m": toggleMute()
+            case "f": toggleFullScreen()
+            case "s": poke(); showSubtitles.toggle(); showAudio = false
+            case "a": poke(); showAudio.toggle(); showSubtitles = false
+            case "i": showStats.toggle(); stats = engine.stats() ?? ""
+            default: return false
+            }
+        }
+        return true
+    }
+}
+
+/// The Mac's Now Playing (Control Center, the menu bar) and its media keys.
+@MainActor
+final class NowPlaying {
+    private var targets: [(MPRemoteCommand, Any)] = []
+    private var lastPush = Date.distantPast
+
+    func attach(_ m: PlayerModel) {
+        let c = MPRemoteCommandCenter.shared()
+        func on(_ cmd: MPRemoteCommand, _ f: @escaping (MPRemoteCommandEvent) -> MPRemoteCommandHandlerStatus) {
+            cmd.isEnabled = true
+            targets.append((cmd, cmd.addTarget(handler: f)))
+        }
+        on(c.playCommand) { [weak m] _ in Task { @MainActor in m?.play() }; return .success }
+        on(c.pauseCommand) { [weak m] _ in Task { @MainActor in m?.pause() }; return .success }
+        on(c.togglePlayPauseCommand) { [weak m] _ in Task { @MainActor in m?.togglePlay() }; return .success }
+        c.skipForwardCommand.preferredIntervals = [10]
+        c.skipBackwardCommand.preferredIntervals = [10]
+        on(c.skipForwardCommand) { [weak m] _ in Task { @MainActor in m?.skip(seconds: 10) }; return .success }
+        on(c.skipBackwardCommand) { [weak m] _ in Task { @MainActor in m?.skip(seconds: -10) }; return .success }
+        on(c.changePlaybackPositionCommand) { [weak m] e in
+            guard let e = e as? MPChangePlaybackPositionCommandEvent else { return .commandFailed }
+            let ms = Int64(e.positionTime * 1000)
+            Task { @MainActor in m?.seek(toMs: ms) }
+            return .success
+        }
+        on(c.nextTrackCommand) { [weak m] _ in Task { @MainActor in m?.playNext() }; return .success }
+        update(m)
+    }
+
+    func detach() {
+        for (cmd, t) in targets { cmd.removeTarget(t) }
+        targets = []
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+        MPNowPlayingInfoCenter.default().playbackState = .stopped
+    }
+
+    func update(_ m: PlayerModel) {
+        var info: [String: Any] = [
+            MPMediaItemPropertyTitle: m.subtitle ?? m.title,
+            MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.video.rawValue,
+            MPMediaItemPropertyPlaybackDuration: Double(m.durationMs) / 1000,
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: Double(m.positionMs) / 1000,
+            MPNowPlayingInfoPropertyPlaybackRate: m.playing ? 1.0 : 0.0,
+        ]
+        if m.subtitle != nil { info[MPMediaItemPropertyArtist] = m.title }
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+        MPNowPlayingInfoCenter.default().playbackState = m.playing ? .playing : .paused
+        lastPush = Date()
+    }
+
+    /// Keeps the elapsed time current, every few seconds.
+    func position(_ m: PlayerModel) {
+        if Date().timeIntervalSince(lastPush) > 5 { update(m) }
+    }
+}

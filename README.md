@@ -23,6 +23,8 @@ A personal media server and custom video player, built in Rust and Kotlin for yo
   - [`player/server`](player/server): `core-engine`, the standalone streaming and library server (`:8790` HTTP + Manager UI, `:8791` `core://`).
   - [`player/android`](player/android): Android NDK MediaCodec, AudioTrack, and JNI binding (`libcoreplayer.so`).
   - [`player/cli`](player/cli): `mcplay`, host CLI for probing and simulated playback testing.
+  - [`player/macos`](player/macos): macOS VideoToolbox, CoreAudio and C API for the Mac app.
+- [`macos/`](macos): native SwiftUI app for macOS (`macos/build.sh` makes `Media Core.app`).
 - [`android/`](android): Kotlin + Jetpack Compose apps —
   - [`android/app`](android/app): Android TV app (wired to Core Player).
   - [`android/phone`](android/phone): Android phone app (wired to Core Player + offline downloads).

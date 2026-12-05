@@ -123,11 +123,19 @@ extern "C" {
     fn clock_gettime(clock: std::os::raw::c_int, ts: *mut Timespec) -> std::os::raw::c_int;
 }
 
-/// CLOCK_MONOTONIC in nanoseconds: the same clock as System.nanoTime and MediaCodec.
+/// The monotonic clock's id. Linux and Android: CLOCK_MONOTONIC (1), the clock of
+/// System.nanoTime and MediaCodec. Apple: CLOCK_UPTIME_RAW (8), which is mach_absolute_time in
+/// nanoseconds, the host clock CoreMedia and CoreAudio time frames and sound against.
+#[cfg(not(target_vendor = "apple"))]
+const MONOTONIC: std::os::raw::c_int = 1;
+#[cfg(target_vendor = "apple")]
+const MONOTONIC: std::os::raw::c_int = 8;
+
+/// The monotonic clock in nanoseconds (`MONOTONIC`).
 #[allow(clippy::unnecessary_cast)] // c_long is 32-bit on armv7
 pub fn mono_ns() -> i64 {
     let mut ts = Timespec { sec: 0, nsec: 0 };
-    // SAFETY: clock_gettime writes one timespec into a valid pointer; CLOCK_MONOTONIC = 1.
-    unsafe { clock_gettime(1, &mut ts) };
+    // SAFETY: clock_gettime writes one timespec into a valid pointer.
+    unsafe { clock_gettime(MONOTONIC, &mut ts) };
     ts.sec as i64 * 1_000_000_000 + ts.nsec as i64
 }

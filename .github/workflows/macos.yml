@@ -1,0 +1,55 @@
+# Builds the macOS app on a real Mac: Core Player's engine (player/macos), the SwiftUI app
+# (macos/) and "Media Core.app", uploaded as an artifact. Ad-hoc signed, not notarized.
+name: macOS app
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "macos/**"
+      - "player/macos/**"
+      - "player/core/**"
+      - ".github/workflows/macos.yml"
+  pull_request:
+    paths:
+      - "macos/**"
+      - "player/macos/**"
+      - "player/core/**"
+      - ".github/workflows/macos.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # the build number counts commits
+      - name: Toolchains
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          swift --version
+          xcodebuild -version
+      - name: Engine checks on macOS (clippy, tests)
+        working-directory: player
+        run: |
+          cargo clippy -p coreplayer-macos --all-targets -- -D warnings
+          cargo test -p coreplayer-macos
+      - name: Swift package
+        working-directory: macos
+        run: |
+          (cd ../player && cargo build --release -p coreplayer-macos)
+          swift build -c release
+      - name: Media Core.app (universal)
+        run: UNIVERSAL=1 macos/build.sh
+      - name: Zip
+        run: ditto -c -k --keepParent "macos/build/Media Core.app" "macos/build/Media-Core-macOS.zip"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Media-Core-macOS
+          path: macos/build/Media-Core-macOS.zip
+          if-no-files-found: error

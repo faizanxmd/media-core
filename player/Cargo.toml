@@ -2,10 +2,11 @@
 # core    platform-free engine: reading bytes, containers, codecs, timing, subtitles
 # android the TV/phone binding: MediaCodec, AudioTrack and JNI
 # cli     mcplay, a host tool that probes, dumps and plays files on mint with simulated hardware
+# macos   the Mac binding: VideoToolbox, CoreAudio and a C API for the SwiftUI app
 # server  core-engine, the packet streaming server (core://) Core Player can read from
 [workspace]
 resolver = "2"
-members = ["core", "cli", "android", "server"]
+members = ["core", "cli", "android", "macos", "server"]
 
 [workspace.package]
 version = "0.1.0"

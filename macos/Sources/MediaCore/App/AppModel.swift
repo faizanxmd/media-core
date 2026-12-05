@@ -1,0 +1,241 @@
+import AppKit
+import Foundation
+import SwiftUI
+
+/// Where the app is with its server: finding one, pairing, or ready.
+enum Connection: Equatable {
+    case starting
+    /// No server known or reachable: the connect screen.
+    case needsServer(String?)
+    /// Showing a code until someone approves it on the server.
+    case pairing(code: String, url: String?)
+    case ready
+}
+
+/// The sidebar's places.
+enum Place: String, Hashable, CaseIterable, Identifiable {
+    case home, movies, shows, downloads, devices, server
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .home: return "Home"
+        case .movies: return "Movies"
+        case .shows: return "Shows"
+        case .downloads: return "Downloads"
+        case .devices: return "Devices & Pairing"
+        case .server: return "Server"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .home: return "house"
+        case .movies: return "film"
+        case .shows: return "tv"
+        case .downloads: return "arrow.down.circle"
+        case .devices: return "laptopcomputer.and.iphone"
+        case .server: return "server.rack"
+        }
+    }
+
+    var adminOnly: Bool { [.downloads, .devices, .server].contains(self) }
+}
+
+/// What a player window opens.
+struct PlayRequest: Codable, Hashable {
+    var itemID: String
+    /// Where to begin, ms; nil resumes where it was left.
+    var startMs: Int64?
+}
+
+/// The app's one connection to its server, shared by every window.
+@MainActor
+final class AppModel: ObservableObject {
+    @Published var connection: Connection = .starting
+    @Published var serverName = ""
+    @Published var role = "player"
+    @Published private(set) var api: APIClient?
+    /// The port core-engine streams packets on (`core://`), 0 when it doesn't.
+    @Published var corePort = 0
+    /// Bumped to make every screen load again (the toolbar's refresh, a finished film).
+    @Published var reloadToken = 0
+    @Published var serverReachable = true
+    /// This device's id on the server (`/api/v1/me`), so it isn't offered for removal.
+    @Published var deviceID: String?
+
+    private var pairTask: Task<Void, Never>?
+    private let defaults = UserDefaults.standard
+
+    var isAdmin: Bool { role == "admin" }
+    var deviceName: String { Host.current().localizedName ?? "Mac" }
+
+    /// Starts from the last server, else looks for one.
+    func start() async {
+        if let saved = defaults.string(forKey: "server"), await use(saved) { return }
+        connection = .starting
+        let found = await Discovery.run()
+        for f in found {
+            for a in f.addresses {
+                if await use(a) { return }
+            }
+        }
+        connection = .needsServer(found.isEmpty ? nil : "Found \(found[0].name), but it didn't answer.")
+    }
+
+    /// Talks to the server at `address` ("10.0.0.2", "10.0.0.2:8790" or a URL). True once it
+    /// answered `hello`; then pairs, or goes straight in with a key it has.
+    @discardableResult
+    func use(_ address: String) async -> Bool {
+        guard let base = Self.normalize(address) else { return false }
+        let probe = APIClient(base: base, token: nil)
+        guard let hello = try? await probe.hello() else { return false }
+        let origin = base.absoluteString
+        defaults.set(origin, forKey: "server")
+        serverName = hello.name ?? base.host ?? "Media Core"
+        corePort = (1...65535).contains(hello.core_port ?? 0) ? hello.core_port! : 0
+        let key = Keychain.key(for: origin)
+        api = APIClient(base: base, token: key)
+        if key == nil {
+            if hello.pair == false {
+                connection = .ready
+                await refreshRole()
+            } else {
+                await beginPairing()
+            }
+            return true
+        }
+        do {
+            let me = try await api!.me()
+            role = me.role ?? "player"
+            deviceID = me.id
+            connection = .ready
+            serverReachable = true
+        } catch APIError.pair {
+            Keychain.removeKey(for: origin)
+            api = APIClient(base: base, token: nil)
+            await beginPairing()
+        } catch {
+            connection = .ready
+            serverReachable = false
+        }
+        return true
+    }
+
+    func refreshRole() async {
+        guard let api else { return }
+        if let me = try? await api.me() {
+            role = me.role ?? "player"
+            deviceID = me.id
+        }
+    }
+
+    /// "10.0.0.2" → http://10.0.0.2:8790.
+    static func normalize(_ s: String) -> URL? {
+        var t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/.,;"))
+        guard !t.isEmpty else { return nil }
+        if !t.contains("://") { t = "http://" + t }
+        guard var c = URLComponents(string: t), c.host != nil else { return nil }
+        if c.port == nil { c.port = Int(Discovery.port) }
+        c.path = ""
+        c.query = nil
+        return c.url
+    }
+
+    // ---- pairing ----
+
+    func beginPairing() async {
+        pairTask?.cancel()
+        guard let api else { return }
+        do {
+            let start = try await api.pairStart(name: deviceName)
+            connection = .pairing(code: start.code, url: start.url)
+            let every = UInt64(max(1, min(10, start.interval ?? 2)))
+            pairTask = Task { [weak self] in
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: every * 1_000_000_000)
+                    guard let self, let p = try? await api.pairPoll(start.poll) else { continue }
+                    switch p.state {
+                    case "approved":
+                        if let tok = p.token, tok.hasPrefix("mc_") {
+                            self.paired(token: tok, role: p.role ?? "player")
+                        }
+                        return
+                    case "denied":
+                        self.connection = .needsServer("The server said no to this Mac.")
+                        return
+                    case "expired":
+                        await self.beginPairing()
+                        return
+                    default:
+                        continue
+                    }
+                }
+            }
+        } catch {
+            connection = .needsServer(error.localizedDescription)
+        }
+    }
+
+    private func paired(token: String, role: String) {
+        guard let base = api?.base else { return }
+        Keychain.setKey(token, for: base.absoluteString)
+        api = APIClient(base: base, token: token)
+        self.role = role
+        connection = .ready
+        reloadToken += 1
+        Task { await refreshRole() }
+    }
+
+    /// Forgets this server and its key.
+    func forget() {
+        pairTask?.cancel()
+        if let base = api?.base { Keychain.removeKey(for: base.absoluteString) }
+        defaults.removeObject(forKey: "server")
+        api = nil
+        role = "player"
+        connection = .needsServer(nil)
+    }
+
+    /// A request failed: a removed key means pairing again.
+    func handle(_ error: Error) {
+        if case APIError.pair = error {
+            if let base = api?.base { Keychain.removeKey(for: base.absoluteString) }
+            Task { await beginPairing() }
+        } else if (error as? URLError) != nil {
+            serverReachable = false
+        }
+    }
+
+    func reload() {
+        reloadToken += 1
+        Task {
+            if let api, (try? await api.hello()) != nil { serverReachable = true }
+            await refreshRole()
+        }
+    }
+
+    // ---- playing ----
+
+    /// What the player opens for an item: core:// when the server streams packets, else the
+    /// file over HTTP.
+    func playbackURL(_ id: String) -> String? {
+        guard let api else { return nil }
+        if corePort > 0, let host = api.base.host {
+            let h = host.contains(":") ? "[\(host)]" : host
+            return "core://\(h):\(corePort)/\(id)"
+        }
+        return api.streamURL(id).absoluteString
+    }
+
+    /// The item's subtitle files as the engine takes them: "uri|mime|language|label|forced|sdh".
+    func sidecars(_ item: Item) -> [String] {
+        guard let api else { return [] }
+        return (item.subs ?? []).enumerated().map { n, s in
+            let label = (s.label ?? "").replacingOccurrences(of: "|", with: "/")
+            return [api.subtitleURL(item.id, n).absoluteString, s.mime ?? "", s.lang ?? "", label,
+                    s.forced == true ? "1" : "0", "0"].joined(separator: "|")
+        }
+    }
+}

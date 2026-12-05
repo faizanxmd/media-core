@@ -1,0 +1,15 @@
+[package]
+name = "coreplayer-macos"
+description = "Core Player's macOS binding: VideoToolbox, CoreAudio and a C API for the SwiftUI app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+# libcoreplayer_macos.a, as the Swift package links it (`include/coreplayer_macos.h`).
+name = "coreplayer_macos"
+crate-type = ["staticlib", "rlib"]
+doctest = false
+
+[dependencies]
+coreplayer = { path = "../core" }

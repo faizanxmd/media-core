@@ -74,6 +74,34 @@ the Kotlin side reports them, and the JNI entry points. `player/android/build.sh
 - `CorePrewarm` keeps one `Prewarm` (`NativePlayer.prewarmStart`): the TV's title page warms what Play
   would start, and `CorePlayer` takes it over (`NativePlayer.openPrepared`) when it opens the same address.
 
+## macOS
+
+`player/macos` builds `libcoreplayer_macos.a`, a static library with a C API
+(`player/macos/include/coreplayer_macos.h`) that the SwiftUI app in `macos/` calls. Pictures decode on
+VideoToolbox; each one reaches Swift through `on_frame` as a `CVPixelBuffer` with the host time (ns, the
+`mach_absolute_time` clock) it should show at, and Swift queues it on an `AVSampleBufferDisplayLayer`.
+`on_video_flush` asks Swift to drop what it queued after a seek. Sound plays on CoreAudio's default output.
+The Mac advertises only 16-bit PCM, so over `core://` the server decodes every other sound track
+(`Transform::AudioPcm`); surround is mixed down to stereo when the output has fewer channels. Dolby Vision
+plays only as 8.1 (profile 7 is converted), else as HDR10.
+
+Events come as `on_event(kind, json)`:
+
+| kind | JSON |
+| --- | --- |
+| 1 opened | `{duration, video, audio, text, tracks:[{id, kind, lang, name, codec, mime, channels, width, height, default, forced, sdh, commentary, playable}], chapters:[{start, title}], keyframes}` |
+| 2 phase | `{phase}`: `opening`, `buffering`, `ready`, `ended`, `failed` |
+| 3 video size | `{width, height, aspect}` |
+| 4 first frame | `{}` |
+| 6 network | `{trouble}` |
+| 7 error | `{kind, message}` |
+| 8 tracks | `{audio, text}`, the chosen ids or `null` |
+
+Subtitles come as `on_cues(json, bitmaps, count)`: `[{text, top}]` for text, and for PGS
+`[{bitmap, x, y, w, h, cw, ch}]` where `bitmap` indexes the ARGB pictures passed alongside. Times are µs
+(`start_us`, `position_us`), and no callback runs once `core_player_destroy` returns. `core_prewarm_start`
+works as on Android, and `core_player_open_prepared` takes the prewarm over.
+
 ## Trying it on a desktop
 
 `mcplay` (`player/cli`) runs the engine on the simulated device:
