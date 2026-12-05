@@ -85,8 +85,35 @@ jobs:
       what: both
     secrets: inherit
 
+  macos:
+    needs: verify
+    runs-on: macos-26
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Toolchains
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - name: Build Media Core.app (universal) and DMG
+        run: |
+          UNIVERSAL=1 macos/build.sh
+          stage=$(mktemp -d)
+          cp -R "macos/build/Media Core.app" "$stage/"
+          ln -s /Applications "$stage/Applications"
+          rm -f macos/build/Media-Core-macOS.dmg
+          hdiutil create -volname "Media Core" -srcfolder "$stage" -ov -format UDZO macos/build/Media-Core-macOS.dmg
+          rm -rf "$stage"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-dmg
+          path: macos/build/Media-Core-macOS.dmg
+          if-no-files-found: error
+
   publish:
-    needs: [engine, apps]
+    needs: [engine, apps, macos]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -107,7 +134,7 @@ jobs:
           cd assets
           ls -lh
           for f in core-engine-linux-amd64 core-engine-linux-arm64 core-engine-darwin-amd64 \
-                   core-engine-darwin-arm64 install.sh media-core.apk media-core.json media-core-phone.apk media-core-phone.json; do
+                   core-engine-darwin-arm64 install.sh media-core.apk media-core.json media-core-phone.apk media-core-phone.json Media-Core-macOS.dmg; do
             test -s "$f" || { echo "missing $f"; exit 1; }
           done
           sha256sum -- * > ../SHA256SUMS && mv ../SHA256SUMS . && cat SHA256SUMS
