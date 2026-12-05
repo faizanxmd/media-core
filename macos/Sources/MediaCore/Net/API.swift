@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import os
 
 enum APIError: LocalizedError {
     /// No key, or a removed one: pair again.
@@ -27,8 +28,13 @@ enum APIError: LocalizedError {
 final class APIClient: @unchecked Sendable {
     let base: URL
     let token: String?
-    var profileID: String = "default"
+    private let profileLock = OSAllocatedUnfairLock(initialState: "default")
     private let session: URLSession
+
+    var profileID: String {
+        get { profileLock.withLock { $0 } }
+        set { profileLock.withLock { $0 = newValue } }
+    }
 
     init(base: URL, token: String?) {
         self.base = base
@@ -46,11 +52,12 @@ final class APIClient: @unchecked Sendable {
         URL(string: base.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/")) + path) ?? base
     }
 
-    private func request(_ path: String, method: String = "GET", body: Data? = nil) -> URLRequest {
+    private func request(_ path: String, method: String = "GET", body: Data? = nil, profile: String? = nil) -> URLRequest {
         var r = URLRequest(url: url(path))
         r.httpMethod = method
         if let a = authorization { r.setValue(a, forHTTPHeaderField: "Authorization") }
-        if !profileID.isEmpty, profileID != "default" { r.setValue(profileID, forHTTPHeaderField: "X-Media-Core-Profile") }
+        let prof = profile ?? profileID
+        if !prof.isEmpty, prof != "default" { r.setValue(prof, forHTTPHeaderField: "X-Media-Core-Profile") }
         if let body {
             r.httpBody = body
             r.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -75,8 +82,8 @@ final class APIClient: @unchecked Sendable {
         }
     }
 
-    func get<T: Decodable>(_ path: String, as type: T.Type = T.self) async throws -> T {
-        try JSONDecoder().decode(T.self, from: try await send(request(path)))
+    func get<T: Decodable>(_ path: String, as type: T.Type = T.self, profile: String? = nil) async throws -> T {
+        try JSONDecoder().decode(T.self, from: try await send(request(path, profile: profile)))
     }
 
     func postFor<T: Decodable>(_ path: String, _ body: [String: Any] = [:], as type: T.Type = T.self) async throws -> T {
@@ -91,9 +98,9 @@ final class APIClient: @unchecked Sendable {
     }
 
     /// Fire-and-forget POST (watch progress while a window closes).
-    func postDetached(_ path: String, _ body: [String: Any]) {
+    func postDetached(_ path: String, _ body: [String: Any], profile: String? = nil) {
         guard let data = try? JSONSerialization.data(withJSONObject: body) else { return }
-        session.dataTask(with: request(path, method: "POST", body: data)).resume()
+        session.dataTask(with: request(path, method: "POST", body: data, profile: profile)).resume()
     }
 
     /// TMDB artwork through the server: `/api/v1/img/<size><path>`.
@@ -118,19 +125,23 @@ final class APIClient: @unchecked Sendable {
     func home() async throws -> HomeFeed { try await get("/api/v1/home") }
     func movies() async throws -> [Item] { try await get("/api/v1/movies", as: ItemList.self).items ?? [] }
     func shows() async throws -> [Item] { try await get("/api/v1/shows", as: ItemList.self).items ?? [] }
-    func item(_ id: String) async throws -> ItemPage { try await get("/api/v1/item/\(escape(id))") }
+    func item(_ id: String, profile: String? = nil) async throws -> ItemPage {
+        try await get("/api/v1/item/\(escape(id))", profile: profile)
+    }
 
     func search(_ q: String) async throws -> [Item] {
-        let enc = q.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? q
-        return try await get("/api/v1/search?q=\(enc)", as: ItemList.self).items ?? []
+        var c = URLComponents()
+        c.path = "/api/v1/search"
+        c.queryItems = [URLQueryItem(name: "q", value: q)]
+        return try await get(c.string ?? "/api/v1/search", as: ItemList.self).items ?? []
     }
 
     func setWatched(_ id: String, _ on: Bool) async throws -> Item? {
         try await postFor("/api/v1/watched", ["id": id, "watched": on], as: WatchedReply.self).item
     }
 
-    func progress(id: String, posMs: Int64, durMs: Int64, ended: Bool) {
-        postDetached("/api/v1/progress", ["id": id, "pos": posMs, "dur": durMs, "ended": ended])
+    func progress(id: String, posMs: Int64, durMs: Int64, ended: Bool, profile: String? = nil) {
+        postDetached("/api/v1/progress", ["id": id, "pos": posMs, "dur": durMs, "ended": ended], profile: profile)
     }
 
     func pairStart(name: String) async throws -> PairStart {

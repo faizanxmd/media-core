@@ -170,25 +170,38 @@ class MainActivity : ComponentActivity() {
         nav.update = code > BuildConfig.VERSION_CODE
     }
 
+    private var updating = false
+
     /** Downloads the new APK from the server and hands it to the system installer. */
     private fun installUpdate() {
+        if (updating) return
         if (!packageManager.canRequestPackageInstalls()) {
             Toast.makeText(this, "Allow Media Core to install updates, then tap Update again", Toast.LENGTH_LONG).show()
             runCatching { startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName"))) }
             return
         }
+        updating = true
         Toast.makeText(this, "Downloading update…", Toast.LENGTH_SHORT).show()
         scope.launch {
-            val f = withContext(Dispatchers.IO) {
-                runCatching {
-                    val dir = File(cacheDir, "update").apply { mkdirs() }
-                    val out = File(dir, "media-core-phone.apk")
-                    Api.http.newCall(Request.Builder().url("${Api.base}/api/v1/phone-app.apk").build()).execute().use { r ->
-                        if (!r.isSuccessful) error("HTTP ${r.code}")
-                        out.outputStream().use { r.body!!.byteStream().copyTo(it) }
-                    }
-                    out
-                }.getOrNull()
+            val f = try {
+                withContext(Dispatchers.IO) {
+                    runCatching {
+                        val dir = File(cacheDir, "update").apply { mkdirs() }
+                        val out = File(dir, "media-core-phone.apk")
+                        val part = File(dir, "media-core-phone.apk.part")
+                        Api.http.newCall(Request.Builder().url("${Api.base}/api/v1/phone-app.apk").build()).execute().use { r ->
+                            if (!r.isSuccessful) error("HTTP ${r.code}")
+                            part.outputStream().use { r.body!!.byteStream().copyTo(it) }
+                        }
+                        if (!part.renameTo(out)) {
+                            part.delete()
+                            error("rename failed")
+                        }
+                        out
+                    }.getOrNull()
+                }
+            } finally {
+                updating = false
             }
             if (f == null) {
                 Toast.makeText(this@MainActivity, "Update download failed", Toast.LENGTH_LONG).show()

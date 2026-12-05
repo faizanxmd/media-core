@@ -16,6 +16,7 @@ const RING: Us = Us::from_ms(400);
 struct Shared {
     ring: Mutex<Ring>,
     cv: Condvar,
+    out_ch: usize,
 }
 
 impl Shared {
@@ -39,10 +40,11 @@ extern "C" fn render(
         return 0;
     }
     let b = &mut abl.buffers[0];
-    // SAFETY: the buffer holds data_byte_size bytes, 16-bit samples as we asked for.
-    let out = unsafe {
-        std::slice::from_raw_parts_mut(b.data.cast::<i16>(), b.data_byte_size as usize / 2)
-    };
+    let max_samples = (_frames as usize)
+        .saturating_mul(shared.out_ch)
+        .min(b.data_byte_size as usize / 2);
+    // SAFETY: the buffer holds at least max_samples 16-bit samples as we asked for.
+    let out = unsafe { std::slice::from_raw_parts_mut(b.data.cast::<i16>(), max_samples) };
     // SAFETY: as above.
     let host = unsafe { time.as_ref() }
         .filter(|t| t.flags & kAudioTimeStampHostTimeValid != 0)
@@ -67,6 +69,7 @@ pub struct AuOutput {
     unit: Unit,
     shared: Arc<Shared>,
     playing: bool,
+    start_err: Option<OSStatus>,
 }
 
 fn check(st: OSStatus, what: &str) -> Result<()> {
@@ -192,6 +195,7 @@ impl AuOutput {
         let shared = Arc::new(Shared {
             ring: Mutex::new(Ring::new(f.sample_rate, f.channels, out_ch, RING)),
             cv: Condvar::new(),
+            out_ch: out_ch as usize,
         });
         let cb = AURenderCallbackStruct {
             input_proc: render,
@@ -221,6 +225,7 @@ impl AuOutput {
             unit,
             shared,
             playing: false,
+            start_err: None,
         })
     }
 }
@@ -236,6 +241,11 @@ impl Drop for Disposer {
 
 impl AudioOutput for AuOutput {
     fn write(&mut self, data: &[u8], _pts: Us, _dur: Us, wait: Duration) -> Result<usize> {
+        if let Some(st) = self.start_err.take() {
+            return Err(Error::platform(format!(
+                "CoreAudio: starting output failed ({st})"
+            )));
+        }
         let mut r = self.shared.lock();
         let n = r.push(data);
         if n > 0 || wait.is_zero() || data.is_empty() {
@@ -252,8 +262,13 @@ impl AudioOutput for AuOutput {
     fn play(&mut self) {
         if !self.playing {
             // SAFETY: an initialized unit.
-            unsafe { AudioOutputUnitStart(self.unit.0) };
-            self.playing = true;
+            let st = unsafe { AudioOutputUnitStart(self.unit.0) };
+            if st == 0 {
+                self.playing = true;
+                self.start_err = None;
+            } else {
+                self.start_err = Some(st);
+            }
         }
     }
 

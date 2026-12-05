@@ -211,6 +211,7 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
 
     /** A finger moving through the film: live keyframe scrubbing on Core Player until the finger lifts. */
     override fun scrubStart() {
+        if (st.mode == Mode.Scrub) return
         ui.removeCallbacks(commit)
         ui.removeCallbacks(autoHide)
         ui.removeCallbacks(clearSkipped)
@@ -719,13 +720,31 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        if (!released && ::player.isInitialized) {
+            ui.removeCallbacks(tick)
+            ui.removeCallbacks(report10s)
+            ui.post(tick)
+            ui.postDelayed(report10s, 10_000)
+        }
+    }
+
     override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
         st.inPip = isInPictureInPictureMode
         if (isInPictureInPictureMode) {
             st.mode = Mode.Hidden
             st.sheet = null
+            if (::view.isInitialized) {
+                view.subtitleView?.animate()?.cancel()
+                view.subtitleView?.translationY = 0f
+            }
         } else {
+            if (!lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)) {
+                finish()
+                return
+            }
             hideSystemBars()
         }
     }
@@ -741,6 +760,10 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         if (isFinishing) {
             release()
         } else if (!released && ::player.isInitialized) {
+            ui.removeCallbacks(tick)
+            ui.removeCallbacks(report10s)
+            ui.removeCallbacks(autoHide)
+            ui.removeCallbacks(commit)
             if (player.playWhenReady) {
                 player.pause()
             }

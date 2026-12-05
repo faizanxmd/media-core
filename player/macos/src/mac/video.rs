@@ -29,8 +29,9 @@ const MAX_DECODED: usize = 20;
 /// an open or a seek skips this wait (see `VtDecoder::lead`), so the depth never delays a start.
 const REORDER_DEPTH: usize = 6;
 /// If no new packet has been queued for this long and nothing is in flight (single-frame
-/// scrub or a short pause), flush whatever is in the reorder buffer immediately.
-const REORDER_IDLE: Duration = Duration::from_millis(25);
+/// scrub or a short pause), flush whatever is in the reorder buffer. Well above normal
+/// 24 fps frame intervals (41.7 ms) and Wi-Fi jitter so future P-frames never flush early.
+const REORDER_IDLE: Duration = Duration::from_millis(300);
 /// Pictures inside VideoToolbox. Above the deepest reordering HEVC allows (16), so the
 /// decoder never waits for input this holds back.
 const MAX_IN_FLIGHT: usize = 24;
@@ -47,6 +48,8 @@ struct Picture {
 struct Queue {
     ready: VecDeque<Picture>,
     in_flight: usize,
+    total_in_flight: usize,
+    delivered: u64,
     gen: usize,
     errors: u32,
 }
@@ -77,6 +80,8 @@ extern "C" fn on_output(
     // after which no callback comes.
     let shared = unsafe { &*(refcon as *const Shared) };
     let mut q = shared.lock();
+    q.total_in_flight = q.total_in_flight.saturating_sub(1);
+    q.delivered = q.delivered.wrapping_add(1);
     let stale = frame_refcon as usize != q.gen;
     if !stale {
         // Only this generation's pictures count: a flush resets the count without waiting
@@ -235,10 +240,10 @@ pub struct VtDecoder {
     /// True from an open or a flush until the first picture is sent to VideoToolbox.
     fresh: bool,
     /// The PTS of the keyframe that started this run, until it is shown. It goes out at once
-    /// instead of waiting for `REORDER_DEPTH` pictures behind it: in a closed GOP nothing
-    /// after it is shown earlier, and an open GOP's leading pictures fall before the seek
-    /// target, so the engine drops them anyway.
+    /// instead of waiting for `REORDER_DEPTH` pictures behind it.
     lead: Option<i64>,
+    /// Highest PTS emitted since open/flush, used to drop open-GOP leading frames behind `lead`.
+    last_emitted_pts: Option<i64>,
 }
 
 impl VtDecoder {
@@ -275,6 +280,7 @@ impl VtDecoder {
             buf: Vec::with_capacity(cfg.max_input.min(8 << 20)),
             fresh: true,
             lead: None,
+            last_emitted_pts: None,
         })
     }
 
@@ -355,10 +361,11 @@ impl VtDecoder {
             return Err(Error::platform(format!("CoreMedia: no sample ({st})")));
         }
         let sample = Owned(sample as CFTypeRef);
-        let gen = {
+        let (gen, delivered_before) = {
             let mut q = self.shared.lock();
             q.in_flight += 1;
-            q.gen
+            q.total_in_flight += 1;
+            (q.gen, q.delivered)
         };
         let mut info = 0u32;
         // SAFETY: a live session and sample; the callback may run before this returns.
@@ -372,9 +379,12 @@ impl VtDecoder {
             )
         };
         if st != 0 {
-            // Refused outright: no callback will come for it.
+            // Refused outright: only undo our counts if `on_output` did not already run synchronously.
             let mut q = self.shared.lock();
-            q.in_flight = q.in_flight.saturating_sub(1);
+            if q.delivered == delivered_before {
+                q.in_flight = q.in_flight.saturating_sub(1);
+                q.total_in_flight = q.total_in_flight.saturating_sub(1);
+            }
         }
         Ok(st)
     }
@@ -401,48 +411,56 @@ impl VideoDecoder for VtDecoder {
                     q.errors, self.label
                 )));
             }
-            if q.ready.len() + self.shown.len() >= MAX_DECODED || q.in_flight >= MAX_IN_FLIGHT {
+            if q.ready.len() + self.shown.len() >= MAX_DECODED || q.total_in_flight >= MAX_IN_FLIGHT
+            {
                 return Ok(false);
             }
         }
         let mut buf = std::mem::take(&mut self.buf);
-        let sets = annexb::to_length_prefixed(self.family, data, &mut buf);
+        let delta_sets = annexb::to_length_prefixed(self.family, data, &mut buf);
         self.buf = buf;
-        if let Some(sets) = sets {
-            if self.params.as_ref() != Some(&sets) {
-                self.reopen(sets)?;
+        if let Some(delta) = delta_sets {
+            if let Some(merged) =
+                annexb::merge_param_sets(self.family, self.params.as_deref(), &delta)
+            {
+                if self.params.as_ref() != Some(&merged) {
+                    self.reopen(merged)?;
+                }
             }
         }
         if self.buf.is_empty() || self.session.is_none() {
             // Nothing to decode, or nothing to decode it with yet (no parameter sets seen).
             return Ok(true);
         }
-        match self.decode(pts)? {
-            0 => {
-                self.last_queue = Instant::now();
-                if std::mem::take(&mut self.fresh) && key {
-                    self.lead = Some(pts.0);
-                }
-                Ok(true)
-            }
+        let st = match self.decode(pts)? {
+            0 => 0,
             st if st == kVTInvalidSessionErr || st == kVTVideoDecoderMalfunctionErr => {
                 // The session died (the Mac slept, or the GPU changed): a new one, once.
                 if let Some(p) = self.params.clone() {
                     self.reopen(p)?;
                 }
                 match self.decode(pts)? {
-                    0 => Ok(true),
-                    st => Err(Error::platform(format!(
-                        "VideoToolbox: decode failed ({st})"
-                    ))),
+                    0 => 0,
+                    st => {
+                        return Err(Error::platform(format!(
+                            "VideoToolbox: decode failed ({st})"
+                        )))
+                    }
                 }
             }
             st => {
                 self.shared.lock().errors += 1;
                 coreplayer_log(&format!("VideoToolbox: picture refused ({st})"));
-                Ok(true)
+                st
+            }
+        };
+        if st == 0 {
+            self.last_queue = Instant::now();
+            if std::mem::take(&mut self.fresh) && key {
+                self.lead = Some(pts.0);
             }
         }
+        Ok(true)
     }
 
     fn queue_end(&mut self) -> Result<bool> {
@@ -477,7 +495,14 @@ impl VideoDecoder for VtDecoder {
                 .map(|(g, _)| g)
                 .unwrap_or_else(|p| p.into_inner().0);
         }
-        if can_pop(&q, self.ended, self.last_queue) {
+        while can_pop(&q, self.ended, self.last_queue) {
+            if let Some(prev) = self.last_emitted_pts {
+                if q.ready.front().is_some_and(|p| p.pts < prev) {
+                    // Drop open-GOP leading picture whose PTS precedes an already-emitted frame.
+                    q.ready.pop_front();
+                    continue;
+                }
+            }
             let front = q.ready.front().expect("checked non-empty");
             let p = front.buffer.ptr() as CVImageBufferRef;
             // SAFETY: a pixel buffer we hold a reference to.
@@ -498,6 +523,7 @@ impl VideoDecoder for VtDecoder {
             let pts = Us(pic.pts);
             drop(q);
             self.lead = None;
+            self.last_emitted_pts = Some(pic.pts);
             let index = self.shown.put(pic);
             return Ok(Some(VideoOut::Frame { index, pts }));
         }
@@ -528,6 +554,7 @@ impl VideoDecoder for VtDecoder {
         }
         self.fresh = true;
         self.lead = None;
+        self.last_emitted_pts = None;
         self.shown.clear();
         self.ended = false;
         self.end_sent = false;

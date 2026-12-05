@@ -82,6 +82,7 @@ struct Item: Codable, Hashable, Identifiable {
     var size: Int64?
     var info: MediaInfo?
     var subs: [SubFile]?
+    var thumbs: Int?
     var intro: Span?
     var credits: Span?
     var count: Int?

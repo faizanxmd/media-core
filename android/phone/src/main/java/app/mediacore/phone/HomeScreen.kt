@@ -49,7 +49,9 @@ import app.mediacore.core.Api
 import app.mediacore.core.Item
 import app.mediacore.core.Offline
 import coil3.compose.AsyncImage
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 private val LibraryFilters = listOf("All", "Films", "Shows")
 private val GridSide = 12.dp
@@ -64,8 +66,12 @@ fun HomeScreen(nav: Nav) {
     var searching by remember { mutableStateOf(false) }
     var refreshing by remember { mutableStateOf(false) }
     val cache = remember { java.io.File(ctx.cacheDir, "home.json") }
-    remember { nav.restoreHome(cache) }
+    var offline by remember { mutableStateOf<List<Item>>(emptyList()) }
+    LaunchedEffect(Unit) {
+        if (nav.home == null) withContext(Dispatchers.IO) { nav.restoreHome(cache) }
+    }
     LaunchedEffect(nav.refresh) {
+        offline = withContext(Dispatchers.IO) { Offline.items().filter { Offline.state(it.id)?.done == true } }
         try {
             nav.loadHome(cache)
             error = null
@@ -73,7 +79,6 @@ fun HomeScreen(nav: Nav) {
             if (nav.home == null) error = e.message ?: Api.unreachable
         }
     }
-    val offline = remember(nav.refresh) { Offline.items().filter { Offline.state(it.id)?.done == true } }
     val home = nav.home
     if (home == null && offline.isEmpty()) {
         if (error != null) ErrorView(error!!, onRetry = { error = null; nav.refresh++ }) else Loading()

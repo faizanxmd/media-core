@@ -36,6 +36,7 @@ struct Inner {
 pub struct Profiles {
     state: Option<PathBuf>,
     default_watch: Arc<Watch>,
+    readonly: bool,
     inner: Mutex<Inner>,
 }
 
@@ -48,42 +49,61 @@ impl Profiles {
         }];
         let mut watches = BTreeMap::new();
         watches.insert(DEFAULT_ID.into(), default_watch.clone());
+        let mut readonly = false;
 
         if let Some(dir) = state {
             let path = dir.join("profiles.json");
-            if let Ok(text) = std::fs::read_to_string(&path) {
-                if let Ok(Value::Arr(items)) = json::parse(&text) {
-                    list.clear();
-                    for it in items {
-                        let id = it.s("id").trim().to_string();
-                        let name = it.s("name").trim().to_string();
-                        if id.is_empty() || name.is_empty() || !valid_id(&id) {
-                            continue;
+            match std::fs::read_to_string(&path) {
+                Ok(text) => match json::parse(&text) {
+                    Ok(Value::Arr(items)) => {
+                        list.clear();
+                        for it in items {
+                            let id = it.s("id").trim().to_string();
+                            let name = it.s("name").trim().to_string();
+                            if id.is_empty() || name.is_empty() || !valid_id(&id) {
+                                continue;
+                            }
+                            if list.iter().any(|p| p.id == id) {
+                                continue;
+                            }
+                            let is_def = id == DEFAULT_ID;
+                            if !is_def {
+                                let w =
+                                    Arc::new(Watch::load(&dir.join(format!("watch-{id}.json"))));
+                                watches.insert(id.clone(), w);
+                            }
+                            list.push(Profile {
+                                id,
+                                name,
+                                default: is_def,
+                            });
                         }
-                        if list.iter().any(|p| p.id == id) {
-                            continue;
+                        if !list.iter().any(|p| p.id == DEFAULT_ID) {
+                            list.insert(
+                                0,
+                                Profile {
+                                    id: DEFAULT_ID.into(),
+                                    name: "Default".into(),
+                                    default: true,
+                                },
+                            );
                         }
-                        let is_def = id == DEFAULT_ID;
-                        if !is_def {
-                            let w = Arc::new(Watch::load(&dir.join(format!("watch-{id}.json"))));
-                            watches.insert(id.clone(), w);
-                        }
-                        list.push(Profile {
-                            id,
-                            name,
-                            default: is_def,
-                        });
                     }
-                    if !list.iter().any(|p| p.id == DEFAULT_ID) {
-                        list.insert(
-                            0,
-                            Profile {
-                                id: DEFAULT_ID.into(),
-                                name: "Default".into(),
-                                default: true,
-                            },
+                    _ => {
+                        eprintln!(
+                            "core-engine: {} is damaged; profile changes will not be saved",
+                            path.display()
                         );
+                        readonly = true;
                     }
+                },
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    eprintln!(
+                        "core-engine: reading {}: {e}; profile changes will not be saved",
+                        path.display()
+                    );
+                    readonly = true;
                 }
             }
         }
@@ -91,6 +111,7 @@ impl Profiles {
         Profiles {
             state: state.map(Path::to_path_buf),
             default_watch,
+            readonly,
             inner: Mutex::new(Inner { list, watches }),
         }
     }
@@ -122,6 +143,9 @@ impl Profiles {
     }
 
     pub fn create(&self, name: &str) -> Result<Profile, String> {
+        if self.readonly {
+            return Err("profiles.json is damaged; refusing to overwrite".into());
+        }
         let name = clean_name(name)?;
         let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         if g.list.len() >= 12 {
@@ -135,7 +159,11 @@ impl Profiles {
             n += 1;
         }
         let w = match &self.state {
-            Some(dir) => Arc::new(Watch::load(&dir.join(format!("watch-{id}.json")))),
+            Some(dir) => {
+                let p = dir.join(format!("watch-{id}.json"));
+                let _ = std::fs::remove_file(&p);
+                Arc::new(Watch::load(&p))
+            }
             None => Arc::new(Watch::memory()),
         };
         let profile = Profile {
@@ -150,6 +178,9 @@ impl Profiles {
     }
 
     pub fn rename(&self, id: &str, name: &str) -> Result<Profile, String> {
+        if self.readonly {
+            return Err("profiles.json is damaged; refusing to overwrite".into());
+        }
         let name = clean_name(name)?;
         let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let Some(p) = g.list.iter_mut().find(|p| p.id == id) else {
@@ -162,6 +193,9 @@ impl Profiles {
     }
 
     pub fn delete(&self, id: &str) -> Result<(), String> {
+        if self.readonly {
+            return Err("profiles.json is damaged; refusing to overwrite".into());
+        }
         if id == DEFAULT_ID {
             return Err("cannot delete the default profile".into());
         }
@@ -171,7 +205,9 @@ impl Profiles {
         if g.list.len() == before {
             return Err("profile not found".into());
         }
-        g.watches.remove(id);
+        if let Some(w) = g.watches.remove(id) {
+            w.invalidate();
+        }
         if let Some(dir) = &self.state {
             let _ = std::fs::remove_file(dir.join(format!("watch-{id}.json")));
         }
@@ -180,17 +216,33 @@ impl Profiles {
     }
 
     pub fn flush_if_due(&self) {
-        let watches: Vec<Arc<Watch>> = self
-            .inner
+        for w in self.all_watches() {
+            w.flush_if_due();
+        }
+    }
+
+    pub fn flush_all(&self) {
+        for w in self.all_watches() {
+            w.flush();
+        }
+    }
+
+    /// Most recently updated watch state for `id` across all profiles (for admin Now Playing).
+    pub fn latest_watch(&self, id: &str) -> Option<crate::watch::WState> {
+        self.all_watches()
+            .into_iter()
+            .filter_map(|w| w.get(id))
+            .max_by(|a, b| a.at.total_cmp(&b.at))
+    }
+
+    fn all_watches(&self) -> Vec<Arc<Watch>> {
+        self.inner
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .watches
             .values()
             .cloned()
-            .collect();
-        for w in watches {
-            w.flush_if_due();
-        }
+            .collect()
     }
 
     fn save_locked(&self, g: &Inner) {

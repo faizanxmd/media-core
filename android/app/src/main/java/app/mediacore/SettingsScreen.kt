@@ -91,17 +91,12 @@ fun SettingsScreen(nav: Nav) {
         }.getOrDefault(emptyList())
         profiles = list
     }
+    val cacheDir = LocalContext.current.cacheDir
     val profileSetting = remember(profiles) {
         if (profiles.size < 2) null
         else {
-            val curName = profiles.firstOrNull { it.first == Api.profileId }?.second ?: profiles.first().second
-            Setting("profile_ui", "Profile", profiles.map { it.second }, curName) { picked ->
-                val id = profiles.firstOrNull { it.second == picked }?.first ?: "default"
-                Api.setProfile(id)
-                nav.home = null
-                nav.homeJson = null
-                nav.refresh++
-            }
+            val curIdx = profiles.indexOfFirst { it.first == Api.profileId }.coerceAtLeast(0)
+            Setting("profile_ui", "Profile", profiles.map { it.second }, profiles[curIdx].second) { _ -> }
         }
     }
     val requesters = remember { (all.map { it.key } + "profile_ui").associateWith { FocusRequester() } }
@@ -116,7 +111,24 @@ fun SettingsScreen(nav: Nav) {
         Column(Modifier.offset((EDGE - 24).px, 210.px).width(940.px)) {
             if (profileSetting != null) {
                 Section("Who's watching", top = 0)
-                SettingRow(profileSetting, prefs, requesters.getValue("profile_ui"), up = null)
+                val initialIndex = profiles.indexOfFirst { it.first == Api.profileId }.coerceAtLeast(0)
+                SettingRow(
+                    profileSetting,
+                    prefs,
+                    requesters.getValue("profile_ui"),
+                    up = null,
+                    initialIndexOverride = initialIndex,
+                    persist = false,
+                    onIndexChange = { idx ->
+                        val id = profiles.getOrNull(idx)?.first ?: "default"
+                        Api.setProfile(id)
+                        nav.home = null
+                        nav.homeJson = null
+                        nav.details.clear()
+                        java.io.File(cacheDir, "home.json").delete()
+                        nav.refresh++
+                    },
+                )
             }
             Section("Look", top = if (profileSetting != null) 32 else 0)
             Look.forEach { s -> SettingRow(s, prefs, requesters.getValue(s.key), up = null) }
@@ -136,9 +148,19 @@ private fun Section(text: String, top: Int) {
 
 /** A row: its name on the left, its value on the right; focused, it turns white with ‹ value › to change. */
 @Composable
-private fun SettingRow(s: Setting, prefs: android.content.SharedPreferences, fr: FocusRequester, @Suppress("UNUSED_PARAMETER") up: FocusRequester?) {
+private fun SettingRow(
+    s: Setting,
+    prefs: android.content.SharedPreferences,
+    fr: FocusRequester,
+    @Suppress("UNUSED_PARAMETER") up: FocusRequester?,
+    initialIndexOverride: Int? = null,
+    persist: Boolean = true,
+    onIndexChange: ((Int) -> Unit)? = null,
+) {
     var focused by remember { mutableStateOf(false) }
-    var index by remember { mutableIntStateOf(s.values.indexOf(prefs.getString(s.key, s.default)).coerceAtLeast(0)) }
+    var index by remember(s.key, initialIndexOverride) {
+        mutableIntStateOf(initialIndexOverride ?: s.values.indexOf(prefs.getString(s.key, s.default)).coerceAtLeast(0))
+    }
     var dir by remember { mutableIntStateOf(1) }
     val fill = focusFill(focused, Pal.Ink.copy(alpha = 0f), Pal.Ink)
     val ink = focusFill(focused, Pal.Ink, Pal.OnInk)
@@ -147,8 +169,8 @@ private fun SettingRow(s: Setting, prefs: android.content.SharedPreferences, fr:
         if (n != index) {
             dir = d
             index = n
-            prefs.edit().putString(s.key, s.values[n]).apply()
-            s.onChange(s.values[n])
+            if (persist) prefs.edit().putString(s.key, s.values[n]).apply()
+            if (onIndexChange != null) onIndexChange(n) else s.onChange(s.values[n])
         }
     }
     Row(

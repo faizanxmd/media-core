@@ -60,27 +60,33 @@ impl Family {
     }
 }
 
-/// The parameter sets, in the order the format description takes them: SPS, PPS for H.264;
-/// VPS, SPS, PPS for HEVC (the first of each kind). None unless every kind is there.
+/// The parameter sets, in the order the format description takes them: all distinct
+/// SPS, PPS for H.264; all distinct VPS, SPS, PPS for HEVC. None unless every kind is there.
 pub fn param_sets(f: Family, annexb: &[u8]) -> Option<Vec<Vec<u8>>> {
-    let mut sets: Vec<Option<Vec<u8>>> = vec![None; f.slots()];
+    let mut buckets: Vec<Vec<Vec<u8>>> = vec![Vec::new(); f.slots()];
     for (s, e) in split_annexb(annexb) {
         if s >= e {
             continue;
         }
         if let Some(i) = f.param_slot(f.nal_type(annexb[s])) {
-            sets[i].get_or_insert_with(|| annexb[s..e].to_vec());
+            let nal = &annexb[s..e];
+            if !buckets[i].iter().any(|b| b.as_slice() == nal) {
+                buckets[i].push(nal.to_vec());
+            }
         }
     }
-    sets.into_iter().collect()
+    if buckets.iter().any(Vec::is_empty) {
+        return None;
+    }
+    Some(buckets.into_iter().flatten().collect())
 }
 
 /// Converts one Annex B access unit into `out` (cleared first): every NAL unit but parameter
-/// sets and the dropped kinds, each after its 4-byte big-endian length. Returns the parameter
-/// sets the picture repeated, when it carried a whole set.
+/// sets and the dropped kinds, each after its 4-byte big-endian length. Returns any parameter
+/// sets carried by the access unit (even a partial update such as an in-band PPS).
 pub fn to_length_prefixed(f: Family, annexb: &[u8], out: &mut Vec<u8>) -> Option<Vec<Vec<u8>>> {
     out.clear();
-    let mut sets: Vec<Option<Vec<u8>>> = vec![None; f.slots()];
+    let mut buckets: Vec<Vec<Vec<u8>>> = vec![Vec::new(); f.slots()];
     let mut any_set = false;
     for (s, e) in split_annexb(annexb) {
         if s >= e {
@@ -88,7 +94,10 @@ pub fn to_length_prefixed(f: Family, annexb: &[u8], out: &mut Vec<u8>) -> Option
         }
         let ty = f.nal_type(annexb[s]);
         if let Some(i) = f.param_slot(ty) {
-            sets[i].get_or_insert_with(|| annexb[s..e].to_vec());
+            let nal = &annexb[s..e];
+            if !buckets[i].iter().any(|b| b.as_slice() == nal) {
+                buckets[i].push(nal.to_vec());
+            }
             any_set = true;
             continue;
         }
@@ -100,10 +109,46 @@ pub fn to_length_prefixed(f: Family, annexb: &[u8], out: &mut Vec<u8>) -> Option
         out.extend_from_slice(&annexb[s..e]);
     }
     if any_set {
-        sets.into_iter().collect()
+        Some(buckets.into_iter().flatten().collect())
     } else {
         None
     }
+}
+
+/// Merges in-band parameter sets `delta` into `current` (replacing only the NAL kinds present
+/// in `delta`), returning a complete parameter set list if every required kind is present.
+pub fn merge_param_sets(
+    f: Family,
+    current: Option<&[Vec<u8>]>,
+    delta: &[Vec<u8>],
+) -> Option<Vec<Vec<u8>>> {
+    let mut buckets: Vec<Vec<Vec<u8>>> = vec![Vec::new(); f.slots()];
+    let mut delta_slots = vec![false; f.slots()];
+    for nal in delta {
+        if let Some(&first) = nal.first() {
+            if let Some(i) = f.param_slot(f.nal_type(first)) {
+                delta_slots[i] = true;
+                if !buckets[i].iter().any(|b| b == nal) {
+                    buckets[i].push(nal.clone());
+                }
+            }
+        }
+    }
+    if let Some(cur) = current {
+        for nal in cur {
+            if let Some(&first) = nal.first() {
+                if let Some(i) = f.param_slot(f.nal_type(first)) {
+                    if !delta_slots[i] && !buckets[i].iter().any(|b| b == nal) {
+                        buckets[i].push(nal.clone());
+                    }
+                }
+            }
+        }
+    }
+    if buckets.iter().any(Vec::is_empty) {
+        return None;
+    }
+    Some(buckets.into_iter().flatten().collect())
 }
 
 #[cfg(test)]

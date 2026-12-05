@@ -82,10 +82,10 @@ private const val StripStepMs = 30_000L
  */
 @Composable
 fun PlayerOverlay(st: PlayerState, a: PlayerActions, onChrome: (Boolean) -> Unit) {
-    if (st.inPip) return
     val chrome = st.mode != Mode.Hidden
-    val full = st.mode == Mode.Full && st.sheet == null
+    val full = st.mode == Mode.Full && st.sheet == null && !st.inPip
     LaunchedEffect(full) { onChrome(full) }
+    if (st.inPip) return
 
     Box(Modifier.fillMaxSize().playerGestures(st, a)) {
         AnimatedVisibility(!st.firstFrame && st.error == null, enter = fadeIn(tween(0)), exit = fadeOut(tween(Motion.FadeOutMs))) {
@@ -113,6 +113,9 @@ fun PlayerOverlay(st: PlayerState, a: PlayerActions, onChrome: (Boolean) -> Unit
             }
         }
 
+        if (st.sheet != null) {
+            Box(Modifier.fillMaxSize().clickable(remember { MutableInteractionSource() }, null) { a.closeSheet() })
+        }
         when (st.sheet) {
             Sheet.Audio -> Panel("Audio", st.audio, a)
             Sheet.Subtitles -> Panel("Subtitles", st.text, a)
@@ -380,13 +383,14 @@ private fun Timeline(st: PlayerState, a: PlayerActions) {
 @Composable
 private fun BoxScope.ScrubView(st: PlayerState) {
     val store = st.thumbs
-    val step by remember { derivedStateOf { (st.scrub ?: st.pos) / 10_000 } }
+    val stepMs = store?.stepMs?.coerceAtLeast(1000L) ?: 10_000L
+    val step by remember(stepMs) { derivedStateOf { (st.scrub ?: st.pos) / stepMs } }
     val frac = if (st.dur > 0) ((st.scrub ?: st.pos).toFloat() / st.dur.toFloat()).coerceIn(0f, 1f) else 0f
     androidx.compose.foundation.layout.BoxWithConstraints(
-        Modifier.align(Alignment.BottomStart).safeDrawingPadding().padding(horizontal = 24.dp, vertical = 72.dp).fillMaxWidth(),
+        Modifier.align(Alignment.BottomStart).safeDrawingPadding().padding(start = 24.dp, end = 24.dp, bottom = 96.dp).fillMaxWidth(),
     ) {
         val boxW = 192.dp
-        val x = ((maxWidth - boxW) * frac).coerceIn(0.dp, (maxWidth - boxW).coerceAtLeast(0.dp))
+        val x = (maxWidth * frac - boxW / 2).coerceIn(0.dp, (maxWidth - boxW).coerceAtLeast(0.dp))
         Column(
             Modifier.padding(start = x).width(boxW),
             horizontalAlignment = Alignment.CenterHorizontally,
@@ -396,7 +400,7 @@ private fun BoxScope.ScrubView(st: PlayerState) {
                     Modifier.fillMaxWidth().aspectRatio(16f / 9f)
                         .clip(CardShape).background(Raised).border(1.5.dp, Ink, CardShape),
                 ) {
-                    ThumbPicture(store, step * 10_000)
+                    ThumbPicture(store, step * stepMs)
                 }
             }
             ScrubTime(st)

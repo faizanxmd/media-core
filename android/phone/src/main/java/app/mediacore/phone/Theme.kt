@@ -64,6 +64,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
@@ -368,7 +373,48 @@ fun Sheet(onDismiss: () -> Unit, title: String? = null, content: @Composable Col
     val shown = remember { MutableTransitionState(false).apply { targetState = true } }
     val scope = rememberCoroutineScope()
     val dragY = remember { Animatable(0f) }
-    val dismissPx = with(LocalDensity.current) { 88.dp.toPx() }
+    var rawY by remember { mutableStateOf(0f) }
+    val density = LocalDensity.current
+    val dismissPx = with(density) { 88.dp.toPx() }
+    val flingPx = with(density) { 500.dp.toPx() }
+    fun settle(velocityY: Float) {
+        if (rawY > dismissPx || (rawY > dismissPx * 0.25f && velocityY > flingPx)) {
+            onDismiss()
+        } else {
+            rawY = 0f
+            scope.launch { dragY.animateTo(0f, spring(Motion.Damping, Motion.Stiffness)) }
+        }
+    }
+    val nested = remember(dismissPx, flingPx) {
+        object : NestedScrollConnection {
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                if (available.y < 0f && rawY > 0f) {
+                    val prev = rawY
+                    rawY = (rawY + available.y).coerceAtLeast(0f)
+                    val target = rawY
+                    scope.launch { dragY.snapTo(target) }
+                    return Offset(0f, rawY - prev)
+                }
+                return Offset.Zero
+            }
+            override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
+                if (available.y > 0f) {
+                    rawY = (rawY + available.y).coerceAtLeast(0f)
+                    val target = rawY
+                    scope.launch { dragY.snapTo(target) }
+                    return Offset(0f, available.y)
+                }
+                return Offset.Zero
+            }
+            override suspend fun onPreFling(available: Velocity): Velocity {
+                if (rawY > 0f) {
+                    settle(available.y)
+                    return available
+                }
+                return Velocity.Zero
+            }
+        }
+    }
     Box(Modifier.fillMaxSize()) {
         AnimatedVisibility(shown, enter = fadeIn(tween(Motion.FadeInMs))) {
             Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.6f)).clickable(remember { MutableInteractionSource() }, null, onClick = onDismiss))
@@ -381,18 +427,15 @@ fun Sheet(onDismiss: () -> Unit, title: String? = null, content: @Composable Col
                 Modifier.fillMaxWidth()
                     .graphicsLayer { translationY = dragY.value.coerceAtLeast(0f) }
                     .clip(RoundedCornerShape(topStart = 26.dp, topEnd = 26.dp)).background(Raised)
+                    .nestedScroll(nested)
                     .draggable(
                         orientation = Orientation.Vertical,
                         state = rememberDraggableState { delta ->
-                            scope.launch { dragY.snapTo((dragY.value + delta).coerceAtLeast(0f)) }
+                            rawY = (rawY + delta).coerceAtLeast(0f)
+                            val target = rawY
+                            scope.launch { dragY.snapTo(target) }
                         },
-                        onDragStopped = { velocity ->
-                            if (dragY.value > dismissPx || velocity > 900f) {
-                                onDismiss()
-                            } else {
-                                scope.launch { dragY.animateTo(0f, spring(Motion.Damping, Motion.Stiffness)) }
-                            }
-                        },
+                        onDragStopped = { velocity -> settle(velocity) },
                     )
                     .clickable(remember { MutableInteractionSource() }, null) {}
                     .navigationBarsPadding().imePadding().padding(start = 20.dp, end = 20.dp, bottom = 20.dp),

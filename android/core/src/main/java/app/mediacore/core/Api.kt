@@ -46,12 +46,20 @@ object Api {
             val req = chain.request()
             val tok = token
             val o = origin(req.url)
-            if (tok.isEmpty() || !isServer(o) || proven(o, tok) != Proof.OK) chain.proceed(req)
+            if (!isServer(o)) chain.proceed(req)
             else {
-                val b = req.newBuilder().header("Authorization", "Bearer $tok")
+                val b = req.newBuilder()
+                var changed = false
+                if (tok.isNotEmpty() && proven(o, tok) == Proof.OK) {
+                    b.header("Authorization", "Bearer $tok")
+                    changed = true
+                }
                 val p = profileId
-                if (p.isNotEmpty() && p != "default") b.header("X-Media-Core-Profile", p)
-                chain.proceed(b.build())
+                if (p.isNotEmpty() && p != "default") {
+                    b.header("X-Media-Core-Profile", p)
+                    changed = true
+                }
+                chain.proceed(if (changed) b.build() else req)
             }
         }
         .build()

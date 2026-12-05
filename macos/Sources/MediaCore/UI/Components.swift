@@ -25,6 +25,7 @@ struct RemoteImage: View {
             guard let url, let api = app.api else { image = nil; return }
             if let c = ImageStore.shared.cached(url) { image = c; return }
             let img = await ImageStore.shared.load(url, api: api)
+            guard !Task.isCancelled else { return }
             withAnimation(.easeOut(duration: 0.25)) { image = img }
         }
     }

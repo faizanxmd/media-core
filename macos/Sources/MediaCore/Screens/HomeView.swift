@@ -105,14 +105,21 @@ struct Hero: View {
                     Text(o).lineLimit(3).foregroundStyle(Theme.secondary).frame(maxWidth: 560, alignment: .leading)
                 }
                 HStack(spacing: 12) {
-                    Button { PlayAction(open: openWindow)(item.id) } label: {
-                        Label(item.inProgress ? "Resume" : "Play", systemImage: "play.fill").frame(minWidth: 96)
+                    if item.isPlayable {
+                        Button { PlayAction(open: openWindow)(item.id) } label: {
+                            Label(item.inProgress ? "Resume" : "Play", systemImage: "play.fill").frame(minWidth: 96)
+                        }
+                        .buttonStyle(.primaryPill)
+                        NavigationLink(value: Route.item(item.isEpisode ? (item.show_id ?? item.id) : item.id)) {
+                            Label("Details", systemImage: "info.circle")
+                        }
+                        .buttonStyle(.graphitePill)
+                    } else {
+                        NavigationLink(value: Route.item(item.id)) {
+                            Label("Open", systemImage: "play.fill").frame(minWidth: 96)
+                        }
+                        .buttonStyle(.primaryPill)
                     }
-                    .buttonStyle(.primaryPill)
-                    NavigationLink(value: Route.item(item.isEpisode ? (item.show_id ?? item.id) : item.id)) {
-                        Label("Details", systemImage: "info.circle")
-                    }
-                    .buttonStyle(.graphitePill)
                 }
                 .padding(.top, 4)
             }

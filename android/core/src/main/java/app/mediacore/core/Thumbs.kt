@@ -129,11 +129,13 @@ class ThumbStore(ctx: Context, private val scope: CoroutineScope) {
     private fun file() = File(dir, "$id-$count.bin")
 
     private suspend fun fetch(f: File) {
+        val base = Api.base
+        if (base.isEmpty()) return
         val part = File(f.path + ".part")
-        val call = Api.http.newCall(Request.Builder().url("${Api.base}/api/v1/thumbs/$id").build())
         val ok = withContext(Dispatchers.IO) {
-            coroutineContext[Job]?.invokeOnCompletion { if (it != null) call.cancel() }
             runCatching {
+                val call = Api.http.newCall(Request.Builder().url("$base/api/v1/thumbs/$id").build())
+                coroutineContext[Job]?.invokeOnCompletion { if (it != null) call.cancel() }
                 call.execute().use { r ->
                     if (!r.isSuccessful) error("HTTP ${r.code}")
                     part.outputStream().use { out -> r.body!!.byteStream().copyTo(out) }
@@ -176,7 +178,8 @@ class ThumbStore(ctx: Context, private val scope: CoroutineScope) {
         thumbCount = 0
         wanted.clear()
         cache.evictAll()
-        scope.launch(reader) { runCatching { raf?.close() }; raf = null }
+        // Close non-cancellably on reader so an immediate `scope.cancel()` in Activity.release() never leaks the FD.
+        CoroutineScope(reader).launch { runCatching { raf?.close() }; raf = null }
     }
 
     fun release() {

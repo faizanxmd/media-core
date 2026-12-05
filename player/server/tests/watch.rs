@@ -17,9 +17,10 @@ fn state(w: &Watch, id: &str) -> Option<(i64, bool, i64)> {
 #[test]
 fn an_item_is_not_started_part_way_or_finished_never_two() {
     let w = Watch::memory();
-    // Opened and closed at once: still not started.
-    w.progress("a", 5_000, 100 * MIN, false, 0.0);
-    assert_eq!(state(&w, "a"), Some((0, false, 0)));
+    // Opened and closed at once: still not started, and does not pollute watch.json.
+    let s0 = w.progress("a", 5_000, 100 * MIN, false, 0.0);
+    assert_eq!((s0.pos, s0.watched, s0.plays), (0, false, 0));
+    assert_eq!(state(&w, "a"), None);
     // Part-way.
     let s = w.progress("a", 30 * MIN, 100 * MIN, false, 0.0);
     assert_eq!((s.pos, s.watched, s.dur), (30 * MIN, false, 100 * MIN));
@@ -38,8 +39,9 @@ fn an_item_is_not_started_part_way_or_finished_never_two() {
     w.progress("a", 1, 0, true, 0.0);
     assert_eq!(state(&w, "a"), Some((0, true, 2)));
     // A bad report can't store a negative position.
-    w.progress("b", -5, 0, false, 0.0);
-    assert_eq!(state(&w, "b").unwrap().0, 0);
+    let sb = w.progress("b", -5, 0, false, 0.0);
+    assert_eq!(sb.pos, 0);
+    assert_eq!(state(&w, "b"), None);
 
     // By hand.
     w.set_watched(&["c", "d"], true);
@@ -47,8 +49,9 @@ fn an_item_is_not_started_part_way_or_finished_never_two() {
     w.set_watched(&["c"], false);
     assert_eq!(state(&w, "c"), Some((0, false, 1)));
     for id in ["a", "b", "c", "d"] {
-        let s = w.get(id).unwrap();
-        assert!(!(s.watched && s.pos > 0), "{id}: {s:?}");
+        if let Some(s) = w.get(id) {
+            assert!(!(s.watched && s.pos > 0), "{id}: {s:?}");
+        }
     }
 }
 

@@ -4,6 +4,14 @@ What changed for people using Media Core, newest first. Follows [Keep a Changelo
 
 ## [Unreleased]
 
+## [2.0.2] - 2026-12-05
+
+### Fixed
+
+- **Server (`core-engine`):** flush all profiles on shutdown, prevent deleted-profile watch file resurrection and damaged `profiles.json` overwrite, fix `ffmpeg` thumbnail generation on short/tail clips (`eof_action=pass`, `yuvj420p`, proper JPEG marker splitting, atomic writes, delete/mtime invalidation), prevent `i64` duration overflow and `<20 s` `watch.json` pollution, and wire profile watch state into admin library/playing endpoints.
+- **macOS (`macos/`, `player/macos`):** fix VideoToolbox B-frame reorder idle flush (`300 ms`), multi-SPS/PPS & in-band PPS updates, open-GOP monotonic PTS, `in_flight` accounting, CoreAudio start error propagation, `APIClient.profileID` lock safety, profile-switch cache invalidation, pairing auto-renewal, TV-show hero action, hidden HUD hit-testing, timeline drag vs window move, `playNext` thumbnails, `floatingTopBar` safe-area alignment, search `&`/`+` encoding, subtitle cue stacking & PGS bounds, and Swift 6.0 compatibility.
+- **Android (`android/core`, `android/phone`, `android/app`):** fix offline scrubbing crash when `Api.base` is empty, `ThumbStore` `RandomAccessFile` leak, Phone PiP/background 4 Hz loop & subtitle offset, swipe-down `NestedScrollConnection` on scrollable sheets, `ScrubView` centering & clearance, click-through scrims on player track sheets & `DetailsPage`, `ACTION_SEND` share refresh, atomic APK self-update, profile header on unpaired servers, `home.json` cache invalidation, and TV `SettingsScreen` profile switcher.
+
 ## [2.0.1] - 2026-12-05
 
 ### Changed

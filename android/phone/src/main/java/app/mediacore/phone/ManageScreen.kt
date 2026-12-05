@@ -55,7 +55,19 @@ fun ManageScreen(nav: Nav, onUpdate: () -> Unit) {
     var poke by remember { mutableIntStateOf(0) }
     LaunchedEffect(nav.visible, poke) {
         if (!nav.visible) return@LaunchedEffect
-        runCatching { profiles = Api.get("/api/v1/profiles").optJSONArray("profiles").objects() }
+        runCatching {
+            val list = Api.get("/api/v1/profiles").optJSONArray("profiles").objects()
+            profiles = list
+            if (list.isNotEmpty() && list.none { it.optString("id") == activeProfile }) {
+                Api.setProfile("default")
+                activeProfile = "default"
+                java.io.File(ctx.cacheDir, "home.json").delete()
+                nav.home = null
+                nav.homeJson = null
+                nav.titles.clear()
+                nav.refresh++
+            }
+        }
     }
     LaunchedEffect(admin, nav.visible, poke) {
         var n = 0
@@ -157,6 +169,7 @@ fun ManageScreen(nav: Nav, onUpdate: () -> Unit) {
                                 if (!on) {
                                     Api.setProfile(id)
                                     activeProfile = id
+                                    java.io.File(ctx.cacheDir, "home.json").delete()
                                     nav.home = null
                                     nav.homeJson = null
                                     nav.titles.clear()
@@ -216,15 +229,25 @@ fun ManageScreen(nav: Nav, onUpdate: () -> Unit) {
             "Remove ${p.optString("name")}?", "Its watch progress on ${Api.name} will be deleted.", "Remove",
             onConfirm = {
                 val id = p.optString("id")
-                if (activeProfile == id) {
-                    Api.setProfile("default")
-                    activeProfile = "default"
-                    nav.home = null
-                    nav.homeJson = null
-                    nav.titles.clear()
-                    nav.refresh++
+                val pname = p.optString("name")
+                scope.launch {
+                    try {
+                        Api.post("/api/profiles/$id/delete", JSONObject())
+                        if (activeProfile == id) {
+                            Api.setProfile("default")
+                            activeProfile = "default"
+                            java.io.File(ctx.cacheDir, "home.json").delete()
+                            nav.home = null
+                            nav.homeJson = null
+                            nav.titles.clear()
+                            nav.refresh++
+                        }
+                        Toast.makeText(ctx, "$pname removed", Toast.LENGTH_SHORT).show()
+                        poke++
+                    } catch (e: Exception) {
+                        Toast.makeText(ctx, e.message ?: Api.unreachable, Toast.LENGTH_LONG).show()
+                    }
                 }
-                post("/api/profiles/$id/delete", JSONObject(), "${p.optString("name")} removed")
             },
             onDismiss = { deletingProfile = null },
         )
@@ -233,7 +256,10 @@ fun ManageScreen(nav: Nav, onUpdate: () -> Unit) {
         onAdd = { name -> post("/api/profiles", JSONObject().put("name", name), "$name added") },
         onDismiss = { addingProfile = false },
     )
-    if (switching) SwitchServerSheet(onDone = { nav.me = null; nav.home = null; nav.homeJson = null; nav.titles.clear(); nav.refresh++ }) { switching = false }
+    if (switching) SwitchServerSheet(onDone = {
+        java.io.File(ctx.cacheDir, "home.json").delete()
+        nav.me = null; nav.home = null; nav.homeJson = null; nav.titles.clear(); nav.refresh++
+    }) { switching = false }
 }
 
 @Composable

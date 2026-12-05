@@ -34,6 +34,8 @@ final class PlayerModel: ObservableObject, CoreEngineDelegate {
     @Published var thumbsReady = false
 
     let app: AppModel
+    let profileID: String
+    var hoveringTimeline = false
     private(set) var request: PlayRequest
     private(set) var engine: CoreEngine!
     weak var window: NSWindow?
@@ -50,6 +52,7 @@ final class PlayerModel: ObservableObject, CoreEngineDelegate {
 
     init(app: AppModel, request: PlayRequest) {
         self.app = app
+        self.profileID = app.profileID
         self.request = request
         engine = CoreEngine(delegate: self)
         volume = Float(UserDefaults.standard.object(forKey: "volume") as? Double ?? 1)
@@ -85,10 +88,11 @@ final class PlayerModel: ObservableObject, CoreEngineDelegate {
         thumbStrip?.image(atMs: ms)
     }
 
-    private func loadThumbs(_ id: String) {
+    private func loadThumbs(_ id: String, count: Int? = nil) {
         thumbTask?.cancel()
         thumbStrip = nil
         thumbsReady = false
+        if let count, count <= 0 { return }
         guard let api = app.api else { return }
         thumbTask = Task { [weak self] in
             guard let data = try? await api.thumbsData(id), !Task.isCancelled else { return }
@@ -111,20 +115,24 @@ final class PlayerModel: ObservableObject, CoreEngineDelegate {
         if let stashed {
             item = stashed
             open()
-            loadThumbs(stashed.id)
+            loadThumbs(stashed.id, count: stashed.thumbs)
             began()
         }
         do {
-            let page = try await api.item(request.itemID)
+            let page = try await api.item(request.itemID, profile: profileID)
             if closed { return }
             next = page.next
             if stashed == nil {
                 item = page.item
                 open()
-                loadThumbs(page.item.id)
+                loadThumbs(page.item.id, count: page.item.thumbs)
                 began()
             } else if item?.id == page.item.id {
+                let prevThumbs = item?.thumbs
                 item = page.item
+                if (prevThumbs ?? 0) <= 0, (page.item.thumbs ?? 0) > 0, thumbStrip == nil {
+                    loadThumbs(page.item.id, count: page.item.thumbs)
+                }
             }
         } catch {
             app.handle(error)
@@ -199,6 +207,9 @@ final class PlayerModel: ObservableObject, CoreEngineDelegate {
         guard let n = next else { return }
         report(ended: true)
         cancelUpNext()
+        thumbTask?.cancel()
+        thumbStrip = nil
+        thumbsReady = false
         request = PlayRequest(itemID: n.id, startMs: 0)
         item = nil
         next = nil
@@ -207,10 +218,17 @@ final class PlayerModel: ObservableObject, CoreEngineDelegate {
 
     private func reloadAndOpen() async {
         guard let api = app.api else { return }
-        if let page = try? await api.item(request.itemID) {
+        do {
+            let page = try await api.item(request.itemID, profile: profileID)
+            guard !closed else { return }
             item = page.item
             next = page.next
             open()
+            loadThumbs(page.item.id, count: page.item.thumbs)
+        } catch {
+            guard !closed else { return }
+            app.handle(error)
+            self.error = error.localizedDescription
         }
     }
 
@@ -218,8 +236,12 @@ final class PlayerModel: ObservableObject, CoreEngineDelegate {
         guard !closed else { return }
         closed = true
         report(ended: phase == "ended")
+        thumbTask?.cancel()
+        thumbStrip = nil
+        thumbsReady = false
         ticker?.invalidate()
         upNextTimer?.invalidate()
+        NSCursor.setHiddenUntilMouseMoves(false)
         engine.stop()
         nowPlaying.detach()
         if let a = activity { ProcessInfo.processInfo.endActivity(a) }
@@ -270,10 +292,12 @@ final class PlayerModel: ObservableObject, CoreEngineDelegate {
             playing = s.playing
         }
         if playing, Date().timeIntervalSince(lastReport) > 10 { report(ended: false) }
-        if playing, hudVisible, scrubMs == nil, !showAudio, !showSubtitles,
+        if playing, hudVisible, scrubMs == nil, !hoveringTimeline, !showAudio, !showSubtitles,
            Date().timeIntervalSince(lastActivity) > 3 {
             hudVisible = false
-            NSCursor.setHiddenUntilMouseMoves(true)
+            if window?.isKeyWindow == true {
+                NSCursor.setHiddenUntilMouseMoves(true)
+            }
         }
         if showStats, Int(Date().timeIntervalSince1970 * 10) % 5 == 0 { stats = engine.stats() ?? "" }
         nowPlaying.position(self)
@@ -283,7 +307,7 @@ final class PlayerModel: ObservableObject, CoreEngineDelegate {
     func report(ended: Bool) {
         guard let item, let api = app.api, durationMs > 0, positionMs > 0 || ended else { return }
         lastReport = Date()
-        api.progress(id: item.id, posMs: ended ? durationMs : positionMs, durMs: durationMs, ended: ended)
+        api.progress(id: item.id, posMs: ended ? durationMs : positionMs, durMs: durationMs, ended: ended, profile: profileID)
     }
 
     private func ended() {

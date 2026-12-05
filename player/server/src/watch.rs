@@ -70,6 +70,7 @@ pub fn now() -> f64 {
 struct Inner {
     m: BTreeMap<String, WState>,
     dirty: bool,
+    disabled: bool,
     written: Instant,
 }
 
@@ -87,6 +88,7 @@ impl Watch {
             inner: Mutex::new(Inner {
                 m: BTreeMap::new(),
                 dirty: false,
+                disabled: false,
                 written: Instant::now(),
             }),
             path: None,
@@ -154,20 +156,26 @@ impl Watch {
     pub fn progress(&self, id: &str, pos: i64, dur: i64, ended: bool, at: f64) -> WState {
         let out = {
             let mut g = self.lock();
-            let s = g.m.entry(id.to_string()).or_default();
-            if at > 0.0 && at < s.at {
-                return *s;
-            }
-            let at = if at <= 0.0 { now() } else { at };
             let pos = pos.max(0);
-            s.dur = s.dur.max(dur);
-            if ended || (s.dur > 0 && pos >= s.dur * 9 / 10) {
+            let dur = dur.max(0);
+            let existing = g.m.get(id).copied().unwrap_or_default();
+            if at > 0.0 && at < existing.at {
+                return existing;
+            }
+            let next_dur = existing.dur.max(dur);
+            let past_90 = next_dur > 0 && (pos as i128) * 10 >= (next_dur as i128) * 9;
+            if !ended && !past_90 && pos < 20_000 && existing.pos == 0 {
+                // Opened and closed straight away: stays off Continue Watching without polluting watch.json.
+                return existing;
+            }
+            let s = g.m.entry(id.to_string()).or_default();
+            let at = if at <= 0.0 { now() } else { at };
+            s.dur = next_dur;
+            if ended || past_90 {
                 if !s.watched {
                     s.plays += 1; // once per viewing
                 }
                 (s.watched, s.pos, s.at) = (true, 0, at);
-            } else if pos < 20_000 && s.pos == 0 {
-                // Opened and closed straight away: stays off Continue Watching.
             } else {
                 (s.watched, s.pos, s.at) = (false, pos, at);
             }
@@ -183,6 +191,14 @@ impl Watch {
             self.flush();
         }
         out
+    }
+
+    /// Permanently disables disk writes for a deleted profile so in-flight flushes cannot resurrect its file.
+    pub fn invalidate(&self) {
+        let mut g = self.lock();
+        g.m.clear();
+        g.dirty = false;
+        g.disabled = true;
     }
 
     /// Marks items watched or not, by hand.
@@ -205,7 +221,7 @@ impl Watch {
     /// Writes the record if anything changed.
     pub fn flush(&self) {
         let mut g = self.lock();
-        if !g.dirty || self.readonly {
+        if !g.dirty || self.readonly || g.disabled {
             return;
         }
         let Some(path) = &self.path else {

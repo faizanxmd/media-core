@@ -94,8 +94,7 @@ struct SearchView: View {
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .navigationTitle("Search")
-        .task(id: query) {
+        .task(id: "\(query)|\(app.reloadToken)") {
             // Wait for typing to pause.
             try? await Task.sleep(nanoseconds: 250_000_000)
             guard !Task.isCancelled, let api = app.api else { return }

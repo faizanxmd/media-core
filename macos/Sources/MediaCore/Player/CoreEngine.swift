@@ -40,12 +40,13 @@ struct TrackInfo: Identifiable, Hashable {
         let language = Locale.current.localizedString(forLanguageCode: lang) ?? lang
         if !language.isEmpty { parts.append(language.capitalized) }
         let cleaned = Self.cleanName(name)
-        if !cleaned.isEmpty, cleaned.lowercased() != language.lowercased() { parts.append(cleaned) }
+        let lowerCleaned = cleaned.lowercased()
+        if !cleaned.isEmpty, lowerCleaned != language.lowercased() { parts.append(cleaned) }
         let isSub = kind == "sub" || kind == "text" || kind == "subtitle"
         if !isSub, !codec.isEmpty { parts.append(codec) }
-        if forced { parts.append("Forced") }
-        if sdh { parts.append("SDH") }
-        if commentary { parts.append("Commentary") }
+        if forced, !lowerCleaned.contains("forced") { parts.append("Forced") }
+        if sdh, !lowerCleaned.contains("sdh") { parts.append("SDH") }
+        if commentary, !lowerCleaned.contains("commentary") { parts.append("Commentary") }
         return parts.isEmpty ? "Track \(id)" : parts.joined(separator: " · ")
     }
 
@@ -55,8 +56,8 @@ struct TrackInfo: Identifiable, Hashable {
         let patterns = [
             #"(?i)https?://\S+"#,
             #"(?i)\b(?:www\.)?[a-z0-9-]+\.(?:com|org|net|cc|to|in|tv|me|xyz|info|io|co|club|pro|site|online)\b"#,
-            #"(?i)\b(?:srt|ass|ssa|vtt|subrip|pgs|sub)\b"#,
-            #"\(\s*\)|\[\s*\]"#,
+            #"(?i)\.?\b(?:srt|ass|ssa|vtt|subrip|pgs|sub)\b"#,
+            #"\([\s\-–—|·•]*\)|\[[\s\-–—|·•]*\]"#,
             #"\s*[-–—|·•]+\s*$"#,
             #"^\s*[-–—|·•]+\s*"#,
             #"\s{2,}"#,
@@ -64,7 +65,7 @@ struct TrackInfo: Identifiable, Hashable {
         for p in patterns {
             s = s.replacingOccurrences(of: p, with: p == #"\s{2,}"# ? " " : "", options: .regularExpression)
         }
-        return s.trimmingCharacters(in: CharacterSet(charactersIn: " -–—|·•"))
+        return s.trimmingCharacters(in: CharacterSet(charactersIn: " .-–—|·•"))
     }
 }
 
@@ -210,7 +211,7 @@ private final class CallbackBox {
             CFDictionarySetValue(
                 dict,
                 Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
-                Unmanaged.passUnretained(kCFBooleanTrue).toOpaque(),
+                Unmanaged.passUnretained(kCFBooleanTrue).toOpaque()
             )
         }
         if renderer.status == .failed || renderer.requiresFlushToResumeDecoding {
@@ -364,5 +365,9 @@ final class ItemStash {
     func get(_ id: String) -> Item? {
         guard let e = items[id], Date().timeIntervalSince(e.at) < 120 else { return nil }
         return e.item
+    }
+
+    func clear() {
+        items.removeAll()
     }
 }

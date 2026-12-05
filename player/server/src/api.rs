@@ -370,7 +370,7 @@ pub fn handle(core: &Handle, local: SocketAddr, req: &Request) -> Response {
             if !who.as_ref().is_some_and(Who::is_admin) {
                 return err(403, "admin");
             }
-            json(200, &admin_library(core))
+            json(200, &admin_library(core, req))
         }
         ["api", "library", "match"] => {
             only!("POST");
@@ -710,7 +710,8 @@ struct Shape {
 fn watch_for(app: &crate::app::App, req: &Request) -> std::sync::Arc<Watch> {
     let id = req
         .header("x-media-core-profile")
-        .or_else(|| req.query("profile"));
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| req.query("profile").filter(|s| !s.trim().is_empty()));
     app.watch_for(id)
 }
 
@@ -1262,8 +1263,9 @@ fn jobs_add(core: &Handle, req: &Request) -> Response {
 /// TMDB matched it (`match`: `ok`, `none` when nothing fitted, `pending` before the first
 /// lookup, `off` without a TMDB key), whether that was set by hand, a film's file name
 /// (`file`, no folders), and a show's aired episodes that aren't here (`missing`).
-fn admin_library(core: &Handle) -> Value {
+fn admin_library(core: &Handle, req: &Request) -> Value {
     let app = core.app();
+    let w = watch_for(app, req);
     let c = app.catalog();
     let (matches, missing) = match app.tmdb.as_ref().filter(|t| t.configured()) {
         Some(t) => (Some(t.matches()), t.missing(&c)),
@@ -1276,7 +1278,7 @@ fn admin_library(core: &Handle) -> Value {
     };
     let one = |i: usize| {
         let it = c.item(i);
-        let mut v = item_json(&c, &app.watch, &app.thumbs, i, shape);
+        let mut v = item_json(&c, &w, &app.thumbs, i, shape);
         let (state, pinned) = match &matches {
             None => ("off", false),
             Some(m) => match m.get(it.folder()) {
@@ -1349,9 +1351,10 @@ fn library_match(core: &Handle, req: &Request) -> Response {
     drop(cat);
     app.refresh(true);
     let c = app.catalog();
+    let w = watch_for(app, req);
     let item = c
         .index(&id)
-        .map(|i| item_json(&c, &app.watch, &app.thumbs, i, Shape::default()))
+        .map(|i| item_json(&c, &w, &app.thumbs, i, Shape::default()))
         .unwrap_or(Value::Null);
     json(200, &map(vec![("ok", true.into()), ("item", item)]))
 }
@@ -1444,7 +1447,7 @@ fn playing(core: &Handle) -> Value {
                     {
                         v.set("title", t);
                     }
-                    if let Some(w) = app.watch.get(&it.id) {
+                    if let Some(w) = app.profiles.latest_watch(&it.id) {
                         v.push("pos", w.pos);
                         if w.dur > 0 {
                             v.push("dur", w.dur);
@@ -1470,6 +1473,7 @@ fn library_delete(core: &Handle, req: &Request) -> Response {
     let cat = app.catalog();
     match crate::ingest::delete_item(&app.root, &cat, id) {
         Ok(()) => {
+            app.thumbs.remove(id);
             app.refresh(true);
             json(200, &map(vec![("ok", true.into())]))
         }

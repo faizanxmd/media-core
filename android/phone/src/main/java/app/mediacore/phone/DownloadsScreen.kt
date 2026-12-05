@@ -185,7 +185,7 @@ fun DownloadsScreen(nav: Nav) {
             onConfirm = { Offline.remove(it.id); localBump++ }, onDismiss = { removing = null },
         )
     }
-    if (admin && nav.adding != null) AddSheet(nav) { nav.downloadsTab = 0; poke++ }
+    if (admin && nav.adding != null) androidx.compose.runtime.key(nav.adding) { AddSheet(nav) { nav.downloadsTab = 0; poke++ } }
 }
 
 private fun jobActive(j: JSONObject) = j.optString("state") in setOf("queued", "downloading", "paused", "unpacking", "placing")

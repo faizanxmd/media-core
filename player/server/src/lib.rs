@@ -473,7 +473,7 @@ impl Handle {
     /// Stops accepting and cuts every connection; progress not saved yet is saved.
     pub fn shutdown(&self) {
         self.shared.stop.store(true, Ordering::Release);
-        self.shared.app.watch.flush();
+        self.shared.app.profiles.flush_all();
         self.drop_connections();
         // Wake the accept loop.
         let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(200));
@@ -525,7 +525,7 @@ fn saver(shared: Weak<Shared>) {
             std::thread::sleep(Duration::from_secs(1));
             let Some(s) = shared.upgrade() else { return };
             if s.stop.load(Ordering::Acquire) {
-                s.app.watch.flush();
+                s.app.profiles.flush_all();
                 return;
             }
             s.app.profiles.flush_if_due();

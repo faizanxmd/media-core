@@ -20,36 +20,40 @@ struct MainView: View {
                 Group {
                     if searching {
                         SearchView(query: query)
-                            .padding(.top, 56)
+                            .contentMargins(.top, 56, for: .scrollContent)
                     } else {
                         switch place {
                         case .home, .movies, .shows:
                             HomeView()
                         case .downloads:
-                            DownloadsView().padding(.top, 56)
+                            DownloadsView().contentMargins(.top, 56, for: .scrollContent)
                         case .devices:
-                            DevicesView().padding(.top, 56)
+                            DevicesView().contentMargins(.top, 56, for: .scrollContent)
                         case .server:
-                            ServerView().padding(.top, 56)
+                            ServerView().contentMargins(.top, 56, for: .scrollContent)
                         }
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(Theme.background)
+                .toolbar(.hidden, for: .windowToolbar)
                 .navigationDestination(for: Route.self) { r in
                     switch r {
                     case .item(let id):
                         DetailView(id: id)
                             .navigationBarBackButtonHidden(true)
+                            .toolbar(.hidden, for: .windowToolbar)
                     }
                 }
             }
             .ignoresSafeArea(edges: .top)
 
             floatingTopBar
+                .ignoresSafeArea(edges: .top)
         }
         .background(Theme.background.ignoresSafeArea())
         .onChange(of: place) { path = NavigationPath() }
+        .onChange(of: query) { if searching, !path.isEmpty { path = NavigationPath() } }
         .onChange(of: app.isAdmin) { if !app.isAdmin, place.adminOnly { place = .home } }
         .task(id: app.reloadToken) { await app.refreshProfiles() }
     }
@@ -93,7 +97,7 @@ struct MainView: View {
         }
         .padding(.leading, 82)
         .padding(.trailing, 18)
-        .padding(.top, 12)
+        .padding(.top, 10)
     }
 
     private var adminSwitcher: some View {
@@ -186,7 +190,10 @@ extension View {
         task(id: app.reloadToken) {
             do { try await load(); app.serverReachable = true } catch is CancellationError {
                 // View went away; ignore.
-            } catch { app.serverReachable = false }
+            } catch {
+                app.handle(error)
+                app.serverReachable = false
+            }
         }
     }
 }

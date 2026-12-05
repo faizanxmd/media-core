@@ -134,7 +134,7 @@ struct DiscMark: View {
                     Color(red: 0.165, green: 0.176, blue: 0.200),
                 ]),
                 center: c,
-                angle: .degrees(20),
+                angle: .degrees(20)
             ))
             ctx.stroke(outer, with: .color(.white.opacity(0.22)), lineWidth: max(0.5, s * 0.018))
             let wellR = s * 0.23

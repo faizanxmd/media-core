@@ -26,6 +26,12 @@ private struct PlayerHost: View {
             ZStack {
                 Color.black
                 VideoSurface(layer: model.engine.displayLayer)
+                // Dedicated click/double-click target on the video surface only (below HUD & Overlays),
+                // so clicking HUD chrome never toggles play/pause and dragging Timeline never drags the window.
+                Color.clear
+                    .contentShape(Rectangle())
+                    .onTapGesture(count: 2) { model.toggleFullScreen() }
+                    .onTapGesture { model.togglePlay() }
                 SubtitleOverlay(cues: model.cues, video: video, hudUp: model.hudVisible)
                 if model.phase == "opening" || model.phase == "buffering" || model.networkTrouble {
                     Loading(model: model)
@@ -35,6 +41,7 @@ private struct PlayerHost: View {
                 }
                 HUD(model: model)
                     .opacity(model.hudVisible ? 1 : 0)
+                    .allowsHitTesting(model.hudVisible)
                     .animation(.easeInOut(duration: 0.25), value: model.hudVisible)
                 Overlays(model: model)
                 if model.showStats { StatsPanel(text: model.stats) }
@@ -47,13 +54,13 @@ private struct PlayerHost: View {
             w.backgroundColor = .black
             w.titlebarAppearsTransparent = true
             w.titleVisibility = .hidden
-            w.isMovableByWindowBackground = true
+            w.isMovableByWindowBackground = false
             w.collectionBehavior.insert(.fullScreenPrimary)
             w.title = model.title
         })
-        .onContinuousHover { _ in model.poke() }
-        .onTapGesture(count: 2) { model.toggleFullScreen() }
-        .onTapGesture { model.togglePlay() }
+        .onContinuousHover { phase in
+            if case .active = phase { model.poke() }
+        }
         .navigationTitle(model.title)
         .task { await model.start() }
         .onAppear {
@@ -143,33 +150,62 @@ struct SubtitleOverlay: View {
 
     var body: some View {
         let scale = video.height / 1080
+        let topTexts = cues.compactMap { c -> (Int, String)? in
+            if case .text(let id, let t, true) = c { return (id, t) }
+            return nil
+        }
+        let bottomTexts = cues.compactMap { c -> (Int, String)? in
+            if case .text(let id, let t, false) = c { return (id, t) }
+            return nil
+        }
         ZStack(alignment: .topLeading) {
             ForEach(cues) { c in
-                switch c {
-                case .bitmap(_, let image, let rect, let canvas):
-                    let k = canvas.width > 0 ? video.width / canvas.width : 1
+                if case .bitmap(_, let image, let rect, let canvas) = c {
+                    let kw = canvas.width > 0 ? video.width / canvas.width : 1
+                    let kh = canvas.height > 0 ? video.height / canvas.height : kw
+                    let k = min(kw, kh)
+                    let bw = rect.width * k
+                    let bh = rect.height * k
+                    let cx = video.minX + (video.width - canvas.width * k) / 2 + rect.midX * k
+                    let cy = min(video.maxY - bh / 2, max(video.minY + bh / 2, video.minY + (video.height - canvas.height * k) / 2 + rect.midY * k))
                     Image(decorative: image, scale: 1)
                         .resizable()
                         .interpolation(.high)
-                        .frame(width: rect.width * k, height: rect.height * k)
-                        .position(x: video.minX + (rect.midX) * k, y: video.minY + rect.midY * k)
-                case .text(_, let text, let top):
-                    Text(styled(text))
-                        .font(.system(size: max(16, 46 * scale), weight: .medium))
-                        .foregroundStyle(.white)
-                        .multilineTextAlignment(.center)
-                        .shadow(color: .black.opacity(0.95), radius: 2, x: 0, y: 1)
-                        .shadow(color: .black.opacity(0.6), radius: 6)
-                        .padding(.horizontal, 6 * scale)
-                        .frame(width: video.width * 0.86)
-                        .position(x: video.midX,
-                                  y: top ? video.minY + video.height * 0.1
-                                         : video.maxY - video.height * (hudUp ? 0.17 : 0.08))
-                        .animation(.easeOut(duration: 0.2), value: hudUp)
+                        .frame(width: bw, height: bh)
+                        .position(x: cx, y: cy)
                 }
+            }
+            if !topTexts.isEmpty {
+                VStack(spacing: 4) {
+                    ForEach(topTexts, id: \.0) { _, text in
+                        subtitleLine(text, scale: scale)
+                    }
+                }
+                .frame(width: video.width * 0.86)
+                .position(x: video.midX, y: video.minY + video.height * 0.1)
+            }
+            if !bottomTexts.isEmpty {
+                VStack(spacing: 4) {
+                    ForEach(bottomTexts, id: \.0) { _, text in
+                        subtitleLine(text, scale: scale)
+                    }
+                }
+                .frame(width: video.width * 0.86)
+                .position(x: video.midX, y: video.maxY - video.height * (hudUp ? 0.17 : 0.08))
+                .animation(.easeOut(duration: 0.2), value: hudUp)
             }
         }
         .allowsHitTesting(false)
+    }
+
+    private func subtitleLine(_ text: String, scale: CGFloat) -> some View {
+        Text(styled(text))
+            .font(.system(size: max(16, 46 * scale), weight: .medium))
+            .foregroundStyle(.white)
+            .multilineTextAlignment(.center)
+            .shadow(color: .black.opacity(0.95), radius: 2, x: 0, y: 1)
+            .shadow(color: .black.opacity(0.6), radius: 6)
+            .padding(.horizontal, 6 * scale)
     }
 
     /// The engine keeps italics as <i>…</i>; anything else tag-like is dropped.
@@ -251,7 +287,7 @@ private struct HUD: View {
                         control(
                             model.isFullScreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
                             size: 13,
-                            help: "Full Screen (F)",
+                            help: "Full Screen (F)"
                         ) { model.toggleFullScreen() }
                     }
                     .padding(.horizontal, 6)
@@ -265,9 +301,9 @@ private struct HUD: View {
                         Slider(
                             value: Binding(
                                 get: { Double(model.muted ? 0 : model.volume) },
-                                set: { model.setVolume(Float($0)) },
+                                set: { model.setVolume(Float($0)) }
                             ),
-                            in: 0...1,
+                            in: 0...1
                         )
                         .frame(width: 104)
                         .controlSize(.small)
@@ -409,7 +445,7 @@ private struct Timeline: View {
                                 .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                                 .overlay(
                                     RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                        .strokeBorder(.white.opacity(0.28), lineWidth: 1),
+                                        .strokeBorder(.white.opacity(0.28), lineWidth: 1)
                                 )
                                 .shadow(color: .black.opacity(0.65), radius: 14, y: 6)
                         }
@@ -431,8 +467,13 @@ private struct Timeline: View {
                 .onEnded { _ in model.endScrub() })
             .onContinuousHover { phase in
                 switch phase {
-                case .active(let p): hoverX = p.x
-                case .ended: hoverX = nil
+                case .active(let p):
+                    hoverX = p.x
+                    model.hoveringTimeline = true
+                    model.poke()
+                case .ended:
+                    hoverX = nil
+                    model.hoveringTimeline = false
                 }
             }
         }

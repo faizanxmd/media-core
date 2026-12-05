@@ -9,13 +9,13 @@
 //! - N concatenated JPEG images
 
 use crate::audio_decode;
-use crate::catalog::Catalog;
-use crate::watch::write_atomic;
+use crate::catalog::{write_atomic_private, Catalog};
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
+use std::time::SystemTime;
 
 /// Seconds between consecutive scrub thumbnails (matches `ThumbStore.every = 10`).
 pub const INTERVAL_SECS: i32 = 10;
@@ -24,6 +24,8 @@ const MAGIC: &[u8; 4] = b"MCT1";
 pub struct Thumbs {
     dir: Option<PathBuf>,
     counts: Mutex<HashMap<String, usize>>,
+    failed: Mutex<HashMap<String, (u64, Option<SystemTime>)>>,
+    gen_lock: Mutex<()>,
 }
 
 impl Thumbs {
@@ -35,6 +37,23 @@ impl Thumbs {
         Thumbs {
             dir,
             counts: Mutex::new(HashMap::new()),
+            failed: Mutex::new(HashMap::new()),
+            gen_lock: Mutex::new(()),
+        }
+    }
+
+    /// Removes a cached thumbnail strip (called when an item is deleted from the library).
+    pub fn remove(&self, id: &str) {
+        self.counts
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(id);
+        self.failed
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(id);
+        if let Some(dir) = &self.dir {
+            let _ = std::fs::remove_file(dir.join(format!("{id}.bin")));
         }
     }
 
@@ -67,7 +86,7 @@ impl Thumbs {
         n
     }
 
-    /// Generates missing thumbnail strips for items in `cat`, one at a time.
+    /// Generates missing or stale thumbnail strips for items in `cat`, one at a time.
     /// Returns the number of newly generated strips.
     pub fn generate_missing(&self, cat: &Catalog) -> usize {
         let Some(dir) = &self.dir else {
@@ -76,22 +95,61 @@ impl Thumbs {
         if !audio_decode::available() {
             return 0;
         }
+        let _guard = self.gen_lock.lock().unwrap_or_else(|p| p.into_inner());
         let mut made = 0usize;
         for it in cat.items() {
             let Some(file) = &it.file else {
                 continue;
             };
-            if self.count(&it.id) > 0 {
+            let src_meta = std::fs::metadata(file).ok();
+            let src_sig = src_meta
+                .as_ref()
+                .map(|m| (m.len(), m.modified().ok()))
+                .unwrap_or((0, None));
+            let out_path = dir.join(format!("{}.bin", it.id));
+            let stale = match (
+                src_sig.1,
+                std::fs::metadata(&out_path)
+                    .ok()
+                    .and_then(|m| m.modified().ok()),
+            ) {
+                (Some(src_m), Some(bin_m)) => src_m > bin_m,
+                _ => false,
+            };
+            if stale {
+                self.counts
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(&it.id);
+            } else if self.count(&it.id) > 0 {
                 continue;
             }
-            let out_path = dir.join(format!("{}.bin", it.id));
-            if let Ok(n) = generate_file(file, &out_path) {
-                if n > 0 {
+            if self
+                .failed
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&it.id)
+                == Some(&src_sig)
+            {
+                continue;
+            }
+            match generate_file(file, &out_path) {
+                Ok(n) if n > 0 => {
                     self.counts
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
                         .insert(it.id.clone(), n);
+                    self.failed
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .remove(&it.id);
                     made += 1;
+                }
+                _ => {
+                    self.failed
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .insert(it.id.clone(), src_sig);
                 }
             }
         }
@@ -134,7 +192,7 @@ pub fn encode_mct1(interval_secs: i32, frames: &[Vec<u8>]) -> Vec<u8> {
 
 /// Extracts keyframe-sampled 320px JPEGs every `INTERVAL_SECS` via `ffmpeg` and writes `MCT1`.
 pub fn generate_file(video: &Path, dest: &Path) -> std::io::Result<usize> {
-    let vf = format!("fps=1/{INTERVAL_SECS},scale=320:-2");
+    let vf = format!("fps=1/{INTERVAL_SECS}:eof_action=pass,scale=320:-2,format=yuvj420p");
     let out = Command::new(audio_decode::ffmpeg())
         .args([
             "-hide_banner",
@@ -147,6 +205,8 @@ pub fn generate_file(video: &Path, dest: &Path) -> std::io::Result<usize> {
         ])
         .arg(video)
         .args([
+            "-map",
+            "0:V:0",
             "-an",
             "-sn",
             "-dn",
@@ -172,30 +232,78 @@ pub fn generate_file(video: &Path, dest: &Path) -> std::io::Result<usize> {
         return Ok(0);
     }
     let bin = encode_mct1(INTERVAL_SECS, &frames);
-    write_atomic(dest, &bin)?;
+    write_atomic_private(dest, &bin)?;
     Ok(frames.len())
 }
 
-/// Splits a concatenated `image2pipe` MJPEG byte stream into individual JPEG images.
+/// Splits a concatenated `image2pipe` MJPEG byte stream into individual JPEG images,
+/// respecting JPEG marker segment lengths so `0xFF 0xD9` inside APPn/COM headers never truncates a frame.
 pub fn split_jpegs(raw: &[u8]) -> Vec<Vec<u8>> {
     let mut out = Vec::new();
     let mut i = 0;
     while i + 1 < raw.len() {
-        // Find SOI (0xFF 0xD8)
-        if raw[i] == 0xFF && raw[i + 1] == 0xD8 {
-            let start = i;
-            i += 2;
-            while i + 1 < raw.len() {
-                if raw[i] == 0xFF && raw[i + 1] == 0xD9 {
-                    let end = i + 2;
-                    out.push(raw[start..end].to_vec());
-                    i = end;
+        if raw[i] != 0xFF || raw[i + 1] != 0xD8 {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        i += 2;
+        let mut in_scan = false;
+        while i + 1 < raw.len() {
+            if !in_scan {
+                if raw[i] != 0xFF {
+                    i += 1;
+                    continue;
+                }
+                while i + 1 < raw.len() && raw[i + 1] == 0xFF {
+                    i += 1;
+                }
+                if i + 1 >= raw.len() {
                     break;
+                }
+                let marker = raw[i + 1];
+                i += 2;
+                if marker == 0xD9 {
+                    out.push(raw[start..i].to_vec());
+                    break;
+                }
+                if marker == 0x00 || marker == 0x01 || (0xD0..=0xD8).contains(&marker) {
+                    continue;
+                }
+                if i + 1 >= raw.len() {
+                    break;
+                }
+                let len = u16::from_be_bytes([raw[i], raw[i + 1]]) as usize;
+                if len < 2 || i + len > raw.len() {
+                    break;
+                }
+                i += len;
+                if marker == 0xDA {
+                    in_scan = true;
+                }
+            } else {
+                if raw[i] == 0xFF {
+                    let next = raw[i + 1];
+                    if next == 0x00 || (0xD0..=0xD7).contains(&next) {
+                        i += 2;
+                        continue;
+                    }
+                    if next == 0xD9 {
+                        let end = i + 2;
+                        out.push(raw[start..end].to_vec());
+                        i = end;
+                        break;
+                    }
+                    if next == 0xFF {
+                        i += 1;
+                        continue;
+                    }
+                    // Another marker after scan data (e.g. DNL or multi-scan)
+                    in_scan = false;
+                    continue;
                 }
                 i += 1;
             }
-        } else {
-            i += 1;
         }
     }
     out

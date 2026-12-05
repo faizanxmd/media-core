@@ -76,6 +76,8 @@ final class AppModel: ObservableObject {
         profileID = id
         defaults.set(id, forKey: "profile")
         api?.profileID = id
+        ItemStash.shared.clear()
+        PrewarmStore.shared.cancel()
         reloadToken += 1
     }
 
@@ -85,13 +87,17 @@ final class AppModel: ObservableObject {
             profiles = list
             if !list.contains(where: { $0.id == profileID }) {
                 profileID = "default"
+                defaults.set("default", forKey: "profile")
                 api.profileID = "default"
+                ItemStash.shared.clear()
+                PrewarmStore.shared.cancel()
             }
         }
     }
 
     /// Starts from the last server, else looks for one.
     func start() async {
+        guard connection == .starting else { return }
         if let saved = defaults.string(forKey: "server"), await use(saved) { return }
         connection = .starting
         let found = await Discovery.run()
@@ -177,7 +183,9 @@ final class AppModel: ObservableObject {
             pairTask = Task { [weak self] in
                 while !Task.isCancelled {
                     try? await Task.sleep(nanoseconds: every * 1_000_000_000)
-                    guard let self, let p = try? await api.pairPoll(start.poll) else { continue }
+                    guard !Task.isCancelled, let self else { return }
+                    guard let p = try? await api.pairPoll(start.poll) else { continue }
+                    guard !Task.isCancelled else { return }
                     switch p.state {
                     case "approved":
                         if let tok = p.token, tok.hasPrefix("mc_") {
@@ -188,7 +196,8 @@ final class AppModel: ObservableObject {
                         self.connection = .needsServer("The server said no to this Mac.")
                         return
                     case "expired":
-                        await self.beginPairing()
+                        self.pairTask = nil
+                        Task { @MainActor [weak self] in await self?.beginPairing() }
                         return
                     default:
                         continue
@@ -215,6 +224,9 @@ final class AppModel: ObservableObject {
     /// Forgets this server and its key.
     func forget() {
         pairTask?.cancel()
+        pairTask = nil
+        ItemStash.shared.clear()
+        PrewarmStore.shared.cancel()
         if let base = api?.base { Keychain.removeKey(for: base.absoluteString) }
         defaults.removeObject(forKey: "server")
         api = nil
@@ -225,6 +237,7 @@ final class AppModel: ObservableObject {
     /// A request failed: a removed key means pairing again.
     func handle(_ error: Error) {
         if case APIError.pair = error {
+            if case .pairing = connection { return }
             if let base = api?.base { Keychain.removeKey(for: base.absoluteString) }
             Task { await beginPairing() }
         } else if (error as? URLError) != nil {

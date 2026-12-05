@@ -4,6 +4,7 @@ import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -422,7 +423,10 @@ private fun FixMatchSheet(item: Item, onDismiss: () -> Unit, onDone: () -> Unit)
 @Composable
 private fun DetailsPage(it: Item, onClose: () -> Unit) {
     BackHandler(onBack = onClose)
-    Box(Modifier.fillMaxSize().background(Base)) {
+    Box(
+        Modifier.fillMaxSize().background(Base)
+            .clickable(remember { androidx.compose.foundation.interaction.MutableInteractionSource() }, null) {},
+    ) {
         FadeIn {
             Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).statusBarsPadding().navigationBarsPadding().padding(bottom = 24.dp)) {
                 Box(Modifier.padding(start = 8.dp, top = 8.dp).size(ButtonHeight).tap(onClick = onClose), contentAlignment = Alignment.Center) {

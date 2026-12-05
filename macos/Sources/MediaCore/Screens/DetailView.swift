@@ -113,6 +113,7 @@ struct DetailView: View {
                 }
             }
             .padding(.horizontal, 36)
+            .padding(.top, 64)
             .padding(.bottom, 24)
         }
     }

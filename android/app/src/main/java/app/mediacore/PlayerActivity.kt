@@ -1017,7 +1017,7 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
 
         override fun onRenderedFirstFrame() {
             st.firstFrame = true
-            st.thumbs?.ensure() // warm up the 5-frame filmstrip right after the first frame lands
+            if (!Api.away) st.thumbs?.ensure() // warm up the 5-frame filmstrip right after the first frame lands
             if (::shade.isInitialized && shade.alpha > 0f) shade.animate().alpha(0f).setDuration(if (Move.reduced) 100 else 300).setInterpolator(ease).start()
         }
 
