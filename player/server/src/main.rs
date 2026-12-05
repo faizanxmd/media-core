@@ -34,10 +34,7 @@ const USAGE: &str = "usage: core-engine --root <library> [--state <dir>] [--devi
   --open             this computer may come in without a key
   -V, --version      print version and exit";
 
-const VERSION: &str = match option_env!("CORE_ENGINE_VERSION") {
-    Some(v) => v,
-    None => env!("CARGO_PKG_VERSION"),
-};
+use core_engine::VERSION;
 
 fn usage() -> ! {
     eprintln!("{USAGE}");
@@ -101,6 +98,7 @@ fn main() {
     cfg.state = cfg_state;
     cfg.devices = devices;
     cfg.open = open;
+    cfg.releases_url = Some(core_engine::system::RELEASES.to_string());
     if let Some(n) = name {
         cfg.name = n;
     }
@@ -122,11 +120,13 @@ fn main() {
         let bg = core.clone();
         let _ = std::thread::Builder::new()
             .name("core-engine-tmdb".into())
-            .spawn(move || {
+            .spawn(move || loop {
+                // At start, then twice a day: shows still airing get their new episodes.
                 let n = bg.app().sync_tmdb();
                 if n > 0 {
                     eprintln!("core-engine: tmdb synced {n} entries");
                 }
+                std::thread::sleep(std::time::Duration::from_secs(12 * 3600));
             });
     }
     if core.app().ingest.has_aria2() {

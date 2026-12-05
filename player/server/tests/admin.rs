@@ -1,0 +1,384 @@
+//! The admin page's engine side: TMDB matching (strict on its own, by hand when asked),
+//! missing episodes, what's playing, recent problems, and the machine and release numbers.
+//! TMDB and GitHub are stand-ins on loopback; nothing leaves the machine.
+
+mod util;
+
+use core_engine::json::Value;
+use core_engine::Config;
+use coreplayer::container::Demuxer;
+use coreplayer::io::HttpOptions;
+use coreplayer::stream::CoreStreamDemuxer;
+use std::io::{BufRead, BufReader, Write};
+use std::net::{SocketAddr, TcpListener};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use util::*;
+
+const KEY: &str = "mc_made-up-test-key-0002";
+const ADMIN: &str = "mc_made-up-admin-key-0003";
+
+/// A stand-in web server: `answer(path)` gives the body (200) or `None` (404).
+struct Mock {
+    addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Mock {
+    fn start(answer: fn(&str) -> Option<String>) -> Mock {
+        let ln = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = ln.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        let thread = std::thread::spawn(move || {
+            ln.set_nonblocking(true).unwrap();
+            while !stop_bg.load(Ordering::Relaxed) {
+                let Ok((mut s, _)) = ln.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let mut line = String::new();
+                if r.read_line(&mut line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let path = line.split_whitespace().nth(1).unwrap_or("/").to_string();
+                loop {
+                    let mut l = String::new();
+                    if r.read_line(&mut l).unwrap_or(0) == 0 || l == "\r\n" {
+                        break;
+                    }
+                }
+                let (status, body) = match answer(&path) {
+                    Some(b) => ("200 OK", b),
+                    None => ("404 Not Found", "{}".to_string()),
+                };
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        Mock {
+            addr,
+            stop,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for Mock {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// TMDB as far as these tests go: "Arrival" (2016) and "Dark" exist; anything else finds
+/// only an unrelated film. Dark has two seasons: three episodes aired in the first, one of
+/// two in the second.
+fn tmdb(path: &str) -> Option<String> {
+    let p = path.split('?').next().unwrap_or("");
+    let q = path.split_once("query=").map_or("", |(_, q)| q);
+    let body = match p {
+        "/3/search/movie" if q.starts_with("Arrival") => {
+            r#"{"results":[{"id":329865,"title":"Arrival","release_date":"2016-11-11","poster_path":"/arr.jpg","overview":"Linguist meets visitors."}]}"#
+        }
+        "/3/search/movie" => {
+            r#"{"results":[{"id":11,"title":"Star Wars","release_date":"1977-05-25"},{"id":329865,"title":"Arrival","release_date":"2016-11-11"}]}"#
+        }
+        "/3/search/tv" => {
+            r#"{"results":[{"id":70523,"name":"Dark","first_air_date":"2017-12-01"}]}"#
+        }
+        "/3/movie/329865" => {
+            r#"{"title":"Arrival","release_date":"2016-11-11","poster_path":"/arr.jpg"}"#
+        }
+        "/3/movie/11" => r#"{"title":"Star Wars","release_date":"1977-05-25"}"#,
+        "/3/tv/70523/season/1" => {
+            r#"{"name":"Season 1","episodes":[{"episode_number":1,"name":"Secrets","air_date":"2017-12-01"},{"episode_number":2,"name":"Lies","air_date":"2017-12-01"},{"episode_number":3,"name":"Past and Present","air_date":"2017-12-01"}]}"#
+        }
+        "/3/tv/70523" => {
+            r#"{"name":"Dark","first_air_date":"2017-12-01","status":"Ended","seasons":[{"season_number":0,"episode_count":4,"air_date":"2017-11-01"},{"season_number":1,"episode_count":3,"air_date":"2017-12-01"},{"season_number":2,"episode_count":2,"air_date":"2019-06-21"},{"season_number":3,"episode_count":8,"air_date":"2099-01-01"}],"last_episode_to_air":{"season_number":2,"episode_number":1}}"#
+        }
+        _ => return None,
+    };
+    Some(body.to_string())
+}
+
+fn github(path: &str) -> Option<String> {
+    (path == "/repos/x/y/releases/latest").then(|| r#"{"tag_name":"v99.0.0"}"#.to_string())
+}
+
+struct Setup {
+    lib: Library,
+    core: core_engine::Handle,
+    http: core_engine::http::HttpHandle,
+    _mocks: Vec<Mock>,
+}
+
+fn setup() -> Setup {
+    let tm = Mock::start(tmdb);
+    let gh = Mock::start(github);
+    let lib = Library::new();
+    lib.add("clip.mkv", "Movies/Arrival (2016)/Arrival (2016).mkv");
+    lib.add("clip.mkv", "Movies/ghost.of.the.thing/ghost.mkv");
+    lib.add("clip.mkv", "TV Shows/Dark/Season 01/Dark - S01E01.mkv");
+    let state = lib.dir.join("state");
+    let (tv, admin) = (
+        core_engine::auth::hash_token(KEY),
+        core_engine::auth::hash_token(ADMIN),
+    );
+    touch(
+        &state,
+        "devices.json",
+        format!(
+            r#"{{"v":1,"devices":[{{"id":"d_tv","name":"Living room TV","kind":"tv","role":"player","hash":"{tv}","created":1,"seen":1}},{{"id":"d_admin","name":"Laptop","kind":"web","role":"admin","hash":"{admin}","created":1,"seen":1}}]}}"#
+        )
+        .as_bytes(),
+    );
+    let (t, g) = (tm.addr, gh.addr);
+    let core = lib.serve_with(|c: &mut Config| {
+        c.state = Some(state);
+        c.tmdb_key = Some("made-up-key".into());
+        c.tmdb_api_base = Some(format!("http://{t}/3"));
+        c.tmdb_img_base = Some(format!("http://{t}/img"));
+        c.releases_url = Some(format!("http://{g}/repos/x/y/releases/latest"));
+    });
+    let http = serve_http(&core);
+    Setup {
+        lib,
+        core,
+        http,
+        _mocks: vec![tm, gh],
+    }
+}
+
+fn find<'a>(list: &'a Value, title: &str) -> &'a Value {
+    list.arr()
+        .iter()
+        .find(|v| v.s("title") == title)
+        .unwrap_or_else(|| panic!("{title} not in {}", list.to_json()))
+}
+
+#[test]
+fn matching_strict_by_itself_by_hand_when_asked_and_missing_episodes() {
+    let s = setup();
+    let a = s.http.addr();
+
+    // Before the first lookup everything is pending.
+    let lib = get(a, "/api/library", Some(ADMIN)).json();
+    assert_eq!(
+        find(lib.get("movies").unwrap(), "Arrival").s("match"),
+        "pending"
+    );
+
+    assert_eq!(
+        post_json(a, "/api/tmdb/sync", Some(ADMIN), "{}").status,
+        200
+    );
+    let lib = get(a, "/api/library", Some(ADMIN)).json();
+    let movies = lib.get("movies").unwrap();
+    assert_eq!(find(movies, "Arrival").s("match"), "ok");
+    // TMDB's first answer for a home video is an unrelated film: left for a person.
+    let ghost = find(movies, "ghost.of.the.thing");
+    assert_eq!(ghost.s("match"), "none");
+    assert!(ghost.get("meta").is_none());
+
+    // Missing episodes: S1E2-3 (aired, not here) and S2E1 (S2E2 hasn't aired; S3 is to come).
+    let dark = find(lib.get("shows").unwrap(), "Dark");
+    assert_eq!(dark.s("match"), "ok");
+    assert_eq!(dark.n("missing_count"), 3.0);
+    let gaps: Vec<(f64, Vec<f64>)> = dark
+        .get("missing")
+        .unwrap()
+        .arr()
+        .iter()
+        .map(|g| {
+            let eps = g
+                .get("episodes")
+                .unwrap()
+                .arr()
+                .iter()
+                .map(|e| e.num().unwrap())
+                .collect();
+            (g.n("season"), eps)
+        })
+        .collect();
+    assert_eq!(gaps, vec![(1.0, vec![2.0, 3.0]), (2.0, vec![1.0])]);
+
+    // Search: candidates for a person, by an item's own title or a typed one.
+    let ghost_id = ghost.s("id").to_string();
+    let r = get(a, &format!("/api/tmdb/search?id={ghost_id}"), Some(ADMIN)).json();
+    assert_eq!(r.s("kind"), "movie");
+    assert_eq!(r.get("results").unwrap().arr().len(), 2);
+    let r = get(a, "/api/tmdb/search?q=Arrival&kind=movie", Some(ADMIN)).json();
+    let first = &r.get("results").unwrap().arr()[0];
+    assert_eq!(
+        (
+            first.n("tmdb"),
+            first.s("title"),
+            first.n("year"),
+            first.s("poster")
+        ),
+        (329865.0, "Arrival", 2016.0, "/arr.jpg")
+    );
+    assert_eq!(
+        get(a, "/api/tmdb/search?kind=movie", Some(ADMIN)).status,
+        400
+    );
+
+    // Picking one: the details arrive at once and stay through later syncs.
+    let r = post_json(
+        a,
+        "/api/library/match",
+        Some(ADMIN),
+        &format!(r#"{{"id":"{ghost_id}","tmdb":11}}"#),
+    );
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(
+        r.json()
+            .get("item")
+            .unwrap()
+            .get("meta")
+            .unwrap()
+            .s("title"),
+        "Star Wars"
+    );
+    assert_eq!(
+        post_json(a, "/api/tmdb/sync", Some(ADMIN), "{}").status,
+        200
+    );
+    let lib = get(a, "/api/library", Some(ADMIN)).json();
+    let ghost = find(lib.get("movies").unwrap(), "ghost.of.the.thing");
+    assert_eq!(
+        (ghost.s("match"), ghost.get("pinned").and_then(Value::bool)),
+        ("ok", Some(true))
+    );
+    assert_eq!(ghost.get("meta").unwrap().s("title"), "Star Wars");
+
+    // Only films and shows, and only known items.
+    let r = post_json(
+        a,
+        "/api/library/match",
+        Some(ADMIN),
+        r#"{"id":"000000000000","tmdb":11}"#,
+    );
+    assert_eq!(r.status, 404);
+    drop(s.lib);
+}
+
+#[test]
+fn playing_problems_machine_and_release() {
+    let s = setup();
+    let a = s.http.addr();
+
+    // A paired TV opens a film: it's listed with the device's name until it closes.
+    let film = "Movies/Arrival (2016)/Arrival (2016).mkv";
+    let opts = HttpOptions {
+        headers: vec![("Authorization".into(), format!("Bearer {KEY}"))],
+        ..HttpOptions::default()
+    };
+    let mut d = CoreStreamDemuxer::open(&s.core.url(film), opts).unwrap();
+    let _ = d.read();
+    let playing = get(a, "/api/playing", Some(ADMIN)).json();
+    let p = &playing.get("playing").unwrap().arr()[0];
+    assert_eq!(
+        (p.s("device"), p.s("device_kind"), p.s("title")),
+        ("Living room TV", "tv", "Arrival")
+    );
+    assert_eq!(p.s("type"), "movie");
+    drop(d);
+    let t = Instant::now();
+    while !get(a, "/api/playing", Some(ADMIN))
+        .json()
+        .get("playing")
+        .unwrap()
+        .arr()
+        .is_empty()
+    {
+        assert!(
+            t.elapsed() < Duration::from_secs(5),
+            "the stream stayed listed"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // A film that can't be opened is a problem worth listing; a stranger at the door isn't.
+    let missing = s.core.url("Movies/Gone (2020)/Gone (2020).mkv");
+    let opts = HttpOptions {
+        headers: vec![("Authorization".into(), format!("Bearer {KEY}"))],
+        ..HttpOptions::default()
+    };
+    assert!(CoreStreamDemuxer::open(&missing, opts).is_err());
+    assert!(CoreStreamDemuxer::open(&s.core.url(film), HttpOptions::default()).is_err());
+    let wrong = HttpOptions {
+        headers: vec![("Authorization".into(), "Bearer wrong".into())],
+        ..HttpOptions::default()
+    };
+    assert!(CoreStreamDemuxer::open(&s.core.url(film), wrong).is_err());
+    let t = Instant::now();
+    let events = loop {
+        let e = get(a, "/api/events", Some(ADMIN)).json();
+        if !e.get("events").unwrap().arr().is_empty() || t.elapsed() > Duration::from_secs(5) {
+            break e;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let list = events.get("events").unwrap().arr();
+    assert_eq!(list.len(), 1, "{}", events.to_json());
+    assert_eq!(list[0].s("kind"), "stream");
+    assert!(
+        list[0].s("message").contains("Gone"),
+        "{}",
+        list[0].s("message")
+    );
+    assert_eq!(
+        post_json(a, "/api/events/clear", Some(ADMIN), "{}").status,
+        200
+    );
+    assert!(get(a, "/api/events", Some(ADMIN))
+        .json()
+        .get("events")
+        .unwrap()
+        .arr()
+        .is_empty());
+
+    // The machine, the library's size, and a newer release (looked up in the background).
+    let t = Instant::now();
+    let sys = loop {
+        let v = get(a, "/api/system", Some(ADMIN)).json();
+        if v.get("update").unwrap().get("latest").is_some() || t.elapsed() > Duration::from_secs(5)
+        {
+            break v;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let up = sys.get("update").unwrap();
+    assert_eq!(
+        (up.s("latest"), up.get("available").and_then(Value::bool)),
+        ("99.0.0", Some(true))
+    );
+    assert_eq!((sys.n("movies"), sys.n("shows")), (2.0, 1.0));
+    assert!(sys.n("library_bytes") > 0.0);
+    assert!(sys.get("uptime").is_some());
+    if cfg!(target_os = "linux") {
+        let m = sys.get("machine").unwrap();
+        assert!(m.get("disk").unwrap().n("free") > 0.0);
+        assert!(m.get("memory").unwrap().n("total") > 0.0);
+    }
+
+    // Player keys don't get in.
+    for path in ["/api/playing", "/api/events", "/api/tmdb/search?q=x"] {
+        assert_eq!(get(a, path, Some(KEY)).status, 403, "{path}");
+    }
+    assert_eq!(
+        post_json(a, "/api/library/match", Some(KEY), "{}").status,
+        403
+    );
+}

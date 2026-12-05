@@ -5,13 +5,15 @@
 //! Zero external HTTP/TLS crates: `http://` (used by offline tests) runs over stdlib
 //! `TcpStream`, and `https://` shells out to `curl` with a 20 s timeout.
 
-use crate::catalog::{write_atomic_private, Catalog};
+use crate::catalog::{write_atomic_private, Catalog, Kind};
 use crate::json::{self, Value};
+use crate::names::norm_title;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -19,6 +21,10 @@ const DEFAULT_API_BASE: &str = "https://api.themoviedb.org/3";
 const DEFAULT_IMG_BASE: &str = "https://image.tmdb.org/t/p";
 /// Matches `tmetaVersion` in `engine/tmdb.go`.
 const TMETA_VERSION: i64 = 5;
+/// Shows also keep TMDB's season list and last aired episode (for missing episodes).
+const SHOW_VERSION: i64 = 6;
+/// How often a show still airing has its details and seasons looked up again.
+const AIRING_RECHECK: f64 = 3.0 * 86400.0;
 
 pub struct Tmdb {
     dir: PathBuf,
@@ -26,6 +32,8 @@ pub struct Tmdb {
     api_base: String,
     img_base: String,
     mu: Mutex<()>,
+    /// Requests that got no answer since `take_failures` last looked.
+    failures: AtomicUsize,
 }
 
 impl Tmdb {
@@ -36,6 +44,7 @@ impl Tmdb {
             api_base: DEFAULT_API_BASE.to_string(),
             img_base: DEFAULT_IMG_BASE.to_string(),
             mu: Mutex::new(()),
+            failures: AtomicUsize::new(0),
         }
     }
 
@@ -44,6 +53,11 @@ impl Tmdb {
         self.api_base = api_base.into().trim_end_matches('/').to_string();
         self.img_base = img_base.into().trim_end_matches('/').to_string();
         self
+    }
+
+    /// How many requests failed (no answer, or not JSON) since the last call.
+    pub fn take_failures(&self) -> usize {
+        self.failures.swap(0, Ordering::Relaxed)
     }
 
     pub fn configured(&self) -> bool {
@@ -142,11 +156,12 @@ impl Tmdb {
             };
             if tid > 0 {
                 let key = tid.to_string();
-                let fresh = shows
-                    .get(&key)
-                    .is_some_and(|v| v.n("v") as i64 >= TMETA_VERSION);
+                let airing = shows.get(&key).is_some_and(still_airing);
+                let fresh = shows.get(&key).is_some_and(|v| {
+                    v.n("v") as i64 >= SHOW_VERSION && !(airing && now - v.n("at") > AIRING_RECHECK)
+                });
                 if !fresh {
-                    if let Some(meta) = self.fetch_show(tid) {
+                    if let Some(meta) = self.fetch_show(tid, now) {
                         shows.insert(key, meta);
                         updated += 1;
                     }
@@ -154,9 +169,12 @@ impl Tmdb {
                 for &sni in &show.seasons {
                     let sn = catalog.item(sni);
                     let skey = format!("{tid}/{}", sn.season);
-                    if let std::collections::hash_map::Entry::Vacant(e) = seasons.entry(skey) {
+                    let stale = seasons
+                        .get(&skey)
+                        .is_none_or(|s| airing && now - s.n("at") > AIRING_RECHECK);
+                    if stale {
                         if let Some(sm) = self.fetch_season(tid, sn.season, now) {
-                            e.insert(sm);
+                            seasons.insert(skey, sm);
                             updated += 1;
                         }
                     }
@@ -190,65 +208,221 @@ impl Tmdb {
         } else {
             format!("{}{path}?{}", self.api_base, qs.join("&"))
         };
-        let bytes = fetch_bytes(&url, bearer).ok()?;
-        let text = std::str::from_utf8(&bytes).ok()?;
-        json::parse(text).ok()
+        let got = fetch_bytes(&url, bearer)
+            .ok()
+            .and_then(|b| String::from_utf8(b).ok())
+            .and_then(|t| json::parse(&t).ok());
+        if got.is_none() {
+            self.failures.fetch_add(1, Ordering::Relaxed);
+        }
+        got
     }
 
     fn search_movie(&self, title: &str, year: i32) -> Option<i64> {
+        self.search_one(Kind::Movie, title, year)
+    }
+
+    fn search_tv(&self, title: &str, year: i32) -> Option<i64> {
+        self.search_one(Kind::Show, title, year)
+    }
+
+    /// The one result that really is this title: the name matches (or TMDB gave none to
+    /// judge by) and the year is within one. Anything less stays unmatched, for a person.
+    fn search_one(&self, kind: Kind, title: &str, year: i32) -> Option<i64> {
+        let (path, year_key) = search_path(kind);
         let mut params = vec![("query", title.to_string())];
         if year > 0 {
-            params.push(("year", year.to_string()));
+            params.push((year_key, year.to_string()));
         }
-        let v = self.get_json("/search/movie", &params)?;
-        let id = v
-            .get("results")
-            .and_then(|r| r.arr().first())
-            .map(|r| r.n("id") as i64)
-            .unwrap_or(0);
-        if id > 0 {
+        let v = self.get_json(path, &params)?;
+        if let Some(id) = pick(
+            v.get("results").map(Value::arr).unwrap_or_default(),
+            title,
+            year,
+        ) {
             return Some(id);
         }
         if year > 0 {
-            let v2 = self.get_json("/search/movie", &[("query", title.to_string())])?;
-            let id2 = v2
-                .get("results")
-                .and_then(|r| r.arr().first())
-                .map(|r| r.n("id") as i64)
-                .unwrap_or(0);
-            if id2 > 0 {
-                return Some(id2);
-            }
+            // Release years differ by country; a wider look still needs the name to match.
+            let v2 = self.get_json(path, &[("query", title.to_string())])?;
+            return pick(
+                v2.get("results").map(Value::arr).unwrap_or_default(),
+                title,
+                year,
+            );
         }
         None
     }
 
-    fn search_tv(&self, title: &str, year: i32) -> Option<i64> {
-        let mut params = vec![("query", title.to_string())];
-        if year > 0 {
-            params.push(("first_air_date_year", year.to_string()));
+    /// Candidates for a person to choose from: id, title, year, poster and overview.
+    /// `None` when TMDB couldn't be asked.
+    pub fn search(&self, kind: Kind, query: &str, year: i32) -> Option<Vec<Value>> {
+        if !self.configured() || query.trim().is_empty() {
+            return None;
         }
-        let v = self.get_json("/search/tv", &params)?;
-        let id = v
+        let (path, year_key) = search_path(kind);
+        let mut params = vec![("query", query.trim().to_string())];
+        if year > 0 {
+            params.push((year_key, year.to_string()));
+        }
+        let v = self.get_json(path, &params)?;
+        let out = v
             .get("results")
-            .and_then(|r| r.arr().first())
-            .map(|r| r.n("id") as i64)
-            .unwrap_or(0);
-        if id > 0 {
-            return Some(id);
+            .map(Value::arr)
+            .unwrap_or_default()
+            .iter()
+            .filter(|r| r.n("id") > 0.0)
+            .take(12)
+            .map(|r| {
+                let (name, date) = result_name(r);
+                let mut o = Value::obj();
+                o.push("tmdb", r.n("id") as i64);
+                o.push("title", name);
+                if let Some(y) = year_of(date) {
+                    o.push("year", y);
+                }
+                push_nonempty(&mut o, "poster", r.s("poster_path"));
+                let ov: String = r.s("overview").chars().take(280).collect();
+                push_nonempty(&mut o, "overview", &ov);
+                o
+            })
+            .collect();
+        Some(out)
+    }
+
+    /// Sets a film's or show's TMDB title by hand: its details (and the seasons given) are
+    /// fetched now, and the choice is kept through later syncs.
+    pub fn pin(&self, folder: &str, kind: Kind, id: i64, seasons: &[i32]) -> Result<(), String> {
+        if !self.configured() {
+            return Err("TMDB has no key".into());
         }
-        if year > 0 {
-            let v2 = self.get_json("/search/tv", &[("query", title.to_string())])?;
-            let id2 = v2
-                .get("results")
-                .and_then(|r| r.arr().first())
-                .map(|r| r.n("id") as i64)
-                .unwrap_or(0);
-            if id2 > 0 {
-                return Some(id2);
+        if folder.is_empty() || id <= 0 {
+            return Err("nothing to match".into());
+        }
+        let _guard = self.mu.lock().unwrap_or_else(|p| p.into_inner());
+        let now = unix_now() as f64;
+        let no_answer = || "TMDB didn't answer; try again".to_string();
+        let key = id.to_string();
+        match kind {
+            Kind::Movie => {
+                let meta = self.fetch_movie(id).ok_or_else(no_answer)?;
+                let path = self.dir.join("movies.json");
+                let mut movies = read_map(&path);
+                movies.insert(key, meta);
+                save_map(&path, &movies);
+            }
+            Kind::Show => {
+                let meta = self.fetch_show(id, now).ok_or_else(no_answer)?;
+                let path = self.dir.join("shows.json");
+                let mut shows = read_map(&path);
+                shows.insert(key, meta);
+                save_map(&path, &shows);
+                let spath = self.dir.join("seasons.json");
+                let mut all = read_map(&spath);
+                for &n in seasons {
+                    if let Some(sm) = self.fetch_season(id, n, now) {
+                        all.insert(format!("{id}/{n}"), sm);
+                    }
+                }
+                save_map(&spath, &all);
+            }
+            _ => return Err("only films and shows are matched".into()),
+        }
+        let mpath = self.dir.join("matches.json");
+        let mut matches = read_map(&mpath);
+        let mut m = Value::obj();
+        m.push("id", id);
+        m.push("at", now);
+        m.push("pinned", true);
+        matches.insert(folder.to_string(), m);
+        save_map(&mpath, &matches);
+        Ok(())
+    }
+
+    /// What each folder was matched to: (TMDB id, 0 when nothing fitted; set by hand).
+    pub fn matches(&self) -> HashMap<String, (i64, bool)> {
+        read_map(&self.dir.join("matches.json"))
+            .into_iter()
+            .map(|(k, v)| {
+                let pinned = v.get("pinned").and_then(Value::bool).unwrap_or(false);
+                (k, (v.n("id") as i64, pinned))
+            })
+            .collect()
+    }
+
+    /// Episodes TMDB says have aired that aren't in the library, by show item id:
+    /// `[(season, [episode…])]`. Specials are left out. Shows whose details predate the
+    /// season list are skipped until the next sync.
+    pub fn missing(&self, catalog: &Catalog) -> HashMap<String, Vec<(i32, Vec<i32>)>> {
+        let matches = self.matches();
+        let shows = read_map(&self.dir.join("shows.json"));
+        let seasons = read_map(&self.dir.join("seasons.json"));
+        let today = civil_date(unix_now());
+        let mut out = HashMap::new();
+        for &si in &catalog.shows {
+            let show = catalog.item(si);
+            let Some(&(tid, _)) = matches.get(show.folder()).filter(|m| m.0 > 0) else {
+                continue;
+            };
+            let Some(meta) = shows.get(&tid.to_string()) else {
+                continue;
+            };
+            let Some(list) = meta.get("seasons_tmdb").map(Value::arr) else {
+                continue;
+            };
+            let have: std::collections::HashSet<(i32, i32)> = catalog
+                .episodes_of(si)
+                .iter()
+                .map(|&e| (catalog.item(e).season, catalog.item(e).episode))
+                .collect();
+            let last = meta.get("last_aired");
+            let (ls, le) = last.map_or((0, 0), |l| (l.n("s") as i32, l.n("e") as i32));
+            let mut gaps = Vec::new();
+            for s in list {
+                let n = s.n("n") as i32;
+                if n <= 0 {
+                    continue;
+                }
+                let aired: Vec<i32> = match seasons
+                    .get(&format!("{tid}/{n}"))
+                    .and_then(|sm| sm.get("episodes"))
+                    .filter(|e| matches!(e, Value::Obj(_)))
+                {
+                    Some(Value::Obj(eps)) => eps
+                        .iter()
+                        .filter(|(_, em)| {
+                            let d = em.s("date");
+                            !d.is_empty() && d <= today.as_str()
+                        })
+                        .filter_map(|(k, _)| k.parse().ok())
+                        .collect(),
+                    _ => {
+                        let d = s.s("date");
+                        if d.is_empty() || d > today.as_str() || (ls > 0 && n > ls) {
+                            continue;
+                        }
+                        let mut count = s.n("eps") as i32;
+                        if n == ls && le > 0 {
+                            count = count.min(le);
+                        }
+                        (1..=count).collect()
+                    }
+                };
+                let mut gone: Vec<i32> = aired
+                    .into_iter()
+                    .filter(|&e| !have.contains(&(n, e)))
+                    .collect();
+                gone.sort_unstable();
+                gone.dedup();
+                if !gone.is_empty() {
+                    gaps.push((n, gone));
+                }
+            }
+            if !gaps.is_empty() {
+                out.insert(show.id.clone(), gaps);
             }
         }
-        None
+        out
     }
 
     fn fetch_movie(&self, id: i64) -> Option<Value> {
@@ -315,7 +489,7 @@ impl Tmdb {
         Some(m)
     }
 
-    fn fetch_show(&self, id: i64) -> Option<Value> {
+    fn fetch_show(&self, id: i64, now: f64) -> Option<Value> {
         let v = self.get_json(
             &format!("/tv/{id}"),
             &[
@@ -384,7 +558,33 @@ impl Tmdb {
             m.push("studio", studio);
         }
         push_nonempty(&mut m, "status", v.s("status"));
-        m.push("v", TMETA_VERSION);
+        let seasons: Vec<Value> = v
+            .get("seasons")
+            .map(Value::arr)
+            .unwrap_or_default()
+            .iter()
+            .map(|s| {
+                let mut o = Value::obj();
+                o.push("n", s.n("season_number") as i64);
+                o.push("eps", s.n("episode_count") as i64);
+                push_nonempty(&mut o, "date", s.s("air_date"));
+                o
+            })
+            .collect();
+        if !seasons.is_empty() {
+            m.push("seasons_tmdb", Value::Arr(seasons));
+        }
+        if let Some(l) = v
+            .get("last_episode_to_air")
+            .filter(|l| matches!(l, Value::Obj(_)))
+        {
+            let mut o = Value::obj();
+            o.push("s", l.n("season_number") as i64);
+            o.push("e", l.n("episode_number") as i64);
+            m.push("last_aired", o);
+        }
+        m.push("at", now);
+        m.push("v", SHOW_VERSION);
         Some(m)
     }
 
@@ -426,6 +626,81 @@ impl Tmdb {
 }
 
 // ---------- TMDB response helpers ----------
+
+fn search_path(kind: Kind) -> (&'static str, &'static str) {
+    match kind {
+        Kind::Movie => ("/search/movie", "year"),
+        _ => ("/search/tv", "first_air_date_year"),
+    }
+}
+
+/// A search result's name and date (films and shows name them differently).
+fn result_name(r: &Value) -> (&str, &str) {
+    if r.get("title").is_some() || r.get("release_date").is_some() {
+        (r.s("title"), r.s("release_date"))
+    } else {
+        (r.s("name"), r.s("first_air_date"))
+    }
+}
+
+/// Whether two names are the same title: equal once lower-cased and stripped of
+/// punctuation, or one holds all the other's words with most of its own.
+fn same_title(a: &str, b: &str) -> bool {
+    let (a, b) = (norm_title(a), norm_title(b));
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if a == b {
+        return true;
+    }
+    let wa: Vec<&str> = a.split(' ').collect();
+    let wb: Vec<&str> = b.split(' ').collect();
+    let common = wa.iter().filter(|w| wb.contains(w)).count();
+    let (small, big) = (wa.len().min(wb.len()), wa.len().max(wb.len()));
+    common == small && common * 3 >= big * 2
+}
+
+/// The first of TMDB's top results that is this title, from this year (±1).
+fn pick(results: &[Value], title: &str, year: i32) -> Option<i64> {
+    results.iter().take(8).find_map(|r| {
+        let id = r.n("id") as i64;
+        if id <= 0 {
+            return None;
+        }
+        let (name, date) = result_name(r);
+        let original = if r.get("original_title").is_some() {
+            r.s("original_title")
+        } else {
+            r.s("original_name")
+        };
+        // Nothing to judge by: take TMDB's word for it.
+        let unnamed = name.is_empty() && original.is_empty();
+        let named = unnamed || same_title(name, title) || same_title(original, title);
+        let ry = year_of(date).unwrap_or(0) as i32;
+        let dated = year == 0 || ry == 0 || (ry - year).abs() <= 1;
+        (named && dated).then_some(id)
+    })
+}
+
+/// Whether a show is still making episodes (worth looking up again now and then).
+fn still_airing(meta: &Value) -> bool {
+    !matches!(meta.s("status"), "Ended" | "Canceled" | "Cancelled")
+}
+
+/// `YYYY-MM-DD` (UTC) for Unix seconds.
+fn civil_date(secs: i64) -> String {
+    // Howard Hinnant's days-to-civil.
+    let z = secs.div_euclid(86400) + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}")
+}
 
 fn push_nonempty(obj: &mut Value, k: &str, v: &str) {
     if !v.is_empty() {
@@ -558,7 +833,7 @@ fn url_encode(s: &str) -> String {
 
 // ---------- lightweight HTTP/HTTPS GET ----------
 
-fn fetch_bytes(url: &str, bearer: Option<&str>) -> std::io::Result<Vec<u8>> {
+pub(crate) fn fetch_bytes(url: &str, bearer: Option<&str>) -> std::io::Result<Vec<u8>> {
     if let Some(rest) = url.strip_prefix("http://") {
         fetch_http(rest, bearer)
     } else if url.starts_with("https://") {
@@ -656,4 +931,45 @@ fn fetch_http(rest: &str, bearer: Option<&str>) -> std::io::Result<Vec<u8>> {
         }
     }
     Ok(body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dates() {
+        assert_eq!(civil_date(0), "1970-01-01");
+        assert_eq!(civil_date(951_782_400), "2000-02-29");
+        assert_eq!(civil_date(1_796_428_800), "2026-12-05");
+    }
+
+    #[test]
+    fn titles_that_are_the_same() {
+        assert!(same_title("Dune: Part Two", "Dune Part Two"));
+        assert!(same_title("The Office (US)", "The Office US"));
+        assert!(same_title("Severance", "severance"));
+        assert!(!same_title("Dune", "Dune Part Two"));
+        assert!(!same_title("ghost of the", "Ghost"));
+        assert!(!same_title("", "x"));
+    }
+
+    #[test]
+    fn picks_only_a_real_match() {
+        let r = |id: i64, title: &str, date: &str| {
+            let mut o = Value::obj();
+            o.push("id", id);
+            o.push("title", title);
+            o.push("release_date", date);
+            o
+        };
+        let results = vec![r(1, "Dune", "1984-12-14"), r(2, "Dune", "2021-09-15")];
+        assert_eq!(pick(&results, "Dune", 2021), Some(2));
+        assert_eq!(pick(&results, "Dune", 0), Some(1));
+        assert_eq!(pick(&results, "Dune", 1999), None);
+        assert_eq!(pick(&results, "Some Home Video", 0), None);
+        let mut bare = Value::obj();
+        bare.push("id", 7);
+        assert_eq!(pick(&[bare], "Anything", 2020), Some(7));
+    }
 }

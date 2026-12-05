@@ -44,6 +44,11 @@ pub const ROUTES: &[(&str, &str)] = &[
     ("POST", "/api/pair/deny"),
     ("POST", "/api/devices/{id}/revoke"),
     ("POST", "/api/tmdb/sync"),
+    ("GET", "/api/tmdb/search"),
+    ("POST", "/api/library/match"),
+    ("GET", "/api/playing"),
+    ("GET", "/api/events"),
+    ("POST", "/api/events/clear"),
     ("GET", "/api/jobs"),
     ("POST", "/api/jobs"),
     ("POST", "/api/jobs/{id}/{action}"),
@@ -359,14 +364,44 @@ pub fn handle(core: &Handle, local: SocketAddr, req: &Request) -> Response {
             if !who.as_ref().is_some_and(Who::is_admin) {
                 return err(403, "admin");
             }
-            let c = app.catalog();
-            json(
-                200,
-                &map(vec![
-                    ("movies", list(&c, &app.watch, &c.movies)),
-                    ("shows", list(&c, &app.watch, &c.shows)),
-                ]),
-            )
+            json(200, &admin_library(core))
+        }
+        ["api", "library", "match"] => {
+            only!("POST");
+            if !who.as_ref().is_some_and(Who::is_admin) {
+                return err(403, "admin");
+            }
+            library_match(core, req)
+        }
+        ["api", "tmdb", "search"] => {
+            only!("GET");
+            if !who.as_ref().is_some_and(Who::is_admin) {
+                return err(403, "admin");
+            }
+            tmdb_search(core, req)
+        }
+        ["api", "playing"] => {
+            only!("GET");
+            if !who.as_ref().is_some_and(Who::is_admin) {
+                return err(403, "admin");
+            }
+            json(200, &map(vec![("playing", playing(core))]))
+        }
+        ["api", "events"] => {
+            only!("GET");
+            if !who.as_ref().is_some_and(Who::is_admin) {
+                return err(403, "admin");
+            }
+            let evs: Vec<Value> = app.events.list().iter().map(|e| e.to_json()).collect();
+            json(200, &map(vec![("events", Value::Arr(evs))]))
+        }
+        ["api", "events", "clear"] => {
+            only!("POST");
+            if !who.as_ref().is_some_and(Who::is_admin) {
+                return err(403, "admin");
+            }
+            app.events.clear();
+            json(200, &map(vec![("ok", true.into())]))
         }
         ["api", "library", "delete"] => {
             only!("POST");
@@ -397,11 +432,37 @@ pub fn handle(core: &Handle, local: SocketAddr, req: &Request) -> Response {
             }
             let c = app.catalog();
             let st = core.stats();
+            let (latest, checking) = app.updates.latest();
+            let mut update = Value::obj();
+            if let Some(l) = &latest {
+                update.push("latest", l.as_str());
+                update.push("available", crate::system::newer(l, crate::VERSION));
+            }
+            if checking {
+                update.push("checking", true);
+            }
+            if app.updates.failed() {
+                update.push("failed", true);
+            }
+            let size: i64 = c
+                .movies
+                .iter()
+                .chain(&c.shows)
+                .map(|&i| c.item(i).size)
+                .sum();
             json(
                 200,
                 &map(vec![
                     ("name", app.name.as_str().into()),
-                    ("version", env!("CARGO_PKG_VERSION").into()),
+                    ("version", crate::VERSION.into()),
+                    ("update", update),
+                    ("uptime", (app.started.elapsed().as_secs() as i64).into()),
+                    ("machine", crate::system::machine(&app.root, &app.cpu)),
+                    ("movies", (c.movies.len() as i64).into()),
+                    ("shows", (c.shows.len() as i64).into()),
+                    ("library_bytes", size.into()),
+                    ("playing", (core.playing().len() as i64).into()),
+                    ("problems", (app.events.list().len() as i64).into()),
                     ("core_port", core.addr().port().into()),
                     ("items", (c.len() as i64).into()),
                     ("jobs_active", (app.ingest.active_count() as i64).into()),
@@ -555,7 +616,7 @@ pub fn hello(core: &Handle, local: SocketAddr) -> Value {
         ("lan", lan.into()),
         ("api", 1i32.into()),
         ("pair", core.app().auth.required().into()),
-        ("version", env!("CARGO_PKG_VERSION").into()),
+        ("version", crate::VERSION.into()),
         ("core_port", core.addr().port().into()),
     ])
 }
@@ -1103,6 +1164,205 @@ fn jobs_add(core: &Handle, req: &Request) -> Response {
         Ok(job) => json(200, &map(vec![("ok", true.into()), ("job", job.to_json())])),
         Err((s, m)) => err(s, &m),
     }
+}
+
+/// The library for the admin page: each film and show as the apps see it, plus whether
+/// TMDB matched it (`match`: `ok`, `none` when nothing fitted, `pending` before the first
+/// lookup, `off` without a TMDB key), whether that was set by hand, and a show's aired
+/// episodes that aren't here (`missing`).
+fn admin_library(core: &Handle) -> Value {
+    let app = core.app();
+    let c = app.catalog();
+    let (matches, missing) = match app.tmdb.as_ref().filter(|t| t.configured()) {
+        Some(t) => (Some(t.matches()), t.missing(&c)),
+        None => (None, Default::default()),
+    };
+    let shape = Shape {
+        slim: true,
+        no_chapters: true,
+        ..Shape::default()
+    };
+    let one = |i: usize| {
+        let it = c.item(i);
+        let mut v = item_json(&c, &app.watch, i, shape);
+        let (state, pinned) = match &matches {
+            None => ("off", false),
+            Some(m) => match m.get(it.folder()) {
+                Some(&(id, pinned)) if id > 0 => ("ok", pinned),
+                Some(_) => ("none", false),
+                None => ("pending", false),
+            },
+        };
+        v.push("match", state);
+        if pinned {
+            v.push("pinned", true);
+        }
+        if let Some(gaps) = missing.get(&it.id) {
+            let n: usize = gaps.iter().map(|(_, e)| e.len()).sum();
+            let list: Vec<Value> = gaps
+                .iter()
+                .map(|(s, eps)| {
+                    map(vec![
+                        ("season", (*s).into()),
+                        (
+                            "episodes",
+                            Value::Arr(eps.iter().map(|&e| e.into()).collect()),
+                        ),
+                    ])
+                })
+                .collect();
+            v.push("missing", Value::Arr(list));
+            v.push("missing_count", n as i64);
+        }
+        v
+    };
+    map(vec![
+        (
+            "movies",
+            Value::Arr(c.movies.iter().map(|&i| one(i)).collect()),
+        ),
+        (
+            "shows",
+            Value::Arr(c.shows.iter().map(|&i| one(i)).collect()),
+        ),
+    ])
+}
+
+/// `{id, tmdb}`: matches a film or show to the TMDB title a person picked.
+fn library_match(core: &Handle, req: &Request) -> Response {
+    let b = match read_json_body(req) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let app = core.app();
+    let Some(tmdb) = app.tmdb.as_ref().filter(|t| t.configured()) else {
+        return err(503, "TMDB has no key");
+    };
+    let tid = b.n("tmdb") as i64;
+    let cat = app.catalog();
+    let Some(it) = cat.get(b.s("id")) else {
+        return err(404, "item not found");
+    };
+    if !matches!(it.kind, Kind::Movie | Kind::Show) {
+        return err(400, "only films and shows are matched");
+    }
+    let seasons: Vec<i32> = it.seasons.iter().map(|&s| cat.item(s).season).collect();
+    if let Err(e) = tmdb.pin(it.folder(), it.kind, tid, &seasons) {
+        return err(502, &e);
+    }
+    let id = it.id.clone();
+    drop(cat);
+    app.refresh(true);
+    let c = app.catalog();
+    let item = c
+        .index(&id)
+        .map(|i| item_json(&c, &app.watch, i, Shape::default()))
+        .unwrap_or(Value::Null);
+    json(200, &map(vec![("ok", true.into()), ("item", item)]))
+}
+
+/// `?q=&kind=movie|show&year=`, or `?id=` for an item's own title and kind: TMDB's
+/// candidates.
+fn tmdb_search(core: &Handle, req: &Request) -> Response {
+    let app = core.app();
+    let Some(tmdb) = app.tmdb.as_ref().filter(|t| t.configured()) else {
+        return err(503, "TMDB has no key");
+    };
+    let cat = app.catalog();
+    let of = req.query("id").and_then(|id| cat.get(id));
+    let kind = match (req.query("kind"), of) {
+        (Some("movie"), _) => Kind::Movie,
+        (Some("show"), _) => Kind::Show,
+        (_, Some(it)) => it.kind,
+        _ => Kind::Movie,
+    };
+    let q = req
+        .query("q")
+        .filter(|q| !q.trim().is_empty())
+        .map(str::to_string)
+        .or_else(|| of.map(|it| it.title.clone()))
+        .unwrap_or_default();
+    let year = req.query("year").and_then(|y| y.parse().ok()).unwrap_or(0);
+    if q.trim().is_empty() {
+        return err(400, "q is required");
+    }
+    match tmdb.search(kind, &q, year) {
+        Some(results) => json(
+            200,
+            &map(vec![
+                ("kind", kind.name().into()),
+                ("query", q.as_str().into()),
+                ("results", Value::Arr(results)),
+            ]),
+        ),
+        None => err(502, "TMDB didn't answer; try again"),
+    }
+}
+
+/// What's streaming now: the device, the title, since when, and how far in.
+fn playing(core: &Handle) -> Value {
+    let app = core.app();
+    let c = app.catalog();
+    let devices = app.auth.list_devices();
+    let by_rel: std::collections::HashMap<&str, usize> = c
+        .items()
+        .iter()
+        .enumerate()
+        .filter(|(_, it)| !it.rel.is_empty())
+        .map(|(i, it)| (it.rel.as_str(), i))
+        .collect();
+    let out: Vec<Value> = core
+        .playing()
+        .into_iter()
+        .map(|p| {
+            let mut v = Value::obj();
+            match p
+                .device
+                .as_deref()
+                .and_then(|d| devices.iter().find(|x| x.id == d))
+            {
+                Some(d) => {
+                    v.push("device", d.name.as_str());
+                    v.push("device_kind", d.kind.as_str());
+                }
+                None => v.push("device", "This computer"),
+            }
+            match by_rel.get(p.rel.as_str()).map(|&i| c.item(i)) {
+                Some(it) => {
+                    v.push("id", it.id.as_str());
+                    v.push("type", it.kind.name());
+                    v.push("title", it.title.as_str());
+                    if it.kind == Kind::Episode {
+                        let show = c
+                            .get(&it.show_id)
+                            .and_then(|s| s.meta.as_ref().map(|m| m.s("title").to_string()))
+                            .filter(|t| !t.is_empty())
+                            .unwrap_or_else(|| it.show.clone());
+                        v.push("show", show);
+                        v.push("season", it.season);
+                        v.push("episode", it.episode);
+                    } else if let Some(t) = it
+                        .meta
+                        .as_ref()
+                        .map(|m| m.s("title"))
+                        .filter(|t| !t.is_empty())
+                    {
+                        v.set("title", t);
+                    }
+                    if let Some(w) = app.watch.get(&it.id) {
+                        v.push("pos", w.pos);
+                        if w.dur > 0 {
+                            v.push("dur", w.dur);
+                        }
+                    }
+                }
+                None => v.push("title", p.rel.rsplit('/').next().unwrap_or("")),
+            }
+            v.push("since", p.since);
+            v
+        })
+        .collect();
+    Value::Arr(out)
 }
 
 fn library_delete(core: &Handle, req: &Request) -> Response {

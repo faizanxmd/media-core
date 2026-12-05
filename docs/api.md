@@ -37,3 +37,15 @@ On port 8780.
 - Server: `GET /api/setup/config`, `POST /api/setup/config {library?, make_folders?, name?, tmdb_key?}` (restarts the engine; refused while something plays or downloads), `GET /api/busy` (`{busy, why}`: whether something plays or downloads, as `upgrade` checks it), `GET /api/tools`.
 
 The routes are registered with Go's `http.ServeMux` patterns, so `grep -n HandleFunc engine/*.go` lists every one; `engine/auth_test.go` checks each needs a key.
+
+## core-engine admin (`player/server`)
+
+On core-engine's one HTTP port (8790), for admin keys only (`403 {"error": "admin"}` for a player key). `player/server/src/api.rs` `ROUTES` lists every route, and `tests/api.rs` checks each needs a key.
+
+- Downloads: `POST /api/jobs {url, kind?, title?, year?, season?, episode?}`. With only `url` (or `kind: "auto"`) the job shows a title read from the link while it downloads, and once the files are in, the engine reads the biggest video's, its folders', the archive's and the link's names to decide film or show, title, year, season and episode. A season pack joins a show folder already in the library. `GET /api/jobs`, `POST /api/jobs/{id}/{pause|resume|cancel}`, `POST /api/clear`.
+- Library: `GET /api/library` gives `{movies, shows}` as the apps see them, plus `match` (`ok`, `none` when TMDB had nothing that fits, `pending` before the first lookup, `off` without a TMDB key), `pinned` (matched by hand), and for shows `missing` (`[{season, episodes}]`, aired episodes not in the library, specials left out) and `missing_count`. `POST /api/library/delete {id}`, `POST /api/library/rescan`.
+- Matching: `GET /api/tmdb/search?q=&kind=movie|show&year=` (or `?id=` for an item's own title and kind) gives `{kind, query, results: [{tmdb, title, year, poster, overview}]}`. `POST /api/library/match {id, tmdb}` sets a film or show to that title, fetches its details at once, and keeps the choice through later syncs. `POST /api/tmdb/sync` looks up what's new (also at start and twice a day; shows still airing are looked up again every three days). Automatic matching only takes a result whose name matches and whose year is within one; anything else is left as `none`.
+- Now playing: `GET /api/playing` gives `{playing: [{device, device_kind, id, type, title, show?, season?, episode?, pos?, dur?, since}]}`, one per device and title.
+- Problems: `GET /api/events` gives `{events: [{at, kind, message}]}`, newest first, at most 100 (kept in `<state>/events.json`): failed downloads, films that wouldn't open, TMDB not answering. `POST /api/events/clear`.
+- Server: `GET /api/system` gives `name`, `version`, `update {latest, available, checking?, failed?}` (GitHub's newest release, looked up in the background every six hours), `uptime`, `machine {disk {total, free}, memory {total, available, engine}, cpu, load, cpus}` (what can't be read is left out), `movies`, `shows`, `library_bytes`, `playing`, `problems`, and the stream counters. `GET /api/tools`.
+- Devices: `GET /api/devices` (`{devices, waiting}`), `GET /api/pair/{code}`, `POST /api/pair/approve`, `POST /api/pair/deny`, `POST /api/devices/{id}/revoke`.

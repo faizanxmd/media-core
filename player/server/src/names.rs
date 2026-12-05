@@ -304,9 +304,269 @@ pub fn lang_name(code: &str) -> &'static str {
     ""
 }
 
+/// What a download's name says it is: `Dune.Part.Two.2024.2160p.WEB-DL…` is a film from
+/// 2024, `Severance.S02E03.1080p…` an episode, `The.Bear.S03.1080p…` a season.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Release {
+    pub title: String,
+    pub year: i32,
+    /// 0 when the name holds none.
+    pub season: i32,
+    pub episode: i32,
+    /// The name marks a season or an episode.
+    pub show: bool,
+}
+
+/// Words in release names that come after the title: picture, sound, source and group tags.
+const RELEASE_TAGS: &[&str] = &[
+    "2160p",
+    "1440p",
+    "1080p",
+    "1080i",
+    "720p",
+    "576p",
+    "480p",
+    "4k",
+    "uhd",
+    "hdr",
+    "hdr10",
+    "hdr10+",
+    "hdr10plus",
+    "dv",
+    "dovi",
+    "sdr",
+    "web",
+    "web-dl",
+    "webdl",
+    "webrip",
+    "web-rip",
+    "bluray",
+    "blu-ray",
+    "bdrip",
+    "brrip",
+    "bdremux",
+    "remux",
+    "hdtv",
+    "dvdrip",
+    "dvd",
+    "hevc",
+    "avc",
+    "av1",
+    "10bit",
+    "8bit",
+    "atmos",
+    "truehd",
+    "amzn",
+    "nf",
+    "dsnp",
+    "atvp",
+    "hmax",
+    "hulu",
+    "pcok",
+    "proper",
+    "repack",
+    "internal",
+    "multi",
+    "dual",
+    "extended",
+    "unrated",
+    "imax",
+    "remastered",
+    "criterion",
+    "hybrid",
+    "hc",
+    "complete",
+];
+
+/// Tags known by how they start (`DDP5`, `x265`, `AAC2`).
+const RELEASE_TAG_PREFIXES: &[&str] = &[
+    "ddp", "dd+", "dd5", "dd2", "eac3", "ac3", "aac", "dts", "flac", "opus", "x264", "x265",
+    "h264", "h265",
+];
+
+fn year_token(t: &str) -> Option<i32> {
+    let t = t.trim_matches(|c| matches!(c, '(' | ')' | '[' | ']'));
+    (t.len() == 4 && t.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| num(t.as_bytes(), 0, 4))
+        .filter(|y| (1900..=2099).contains(y))
+}
+
+/// `S02`, `S02E03`, `s1e1`, `3x09`: a season or episode mark (and its season).
+fn season_token(t: &str) -> Option<i32> {
+    let b = t.as_bytes();
+    if b.first().is_some_and(|c| c.eq_ignore_ascii_case(&b's')) {
+        let n = digits(b, 1);
+        let rest = &b[1 + n..];
+        let tail_ok = rest.is_empty()
+            || (rest[0].eq_ignore_ascii_case(&b'e') && digits(rest, 1) >= 1)
+            || rest[0] == b'-';
+        if (1..=3).contains(&n) && tail_ok {
+            return Some(num(b, 1, n));
+        }
+    }
+    let n = digits(b, 0);
+    if (1..=2).contains(&n) && b.get(n) == Some(&b'x') && digits(b, n + 1) >= 1 {
+        return Some(num(b, 0, n));
+    }
+    None
+}
+
+fn tag_token(t: &str) -> bool {
+    let l = t
+        .trim_matches(|c| matches!(c, '(' | ')' | '[' | ']'))
+        .to_ascii_lowercase();
+    RELEASE_TAGS.contains(&l.as_str())
+        || RELEASE_TAG_PREFIXES.iter().any(|p| l.starts_with(p))
+        || l.starts_with("web-")
+}
+
+/// Reads a download's file, folder or archive name (extension and all).
+pub fn guess_release(name: &str) -> Release {
+    let mut name = name.trim();
+    if let Some(i) = name.rfind('.') {
+        let e = name[i + 1..].to_ascii_lowercase();
+        let known = [
+            "mkv", "mp4", "m4v", "avi", "mov", "ts", "m2ts", "webm", "zip", "rar", "7z", "torrent",
+        ];
+        if known.contains(&e.as_str()) {
+            name = &name[..i];
+        }
+    }
+    // `www.site.org - Title…` and `[Group] Title…`.
+    if name.to_ascii_lowercase().starts_with("www.") {
+        if let Some(i) = name.find(" - ") {
+            name = &name[i + 3..];
+        }
+    }
+    let mut name = name.trim_start();
+    while name.starts_with('[') {
+        match name.find(']') {
+            Some(i) => name = name[i + 1..].trim_start(),
+            None => break,
+        }
+    }
+    let spaced: String = name
+        .chars()
+        .map(|c| if c == '.' || c == '_' { ' ' } else { c })
+        .collect();
+    let tokens: Vec<&str> = spaced.split_whitespace().collect();
+
+    let mut r = Release::default();
+    let (s, e, named) = ep_parts(&spaced);
+    if e > 0 && (named || s > 0) {
+        r.season = s;
+        r.episode = e;
+        r.show = true;
+    }
+    // Where the title stops: the first tag, season mark or bracket after the first word.
+    let mut stop = tokens.len();
+    for (i, t) in tokens.iter().enumerate().skip(1) {
+        let lower = t.to_ascii_lowercase();
+        let h26 = (lower == "h" || lower == "x")
+            && tokens
+                .get(i + 1)
+                .is_some_and(|n| n.starts_with("26") && n.len() == 3);
+        if let Some(sn) = season_token(t) {
+            if !r.show {
+                r.season = sn;
+                r.show = true;
+            }
+            stop = i;
+            break;
+        }
+        if lower == "season" || lower == "series" {
+            if let Some(n) = tokens.get(i + 1).filter(|n| (1..=2).contains(&n.len())) {
+                let sn = num(n.as_bytes(), 0, digits(n.as_bytes(), 0));
+                if sn > 0 && !r.show {
+                    r.season = sn;
+                    r.show = true;
+                }
+            }
+            stop = i;
+            break;
+        }
+        if tag_token(t) || h26 || (t.starts_with('[') && i > 0) {
+            stop = i;
+            break;
+        }
+    }
+    // The year is the last one before the stop (`Blade Runner 2049 (2017)`), never the first word.
+    let mut cut = stop;
+    if let Some((i, y)) = tokens[..stop]
+        .iter()
+        .enumerate()
+        .skip(1)
+        .rev()
+        .find_map(|(i, t)| year_token(t).map(|y| (i, y)))
+    {
+        r.year = y;
+        cut = i;
+    }
+    let mut words = tokens[..cut].to_vec();
+    while words
+        .last()
+        .is_some_and(|w| w.chars().all(|c| matches!(c, '-' | '(' | '[' | '+')))
+    {
+        words.pop();
+    }
+    r.title = clean(&words.join(" "));
+    r
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn rel(title: &str, year: i32, season: i32, episode: i32, show: bool) -> Release {
+        Release {
+            title: title.into(),
+            year,
+            season,
+            episode,
+            show,
+        }
+    }
+
+    #[test]
+    fn release_names() {
+        let g = guess_release;
+        assert_eq!(
+            g("Dune.Part.Two.2024.2160p.WEB-DL.DDP5.1.Atmos.DV.HDR.H.265-FLUX.mkv"),
+            rel("Dune Part Two", 2024, 0, 0, false)
+        );
+        assert_eq!(
+            g("Severance.S02E03.1080p.WEB.h264-ETHEL.mkv"),
+            rel("Severance", 0, 2, 3, true)
+        );
+        assert_eq!(
+            g("The.Bear.S03.1080p.HULU.WEB-DL.DDP5.1.H.264-NTb"),
+            rel("The Bear", 0, 3, 0, true)
+        );
+        assert_eq!(
+            g("Blade Runner 2049 (2017) 1080p BluRay x264.mp4"),
+            rel("Blade Runner 2049", 2017, 0, 0, false)
+        );
+        assert_eq!(
+            g("2001.A.Space.Odyssey.1968.REMASTERED.1080p.mkv"),
+            rel("2001 A Space Odyssey", 1968, 0, 0, false)
+        );
+        assert_eq!(g("1917.mkv"), rel("1917", 0, 0, 0, false));
+        assert_eq!(g("1917.2019.2160p.mkv"), rel("1917", 2019, 0, 0, false));
+        assert_eq!(
+            g("[Group] Show Name - S01E05 [1080p].mkv"),
+            rel("Show Name", 0, 1, 5, true)
+        );
+        assert_eq!(
+            g("www.site.org - Arrival.2016.720p.mkv"),
+            rel("Arrival", 2016, 0, 0, false)
+        );
+        assert_eq!(
+            g("Dark Season 2 Complete 1080p"),
+            rel("Dark", 0, 2, 0, true)
+        );
+        assert_eq!(g("Fargo 3x04 720p.mkv"), rel("Fargo", 0, 3, 4, true));
+        assert_eq!(g("home_video.mp4"), rel("home video", 0, 0, 0, false));
+    }
 
     #[test]
     fn titles_and_years() {

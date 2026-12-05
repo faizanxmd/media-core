@@ -4,8 +4,10 @@
 use crate::aria2::Aria2;
 use crate::auth::Auth;
 use crate::catalog::{signature, Catalog};
+use crate::events::Events;
 use crate::ingest::Ingest;
 use crate::pair::Pairing;
+use crate::system::{Cpu, Updates};
 use crate::tmdb::Tmdb;
 use crate::watch::Watch;
 use std::path::{Path, PathBuf};
@@ -25,6 +27,14 @@ pub struct App {
     pub tmdb: Option<Tmdb>,
     pub ingest: Ingest,
     pub watch: Watch,
+    /// Recent problems, for the admin page.
+    pub events: Arc<Events>,
+    /// How busy the processors are (`/api/system`).
+    pub cpu: Cpu,
+    /// The newest release, looked up now and then (no URL: never).
+    pub updates: Arc<Updates>,
+    /// When the server started.
+    pub started: Instant,
     catalog: RwLock<Arc<Catalog>>,
     /// The library's signature at the last scan, and when it was last looked at.
     looked: Mutex<(u64, Instant)>,
@@ -50,7 +60,8 @@ impl App {
             None => Watch::memory(),
         };
         let setup_path = state.as_ref().map(|s| s.join("setup.code"));
-        let ingest = Ingest::new(root.to_path_buf(), state.as_deref(), aria);
+        let events = Arc::new(Events::load(state.as_deref()));
+        let ingest = Ingest::new(root.to_path_buf(), state.as_deref(), aria, events.clone());
         App {
             root: root.to_path_buf(),
             state,
@@ -60,6 +71,10 @@ impl App {
             tmdb,
             ingest,
             watch,
+            events,
+            cpu: Cpu::default(),
+            updates: Arc::new(Updates::new("")),
+            started: Instant::now(),
             catalog: RwLock::new(Arc::new(catalog)),
             looked: Mutex::new((sig, Instant::now())),
             scan_mu: Mutex::new(()),
@@ -86,6 +101,15 @@ impl App {
         let n = tmdb.sync_catalog(&cat);
         if n > 0 {
             self.refresh(true);
+        }
+        let failed = tmdb.take_failures();
+        if failed > 0 {
+            self.events.add(
+                "tmdb",
+                format!(
+                    "TMDB didn't answer {failed} lookups; some titles may lack posters and details"
+                ),
+            );
         }
         n
     }

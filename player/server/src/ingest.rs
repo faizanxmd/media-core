@@ -5,12 +5,13 @@
 use crate::aria2::Aria2;
 use crate::auth::rand_hex;
 use crate::catalog::{ext, write_atomic_private, Catalog, Kind, VIDEO_EXT};
+use crate::events::Events;
 use crate::json::{self, Value};
-use crate::names::ep_parts;
+use crate::names::{ep_parts, guess_release, norm_title, split_title_year};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const ARCHIVE_EXT: &[&str] = &["zip", "rar", "7z"];
@@ -135,10 +136,16 @@ pub struct Ingest {
     jobs_path: Option<PathBuf>,
     aria: Option<Aria2>,
     jobs: Mutex<Vec<Job>>,
+    events: Arc<Events>,
 }
 
 impl Ingest {
-    pub fn new(root: PathBuf, state: Option<&Path>, aria: Option<Aria2>) -> Ingest {
+    pub fn new(
+        root: PathBuf,
+        state: Option<&Path>,
+        aria: Option<Aria2>,
+        events: Arc<Events>,
+    ) -> Ingest {
         let jobs_path = state.map(|s| s.join("jobs.json"));
         let mut loaded: Vec<Job> = jobs_path
             .as_deref()
@@ -169,6 +176,7 @@ impl Ingest {
             jobs_path,
             aria,
             jobs: Mutex::new(loaded),
+            events,
         }
     }
 
@@ -201,13 +209,26 @@ impl Ingest {
         if req.url.trim().is_empty() {
             return Err((400, "url is required".into()));
         }
+        // Only a link: what it is gets worked out from the files once they're here.
         let kind = match req.kind.as_str() {
             "movie" | "show" => req.kind.clone(),
-            _ => return Err((400, "kind must be movie or show".into())),
+            "" | "auto" => "auto".to_string(),
+            _ => return Err((400, "kind must be movie, show or auto".into())),
         };
-        let title = sanitize_component(&req.title);
+        let mut title = sanitize_component(&req.title);
+        let mut year = req.year;
         if title.is_empty() {
-            return Err((400, "title is required".into()));
+            let guess = guess_release(&url_name(req.url.trim()));
+            title = sanitize_component(&guess.title);
+            if year == 0 {
+                year = guess.year;
+            }
+        }
+        if title.is_empty() {
+            if kind != "auto" {
+                return Err((400, "title is required".into()));
+            }
+            title = "Download".into();
         }
 
         let id = format!("j_{}", rand_hex(6));
@@ -224,7 +245,7 @@ impl Ingest {
             url: req.url.trim().to_string(),
             kind,
             title,
-            year: req.year,
+            year,
             season: req.season,
             episode: req.episode,
             gid,
@@ -325,12 +346,16 @@ impl Ingest {
                     "active" | "waiting" => job.state = "downloading".into(),
                     "paused" => job.state = "paused".into(),
                     "error" => {
+                        if job.state != "failed" {
+                            job.error = if st.error_message.is_empty() {
+                                "download failed".into()
+                            } else {
+                                st.error_message.clone()
+                            };
+                            self.events
+                                .add("download", format!("{}: {}", job.title, job.error));
+                        }
                         job.state = "failed".into();
-                        job.error = if st.error_message.is_empty() {
-                            "download failed".into()
-                        } else {
-                            st.error_message.clone()
-                        };
                     }
                     "removed" => job.state = "cancelled".into(),
                     "complete" => {
@@ -344,19 +369,23 @@ impl Ingest {
 
             if let Some(job) = ready_to_place {
                 let incoming = self.incoming_dir(&job.id);
-                let result = place_downloaded(&self.root, &incoming, &job);
+                let result = place_downloaded_as(&self.root, &incoming, &job);
                 let mut g = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
                 if let Some(j) = g.iter_mut().find(|j| j.id == job.id) {
                     j.updated = unix_now();
                     match result {
-                        Ok(placed) => {
+                        Ok((placed, as_job)) => {
                             j.state = "done".into();
                             j.placed = placed;
+                            j.kind = as_job.kind;
+                            j.title = as_job.title;
+                            j.year = as_job.year;
                             let _ = std::fs::remove_dir_all(&incoming);
                             let _ = aria.remove(&j.gid);
                             placed_any = true;
                         }
                         Err(e) => {
+                            self.events.add("download", format!("{}: {e}", j.title));
                             j.state = "failed".into();
                             j.error = e;
                         }
@@ -386,12 +415,23 @@ impl Ingest {
 /// subtitle files into the library (`Movies/` or `TV Shows/`), rolling back completely
 /// if any move fails.
 pub fn place_downloaded(root: &Path, incoming: &Path, job: &Job) -> Result<Vec<String>, String> {
+    place_downloaded_as(root, incoming, job).map(|(placed, _)| placed)
+}
+
+/// `place_downloaded`, also giving back what the download turned out to be: for a job
+/// queued with only a link (`kind` "auto"), the film or show read from the files' names.
+pub fn place_downloaded_as(
+    root: &Path,
+    incoming: &Path,
+    job: &Job,
+) -> Result<(Vec<String>, Job), String> {
     let mut files = walk_files(incoming);
     let archives: Vec<PathBuf> = files
         .iter()
         .filter(|p| ARCHIVE_EXT.contains(&ext(&p.to_string_lossy()).as_str()))
         .cloned()
         .collect();
+    let mut base = incoming.to_path_buf();
 
     if !archives.is_empty() {
         let unpack_dir = incoming.join("_unpacked");
@@ -424,6 +464,7 @@ pub fn place_downloaded(root: &Path, incoming: &Path, job: &Job) -> Result<Vec<S
             .into_iter()
             .filter(|p| p.canonicalize().is_ok_and(|c| c.starts_with(&canon_unpack)))
             .collect();
+        base = unpack_dir;
     }
 
     let mut videos: Vec<(PathBuf, u64)> = files
@@ -444,6 +485,8 @@ pub fn place_downloaded(root: &Path, incoming: &Path, job: &Job) -> Result<Vec<S
     if videos.is_empty() {
         return Err("no video files found in download".into());
     }
+    // Largest first: a film's main video, and the best name to read.
+    videos.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
     let subs: Vec<PathBuf> = files
         .iter()
@@ -454,12 +497,19 @@ pub fn place_downloaded(root: &Path, incoming: &Path, job: &Job) -> Result<Vec<S
         .cloned()
         .collect();
 
+    let mut job = job.clone();
+    if job.kind != "movie" && job.kind != "show" {
+        let names = names_to_read(&videos, &base, &archives, &job.url);
+        identify(&mut job, &videos, &names);
+    }
+
     let mut moves: Vec<(PathBuf, PathBuf)> = Vec::new();
     let title = sanitize_component(&job.title);
+    if title.is_empty() {
+        return Err("no title for the download".into());
+    }
 
     if job.kind == "movie" {
-        // Largest video wins.
-        videos.sort_by_key(|(_, sz)| std::cmp::Reverse(*sz));
         let main_vid = &videos[0].0;
         let vext = ext(&main_vid.to_string_lossy());
         let folder_name = if job.year > 0 {
@@ -484,21 +534,38 @@ pub fn place_downloaded(root: &Path, incoming: &Path, job: &Job) -> Result<Vec<S
             }
         }
     } else {
-        // TV show: place each episode.
-        let show_dir = root.join("TV Shows").join(&title);
+        // TV show: place each episode, into the show's folder when it's already here.
+        let show_name = existing_show(root, &title, job.year).unwrap_or_else(|| title.clone());
+        let show_dir = root.join("TV Shows").join(&show_name);
+        let one = videos.len() == 1;
         for (vid, _) in &videos {
             let vname = vid.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            let (ps, pe, ok) = ep_parts(vname);
-            let (s, e) = if ok {
-                (ps, pe)
-            } else if job.season > 0 && job.episode > 0 {
-                (job.season, job.episode)
-            } else {
-                return Err(format!("cannot determine season/episode for {vname}"));
-            };
             let vext = ext(vname);
-            let season_dir = show_dir.join(format!("Season {s:02}"));
-            let base = format!("{title} - S{s:02}E{e:02}");
+            let (ps, pe, named) = ep_parts(vname);
+            let (s, e) = if pe > 0 && (named || ps > 0) {
+                (ps, pe)
+            } else if one && job.season > 0 && job.episode > 0 {
+                (job.season, job.episode)
+            } else if pe > 0 && job.season > 0 {
+                (job.season, pe)
+            } else {
+                (0, 0)
+            };
+            let (season_dir, base) = if e > 0 {
+                (
+                    show_dir.join(format!("Season {s:02}")),
+                    format!("{show_name} - S{s:02}E{e:02}"),
+                )
+            } else {
+                // No number to read: it keeps its own name, after the numbered ones.
+                let s = job.season.max(1);
+                let stem = vid.file_stem().and_then(|x| x.to_str()).unwrap_or("");
+                let own = sanitize_component(&crate::names::clean(stem));
+                if own.is_empty() {
+                    return Err(format!("cannot name {vname}"));
+                }
+                (show_dir.join(format!("Season {s:02}")), own)
+            };
             moves.push((vid.clone(), season_dir.join(format!("{base}.{vext}"))));
 
             let vstem = vid.file_stem().and_then(|x| x.to_str()).unwrap_or("");
@@ -512,6 +579,7 @@ pub fn place_downloaded(root: &Path, incoming: &Path, job: &Job) -> Result<Vec<S
                 }
             }
         }
+        job.title = show_name;
     }
 
     // Deduplicate destination paths (e.g. duplicate subtitle names across archive subfolders).
@@ -549,7 +617,144 @@ pub fn place_downloaded(root: &Path, incoming: &Path, job: &Job) -> Result<Vec<S
                 .map(|p| p.to_string_lossy().replace('\\', "/"))
         })
         .collect();
-    Ok(placed)
+    Ok((placed, job))
+}
+
+/// The names worth reading for what a download is, best first: the biggest video's, the
+/// folders it sits in, the archives', then the link's.
+fn names_to_read(
+    videos: &[(PathBuf, u64)],
+    base: &Path,
+    archives: &[PathBuf],
+    url: &str,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let name_of = |p: &Path| p.file_name().and_then(|n| n.to_str()).map(str::to_string);
+    if let Some((v, _)) = videos.first() {
+        out.extend(name_of(v));
+        let mut dir = v.parent();
+        while let Some(d) = dir.filter(|d| d.starts_with(base) && *d != base) {
+            out.extend(name_of(d));
+            dir = d.parent();
+        }
+    }
+    out.extend(archives.iter().filter_map(|a| name_of(a)));
+    let u = url_name(url);
+    if !u.is_empty() {
+        out.push(u);
+    }
+    out
+}
+
+/// Decides what a link-only download is: a show when its main video, or two or more of its
+/// videos, are marked as episodes (or a name marks a season); otherwise a film.
+fn identify(job: &mut Job, videos: &[(PathBuf, u64)], names: &[String]) {
+    let episodes = videos
+        .iter()
+        .filter(|(v, _)| {
+            let n = v.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let r = guess_release(n);
+            r.show && r.episode > 0
+        })
+        .count();
+    let guesses: Vec<_> = names.iter().map(|n| guess_release(n)).collect();
+    let main_is_episode = guesses.first().is_some_and(|g| g.show && g.episode > 0);
+    let show = main_is_episode || episodes >= 2 || guesses.iter().any(|g| g.show && g.season > 0);
+    job.kind = if show { "show" } else { "movie" }.into();
+    // A name with a year or a season mark says more than a bare one (`video.mkv`).
+    let telling = |g: &&crate::names::Release| !g.title.is_empty() && (g.year > 0 || g.show);
+    if let Some(g) = guesses
+        .iter()
+        .find(telling)
+        .or_else(|| guesses.iter().find(|g| !g.title.is_empty()))
+    {
+        job.title = g.title.clone();
+        job.year = g.year;
+    }
+    if job.year == 0 {
+        let t = norm_title(&job.title);
+        if let Some(g) = guesses
+            .iter()
+            .find(|g| g.year > 0 && norm_title(&g.title) == t)
+        {
+            job.year = g.year;
+        }
+    }
+    if show && job.season == 0 {
+        job.season = guesses
+            .iter()
+            .map(|g| g.season)
+            .find(|&s| s > 0)
+            .unwrap_or(0);
+    }
+    if show && videos.len() == 1 && job.episode == 0 {
+        if let Some(g) = guesses.iter().find(|g| g.episode > 0) {
+            job.season = g.season;
+            job.episode = g.episode;
+        }
+    }
+}
+
+/// A show folder already in the library with this title (and year, when both have one).
+fn existing_show(root: &Path, title: &str, year: i32) -> Option<String> {
+    let want = norm_title(title);
+    let mut found = None;
+    for e in std::fs::read_dir(root.join("TV Shows")).ok()?.flatten() {
+        if !e.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let Some(name) = e.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        let (t, y) = split_title_year(&name);
+        if norm_title(&t) != want {
+            continue;
+        }
+        if year > 0 && y > 0 && y != year {
+            continue;
+        }
+        found = Some(name);
+        if year == 0 || y == year {
+            break;
+        }
+    }
+    found
+}
+
+/// The file name a link points at: a magnet's `dn`, or the URL's last path part, decoded.
+pub fn url_name(url: &str) -> String {
+    let url = url.trim();
+    if let Some(q) = url.strip_prefix("magnet:?") {
+        return q
+            .split('&')
+            .find_map(|kv| kv.strip_prefix("dn="))
+            .map(|v| percent_decode(&v.replace('+', " ")))
+            .unwrap_or_default();
+    }
+    let path = url.split(['?', '#']).next().unwrap_or("");
+    let path = path.split_once("://").map_or(path, |(_, rest)| rest);
+    match path.split_once('/') {
+        Some((_, p)) => percent_decode(p.trim_end_matches('/').rsplit('/').next().unwrap_or("")),
+        None => String::new(),
+    }
+}
+
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() && s.is_char_boundary(i + 3) {
+            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Safely deletes an item (movie, show, season, or single episode) from the library.
@@ -750,7 +955,147 @@ fn unix_now() -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use super::validate_7z_slt_listing;
+    use super::*;
+
+    struct Tmp(PathBuf);
+    impl Tmp {
+        fn new(tag: &str) -> Tmp {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static N: AtomicU64 = AtomicU64::new(0);
+            let p = std::env::temp_dir().join(format!(
+                "core-engine-ingest-{tag}-{}-{}",
+                std::process::id(),
+                N.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&p);
+            std::fs::create_dir_all(&p).unwrap();
+            Tmp(p)
+        }
+        fn put(&self, rel: &str, bytes: usize) {
+            let f = self.0.join(rel);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, vec![0u8; bytes]).unwrap();
+        }
+    }
+    impl Drop for Tmp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn auto_job(url: &str) -> Job {
+        Job {
+            id: "j_test".into(),
+            url: url.into(),
+            kind: "auto".into(),
+            title: "Download".into(),
+            year: 0,
+            season: 0,
+            episode: 0,
+            gid: String::new(),
+            state: "placing".into(),
+            total_bytes: 0,
+            done_bytes: 0,
+            speed_bps: 0,
+            error: String::new(),
+            placed: Vec::new(),
+            created: 0,
+            updated: 0,
+        }
+    }
+
+    #[test]
+    fn link_names() {
+        assert_eq!(
+            url_name("https://cdn.example.com/files/Arrival.2016.1080p.mkv?token=abc"),
+            "Arrival.2016.1080p.mkv"
+        );
+        assert_eq!(
+            url_name("https://example.com/dl/The%20Bear%20S03.zip"),
+            "The Bear S03.zip"
+        );
+        assert_eq!(
+            url_name("magnet:?xt=urn:btih:abc&dn=Dark.S02.1080p&tr=udp"),
+            "Dark.S02.1080p"
+        );
+        assert_eq!(url_name("https://example.com"), "");
+        assert_eq!(url_name("https://example.com/a%2"), "a%2");
+    }
+
+    #[test]
+    fn a_link_only_film_is_read_from_its_file() {
+        let t = Tmp::new("film");
+        let (root, inc) = (t.0.join("lib"), t.0.join("inc"));
+        t.put(
+            "inc/Some.Folder/Dune.Part.Two.2024.2160p.WEB-DL.DV.mkv",
+            3000,
+        );
+        t.put(
+            "inc/Some.Folder/Dune.Part.Two.2024.2160p.WEB-DL.DV.en.srt",
+            10,
+        );
+        t.put("inc/Some.Folder/sample.mkv", 100);
+        let (placed, job) =
+            place_downloaded_as(&root, &inc, &auto_job("https://example.com/x")).unwrap();
+        assert_eq!(job.kind, "movie");
+        assert_eq!((job.title.as_str(), job.year), ("Dune Part Two", 2024));
+        assert!(placed.contains(&"Movies/Dune Part Two (2024)/Dune Part Two (2024).mkv".into()));
+        assert!(root
+            .join("Movies/Dune Part Two (2024)/Dune Part Two (2024).en.srt")
+            .is_file());
+    }
+
+    #[test]
+    fn a_link_only_season_pack_joins_the_show_already_there() {
+        let t = Tmp::new("pack");
+        let (root, inc) = (t.0.join("lib"), t.0.join("inc"));
+        t.put(
+            "lib/TV Shows/Severance (2022)/Season 01/Severance - S01E01.mkv",
+            10,
+        );
+        t.put(
+            "inc/Severance.S02.1080p.WEB/Severance.S02E01.1080p.WEB.mkv",
+            2000,
+        );
+        t.put(
+            "inc/Severance.S02.1080p.WEB/Severance.S02E02.1080p.WEB.mkv",
+            2100,
+        );
+        t.put("inc/Severance.S02.1080p.WEB/Extras Featurette.mkv", 500);
+        let (placed, job) = place_downloaded_as(
+            &root,
+            &inc,
+            &auto_job("magnet:?xt=urn:btih:x&dn=Severance.S02.1080p.WEB"),
+        )
+        .unwrap();
+        assert_eq!(
+            (job.kind.as_str(), job.title.as_str()),
+            ("show", "Severance (2022)")
+        );
+        let show = root.join("TV Shows/Severance (2022)/Season 02");
+        assert!(show.join("Severance (2022) - S02E01.mkv").is_file());
+        assert!(show.join("Severance (2022) - S02E02.mkv").is_file());
+        assert!(show.join("Extras Featurette.mkv").is_file());
+        assert_eq!(placed.len(), 3);
+    }
+
+    #[test]
+    fn a_link_only_episode_with_a_bare_name_uses_the_link() {
+        let t = Tmp::new("ep");
+        let (root, inc) = (t.0.join("lib"), t.0.join("inc"));
+        t.put("inc/video.mkv", 2000);
+        let (_, job) = place_downloaded_as(
+            &root,
+            &inc,
+            &auto_job("https://example.com/Fargo.S03E04.720p.mkv"),
+        )
+        .unwrap();
+        assert_eq!((job.kind.as_str(), job.title.as_str()), ("show", "Fargo"));
+        // The file's own name has no number: season and episode came from the link.
+        assert!(root
+            .join("TV Shows/Fargo/Season 03/Fargo - S03E04.mkv")
+            .is_file());
+    }
 
     #[test]
     fn ignores_archive_header_path_and_allows_safe_entries() {

@@ -26,6 +26,12 @@
 //! item by its id (`core://host:8791/<id>`), or a file by its path inside the library; opening
 //! an item's page over HTTP parses its file ahead (`Handle::prewarm`), so Play finds it ready.
 
+/// This build's version: the release's, or the crate's for a local build.
+pub const VERSION: &str = match option_env!("CORE_ENGINE_VERSION") {
+    Some(v) => v,
+    None => env!("CARGO_PKG_VERSION"),
+};
+
 pub mod api;
 pub mod app;
 pub mod aria2;
@@ -33,6 +39,7 @@ pub mod audio_decode;
 pub mod auth;
 pub mod catalog;
 pub mod discover;
+pub mod events;
 pub mod flow;
 pub mod hash;
 pub mod http;
@@ -42,6 +49,7 @@ pub mod media;
 pub mod mediainfo;
 pub mod names;
 pub mod pair;
+pub mod system;
 pub mod tmdb;
 pub mod watch;
 
@@ -102,6 +110,8 @@ pub struct Config {
     /// Optional `aria2c` JSON-RPC endpoint and secret (e.g. `http://127.0.0.1:6800/jsonrpc`).
     pub aria2_url: Option<String>,
     pub aria2_secret: Option<String>,
+    /// Where to look for the newest release (`system::RELEASES`); `None` never looks.
+    pub releases_url: Option<String>,
 }
 
 impl Config {
@@ -121,6 +131,7 @@ impl Config {
             tmdb_img_base: None,
             aria2_url: None,
             aria2_secret: None,
+            releases_url: None,
         }
     }
 }
@@ -168,18 +179,39 @@ struct Shared {
     warming: Mutex<HashSet<PathBuf>>,
     window: flow::Window,
     stats: Mutex<Stats>,
-    /// Open connections, to cut them off.
-    conns: Mutex<HashMap<u64, (Option<String>, TcpStream)>>,
+    /// Open connections, to cut them off and to show what's playing.
+    conns: Mutex<HashMap<u64, Conn>>,
     next: AtomicU64,
     stop: AtomicBool,
     log: bool,
+}
+
+/// One open `core://` connection: whose, which film, since when.
+struct Conn {
+    device: Option<String>,
+    /// What the player asked for, and the film it turned out to be.
+    asked: String,
+    film: Option<PathBuf>,
+    since: i64,
+    sock: TcpStream,
+}
+
+/// A film being streamed right now (`Handle::playing`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Playing {
+    /// The paired device's id; `None` for the token or this computer.
+    pub device: Option<String>,
+    /// The film's path inside the library, `/`-separated.
+    pub rel: String,
+    /// Unix seconds the stream opened.
+    pub since: i64,
 }
 
 impl Shared {
     fn stats(&self) -> MutexGuard<'_, Stats> {
         self.stats.lock().unwrap_or_else(|p| p.into_inner())
     }
-    fn conns(&self) -> MutexGuard<'_, HashMap<u64, (Option<String>, TcpStream)>> {
+    fn conns(&self) -> MutexGuard<'_, HashMap<u64, Conn>> {
         self.conns.lock().unwrap_or_else(|p| p.into_inner())
     }
 }
@@ -230,7 +262,11 @@ impl Server {
                     .as_ref()
                     .and_then(|s| aria2::Aria2::from_conf(&s.join("aria2.conf")))
             });
-        let app = Arc::new(App::new(&cfg.root, cfg.state, auth, cfg.name, tmdb, aria));
+        let mut app = App::new(&cfg.root, cfg.state, auth, cfg.name, tmdb, aria);
+        if let Some(u) = cfg.releases_url.filter(|u| !u.trim().is_empty()) {
+            app.updates = Arc::new(system::Updates::new(u));
+        }
+        let app = Arc::new(app);
         Ok(Server {
             listener,
             shared: Arc::new(Shared {
@@ -389,18 +425,47 @@ impl Handle {
 
     /// Cuts every open connection, as a network outage would.
     pub fn drop_connections(&self) {
-        for (_, s) in self.shared.conns().values() {
-            let _ = s.shutdown(Shutdown::Both);
+        for c in self.shared.conns().values() {
+            let _ = c.sock.shutdown(Shutdown::Both);
         }
     }
 
     /// Cuts any active `core://` connections belonging to `device_id` (on revoke).
     pub fn disconnect_device(&self, device_id: &str) {
-        for (dev, s) in self.shared.conns().values() {
-            if dev.as_deref() == Some(device_id) {
-                let _ = s.shutdown(Shutdown::Both);
+        for c in self.shared.conns().values() {
+            if c.device.as_deref() == Some(device_id) {
+                let _ = c.sock.shutdown(Shutdown::Both);
             }
         }
+    }
+
+    /// Films streaming now, one per device and film (a player may hold a few connections
+    /// to the same film), oldest first.
+    pub fn playing(&self) -> Vec<Playing> {
+        let mut out: Vec<Playing> = Vec::new();
+        for c in self.shared.conns().values() {
+            let Some(film) = &c.film else { continue };
+            let rel = film
+                .strip_prefix(&self.shared.root)
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_default();
+            if rel.is_empty() {
+                continue;
+            }
+            match out
+                .iter_mut()
+                .find(|p| p.device == c.device && p.rel == rel)
+            {
+                Some(p) => p.since = p.since.min(c.since),
+                None => out.push(Playing {
+                    device: c.device.clone(),
+                    rel,
+                    since: c.since,
+                }),
+            }
+        }
+        out.sort_by(|a, b| a.since.cmp(&b.since).then_with(|| a.rel.cmp(&b.rel)));
+        out
     }
 
     /// Stops accepting and cuts every connection; progress not saved yet is saved.
@@ -432,6 +497,12 @@ impl Shared {
         }
         resolve(&self.root, what)
     }
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
 }
 
 /// What this server takes beyond the first protocol version: exact seeks and Dolby Vision
@@ -569,7 +640,16 @@ impl Inbox {
 fn connection(shared: Arc<Shared>, sock: TcpStream) {
     let id = shared.next.fetch_add(1, Ordering::Relaxed);
     if let Ok(c) = sock.try_clone() {
-        shared.conns().insert(id, (None, c));
+        shared.conns().insert(
+            id,
+            Conn {
+                device: None,
+                asked: String::new(),
+                film: None,
+                since: unix_now(),
+                sock: c,
+            },
+        );
     }
     shared.stats().connections += 1;
     let peer = sock.peer_addr().ok();
@@ -580,7 +660,31 @@ fn connection(shared: Arc<Shared>, sock: TcpStream) {
             Err(e) => eprintln!("core-engine: {peer:?} {e}"),
         }
     }
-    shared.conns().remove(&id);
+    let gone = shared.conns().remove(&id);
+    if let Err(e) = &res {
+        // A player that left, or a stranger refused at the door, isn't a problem worth listing.
+        let worth = !matches!(e, Error::Io(_) | Error::Cancelled | Error::Eof)
+            && !e.to_string().contains("not allowed")
+            && !e.to_string().contains("not a core-stream client");
+        if worth {
+            let what = gone
+                .map(|c| match c.film {
+                    Some(f) => f.to_string_lossy().into_owned(),
+                    // Apps ask by item id: name the title's file instead.
+                    None => shared
+                        .app
+                        .catalog()
+                        .get(c.asked.trim_start_matches('/'))
+                        .map_or(c.asked, |it| it.rel.clone()),
+                })
+                .and_then(|p| {
+                    let name = p.rsplit('/').next().unwrap_or("").to_string();
+                    (!name.is_empty()).then_some(name)
+                })
+                .unwrap_or_else(|| "A stream".into());
+            shared.app.events.add("stream", format!("{what}: {e}"));
+        }
+    }
     let _ = sock.shutdown(Shutdown::Both);
 }
 
@@ -599,6 +703,9 @@ fn serve(shared: &Arc<Shared>, conn_id: u64, sock: &TcpStream) -> Result<()> {
         ClientMsg::Open { path, auth } => (path, auth),
         _ => return Err(Error::malformed("expected OPEN")),
     };
+    if let Some(entry) = shared.conns().get_mut(&conn_id) {
+        entry.asked = path.clone();
+    }
     let refuse = |w: &mut BufWriter<TcpStream>, e: Error| -> Result<()> {
         shared.stats().refused += 1;
         proto::write_server(
@@ -621,13 +728,16 @@ fn serve(shared: &Arc<Shared>, conn_id: u64, sock: &TcpStream) -> Result<()> {
     };
     if let auth::Who::Device(d) = who {
         if let Some(entry) = shared.conns().get_mut(&conn_id) {
-            entry.0 = Some(d.id);
+            entry.device = Some(d.id);
         }
     }
     let film = match shared.film(&path) {
         Ok(f) => f,
         Err(e) => return refuse(&mut w, e),
     };
+    if let Some(entry) = shared.conns().get_mut(&conn_id) {
+        entry.film = Some(film.clone());
+    }
     let (mut media, warmth) = match shared.cache.take(&film) {
         Ok(m) => m,
         Err(e) => return refuse(&mut w, e),

@@ -420,3 +420,58 @@ fn show_placement_skips_samples_and_refuses_overwrite() {
         b"ep1"
     );
 }
+
+#[test]
+fn a_link_alone_is_enough_to_download() {
+    let dir = TempDir::new("p3b-auto");
+    let lib = dir.path().join("lib");
+    let state = dir.path().join("state");
+    std::fs::create_dir_all(&lib).unwrap();
+    std::fs::create_dir_all(&state).unwrap();
+    let aria = MockAria::start(data("clip.mkv"));
+    let mut cfg = Config::new(&lib);
+    cfg.state = Some(state);
+    cfg.open = true;
+    cfg.aria2_url = Some(format!("http://{}/jsonrpc", aria.addr));
+    let srv = Server::bind("127.0.0.1:0", cfg).unwrap().spawn();
+    let http = Http::bind("127.0.0.1:0", srv.clone()).unwrap().spawn();
+
+    // Only the link: the job shows a title read from it while it downloads.
+    let (st, body) = req(
+        http.addr(),
+        "POST",
+        "/api/jobs",
+        r#"{"url":"https://example.invalid/files/Arrival.2016.1080p.WEB-DL.mkv?sig=abc"}"#,
+    );
+    assert_eq!(st, 200, "{body}");
+    let job = json::parse(&body).unwrap().get("job").unwrap().clone();
+    assert_eq!(
+        (job.s("kind"), job.s("title"), job.n("year")),
+        ("auto", "Arrival", 2016.0)
+    );
+
+    // The file itself is called `clip.mkv`: the link's name says more, so it wins.
+    aria.mark_complete(job.s("gid"));
+    assert!(srv.app().poll_ingest());
+    assert!(lib
+        .join("Movies/Arrival (2016)/Arrival (2016).mkv")
+        .is_file());
+    assert!(lib
+        .join("Movies/Arrival (2016)/Arrival (2016).en.srt")
+        .is_file());
+    let (_, body) = req(http.addr(), "GET", "/api/jobs", "");
+    let jobs = json::parse(&body).unwrap();
+    let done = &jobs.get("jobs").unwrap().arr()[0];
+    assert_eq!((done.s("state"), done.s("kind")), ("done", "movie"));
+
+    // Nothing to go on at all is refused only when a kind was given without a title.
+    let (st, _) = req(
+        http.addr(),
+        "POST",
+        "/api/jobs",
+        r#"{"url":"https://example.invalid/","kind":"movie"}"#,
+    );
+    assert_eq!(st, 400);
+    http.shutdown();
+    srv.shutdown();
+}
