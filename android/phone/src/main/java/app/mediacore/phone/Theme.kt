@@ -56,6 +56,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -64,7 +65,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
@@ -373,7 +373,7 @@ fun Sheet(onDismiss: () -> Unit, title: String? = null, content: @Composable Col
     val shown = remember { MutableTransitionState(false).apply { targetState = true } }
     val scope = rememberCoroutineScope()
     val dragY = remember { Animatable(0f) }
-    var rawY by remember { mutableStateOf(0f) }
+    var rawY by remember { mutableFloatStateOf(0f) }
     val density = LocalDensity.current
     val dismissPx = with(density) { 88.dp.toPx() }
     val flingPx = with(density) { 500.dp.toPx() }
