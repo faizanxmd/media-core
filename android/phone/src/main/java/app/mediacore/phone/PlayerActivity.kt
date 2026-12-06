@@ -100,7 +100,7 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
     }
 
     private val commit = Runnable { commitScrub() }
-    private val clearSkipped = Runnable { st.skipped = 0 }
+    private val clearSkipped = Runnable { st.skipped = 0; st.skipDir = 0 }
     private var scrubResume = false
     private var scrubFrom = Mode.Hidden
 
@@ -199,14 +199,17 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         val from = st.scrub ?: player.currentPosition
         val to = (from + dir * 10_000L).coerceIn(0, maxOf(0, st.dur - 1000))
         st.scrub = to
-        if (st.mode == Mode.Hidden) {
-            st.skipped += ((to - from) / 1000).toInt()
-            ui.removeCallbacks(clearSkipped)
-            ui.postDelayed(clearSkipped, 1000)
+        st.skipDir = dir
+        st.skipped = if (st.skipped != 0 && (st.skipped > 0) == (dir > 0)) {
+            st.skipped + dir * 10
+        } else {
+            dir * 10
         }
+        ui.removeCallbacks(clearSkipped)
+        ui.postDelayed(clearSkipped, 850)
         ui.removeCallbacks(commit)
         ui.removeCallbacks(autoHide)
-        ui.postDelayed(commit, 350)
+        ui.postDelayed(commit, 300)
     }
 
     /** A finger moving through the film: live keyframe scrubbing on Core Player until the finger lifts. */
@@ -216,7 +219,8 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         ui.removeCallbacks(autoHide)
         ui.removeCallbacks(clearSkipped)
         st.skipped = 0
-        scrubFrom = st.mode
+        st.skipDir = 0
+        scrubFrom = Mode.Full
         scrubResume = player.playWhenReady
         st.scrub = st.scrub ?: player.currentPosition
         player.playWhenReady = false
@@ -473,6 +477,7 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
             }
         }
         if (text.isNotEmpty()) text.add(0, TrackOption("Off", "", !anyText) { pickText(null, 0) })
+        st.subsActive = anyText
         st.audio = audio
         st.text = text
     }
@@ -591,7 +596,10 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
             refresh()
         }
 
-        override fun onRenderedFirstFrame() { st.firstFrame = true }
+        override fun onRenderedFirstFrame() {
+            st.firstFrame = true
+            poke()
+        }
 
         override fun onIsPlayingChanged(isPlaying: Boolean) {
             st.playing = isPlaying
@@ -609,6 +617,13 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         }
 
         override fun onTracksChanged(tracks: Tracks) {
+            var anyText = false
+            for (g in tracks.groups) {
+                if (g.type == C.TRACK_TYPE_TEXT) {
+                    for (i in 0 until g.length) if (g.isTrackSelected(i)) anyText = true
+                }
+            }
+            st.subsActive = anyText
             if (st.sheet == Sheet.Audio || st.sheet == Sheet.Subtitles) buildTrackOptions(tracks)
             if (!tracks.isTypeSupported(C.TRACK_TYPE_VIDEO)) st.firstFrame = true
         }

@@ -17,7 +17,7 @@ enum class Sheet { Audio, Subtitles, Episodes }
 
 /** Everything the player overlay shows; the activity writes it, Compose reads it. */
 class PlayerState {
-    var mode by mutableStateOf(Mode.Hidden)
+    var mode by mutableStateOf(Mode.Full)
     var sheet by mutableStateOf<Sheet?>(null)
     var playing by mutableStateOf(false)
     var buffering by mutableStateOf(true)
@@ -26,7 +26,9 @@ class PlayerState {
     var buffered by mutableLongStateOf(0L)
     var dur by mutableLongStateOf(0L)
     var scrub by mutableStateOf<Long?>(null) // where you'll land while still skipping or scrubbing
-    var skipped by mutableIntStateOf(0) // seconds the last few double taps add up to; shows the small mark
+    var skipped by mutableIntStateOf(0) // seconds the last few skips add up to; shows the side ripple
+    var skipDir by mutableIntStateOf(0) // -1 left, +1 right, for the side ripple direction
+    var subsActive by mutableStateOf(false) // highlights the CC button when a subtitle track is on
     var zoomed by mutableStateOf(false)
     var inPip by mutableStateOf(false)
     var title by mutableStateOf("")
