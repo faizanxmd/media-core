@@ -1,11 +1,13 @@
 # Changelog
 
 ## [Unreleased]
-- macOS: fix top-cropped hero backdrops, restore window traffic light buttons, remove rectangular focus boundary on player transport controls, and ship Apple Silicon (`arm64`) builds only.
+
+## [2.0.3] - 2026-12-06
+- macOS: fix top-cropped hero backdrops, restore window traffic light buttons, remove rectangular focus boundary on player transport controls, add disk image cache with downsampling, and ship Apple Silicon (`arm64`) builds only.
 - Phone: rebuild video player controls and gestures in a clean, toned-down YouTube mobile player layout.
-- TV, Phone, and macOS: show a "Who's watching?" profile selection screen first on launch when multiple profiles exist.
+- TV, Phone, and macOS: show a cached 0ms "Who's watching?" profile selection screen first on launch when multiple profiles exist.
 - Android: split ABIs per app (TV `armeabi-v7a`, Phone `arm64-v8a`) and run `--both` in a single parallel Gradle build.
-- Build & CI: switch Rust release builds to ThinLTO, add Rust/Swift CI caching, remove unused `player/cli` and dead views, consolidate integration tests, and mark slow soak suites `#[ignore]`.
+- Build & CI: switch Rust release builds to ThinLTO + stripped symbols, add `lld` + Rust/Swift CI caching + path filters, remove unused `player/cli` and dead views, consolidate integration tests, and mark slow soak suites `#[ignore]`.
 
 ## [2.0.2] - 2026-12-05
 - Audit fixes across `core-engine`, macOS, and Android.
