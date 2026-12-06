@@ -84,7 +84,7 @@ struct Hero: View {
 
     var body: some View {
         ZStack(alignment: .bottomLeading) {
-            RemoteImage(url: app.api?.image(item.meta?.backdrop, size: "original"))
+            RemoteImage(url: app.api?.image(item.meta?.backdrop, size: "original"), alignment: .top)
                 .frame(height: 460)
                 .frame(maxWidth: .infinity)
                 .clipped()

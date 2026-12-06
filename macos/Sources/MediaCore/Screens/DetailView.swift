@@ -78,7 +78,7 @@ struct DetailView: View {
     @ViewBuilder
     private func header(_ item: Item) -> some View {
         ZStack(alignment: .bottomLeading) {
-            RemoteImage(url: app.api?.image(item.meta?.backdrop, size: "original"))
+            RemoteImage(url: app.api?.image(item.meta?.backdrop, size: "original"), alignment: .top)
                 .frame(height: 520)
                 .frame(maxWidth: .infinity)
                 .clipped()
@@ -266,7 +266,7 @@ struct CastStrip: View {
         Shelf(title: "Cast") {
             ForEach(people.prefix(24)) { p in
                 VStack(spacing: 6) {
-                    RemoteImage(url: app.api?.image(p.photo, size: "w185"))
+                    RemoteImage(url: app.api?.image(p.photo, size: "w185"), alignment: .top)
                         .frame(width: 92, height: 92)
                         .clipShape(Circle())
                         .overlay(Circle().strokeBorder(Theme.hairline))

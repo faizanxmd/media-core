@@ -6,19 +6,36 @@ struct RemoteImage: View {
     @EnvironmentObject private var app: AppModel
     let url: URL?
     var contentMode: ContentMode = .fill
+    var alignment: Alignment = .center
     /// The graphite fill behind artwork while it loads. Off for title logos: they are
     /// transparent PNGs and must sit straight on the backdrop with no box behind them.
     var placeholder = true
     @State private var image: NSImage?
 
     var body: some View {
-        ZStack {
-            if placeholder { Theme.raised } else { Color.clear }
-            if let image {
-                Image(nsImage: image)
-                    .resizable()
-                    .aspectRatio(contentMode: contentMode)
-                    .transition(.opacity)
+        Group {
+            if contentMode == .fill {
+                Color.clear
+                    .background(placeholder ? Theme.raised : Color.clear)
+                    .overlay(alignment: alignment) {
+                        if let image {
+                            Image(nsImage: image)
+                                .resizable()
+                                .aspectRatio(contentMode: .fill)
+                                .transition(.opacity)
+                        }
+                    }
+                    .clipped()
+            } else {
+                ZStack(alignment: alignment) {
+                    if placeholder { Theme.raised } else { Color.clear }
+                    if let image {
+                        Image(nsImage: image)
+                            .resizable()
+                            .aspectRatio(contentMode: .fit)
+                            .transition(.opacity)
+                    }
+                }
             }
         }
         .task(id: url) {

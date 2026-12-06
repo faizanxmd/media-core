@@ -23,7 +23,7 @@ struct MainView: View {
                             .contentMargins(.top, 56, for: .scrollContent)
                     } else {
                         switch place {
-                        case .home, .movies, .shows:
+                        case .home:
                             HomeView()
                         case .downloads:
                             DownloadsView().contentMargins(.top, 56, for: .scrollContent)
@@ -36,13 +36,11 @@ struct MainView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(Theme.background)
-                .toolbar(.hidden, for: .windowToolbar)
                 .navigationDestination(for: Route.self) { r in
                     switch r {
                     case .item(let id):
                         DetailView(id: id)
                             .navigationBarBackButtonHidden(true)
-                            .toolbar(.hidden, for: .windowToolbar)
                     }
                 }
             }

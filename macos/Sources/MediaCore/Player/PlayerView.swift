@@ -255,27 +255,36 @@ private struct HUD: View {
                     Image(systemName: "gobackward.10")
                         .font(.system(size: 22, weight: .semibold))
                         .frame(width: 54, height: 54)
+                        .glassCircle()
+                        .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
-                .glassCircle()
+                .clipShape(Circle())
+                .focusEffectDisabled()
                 .help("Back 10 s (←)")
 
                 Button { model.togglePlay() } label: {
                     Image(systemName: model.playing ? "pause.fill" : "play.fill")
                         .font(.system(size: 30, weight: .semibold))
                         .frame(width: 72, height: 72)
+                        .glassCircle()
+                        .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
-                .glassCircle()
+                .clipShape(Circle())
+                .focusEffectDisabled()
                 .help("Play/Pause (Space)")
 
                 Button { model.skip(seconds: 10) } label: {
                     Image(systemName: "goforward.10")
                         .font(.system(size: 22, weight: .semibold))
                         .frame(width: 54, height: 54)
+                        .glassCircle()
+                        .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
-                .glassCircle()
+                .clipShape(Circle())
+                .focusEffectDisabled()
                 .help("Forward 10 s (→)")
             }
 
@@ -314,6 +323,7 @@ private struct HUD: View {
                                 .frame(width: 22, height: 22)
                         }
                         .buttonStyle(.plain)
+                        .focusEffectDisabled()
                         .help("Mute (M)")
                     }
                     .padding(.horizontal, 14)
@@ -406,6 +416,7 @@ private struct HUD: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .focusEffectDisabled()
         .help(help)
     }
 }
@@ -532,9 +543,10 @@ private struct Overlays: View {
                         Label("Skip Intro", systemImage: "forward.fill")
                             .font(.headline)
                             .padding(.horizontal, 18).padding(.vertical, 11)
+                            .glassPanel(cornerRadius: 14)
                     }
                     .buttonStyle(.plain)
-                    .glassPanel(cornerRadius: 14)
+                    .focusEffectDisabled()
                     .transition(.opacity.combined(with: .move(edge: .trailing)))
                 } else if model.upNextVisible, let n = model.next {
                     UpNextCard(model: model, next: n)
