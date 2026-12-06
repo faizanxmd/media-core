@@ -23,6 +23,7 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import app.mediacore.core.Api
+import app.mediacore.core.objects
 import androidx.compose.foundation.gestures.LocalBringIntoViewSpec
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
@@ -55,6 +56,38 @@ fun Root(nav: Nav, onUpdate: () -> Unit) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     val art = remember { ArtState(ctx.applicationContext, scope) }
+    val prefs = remember { ctx.getSharedPreferences("tv-ui", android.content.Context.MODE_PRIVATE) }
+    LaunchedEffect(Unit) {
+        if (!nav.profilesLoaded) {
+            prefs.getString("profiles", null)?.let { raw ->
+                val cached = runCatching {
+                    org.json.JSONArray(raw).objects()
+                        .map { it.optString("id") to it.optString("name") }
+                        .filter { it.first.isNotEmpty() }
+                }.getOrNull()
+                if (cached != null && cached.size > 1) {
+                    nav.profiles = cached
+                    nav.profilesLoaded = true
+                }
+            }
+        }
+    }
+    LaunchedEffect(nav.offline) {
+        if (nav.offline) return@LaunchedEffect
+        val arr = runCatching {
+            Api.settled()
+            Api.get("/api/v1/profiles").optJSONArray("profiles")
+        }.getOrNull()
+        if (arr != null) {
+            val list = arr.objects()
+                .map { it.optString("id") to it.optString("name") }
+                .filter { it.first.isNotEmpty() }
+            prefs.edit().putString("profiles", arr.toString()).apply()
+            nav.profiles = list
+            if (list.size <= 1) nav.profilePicked = true
+            nav.profilesLoaded = true
+        }
+    }
     CompositionLocalProvider(LocalBringIntoViewSpec provides rememberMinimalSpec(), LocalArt provides art) {
         Box(
             // no fill here: ArtLayer paints the base colour itself when it has no picture, so a frame paints the screen once
@@ -62,18 +95,22 @@ fun Root(nav: Nav, onUpdate: () -> Unit) {
         ) {
             HomeData(nav)
             ArtLayer(art)
-            BackHandler(enabled = nav.stack.size > 1) { nav.back() }
-            AnimatedContent(
-                nav.stack.last(),
-                transitionSpec = { Move.through() },
-                label = "screen",
-            ) { s ->
-                when (s) {
-                    is Screen.Detail -> TitlePage(nav, s.id)
-                    is Screen.Pending -> PendingPage(nav, s.title)
-                    Screen.Settings -> SettingsScreen(nav)
-                    Screen.Home -> HomeScreen(nav, onUpdate)
+            if (nav.profilePicked) {
+                BackHandler(enabled = nav.stack.size > 1) { nav.back() }
+                AnimatedContent(
+                    nav.stack.last(),
+                    transitionSpec = { Move.through() },
+                    label = "screen",
+                ) { s ->
+                    when (s) {
+                        is Screen.Detail -> TitlePage(nav, s.id)
+                        is Screen.Pending -> PendingPage(nav, s.title)
+                        Screen.Settings -> SettingsScreen(nav)
+                        Screen.Home -> HomeScreen(nav, onUpdate)
+                    }
                 }
+            } else if (nav.profilesLoaded && nav.profiles.size > 1) {
+                ProfilePickerScreen(nav)
             }
             Offline(nav)
             Intro(nav)
@@ -93,7 +130,15 @@ private fun Intro(nav: Nav) {
     val a = remember { androidx.compose.animation.core.Animatable(1f) }
     LaunchedEffect(Unit) {
         val start = System.nanoTime()
-        while (nav.home == null && !nav.offline && System.nanoTime() - start < 2_500_000_000L) delay(50)
+        while (
+            (!nav.profilesLoaded || (nav.profilePicked && nav.home == null)) &&
+            !nav.offline &&
+            System.nanoTime() - start < 2_500_000_000L
+        ) delay(50)
+        if (!nav.profilesLoaded) {
+            nav.profilePicked = true
+            nav.profilesLoaded = true
+        }
         val waited = (System.nanoTime() - start) / 1_000_000
         if (waited < 600) delay(600 - waited)
         a.animateTo(0f, Move.fade(Move.Through))

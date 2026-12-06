@@ -12,30 +12,17 @@ enum Connection: Equatable {
     case ready
 }
 
-/// The sidebar's places.
+/// The top-bar places (Home, plus admin views when this Mac is an admin).
 enum Place: String, Hashable, CaseIterable, Identifiable {
-    case home, movies, shows, downloads, devices, server
+    case home, downloads, devices, server
     var id: String { rawValue }
 
     var title: String {
         switch self {
         case .home: return "Home"
-        case .movies: return "Movies"
-        case .shows: return "Shows"
         case .downloads: return "Downloads"
         case .devices: return "Devices & Pairing"
         case .server: return "Server"
-        }
-    }
-
-    var symbol: String {
-        switch self {
-        case .home: return "house"
-        case .movies: return "film"
-        case .shows: return "tv"
-        case .downloads: return "arrow.down.circle"
-        case .devices: return "laptopcomputer.and.iphone"
-        case .server: return "server.rack"
         }
     }
 
@@ -65,9 +52,20 @@ final class AppModel: ObservableObject {
     @Published var deviceID: String?
     @Published var profiles: [ProfileInfo] = []
     @Published var profileID: String = UserDefaults.standard.string(forKey: "profile") ?? "default"
+    @Published var profilesLoaded = false
+    @Published var profilePicked = false
 
     private var pairTask: Task<Void, Never>?
     private let defaults = UserDefaults.standard
+
+    init() {
+        if let data = defaults.data(forKey: "cachedProfiles"),
+           let cached = try? JSONDecoder().decode([ProfileInfo].self, from: data),
+           cached.count > 1 {
+            profiles = cached
+            profilesLoaded = true
+        }
+    }
 
     var isAdmin: Bool { role == "admin" }
     var deviceName: String { Host.current().localizedName ?? "Mac" }
@@ -81,10 +79,20 @@ final class AppModel: ObservableObject {
         reloadToken += 1
     }
 
+    func pickProfile(_ id: String) {
+        if id != profileID {
+            selectProfile(id)
+        }
+        profilePicked = true
+    }
+
     func refreshProfiles() async {
         guard let api else { return }
         if let list = try? await api.profiles() {
             profiles = list
+            if let data = try? JSONEncoder().encode(list) {
+                defaults.set(data, forKey: "cachedProfiles")
+            }
             if !list.contains(where: { $0.id == profileID }) {
                 profileID = "default"
                 defaults.set("default", forKey: "profile")
@@ -92,7 +100,13 @@ final class AppModel: ObservableObject {
                 ItemStash.shared.clear()
                 PrewarmStore.shared.cancel()
             }
+            if list.count <= 1 {
+                profilePicked = true
+            }
+        } else if !profilesLoaded {
+            profilePicked = true
         }
+        profilesLoaded = true
     }
 
     /// Starts from the last server, else looks for one.
@@ -229,8 +243,12 @@ final class AppModel: ObservableObject {
         PrewarmStore.shared.cancel()
         if let base = api?.base { Keychain.removeKey(for: base.absoluteString) }
         defaults.removeObject(forKey: "server")
+        defaults.removeObject(forKey: "cachedProfiles")
         api = nil
         role = "player"
+        profiles = []
+        profilesLoaded = false
+        profilePicked = false
         connection = .needsServer(nil)
     }
 

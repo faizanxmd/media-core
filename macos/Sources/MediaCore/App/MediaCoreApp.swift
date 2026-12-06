@@ -55,7 +55,18 @@ struct RootView: View {
             Theme.background.ignoresSafeArea()
             switch app.connection {
             case .ready:
-                MainView()
+                if !app.profilesLoaded {
+                    VStack(spacing: 18) {
+                        DiscMark(size: 72)
+                        ProgressView().controlSize(.small)
+                    }
+                    .task { await app.refreshProfiles() }
+                } else if !app.profilePicked && app.profiles.count > 1 {
+                    ProfilePickerView()
+                        .task { await app.refreshProfiles() }
+                } else {
+                    MainView()
+                }
             case .starting:
                 VStack(spacing: 18) {
                     DiscMark(size: 72)
@@ -68,6 +79,14 @@ struct RootView: View {
                 PairingView(code: code, url: url)
             }
         }
+        .background(WindowAccessor { w in
+            w.titlebarAppearsTransparent = true
+            w.titleVisibility = .hidden
+            w.styleMask.insert(.fullSizeContentView)
+            w.standardWindowButton(.closeButton)?.isHidden = false
+            w.standardWindowButton(.miniaturizeButton)?.isHidden = false
+            w.standardWindowButton(.zoomButton)?.isHidden = false
+        })
         .task { await app.start() }
     }
 }

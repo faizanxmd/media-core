@@ -67,6 +67,9 @@ class Nav {
     var waitingPairs by mutableIntStateOf(0) // devices asking to pair (a dot on Manage)
     var activeJobs by mutableIntStateOf(0) // server downloads under way (a dot on Downloads)
     var collapsed by mutableStateOf(false) // the floating pill folded to one circle
+    var profilesLoaded by mutableStateOf(false)
+    var profilePicked by mutableStateOf(false)
+    var profiles by mutableStateOf<List<Pair<String, String>>>(emptyList())
 
     val admin: Boolean get() = me?.admin == true
 

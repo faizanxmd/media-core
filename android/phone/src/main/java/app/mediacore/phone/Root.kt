@@ -26,6 +26,7 @@ import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import app.mediacore.core.Api
+import app.mediacore.core.objects
 import kotlinx.coroutines.delay
 import org.json.JSONObject
 
@@ -35,6 +36,50 @@ fun Root(nav: Nav, onUpdate: () -> Unit) {
     val ctx = LocalContext.current
     WhoAmI(nav)
     AdminWatch(nav)
+    val profilePrefs = remember { ctx.getSharedPreferences("phone-ui", Context.MODE_PRIVATE) }
+    LaunchedEffect(Unit) {
+        if (!nav.profilesLoaded) {
+            profilePrefs.getString("profiles", null)?.let { raw ->
+                val cached = runCatching {
+                    org.json.JSONArray(raw).objects()
+                        .map { it.optString("id") to it.optString("name") }
+                        .filter { it.first.isNotEmpty() }
+                }.getOrNull()
+                if (cached != null && cached.size > 1) {
+                    nav.profiles = cached
+                    nav.profilesLoaded = true
+                }
+            }
+        }
+    }
+    LaunchedEffect(nav.refresh) {
+        val arr = runCatching {
+            Api.settled()
+            Api.get("/api/v1/profiles").optJSONArray("profiles")
+        }.getOrNull()
+        if (arr != null) {
+            val list = arr.objects()
+                .map { it.optString("id") to it.optString("name") }
+                .filter { it.first.isNotEmpty() }
+            profilePrefs.edit().putString("profiles", arr.toString()).apply()
+            nav.profiles = list
+            if (list.size <= 1) nav.profilePicked = true
+            nav.profilesLoaded = true
+        } else if (!nav.profilesLoaded) {
+            nav.profilePicked = true
+            nav.profilesLoaded = true
+        }
+    }
+    if (!nav.profilesLoaded) {
+        Box(Modifier.fillMaxSize().background(Base), contentAlignment = Alignment.Center) {
+            LoadingRing()
+        }
+        return
+    }
+    if (!nav.profilePicked && nav.profiles.size > 1) {
+        ProfilePickerScreen(nav)
+        return
+    }
     // a link shared to a phone that can't add downloads
     LaunchedEffect(nav.adding, nav.me) {
         val me = nav.me ?: return@LaunchedEffect

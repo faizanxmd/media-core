@@ -70,6 +70,9 @@ class Nav {
     var titleFocus: String? = null
     var introDone by mutableStateOf(false) // the wordmark at start has made way for Home
     var heroKey: String? = null // the title Home's hero last showed // the title page's button to land on when it comes back
+    var profilesLoaded by mutableStateOf(false)
+    var profilePicked by mutableStateOf(false)
+    var profiles by mutableStateOf<List<Pair<String, String>>>(emptyList())
 
     fun open(s: Screen) { stack.add(s) }
     fun back() { if (stack.size > 1) stack.removeAt(stack.lastIndex) }
