@@ -2,9 +2,8 @@
 //! player still lands on the very frame, never plays from a thinned pre-roll, and a skip the
 //! buffer holds never asks the server.
 
-#[path = "../../core/tests/common/mod.rs"]
-mod common;
-mod util;
+use crate::common;
+use crate::util;
 
 use common::*;
 use coreplayer::codec::RefCheck;

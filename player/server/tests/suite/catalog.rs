@@ -1,7 +1,7 @@
 //! The library scan: films, shows, seasons, episodes, subtitles beside videos, what the Go
 //! engine saved about them, and item ids identical to the Go engine's.
 
-mod util;
+use crate::util;
 
 use core_engine::catalog::{path_id, Catalog, Kind};
 use util::*;

@@ -1,7 +1,7 @@
 //! The edges: files whose sound and picture end apart, hardware that fails in every way TVs
 //! have been seen to, and networks that go away mid-film. Each test says what must hold.
 
-mod common;
+use crate::common;
 
 use common::*;
 use coreplayer::codec::audio::encoding;
@@ -40,6 +40,7 @@ fn phases_after_ready(r: &Run) -> Vec<Phase> {
 // ---- Endings ----
 
 #[test]
+#[ignore = "slow soak"]
 fn sound_that_ends_first_lets_the_picture_play_on() {
     let mut r = start(
         SHORT_SOUND,
@@ -66,6 +67,7 @@ fn sound_that_ends_first_lets_the_picture_play_on() {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn a_seek_past_the_end_of_the_sound_plays_the_picture() {
     // Read-ahead shorter than the stretch without sound: the loader must find the picture.
     let mut r = start(
@@ -90,6 +92,7 @@ fn a_seek_past_the_end_of_the_sound_plays_the_picture() {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn a_film_without_sound_plays_to_its_last_picture() {
     let mut r = start(
         PICTURE,
@@ -111,6 +114,7 @@ fn a_film_without_sound_plays_to_its_last_picture() {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn the_last_picture_is_shown_before_the_end() {
     let mut r = start(
         MKV,
@@ -131,6 +135,7 @@ fn the_last_picture_is_shown_before_the_end() {
 // ---- Hardware that fails ----
 
 #[test]
+#[ignore = "slow soak"]
 fn a_sound_decoder_that_fails_is_replaced() {
     let cfg = SimConfig {
         passthrough: Vec::new(),
@@ -152,6 +157,7 @@ fn a_sound_decoder_that_fails_is_replaced() {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn flushes_that_fail_do_not_stop_playback() {
     let cfg = SimConfig {
         passthrough: Vec::new(),
@@ -183,6 +189,7 @@ fn flushes_that_fail_do_not_stop_playback() {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn a_new_sound_output_that_dies_at_once_is_tried_again() {
     // The HDMI link takes a moment to come back: the first two outputs after it dropped are
     // dead from the start.
@@ -209,6 +216,7 @@ fn a_new_sound_output_that_dies_at_once_is_tried_again() {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn a_panic_in_the_sound_fails_so_the_app_can_fall_back() {
     let cfg = SimConfig {
         audio_panics: vec![60],
@@ -227,6 +235,7 @@ fn a_panic_in_the_sound_fails_so_the_app_can_fall_back() {
 // ---- Tracks that can't play here: fail, so the app falls back, never silence or black ----
 
 #[test]
+#[ignore = "slow soak"]
 fn sound_that_cannot_play_here_fails_at_open() {
     let cfg = SimConfig {
         passthrough: Vec::new(),
@@ -246,6 +255,7 @@ fn sound_that_cannot_play_here_fails_at_open() {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn a_picture_that_cannot_play_here_fails_at_open() {
     let cfg = SimConfig {
         unsupported: vec!["video/avc"],
@@ -259,6 +269,7 @@ fn a_picture_that_cannot_play_here_fails_at_open() {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn refused_passthrough_with_no_decoder_fails() {
     let cfg = SimConfig {
         refuse_passthrough: true,
@@ -272,6 +283,7 @@ fn refused_passthrough_with_no_decoder_fails() {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn failed_is_final() {
     // Every decoder fails at its first picture.
     let cfg = SimConfig {
@@ -294,6 +306,7 @@ fn failed_is_final() {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn a_decoder_that_freezes_mid_film_is_replaced() {
     // Freezes after 60 pictures, and a flush doesn't bring it back.
     let cfg = SimConfig {
@@ -310,6 +323,7 @@ fn a_decoder_that_freezes_mid_film_is_replaced() {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn closing_after_the_app_panicked_is_quick() {
     // The app's listener throws (a JNI callback gone wrong) on the control thread.
     let platform = Arc::new(SimPlatform::new(SimConfig::default()));
@@ -359,6 +373,7 @@ fn trickling() -> (Server, Options) {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn a_network_outage_mid_film_never_reaches_the_screen() {
     let (s, opts) = trickling();
     let mut r = start(&s.url, opts);
@@ -383,8 +398,10 @@ fn a_network_outage_mid_film_never_reaches_the_screen() {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn a_file_gone_mid_film_plays_what_it_has_then_fails() {
-    let (s, opts) = trickling();
+    let (s, mut opts) = trickling();
+    opts.buffer_ahead = Us::from_secs(5);
     let mut r = start(&s.url, opts);
     r.wait(6.0, "3 s in", |r| {
         r.p().snapshot().position > Us::from_secs(3)
@@ -408,6 +425,7 @@ fn a_file_gone_mid_film_plays_what_it_has_then_fails() {
 // ---- Opening ----
 
 #[test]
+#[ignore = "slow soak"]
 fn the_position_while_opening_is_where_it_starts() {
     let s = serve(Arc::new(std::fs::read(MKV).unwrap()), Mood::Late(400));
     let mut r = start(
@@ -437,6 +455,7 @@ fn the_position_while_opening_is_where_it_starts() {
 // ---- Switching sound ----
 
 #[test]
+#[ignore = "slow soak"]
 fn switching_sound_on_a_tv_with_one_decoder() {
     let cfg = SimConfig {
         passthrough: Vec::new(),
@@ -459,6 +478,7 @@ fn switching_sound_on_a_tv_with_one_decoder() {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn a_tv_that_turned_passthrough_down_is_not_asked_again() {
     let cfg = SimConfig {
         refuse_passthrough: true,

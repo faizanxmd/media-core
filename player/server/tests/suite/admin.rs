@@ -2,7 +2,7 @@
 //! missing episodes, what's playing, recent problems, and the machine and release numbers.
 //! TMDB and GitHub are stand-ins on loopback; nothing leaves the machine.
 
-mod util;
+use crate::util;
 
 use core_engine::json::Value;
 use core_engine::Config;

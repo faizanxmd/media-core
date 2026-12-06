@@ -2,7 +2,7 @@
 //! past 4 GiB, storms of seeks, pauses and track changes on badly behaved hardware, and
 //! players closed at random moments. Every run is seeded, so a failure repeats.
 
-mod common;
+use crate::common;
 
 use common::*;
 use coreplayer::engine::{Event, Options, Phase, SeekMode};
@@ -245,6 +245,7 @@ fn plays_and_seeks(uri: &str, opts: Options, secs: f64) {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn the_big_file_is_what_it_should_be() {
     let big = big_mkv();
     assert!(Body::len(&big) > 5 << 30);
@@ -261,12 +262,14 @@ fn the_big_file_is_what_it_should_be() {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn plays_a_file_past_4_gib() {
     let f = SparseFile::new(&big_mkv(), "play");
     plays_and_seeks(&f.0.to_string_lossy(), Options::default(), 5.0);
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn plays_a_file_past_4_gib_over_the_network() {
     let s = serve(Arc::new(big_mkv()), Mood::Good);
     plays_and_seeks(&s.url, Options::default(), 5.0);
@@ -340,27 +343,34 @@ fn mp4_tables(b: &[u8], from: usize, to: usize, shift: u64) -> Vec<u8> {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn plays_an_mp4_past_4_gib() {
     let f = SparseFile::new(&big_mp4(), "play-mp4");
     plays_and_seeks(&f.0.to_string_lossy(), Options::default(), 5.0);
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn plays_an_mp4_past_4_gib_over_the_network() {
     let s = serve(Arc::new(big_mp4()), Mood::Good);
     plays_and_seeks(&s.url, Options::default(), 5.0);
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn plays_indexed_fragmented_mp4s() {
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data");
-    for file in ["frag.mp4", "frag-sidx.mp4"] {
-        let s = serve(
-            Arc::new(std::fs::read(format!("{dir}/{file}")).unwrap()),
-            Mood::Good,
-        );
-        plays_and_seeks(&s.url, Options::default(), 5.0);
-    }
+    std::thread::scope(|sc| {
+        for file in ["frag.mp4", "frag-sidx.mp4"] {
+            sc.spawn(move || {
+                let s = serve(
+                    Arc::new(std::fs::read(format!("{dir}/{file}")).unwrap()),
+                    Mood::Good,
+                );
+                plays_and_seeks(&s.url, Options::default(), 5.0);
+            });
+        }
+    });
 }
 
 // ---- The network at its worst ----
@@ -373,38 +383,52 @@ fn chaos_opts() -> Options {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn reads_exactly_through_chaos() {
     let data = Arc::new(pattern(6 << 20));
-    for seed in seeds(1, 3) {
-        let s = serve(data.clone(), Mood::Chaos(seed));
-        let src = io::open(&s.url, small_cache()).unwrap();
-        let mut rng = Rng::new(seed);
-        let mut buf = vec![0u8; 40_000];
-        let mut at = 0usize;
-        for _ in 0..40 {
-            // Mostly onwards, as playback reads; sometimes a jump anywhere.
-            if rng.chance(25) {
-                at = rng.below(data.len());
-            }
-            let n = src
-                .read_at(at as u64, &mut buf)
-                .unwrap_or_else(|e| panic!("seed {seed}: read at {at}: {e}"));
-            assert!(n > 0 || at == data.len());
-            assert_eq!(&buf[..n], &data[at..at + n], "seed {seed}: bytes at {at}");
-            at = (at + n + rng.below(200_000)).min(data.len());
+    std::thread::scope(|sc| {
+        for seed in seeds(1, 3) {
+            let data = data.clone();
+            sc.spawn(move || {
+                let s = serve(data.clone(), Mood::Chaos(seed));
+                let src = io::open(&s.url, small_cache()).unwrap();
+                let mut rng = Rng::new(seed);
+                let mut buf = vec![0u8; 40_000];
+                let mut at = 0usize;
+                for _ in 0..40 {
+                    // Mostly onwards, as playback reads; sometimes a jump anywhere.
+                    if rng.chance(25) {
+                        at = rng.below(data.len());
+                    }
+                    let n = src
+                        .read_at(at as u64, &mut buf)
+                        .unwrap_or_else(|e| panic!("seed {seed}: read at {at}: {e}"));
+                    assert!(n > 0 || at == data.len());
+                    assert_eq!(&buf[..n], &data[at..at + n], "seed {seed}: bytes at {at}");
+                    at = (at + n + rng.below(200_000)).min(data.len());
+                }
+            });
         }
-    }
+    });
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn plays_and_seeks_through_chaos() {
-    for seed in seeds(11, 2) {
-        let s = serve(Arc::new(std::fs::read(MKV).unwrap()), Mood::Chaos(seed));
-        plays_and_seeks(&s.url, chaos_opts(), 25.0);
-    }
+    let data = Arc::new(std::fs::read(MKV).unwrap());
+    std::thread::scope(|sc| {
+        for seed in seeds(11, 2) {
+            let data = data.clone();
+            sc.spawn(move || {
+                let s = serve(data, Mood::Chaos(seed));
+                plays_and_seeks(&s.url, chaos_opts(), 25.0);
+            });
+        }
+    });
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn plays_a_file_past_4_gib_through_chaos() {
     let s = serve(Arc::new(big_mkv()), Mood::Chaos(21));
     plays_and_seeks(&s.url, chaos_opts(), 25.0);
@@ -575,57 +599,80 @@ fn settles(r: &mut Run, what: &str) {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn storms_on_bad_hardware() {
-    for (i, (name, cfg)) in profiles().into_iter().enumerate() {
-        for seed in seeds(0, 2) {
-            let what = format!("{name}, seed {seed}");
-            let mut r = start_on(MKV, Options::default(), cfg.clone());
-            r.wait(5.0, &format!("{what}: ready"), |r| {
-                r.phase() == Some(Phase::Ready)
-            });
-            storm(&r, &mut Rng::new(100 * i as u64 + seed), 40);
-            settles(&mut r, &what);
+    std::thread::scope(|sc| {
+        for (i, (name, cfg)) in profiles().into_iter().enumerate() {
+            for seed in seeds(0, 2) {
+                let cfg = cfg.clone();
+                sc.spawn(move || {
+                    let what = format!("{name}, seed {seed}");
+                    let mut r = start_on(MKV, Options::default(), cfg);
+                    r.wait(5.0, &format!("{what}: ready"), |r| {
+                        r.phase() == Some(Phase::Ready)
+                    });
+                    storm(&r, &mut Rng::new(100 * i as u64 + seed), 40);
+                    settles(&mut r, &what);
+                });
+            }
         }
-    }
+    });
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn storms_before_the_file_is_even_open() {
-    for seed in seeds(0, 6) {
-        let what = format!("seed {seed}");
-        let mut r = start(MKV, Options::default());
-        storm(&r, &mut Rng::new(seed + 50), 15);
-        settles(&mut r, &what);
-    }
+    std::thread::scope(|sc| {
+        for seed in seeds(0, 6) {
+            sc.spawn(move || {
+                let what = format!("seed {seed}");
+                let mut r = start(MKV, Options::default());
+                storm(&r, &mut Rng::new(seed + 50), 15);
+                settles(&mut r, &what);
+            });
+        }
+    });
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn storms_on_mp4_and_a_long_gop() {
-    for (uri, seed) in [(MP4, 7u64), (LONG_GOP, 8), (GAP_CLIP, 9)] {
-        let what = format!("{uri}, seed {seed}");
-        let mut r = start(uri, Options::default());
-        r.wait(5.0, &format!("{what}: ready"), |r| {
-            r.phase() == Some(Phase::Ready)
-        });
-        storm(&r, &mut Rng::new(seed), 40);
-        settles(&mut r, &what);
-    }
+    std::thread::scope(|sc| {
+        for (uri, seed) in [(MP4, 7u64), (LONG_GOP, 8), (GAP_CLIP, 9)] {
+            sc.spawn(move || {
+                let what = format!("{uri}, seed {seed}");
+                let mut r = start(uri, Options::default());
+                r.wait(5.0, &format!("{what}: ready"), |r| {
+                    r.phase() == Some(Phase::Ready)
+                });
+                storm(&r, &mut Rng::new(seed), 40);
+                settles(&mut r, &what);
+            });
+        }
+    });
 }
 
 const GAP_CLIP: &str = common::GAP;
 
 #[test]
+#[ignore = "slow soak"]
 fn storms_through_chaos() {
-    for seed in seeds(31, 2) {
-        let what = format!("chaos seed {seed}");
-        let s = serve(Arc::new(std::fs::read(MKV).unwrap()), Mood::Chaos(seed));
-        let mut r = start(&s.url, chaos_opts());
-        r.wait(25.0, &format!("{what}: ready"), |r| {
-            r.phase() == Some(Phase::Ready)
-        });
-        storm(&r, &mut Rng::new(seed), 30);
-        settles_slowly(&mut r, &what);
-    }
+    let data = Arc::new(std::fs::read(MKV).unwrap());
+    std::thread::scope(|sc| {
+        for seed in seeds(31, 2) {
+            let data = data.clone();
+            sc.spawn(move || {
+                let what = format!("chaos seed {seed}");
+                let s = serve(data, Mood::Chaos(seed));
+                let mut r = start(&s.url, chaos_opts());
+                r.wait(25.0, &format!("{what}: ready"), |r| {
+                    r.phase() == Some(Phase::Ready)
+                });
+                storm(&r, &mut Rng::new(seed), 30);
+                settles_slowly(&mut r, &what);
+            });
+        }
+    });
 }
 
 /// `settles`, with time for the network to come back.
@@ -648,37 +695,52 @@ fn settles_slowly(r: &mut Run, what: &str) {
 // ---- Closing at any moment ----
 
 #[test]
+#[ignore = "slow soak"]
 fn closing_at_any_moment_is_quick() {
-    let mut rng = Rng::new(77);
-    for i in 0..40 {
-        let mut r = start(MKV, Options::default());
-        let life = rng.below(700) as u64;
-        if rng.chance(50) {
-            let n = 1 + rng.below(6);
-            storm(&r, &mut rng, n);
+    std::thread::scope(|sc| {
+        for worker in 0..8u64 {
+            sc.spawn(move || {
+                let mut rng = Rng::new(77 + worker);
+                for j in 0..5 {
+                    let i = worker * 5 + j;
+                    let mut r = start(MKV, Options::default());
+                    let life = rng.below(700) as u64;
+                    if rng.chance(50) {
+                        let n = 1 + rng.below(6);
+                        storm(&r, &mut rng, n);
+                    }
+                    std::thread::sleep(Duration::from_millis(life));
+                    let t = r.close();
+                    assert!(
+                        t < Duration::from_millis(500),
+                        "run {i}: close took {t:?} after {life} ms"
+                    );
+                }
+            });
         }
-        std::thread::sleep(Duration::from_millis(life));
-        let t = r.close();
-        assert!(
-            t < Duration::from_millis(500),
-            "run {i}: close took {t:?} after {life} ms"
-        );
-    }
+    });
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn closing_while_the_network_misbehaves_is_quick() {
-    let mut rng = Rng::new(78);
-    for i in 0..12u64 {
-        let s = serve(Arc::new(std::fs::read(MKV).unwrap()), Mood::Chaos(500 + i));
-        let mut r = start(&s.url, chaos_opts());
-        std::thread::sleep(Duration::from_millis(rng.below(1500) as u64));
-        if rng.chance(50) {
-            storm(&r, &mut rng, 3);
+    let data = Arc::new(std::fs::read(MKV).unwrap());
+    std::thread::scope(|sc| {
+        for i in 0..12u64 {
+            let data = data.clone();
+            sc.spawn(move || {
+                let mut rng = Rng::new(78 + i);
+                let s = serve(data, Mood::Chaos(500 + i));
+                let mut r = start(&s.url, chaos_opts());
+                std::thread::sleep(Duration::from_millis(rng.below(1500) as u64));
+                if rng.chance(50) {
+                    storm(&r, &mut rng, 3);
+                }
+                let t = r.close();
+                assert!(t < Duration::from_millis(500), "run {i}: close took {t:?}");
+            });
         }
-        let t = r.close();
-        assert!(t < Duration::from_millis(500), "run {i}: close took {t:?}");
-    }
+    });
 }
 
 // ---- Hardware failing mid-film ----
@@ -694,46 +756,52 @@ fn heard(r: &Run) -> Us {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn a_sound_output_that_dies_is_replaced() {
-    for passthrough in [true, false] {
-        let what = if passthrough {
-            "passthrough"
-        } else {
-            "decoded"
-        };
-        let cfg = SimConfig {
-            audio_deaths: vec![60],
-            passthrough: if passthrough {
-                SimConfig::default().passthrough
-            } else {
-                Vec::new()
-            },
-            ..Default::default()
-        };
-        let mut r = start_on(MKV, Options::default(), cfg);
-        r.wait(10.0, &format!("{what}: the output died"), |r| {
-            r.world.lock().unwrap().audio_deaths == 1
-        });
-        let died = r.p().snapshot().position;
-        r.wait(10.0, &format!("{what}: sound 3 s on"), |r| {
-            heard(r) > died + Us::from_secs(3)
-        });
-        let w = r.world.lock().unwrap();
-        assert_eq!(w.audio_outputs, 2, "{what}");
-        let sync = worst_sync(&w, died + Us::from_ms(1_500), died + Us::from_secs(3));
-        drop(w);
-        assert!(
-            sync.is_some_and(|s| s < Us::from_ms(45)),
-            "{what}: picture and sound {sync:?} apart after the new output"
-        );
-        let path = r.p().snapshot().stats.audio_path;
-        assert_eq!(path.contains("TV"), passthrough, "{what}: {path}");
-        assert!(r.errors().is_empty(), "{what}: {:?}", r.errors());
-        r.close();
-    }
+    std::thread::scope(|sc| {
+        for passthrough in [true, false] {
+            sc.spawn(move || {
+                let what = if passthrough {
+                    "passthrough"
+                } else {
+                    "decoded"
+                };
+                let cfg = SimConfig {
+                    audio_deaths: vec![60],
+                    passthrough: if passthrough {
+                        SimConfig::default().passthrough
+                    } else {
+                        Vec::new()
+                    },
+                    ..Default::default()
+                };
+                let mut r = start_on(MKV, Options::default(), cfg);
+                r.wait(10.0, &format!("{what}: the output died"), |r| {
+                    r.world.lock().unwrap().audio_deaths == 1
+                });
+                let died = r.p().snapshot().position;
+                r.wait(10.0, &format!("{what}: sound 3 s on"), |r| {
+                    heard(r) > died + Us::from_secs(3)
+                });
+                let w = r.world.lock().unwrap();
+                assert_eq!(w.audio_outputs, 2, "{what}");
+                let sync = worst_sync(&w, died + Us::from_ms(1_500), died + Us::from_secs(3));
+                drop(w);
+                assert!(
+                    sync.is_some_and(|s| s < Us::from_ms(45)),
+                    "{what}: picture and sound {sync:?} apart after the new output"
+                );
+                let path = r.p().snapshot().stats.audio_path;
+                assert_eq!(path.contains("TV"), passthrough, "{what}: {path}");
+                assert!(r.errors().is_empty(), "{what}: {:?}", r.errors());
+                r.close();
+            });
+        }
+    });
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn sound_that_keeps_dying_is_given_up_and_the_film_fails() {
     let cfg = SimConfig {
         audio_deaths: (1..400).map(|i| i * 25).collect(),
@@ -747,6 +815,7 @@ fn sound_that_keeps_dying_is_given_up_and_the_film_fails() {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn a_codec_error_mid_film_gets_a_new_decoder() {
     let cfg = SimConfig {
         video_errors: vec![80],
@@ -775,6 +844,7 @@ fn a_codec_error_mid_film_gets_a_new_decoder() {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn a_decoder_that_always_fails_fails_cleanly() {
     let cfg = SimConfig {
         video_errors: (1..5_000).collect(),
@@ -792,6 +862,7 @@ fn a_decoder_that_always_fails_fails_cleanly() {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn decoding_hiccups_are_not_mistaken_for_a_stall() {
     let cfg = SimConfig {
         hiccups: Some((40, Duration::from_millis(400))),

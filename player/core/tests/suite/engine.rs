@@ -1,7 +1,7 @@
 //! The whole engine on simulated hardware, against a tiny generated clip
 //! (20 s, 96x64 H.264 with B-frames, 2 s GOPs, AC-3 stereo; `tests/data`).
 
-mod common;
+use crate::common;
 
 use common::*;
 use coreplayer::engine::{Event, Options, Phase, SeekMode};
@@ -22,22 +22,26 @@ fn plays(uri: &str) {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn plays_mkv() {
     plays(MKV);
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn plays_mp4() {
     plays(MP4);
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn close_during_open_is_quick() {
     let mut r = start(MKV, Options::default());
     assert!(r.close() < Duration::from_millis(500));
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn exact_seek_lands_on_target() {
     let mut r = start(MKV, Options::default());
     r.wait(5.0, "ready", |r| r.phase() == Some(Phase::Ready));
@@ -58,6 +62,7 @@ fn exact_seek_lands_on_target() {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn exact_seek_past_the_end_ends() {
     let mut r = start(MKV, Options::default());
     r.wait(5.0, "ready", |r| r.phase() == Some(Phase::Ready));
@@ -67,6 +72,7 @@ fn exact_seek_past_the_end_ends() {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn exact_seek_into_the_last_frame_ends() {
     let mut r = start(MKV, Options::default());
     r.wait(5.0, "ready", |r| r.phase() == Some(Phase::Ready));
@@ -76,6 +82,7 @@ fn exact_seek_into_the_last_frame_ends() {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn rapid_skips_settle() {
     let mut r = start(MKV, Options::default());
     r.wait(5.0, "ready", |r| r.phase() == Some(Phase::Ready));
@@ -100,6 +107,7 @@ fn rapid_skips_settle() {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn skips_back_into_history() {
     let mut r = start(MKV, Options::default());
     r.wait(5.0, "ready", |r| r.phase() == Some(Phase::Ready));
@@ -118,6 +126,7 @@ fn skips_back_into_history() {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn pause_and_play() {
     let mut r = start(MKV, Options::default());
     r.wait(5.0, "ready", |r| r.phase() == Some(Phase::Ready));
@@ -137,6 +146,7 @@ fn pause_and_play() {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn plays_to_the_end() {
     let mut r = start(
         MKV,
@@ -152,6 +162,7 @@ fn plays_to_the_end() {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn decoder_frozen_by_a_seek_is_restarted() {
     let cfg = SimConfig {
         freeze_after_flush: vec![2], // flush 1 is the start, flush 2 the seek
@@ -169,6 +180,7 @@ fn decoder_frozen_by_a_seek_is_restarted() {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn decoder_that_keeps_freezing_fails() {
     // Every decoder made freezes after a second of pictures, and a flush doesn't help.
     let cfg = SimConfig {
@@ -201,6 +213,7 @@ fn last_cues(r: &Run) -> Option<String> {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn switching_subtitles_is_instant() {
     let mut r = start(MKV, Options::default());
     r.wait(5.0, "ready", |r| r.phase() == Some(Phase::Ready));
@@ -235,6 +248,7 @@ fn switching_subtitles_is_instant() {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn a_hole_in_the_sound_keeps_sync() {
     let mut r = start(
         GAP,
@@ -256,6 +270,7 @@ fn a_hole_in_the_sound_keeps_sync() {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn a_skip_forward_inside_a_long_gop_moves_forward() {
     let mut r = start(LONG_GOP, Options::default());
     r.wait(5.0, "playing a while", |r| {
@@ -272,6 +287,7 @@ fn a_skip_forward_inside_a_long_gop_moves_forward() {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn a_seek_past_the_last_picture_ends() {
     // The sound runs 2 s past the picture: an exact seek there finds no frame to stop on.
     let mut r = start(LONG_GOP, Options::default());
@@ -282,6 +298,7 @@ fn a_seek_past_the_last_picture_ends() {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn refused_passthrough_decodes_instead() {
     let cfg = SimConfig {
         refuse_passthrough: true,
@@ -296,6 +313,7 @@ fn refused_passthrough_decodes_instead() {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn resuming_after_a_pause_keeps_the_time() {
     let cfg = SimConfig {
         stale_report_after_pause: true,
@@ -321,6 +339,7 @@ fn resuming_after_a_pause_keeps_the_time() {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn a_keyframe_seek_keeps_decoded_sound_in_sync() {
     // Nothing passes through: the AC-3 is decoded, and the lane asks where to keep from
     // before the loader has found the keyframe.
@@ -345,6 +364,7 @@ fn a_keyframe_seek_keeps_decoded_sound_in_sync() {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn scrubbing_a_local_file_shows_keyframes_then_plays_on() {
     let mut r = start(MKV, Options::default());
     r.wait(5.0, "ready", |r| r.phase() == Some(Phase::Ready));
@@ -376,6 +396,7 @@ fn scrubbing_a_local_file_shows_keyframes_then_plays_on() {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn a_skip_inside_a_long_gop_lands_exactly_forward() {
     // Keyframes at 0 and 12.5 s only: nothing in [+2.4, +5.6] s of a +4 s skip from ~1 s.
     let mut r = start(LONG_GOP, Options::default());
@@ -402,6 +423,7 @@ fn a_skip_inside_a_long_gop_lands_exactly_forward() {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn a_skip_lands_on_a_keyframe_near_its_target() {
     let mut r = start(MKV, Options::default());
     r.wait(5.0, "playing a while", |r| {

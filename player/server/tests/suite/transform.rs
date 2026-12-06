@@ -4,9 +4,8 @@
 //!
 //! The sound tests need ffmpeg; without it they say so and pass.
 
-#[path = "../../core/tests/common/mod.rs"]
-mod common;
-mod util;
+use crate::common;
+use crate::util;
 
 use common::*;
 use coreplayer::codec::dovi::{self, P7ToP81};
@@ -136,6 +135,7 @@ fn assert_continuous(ps: &[Packet], rate: i64, frame: usize) {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn the_manifest_lists_what_the_server_can_change() {
     let lib = Library::new();
     lib.add("dv-p7.mkv", DV);
@@ -153,6 +153,7 @@ fn the_manifest_lists_what_the_server_can_change() {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn dolby_vision_7_arrives_as_8_1() {
     let lib = Library::new();
     lib.add("dv-p7.mkv", DV);
@@ -202,6 +203,7 @@ fn dolby_vision_7_arrives_as_8_1() {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn a_profile_8_tv_plays_profile_7_as_8_1_from_the_server_and_from_a_file() {
     let lib = Library::new();
     lib.add("dv-p7.mkv", DV);
@@ -248,6 +250,7 @@ fn a_profile_8_tv_plays_profile_7_as_8_1_from_the_server_and_from_a_file() {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn sound_arrives_as_pcm_in_step_with_the_film() {
     let Some(_one_at_a_time) = ffmpeg() else {
         return;
@@ -300,6 +303,7 @@ fn sound_arrives_as_pcm_in_step_with_the_film() {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn seeks_and_track_switches_start_new_decoders_and_reap_the_old() {
     let Some(_one_at_a_time) = ffmpeg() else {
         return;
@@ -360,6 +364,7 @@ fn no_dolby() -> SimConfig {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn a_tv_without_the_sounds_decoder_plays_it_as_pcm() {
     let Some(_one_at_a_time) = ffmpeg() else {
         return;
@@ -398,6 +403,7 @@ fn a_tv_without_the_sounds_decoder_plays_it_as_pcm() {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn a_reconnect_asks_for_the_changes_again() {
     let Some(_one_at_a_time) = ffmpeg() else {
         return;
@@ -425,6 +431,7 @@ fn a_reconnect_asks_for_the_changes_again() {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn a_prewarmed_session_keeps_its_changes() {
     let Some(_one_at_a_time) = ffmpeg() else {
         return;

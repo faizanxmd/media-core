@@ -1,7 +1,7 @@
 //! Watch progress: the three states and the moves between them (`engine/watch.go`), and
 //! `watch.json` written whole or not at all.
 
-mod util;
+use crate::util;
 
 use core_engine::catalog::Catalog;
 use core_engine::json;

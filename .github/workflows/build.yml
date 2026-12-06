@@ -69,18 +69,36 @@ jobs:
               echo "VNAME=$v" >> "$GITHUB_ENV" ;;
           esac
 
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: inputs.what != 'check'
+        with:
+          workspaces: player
+          shared-key: android-release
       - name: Rust for Core Player
         if: inputs.what != 'check'
         # the runner has rustup and the NDK (ANDROID_NDK_HOME); player/android/build.sh does the rest
-        run: rustup target add armv7-linux-androideabi aarch64-linux-android
+        run: |
+          if [ "$WHAT" = phone ]; then
+            rustup target add aarch64-linux-android
+          elif [ "$WHAT" = tv ]; then
+            rustup target add armv7-linux-androideabi
+          else
+            rustup target add armv7-linux-androideabi aarch64-linux-android
+          fi
 
       - name: Build
         if: inputs.what != 'check'
         env:
           MEDIA_CORE_APK_DIR: ${{ runner.temp }}/apks
+          GRADLE_ARGS: --parallel --build-cache
         run: |
-          if [ "$WHAT" != phone ]; then android/build.sh; fi
-          if [ "$WHAT" != tv ]; then android/build.sh --phone; fi
+          if [ "$WHAT" = both ]; then
+            android/build.sh --both
+          elif [ "$WHAT" = phone ]; then
+            android/build.sh --phone
+          else
+            android/build.sh
+          fi
           for a in "$ANDROID_HOME"/build-tools/*/apksigner; do apksigner=$a; done # the newest build-tools
           for f in "$MEDIA_CORE_APK_DIR"/*.apk; do echo "$f"; "$apksigner" verify --print-certs "$f"; done
 

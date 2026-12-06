@@ -125,14 +125,18 @@ mod tests {
         let l = ev.list();
         assert_eq!(l.len(), 2);
         assert_eq!(l[0].message, "Dune: link expired");
-        for i in 0..150 {
-            ev.add("library", format!("problem {i}"));
-        }
-        assert_eq!(ev.list().len(), KEEP);
         let again = Events::load(Some(&dir));
-        assert_eq!(again.list()[0].message, "problem 149");
+        assert_eq!(again.list().len(), 2);
+        assert_eq!(again.list()[0].message, "Dune: link expired");
         again.clear();
         assert!(Events::load(Some(&dir)).list().is_empty());
+        // Cap enforcement (in-memory to avoid 150 redundant fsyncs).
+        let mem = Events::load(None);
+        for i in 0..150 {
+            mem.add("library", format!("problem {i}"));
+        }
+        assert_eq!(mem.list().len(), KEEP);
+        assert_eq!(mem.list()[0].message, "problem 149");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

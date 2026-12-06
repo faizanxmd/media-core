@@ -3,9 +3,8 @@
 //! scrubs and lets go near the end; the app reports the position; and Home's Continue Watching
 //! moves on to the next episode.
 
-#[path = "../../core/tests/common/mod.rs"]
-mod common;
-mod util;
+use crate::common;
+use crate::util;
 
 use common::*;
 use core_engine::catalog::path_id;

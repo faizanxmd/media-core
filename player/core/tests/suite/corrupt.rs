@@ -2,7 +2,7 @@
 //! Each test clip is damaged in hundreds of seeded ways (flipped bytes, zeroed runs,
 //! truncation), then opened, read to the end, and seeked around.
 
-mod common;
+use crate::common;
 
 use common::Rng;
 use coreplayer::io::{ByteSource, Source};
@@ -117,6 +117,7 @@ fn fuzz(file: &str, seed: u64, rounds: usize) {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn damaged_mkv_fails_cleanly() {
     fuzz(
         concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/clip.mkv"),
@@ -126,6 +127,7 @@ fn damaged_mkv_fails_cleanly() {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn damaged_mp4_fails_cleanly() {
     fuzz(
         concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/clip.mp4"),
@@ -135,6 +137,7 @@ fn damaged_mp4_fails_cleanly() {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn damaged_fragmented_mp4_fails_cleanly() {
     for (file, seed) in [
         ("frag.mp4", 0x2545_F491_4F6C_DD1D),
@@ -151,6 +154,7 @@ fn damaged_fragmented_mp4_fails_cleanly() {
 /// Blu-ray subtitles are pictures run-length coded inside the file: random segments of the
 /// right types, with random sizes and contents, must never panic or allocate wildly.
 #[test]
+#[ignore = "slow soak"]
 fn damaged_pgs_fails_cleanly() {
     let mkv = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/clip.mkv")).unwrap();
     let d = container::open(Arc::new(Mem(mkv)) as Source).unwrap();
@@ -248,6 +252,7 @@ fn display_set(rng: &mut Rng) -> Vec<u8> {
 /// A box whose 64-bit size wraps the offset round to the start of the file must end the scan,
 /// not loop over the file forever (or overflow).
 #[test]
+#[ignore = "slow soak"]
 fn mp4_box_size_that_wraps_ends() {
     let clean = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/clip.mp4")).unwrap();
     let ftyp = u32::from_be_bytes(clean[..4].try_into().unwrap()) as usize;

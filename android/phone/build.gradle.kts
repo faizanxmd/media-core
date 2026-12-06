@@ -21,8 +21,8 @@ android {
         targetSdk = 36
         versionCode = vCode
         versionName = vName
-        // Core Player ships libcoreplayer.so per ABI (phones are arm64)
-        ndk { abiFilters += ((findProperty("abis") as String?) ?: "arm64-v8a").split(",") }
+        // Phone is 64-bit ARM (arm64-v8a)
+        ndk { abiFilters += ((findProperty("phoneAbis") as String?) ?: "arm64-v8a").split(",") }
     }
 
     signingConfigs {

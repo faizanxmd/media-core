@@ -31,18 +31,32 @@ bin="$(ls -d "$ndk"/toolchains/llvm/prebuilt/*/bin | head -1)"
 api=26
 cargo="${CARGO:-$(command -v cargo || echo "$HOME/.cargo/bin/cargo")}"
 
-for abi in "${abis[@]}"; do
+build_abi() {
+  local abi="$1" target cc var flag=()
   case "$abi" in
     armeabi-v7a) target=armv7-linux-androideabi; cc="$bin/armv7a-linux-androideabi$api-clang" ;;
     arm64-v8a)   target=aarch64-linux-android;   cc="$bin/aarch64-linux-android$api-clang" ;;
-    *) echo "unknown abi $abi" >&2; exit 2 ;;
+    *) echo "unknown abi $abi" >&2; return 2 ;;
   esac
   var="CARGO_TARGET_$(echo "$target" | tr 'a-z-' 'A-Z_')_LINKER"
-  flag=(); [ "$profile" = release ] && flag=(--release)
+  [ "$profile" = release ] && flag=(--release)
   env "$var=$cc" "CC_${target//-/_}=$cc" "AR_${target//-/_}=$bin/llvm-ar" \
     "$cargo" build --manifest-path "$here/Cargo.toml" -p coreplayer-android --target "$target" "${flag[@]}"
   mkdir -p "$out/$abi"
   cp "$here/target/$target/$profile/libcoreplayer.so" "$out/$abi/libcoreplayer.so"
   "$bin/llvm-strip" --strip-debug "$out/$abi/libcoreplayer.so"
   echo "built $out/$abi/libcoreplayer.so ($(du -h "$out/$abi/libcoreplayer.so" | cut -f1))"
-done
+}
+
+if [ ${#abis[@]} -gt 1 ]; then
+  pids=()
+  for abi in "${abis[@]}"; do
+    build_abi "$abi" &
+    pids+=("$!")
+  done
+  for pid in "${pids[@]}"; do
+    wait "$pid"
+  done
+else
+  build_abi "${abis[0]}"
+fi

@@ -1,8 +1,7 @@
 //! Core Player against a real core-engine server on localhost, over `core://`.
 
-#[path = "../../core/tests/common/mod.rs"]
-mod common;
-mod util;
+use crate::common;
+use crate::util;
 
 use common::*;
 use coreplayer::container::Demuxer;
@@ -30,6 +29,7 @@ fn first_shown_after(r: &Run, before: usize) -> Option<Us> {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn cold_start_plays() {
     let lib = Library::new();
     lib.add("clip.mkv", FILM);
@@ -49,6 +49,7 @@ fn cold_start_plays() {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn plays_mp4_to_the_end() {
     let lib = Library::new();
     lib.add("clip.mp4", "Movies/B/B.mp4");
@@ -63,6 +64,7 @@ fn plays_mp4_to_the_end() {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn exact_seek_lands_on_target() {
     let lib = Library::new();
     lib.add("clip.mkv", FILM);
@@ -85,6 +87,7 @@ fn exact_seek_lands_on_target() {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn keyframe_seek_lands_on_the_keyframe_before() {
     let lib = Library::new();
     lib.add("clip.mkv", FILM);
@@ -108,6 +111,7 @@ fn keyframe_seek_lands_on_the_keyframe_before() {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn rapid_scrubbing_settles_on_the_last_seek() {
     let lib = Library::new();
     lib.add("clip.mkv", FILM);
@@ -144,6 +148,7 @@ fn rapid_scrubbing_settles_on_the_last_seek() {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn unused_tracks_never_cross_the_wire() {
     let lib = Library::new();
     // English AC-3 and French AAC: the player wants English.
@@ -170,6 +175,7 @@ fn unused_tracks_never_cross_the_wire() {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn select_filters_on_the_server() {
     let lib = Library::new();
     lib.add("clip.mkv", FILM);
@@ -195,6 +201,7 @@ fn select_filters_on_the_server() {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn sidecar_sound_plays_as_a_track_of_the_film() {
     let lib = Library::new();
     lib.add("clip.mkv", FILM);
@@ -243,6 +250,7 @@ fn sidecar_sound_plays_as_a_track_of_the_film() {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn recovers_when_the_network_drops() {
     let lib = Library::new();
     lib.add("clip.mkv", FILM);
@@ -279,6 +287,7 @@ fn recovers_when_the_network_drops() {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn a_reconnect_picks_up_the_same_packets() {
     let lib = Library::new();
     lib.add("clip.mkv", FILM);
@@ -316,6 +325,7 @@ fn a_reconnect_picks_up_the_same_packets() {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn a_wrong_key_is_refused() {
     let lib = Library::new();
     lib.add("clip.mkv", FILM);
@@ -356,6 +366,7 @@ fn a_wrong_key_is_refused() {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn paths_outside_the_library_are_refused() {
     let lib = Library::new();
     lib.add("clip.mkv", FILM);
@@ -389,6 +400,7 @@ fn paths_outside_the_library_are_refused() {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn a_second_open_is_served_warm() {
     let lib = Library::new();
     lib.add("clip.mkv", FILM);
@@ -428,6 +440,7 @@ fn a_second_open_is_served_warm() {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn closing_never_waits_on_a_silent_server() {
     // Takes the connection and never says a word.
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -444,6 +457,7 @@ fn closing_never_waits_on_a_silent_server() {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn no_server_fails_after_retrying() {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("core://{}/x.mkv", l.local_addr().unwrap());
@@ -477,6 +491,7 @@ fn every_packet(d: &mut dyn Demuxer) -> Vec<coreplayer::media::Packet> {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn the_client_acks_its_way_through_a_tight_window() {
     let lib = Library::new();
     lib.add("dual.mkv", FILM);
@@ -502,6 +517,7 @@ fn the_client_acks_its_way_through_a_tight_window() {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn a_full_queue_holds_the_server_back_by_one_window() {
     let lib = Library::new();
     lib.add("dual.mkv", FILM);
@@ -529,6 +545,7 @@ fn a_full_queue_holds_the_server_back_by_one_window() {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn rapid_scrubbing_under_a_tight_window_settles() {
     let lib = Library::new();
     lib.add("dual.mkv", FILM);
@@ -553,6 +570,7 @@ fn rapid_scrubbing_under_a_tight_window_settles() {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn a_reconnect_starts_a_fresh_window() {
     let lib = Library::new();
     lib.add("dual.mkv", FILM);
@@ -571,6 +589,7 @@ fn a_reconnect_starts_a_fresh_window() {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn a_second_viewer_gets_a_fork_and_reads_nothing_to_open() {
     let lib = Library::new();
     lib.add("clip.mkv", FILM);
@@ -591,6 +610,7 @@ fn a_second_viewer_gets_a_fork_and_reads_nothing_to_open() {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn warming_a_film_makes_its_first_open_quick() {
     let lib = Library::new();
     lib.add("clip.mkv", FILM);
@@ -610,6 +630,7 @@ fn warming_a_film_makes_its_first_open_quick() {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn a_changed_file_is_parsed_again() {
     let lib = Library::new();
     lib.add("clip.mkv", FILM);

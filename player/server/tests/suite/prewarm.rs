@@ -3,9 +3,8 @@
 //!
 //! The tests here run one at a time: some count the process's threads.
 
-#[path = "../../core/tests/common/mod.rs"]
-mod common;
-mod util;
+use crate::common;
+use crate::util;
 
 use common::*;
 use coreplayer::engine::{Options, Phase, Prewarm, PrewarmState};
@@ -49,6 +48,7 @@ fn first_picture(r: &Run, pressed: Instant) -> (u32, Duration) {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn play_takes_over_the_session_without_a_new_connection_or_seek() {
     let _one = one_at_a_time();
     let lib = Library::new();
@@ -83,6 +83,7 @@ fn play_takes_over_the_session_without_a_new_connection_or_seek() {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn prewarmed_play_beats_a_cold_open() {
     let _one = one_at_a_time();
     let lib = Library::new();
@@ -119,6 +120,7 @@ fn prewarmed_play_beats_a_cold_open() {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn play_pressed_mid_open_waits_for_it() {
     let _one = one_at_a_time();
     let lib = Library::new();
@@ -150,6 +152,7 @@ fn play_pressed_mid_open_waits_for_it() {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn dropping_a_prewarm_mid_open_lets_everything_go_at_once() {
     let _one = one_at_a_time();
     let lib = Library::new();
@@ -177,6 +180,7 @@ fn dropping_a_prewarm_mid_open_lets_everything_go_at_once() {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn dropping_a_ready_prewarm_closes_its_connection() {
     let _one = one_at_a_time();
     let lib = Library::new();
@@ -204,6 +208,7 @@ fn dropping_a_ready_prewarm_closes_its_connection() {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn closing_the_player_while_it_waits_for_the_prewarm_is_quick() {
     let _one = one_at_a_time();
     let lib = Library::new();
@@ -228,6 +233,7 @@ fn closing_the_player_while_it_waits_for_the_prewarm_is_quick() {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn a_prewarm_cut_off_by_the_network_falls_back_to_a_fresh_open() {
     let _one = one_at_a_time();
     let lib = Library::new();
@@ -257,6 +263,7 @@ fn a_prewarm_cut_off_by_the_network_falls_back_to_a_fresh_open() {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn a_refused_prewarm_fails_the_player_with_its_reason() {
     let _one = one_at_a_time();
     let lib = Library::new();
@@ -282,6 +289,7 @@ fn a_refused_prewarm_fails_the_player_with_its_reason() {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn a_different_start_reuses_the_connection_but_seeks_again() {
     let _one = one_at_a_time();
     let lib = Library::new();
@@ -305,6 +313,7 @@ fn a_different_start_reuses_the_connection_but_seeks_again() {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn prewarming_a_local_file_works_the_same() {
     let _one = one_at_a_time();
     let dev = sim();

@@ -1,7 +1,7 @@
 //! What the demuxers do with real files: every sample read, seeks that land right, and how
 //! much of the file a seek has to read.
 
-mod common;
+use crate::common;
 
 use common::*;
 use coreplayer::container::{self, Demuxer};

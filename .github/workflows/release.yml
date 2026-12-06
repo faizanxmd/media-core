@@ -14,6 +14,8 @@ jobs:
   verify:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    env:
+      RUSTFLAGS: -C link-arg=-fuse-ld=lld
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: CHANGELOG has this version
@@ -22,10 +24,20 @@ jobs:
         run: |
           v=${TAG#v}; v=${v%%-*}
           grep -q "^## \[$v\]" CHANGELOG.md || { echo "CHANGELOG.md has no '## [$v]' heading"; exit 1; }
-      - name: Toolchain and ffmpeg
+      - name: Toolchain, lld, and ffmpeg
         run: |
           rustup component add rustfmt clippy
-          command -v ffmpeg >/dev/null || (sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends ffmpeg >/dev/null)
+          pkgs=""
+          command -v ld.lld >/dev/null || pkgs="$pkgs lld"
+          command -v ffmpeg >/dev/null || pkgs="$pkgs ffmpeg"
+          if [ -n "$pkgs" ]; then
+            sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq
+            # shellcheck disable=SC2086
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends $pkgs >/dev/null
+          fi
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: player
       - name: Format, clippy, and test
         working-directory: player
         run: |
@@ -51,6 +63,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Add Rust target
         run: rustup target add "${{ matrix.target }}"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: player
+          shared-key: engine-${{ matrix.target }}
       - name: Build core-engine
         working-directory: player
         env:
@@ -88,12 +104,19 @@ jobs:
         with:
           fetch-depth: 0
       - name: Toolchains
+        run: rustup toolchain install stable --profile minimal
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: player
+          shared-key: macos
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: macos/.build
+          key: swift-macos-${{ hashFiles('macos/Package.swift') }}
+          restore-keys: swift-macos-
+      - name: Build Media Core.app (Apple Silicon) and DMG
         run: |
-          rustup toolchain install stable --profile minimal
-          rustup target add aarch64-apple-darwin x86_64-apple-darwin
-      - name: Build Media Core.app (universal) and DMG
-        run: |
-          UNIVERSAL=1 macos/build.sh
+          macos/build.sh
           stage=$(mktemp -d)
           cp -R "macos/build/Media Core.app" "$stage/"
           ln -s /Applications "$stage/Applications"

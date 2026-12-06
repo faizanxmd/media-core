@@ -1,7 +1,7 @@
 //! The apps' API over HTTP: keys, the home-network gate, `prove`, the item JSON, progress,
 //! files with byte ranges, discovery, and item ids on `core://`.
 
-mod util;
+use crate::util;
 
 use core_engine::api::{open_route, ROUTES};
 use core_engine::catalog::path_id;

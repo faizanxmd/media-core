@@ -18,6 +18,10 @@ on:
       - "player/core/**"
       - ".github/workflows/macos.yml"
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 permissions:
   contents: read
 
@@ -32,21 +36,24 @@ jobs:
       - name: Toolchains
         run: |
           rustup toolchain install stable --profile minimal --component clippy
-          rustup target add aarch64-apple-darwin x86_64-apple-darwin
           swift --version
           xcodebuild -version
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: player
+          shared-key: macos
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: macos/.build
+          key: swift-macos-${{ hashFiles('macos/Package.swift') }}
+          restore-keys: swift-macos-
       - name: Engine checks on macOS (clippy, tests)
         working-directory: player
         run: |
           cargo clippy -p coreplayer-macos --all-targets -- -D warnings
           cargo test -p coreplayer-macos
-      - name: Swift package
-        working-directory: macos
-        run: |
-          (cd ../player && cargo build --release -p coreplayer-macos)
-          swift build -c release
-      - name: Media Core.app (universal)
-        run: UNIVERSAL=1 macos/build.sh
+      - name: Media Core.app (Apple Silicon)
+        run: macos/build.sh
       - name: Zip
         run: ditto -c -k --keepParent "macos/build/Media Core.app" "macos/build/Media-Core-macOS.zip"
       - name: Disk image (drag to Applications)

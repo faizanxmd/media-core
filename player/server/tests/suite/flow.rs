@@ -1,7 +1,7 @@
 //! Flow control on the wire: a hand-driven client that ACKs exactly when told, against a
 //! real server with the tightest window it allows.
 
-mod util;
+use crate::util;
 
 use core_engine::flow::Window;
 use core_engine::Handle;

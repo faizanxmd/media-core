@@ -60,19 +60,30 @@ fi
 OUT="${MEDIA_CORE_APK_DIR:-$HOME/.local/share/media-core/app}"   # the engine serves the TV APK from here
 mkdir -p "$OUT"
 
-if [ "${1:-}" = "--phone" ]; then
-  nice -n 10 "$GRADLE" --no-daemon -q :phone:assembleRelease -Pvcode="$VCODE" -Pvname="$VNAME"
-  cp phone/build/outputs/apk/release/phone-release.apk "$OUT/media-core-phone.apk.tmp" && mv "$OUT/media-core-phone.apk.tmp" "$OUT/media-core-phone.apk"
-  printf '{"version_code":%s,"version_name":"%s","size":%s}\n' "$VCODE" "$VNAME" "$(wc -c < "$OUT/media-core-phone.apk" | tr -d ' ')" > "$OUT/media-core-phone.json"
-  echo "built phone $VNAME ($VCODE), $(du -h "$OUT/media-core-phone.apk" | cut -f1) -> $OUT/media-core-phone.apk"
+read -r -a extra_gradle <<< "${GRADLE_ARGS:-}"
+
+publish_apk() {
+  local src="$1" dst="$2" meta="$3" label="$4"
+  cp "$src" "$OUT/$dst.tmp" && mv "$OUT/$dst.tmp" "$OUT/$dst"
+  printf '{"version_code":%s,"version_name":"%s","size":%s}\n' "$VCODE" "$VNAME" "$(wc -c < "$OUT/$dst" | tr -d ' ')" > "$OUT/$meta"
+  echo "built $label $VNAME ($VCODE), $(du -h "$OUT/$dst" | cut -f1) -> $OUT/$dst"
+}
+
+if [ "${1:-}" = "--both" ]; then
+  nice -n 10 "$GRADLE" --no-daemon "${extra_gradle[@]}" -q -Pabis=armeabi-v7a,arm64-v8a :app:assembleRelease :phone:assembleRelease -Pvcode="$VCODE" -Pvname="$VNAME"
+  publish_apk app/build/outputs/apk/release/app-release.apk media-core.apk media-core.json tv
+  publish_apk phone/build/outputs/apk/release/phone-release.apk media-core-phone.apk media-core-phone.json phone
   exit 0
 fi
 
-nice -n 10 "$GRADLE" --no-daemon -q :app:assembleRelease -Pvcode="$VCODE" -Pvname="$VNAME"
-APK=app/build/outputs/apk/release/app-release.apk
-cp "$APK" "$OUT/media-core.apk.tmp" && mv "$OUT/media-core.apk.tmp" "$OUT/media-core.apk"
-printf '{"version_code":%s,"version_name":"%s","size":%s}\n' "$VCODE" "$VNAME" "$(wc -c < "$OUT/media-core.apk" | tr -d ' ')" > "$OUT/media-core.json"
-echo "built $VNAME ($VCODE), $(du -h "$OUT/media-core.apk" | cut -f1) -> $OUT/media-core.apk"
+if [ "${1:-}" = "--phone" ]; then
+  nice -n 10 "$GRADLE" --no-daemon "${extra_gradle[@]}" -q -Pabis=arm64-v8a :phone:assembleRelease -Pvcode="$VCODE" -Pvname="$VNAME"
+  publish_apk phone/build/outputs/apk/release/phone-release.apk media-core-phone.apk media-core-phone.json phone
+  exit 0
+fi
+
+nice -n 10 "$GRADLE" --no-daemon "${extra_gradle[@]}" -q -Pabis=armeabi-v7a :app:assembleRelease -Pvcode="$VCODE" -Pvname="$VNAME"
+publish_apk app/build/outputs/apk/release/app-release.apk media-core.apk media-core.json tv
 
 if [ "${1:-}" = "--install" ] && [ -n "${2:-}" ]; then
   ADB=adb; command -v adb >/dev/null || ADB="$ANDROID_HOME/platform-tools/adb"

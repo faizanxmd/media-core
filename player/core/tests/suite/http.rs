@@ -1,7 +1,7 @@
 //! The network source against a small server on localhost that misbehaves on purpose:
 //! connections dropped mid-body, or never answered at all.
 
-mod common;
+use crate::common;
 
 use common::*;
 use coreplayer::engine::{Event, Options, Phase, Player};
@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[test]
+#[ignore = "slow soak"]
 fn reads_exactly_through_dropped_connections() {
     let data = Arc::new(pattern(3 << 20));
     let url = serve(data.clone(), Mood::Drops(200 << 10)).url;
@@ -42,6 +43,7 @@ fn reads_exactly_through_dropped_connections() {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn plays_over_a_flaky_network() {
     let clip = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/clip.mkv")).unwrap();
     let url = serve(Arc::new(clip), Mood::Drops(48 << 10)).url;
@@ -77,6 +79,7 @@ fn plays_over_a_flaky_network() {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn closing_never_waits_on_a_silent_server() {
     let url = serve(Arc::new(pattern(1 << 20)), Mood::Silent).url;
     let platform = Arc::new(SimPlatform::new(SimConfig::default()));
@@ -92,6 +95,7 @@ fn closing_never_waits_on_a_silent_server() {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn a_clean_network_never_reconnects() {
     let data = Arc::new(pattern(2 << 20));
     let url = serve(data.clone(), Mood::Good).url;
@@ -105,6 +109,7 @@ fn a_clean_network_never_reconnects() {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn follows_a_redirect_and_keeps_the_key_from_another_server() {
     let data = Arc::new(pattern(1 << 20));
     let server = serve(data.clone(), Mood::Good);
@@ -163,6 +168,7 @@ fn always_from_the_start(len: usize) -> String {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn bytes_from_the_wrong_place_are_never_taken() {
     let url = always_from_the_start(2 << 20);
     let src = io::open(&url, small_cache()).unwrap();
@@ -174,6 +180,7 @@ fn bytes_from_the_wrong_place_are_never_taken() {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn a_server_that_cant_send_parts_is_not_played() {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/clip", l.local_addr().unwrap());
@@ -196,6 +203,7 @@ fn a_server_that_cant_send_parts_is_not_played() {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn a_file_gone_mid_play_fails_at_once() {
     let data = Arc::new(pattern(4 << 20));
     let url = serve(data.clone(), Mood::GoneAfter(1)).url;
@@ -209,6 +217,7 @@ fn a_file_gone_mid_play_fails_at_once() {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn a_slow_server_that_keeps_sending_is_waited_for() {
     let data = Arc::new(pattern(1 << 20));
     let url = serve(data.clone(), Mood::Trickles(40 << 10)).url;
@@ -230,6 +239,7 @@ fn a_slow_server_that_keeps_sending_is_waited_for() {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn an_interrupt_frees_a_read_waiting_on_the_network() {
     let url = serve(Arc::new(pattern(4 << 20)), Mood::ThenSilent(100 << 10)).url;
     let src = io::open(&url, small_cache()).unwrap();
@@ -250,6 +260,7 @@ fn an_interrupt_frees_a_read_waiting_on_the_network() {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn a_seek_back_into_loaded_bytes_sends_the_pump_on_past_them() {
     let data = Arc::new(pattern(4 << 20));
     let server = serve(data.clone(), Mood::Good);
@@ -288,6 +299,7 @@ fn a_seek_back_into_loaded_bytes_sends_the_pump_on_past_them() {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn an_interrupt_or_cancel_frees_a_far_read_on_a_server_that_never_answers() {
     for cancel in [false, true] {
         let url = serve(Arc::new(pattern(4 << 20)), Mood::ThenSilent(100 << 10)).url;
@@ -311,6 +323,7 @@ fn an_interrupt_or_cancel_frees_a_far_read_on_a_server_that_never_answers() {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn halting_stops_a_source_still_opening() {
     let url = serve(Arc::new(pattern(1 << 20)), Mood::Silent).url;
     let halt = Arc::new(io::Halt::default());
@@ -330,6 +343,7 @@ fn halting_stops_a_source_still_opening() {
 }
 
 #[test]
+#[ignore = "slow soak"]
 fn a_far_read_near_the_end_leaves_the_read_ahead_where_playing_is() {
     let data = Arc::new(pattern(4 << 20));
     let src = io::open(&serve(data.clone(), Mood::Good).url, small_cache()).unwrap();

@@ -20,8 +20,8 @@ android {
         targetSdk = 36
         versionCode = vCode
         versionName = vName
-        // TVs and phones are ARM; the FFmpeg audio decoder ships native code per ABI
-        ndk { abiFilters += ((findProperty("abis") as String?) ?: "arm64-v8a,armeabi-v7a").split(",") }
+        // TV is 32-bit ARM (armeabi-v7a)
+        ndk { abiFilters += ((findProperty("tvAbis") as String?) ?: "armeabi-v7a").split(",") }
     }
 
     signingConfigs {

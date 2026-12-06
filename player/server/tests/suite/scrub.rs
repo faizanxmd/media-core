@@ -1,8 +1,7 @@
 //! Live keyframe scrubbing over `core://`: on the wire, in the demuxer, and in the player.
 
-#[path = "../../core/tests/common/mod.rs"]
-mod common;
-mod util;
+use crate::common;
+use crate::util;
 
 use common::*;
 use coreplayer::container::{self, Demuxer};

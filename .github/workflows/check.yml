@@ -6,19 +6,69 @@ on:
   push:
   pull_request:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 permissions:
   contents: read
 
 jobs:
-  player:
+  changes:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    outputs:
+      rust: ${{ steps.filter.outputs.rust }}
+      android: ${{ steps.filter.outputs.android }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Toolchain and ffmpeg
+        with:
+          fetch-depth: 0
+      - id: filter
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            base="origin/${{ github.base_ref }}"
+            files=$(git diff --name-only "$base...HEAD" || true)
+          elif [ "${{ github.ref }}" = "refs/heads/main" ]; then
+            echo "rust=true" >> "$GITHUB_OUTPUT"
+            echo "android=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          else
+            files=$(git diff --name-only HEAD~1..HEAD 2>/dev/null || true)
+          fi
+          if [ -z "$files" ] || echo "$files" | grep -qE '^(player/|\.github/workflows/check\.yml)'; then
+            echo "rust=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "rust=false" >> "$GITHUB_OUTPUT"
+          fi
+          if [ -z "$files" ] || echo "$files" | grep -qE '^(android/|player/core/|player/android/|\.github/workflows/check\.yml)'; then
+            echo "android=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "android=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  player:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      RUSTFLAGS: -C link-arg=-fuse-ld=lld
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: player
+      - name: Toolchain, lld, and ffmpeg
         run: |
           rustup component add rustfmt clippy
-          command -v ffmpeg >/dev/null || (sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends ffmpeg >/dev/null)
+          pkgs=""
+          command -v ld.lld >/dev/null || pkgs="$pkgs lld"
+          command -v ffmpeg >/dev/null || pkgs="$pkgs ffmpeg"
+          if [ -n "$pkgs" ]; then
+            sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq
+            # shellcheck disable=SC2086
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends $pkgs >/dev/null
+          fi
       - name: Format, clippy, and test
         working-directory: player
         run: |
@@ -27,6 +77,8 @@ jobs:
           cargo test
 
   apps:
+    needs: changes
+    if: needs.changes.outputs.android == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -36,12 +88,16 @@ jobs:
           distribution: temurin
           java-version: "17"
           cache: gradle
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: player
+          shared-key: android-check
       - name: Rust for Core Player
         # the runner has rustup and the NDK (ANDROID_NDK_HOME); player/android/build.sh does the rest
-        run: rustup target add armv7-linux-androideabi aarch64-linux-android
+        run: rustup target add aarch64-linux-android
       - name: Compile (no signing, nothing published)
         working-directory: android
-        run: ./gradlew --no-daemon --stacktrace :core:compileDebugKotlin :app:compileDebugKotlin :phone:compileDebugKotlin
+        run: ./gradlew --no-daemon --parallel --build-cache --stacktrace -Pabis=arm64-v8a :core:compileDebugKotlin :app:compileDebugKotlin :phone:compileDebugKotlin
 
   lint:
     runs-on: ubuntu-24.04
