@@ -114,6 +114,9 @@ pub struct Config {
     pub aria2_secret: Option<String>,
     /// Where to look for the newest release (`system::RELEASES`); `None` never looks.
     pub releases_url: Option<String>,
+    /// Tailscale devices (100.64.0.0/10, fd7a:115c:a1e0::/48) may use the management site
+    /// and API. Video (`/api/v1/stream`, subtitles, core://) stays home network only.
+    pub tailnet_admin: bool,
 }
 
 impl Config {
@@ -134,6 +137,7 @@ impl Config {
             aria2_url: None,
             aria2_secret: None,
             releases_url: None,
+            tailnet_admin: false,
         }
     }
 }
@@ -268,6 +272,7 @@ impl Server {
         if let Some(u) = cfg.releases_url.filter(|u| !u.trim().is_empty()) {
             app.updates = Arc::new(system::Updates::new(u));
         }
+        app.tailnet_admin = cfg.tailnet_admin;
         let app = Arc::new(app);
         Ok(Server {
             listener,

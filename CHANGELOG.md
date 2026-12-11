@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- Engine: `--tailnet-admin` lets Tailscale devices use the management site and API; video stays on the home network.
 
 ## [2.0.3] - 2026-12-06
 - macOS: fix top-cropped hero backdrops, restore window traffic light buttons, remove rectangular focus boundary on player transport controls, add disk image cache with downsampling, and ship Apple Silicon (`arm64`) builds only.

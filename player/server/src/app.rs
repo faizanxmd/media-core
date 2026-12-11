@@ -39,6 +39,8 @@ pub struct App {
     pub updates: Arc<Updates>,
     /// When the server started.
     pub started: Instant,
+    /// Tailscale devices may use the management site and API (never the video).
+    pub tailnet_admin: bool,
     catalog: RwLock<Arc<Catalog>>,
     /// The library's signature at the last scan, and when it was last looked at.
     looked: Mutex<(u64, Instant)>,
@@ -83,6 +85,7 @@ impl App {
             cpu: Cpu::default(),
             updates: Arc::new(Updates::new("")),
             started: Instant::now(),
+            tailnet_admin: false,
             catalog: RwLock::new(Arc::new(catalog)),
             looked: Mutex::new((sig, Instant::now())),
             scan_mu: Mutex::new(()),

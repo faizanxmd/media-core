@@ -29,6 +29,20 @@ pub fn home_addr(ip: IpAddr) -> bool {
     }
 }
 
+/// A Tailscale address: 100.64.0.0/10 or fd7a:115c:a1e0::/48.
+pub fn tailnet_addr(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v) => {
+            let o = v.octets();
+            o[0] == 100 && o[1] & 0xc0 == 64
+        }
+        IpAddr::V6(v) => {
+            let s = v.segments();
+            s[0] == 0xfd7a && s[1] == 0x115c && s[2] == 0xa1e0
+        }
+    }
+}
+
 /// The name a request was sent to is one a home network uses: an address, a one-word name,
 /// a local suffix (.local, .lan, …) or one listed in MEDIA_CORE_HOSTS. A page on the internet
 /// that points its own name at a home address (DNS rebinding) is refused here.
@@ -462,6 +476,27 @@ mod tests {
             "::ffff:8.8.8.8",
         ] {
             assert!(!home_addr(no.parse().unwrap()), "{no}");
+        }
+    }
+
+    #[test]
+    fn tailnet_addresses() {
+        for ok in [
+            "100.64.0.1",
+            "100.100.0.7",
+            "100.127.0.254",
+            "fd7a:115c:a1e0::1",
+        ] {
+            assert!(tailnet_addr(ok.parse().unwrap()), "{ok}");
+        }
+        for no in [
+            "100.63.0.1",
+            "100.128.0.1",
+            "10.0.0.5",
+            "fd00::1",
+            "8.8.8.8",
+        ] {
+            assert!(!tailnet_addr(no.parse().unwrap()), "{no}");
         }
     }
 

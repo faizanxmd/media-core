@@ -18,7 +18,7 @@ use std::process::exit;
 
 const USAGE: &str = "usage: core-engine --root <library> [--state <dir>] [--devices <file>]
                    [--listen <addr:port>] [--http <addr:port>|off] [--name <name>]
-                   [--token <secret>] [--tmdb-key <key>] [--setup-code] [--open]
+                   [--token <secret>] [--tmdb-key <key>] [--setup-code] [--open] [--tailnet-admin]
 
   --root, --library  the media library (Movies/, TV Shows/)
   --state            watch.json, devices.json, mediainfo.json, tmdb/
@@ -32,6 +32,7 @@ const USAGE: &str = "usage: core-engine --root <library> [--state <dir>] [--devi
   --aria2-secret     aria2c RPC secret (or ARIA2_SECRET)
   --setup-code       generate and print a one-time setup code if unclaimed
   --open             this computer may come in without a key
+  --tailnet-admin    Tailscale devices may use the management site (never the video)
   -V, --version      print version and exit";
 
 use core_engine::VERSION;
@@ -54,6 +55,7 @@ fn main() {
     let mut aria2_secret = std::env::var("ARIA2_SECRET").ok();
     let mut setup_code = false;
     let mut open = false;
+    let mut tailnet_admin = false;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         let mut value = || args.next().unwrap_or_else(|| usage());
@@ -73,6 +75,7 @@ fn main() {
             "--aria2-secret" => aria2_secret = Some(value()),
             "--setup-code" => setup_code = true,
             "--open" => open = true,
+            "--tailnet-admin" => tailnet_admin = true,
             "-V" | "--version" => {
                 println!("core-engine {VERSION}");
                 exit(0)
@@ -98,6 +101,7 @@ fn main() {
     cfg.state = cfg_state;
     cfg.devices = devices;
     cfg.open = open;
+    cfg.tailnet_admin = tailnet_admin;
     cfg.releases_url = Some(core_engine::system::RELEASES.to_string());
     if let Some(n) = name {
         cfg.name = n;

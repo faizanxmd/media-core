@@ -4,7 +4,7 @@
 //! the home network. Opening an item's page parses its film ahead on the `core://` side, so
 //! Play starts on a film already in memory.
 
-use crate::auth::{home_addr, home_host, Who};
+use crate::auth::{home_addr, home_host, tailnet_addr, Who};
 use crate::catalog::{Catalog, Kind};
 use crate::http::{serve_file, Request, Response};
 use crate::json::{self, Value};
@@ -85,6 +85,14 @@ pub fn open_route(path: &str) -> bool {
     )
 }
 
+/// Kept to the home network even when Tailscale devices may manage the server: the video
+/// itself, its subtitles, and claiming a server nobody has set up yet.
+fn home_only_route(path: &str) -> bool {
+    path.starts_with("/api/v1/stream/")
+        || path.starts_with("/api/v1/sub/")
+        || path == "/api/setup/claim"
+}
+
 const WEB_HTML: &[u8] = include_bytes!("web.html");
 
 const IMG_SIZES: &[&str] = &[
@@ -117,7 +125,11 @@ fn not_found() -> Response {
 /// One request: the network, the key, then the route.
 pub fn handle(core: &Handle, local: SocketAddr, req: &Request) -> Response {
     if !home_addr(req.peer) {
-        return Response::text(403, "This server is only open to its home network");
+        let remote_ok =
+            core.app().tailnet_admin && tailnet_addr(req.peer) && !home_only_route(&req.path);
+        if !remote_ok {
+            return Response::text(403, "This server is only open to its home network");
+        }
     }
     if !req.header("host").is_none_or(home_host) {
         return Response::text(
@@ -1478,5 +1490,30 @@ fn library_delete(core: &Handle, req: &Request) -> Response {
             json(200, &map(vec![("ok", true.into())]))
         }
         Err((s, m)) => err(s, &m),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::home_only_route;
+
+    #[test]
+    fn video_and_claiming_stay_home_only() {
+        for p in [
+            "/api/v1/stream/abc",
+            "/api/v1/sub/abc/0",
+            "/api/setup/claim",
+        ] {
+            assert!(home_only_route(p), "{p}");
+        }
+        for p in [
+            "/",
+            "/api/library",
+            "/api/jobs",
+            "/api/v1/img/w342/x.jpg",
+            "/api/system",
+        ] {
+            assert!(!home_only_route(p), "{p}");
+        }
     }
 }
