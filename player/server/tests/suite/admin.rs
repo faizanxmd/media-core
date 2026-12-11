@@ -384,3 +384,75 @@ fn playing_problems_machine_and_release() {
         403
     );
 }
+
+/// A file server on loopback that answers `Range` requests, as download hosts do.
+fn range_server(body: Vec<u8>, name: &'static str) -> (SocketAddr, Arc<AtomicBool>) {
+    let ln = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = ln.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = stop.clone();
+    std::thread::spawn(move || {
+        ln.set_nonblocking(true).unwrap();
+        while !stop_bg.load(Ordering::Relaxed) {
+            let Ok((mut s, _)) = ln.accept() else {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            s.set_nonblocking(false).unwrap();
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            let mut range = None;
+            loop {
+                let mut l = String::new();
+                if r.read_line(&mut l).unwrap_or(0) == 0 || l == "\r\n" {
+                    break;
+                }
+                if let Some(v) = l.to_ascii_lowercase().strip_prefix("range: bytes=") {
+                    let (a, b) = v.trim().split_once('-').unwrap();
+                    range = Some((a.parse::<usize>().unwrap(), b.parse::<usize>().unwrap()));
+                }
+            }
+            let (a, b) = range.unwrap_or((0, body.len() - 1));
+            let b = b.min(body.len() - 1);
+            let head = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {a}-{b}/{}\r\nContent-Length: {}\r\nContent-Type: video/x-matroska\r\nContent-Disposition: attachment; filename=\"{name}\"\r\nConnection: close\r\n\r\n",
+                body.len(),
+                b + 1 - a
+            );
+            let _ = s.write_all(head.as_bytes());
+            let _ = s.write_all(&body[a..=b]);
+        }
+    });
+    (addr, stop)
+}
+
+#[test]
+fn checking_a_link_reads_its_details_without_downloading() {
+    let s = setup();
+    let a = s.http.addr();
+    let clip = std::fs::read(data("clip.mkv")).unwrap();
+    let size = clip.len();
+    let (srv, stop) = range_server(clip, "Arrival.2016.1080p.WEB-DL.mkv");
+    let body = format!(r#"{{"url":"http://{srv}/dl/123"}}"#);
+
+    // Only admins may make the engine fetch links.
+    assert_eq!(post_json(a, "/api/probe", Some(KEY), &body).status, 403);
+
+    let r = post_json(a, "/api/probe", Some(ADMIN), &body);
+    assert_eq!(r.status, 200, "{}", r.text());
+    let v = r.json();
+    assert_eq!(v.s("name"), "Arrival.2016.1080p.WEB-DL.mkv");
+    assert_eq!(v.n("size"), size as f64);
+    assert_eq!(v.get("resumes").and_then(Value::bool), Some(true));
+    let g = v.get("guess").unwrap();
+    assert_eq!(
+        (g.s("kind"), g.s("title"), g.n("year")),
+        ("movie", "Arrival", 2016.0)
+    );
+    let m = v.get("media").expect("details from the start of the file");
+    assert!(m.n("dur") > 0.0, "{}", v.to_json());
+    assert!(!m.s("vcodec").is_empty());
+    // Nothing queued.
+    let jobs = get(a, "/api/jobs", Some(ADMIN)).json();
+    assert!(jobs.get("jobs").unwrap().arr().is_empty());
+    stop.store(true, Ordering::Relaxed);
+}

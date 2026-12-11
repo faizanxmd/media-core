@@ -55,6 +55,7 @@ pub const ROUTES: &[(&str, &str)] = &[
     ("GET", "/api/playing"),
     ("GET", "/api/events"),
     ("POST", "/api/events/clear"),
+    ("POST", "/api/probe"),
     ("GET", "/api/jobs"),
     ("POST", "/api/jobs"),
     ("POST", "/api/jobs/{id}/{action}"),
@@ -339,6 +340,20 @@ pub fn handle(core: &Handle, local: SocketAddr, req: &Request) -> Response {
                     ("updated", (updated as i64).into()),
                 ]),
             )
+        }
+        ["api", "probe"] => {
+            only!("POST");
+            if !who.as_ref().is_some_and(Who::is_admin) {
+                return err(403, "admin");
+            }
+            let b = match read_json_body(req) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            match crate::probe::probe(b.s("url")) {
+                Ok(v) => json(200, &v),
+                Err((s, m)) => err(s, &m),
+            }
         }
         ["api", "jobs"] => {
             if !who.as_ref().is_some_and(Who::is_admin) {

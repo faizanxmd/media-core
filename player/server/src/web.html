@@ -234,6 +234,21 @@ td.y,td.f{color:var(--ink2)}
 .dl .v{text-align:right}
 .act{display:flex;justify-content:flex-end;gap:2px}
 .done{grid-template-columns:minmax(0,1fr) 92px 110px}
+.check{margin-bottom:34px;padding:18px 20px 20px;border:1px solid var(--line2);border-radius:8px;background:var(--g1)}
+.check .wait{color:var(--ink2);font-size:13px}
+.check .file{font-size:12.5px;color:var(--ink3);word-break:break-all;margin-bottom:16px}
+.check .who{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:18px}
+.check .who .field{height:32px}
+.check .who select{height:32px;padding:0 10px;border:1px solid var(--line2);border-radius:var(--r);background:var(--g1);color:var(--ink);font-size:13px}
+.check .who .t{flex:1 1 260px}
+.check .who .y{width:84px}.check .who .se{width:64px}
+.check .who .y input,.check .who .se input{padding:0 10px}
+.check .facts{display:grid;grid-template-columns:110px minmax(0,1fr);gap:7px 16px;font-size:13px;margin-bottom:16px}
+.check .facts dt{color:var(--ink3)}
+.check .facts dd{color:var(--ink);margin:0}
+.check .warn{font-size:13px;color:var(--amber);margin-bottom:6px}
+.check .warn.red{color:var(--red)}
+.check .go{display:flex;gap:8px;margin-top:16px}
 .done .nm{color:var(--ink2);font-weight:400}
 .done .v{text-align:right;color:var(--ink3)}
 .dev{grid-template-columns:minmax(0,1fr) 170px 130px 128px}
@@ -365,6 +380,7 @@ td.y,td.f{color:var(--ink2)}
           <h1>Downloads</h1><span class="spacer"></span>
           <form class="field add" data-add autocomplete="off"><input type="text" inputmode="url" spellcheck="false" placeholder="Paste link or magnet…" aria-label="Paste link or magnet"><button type="submit">Add</button></form>
         </div>
+        <div id="check" class="check hide"></div>
         <div id="jobs"></div>
       </section>
 
@@ -669,16 +685,7 @@ const linksIn = text => [...new Set(String(text || '').split(/\s+/).map(u => u.r
 async function addLinks(text) {
   const urls = linksIn(text);
   if (!urls.length) { toast('Not a web or magnet link', { bad: true }); return false; }
-  if (urls.length === 1) {
-    try {
-      const r = await api('/api/jobs', 'POST', { url: urls[0] });
-      const j = r.job || {};
-      track(j);
-      toast(`Downloading ${j.title || 'link'}`, { action: 'Cancel', onAction: () => jobAct(j.id, 'cancel') });
-      await loadJobs();
-      return true;
-    } catch (err) { fail(err); return false; }
-  }
+  if (urls.length === 1) { checkLink(urls[0]); return true; }
   let ok = 0, last = null;
   for (const url of urls) {
     try { const r = await api('/api/jobs', 'POST', { url }); track(r.job); ok++; }
@@ -704,6 +711,86 @@ document.addEventListener('paste', e => {
   const t = e.clipboardData?.getData('text') || '';
   if (linksIn(t).length) { e.preventDefault(); addLinks(t); }
 });
+
+/* A single link is checked first: the engine reads the start of the file, the details show
+   here, and nothing downloads until Download is pressed. */
+let checking = null;
+const SPEED = 10e6; // mint's usual download speed, bytes/s
+async function checkLink(url) {
+  const me = checking = { url };
+  if (location.hash !== '#downloads') location.hash = 'downloads';
+  const box = $('check');
+  box.classList.remove('hide');
+  box.innerHTML = `<div class="wait">Checking the link…</div><div class="file">${esc(url)}</div>`;
+  try {
+    const p = await api('/api/probe', 'POST', { url });
+    if (checking !== me) return;
+    me.p = p;
+    paintCheck(me);
+  } catch (err) {
+    if (checking !== me) return;
+    if (err.message === 'signin') return;
+    me.err = err.message || 'Couldn\'t check the link';
+    paintCheck(me);
+  }
+}
+function langs(a) {
+  try { const d = new Intl.DisplayNames(undefined, { type: 'language' }); return a.map(l => l === 'und' ? 'Unknown' : d.of(l) || l); }
+  catch { return a; }
+}
+function paintCheck(c) {
+  const box = $('check'), p = c.p || {}, g = p.guess || {}, m = p.media || {};
+  const show = g.kind === 'show';
+  const facts = [];
+  if (p.size) facts.push(['Size', bytes(p.size)]);
+  if (p.size && !p.magnet) facts.push(['Time', `About ${dur(Math.ceil(p.size / SPEED / 60) * 60)} at 10 MB/s`]);
+  if (!p.magnet && !c.err) facts.push(['Resumes', p.resumes ? 'Yes, if it stops it carries on' : 'No, if it stops it starts over']);
+  const pic = [m.res, m.hdr, m.vcodec, m.fps ? `${+m.fps.toFixed(3)} fps` : ''].filter(Boolean).join(' · ');
+  if (pic) facts.push(['Picture', pic + (m.mbps ? ` · ${m.mbps} Mb/s` : '')]);
+  if (m.tracks?.length) facts.push(['Sound', m.tracks.join(', ')]);
+  if (m.subs?.length) facts.push(['Subtitles', langs(m.subs).join(', ') + (m.pgs ? ' (some are pictures)' : '')]);
+  if (m.dur) facts.push(['Length', dur(m.dur)]);
+  if (p.archive) facts.push(['Archive', 'Unpacked after it downloads']);
+  else if (!p.magnet && !c.err && !p.media) facts.push(['Inside', p.media_error || 'Not known until it downloads']);
+  const warns = [];
+  if (c.err) warns.push(['red', c.err]);
+  if (p.expires) warns.push([p.size && p.size / SPEED > 3600 && !p.resumes ? 'red' : '', p.expires + (p.size && p.size / SPEED > 3600 ? ' and this takes over an hour' : '')]);
+  else if (!c.err && !p.magnet && !p.resumes && p.size && p.size / SPEED > 3600) warns.push(['', 'Takes over an hour and can\'t resume']);
+  const have = lib.find(it => it.type === (show ? 'show' : 'movie') && g.title && [it.title, nameOf(it)].some(x => (x || '').toLowerCase() === g.title.toLowerCase()) && (show || !g.year || !yearOf(it) || +yearOf(it) === g.year));
+  if (have && !show) warns.push(['', `Already in the library as ${nameOf(have)}${yearOf(have) ? ` (${yearOf(have)})` : ''}`]);
+  box.innerHTML = `
+    <div class="file">${esc(p.name || c.url)}</div>
+    <form class="who" id="checkWho" autocomplete="off">
+      <select id="ckKind" aria-label="Type"><option value="movie"${show ? '' : ' selected'}>Film</option><option value="show"${show ? ' selected' : ''}>Show</option></select>
+      <label class="field t"><input id="ckTitle" value="${esc(g.title || '')}" placeholder="Title" aria-label="Title"></label>
+      <label class="field y"><input id="ckYear" class="num" inputmode="numeric" value="${g.year || ''}" placeholder="Year" aria-label="Year"></label>
+      <label class="field se${show ? '' : ' hide'}"><input id="ckSeason" class="num" inputmode="numeric" value="${g.season || ''}" placeholder="S" aria-label="Season"></label>
+      <label class="field se${show ? '' : ' hide'}"><input id="ckEp" class="num" inputmode="numeric" value="${g.episode || ''}" placeholder="E" aria-label="Episode"></label>
+    </form>
+    ${warns.map(([k, t]) => `<div class="warn ${k}">${esc(t)}</div>`).join('')}
+    ${facts.length ? `<dl class="facts">${facts.map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join('')}</dl>` : ''}
+    <div class="go"><button class="btn pri" type="button" id="ckGo">${c.err ? 'Download anyway' : 'Download'}</button><button class="btn" type="button" id="ckNo">Cancel</button></div>`;
+  $('ckKind').onchange = e => box.querySelectorAll('.se').forEach(x => x.classList.toggle('hide', e.target.value !== 'show'));
+  $('ckNo').onclick = closeCheck;
+  $('ckGo').onclick = () => startCheck(c);
+  $('checkWho').onsubmit = e => { e.preventDefault(); startCheck(c); };
+  $('ckGo').focus();
+}
+function closeCheck() { checking = null; $('check').classList.add('hide'); $('check').innerHTML = ''; }
+async function startCheck(c) {
+  const kind = $('ckKind').value, num = id => parseInt($(id).value, 10) || 0;
+  const body = { url: c.url, kind, title: $('ckTitle').value.trim(), year: num('ckYear') };
+  if (kind === 'show') { body.season = num('ckSeason'); body.episode = num('ckEp'); }
+  $('ckGo').disabled = true;
+  try {
+    const r = await api('/api/jobs', 'POST', body);
+    const j = r.job || {};
+    track(j);
+    closeCheck();
+    toast(`Downloading ${j.title || 'link'}`, { action: 'Cancel', onAction: () => jobAct(j.id, 'cancel') });
+    await loadJobs();
+  } catch (err) { $('ckGo').disabled = false; fail(err); }
+}
 
 const STATE = { queued: 'Waiting', paused: 'Paused', unpacking: 'Unpacking', done: 'Done', failed: 'Failed', cancelled: 'Cancelled' };
 // Jobs seen running; when one finishes, the library reloads and a toast opens the title.
