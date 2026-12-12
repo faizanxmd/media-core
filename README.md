@@ -14,6 +14,8 @@ Personal home-network media server and native video player for Android TV, Andro
 curl -fsSL https://github.com/faizanxmd/media-core/releases/latest/download/install.sh | sh
 ```
 
+On Linux with systemd, rerun the installer to update. It leaves an active engine running and shows both versions. If a restart is pending, wait for playback and downloads to finish, then run `systemctl --user restart media-core.service`.
+
 ## Build from source
 
 ```sh

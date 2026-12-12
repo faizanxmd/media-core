@@ -112,8 +112,9 @@ jobs:
           ./actionlint
       - name: Shell scripts (shellcheck + dash)
         run: |
-          shellcheck -s sh install.sh
+          shellcheck -s sh install.sh scripts/test-install.sh
           sh -n install.sh
+          sh scripts/test-install.sh
           shellcheck scripts/check-repo-rules.sh
           scripts/check-repo-rules.sh
 
