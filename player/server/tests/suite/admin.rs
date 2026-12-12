@@ -420,12 +420,12 @@ fn deleting_or_unlinking_a_warm_film_evicts_it_from_cache() {
 }
 
 /// A file server on loopback that answers `Range` requests, as download hosts do.
-fn range_server(body: Vec<u8>, name: &'static str) -> (SocketAddr, Arc<AtomicBool>) {
+fn range_server(body: Vec<u8>, name: &'static str) -> Mock {
     let ln = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = ln.local_addr().unwrap();
     let stop = Arc::new(AtomicBool::new(false));
     let stop_bg = stop.clone();
-    std::thread::spawn(move || {
+    let thread = std::thread::spawn(move || {
         ln.set_nonblocking(true).unwrap();
         while !stop_bg.load(Ordering::Relaxed) {
             let Ok((mut s, _)) = ln.accept() else {
@@ -442,7 +442,14 @@ fn range_server(body: Vec<u8>, name: &'static str) -> (SocketAddr, Arc<AtomicBoo
                 }
                 if let Some(v) = l.to_ascii_lowercase().strip_prefix("range: bytes=") {
                     let (a, b) = v.trim().split_once('-').unwrap();
-                    range = Some((a.parse::<usize>().unwrap(), b.parse::<usize>().unwrap()));
+                    range = Some((
+                        a.parse::<usize>().unwrap(),
+                        if b.is_empty() {
+                            body.len() - 1
+                        } else {
+                            b.parse::<usize>().unwrap()
+                        },
+                    ));
                 }
             }
             let (a, b) = range.unwrap_or((0, body.len() - 1));
@@ -456,7 +463,11 @@ fn range_server(body: Vec<u8>, name: &'static str) -> (SocketAddr, Arc<AtomicBoo
             let _ = s.write_all(&body[a..=b]);
         }
     });
-    (addr, stop)
+    Mock {
+        addr,
+        stop,
+        thread: Some(thread),
+    }
 }
 
 #[test]
@@ -465,8 +476,8 @@ fn checking_a_link_reads_its_details_without_downloading() {
     let a = s.http.addr();
     let clip = std::fs::read(data("clip.mkv")).unwrap();
     let size = clip.len();
-    let (srv, stop) = range_server(clip, "Arrival.2016.1080p.WEB-DL.mkv");
-    let body = format!(r#"{{"url":"http://{srv}/dl/123"}}"#);
+    let srv = range_server(clip, "Arrival.2016.1080p.WEB-DL.mkv");
+    let body = format!(r#"{{"url":"http://{}/dl/123"}}"#, srv.addr);
 
     // Only admins may make the engine fetch links.
     assert_eq!(post_json(a, "/api/probe", Some(KEY), &body).status, 403);
@@ -488,7 +499,6 @@ fn checking_a_link_reads_its_details_without_downloading() {
     // Nothing queued.
     let jobs = get(a, "/api/jobs", Some(ADMIN)).json();
     assert!(jobs.get("jobs").unwrap().arr().is_empty());
-    stop.store(true, Ordering::Relaxed);
 }
 
 #[cfg(unix)]
@@ -526,4 +536,96 @@ fn cache_rejects_replacement_with_preserved_size_and_mtime() {
     let before = key();
     fs::write(&side, b"longer").unwrap();
     assert_ne!(before, key());
+}
+
+/// Keep the downloader alive while the engine reopens its persisted queue.
+#[test]
+#[ignore = "requires aria2c"]
+fn real_download_survives_queue_reload_and_imports_once() {
+    use core_engine::catalog::path_id;
+    use core_engine::ingest::NewJob;
+    use std::process::{Child, Command};
+
+    struct Downloader(Child);
+    impl Drop for Downloader {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let lib = Library::new();
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let secret = core_engine::auth::rand_hex(16);
+    let mut daemon = Downloader(
+        Command::new("aria2c")
+            .current_dir(&lib.dir)
+            .env_clear()
+            .env("HOME", &lib.dir)
+            .args([
+                "--no-conf",
+                "--enable-rpc",
+                "--rpc-listen-all=false",
+                "--disable-ipv6",
+                "--enable-dht=false",
+                "--enable-dht6=false",
+                "--console-log-level=warn",
+            ])
+            .arg(format!("--rpc-listen-port={port}"))
+            .arg(format!("--rpc-secret={secret}"))
+            .spawn()
+            .expect("install aria2 to run this integration test"),
+    );
+    let open = || {
+        lib.serve_with(|cfg| {
+            cfg.state = Some(lib.dir.join("state"));
+            cfg.aria2_url = Some(format!("http://127.0.0.1:{port}/jsonrpc"));
+            cfg.aria2_secret = Some(secret.clone());
+        })
+    };
+    let core = open();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !core.app().ingest.aria2_ok() {
+        assert!(daemon.0.try_wait().unwrap().is_none(), "aria2c exited");
+        assert!(Instant::now() < deadline, "aria2c did not become ready");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let clip = std::fs::read(data("clip.mkv")).unwrap();
+    let source = range_server(clip.clone(), "clip.mkv");
+    let request = || NewJob {
+        url: format!("http://{}/clip.mkv", source.addr),
+        kind: "movie".into(),
+        title: "A Film".into(),
+        year: 2024,
+        season: 0,
+        episode: 0,
+    };
+    let job = core.app().ingest.add_job(request()).unwrap();
+    drop(core);
+    let core = open();
+    let retry = core.app().ingest.add_job(request()).unwrap();
+    assert_eq!(retry.id, job.id);
+    assert_eq!(retry.gid, job.gid);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !core.app().poll_ingest() {
+        let jobs = core.app().ingest.list();
+        assert!(jobs[0].is_active() && Instant::now() < deadline, "{jobs:?}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(core.app().catalog().get(&path_id(FILM)).is_some());
+    assert!(
+        std::fs::read(lib.root.join(FILM)).unwrap() == clip,
+        "import changed the clip"
+    );
+    assert!(!lib.root.join(".incoming").join(&job.id).exists());
+    drop(core);
+    let jobs = open().app().ingest.list();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].state, "done");
+    assert_eq!(jobs[0].placed, [FILM]);
 }
