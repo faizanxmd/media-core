@@ -117,6 +117,10 @@ impl Job {
         )
     }
 
+    fn pollable(&self) -> bool {
+        !self.gid.is_empty() && matches!(self.state.as_str(), "queued" | "downloading" | "paused")
+    }
+
     pub fn is_finished(&self) -> bool {
         matches!(self.state.as_str(), "done" | "failed" | "cancelled")
     }
@@ -273,24 +277,20 @@ impl Ingest {
         let Some(job) = g.iter_mut().find(|j| j.id == id) else {
             return Err((404, "job not found".into()));
         };
+        if !job.pollable() {
+            return Err((409, "download is already being imported or finished".into()));
+        }
         match act {
             "pause" => {
-                if !job.gid.is_empty() {
-                    aria.pause(&job.gid).map_err(|e| (502, e))?;
-                }
+                aria.pause(&job.gid).map_err(|e| (502, e))?;
                 job.state = "paused".into();
             }
             "resume" => {
-                if !job.gid.is_empty() {
-                    aria.unpause(&job.gid).map_err(|e| (502, e))?;
-                }
+                aria.unpause(&job.gid).map_err(|e| (502, e))?;
                 job.state = "downloading".into();
             }
             "cancel" => {
-                if !job.gid.is_empty() {
-                    let _ = aria.remove(&job.gid);
-                }
-                let _ = std::fs::remove_dir_all(self.incoming_dir(&job.id));
+                aria.remove(&job.gid).map_err(|e| (502, e))?;
                 job.state = "cancelled".into();
             }
             _ => return Err((400, "unknown action (use pause, resume or cancel)".into())),
@@ -298,6 +298,11 @@ impl Ingest {
         job.updated = unix_now();
         let out = job.clone();
         self.save_locked(&g);
+        drop(g);
+        if act == "cancel" {
+            let _ = std::fs::remove_dir_all(self.incoming_dir(&out.id));
+            let _ = aria.forget_result(&out.gid);
+        }
         Ok(out)
     }
 
@@ -319,16 +324,15 @@ impl Ingest {
         let Some(aria) = &self.aria else {
             return false;
         };
-        let snapshot: Vec<(String, String)> = {
+        let snapshot: Vec<_> = {
             let g = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
             g.iter()
-                .filter(|j| matches!(j.state.as_str(), "queued" | "downloading" | "paused"))
-                .filter(|j| !j.gid.is_empty())
-                .map(|j| (j.id.clone(), j.gid.clone()))
+                .filter(|j| j.pollable())
+                .map(|j| (j.id.clone(), j.gid.clone(), j.state.clone()))
                 .collect()
         };
         let mut placed_any = false;
-        for (id, gid) in snapshot {
+        for (id, gid, state) in snapshot {
             let Ok(st) = aria.tell_status(&gid) else {
                 continue;
             };
@@ -338,6 +342,10 @@ impl Ingest {
                 let Some(job) = g.iter_mut().find(|j| j.id == id) else {
                     continue;
                 };
+                // A command or another poll may have won while tellStatus was in flight.
+                if job.gid != gid || job.state != state {
+                    continue;
+                }
                 job.total_bytes = st.total_bytes;
                 job.done_bytes = st.completed_bytes;
                 job.speed_bps = st.speed_bps;
@@ -381,7 +389,7 @@ impl Ingest {
                             j.title = as_job.title;
                             j.year = as_job.year;
                             let _ = std::fs::remove_dir_all(&incoming);
-                            let _ = aria.remove(&j.gid);
+                            let _ = aria.forget_result(&j.gid);
                             placed_any = true;
                         }
                         Err(e) => {
@@ -966,206 +974,4 @@ fn unix_now() -> i64 {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    struct Tmp(PathBuf);
-    impl Tmp {
-        fn new(tag: &str) -> Tmp {
-            use std::sync::atomic::{AtomicU64, Ordering};
-            static N: AtomicU64 = AtomicU64::new(0);
-            let p = std::env::temp_dir().join(format!(
-                "core-engine-ingest-{tag}-{}-{}",
-                std::process::id(),
-                N.fetch_add(1, Ordering::Relaxed)
-            ));
-            let _ = std::fs::remove_dir_all(&p);
-            std::fs::create_dir_all(&p).unwrap();
-            Tmp(p)
-        }
-        fn put(&self, rel: &str, bytes: usize) {
-            let f = self.0.join(rel);
-            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
-            std::fs::write(f, vec![0u8; bytes]).unwrap();
-        }
-    }
-    impl Drop for Tmp {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn auto_job(url: &str) -> Job {
-        Job {
-            id: "j_test".into(),
-            url: url.into(),
-            kind: "auto".into(),
-            title: "Download".into(),
-            year: 0,
-            season: 0,
-            episode: 0,
-            gid: String::new(),
-            state: "placing".into(),
-            total_bytes: 0,
-            done_bytes: 0,
-            speed_bps: 0,
-            error: String::new(),
-            placed: Vec::new(),
-            created: 0,
-            updated: 0,
-        }
-    }
-
-    #[test]
-    fn conflicting_episodes_preserve_every_source() {
-        let t = Tmp::new("conflict");
-        let (root, inc) = (t.0.join("lib"), t.0.join("inc"));
-        let names = [
-            "Forest.S01E01.A.mkv",
-            "Forest.S01E01.B.mkv",
-            "Forest.S01E02.mkv",
-        ];
-        for name in names {
-            t.put(&format!("inc/{name}"), 32);
-        }
-        let err = place_downloaded_as(&root, &inc, &auto_job("https://example.com/x")).unwrap_err();
-        assert!(err.contains(names[0]) && err.contains(names[1]), "{err}");
-        assert!(!root.exists());
-        for name in names {
-            assert!(inc.join(name).is_file());
-        }
-    }
-
-    #[test]
-    fn multiple_movie_videos_need_review_before_cleanup() {
-        let t = Tmp::new("parts");
-        t.put("inc/Forest.Part1.mkv", 100);
-        t.put("inc/Forest.Part2.mkv", 90);
-        let mut job = auto_job("https://example.com/x");
-        job.kind = "movie".into();
-        assert!(place_downloaded(&t.0.join("lib"), &t.0.join("inc"), &job).is_err());
-        assert_eq!(walk_files(&t.0.join("inc")).len(), 2);
-    }
-
-    #[test]
-    fn link_names() {
-        assert_eq!(
-            url_name("https://cdn.example.com/files/Arrival.2016.1080p.mkv?token=abc"),
-            "Arrival.2016.1080p.mkv"
-        );
-        assert_eq!(
-            url_name("https://example.com/dl/The%20Bear%20S03.zip"),
-            "The Bear S03.zip"
-        );
-        assert_eq!(
-            url_name("magnet:?xt=urn:btih:abc&dn=Dark.S02.1080p&tr=udp"),
-            "Dark.S02.1080p"
-        );
-        assert_eq!(url_name("https://example.com"), "");
-        assert_eq!(url_name("https://example.com/a%2"), "a%2");
-    }
-
-    #[test]
-    fn a_link_only_film_is_read_from_its_file() {
-        let t = Tmp::new("film");
-        let (root, inc) = (t.0.join("lib"), t.0.join("inc"));
-        t.put(
-            "inc/Some.Folder/Dune.Part.Two.2024.2160p.WEB-DL.DV.mkv",
-            3000,
-        );
-        t.put(
-            "inc/Some.Folder/Dune.Part.Two.2024.2160p.WEB-DL.DV.en.srt",
-            10,
-        );
-        t.put("inc/Some.Folder/sample.mkv", 100);
-        let (placed, job) =
-            place_downloaded_as(&root, &inc, &auto_job("https://example.com/x")).unwrap();
-        assert_eq!(job.kind, "movie");
-        assert_eq!((job.title.as_str(), job.year), ("Dune Part Two", 2024));
-        assert!(placed.contains(&"Movies/Dune Part Two (2024)/Dune Part Two (2024).mkv".into()));
-        assert!(root
-            .join("Movies/Dune Part Two (2024)/Dune Part Two (2024).en.srt")
-            .is_file());
-    }
-
-    #[test]
-    fn a_link_only_season_pack_joins_the_show_already_there() {
-        let t = Tmp::new("pack");
-        let (root, inc) = (t.0.join("lib"), t.0.join("inc"));
-        t.put(
-            "lib/TV Shows/Severance (2022)/Season 01/Severance - S01E01.mkv",
-            10,
-        );
-        t.put(
-            "inc/Severance.S02.1080p.WEB/Severance.S02E01.1080p.WEB.mkv",
-            2000,
-        );
-        t.put(
-            "inc/Severance.S02.1080p.WEB/Severance.S02E02.1080p.WEB.mkv",
-            2100,
-        );
-        t.put("inc/Severance.S02.1080p.WEB/Extras Featurette.mkv", 500);
-        let (placed, job) = place_downloaded_as(
-            &root,
-            &inc,
-            &auto_job("magnet:?xt=urn:btih:x&dn=Severance.S02.1080p.WEB"),
-        )
-        .unwrap();
-        assert_eq!(
-            (job.kind.as_str(), job.title.as_str()),
-            ("show", "Severance (2022)")
-        );
-        let show = root.join("TV Shows/Severance (2022)/Season 02");
-        assert!(show.join("Severance (2022) - S02E01.mkv").is_file());
-        assert!(show.join("Severance (2022) - S02E02.mkv").is_file());
-        assert!(show.join("Extras Featurette.mkv").is_file());
-        assert_eq!(placed.len(), 3);
-    }
-
-    #[test]
-    fn a_link_only_episode_with_a_bare_name_uses_the_link() {
-        let t = Tmp::new("ep");
-        let (root, inc) = (t.0.join("lib"), t.0.join("inc"));
-        t.put("inc/video.mkv", 2000);
-        let (_, job) = place_downloaded_as(
-            &root,
-            &inc,
-            &auto_job("https://example.com/Fargo.S03E04.720p.mkv"),
-        )
-        .unwrap();
-        assert_eq!((job.kind.as_str(), job.title.as_str()), ("show", "Fargo"));
-        // The file's own name has no number: season and episode came from the link.
-        assert!(root
-            .join("TV Shows/Fargo/Season 03/Fargo - S03E04.mkv")
-            .is_file());
-    }
-
-    #[test]
-    fn ignores_archive_header_path_and_allows_safe_entries() {
-        let listing = "\
-Listing archive: /srv/media/.incoming/j_123/show.zip
-
---
-Path = /srv/media/.incoming/j_123/show.zip
-Type = zip
-
-----------
-Path = Show.S01/Show.S01E01.mkv
-Folder = -
-Attributes = 
-";
-        assert!(validate_7z_slt_listing(listing).is_ok());
-    }
-
-    #[test]
-    fn rejects_traversal_absolute_and_symlink_entries() {
-        let traversal = "----------\nPath = ../evil.mkv\n";
-        assert!(validate_7z_slt_listing(traversal).is_err());
-
-        let absolute = "----------\nPath = /etc/passwd\n";
-        assert!(validate_7z_slt_listing(absolute).is_err());
-
-        let symlink = "----------\nPath = link.mkv\nAttributes = L\n";
-        assert!(validate_7z_slt_listing(symlink).is_err());
-    }
-}
+mod tests;

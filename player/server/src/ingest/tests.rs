@@ -1,0 +1,315 @@
+
+use super::*;
+
+struct Tmp(PathBuf);
+impl Tmp {
+    fn new(tag: &str) -> Tmp {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static N: AtomicU64 = AtomicU64::new(0);
+        let p = std::env::temp_dir().join(format!(
+            "core-engine-ingest-{tag}-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        Tmp(p)
+    }
+    fn put(&self, rel: &str, bytes: usize) {
+        let f = self.0.join(rel);
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(f, vec![0u8; bytes]).unwrap();
+    }
+}
+impl Drop for Tmp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn auto_job(url: &str) -> Job {
+    Job {
+        id: "j_test".into(),
+        url: url.into(),
+        kind: "auto".into(),
+        title: "Download".into(),
+        year: 0,
+        season: 0,
+        episode: 0,
+        gid: String::new(),
+        state: "placing".into(),
+        total_bytes: 0,
+        done_bytes: 0,
+        speed_bps: 0,
+        error: String::new(),
+        placed: Vec::new(),
+        created: 0,
+        updated: 0,
+    }
+}
+
+// Loopback RPC with explicit response ordering, independent of a running downloader.
+struct Rpc(std::net::TcpListener);
+impl Rpc {
+    fn new() -> Self {
+        Self(std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap())
+    }
+    fn ingest(&self, t: &Tmp) -> Ingest {
+        let url = format!("http://{}/jsonrpc", self.0.local_addr().unwrap());
+        Ingest::new(
+            t.0.clone(),
+            Some(&t.0),
+            Some(Aria2::new(url, "")),
+            Arc::new(Events::load(None)),
+        )
+    }
+    fn recv(&self, method: &str) -> (std::net::TcpStream, Value) {
+        use std::io::{BufRead, BufReader, Read};
+        use std::time::{Duration, Instant};
+        self.0.set_nonblocking(true).unwrap();
+        let start = Instant::now();
+        let sock = loop {
+            if let Ok((s, _)) = self.0.accept() {
+                break s;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(4),
+                "missing RPC {method}"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        sock.set_nonblocking(false).unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+        let mut reader = BufReader::new(&sock);
+        let mut len = 0;
+        for line in reader.by_ref().lines() {
+            let line = line.unwrap();
+            if line.is_empty() {
+                break;
+            }
+            if let Some(n) = line.strip_prefix("Content-Length: ") {
+                len = n.parse().unwrap();
+            }
+        }
+        let mut data = vec![0; len];
+        reader.read_exact(&mut data).unwrap();
+        let req = json::parse(std::str::from_utf8(&data).unwrap()).unwrap();
+        assert_eq!(req.s("method"), format!("aria2.{method}"));
+        (sock, req)
+    }
+    fn reply(mut s: std::net::TcpStream, body: &str) {
+        use std::io::Write;
+        write!(
+            s,
+            "HTTP/1.0 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+    }
+}
+
+fn seed(ingest: &Ingest, state: &str) {
+    let mut job = auto_job("https://example.com/forest.mkv");
+    job.gid = "123456789abcdef0".into();
+    job.state = state.into();
+    ingest.jobs.lock().unwrap().push(job);
+}
+
+#[test]
+fn late_status_cannot_revive_a_cancelled_download() {
+    for status in ["complete", "active"] {
+        let t = Tmp::new("cancel");
+        let rpc = Rpc::new();
+        let ingest = rpc.ingest(&t);
+        seed(&ingest, "downloading");
+        t.put(".incoming/j_test/forest.mkv", 32);
+        std::thread::scope(|scope| {
+            let poll = scope.spawn(|| ingest.poll_once());
+            let (late, _) = rpc.recv("tellStatus");
+            let cancel = scope.spawn(|| ingest.action("j_test", "cancel"));
+            Rpc::reply(rpc.recv("forceRemove").0, r#"{"result":"ok"}"#);
+            Rpc::reply(rpc.recv("removeDownloadResult").0, r#"{"result":"ok"}"#);
+            assert_eq!(cancel.join().unwrap().unwrap().state, "cancelled");
+            Rpc::reply(late, &format!(r#"{{"result":{{"status":"{status}"}}}}"#));
+            assert!(!poll.join().unwrap());
+        });
+        assert_eq!(ingest.list()[0].state, "cancelled");
+        assert_eq!(rpc.ingest(&t).list()[0].state, "cancelled");
+        assert!(!t.0.join(".incoming/j_test").exists());
+    }
+}
+
+#[test]
+fn cancellation_requires_downloader_success_and_cannot_interrupt_placement() {
+    let t = Tmp::new("keep");
+    let rpc = Rpc::new();
+    let ingest = rpc.ingest(&t);
+    seed(&ingest, "downloading");
+    t.put(".incoming/j_test/forest.mkv", 32);
+    std::thread::scope(|scope| {
+        let cancel = scope.spawn(|| ingest.action("j_test", "cancel"));
+        Rpc::reply(rpc.recv("forceRemove").0, r#"{"error":{"message":"busy"}}"#);
+        assert_eq!(cancel.join().unwrap().unwrap_err().0, 502);
+    });
+    assert_eq!(ingest.list()[0].state, "downloading");
+    for state in ["placing", "unpacking", "done", "failed", "cancelled"] {
+        ingest.jobs.lock().unwrap()[0].state = state.into();
+        for act in ["cancel", "pause", "resume"] {
+            assert_eq!(ingest.action("j_test", act).unwrap_err().0, 409);
+        }
+    }
+    assert!(t.0.join(".incoming/j_test/forest.mkv").exists());
+}
+
+#[test]
+fn conflicting_episodes_preserve_every_source() {
+    let t = Tmp::new("conflict");
+    let (root, inc) = (t.0.join("lib"), t.0.join("inc"));
+    let names = [
+        "Forest.S01E01.A.mkv",
+        "Forest.S01E01.B.mkv",
+        "Forest.S01E02.mkv",
+    ];
+    for name in names {
+        t.put(&format!("inc/{name}"), 32);
+    }
+    let err = place_downloaded_as(&root, &inc, &auto_job("https://example.com/x")).unwrap_err();
+    assert!(err.contains(names[0]) && err.contains(names[1]), "{err}");
+    assert!(!root.exists());
+    for name in names {
+        assert!(inc.join(name).is_file());
+    }
+}
+
+#[test]
+fn multiple_movie_videos_need_review_before_cleanup() {
+    let t = Tmp::new("parts");
+    t.put("inc/Forest.Part1.mkv", 100);
+    t.put("inc/Forest.Part2.mkv", 90);
+    let mut job = auto_job("https://example.com/x");
+    job.kind = "movie".into();
+    assert!(place_downloaded(&t.0.join("lib"), &t.0.join("inc"), &job).is_err());
+    assert_eq!(walk_files(&t.0.join("inc")).len(), 2);
+}
+
+#[test]
+fn link_names() {
+    assert_eq!(
+        url_name("https://cdn.example.com/files/Arrival.2016.1080p.mkv?token=abc"),
+        "Arrival.2016.1080p.mkv"
+    );
+    assert_eq!(
+        url_name("https://example.com/dl/The%20Bear%20S03.zip"),
+        "The Bear S03.zip"
+    );
+    assert_eq!(
+        url_name("magnet:?xt=urn:btih:abc&dn=Dark.S02.1080p&tr=udp"),
+        "Dark.S02.1080p"
+    );
+    assert_eq!(url_name("https://example.com"), "");
+    assert_eq!(url_name("https://example.com/a%2"), "a%2");
+}
+
+#[test]
+fn a_link_only_film_is_read_from_its_file() {
+    let t = Tmp::new("film");
+    let (root, inc) = (t.0.join("lib"), t.0.join("inc"));
+    t.put(
+        "inc/Some.Folder/Dune.Part.Two.2024.2160p.WEB-DL.DV.mkv",
+        3000,
+    );
+    t.put(
+        "inc/Some.Folder/Dune.Part.Two.2024.2160p.WEB-DL.DV.en.srt",
+        10,
+    );
+    t.put("inc/Some.Folder/sample.mkv", 100);
+    let (placed, job) =
+        place_downloaded_as(&root, &inc, &auto_job("https://example.com/x")).unwrap();
+    assert_eq!(job.kind, "movie");
+    assert_eq!((job.title.as_str(), job.year), ("Dune Part Two", 2024));
+    assert!(placed.contains(&"Movies/Dune Part Two (2024)/Dune Part Two (2024).mkv".into()));
+    assert!(root
+        .join("Movies/Dune Part Two (2024)/Dune Part Two (2024).en.srt")
+        .is_file());
+}
+
+#[test]
+fn a_link_only_season_pack_joins_the_show_already_there() {
+    let t = Tmp::new("pack");
+    let (root, inc) = (t.0.join("lib"), t.0.join("inc"));
+    t.put(
+        "lib/TV Shows/Severance (2022)/Season 01/Severance - S01E01.mkv",
+        10,
+    );
+    t.put(
+        "inc/Severance.S02.1080p.WEB/Severance.S02E01.1080p.WEB.mkv",
+        2000,
+    );
+    t.put(
+        "inc/Severance.S02.1080p.WEB/Severance.S02E02.1080p.WEB.mkv",
+        2100,
+    );
+    t.put("inc/Severance.S02.1080p.WEB/Extras Featurette.mkv", 500);
+    let (placed, job) = place_downloaded_as(
+        &root,
+        &inc,
+        &auto_job("magnet:?xt=urn:btih:x&dn=Severance.S02.1080p.WEB"),
+    )
+    .unwrap();
+    assert_eq!(
+        (job.kind.as_str(), job.title.as_str()),
+        ("show", "Severance (2022)")
+    );
+    let show = root.join("TV Shows/Severance (2022)/Season 02");
+    assert!(show.join("Severance (2022) - S02E01.mkv").is_file());
+    assert!(show.join("Severance (2022) - S02E02.mkv").is_file());
+    assert!(show.join("Extras Featurette.mkv").is_file());
+    assert_eq!(placed.len(), 3);
+}
+
+#[test]
+fn a_link_only_episode_with_a_bare_name_uses_the_link() {
+    let t = Tmp::new("ep");
+    let (root, inc) = (t.0.join("lib"), t.0.join("inc"));
+    t.put("inc/video.mkv", 2000);
+    let (_, job) = place_downloaded_as(
+        &root,
+        &inc,
+        &auto_job("https://example.com/Fargo.S03E04.720p.mkv"),
+    )
+    .unwrap();
+    assert_eq!((job.kind.as_str(), job.title.as_str()), ("show", "Fargo"));
+    // The file's own name has no number: season and episode came from the link.
+    assert!(root
+        .join("TV Shows/Fargo/Season 03/Fargo - S03E04.mkv")
+        .is_file());
+}
+
+#[test]
+fn ignores_archive_header_path_and_allows_safe_entries() {
+    let listing = "\
+Listing archive: /srv/media/.incoming/j_123/show.zip
+
+--
+Path = /srv/media/.incoming/j_123/show.zip
+Type = zip
+
+----------
+Path = Show.S01/Show.S01E01.mkv
+Folder = -
+Attributes = 
+";
+    assert!(validate_7z_slt_listing(listing).is_ok());
+}
+
+#[test]
+fn rejects_traversal_absolute_and_symlink_entries() {
+    let traversal = "----------\nPath = ../evil.mkv\n";
+    assert!(validate_7z_slt_listing(traversal).is_err());
+
+    let absolute = "----------\nPath = /etc/passwd\n";
+    assert!(validate_7z_slt_listing(absolute).is_err());
+
+    let symlink = "----------\nPath = link.mkv\nAttributes = L\n";
+    assert!(validate_7z_slt_listing(symlink).is_err());
+}

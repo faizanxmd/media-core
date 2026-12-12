@@ -96,9 +96,12 @@ impl Aria2 {
     }
 
     pub fn remove(&self, gid: &str) -> Result<(), String> {
-        let _ = self.call("forceRemove", vec![Value::from(gid)]);
-        let _ = self.call("removeDownloadResult", vec![Value::from(gid)]);
-        Ok(())
+        self.call("forceRemove", vec![Value::from(gid)]).map(|_| ())
+    }
+
+    pub fn forget_result(&self, gid: &str) -> Result<(), String> {
+        self.call("removeDownloadResult", vec![Value::from(gid)])
+            .map(|_| ())
     }
 
     fn call(&self, method: &str, mut params: Vec<Value>) -> Result<Value, String> {
