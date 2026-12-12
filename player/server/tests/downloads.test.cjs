@@ -119,3 +119,30 @@ test('double submit sends one request and a late success leaves a new form open'
   assert.equal(posts, 1);
   assert.equal(vm.runInContext('checking.url', ctx), 'https://example.com/river');
 });
+
+test('mixed results refresh once and announce only successful imports', async () => {
+  let refreshes = 0;
+  const jobs = ['Forest', 'Lake', 'Hill', 'River'].map(title => ({
+    id: title, title, state: 'downloading',
+  }));
+  const { ctx, get, notifications } = manager(async path => {
+    if (path === '/api/jobs') return { jobs };
+    assert.equal(path, '/api/library');
+    refreshes++;
+    return {};
+  });
+  await ctx.loadJobs();
+  jobs[0].state = 'done';
+  jobs[1].state = 'failed';
+  jobs[1].error = 'File already exists';
+  jobs[2].state = 'cancelled';
+  jobs[3].state = 'done';
+  await ctx.loadJobs();
+  await ctx.loadJobs();
+  assert.equal(refreshes, 1);
+  assert.match(get('jobs').innerHTML, /File already exists/);
+  assert.match(get('jobs').innerHTML, /Cancelled/);
+  assert.equal(notifications.length, 2);
+  assert.match(notifications[0].html, /Forest/);
+  assert.match(notifications[1].html, /River/);
+});
