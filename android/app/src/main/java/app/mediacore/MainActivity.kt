@@ -33,7 +33,6 @@ import app.mediacore.core.Home
 import app.mediacore.core.Item
 import androidx.compose.animation.core.Animatable
 import app.mediacore.core.Offline
-import app.mediacore.core.Speed
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.launch
@@ -89,7 +88,6 @@ class MainActivity : ComponentActivity() {
         Px.init(this)
         Move.read(this)
         loadAccent(this)
-        Speed.start(this) // measures this connection in the background, for Original or Light
         Offline.init(this, overMetered = true)
         enableEdgeToEdge()
         val tv = isTv(this)
