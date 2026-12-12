@@ -8,7 +8,7 @@ use crate::catalog::{ext, write_atomic_private, Catalog, Kind, VIDEO_EXT};
 use crate::events::Events;
 use crate::json::{self, Value};
 use crate::names::{ep_parts, guess_release, norm_title, split_title_year};
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
@@ -510,6 +510,13 @@ pub fn place_downloaded_as(
     }
 
     if job.kind == "movie" {
+        if videos.len() > 1 {
+            return Err(format!(
+                "{} movie videos found. Files kept for manual import in {}",
+                videos.len(),
+                incoming.display()
+            ));
+        }
         let main_vid = &videos[0].0;
         let vext = ext(&main_vid.to_string_lossy());
         let folder_name = if job.year > 0 {
@@ -582,12 +589,17 @@ pub fn place_downloaded_as(
         job.title = show_name;
     }
 
-    // Deduplicate destination paths (e.g. duplicate subtitle names across archive subfolders).
-    let mut seen_dst: HashSet<PathBuf> = HashSet::new();
-    moves.retain(|(_, dst)| seen_dst.insert(dst.clone()));
-
-    // Refuse to overwrite anything already in the library.
-    for (_, dst) in &moves {
+    // Cleanup removes the entire incoming tree. Never silently discard a second source.
+    let mut destinations = HashMap::new();
+    for (src, dst) in &moves {
+        if let Some(other) = destinations.insert(dst, src) {
+            return Err(format!(
+                "Import conflict: {} and {} both map to {}. Files kept for manual import.",
+                other.display(),
+                src.display(),
+                dst.display()
+            ));
+        }
         if dst.exists() {
             return Err(format!("destination already exists: {}", dst.display()));
         }
@@ -1002,6 +1014,37 @@ mod tests {
             created: 0,
             updated: 0,
         }
+    }
+
+    #[test]
+    fn conflicting_episodes_preserve_every_source() {
+        let t = Tmp::new("conflict");
+        let (root, inc) = (t.0.join("lib"), t.0.join("inc"));
+        let names = [
+            "Forest.S01E01.A.mkv",
+            "Forest.S01E01.B.mkv",
+            "Forest.S01E02.mkv",
+        ];
+        for name in names {
+            t.put(&format!("inc/{name}"), 32);
+        }
+        let err = place_downloaded_as(&root, &inc, &auto_job("https://example.com/x")).unwrap_err();
+        assert!(err.contains(names[0]) && err.contains(names[1]), "{err}");
+        assert!(!root.exists());
+        for name in names {
+            assert!(inc.join(name).is_file());
+        }
+    }
+
+    #[test]
+    fn multiple_movie_videos_need_review_before_cleanup() {
+        let t = Tmp::new("parts");
+        t.put("inc/Forest.Part1.mkv", 100);
+        t.put("inc/Forest.Part2.mkv", 90);
+        let mut job = auto_job("https://example.com/x");
+        job.kind = "movie".into();
+        assert!(place_downloaded(&t.0.join("lib"), &t.0.join("inc"), &job).is_err());
+        assert_eq!(walk_files(&t.0.join("inc")).len(), 2);
     }
 
     #[test]

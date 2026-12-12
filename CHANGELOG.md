@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- Downloads: keep conflicting imports and multi-video movie downloads for manual review instead of silently dropping files.
 - Downloads: a pasted link is checked first. The site shows the file name, size, whether it resumes, the time it takes, and the picture, sound, subtitles and length, so you can fix the name before pressing Download.
 - Engine: `--tailnet-admin` lets Tailscale devices use the management site and API; video stays on the home network.
 
