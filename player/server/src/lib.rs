@@ -373,6 +373,12 @@ impl Handle {
         self.shared.cache.len()
     }
 
+    /// Evicts cached films whose files were deleted or replaced on disk so their open file
+    /// descriptors are released.
+    pub fn prune_cache(&self) -> usize {
+        self.shared.cache.prune_missing()
+    }
+
     /// The catalog, progress and keys this server shares with its HTTP API.
     pub fn app(&self) -> &Arc<App> {
         &self.shared.app

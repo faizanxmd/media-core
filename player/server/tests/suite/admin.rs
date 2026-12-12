@@ -385,6 +385,40 @@ fn playing_problems_machine_and_release() {
     );
 }
 
+#[test]
+fn deleting_or_unlinking_a_warm_film_evicts_it_from_cache() {
+    let s = setup();
+    let a = s.http.addr();
+
+    let lib = get(a, "/api/library", Some(ADMIN)).json();
+    let arrival_id = find(lib.get("movies").unwrap(), "Arrival")
+        .s("id")
+        .to_string();
+    let ghost_id = find(lib.get("movies").unwrap(), "ghost.of.the.thing")
+        .s("id")
+        .to_string();
+
+    s.core.warm(&arrival_id).unwrap();
+    s.core.warm(&ghost_id).unwrap();
+    assert_eq!(s.core.cached_films(), 2);
+
+    // Deleting through the API evicts the file from the warm cache right away.
+    let del = post_json(
+        a,
+        "/api/library/delete",
+        Some(ADMIN),
+        &format!(r#"{{"id":"{arrival_id}"}}"#),
+    );
+    assert_eq!(del.status, 200, "{}", del.text());
+    assert_eq!(s.core.cached_films(), 1);
+
+    // Unlinking a file outside the app is also pruned when checking /api/system.
+    std::fs::remove_file(s.lib.root.join("Movies/ghost.of.the.thing/ghost.mkv")).unwrap();
+    let sys = get(a, "/api/system", Some(ADMIN)).json();
+    assert_eq!(sys.n("cached_films"), 0.0);
+    assert_eq!(s.core.cached_films(), 0);
+}
+
 /// A file server on loopback that answers `Range` requests, as download hosts do.
 fn range_server(body: Vec<u8>, name: &'static str) -> (SocketAddr, Arc<AtomicBool>) {
     let ln = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -455,4 +489,41 @@ fn checking_a_link_reads_its_details_without_downloading() {
     let jobs = get(a, "/api/jobs", Some(ADMIN)).json();
     assert!(jobs.get("jobs").unwrap().arr().is_empty());
     stop.store(true, Ordering::Relaxed);
+}
+
+#[cfg(unix)]
+#[test]
+fn cache_rejects_replacement_with_preserved_size_and_mtime() {
+    use core_engine::media::{Cache, Key};
+    use std::fs;
+    let s = setup();
+    let film = s.lib.root.join("Movies/ghost.of.the.thing/ghost.mkv");
+    let cache = Cache::new(4, 1);
+    cache.warm(&film).unwrap();
+    let (active, _) = cache.take(&film).unwrap();
+    let m = fs::metadata(&film).unwrap();
+    let new = film.with_extension("tmp");
+    fs::write(&new, vec![0; m.len() as usize]).unwrap();
+    fs::File::open(&new)
+        .unwrap()
+        .set_modified(m.modified().unwrap())
+        .unwrap();
+    fs::rename(new, &film).unwrap();
+    assert!(!cache.has(&film));
+    assert_eq!(cache.prune_missing(), 1);
+    cache.give_back(active);
+    assert!(cache.take(&film).is_err());
+
+    let side = film.with_extension("mc.audio.m4a");
+    fs::write(&side, b"old").unwrap();
+    let stamp = fs::metadata(&side).unwrap().modified().unwrap();
+    let key = || Key::of(&film, std::slice::from_ref(&side)).unwrap();
+    let before = key();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    fs::write(&side, b"new").unwrap();
+    fs::File::open(&side).unwrap().set_modified(stamp).unwrap();
+    assert_ne!(before, key());
+    let before = key();
+    fs::write(&side, b"longer").unwrap();
+    assert_ne!(before, key());
 }

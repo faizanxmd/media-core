@@ -324,20 +324,48 @@ impl Media {
     }
 }
 
-/// Says a file is the same file: path, size and modification time, of it and its sidecars.
+/// Unix identity catches atomic replacement, and change time catches rewrites
+/// even when an importer restores the original modification time.
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct FileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+}
+
+impl FileStamp {
+    fn read(path: &Path) -> std::io::Result<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        let m = std::fs::metadata(path)?;
+        Ok(Self {
+            len: m.len(),
+            modified: m.modified().ok(),
+            #[cfg(unix)]
+            identity: (m.dev(), m.ino(), m.ctime(), m.ctime_nsec()),
+        })
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Key {
-    files: Vec<(PathBuf, u64, Option<SystemTime>)>,
+    files: Vec<(PathBuf, FileStamp)>,
 }
 
 impl Key {
     pub fn of(film: &Path, sides: &[PathBuf]) -> Result<Key> {
         let mut files = Vec::new();
         for p in std::iter::once(film).chain(sides.iter().map(PathBuf::as_path)) {
-            let m = std::fs::metadata(p)?;
-            files.push((p.to_path_buf(), m.len(), m.modified().ok()));
+            files.push((p.to_path_buf(), FileStamp::read(p)?));
         }
         Ok(Key { files })
+    }
+
+    fn still_present(&self) -> bool {
+        self.files
+            .iter()
+            .all(|(p, stamp)| FileStamp::read(p).is_ok_and(|current| current == *stamp))
     }
 }
 
@@ -493,6 +521,20 @@ impl Cache {
 
     pub fn has(&self, film: &Path) -> bool {
         self.manifest(film).is_some()
+    }
+
+    /// Drops entries whose files were removed or replaced on disk, closing their open file
+    /// descriptors so the OS can reclaim the disk space immediately.
+    pub fn prune_missing(&self) -> usize {
+        let keys: Vec<Key> = self.lock().0.iter().map(|e| e.key.clone()).collect();
+        let stale: Vec<Key> = keys.into_iter().filter(|k| !k.still_present()).collect();
+        if stale.is_empty() {
+            return 0;
+        }
+        let mut g = self.lock();
+        let before = g.0.len();
+        g.0.retain(|e| !stale.contains(&e.key));
+        before - g.0.len()
     }
 
     /// Films cached right now.

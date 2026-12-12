@@ -12,6 +12,7 @@
 - Downloads: keep conflicting imports and multi-video movie downloads for manual review instead of silently dropping files.
 - Downloads: a pasted link is checked first. The site shows the file name, size, whether it resumes, the time it takes, and the picture, sound, subtitles and length, so you can fix the name before pressing Download.
 - Engine: `--tailnet-admin` lets Tailscale devices use the management site and API; video stays on the home network.
+- Engine: evict deleted or replaced files from the warm media cache on delete, rescan, and `/api/system`. On Unix, this includes replacements with unchanged size and timestamp. Active streams can finish using their original files.
 
 ## [2.0.3] - 2026-12-06
 - macOS: fix top-cropped hero backdrops, restore window traffic light buttons, remove rectangular focus boundary on player transport controls, add disk image cache with downsampling, and ship Apple Silicon (`arm64`) builds only.

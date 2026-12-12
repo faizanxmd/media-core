@@ -454,6 +454,7 @@ pub fn handle(core: &Handle, local: SocketAddr, req: &Request) -> Response {
             if !who.as_ref().is_some_and(Who::is_admin) {
                 return err(403, "admin");
             }
+            core.prune_cache();
             app.refresh(true);
             let c = app.catalog();
             json(
@@ -469,6 +470,7 @@ pub fn handle(core: &Handle, local: SocketAddr, req: &Request) -> Response {
             if !who.as_ref().is_some_and(Who::is_admin) {
                 return err(403, "admin");
             }
+            core.prune_cache();
             let c = app.catalog();
             let st = core.stats();
             let (latest, checking) = app.updates.latest();
@@ -1530,6 +1532,7 @@ fn library_delete(core: &Handle, req: &Request) -> Response {
     let cat = app.catalog();
     match crate::ingest::delete_item(&app.root, &cat, id) {
         Ok(()) => {
+            core.prune_cache();
             app.thumbs.remove(id);
             app.refresh(true);
             json(200, &map(vec![("ok", true.into())]))
