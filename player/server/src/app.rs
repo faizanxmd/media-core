@@ -95,8 +95,7 @@ impl App {
     /// Polls `aria2` once; if any download finished placing into the library, refreshes
     /// the catalog and triggers TMDB sync immediately.
     pub fn poll_ingest(&self) -> bool {
-        if self.ingest.poll_once() {
-            self.refresh(true);
+        if self.ingest.poll_with_refresh(|| self.refresh(true)) {
             self.sync_tmdb();
             return true;
         }

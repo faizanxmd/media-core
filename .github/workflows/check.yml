@@ -69,6 +69,8 @@ jobs:
             # shellcheck disable=SC2086
             sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends $pkgs >/dev/null
           fi
+      - name: Web manager download tests
+        run: node --test player/server/tests/downloads.test.cjs
       - name: Format, clippy, and test
         working-directory: player
         run: |

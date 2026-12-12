@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- Downloads: show imports as active until the library is ready and retry missed library refreshes.
 - Downloads: save jobs before submission, recover interrupted requests by ID and preserve unreadable history and partially imported files.
 - Downloads: failed cancellations keep the files, and late status updates can no longer revive a cancelled job.
 - Downloads: keep conflicting imports and multi-video movie downloads for manual review instead of silently dropping files.

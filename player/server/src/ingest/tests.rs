@@ -481,7 +481,15 @@ fn cleanup_follows_a_durable_success_only() {
             t.put(".incoming/j_test/Forest.S01E01.B.mkv", 32);
         }
         std::thread::scope(|scope| {
-            let poll = scope.spawn(|| ingest.poll_once());
+            let poll = scope.spawn(|| {
+                let refreshed = std::cell::Cell::new(false);
+                let placed = ingest.poll_with_refresh(|| {
+                    assert_eq!(ingest.list()[0].state, "placing");
+                    refreshed.set(true);
+                });
+                assert_eq!(refreshed.get(), placed);
+                placed
+            });
             Rpc::reply(
                 rpc.recv("tellStatus").0,
                 r#"{"result":{"status":"complete"}}"#,

@@ -418,6 +418,10 @@ impl Ingest {
     /// Polls `aria2` for active jobs and places any completed downloads into the library.
     /// Returns `true` if at least one job finished placing new files (caller should refresh catalog).
     pub fn poll_once(&self) -> bool {
+        self.poll_with_refresh(|| {})
+    }
+
+    pub(crate) fn poll_with_refresh(&self, refresh: impl Fn()) -> bool {
         let Some(aria) = &self.aria else {
             return false;
         };
@@ -495,6 +499,10 @@ impl Ingest {
             if let Some(job) = ready_to_place {
                 let incoming = self.incoming_dir(&job.id);
                 let result = place_downloaded_as(&self.root, &incoming, &job);
+                // Clients reload the catalog immediately on seeing "done".
+                if result.is_ok() {
+                    refresh();
+                }
                 let mut g = self.lock();
                 if let Some(j) = g.jobs.iter_mut().find(|j| j.id == job.id) {
                     j.updated = unix_now();

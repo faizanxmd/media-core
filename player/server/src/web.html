@@ -644,7 +644,7 @@ async function loadStrip() {
   }
   $('sVer').textContent = 'v' + (sys.version || '');
 }
-const LIVE = ['downloading', 'queued', 'unpacking', 'paused'];
+const LIVE = ['downloading', 'queued', 'unpacking', 'placing', 'paused'];
 function paintStripJobs() {
   const live = jobs.filter(j => LIVE.includes(j.state));
   $('sDl').classList.toggle('hide', !live.length);
@@ -792,7 +792,7 @@ async function startCheck(c) {
   } catch (err) { $('ckGo').disabled = false; fail(err); }
 }
 
-const STATE = { queued: 'Waiting', paused: 'Paused', unpacking: 'Unpacking', done: 'Done', failed: 'Failed', cancelled: 'Cancelled' };
+const STATE = { queued: 'Waiting', paused: 'Paused', unpacking: 'Unpacking', placing: 'Moving into the library', done: 'Done', failed: 'Failed', cancelled: 'Cancelled' };
 // Jobs seen running; when one finishes, the library reloads and a toast opens the title.
 const running = new Set();
 function track(j) { if (j?.id && j.state !== 'done' && j.state !== 'failed' && j.state !== 'cancelled') running.add(j.id); }
@@ -804,8 +804,12 @@ function landed(j) {
     || lib.find(it => it.type === (j.season ? 'show' : 'movie') && t && [it.title, nameOf(it)].some(x => x.toLowerCase() === t) && (!j.year || !yearOf(it) || yearOf(it) === j.year))
     || null;
 }
+let pollNumber = 0, lastApplied = 0;
 async function loadJobs() {
+  const poll = ++pollNumber;
   const r = await api('/api/jobs');
+  if (poll < lastApplied) return;
+  lastApplied = poll;
   jobs = (r.jobs || []).slice().sort((a, b) => (b.created || 0) - (a.created || 0));
   const fresh = jobs.filter(j => running.has(j.id) && !LIVE.includes(j.state));
   for (const j of jobs) if (LIVE.includes(j.state)) running.add(j.id); else running.delete(j.id);
@@ -814,7 +818,12 @@ async function loadJobs() {
   const done = fresh.filter(j => j.state === 'done');
   if (done.length) {
     showFmt.clear();
-    await loadLibrary().catch(() => {});
+    try { await loadLibrary(); }
+    catch (err) {
+      // Retry on the next poll without announcing an addition prematurely.
+      for (const j of done) running.add(j.id);
+      throw err;
+    }
     for (const j of done) {
       const it = landed(j);
       const name = it ? nameOf(it) : j.title || 'Download';
@@ -829,13 +838,14 @@ function paintJobs() {
   $('jobs').innerHTML = `<div class="lbl">Active</div>` + (live.length ? `<div class="list">${live.map(j => {
     const pct = j.total_bytes ? Math.min(100, j.done_bytes * 100 / j.total_bytes) : 0;
     const going = j.state === 'downloading';
+    const importing = j.state === 'placing' || j.state === 'unpacking';
     const left = going && j.speed_bps > 0 && j.total_bytes > j.done_bytes ? dur((j.total_bytes - j.done_bytes) / j.speed_bps) : '';
     return `<div class="row dl">
       <div class="nm">${jobName(j)}<small class="num">${[STATE[j.state], j.total_bytes ? bytes(j.total_bytes) : ''].filter(Boolean).join(' · ')}</small></div>
       <div class="prog ${going ? '' : 'paused'}"><span class="hair"><i style="width:${pct.toFixed(1)}%"></i></span><span class="num">${Math.floor(pct)}%</span></div>
       <div class="v num">${going && j.speed_bps ? bytes(j.speed_bps) + '/s' : ''}</div>
       <div class="v num">${left}</div>
-      <div class="act">${j.state === 'paused' ? act(j, 'resume', 'Resume') : j.state !== 'unpacking' ? act(j, 'pause', 'Pause') : ''}${j.state !== 'unpacking' ? act(j, 'cancel', 'Cancel') : ''}</div>
+      <div class="act">${j.state === 'paused' ? act(j, 'resume', 'Resume') : !importing ? act(j, 'pause', 'Pause') : ''}${!importing ? act(j, 'cancel', 'Cancel') : ''}</div>
     </div>`;
   }).join('')}</div>` : `<div class="none">None</div>`);
   if (old.length) $('jobs').innerHTML += `<div class="gap"></div><div class="lbl">Finished<span class="spacer"></span><button class="tlink" type="button" onclick="clearJobs()">Clear</button></div>
