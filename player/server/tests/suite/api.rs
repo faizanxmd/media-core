@@ -541,3 +541,44 @@ fn every_handled_api_route_is_in_routes_table() {
         );
     }
 }
+
+#[test]
+fn a_deleted_profile_cannot_write_to_default_or_its_namesake() {
+    let (_lib, core, http) = setup(|_| {});
+    let ps = &core.app().profiles;
+    let old = ps.create("River").unwrap().id;
+    let id = film_id();
+    let body = format!(r#"{{"id":"{id}","pos":50000,"dur":100000,"watched":true}}"#);
+    let write = |path: &str| {
+        request(
+            http.addr(),
+            "POST",
+            path,
+            &[
+                ("Authorization", &format!("Bearer {KEY}")),
+                ("Content-Type", "application/json"),
+                ("X-Media-Core-Profile", &old),
+            ],
+            body.as_bytes(),
+        )
+    };
+    assert_eq!(write("/api/v1/progress").status, 200);
+    ps.delete(&old).unwrap();
+    let new = ps.create("River").unwrap().id;
+    assert_ne!(old, new);
+    for path in ["/api/v1/progress", "/api/v1/watched"] {
+        assert_eq!(write(path).status, 409);
+        assert_eq!(
+            post_json(
+                http.addr(),
+                &format!("{path}?profile={old}"),
+                Some(KEY),
+                &body
+            )
+            .status,
+            409
+        );
+    }
+    assert!(ps.watch_for(None).get(&id).is_none());
+    assert!(ps.watch_for(Some(&new)).get(&id).is_none());
+}

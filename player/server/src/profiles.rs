@@ -35,7 +35,6 @@ struct Inner {
 
 pub struct Profiles {
     state: Option<PathBuf>,
-    default_watch: Arc<Watch>,
     readonly: bool,
     inner: Mutex<Inner>,
 }
@@ -61,9 +60,11 @@ impl Profiles {
                             let id = it.s("id").trim().to_string();
                             let name = it.s("name").trim().to_string();
                             if id.is_empty() || name.is_empty() || !valid_id(&id) {
+                                readonly = true;
                                 continue;
                             }
                             if list.iter().any(|p| p.id == id) {
+                                readonly = true;
                                 continue;
                             }
                             let is_def = id == DEFAULT_ID;
@@ -110,7 +111,6 @@ impl Profiles {
 
         Profiles {
             state: state.map(Path::to_path_buf),
-            default_watch,
             readonly,
             inner: Mutex::new(Inner { list, watches }),
         }
@@ -124,94 +124,85 @@ impl Profiles {
             .clone()
     }
 
-    /// Resolves a profile id (from `X-Media-Core-Profile` or `?profile=`) to its `Watch`.
-    /// Unknown or empty ids fall back cleanly to the default profile.
+    /// Preserve legacy read behavior. Mutations must resolve the exact viewer.
     pub fn watch_for(&self, id: Option<&str>) -> Arc<Watch> {
-        let Some(id) = id
+        self.resolve(id)
+            .unwrap_or_else(|| self.resolve(None).unwrap())
+    }
+
+    pub fn resolve(&self, id: Option<&str>) -> Option<Arc<Watch>> {
+        let id = id
             .map(str::trim)
-            .filter(|s| !s.is_empty() && *s != DEFAULT_ID)
-        else {
-            return self.default_watch.clone();
-        };
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_ID);
         self.inner
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .watches
             .get(id)
             .cloned()
-            .unwrap_or_else(|| self.default_watch.clone())
     }
 
-    pub fn create(&self, name: &str) -> Result<Profile, String> {
-        if self.readonly {
-            return Err("profiles.json is damaged; refusing to overwrite".into());
-        }
-        let name = clean_name(name)?;
+    pub fn create(&self, name: &str) -> Result<Profile, (u16, String)> {
+        let name = clean_name(name).map_err(|e| (400, e))?;
         let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         if g.list.len() >= 12 {
-            return Err("too many profiles".into());
+            return Err((400, "too many profiles".into()));
         }
-        let base = slug(&name);
-        let mut id = base.clone();
-        let mut n = 2usize;
-        while id == DEFAULT_ID || g.list.iter().any(|p| p.id == id) {
-            id = format!("{base}-{n}");
-            n += 1;
-        }
-        let w = match &self.state {
-            Some(dir) => {
-                let p = dir.join(format!("watch-{id}.json"));
-                let _ = std::fs::remove_file(&p);
-                Arc::new(Watch::load(&p))
-            }
-            None => Arc::new(Watch::memory()),
-        };
+        // Names can be reused. A late upload must never follow a reused name.
+        let id = format!("p-{}", crate::auth::rand_hex(16));
         let profile = Profile {
             id: id.clone(),
             name,
             default: false,
         };
-        g.watches.insert(id, w);
-        g.list.push(profile.clone());
-        self.save_locked(&g);
+        let mut list = g.list.clone();
+        list.push(profile.clone());
+        self.save(&list)?;
+        let w = self.state.as_ref().map_or_else(Watch::memory, |dir| {
+            Watch::load(&dir.join(format!("watch-{id}.json")))
+        });
+        g.watches.insert(id, Arc::new(w));
+        g.list = list;
         Ok(profile)
     }
 
-    pub fn rename(&self, id: &str, name: &str) -> Result<Profile, String> {
-        if self.readonly {
-            return Err("profiles.json is damaged; refusing to overwrite".into());
-        }
-        let name = clean_name(name)?;
+    pub fn rename(&self, id: &str, name: &str) -> Result<Profile, (u16, String)> {
+        let name = clean_name(name).map_err(|e| (400, e))?;
         let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(p) = g.list.iter_mut().find(|p| p.id == id) else {
-            return Err("profile not found".into());
+        let mut list = g.list.clone();
+        let Some(p) = list.iter_mut().find(|p| p.id == id) else {
+            return Err((404, "profile not found".into()));
         };
         p.name = name;
         let out = p.clone();
-        self.save_locked(&g);
+        self.save(&list)?;
+        g.list = list;
         Ok(out)
     }
 
-    pub fn delete(&self, id: &str) -> Result<(), String> {
-        if self.readonly {
-            return Err("profiles.json is damaged; refusing to overwrite".into());
-        }
+    pub fn delete(&self, id: &str) -> Result<(), (u16, String)> {
         if id == DEFAULT_ID {
-            return Err("cannot delete the default profile".into());
+            return Err((400, "cannot delete the default profile".into()));
         }
         let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let before = g.list.len();
-        g.list.retain(|p| p.id != id);
-        if g.list.len() == before {
-            return Err("profile not found".into());
+        let mut list = g.list.clone();
+        list.retain(|p| p.id != id);
+        if list.len() == g.list.len() {
+            return Err((404, "profile not found".into()));
         }
+        self.save(&list)?;
+        g.list = list;
         if let Some(w) = g.watches.remove(id) {
             w.invalidate();
         }
         if let Some(dir) = &self.state {
-            let _ = std::fs::remove_file(dir.join(format!("watch-{id}.json")));
+            if let Err(e) = std::fs::remove_file(dir.join(format!("watch-{id}.json"))) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    eprintln!("core-engine: cleaning up deleted profile {id}: {e}");
+                }
+            }
         }
-        self.save_locked(&g);
         Ok(())
     }
 
@@ -245,12 +236,19 @@ impl Profiles {
             .collect()
     }
 
-    fn save_locked(&self, g: &Inner) {
+    fn save(&self, list: &[Profile]) -> Result<(), (u16, String)> {
+        if self.readonly {
+            return Err((
+                503,
+                "profiles.json is damaged; refusing to overwrite".into(),
+            ));
+        }
         let Some(dir) = &self.state else {
-            return;
+            return Ok(());
         };
-        let arr = Value::Arr(g.list.iter().map(Profile::to_json).collect());
-        let _ = write_atomic(&dir.join("profiles.json"), arr.to_json().as_bytes());
+        let arr = Value::Arr(list.iter().map(Profile::to_json).collect());
+        write_atomic(&dir.join("profiles.json"), arr.to_json().as_bytes())
+            .map_err(|e| (500, format!("Cannot save profiles: {e}")))
     }
 }
 
@@ -272,29 +270,34 @@ fn valid_id(s: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
-fn slug(name: &str) -> String {
-    let mut out = String::new();
-    let mut dash = false;
-    for ch in name.chars() {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch.to_ascii_lowercase());
-            dash = false;
-        } else if !dash && !out.is_empty() {
-            out.push('-');
-            dash = true;
-        }
-    }
-    let out = out.trim_matches('-').to_string();
-    if out.is_empty() {
-        "profile".into()
-    } else {
-        out.chars().take(24).collect()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_profile_edits_leave_memory_and_history_intact() {
+        let dir = std::env::temp_dir().join(crate::auth::rand_hex(12));
+        let load = || Profiles::load(Some(&dir), Arc::new(Watch::memory()));
+        let ps = load();
+        let p = ps.create("River").unwrap();
+        let watch = ps.watch_for(Some(&p.id));
+        watch.progress("film", 45000, 100000, false, 0.0);
+        watch.flush();
+        let before = ps.list();
+        std::fs::create_dir(dir.join("profiles.json.tmp")).unwrap();
+        assert!(ps.create("Lake").is_err());
+        assert!(ps.rename(&p.id, "Sky").is_err());
+        assert!(ps.delete(&p.id).is_err());
+        assert_eq!(ps.list(), before);
+        assert_eq!(watch.get("film").unwrap().pos, 45000);
+        let reopened = load();
+        assert_eq!(reopened.list(), before);
+        assert_eq!(
+            reopened.watch_for(Some(&p.id)).get("film").unwrap().pos,
+            45000
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn profiles_isolate_watch_progress_and_persist() {
@@ -308,13 +311,13 @@ mod tests {
         assert_eq!(ps.list()[0].id, DEFAULT_ID);
 
         let g = ps.create("Grandma").unwrap();
-        assert_eq!(g.id, "grandma");
+        assert!(valid_id(&g.id));
         ps.watch_for(None)
             .progress("item1", 60_000, 300_000, false, 0.0);
-        ps.watch_for(Some("grandma"))
+        ps.watch_for(Some(&g.id))
             .progress("item1", 120_000, 300_000, false, 0.0);
         ps.watch_for(None).flush();
-        ps.watch_for(Some("grandma")).flush();
+        ps.watch_for(Some(&g.id)).flush();
 
         // Reload from disk: separate watch files stay isolated.
         let def2 = Arc::new(Watch::load(&dir.join("watch.json")));
@@ -322,14 +325,14 @@ mod tests {
         assert_eq!(ps2.list().len(), 2);
         assert_eq!(ps2.watch_for(None).get("item1").unwrap().pos, 60_000);
         assert_eq!(
-            ps2.watch_for(Some("grandma")).get("item1").unwrap().pos,
+            ps2.watch_for(Some(&g.id)).get("item1").unwrap().pos,
             120_000
         );
 
         ps2.rename("default", "Main").unwrap();
         assert_eq!(ps2.list()[0].name, "Main");
         assert!(ps2.delete("default").is_err());
-        ps2.delete("grandma").unwrap();
+        ps2.delete(&g.id).unwrap();
         assert_eq!(ps2.list().len(), 1);
 
         let _ = std::fs::remove_dir_all(&dir);

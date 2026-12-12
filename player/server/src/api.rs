@@ -549,7 +549,7 @@ pub fn handle(core: &Handle, local: SocketAddr, req: &Request) -> Response {
             };
             match app.profiles.create(b.s("name")) {
                 Ok(p) => json(200, &p.to_json()),
-                Err(e) => err(400, &e),
+                Err((s, e)) => err(s, &e),
             }
         }
         ["api", "profiles", id, "rename"] => {
@@ -563,7 +563,7 @@ pub fn handle(core: &Handle, local: SocketAddr, req: &Request) -> Response {
             };
             match app.profiles.rename(id, b.s("name")) {
                 Ok(p) => json(200, &p.to_json()),
-                Err(e) => err(400, &e),
+                Err((s, e)) => err(s, &e),
             }
         }
         ["api", "profiles", id, "delete"] => {
@@ -573,7 +573,7 @@ pub fn handle(core: &Handle, local: SocketAddr, req: &Request) -> Response {
             }
             match app.profiles.delete(id) {
                 Ok(()) => json(200, &map(vec![("ok", true.into())])),
-                Err(e) => err(400, &e),
+                Err((s, e)) => err(s, &e),
             }
         }
         ["api", "v1", "me"] => {
@@ -739,13 +739,14 @@ struct Shape {
     no_chapters: bool,
 }
 
-/// An item as JSON, with its watch state (`decorate` in Go), fields in Go's order.
-fn watch_for(app: &crate::app::App, req: &Request) -> std::sync::Arc<Watch> {
-    let id = req
-        .header("x-media-core-profile")
+fn selected_profile(req: &Request) -> Option<&str> {
+    req.header("x-media-core-profile")
         .filter(|s| !s.trim().is_empty())
-        .or_else(|| req.query("profile").filter(|s| !s.trim().is_empty()));
-    app.watch_for(id)
+        .or_else(|| req.query("profile").filter(|s| !s.trim().is_empty()))
+}
+
+fn watch_for(app: &crate::app::App, req: &Request) -> std::sync::Arc<Watch> {
+    app.watch_for(selected_profile(req))
 }
 
 fn item_json(c: &Catalog, w: &Watch, thumbs: &Thumbs, i: usize, shape: Shape) -> Value {
@@ -1031,7 +1032,9 @@ fn progress(core: &Handle, req: &Request) -> Response {
         return err(404, "unknown item");
     }
     let ended = b.get("ended").and_then(Value::bool).unwrap_or(false);
-    let w = watch_for(app, req);
+    let Some(w) = app.profiles.resolve(selected_profile(req)) else {
+        return err(409, "Profile no longer exists. Choose a profile.");
+    };
     let s = w.progress(id, b.n("pos") as i64, b.n("dur") as i64, ended, b.n("at"));
     json(200, &s.to_json())
 }
@@ -1052,7 +1055,9 @@ fn watched(core: &Handle, req: &Request) -> Response {
         .map(|&e| c.item(e).id.as_str())
         .collect();
     let on = b.get("watched").and_then(Value::bool).unwrap_or(false);
-    let w = watch_for(app, req);
+    let Some(w) = app.profiles.resolve(selected_profile(req)) else {
+        return err(409, "Profile no longer exists. Choose a profile.");
+    };
     w.set_watched(&ids, on);
     let full = Shape {
         deep: true,
