@@ -44,6 +44,17 @@ private struct PlayerHost: View {
                     .allowsHitTesting(model.hudVisible)
                     .animation(.easeInOut(duration: 0.25), value: model.hudVisible)
                 Overlays(model: model)
+                if let message = model.nextError {
+                    HStack(spacing: 12) {
+                        Text(message)
+                        Button("Retry") { model.playNext() }
+                        Button("Dismiss") { model.nextError = nil }
+                    }
+                    .padding(12)
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+                    .padding(.top, 64)
+                    .frame(maxHeight: .infinity, alignment: .top)
+                }
                 if model.showStats { StatsPanel(text: model.stats) }
             }
             .frame(width: geo.size.width, height: geo.size.height)

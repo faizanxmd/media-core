@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- Mac: keep your place when skipping early, count Next during credits as finished, and keep the current episode available if loading the next one fails.
 - Android: check offline videos before offering playback, resolve queues off the UI thread and offer Download again for unavailable phone copies.
 - Android: restore long episode lists, the selected episode and playback position when the player is recreated.
 - Android: only restore Continue Watching from a Home cache that belongs to the selected viewer and pairing.

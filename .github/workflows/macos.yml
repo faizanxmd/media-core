@@ -54,6 +54,9 @@ jobs:
           cargo test -p coreplayer-macos
       - name: Media Core.app (Apple Silicon)
         run: macos/build.sh
+      - name: Player regression tests
+        working-directory: macos
+        run: swift test
       - name: Zip
         run: ditto -c -k --keepParent "macos/build/Media Core.app" "macos/build/Media-Core-macOS.zip"
       - name: Disk image (drag to Applications)

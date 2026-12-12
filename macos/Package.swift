@@ -35,6 +35,7 @@ let package = Package(
             dependencies: ["CCorePlayer"],
             path: "Sources/MediaCore"
         ),
+        .testTarget(name: "MediaCoreTests", dependencies: ["MediaCore"]),
     ],
     swiftLanguageModes: [.v5]
 )

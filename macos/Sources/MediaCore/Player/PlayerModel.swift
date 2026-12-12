@@ -31,6 +31,8 @@ final class PlayerModel: ObservableObject, CoreEngineDelegate {
     @Published var showStats = false
     @Published var stats = ""
     @Published var upNextCountdown: Int?
+    @Published var nextError: String?
+    private var nextTask: Task<Void, Never>?
     @Published var thumbsReady = false
 
     let app: AppModel
@@ -102,7 +104,7 @@ final class PlayerModel: ObservableObject, CoreEngineDelegate {
             guard let data = try? await api.thumbsData(id), !Task.isCancelled else { return }
             let strip = ThumbStrip(data: data)
             await MainActor.run {
-                guard let self, !self.closed else { return }
+                guard let self, !self.closed, !Task.isCancelled, self.item?.id == id else { return }
                 self.thumbStrip = strip
                 self.thumbsReady = strip != nil
             }
@@ -185,8 +187,8 @@ final class PlayerModel: ObservableObject, CoreEngineDelegate {
         PrewarmStore.shared.start(key: prewarmKey(item.id, ms), options: opts)
     }
 
-    private func open() {
-        guard let item, let opts = Self.options(app: app, item: item, startMs: startMs) else {
+    private func open(prepared: OpenOptions? = nil) {
+        guard let item, let opts = prepared ?? Self.options(app: app, item: item, startMs: startMs) else {
             error = "This server can't stream that."
             return
         }
@@ -206,45 +208,70 @@ final class PlayerModel: ObservableObject, CoreEngineDelegate {
         nowPlaying.update(self)
     }
 
-    /// Plays the next episode in this window.
-    func playNext() {
-        guard let n = next else { return }
-        report(ended: true)
-        cancelUpNext()
-        thumbTask?.cancel()
-        thumbStrip = nil
-        thumbsReady = false
-        request = PlayRequest(itemID: n.id, startMs: 0)
-        item = nil
-        next = nil
-        Task { await reloadAndOpen() }
+    var completesOnNext: Bool {
+        if phase == "ended" { return true }
+        guard let credits = item?.credits else { return false }
+        return Double(positionMs) / 1000 >= credits.start
     }
 
-    private func reloadAndOpen() async {
-        guard let api = app.api else { return }
+    func playNext() {
+        guard !closed, nextTask == nil, let target = next else { return }
+        cancelUpNext()
+        guard let api = progressAPI, app.api === api else {
+            nextError = "Reconnect to the original server to play the next episode."
+            return
+        }
+        nextError = nil
+        nextTask = Task {
+            defer { if !Task.isCancelled { nextTask = nil } }
+            await switchEpisode(to: target.id) {
+                try await api.item(target.id, profile: profileID)
+            }
+        }
+    }
+
+    /// Keep the current engine, controls and progress owner until the new page is usable.
+    func switchEpisode(to id: String, load: () async throws -> ItemPage) async {
+        let complete = completesOnNext
         do {
-            let page = try await api.item(request.itemID, profile: profileID)
-            guard !closed else { return }
+            let page = try await load()
+            guard !closed, !Task.isCancelled, next?.id == id else { return }
+            guard app.api === progressAPI, page.item.id == id,
+                  let options = Self.options(app: app, item: page.item, startMs: 0) else {
+                nextError = "The next episode is unavailable."
+                return
+            }
+            // Natural end already reported completion while the request was in flight.
+            if phase != "ended" { report(ended: complete) }
+            cancelUpNext()
+            request = PlayRequest(itemID: id, startMs: 0)
             item = page.item
             next = page.next
-            open()
-            loadThumbs(page.item.id, count: page.item.thumbs)
+            open(prepared: options)
+            loadThumbs(id, count: page.item.thumbs)
         } catch {
-            guard !closed else { return }
-            app.handle(error)
-            self.error = error.localizedDescription
+            guard !closed, !Task.isCancelled else { return }
+            if app.api === progressAPI { app.handle(error) }
+            nextError = "Couldn’t load the next episode."
         }
+    }
+
+    private func cancelAdvance() {
+        cancelUpNext()
+        nextTask?.cancel()
+        nextTask = nil
+        nextError = nil
     }
 
     func close() {
         guard !closed else { return }
         closed = true
+        cancelAdvance()
         report(ended: phase == "ended")
         thumbTask?.cancel()
         thumbStrip = nil
         thumbsReady = false
         ticker?.invalidate()
-        upNextTimer?.invalidate()
         NSCursor.setHiddenUntilMouseMoves(false)
         engine.stop()
         nowPlaying.detach()
@@ -320,6 +347,8 @@ final class PlayerModel: ObservableObject, CoreEngineDelegate {
         report(ended: true)
         playing = false
         if next != nil {
+            guard nextTask == nil else { return }
+            cancelUpNext()
             upNextCountdown = 10
             upNextTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
                 MainActor.assumeIsolated {
@@ -346,6 +375,7 @@ final class PlayerModel: ObservableObject, CoreEngineDelegate {
     }
 
     func togglePlay() {
+        cancelAdvance()
         poke()
         if playing { engine.pause(); playing = false; report(ended: false) } else { engine.play(); playing = true }
         nowPlaying.update(self)
@@ -355,18 +385,21 @@ final class PlayerModel: ObservableObject, CoreEngineDelegate {
     func pause() { if playing { togglePlay() } }
 
     func skip(seconds: Int64) {
+        cancelAdvance()
         poke()
         engine.skip(ms: seconds * 1000)
         positionMs = max(0, min(durationMs, positionMs + seconds * 1000))
     }
 
     func seek(toMs ms: Int64) {
+        cancelAdvance()
         poke()
         engine.seek(ms: ms)
         positionMs = ms
     }
 
     func scrub(toMs ms: Int64) {
+        cancelAdvance()
         poke()
         let t = max(0, min(durationMs, ms))
         scrubMs = t
