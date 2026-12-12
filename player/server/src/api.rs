@@ -1035,7 +1035,26 @@ fn progress(core: &Handle, req: &Request) -> Response {
     let Some(w) = app.profiles.resolve(selected_profile(req)) else {
         return err(409, "Profile no longer exists. Choose a profile.");
     };
-    let s = w.progress(id, b.n("pos") as i64, b.n("dur") as i64, ended, b.n("at"));
+    let order = match (b.get("session"), b.get("seq")) {
+        (None, None) => None, // older clients
+        (Some(Value::Str(session)), Some(Value::Num(seq)))
+            if (1..=64).contains(&session.len())
+                && *seq >= 1.0
+                && *seq <= 9_007_199_254_740_991.0
+                && seq.fract() == 0.0 =>
+        {
+            Some((session.as_str(), *seq as i64))
+        }
+        _ => return err(400, "invalid progress sequence"),
+    };
+    let s = w.report(
+        id,
+        b.n("pos") as i64,
+        b.n("dur") as i64,
+        ended,
+        b.n("at"),
+        order,
+    );
     json(200, &s.to_json())
 }
 

@@ -181,3 +181,27 @@ fn continue_watching_and_up_next() {
     old.progress(&e[0], 10 * MIN, 50 * MIN, false, t - 121.0 * 86400.0);
     assert!(old.continue_row(&c).is_empty());
 }
+
+#[test]
+fn replay_after_reload_cannot_undo_a_finish_or_a_manual_change() {
+    let lib = Library::new();
+    let path = lib.dir.join("state/watch.json");
+    let w = Watch::load(&path);
+    w.report("film", 0, 100000, true, 0., Some(("tv", 3)));
+    let w = Watch::load(&path);
+    assert!(
+        w.report("film", 50000, 100000, false, 0., Some(("tv", 2)))
+            .watched
+    );
+    w.set_watched(&["film"], false);
+    let w = Watch::load(&path);
+    assert!(
+        !w.report("film", 0, 100000, true, 0., Some(("tv", 3)))
+            .watched
+    );
+    assert_eq!(
+        w.report("film", 35000, 100000, false, 0., Some(("tv", 4)))
+            .pos,
+        35000
+    );
+}

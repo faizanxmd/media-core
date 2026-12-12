@@ -22,6 +22,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
+import java.util.UUID
 import java.util.concurrent.TimeUnit
 
 /**
@@ -44,8 +45,12 @@ object Api {
     val http: OkHttpClient = plain.newBuilder()
         .addInterceptor { chain ->
             val req = chain.request()
+            val owner = req.tag(Viewer::class.java)
             val tok = token
             val o = origin(req.url)
+            if (owner != null && (owner.server != viewer().server || !isServer(o))) {
+                throw IOException("Playback server changed")
+            }
             if (!isServer(o)) chain.proceed(req)
             else {
                 val b = req.newBuilder()
@@ -54,7 +59,10 @@ object Api {
                     b.header("Authorization", "Bearer $tok")
                     changed = true
                 }
-                val p = profileId
+                if (owner != null && (tok != token || owner.server != viewer().server)) {
+                    throw IOException("Playback server changed")
+                }
+                val p = owner?.profile ?: profileId
                 if (p.isNotEmpty() && p != "default") {
                     b.header("X-Media-Core-Profile", p)
                     changed = true
@@ -97,11 +105,22 @@ object Api {
     private lateinit var app: Context
     private val discoverLock = Mutex()
 
+    @Volatile private var pairing = ""
+
+    @Synchronized
+    fun viewer(): Viewer {
+        val server = pairing.ifEmpty { UUID.nameUUIDFromBytes(base.toByteArray()).toString() }
+        return Viewer(server, profileId)
+    }
+
+    @Synchronized
     fun init(ctx: Context) {
         app = ctx.applicationContext
         prefs = ctx.getSharedPreferences("media-core", Context.MODE_PRIVATE)
         base = prefs.getString("base", "") ?: ""
         token = prefs.getString("token", "") ?: ""
+        pairing = if (token.isEmpty()) "" else prefs.getString("pairing-id", null)
+            ?: UUID.randomUUID().toString().also { prefs.edit().putString("pairing-id", it).apply() }
         profileId = prefs.getString("profile", "default")?.ifEmpty { "default" } ?: "default"
         prefs.getString("name", null)?.let { name = it }
         corePort = prefs.getInt("core_port", 0)
@@ -440,8 +459,11 @@ object Api {
         return withContext(Dispatchers.Default) { j.optJSONArray("items").objects().map(Item::parse) }
     }
 
-    suspend fun post(path: String, body: JSONObject): JSONObject = call { b ->
-        Request.Builder().url(b + path)
+    suspend fun post(
+        path: String, body: JSONObject,
+        owner: Viewer? = if (path == "/api/v1/watched") viewer() else null,
+    ): JSONObject = call { b ->
+        Request.Builder().url(b + path).tag(Viewer::class.java, owner)
             .post(body.toString().toRequestBody("application/json".toMediaType())).build()
     }
 
@@ -486,10 +508,12 @@ object Api {
         }
     }
 
+    @Synchronized
     private fun setToken(tok: String) {
+        if (tok != token) pairing = if (tok.isEmpty()) "" else UUID.randomUUID().toString()
         token = tok
         proofs.clear()
-        prefs.edit().apply { if (tok.isEmpty()) remove("token") else putString("token", tok) }.apply()
+        prefs.edit().putString("pairing-id", pairing).apply { if (tok.isEmpty()) remove("token") else putString("token", tok) }.apply()
     }
 
     // ---------- pairing: the app shows a code, someone approves it on the server's website ----------
@@ -560,13 +584,13 @@ object Api {
         withTimeoutOrNull(1500) { while (sending.get() > 0) kotlinx.coroutines.delay(25) }
     }
 
-    fun progress(id: String, pos: Long, dur: Long, ended: Boolean) {
-        if (base.isEmpty()) return // no server yet: offline positions are kept and sent later (Offline.sync)
-        val body = JSONObject().put("id", id).put("pos", pos).put("dur", dur).put("ended", ended)
+    fun progress(owner: Viewer, body: JSONObject) {
+        val address = base
+        if (address.isEmpty()) return // no server yet: offline positions are kept and sent later (Offline.sync)
         // fire-and-forget on OkHttp's own threads; works even while the activity is finishing
         sending.incrementAndGet()
         http.newCall(
-            Request.Builder().url("$base/api/v1/progress")
+            Request.Builder().url("$address/api/v1/progress").tag(Viewer::class.java, owner)
                 .post(body.toString().toRequestBody("application/json".toMediaType())).build()
         ).enqueue(object : okhttp3.Callback {
             override fun onFailure(call: okhttp3.Call, e: IOException) { sending.decrementAndGet() }

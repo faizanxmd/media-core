@@ -40,6 +40,8 @@ import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
 import androidx.media3.ui.SubtitleView
 import app.mediacore.core.Api
+import app.mediacore.core.PlaybackReports
+import app.mediacore.core.Viewer
 import app.mediacore.core.Item
 import app.mediacore.core.Offline
 import app.mediacore.core.ThumbStore
@@ -69,6 +71,7 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
     private var currentId = ""
     private var finishedCurrent = false
     private var released = false
+    private lateinit var reports: PlaybackReports
     private val localIds = mutableSetOf<String>() // playing a downloaded copy
     private var dismissedNext = "" // Back on the next-episode card: let the credits run
     private var nextLeftMs = 0L
@@ -399,6 +402,11 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         hideSystemBars()
 
         Api.init(this)
+        val viewer = Api.viewer()
+        reports = PlaybackReports(Viewer(
+            intent.getStringExtra("serverScope") ?: viewer.server,
+            intent.getStringExtra("viewer") ?: viewer.profile,
+        ))
         Offline.init(this)
         val rawQueue = intent.getStringExtra("queue") ?: bigQueue.also { bigQueue = null } ?: "[]"
         val arr = JSONArray(rawQueue)
@@ -658,7 +666,7 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
     }
 
     private fun send(id: String, pos: Long, dur: Long, ended: Boolean) {
-        Api.progress(id, pos, dur, ended)
+        Api.progress(reports.owner, reports.next(id, pos, dur, ended))
         if (id in localIds) Offline.savePos(id, pos, dur, ended)
     }
 
@@ -886,9 +894,12 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
             val json = JSONArray(queue.map { it.raw }).toString()
             val big = json.length > 200_000
             bigQueue = if (big) json else null
+            val viewer = Api.viewer()
             ctx.startActivity(
                 Intent(ctx, PlayerActivity::class.java)
                     .apply { if (!big) putExtra("queue", json) }
+                    .putExtra("serverScope", viewer.server)
+                    .putExtra("viewer", viewer.profile)
                     .putExtra("index", index)
                     .putExtra("pos", pos),
             )

@@ -140,8 +140,8 @@ final class APIClient: @unchecked Sendable {
         try await postFor("/api/v1/watched", ["id": id, "watched": on], as: WatchedReply.self).item
     }
 
-    func progress(id: String, posMs: Int64, durMs: Int64, ended: Bool, profile: String? = nil) {
-        postDetached("/api/v1/progress", ["id": id, "pos": posMs, "dur": durMs, "ended": ended], profile: profile)
+    func progress(id: String, posMs: Int64, durMs: Int64, ended: Bool, profile: String, session: String, sequence: Int64) {
+        postDetached("/api/v1/progress", ["id": id, "pos": posMs, "dur": durMs, "ended": ended, "session": session, "seq": sequence], profile: profile)
     }
 
     func pairStart(name: String) async throws -> PairStart {

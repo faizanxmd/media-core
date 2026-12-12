@@ -35,6 +35,9 @@ final class PlayerModel: ObservableObject, CoreEngineDelegate {
 
     let app: AppModel
     let profileID: String
+    private let progressAPI: APIClient?
+    private let progressSession = UUID().uuidString
+    private var progressSequence: Int64 = 0
     var hoveringTimeline = false
     private(set) var request: PlayRequest
     private(set) var engine: CoreEngine!
@@ -53,6 +56,7 @@ final class PlayerModel: ObservableObject, CoreEngineDelegate {
     init(app: AppModel, request: PlayRequest) {
         self.app = app
         self.profileID = app.profileID
+        self.progressAPI = app.api
         self.request = request
         engine = CoreEngine(delegate: self)
         volume = Float(UserDefaults.standard.object(forKey: "volume") as? Double ?? 1)
@@ -305,9 +309,11 @@ final class PlayerModel: ObservableObject, CoreEngineDelegate {
 
     /// Tells the server where the film is (`/api/v1/progress`).
     func report(ended: Bool) {
-        guard let item, let api = app.api, durationMs > 0, positionMs > 0 || ended else { return }
+        guard let item, let api = progressAPI, durationMs > 0, positionMs > 0 || ended else { return }
         lastReport = Date()
-        api.progress(id: item.id, posMs: ended ? durationMs : positionMs, durMs: durationMs, ended: ended, profile: profileID)
+        progressSequence += 1
+        api.progress(id: item.id, posMs: ended ? durationMs : positionMs, durMs: durationMs, ended: ended, profile: profileID,
+                     session: progressSession, sequence: progressSequence)
     }
 
     private func ended() {

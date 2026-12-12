@@ -67,7 +67,11 @@ pub fn now() -> f64 {
         .map_or(0.0, |d| d.as_millis() as f64 / 1000.0)
 }
 
+// Keep recent client sequences in the same file as the position. A retried
+// finish must still be a duplicate after a restart or a rewatch on another device.
+const RECENT_SESSIONS: usize = 8;
 struct Inner {
+    sequences: BTreeMap<String, Vec<(String, i64)>>,
     m: BTreeMap<String, WState>,
     dirty: bool,
     disabled: bool,
@@ -87,6 +91,7 @@ impl Watch {
         Watch {
             inner: Mutex::new(Inner {
                 m: BTreeMap::new(),
+                sequences: BTreeMap::new(),
                 dirty: false,
                 disabled: false,
                 written: Instant::now(),
@@ -106,6 +111,17 @@ impl Watch {
                     let mut g = w.lock();
                     for (id, v) in entries {
                         if matches!(v, Value::Obj(_)) {
+                            if let Some(Value::Obj(entries)) = v.get("sequences") {
+                                let recent = entries
+                                    .iter()
+                                    .take(RECENT_SESSIONS)
+                                    .filter_map(|(session, value)| match value {
+                                        Value::Num(n) => Some((session.clone(), *n as i64)),
+                                        _ => None,
+                                    })
+                                    .collect();
+                                g.sequences.insert(id.clone(), recent);
+                            }
                             g.m.insert(id, WState::from_json(&v));
                         } else {
                             g.dirty = true; // a null entry: dropped, as Go's repair does
@@ -154,11 +170,36 @@ impl Watch {
     /// older than what is known is dropped, so a phone coming back online can't undo what was
     /// watched elsewhere since.
     pub fn progress(&self, id: &str, pos: i64, dur: i64, ended: bool, at: f64) -> WState {
+        self.report(id, pos, dur, ended, at, None)
+    }
+
+    pub fn report(
+        &self,
+        id: &str,
+        pos: i64,
+        dur: i64,
+        ended: bool,
+        at: f64,
+        order: Option<(&str, i64)>,
+    ) -> WState {
         let out = {
             let mut g = self.lock();
             let pos = pos.max(0);
             let dur = dur.max(0);
             let existing = g.m.get(id).copied().unwrap_or_default();
+            if g.disabled {
+                return existing;
+            }
+            if let Some((session, seq)) = order {
+                let recent = g.sequences.entry(id.to_owned()).or_default();
+                if recent.iter().any(|(s, n)| s == session && *n >= seq) {
+                    return existing;
+                }
+                recent.retain(|(s, _)| s != session);
+                recent.insert(0, (session.to_owned(), seq));
+                recent.truncate(RECENT_SESSIONS);
+                g.dirty = true;
+            }
             if at > 0.0 && at < existing.at {
                 return existing;
             }
@@ -197,6 +238,7 @@ impl Watch {
     pub fn invalidate(&self) {
         let mut g = self.lock();
         g.m.clear();
+        g.sequences.clear();
         g.dirty = false;
         g.disabled = true;
     }
@@ -230,7 +272,15 @@ impl Watch {
         };
         let mut v = Value::obj();
         for (id, s) in &g.m {
-            v.push(id, s.to_json());
+            let mut record = s.to_json();
+            if let Some(recent) = g.sequences.get(id) {
+                let mut sequences = Value::obj();
+                for (session, seq) in recent {
+                    sequences.push(session, *seq);
+                }
+                record.push("sequences", sequences);
+            }
+            v.push(id, record);
         }
         match write_atomic(path, v.to_json().as_bytes()) {
             Ok(()) => {

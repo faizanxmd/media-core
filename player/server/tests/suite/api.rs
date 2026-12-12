@@ -582,3 +582,34 @@ fn a_deleted_profile_cannot_write_to_default_or_its_namesake() {
     assert!(ps.watch_for(None).get(&id).is_none());
     assert!(ps.watch_for(Some(&new)).get(&id).is_none());
 }
+
+#[test]
+fn out_of_order_reports_preserve_finishes_rewinds_and_rewatches() {
+    let (_lib, _core, http) = setup(|_| {});
+    let id = film_id();
+    let send = |session: &str, seq: i64, pos: i64, ended: bool| {
+        post_json(
+            http.addr(),
+            "/api/v1/progress",
+            Some(KEY),
+            &format!(
+                r#"{{"id":"{id}","session":"{session}","seq":{seq},"pos":{pos},"dur":100000,"ended":{ended}}}"#
+            ),
+        )
+    };
+    assert_eq!(send("tv", 0, 0, false).status, 400);
+    assert_eq!(send("tv", 2, 0, true).json().n("plays"), 1.);
+    assert_eq!(
+        send("tv", 1, 50000, false)
+            .json()
+            .get("watched")
+            .unwrap()
+            .bool(),
+        Some(true)
+    );
+    assert_eq!(send("phone", 1, 70000, false).json().n("pos"), 70000.);
+    assert_eq!(send("tv", 2, 0, true).json().n("pos"), 70000.);
+    assert_eq!(send("phone", 3, 30000, false).json().n("pos"), 30000.);
+    assert_eq!(send("phone", 2, 60000, false).json().n("pos"), 30000.);
+    assert_eq!(send("phone", 4, 0, true).json().n("plays"), 2.);
+}
