@@ -82,4 +82,23 @@ class ProgressTest {
         assertEquals(JSONObject(first.raw).getString("session"), retry.getString("session"))
         assertNotEquals(PlaybackReports(river).next("film", 0, 0, true).getString("session"), retry.getString("session"))
     }
+
+    @Test fun offlineFinishRetriedAfterRestartCannotUndoANewSessionRewind() {
+        val finish = store.save(river, player.next("film", 100000, 100000, true))
+        val reopened = ProgressStore(disk::get, { k, v -> disk[k] = v }, { disk.toMap() })
+        val retry = reopened.pending(river).single()
+        assertEquals(finish, retry)
+        assertTrue(reopened.pending(sky).isEmpty())
+        assertTrue(reopened.pending(other).isEmpty())
+        val resumed = PlaybackReports(river).next("film", 25000, 100000, false)
+        val rewind = reopened.save(river, resumed)
+        // The first report from each activity has sequence 1, but different sessions.
+        assertEquals(JSONObject(finish.raw).getInt("seq"), resumed.getInt("seq"))
+        reopened.acknowledge(retry, state(0, true))
+        assertEquals(rewind, reopened.pending(river).single())
+        assertEquals(25000, watch(river)!!.getInt("pos"))
+        reopened.acknowledge(rewind, state(25000))
+        assertTrue(store.pending(river).isEmpty())
+        assertFalse(watch(river)!!.getBoolean("watched"))
+    }
 }

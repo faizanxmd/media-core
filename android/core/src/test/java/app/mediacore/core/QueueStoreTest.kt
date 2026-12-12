@@ -30,4 +30,24 @@ class QueueStoreTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test fun damagedOrExpiredQueueCannotOpenAnotherLaunch() {
+        val dir = Files.createTempDirectory("queues").toFile()
+        try {
+            val store = QueueStore(dir)
+            val first = store.save("""[{"id":"first"}]""")
+            val snapshot = dir.resolve("$first.json")
+            snapshot.writeText("[")
+            assertTrue(runCatching { store.read(null, first) }.isFailure)
+            assertTrue(snapshot.setLastModified(1L))
+            val second = store.save("""[{"id":"second"}]""")
+            assertFalse(snapshot.exists())
+            assertTrue(runCatching { store.read(null, first) }.isFailure)
+            assertTrue(runCatching { store.read(null, null) }.isFailure)
+            assertTrue(runCatching { store.read("[]", second) }.isFailure)
+            assertEquals("second", store.read(null, second).single().getString("id"))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }
