@@ -55,7 +55,9 @@ import app.mediacore.core.mins
 import app.mediacore.core.objects
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.cancel
-import org.json.JSONArray
+import app.mediacore.core.PlaybackQueue
+import androidx.lifecycle.withStarted
+import kotlinx.coroutines.launch
 import org.json.JSONObject
 import java.util.Locale
 import kotlin.math.abs
@@ -659,12 +661,45 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         ))
         Px.init(this)
         Offline.init(this, overMetered = true)
-        val arr = JSONArray(intent.getStringExtra("queue") ?: bigQueue.also { bigQueue = null } ?: "[]")
-        for (i in 0 until arr.length()) queue += arr.getJSONObject(i)
-        if (queue.isEmpty()) { finish(); return }
-        val index = intent.getIntExtra("index", 0).coerceIn(0, queue.size - 1)
-        val startPos = intent.getLongExtra("pos", 0L)
+        resumeIndex = savedInstanceState?.getInt("index") ?: intent.getIntExtra("index", 0)
+        resumePosition = savedInstanceState?.getLong("pos") ?: intent.getLongExtra("pos", 0L)
+        resumePlaying = savedInstanceState?.getBoolean("playing", true) ?: true
+        scope.launch {
+            val entries = PlaybackQueue.read(this@PlayerActivity, intent)
+            lifecycle.withStarted {
+                if (!isFinishing) {
+                    if (entries == null || resumeIndex !in entries.indices) {
+                        android.widget.Toast.makeText(this@PlayerActivity, "Reopen this title to play it.", android.widget.Toast.LENGTH_LONG).show()
+                        finish()
+                    } else {
+                        queue.addAll(entries)
+                        initializePlayer(resumeIndex, resumePosition)
+                    }
+                }
+            }
+        }
+    }
 
+    private var resumeIndex = 0
+    private var resumePosition = 0L
+    private var resumePlaying = true
+
+    private fun rememberPlayback() {
+        if (!::player.isInitialized || released) return
+        resumeIndex = player.currentMediaItemIndex
+        resumePosition = if (st.mode == Mode.Scrub) holdOrigin else player.currentPosition.coerceAtLeast(0L)
+        resumePlaying = player.playWhenReady
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        rememberPlayback()
+        outState.putInt("index", resumeIndex)
+        outState.putLong("pos", resumePosition)
+        outState.putBoolean("playing", resumePlaying)
+    }
+
+    private fun initializePlayer(index: Int, startPos: Long) {
         tv = MainActivity.isTv(this)
         showLogo = intent.getStringExtra("logo")
         if (tv) st.thumbs = ThumbStore(this, scope)
@@ -715,7 +750,7 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         applyLanguagePrefs(queue[index])
         player.setMediaItems(queue.map(::mediaItem), index, pos)
         player.prepare()
-        player.playWhenReady = true
+        player.playWhenReady = resumePlaying
     }
 
     // ---------- per-show audio/subtitle language memory ----------
@@ -1140,6 +1175,7 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (!::player.isInitialized || released) return super.dispatchKeyEvent(event)
         // Volume and mute go straight to the system without waking or poking our overlay,
         // so holding Volume Up/Down ramps smoothly via Android TV / HDMI-CEC.
         when (event.keyCode) {
@@ -1300,13 +1336,16 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         super.onStop()
         // leaving (Home button, Back, screen off): save the spot and free the decoder
         report(false)
+        rememberPlayback()
         release()
-        finish()
+        if (!isChangingConfigurations) finish()
     }
 
     override fun onDestroy() {
         super.onDestroy()
         release()
+        scope.cancel()
+        if (isFinishing) PlaybackQueue.discard(this, intent)
     }
 
     private fun release() {
@@ -1330,8 +1369,6 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         /** The next episode is made ready this long before the current one ends. */
         private const val NEXT_WARM_MS = 60_000L
 
-        /** A queue too big for the Intent, waiting for the player to pick it up. */
-        private var bigQueue: String? = null
 
         /** Where Play starts [item]: resuming part-way backs up 2.5 s so the scene or sentence picks up from its start. */
         private fun startPos(item: Item, fromStart: Boolean): Long = when {
@@ -1418,23 +1455,20 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
             return uri.toString()
         }
 
-        fun play(ctx: Context, queue: List<Item>, index: Int, fromStart: Boolean = false, logo: String? = null) {
+        suspend fun play(ctx: Context, queue: List<Item>, index: Int, fromStart: Boolean = false, logo: String? = null) {
             val start = queue.getOrNull(index) ?: return
             val pos = startPos(start, fromStart)
-            val json = JSONArray(queue.map { it.raw }).toString()
-            // a show with hundreds of episodes is too big to hand over in the Intent (TransactionTooLargeException)
-            val big = json.length > 200_000
-            bigQueue = if (big) json else null
             val viewer = Api.viewer()
-            ctx.startActivity(
-                Intent(ctx, PlayerActivity::class.java)
-                    .apply { if (!big) putExtra("queue", json) }
+            val launched = PlaybackQueue.launch(
+                ctx, Intent(ctx, PlayerActivity::class.java)
                     .putExtra("serverScope", viewer.server)
                     .putExtra("viewer", viewer.profile)
                     .putExtra("index", index)
                     .putExtra("pos", pos)
                     .putExtra("logo", logo),
+                queue,
             )
+            check(launched) // Home restores the screen if launch failed during its fade.
         }
     }
 }

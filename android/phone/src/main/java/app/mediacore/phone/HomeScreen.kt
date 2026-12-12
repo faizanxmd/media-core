@@ -156,7 +156,7 @@ fun HomeScreen(nav: Nav) {
                 Column(Modifier.bleed(GridSide)) {
                     SectionTitle("On This Phone")
                     LazyRow(contentPadding = PaddingValues(horizontal = Side), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        items(offline, key = { it.id }) { PhoneCard(it) { PlayerActivity.play(ctx, listOf(it), 0) } }
+                        items(offline, key = { it.id }) { PhoneCard(it) { scope.launch { PlayerActivity.play(ctx, listOf(it), 0) } } }
                     }
                 }
             }

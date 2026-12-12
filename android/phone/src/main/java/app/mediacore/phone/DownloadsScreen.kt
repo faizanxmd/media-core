@@ -158,7 +158,7 @@ fun DownloadsScreen(nav: Nav) {
                 else -> {
                     item("local") {
                         Group(l.orEmpty(), inset = 16.dp) { (item, s) ->
-                            LocalRow(item, s, onPlay = { PlayerActivity.play(ctx, listOf(item), 0) }) { removing = item to s }
+                            LocalRow(item, s, onPlay = { scope.launch { PlayerActivity.play(ctx, listOf(item), 0) } }) { removing = item to s }
                         }
                     }
                     val used = l.orEmpty().filter { it.second?.done == true }.sumOf { it.first.size }

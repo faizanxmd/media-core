@@ -118,7 +118,7 @@ fun TitleScreen(nav: Nav, id: String) {
     val play = { fromStart: Boolean ->
         if (target != null) {
             if (target.isEpisode) scope.launch { playEpisode(ctx, target, fromStart) }
-            else PlayerActivity.play(ctx, listOf(target), 0, fromStart)
+            else scope.launch { PlayerActivity.play(ctx, listOf(target), 0, fromStart) }
         }
         Unit
     }
@@ -161,7 +161,7 @@ fun TitleScreen(nav: Nav, id: String) {
             }
             items(main.seasons.getOrNull(season)?.episodes.orEmpty(), key = { it.id }) { ep ->
                 EpisodeRow(ep, offlineBump, onOffline) {
-                    PlayerActivity.play(ctx, queue, queue.indexOfFirst { it.id == ep.id }.coerceAtLeast(0))
+                    scope.launch { PlayerActivity.play(ctx, queue, queue.indexOfFirst { it.id == ep.id }.coerceAtLeast(0)) }
                 }
             }
         } else if (!show) {

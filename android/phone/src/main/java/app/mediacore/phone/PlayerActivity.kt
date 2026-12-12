@@ -51,7 +51,9 @@ import app.mediacore.player.CorePlayer
 import app.mediacore.player.CorePrewarm
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.cancel
-import org.json.JSONArray
+import app.mediacore.core.PlaybackQueue
+import androidx.lifecycle.withStarted
+import kotlinx.coroutines.launch
 import org.json.JSONObject
 import java.util.Locale
 import kotlin.math.abs
@@ -408,13 +410,45 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
             intent.getStringExtra("viewer") ?: viewer.profile,
         ))
         Offline.init(this)
-        val rawQueue = intent.getStringExtra("queue") ?: bigQueue.also { bigQueue = null } ?: "[]"
-        val arr = JSONArray(rawQueue)
-        for (i in 0 until arr.length()) queue += arr.getJSONObject(i)
-        if (queue.isEmpty()) { finish(); return }
-        val index = intent.getIntExtra("index", 0).coerceIn(0, queue.size - 1)
-        val startPos = intent.getLongExtra("pos", 0L)
+        resumeIndex = savedInstanceState?.getInt("index") ?: intent.getIntExtra("index", 0)
+        resumePosition = savedInstanceState?.getLong("pos") ?: intent.getLongExtra("pos", 0L)
+        resumePlaying = savedInstanceState?.getBoolean("playing", true) ?: true
+        scope.launch {
+            val entries = PlaybackQueue.read(this@PlayerActivity, intent)
+            lifecycle.withStarted {
+                if (!isFinishing) {
+                    if (entries == null || resumeIndex !in entries.indices) {
+                        android.widget.Toast.makeText(this@PlayerActivity, "Reopen this title to play it.", android.widget.Toast.LENGTH_LONG).show()
+                        finish()
+                    } else {
+                        queue.addAll(entries)
+                        initializePlayer(resumeIndex, resumePosition)
+                    }
+                }
+            }
+        }
+    }
 
+    private var resumeIndex = 0
+    private var resumePosition = 0L
+    private var resumePlaying = true
+
+    private fun rememberPlayback() {
+        if (!::player.isInitialized || released) return
+        resumeIndex = player.currentMediaItemIndex
+        resumePosition = player.currentPosition.coerceAtLeast(0L)
+        resumePlaying = player.playWhenReady
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        rememberPlayback()
+        outState.putInt("index", resumeIndex)
+        outState.putLong("pos", resumePosition)
+        outState.putBoolean("playing", resumePlaying)
+    }
+
+    private fun initializePlayer(index: Int, startPos: Long) {
         st.thumbs = ThumbStore(this, scope)
         player = newPlayer()
         buildViews()
@@ -453,7 +487,7 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         }
         player.setMediaItems(items, index, pos)
         player.prepare()
-        player.playWhenReady = true
+        player.playWhenReady = resumePlaying
     }
 
     // ---------- per-show audio/subtitle language memory ----------
@@ -672,6 +706,7 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
     // ---------- headset buttons ----------
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (!::player.isInitialized || released) return super.dispatchKeyEvent(event)
         val down = event.action == KeyEvent.ACTION_DOWN
         val first = down && event.repeatCount == 0
         when (event.keyCode) {
@@ -781,7 +816,7 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         report(false)
         if (isFinishing) {
             release()
-        } else if (!released && ::player.isInitialized) {
+        } else if (!isChangingConfigurations && !released && ::player.isInitialized) {
             ui.removeCallbacks(tick)
             ui.removeCallbacks(report10s)
             ui.removeCallbacks(autoHide)
@@ -796,6 +831,8 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
     override fun onDestroy() {
         super.onDestroy()
         release()
+        scope.cancel()
+        if (isFinishing) PlaybackQueue.discard(this, intent)
     }
 
     private fun release() {
@@ -811,7 +848,6 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
 
     companion object {
         private const val NEXT_WARM_MS = 60_000L
-        private var bigQueue: String? = null
 
         private fun startPos(item: Item, fromStart: Boolean): Long = when {
             fromStart || item.watched -> 0L
@@ -887,20 +923,17 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
             return uri.toString()
         }
 
-        fun play(ctx: Context, queue: List<Item>, index: Int, fromStart: Boolean = false) {
+        suspend fun play(ctx: Context, queue: List<Item>, index: Int, fromStart: Boolean = false) {
             val start = queue.getOrNull(index) ?: return
             val pos = startPos(start, fromStart)
-            val json = JSONArray(queue.map { it.raw }).toString()
-            val big = json.length > 200_000
-            bigQueue = if (big) json else null
             val viewer = Api.viewer()
-            ctx.startActivity(
-                Intent(ctx, PlayerActivity::class.java)
-                    .apply { if (!big) putExtra("queue", json) }
+            PlaybackQueue.launch(
+                ctx, Intent(ctx, PlayerActivity::class.java)
                     .putExtra("serverScope", viewer.server)
                     .putExtra("viewer", viewer.profile)
                     .putExtra("index", index)
                     .putExtra("pos", pos),
+                queue,
             )
         }
     }
