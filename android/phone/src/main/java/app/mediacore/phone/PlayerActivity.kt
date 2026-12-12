@@ -51,6 +51,7 @@ import app.mediacore.player.CorePlayer
 import app.mediacore.player.CorePrewarm
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.cancel
+import app.mediacore.core.MissingDownload
 import app.mediacore.core.PlaybackQueue
 import androidx.lifecycle.withStarted
 import kotlinx.coroutines.launch
@@ -141,8 +142,7 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
             return
         }
         if (left > NEXT_WARM_MS || !st.firstFrame || st.error != null) return
-        val nextItem = queue.getOrNull(player.nextMediaItemIndex) ?: return
-        val media = itemFor(nextItem)
+        val media = player.getMediaItemAt(player.nextMediaItemIndex)
         val uri = media.localConfiguration?.uri ?: return
         if (uri.scheme == "file" || !CorePlayer.canOpen(uri)) return
         warmedNext = uri.toString()
@@ -414,16 +414,19 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         resumePosition = savedInstanceState?.getLong("pos") ?: intent.getLongExtra("pos", 0L)
         resumePlaying = savedInstanceState?.getBoolean("playing", true) ?: true
         scope.launch {
-            val entries = PlaybackQueue.read(this@PlayerActivity, intent)
+            val result = PlaybackQueue.prepare(this@PlayerActivity, intent, Companion::itemFor)
+            val prepared = result.getOrNull()
             lifecycle.withStarted {
-                if (!isFinishing) {
-                    if (entries == null || resumeIndex !in entries.indices) {
-                        android.widget.Toast.makeText(this@PlayerActivity, "Reopen this title to play it.", android.widget.Toast.LENGTH_LONG).show()
-                        finish()
-                    } else {
-                        queue.addAll(entries)
-                        initializePlayer(resumeIndex, resumePosition)
-                    }
+                if (isFinishing) return@withStarted
+                if (prepared == null || resumeIndex !in prepared.entries.indices) {
+                    val message = if (result.exceptionOrNull() is MissingDownload)
+                        "Offline copy unavailable. Download it again." else "Reopen this title to play it."
+                    android.widget.Toast.makeText(this@PlayerActivity, message, android.widget.Toast.LENGTH_LONG).show()
+                    finish()
+                } else {
+                    queue.addAll(prepared.entries)
+                    localIds.addAll(prepared.localIds)
+                    initializePlayer(resumeIndex, resumePosition, prepared.items)
                 }
             }
         }
@@ -448,7 +451,7 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         outState.putBoolean("playing", resumePlaying)
     }
 
-    private fun initializePlayer(index: Int, startPos: Long) {
+    private fun initializePlayer(index: Int, startPos: Long, items: List<MediaItem>) {
         st.thumbs = ThumbStore(this, scope)
         player = newPlayer()
         buildViews()
@@ -456,7 +459,7 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         showTitle(queue[index])
         loadThumbs(queue[index])
         buildEpisodes()
-        start(index, startPos)
+        start(index, startPos, items)
         ui.postDelayed(report10s, 10_000)
         ui.post(tick)
 
@@ -478,13 +481,8 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         return c
     }
 
-    private fun start(index: Int, pos: Long) {
+    private fun start(index: Int, pos: Long, items: List<MediaItem>) {
         applyLanguagePrefs(queue[index])
-        val items = queue.map { j ->
-            val id = j.optString("id")
-            if (Offline.localVideo(id) != null) localIds += id
-            itemFor(j)
-        }
         player.setMediaItems(items, index, pos)
         player.prepare()
         player.playWhenReady = resumePlaying
@@ -875,9 +873,8 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
             }.build()
         }
 
-        private fun itemFor(j: JSONObject): MediaItem {
+        private fun itemFor(j: JSONObject, local: java.io.File?): MediaItem {
             val id = j.optString("id")
-            val local = Offline.localVideo(id)
             val subs = j.optJSONArray("subs").objects().mapIndexed { n, s ->
                 val subUri = if (local != null) Offline.localSub(id, n)?.let { Uri.fromFile(it) } else null
                 MediaItem.SubtitleConfiguration.Builder(subUri ?: Uri.parse(Api.sub(id, n)))
@@ -913,9 +910,9 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         }
 
         /** Warms [item] in the background while its title page is open so Play starts immediately. */
-        fun prewarm(ctx: Context, item: Item, fromStart: Boolean = false): String? {
-            if (Api.base.isEmpty() || Offline.localVideo(item.id) != null) return null
-            val media = itemFor(item.raw)
+        suspend fun prewarm(ctx: Context, item: Item, fromStart: Boolean = false): String? {
+            if (Api.base.isEmpty() || kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { Offline.localVideo(item.id) != null }) return null
+            val media = itemFor(item.raw, null)
             val uri = media.localConfiguration?.uri ?: return null
             if (!CorePlayer.canOpen(uri)) return null
             val params = languageParams(ctx, item.raw, TrackSelectionParameters.getDefaults(ctx))

@@ -9,6 +9,7 @@ import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 
 object PlaybackQueue {
@@ -35,9 +36,13 @@ object PlaybackQueue {
         return true
     }
 
-    suspend fun read(ctx: Context, intent: Intent) = withContext(Dispatchers.IO) {
-        runCatching { store(ctx).read(intent.getStringExtra("queue"), intent.getStringExtra("queueKey")) }.getOrNull()
-    }
+    suspend fun <T> prepare(ctx: Context, intent: Intent, build: (JSONObject, File?) -> T) =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val entries = store(ctx).read(intent.getStringExtra("queue"), intent.getStringExtra("queueKey"))
+                prepareQueue(entries, Offline::localVideo, build)
+            }
+        }
 
     fun discard(ctx: Context, intent: Intent) {
         val key = intent.getStringExtra("queueKey") ?: return

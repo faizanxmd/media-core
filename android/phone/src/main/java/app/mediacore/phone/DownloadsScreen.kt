@@ -86,6 +86,7 @@ fun DownloadsScreen(nav: Nav) {
 
     // ---- this phone's copies, watched every second while one is still coming down ----
     var local by remember { mutableStateOf<List<Pair<Item, Offline.State?>>?>(null) }
+    var retrying by remember { mutableStateOf(emptySet<String>()) }
     var localBump by remember { mutableIntStateOf(0) }
     LaunchedEffect(tab, localBump, nav.visible) {
         if (tab != 1) return@LaunchedEffect
@@ -158,7 +159,22 @@ fun DownloadsScreen(nav: Nav) {
                 else -> {
                     item("local") {
                         Group(l.orEmpty(), inset = 16.dp) { (item, s) ->
-                            LocalRow(item, s, onPlay = { scope.launch { PlayerActivity.play(ctx, listOf(item), 0) } }) { removing = item to s }
+                            LocalRow(item, s, onPlay = { scope.launch { PlayerActivity.play(ctx, listOf(item), 0) } },
+                                onRetry = {
+                                    if (item.id !in retrying) scope.launch {
+                                        retrying += item.id
+                                        try {
+                                            Offline.download(item)
+                                        } catch (e: java.io.IOException) {
+                                            Toast.makeText(ctx, "Couldn’t restart download.", Toast.LENGTH_SHORT).show()
+                                        } finally {
+                                            retrying -= item.id
+                                            localBump++
+                                        }
+                                    }
+                                },
+                                onRemove = { removing = item to s },
+                            )
                         }
                     }
                     val used = l.orEmpty().filter { it.second?.done == true }.sumOf { it.first.size }
@@ -236,7 +252,7 @@ private fun JobRow(j: JSONObject, poster: String?, onPause: () -> Unit, onResume
 
 /** One copy on this phone: tap to play once it's all here. */
 @Composable
-private fun LocalRow(it: Item, s: Offline.State?, onPlay: () -> Unit, onRemove: () -> Unit) {
+private fun LocalRow(it: Item, s: Offline.State?, onPlay: () -> Unit, onRetry: () -> Unit, onRemove: () -> Unit) {
     val done = s?.done == true
     Column(Modifier.fillMaxWidth().tap(enabled = done, onClick = onPlay).padding(16.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(13.dp)) {
@@ -246,12 +262,13 @@ private fun LocalRow(it: Item, s: Offline.State?, onPlay: () -> Unit, onRemove: 
                 val line = when {
                     done -> listOfNotNull(if (it.isEpisode) it.code else null, it.size.takeIf { n -> n > 0 }?.let(::bytesText)).joinToString(" · ")
                     s != null -> "${(s.progress * 100).toInt()}%"
-                    else -> "Didn't finish"
+                    else -> "Offline copy unavailable"
                 }
                 if (line.isNotEmpty()) Text(line, style = Type.Sub.figures().copy(color = if (s == null) Red else Faint), modifier = Modifier.padding(top = 3.dp))
             }
             Box(Modifier.offset(x = 6.dp)) { IconTap(AppIcons.X, if (done) "Remove" else "Stop", onClick = onRemove) }
         }
+        if (s == null) RowAction("Download again", onClick = onRetry)
         if (s != null && !done) ProgressBar(s.progress, Modifier.padding(top = 14.dp))
     }
 }

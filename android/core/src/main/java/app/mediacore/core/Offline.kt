@@ -40,7 +40,10 @@ object Offline {
     fun state(id: String): State? {
         val meta = metaFile(id).takeIf { it.exists() } ?: return null
         val j = runCatching { JSONObject(meta.readText()) }.getOrNull() ?: return null
-        if (j.optBoolean("_done")) return State(true, 1f)
+        if (j.optBoolean("_done")) {
+            val expected = j.optLong("_bytes", j.optLong("size"))
+            return if (usableVideo(videoFile(id), expected)) State(true, 1f) else null
+        }
         val dl = j.optLong("_dl", -1)
         dm.query(DownloadManager.Query().setFilterById(dl)).use { c ->
             if (!c.moveToFirst()) return null
@@ -48,7 +51,9 @@ object Offline {
             val got = c.getLong(c.getColumnIndexOrThrow(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR))
             val total = c.getLong(c.getColumnIndexOrThrow(DownloadManager.COLUMN_TOTAL_SIZE_BYTES))
             if (status == DownloadManager.STATUS_SUCCESSFUL) {
-                j.put("_done", true)
+                val expected = if (total > 0) total else if (got > 0) got else j.optLong("size")
+                if (!usableVideo(videoFile(id), expected)) return null
+                j.put("_done", true).put("_bytes", videoFile(id).length())
                 metaFile(id).writeText(j.toString())
                 return State(true, 1f)
             }
@@ -58,11 +63,13 @@ object Offline {
     }
 
     /** Local file to play instead of streaming, if the download is complete. */
-    fun localVideo(id: String): File? = if (state(id)?.done == true) videoFile(id).takeIf { it.exists() } else null
+    fun localVideo(id: String): File? = if (state(id)?.done == true) videoFile(id) else null
     fun localSub(id: String, n: Int): File? = subFile(id, n).takeIf { it.exists() }
 
     suspend fun download(item: Item, owner: Viewer = Api.viewer()) = withContext(Dispatchers.IO) {
         val raw = JSONObject(item.raw.toString())
+        raw.remove("_done")
+        raw.remove("_bytes")
         positions.detachWatch(owner, raw)
         // subtitles next to the video are tiny: fetch them right away
         raw.optJSONArray("subs").objects().forEachIndexed { n, _ ->

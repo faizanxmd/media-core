@@ -37,7 +37,6 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -111,9 +110,11 @@ fun TitleScreen(nav: Nav, id: String) {
     val show = main.isShow
     val queue = remember(main) { episodeQueue(main) }
     val target = if (show || main.type == "season") upNext ?: queue.firstOrNull() else main
-    DisposableEffect(target?.id) {
+    LaunchedEffect(target?.id) {
         val warmed = target?.let { PlayerActivity.prewarm(ctx, it) }
-        onDispose { if (warmed != null) CorePrewarm.cancel(warmed) }
+        if (warmed != null) {
+            try { kotlinx.coroutines.awaitCancellation() } finally { CorePrewarm.cancel(warmed) }
+        }
     }
     val play = { fromStart: Boolean ->
         if (target != null) {
