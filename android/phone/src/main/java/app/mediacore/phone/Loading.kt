@@ -31,37 +31,26 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.unit.dp
 import app.mediacore.core.Api
-import app.mediacore.core.Home
 import app.mediacore.core.Item
-import app.mediacore.core.Offline
+import app.mediacore.core.HomeSnapshot
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 
 /** The last Home seen, so the app opens on it at once. */
-fun Nav.restoreHome(cache: java.io.File) {
-    if (home != null) return
-    runCatching {
-        val text = cache.readText()
-        home = Home.parse(org.json.JSONObject(text))
-        homeJson = text
+suspend fun Nav.restoreHome(cache: java.io.File) {
+    val snapshot = HomeSnapshot.restore(cache) ?: return
+    if (home == null && snapshot.owner == Api.viewer()) {
+        home = snapshot.home
+        homeJson = snapshot.text
     }
 }
 
 suspend fun Nav.loadHome(cache: java.io.File) {
-    Api.settled()
-    Offline.sync()
-    val j = Api.get("/api/v1/home")
-    withContext(Dispatchers.IO) {
-        val text = j.toString()
-        if (text != homeJson) {
-            val parsed = Home.parse(j)
-            runCatching { cache.writeText(text) }
-            homeJson = text
-            home = parsed
-        }
+    val snapshot = HomeSnapshot.refresh(cache, homeJson) ?: return
+    if (snapshot.owner == Api.viewer()) {
+        homeJson = snapshot.text
+        home = snapshot.home
     }
 }
 

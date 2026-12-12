@@ -449,8 +449,8 @@ object Api {
     }
 
     /** GET with one rediscovery + retry when the current address stopped answering (left home, etc.). */
-    suspend fun get(path: String): JSONObject = call { b ->
-        Request.Builder().url(b + path).build()
+    suspend fun get(path: String, owner: Viewer? = null): JSONObject = call { b ->
+        Request.Builder().url(b + path).tag(Viewer::class.java, owner).build()
     }
 
     /** A list of films or shows, parsed away from the UI thread. */

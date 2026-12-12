@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- Android: only restore Continue Watching from a Home cache that belongs to the selected viewer and pairing.
 - Android: keep offline progress separate for each pairing and viewer, and protect newer positions from late sync replies.
 - Playback: ignore duplicate and out-of-order reports from updated TV, phone and Mac players while allowing rewinds and rewatches.
 - Profiles: save edits before applying them and reject history updates for deleted profiles, even after recreating the same name.

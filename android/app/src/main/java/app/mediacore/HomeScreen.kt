@@ -60,7 +60,7 @@ import app.mediacore.core.Api
 import app.mediacore.core.Download
 import app.mediacore.core.Home
 import app.mediacore.core.Item
-import app.mediacore.core.Offline
+import app.mediacore.core.HomeSnapshot
 import coil3.compose.AsyncImage
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -92,12 +92,11 @@ fun rememberMinimalSpec(margin: Dp = 56.dp): BringIntoViewSpec {
 }
 
 /** Last home seen: shown instantly on a cold start, replaced as soon as the server answers. */
-fun Nav.restoreHome(cache: java.io.File) {
-    if (home != null) return
-    runCatching {
-        val text = cache.readText()
-        home = Home.parse(org.json.JSONObject(text))
-        homeJson = text
+suspend fun Nav.restoreHome(cache: java.io.File) {
+    val snapshot = HomeSnapshot.restore(cache) ?: return
+    if (home == null && snapshot.owner == Api.viewer()) {
+        home = snapshot.home
+        homeJson = snapshot.text
     }
 }
 
@@ -110,7 +109,7 @@ fun Nav.restoreHome(cache: java.io.File) {
 fun HomeData(nav: Nav) {
     val ctx = LocalContext.current
     val cache = remember { java.io.File(ctx.cacheDir, "home.json") }
-    LaunchedEffect(Unit) { withContext(Dispatchers.Default) { nav.restoreHome(cache) } }
+    LaunchedEffect(Unit) { nav.restoreHome(cache) }
     LaunchedEffect(nav.refresh) {
         try {
             nav.loadHome(cache)
@@ -130,17 +129,10 @@ fun HomeData(nav: Nav) {
 
 /** Asks the server for Home, off the UI thread. An unchanged answer redraws nothing (every return from the player asks). */
 suspend fun Nav.loadHome(cache: java.io.File) {
-    Api.settled()
-    Offline.sync()
-    val j = Api.get("/api/v1/home")
-    withContext(Dispatchers.IO) {
-        val text = j.toString()
-        if (text != homeJson) {
-            val parsed = Home.parse(j)
-            runCatching { cache.writeText(text) }
-            homeJson = text
-            home = parsed
-        }
+    val snapshot = HomeSnapshot.refresh(cache, homeJson) ?: return
+    if (snapshot.owner == Api.viewer()) {
+        homeJson = snapshot.text
+        home = snapshot.home
     }
 }
 

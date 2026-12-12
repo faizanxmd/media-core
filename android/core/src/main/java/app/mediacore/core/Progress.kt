@@ -6,6 +6,8 @@ import java.util.UUID
 /** A local pairing identifier survives address changes. It never goes on the wire. */
 data class Viewer(val server: String, val profile: String) {
     internal val prefix get() = "v2/$server/$profile/"
+    internal fun stampHome(data: JSONObject): JSONObject = data.put("_viewer", prefix)
+    internal fun ownsHome(data: JSONObject) = data.optString("_viewer") == prefix
 }
 
 /** Created once per player, before asynchronous delivery can reorder reports. */

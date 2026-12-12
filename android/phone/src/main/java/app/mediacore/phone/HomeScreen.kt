@@ -66,9 +66,9 @@ fun HomeScreen(nav: Nav) {
     var searching by remember { mutableStateOf(false) }
     var refreshing by remember { mutableStateOf(false) }
     val cache = remember { java.io.File(ctx.cacheDir, "home.json") }
-    var offline by remember { mutableStateOf<List<Item>>(emptyList()) }
+    var offline by remember(Api.viewer()) { mutableStateOf<List<Item>>(emptyList()) }
     LaunchedEffect(Unit) {
-        if (nav.home == null) withContext(Dispatchers.IO) { nav.restoreHome(cache) }
+        if (nav.home == null) nav.restoreHome(cache)
     }
     LaunchedEffect(nav.refresh) {
         offline = withContext(Dispatchers.IO) { Offline.items().filter { Offline.state(it.id)?.done == true } }
