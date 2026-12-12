@@ -24,27 +24,25 @@ jobs:
         with:
           fetch-depth: 0
       - id: filter
+        env:
+          BEFORE: ${{ github.event.before }}
+        shell: bash
         run: |
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            base="origin/${{ github.base_ref }}"
-            files=$(git diff --name-only "$base...HEAD" || true)
-          elif [ "${{ github.ref }}" = "refs/heads/main" ]; then
-            echo "rust=true" >> "$GITHUB_OUTPUT"
-            echo "android=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          else
-            files=$(git diff --name-only HEAD~1..HEAD 2>/dev/null || true)
+          # Test the entire push. New branches and unavailable bases run both jobs.
+          files=""
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            files=$(git diff --no-renames --name-only "origin/$GITHUB_BASE_REF...HEAD") || files=""
+          elif [[ "$GITHUB_REF" != refs/heads/main && "$BEFORE" =~ [1-9a-f] ]]; then
+            files=$(git diff --no-renames --name-only "$BEFORE" HEAD) || files=""
           fi
-          if [ -z "$files" ] || echo "$files" | grep -qE '^(player/|\.github/workflows/check\.yml)'; then
-            echo "rust=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "rust=false" >> "$GITHUB_OUTPUT"
+          rust=true
+          android=true
+          if [[ -n "$files" ]]; then
+            grep -qE '^(player/|\.github/workflows/check\.yml$)' <<< "$files" || rust=false
+            grep -qE '^(android/|player/core/|player/android/|\.github/workflows/check\.yml$)' <<< "$files" || android=false
           fi
-          if [ -z "$files" ] || echo "$files" | grep -qE '^(android/|player/core/|player/android/|\.github/workflows/check\.yml)'; then
-            echo "android=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "android=false" >> "$GITHUB_OUTPUT"
-          fi
+          echo "rust=$rust" >> "$GITHUB_OUTPUT"
+          echo "android=$android" >> "$GITHUB_OUTPUT"
 
   player:
     needs: changes
