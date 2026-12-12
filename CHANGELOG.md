@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- Downloads: retry a failed list refresh without submitting the same download again.
 - Downloads: show imports as active until the library is ready and retry missed library refreshes.
 - Downloads: save jobs before submission, recover interrupted requests by ID and preserve unreadable history and partially imported files.
 - Downloads: failed cancellations keep the files, and late status updates can no longer revive a cancelled job.

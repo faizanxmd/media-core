@@ -778,18 +778,34 @@ function paintCheck(c) {
 }
 function closeCheck() { checking = null; $('check').classList.add('hide'); $('check').innerHTML = ''; }
 async function startCheck(c) {
+  const button = $('ckGo');
+  if (checking !== c || !button || button.disabled) return;
   const kind = $('ckKind').value, num = id => parseInt($(id).value, 10) || 0;
   const body = { url: c.url, kind, title: $('ckTitle').value.trim(), year: num('ckYear') };
   if (kind === 'show') { body.season = num('ckSeason'); body.episode = num('ckEp'); }
-  $('ckGo').disabled = true;
+  button.disabled = true;
+  let job;
   try {
     const r = await api('/api/jobs', 'POST', body);
-    const j = r.job || {};
-    track(j);
-    closeCheck();
-    toast(`Downloading ${j.title || 'link'}`, { action: 'Cancel', onAction: () => jobAct(j.id, 'cancel') });
-    await loadJobs();
-  } catch (err) { $('ckGo').disabled = false; fail(err); }
+    job = r.job;
+  } catch (err) {
+    button.disabled = false;
+    fail(err);
+    return;
+  }
+  track(job);
+  if (checking === c) closeCheck();
+  toast(`Downloading ${job.title || 'link'}`, { action: 'Cancel', onAction: () => jobAct(job.id, 'cancel') });
+  await refreshAfterSubmit();
+}
+
+async function refreshAfterSubmit() {
+  try { await loadJobs(); }
+  catch (err) {
+    if (err.message !== 'signin') toast('Download queued. Could not refresh downloads.', {
+      bad: true, action: 'Retry', onAction: refreshAfterSubmit,
+    });
+  }
 }
 
 const STATE = { queued: 'Waiting', paused: 'Paused', unpacking: 'Unpacking', placing: 'Moving into the library', done: 'Done', failed: 'Failed', cancelled: 'Cancelled' };

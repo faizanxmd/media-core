@@ -79,3 +79,43 @@ test('an older response cannot put a completed download back into placement', as
   await old;
   assert.match(get('jobs').innerHTML, /Finished/);
 });
+
+test('a failed refresh retries only the list after the form closes', async () => {
+  let posts = 0, reads = 0;
+  const { ctx, get, elements, notifications } = manager(async (_, method) => {
+    if (method === 'POST') { posts++; return { job: { id: 'one', state: 'queued' } }; }
+    if (!reads++) throw Error('offline');
+    return { jobs: [] };
+  });
+  get('ckKind').value = 'movie';
+  Object.defineProperty(get('check'), 'innerHTML', { set() { elements.set('ckGo', null); } });
+  await vm.runInContext("startCheck(checking = { url: 'https://example.com/forest' })", ctx);
+  const retry = notifications.find(n => n.action === 'Retry');
+  assert.ok(retry);
+  await retry.onAction();
+  assert.equal(posts, 1);
+  assert.equal(reads, 2);
+});
+
+test('a rejected submission keeps the form usable', async () => {
+  const { ctx, get, notifications } = manager(async () => { throw Error('cannot save'); });
+  await vm.runInContext("startCheck(checking = { url: 'https://example.com/forest' })", ctx);
+  assert.equal(get('ckGo').disabled, false);
+  assert.equal(notifications[0].text, 'cannot save');
+});
+
+test('double submit sends one request and a late success leaves a new form open', async () => {
+  let release, posts = 0;
+  const { ctx } = manager(async (path, method) => {
+    if (method !== 'POST') return { jobs: [] };
+    posts++;
+    return new Promise(resolve => { release = resolve; });
+  });
+  const first = vm.runInContext("startCheck(checking = { url: 'https://example.com/forest' })", ctx);
+  await vm.runInContext('startCheck(checking)', ctx);
+  vm.runInContext("checking = { url: 'https://example.com/river' }", ctx);
+  release({ job: { id: 'one', state: 'queued' } });
+  await first;
+  assert.equal(posts, 1);
+  assert.equal(vm.runInContext('checking.url', ctx), 'https://example.com/river');
+});
