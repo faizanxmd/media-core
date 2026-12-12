@@ -613,3 +613,43 @@ fn out_of_order_reports_preserve_finishes_rewinds_and_rewatches() {
     assert_eq!(send("phone", 2, 60000, false).json().n("pos"), 30000.);
     assert_eq!(send("phone", 4, 0, true).json().n("plays"), 2.);
 }
+
+#[test]
+fn playback_sequences_are_scoped_to_the_viewer_and_episode() {
+    let (_lib, core, http) = setup(|_| {});
+    let profiles = &core.app().profiles;
+    let river = profiles.create("River").unwrap().id;
+    let sky = profiles.create("Sky").unwrap().id;
+    let first = path_id(EP1);
+    let second = path_id(EP2);
+    let send = |viewer: &str, id: &str, seq: i64, pos: i64| {
+        let res = request(
+            http.addr(),
+            "POST",
+            "/api/v1/progress",
+            &[
+                ("Authorization", &format!("Bearer {KEY}")),
+                ("Content-Type", "application/json"),
+                ("X-Media-Core-Profile", viewer),
+            ],
+            format!(r#"{{"id":"{id}","session":"tv","seq":{seq},"pos":{pos},"dur":100000}}"#)
+                .as_bytes(),
+        );
+        assert_eq!(res.status, 200, "{}", res.text());
+        res.json().n("pos") as i64
+    };
+    assert_eq!(send(&river, &first, 8, 60000), 60000);
+    assert_eq!(send(&sky, &first, 1, 30000), 30000);
+    assert_eq!(send(&river, &second, 1, 45000), 45000);
+    // Late completion of the first episode must leave all three positions alone.
+    assert_eq!(send(&river, &first, 7, 99000), 60000);
+    assert_eq!(
+        profiles.watch_for(Some(&sky)).get(&first).unwrap().pos,
+        30000
+    );
+    assert_eq!(
+        profiles.watch_for(Some(&river)).get(&second).unwrap().pos,
+        45000
+    );
+    assert!(profiles.watch_for(None).get(&first).is_none());
+}
