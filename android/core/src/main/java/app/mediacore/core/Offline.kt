@@ -7,7 +7,6 @@ import android.os.Environment
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.Request
-import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 
@@ -62,8 +61,9 @@ object Offline {
     fun localVideo(id: String): File? = if (state(id)?.done == true) videoFile(id).takeIf { it.exists() } else null
     fun localSub(id: String, n: Int): File? = subFile(id, n).takeIf { it.exists() }
 
-    suspend fun download(item: Item) = withContext(Dispatchers.IO) {
+    suspend fun download(item: Item, owner: Viewer = Api.viewer()) = withContext(Dispatchers.IO) {
         val raw = JSONObject(item.raw.toString())
+        positions.detachWatch(owner, raw)
         // subtitles next to the video are tiny: fetch them right away
         raw.optJSONArray("subs").objects().forEachIndexed { n, _ ->
             runCatching {
@@ -93,38 +93,40 @@ object Offline {
     }
 
     /** Everything downloaded or downloading, newest first. */
-    fun items(): List<Item> = (dir.listFiles { f -> f.name.endsWith(".json") } ?: emptyArray())
-        .mapNotNull { f -> runCatching { JSONObject(f.readText()) }.getOrNull() }
-        .sortedByDescending { it.optLong("_at") }
-        .map { j -> applyPos(Item.parse(j)) }
+    fun items(owner: Viewer = Api.viewer()): List<Item> =
+        (dir.listFiles { f -> f.name.endsWith(".json") } ?: emptyArray())
+            .mapNotNull { f -> runCatching { positions.forViewer(owner, JSONObject(f.readText())) }.getOrNull() }
+            .sortedByDescending { it.optLong("_at") }
+            .map(Item::parse)
 
-    // ---------- positions watched while offline ----------
-
-    private val prefs get() = ctx.getSharedPreferences("offline-progress", Context.MODE_PRIVATE)
-
-    fun savePos(id: String, pos: Long, dur: Long, ended: Boolean) {
-        prefs.edit().putString(id, JSONObject().put("pos", pos).put("dur", dur).put("ended", ended).put("at", System.currentTimeMillis() / 1000.0).toString()).apply()
+    private val positions by lazy {
+        val prefs = ctx.getSharedPreferences("offline-progress", Context.MODE_PRIVATE)
+        ProgressStore(
+            read = { prefs.getString(it, null) },
+            write = { key, raw -> prefs.edit().putString(key, raw).apply() },
+            snapshot = { prefs.all },
+        )
     }
 
-    /** An offline item shows the newest position we know of (local beats the copy from download time). */
-    private fun applyPos(it: Item): Item {
-        val p = prefs.getString(it.id, null)?.let { s -> JSONObject(s) } ?: return it
-        val w = if (p.optBoolean("ended")) Watch(0, p.optLong("dur"), true) else Watch(p.optLong("pos"), p.optLong("dur"), false)
-        return it.copy(watch = w)
+    fun report(owner: Viewer, body: JSONObject, local: Boolean) {
+        val pending = if (local) positions.save(owner, body) else null
+        Api.progress(owner, body) { response ->
+            if (pending != null) positions.acknowledge(pending, response)
+        }
     }
 
-    /** Sends offline positions to the server once it's reachable again, with when they happened; the server drops any it has newer news of. */
-    suspend fun sync() {
-        val all = prefs.all
-        for ((id, v) in all) {
-            val p = runCatching { JSONObject(v as String) }.getOrNull() ?: continue
-            if (p.optBoolean("sent")) continue
-            val ok = runCatching {
-                Api.post("/api/v1/progress", JSONObject().put("id", id).put("pos", p.optLong("pos"))
-                    .put("dur", p.optLong("dur")).put("ended", p.optBoolean("ended")).put("at", p.optDouble("at", 0.0)))
-            }.isSuccess
-            // kept, because the offline copy still resumes from it
-            if (ok) prefs.edit().putString(id, p.put("sent", true).toString()).apply()
+    /** Only replay this viewer's records. Keep the original owner on rediscovery and retry. */
+    suspend fun sync(owner: Viewer = Api.viewer()) = withContext(Dispatchers.IO) {
+        for (upload in positions.pending(owner)) {
+            if (Api.viewer() != owner) break
+            try {
+                val state = Api.post("/api/v1/progress", JSONObject(upload.raw), owner)
+                positions.acknowledge(upload, state)
+            } catch (_: Api.ServerError) {
+                // Unknown title or deleted profile. Never redirect this record to Default.
+            } catch (_: java.io.IOException) {
+                break
+            }
         }
     }
 }

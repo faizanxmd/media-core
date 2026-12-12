@@ -99,7 +99,7 @@ jobs:
         run: rustup target add aarch64-linux-android
       - name: Compile (no signing, nothing published)
         working-directory: android
-        run: ./gradlew --no-daemon --parallel --build-cache --stacktrace -Pabis=arm64-v8a :core:compileDebugKotlin :app:compileDebugKotlin :phone:compileDebugKotlin
+        run: ./gradlew --no-daemon --parallel --build-cache --stacktrace -Pabis=arm64-v8a :core:testDebugUnitTest :core:compileDebugKotlin :app:compileDebugKotlin :phone:compileDebugKotlin
 
   lint:
     runs-on: ubuntu-24.04

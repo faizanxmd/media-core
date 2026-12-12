@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- Android: keep offline progress separate for each pairing and viewer, and protect newer positions from late sync replies.
 - Playback: ignore duplicate and out-of-order reports from updated TV, phone and Mac players while allowing rewinds and rewatches.
 - Profiles: save edits before applying them and reject history updates for deleted profiles, even after recreating the same name.
 - Downloads: retry a failed list refresh without submitting the same download again.

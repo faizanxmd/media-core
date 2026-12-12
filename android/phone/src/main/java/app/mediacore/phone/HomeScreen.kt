@@ -74,6 +74,10 @@ fun HomeScreen(nav: Nav) {
         offline = withContext(Dispatchers.IO) { Offline.items().filter { Offline.state(it.id)?.done == true } }
         try {
             nav.loadHome(cache)
+            // A stale offline upload may have returned newer progress from another device.
+            if (offline.isNotEmpty()) offline = withContext(Dispatchers.IO) {
+                Offline.items().filter { Offline.state(it.id)?.done == true }
+            }
             error = null
         } catch (e: Exception) {
             if (nav.home == null) error = e.message ?: Api.unreachable

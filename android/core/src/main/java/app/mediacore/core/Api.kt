@@ -584,7 +584,7 @@ object Api {
         withTimeoutOrNull(1500) { while (sending.get() > 0) kotlinx.coroutines.delay(25) }
     }
 
-    fun progress(owner: Viewer, body: JSONObject) {
+    internal fun progress(owner: Viewer, body: JSONObject, accepted: (JSONObject) -> Unit) {
         val address = base
         if (address.isEmpty()) return // no server yet: offline positions are kept and sent later (Offline.sync)
         // fire-and-forget on OkHttp's own threads; works even while the activity is finishing
@@ -594,7 +594,17 @@ object Api {
                 .post(body.toString().toRequestBody("application/json".toMediaType())).build()
         ).enqueue(object : okhttp3.Callback {
             override fun onFailure(call: okhttp3.Call, e: IOException) { sending.decrementAndGet() }
-            override fun onResponse(call: okhttp3.Call, response: okhttp3.Response) { response.close(); sending.decrementAndGet() }
+            override fun onResponse(call: okhttp3.Call, response: okhttp3.Response) {
+                try {
+                    response.use { r ->
+                        if (r.isSuccessful) {
+                            runCatching { JSONObject(r.body?.string().orEmpty()) }.getOrNull()?.let(accepted)
+                        }
+                    }
+                } finally {
+                    sending.decrementAndGet()
+                }
+            }
         })
     }
 }

@@ -666,8 +666,7 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
     }
 
     private fun send(id: String, pos: Long, dur: Long, ended: Boolean) {
-        Api.progress(reports.owner, reports.next(id, pos, dur, ended))
-        if (id in localIds) Offline.savePos(id, pos, dur, ended)
+        Offline.report(reports.owner, reports.next(id, pos, dur, ended), id in localIds)
     }
 
     // ---------- headset buttons ----------

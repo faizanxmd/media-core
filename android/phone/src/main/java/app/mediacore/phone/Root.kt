@@ -63,6 +63,15 @@ fun Root(nav: Nav, onUpdate: () -> Unit) {
                 .filter { it.first.isNotEmpty() }
             profilePrefs.edit().putString("profiles", arr.toString()).apply()
             nav.profiles = list
+            if (list.isNotEmpty() && list.none { it.first == Api.profileId }) {
+                nav.profilePicked = false
+                if (list.size == 1) Api.setProfile(list.first().first)
+                nav.home = null
+                nav.homeJson = null
+                nav.titles.clear()
+                java.io.File(ctx.cacheDir, "home.json").delete()
+                if (list.size == 1) nav.refresh++
+            }
             if (list.size <= 1) nav.profilePicked = true
             nav.profilesLoaded = true
         } else if (!nav.profilesLoaded) {
