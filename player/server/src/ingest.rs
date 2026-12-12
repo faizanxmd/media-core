@@ -8,9 +8,10 @@ use crate::catalog::{ext, write_atomic_private, Catalog, Kind, VIDEO_EXT};
 use crate::events::Events;
 use crate::json::{self, Value};
 use crate::names::{ep_parts, guess_release, norm_title, split_title_year};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -135,11 +136,20 @@ pub struct NewJob {
     pub episode: i32,
 }
 
+struct Queue {
+    jobs: Vec<Job>,
+    // Commands run without holding the queue lock. A poll must not race
+    // submission or placement against a command for the same job.
+    busy: HashSet<String>,
+}
+
 pub struct Ingest {
     root: PathBuf,
     jobs_path: Option<PathBuf>,
+    load_error: Option<String>,
+    retry_save: AtomicBool,
     aria: Option<Aria2>,
-    jobs: Mutex<Vec<Job>>,
+    queue: Mutex<Queue>,
     events: Arc<Events>,
 }
 
@@ -151,37 +161,71 @@ impl Ingest {
         events: Arc<Events>,
     ) -> Ingest {
         let jobs_path = state.map(|s| s.join("jobs.json"));
-        let mut loaded: Vec<Job> = jobs_path
-            .as_deref()
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .and_then(|s| json::parse(&s).ok())
-            .map(|v| {
-                v.get("jobs")
-                    .map(Value::arr)
-                    .unwrap_or_default()
-                    .iter()
-                    .filter_map(Job::from_json)
-                    .collect()
-            })
-            .unwrap_or_default();
-        // Recover any job interrupted mid-unpack/place across a server restart.
+        let (mut loaded, load_error) = match Self::read_jobs(jobs_path.as_deref()) {
+            Ok(jobs) => (jobs, None),
+            Err(e) => {
+                let msg = format!(
+                    "Cannot read jobs.json ({e}). Repair it and restart to resume downloads."
+                );
+                events.add("download", &msg);
+                (Vec::new(), Some(msg))
+            }
+        };
+        // A partial move cannot safely be replayed: another source might now
+        // look like the main movie. Keep both trees available for inspection.
         for j in &mut loaded {
             if matches!(j.state.as_str(), "placing" | "unpacking") {
-                if root.join(".incoming").join(&j.id).is_dir() && !j.gid.is_empty() {
-                    j.state = "downloading".into();
-                } else {
-                    j.state = "failed".into();
-                    j.error = "interrupted during placement".into();
-                }
+                j.state = "failed".into();
+                j.error =
+                    "Import interrupted. Check the library and incoming files before retrying."
+                        .into();
             }
         }
         Ingest {
             root,
             jobs_path,
+            load_error,
+            retry_save: AtomicBool::new(false),
             aria,
-            jobs: Mutex::new(loaded),
+            queue: Mutex::new(Queue {
+                jobs: loaded,
+                busy: HashSet::new(),
+            }),
             events,
         }
+    }
+
+    fn read_jobs(path: Option<&Path>) -> Result<Vec<Job>, String> {
+        let Some(path) = path else {
+            return Ok(vec![]);
+        };
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+            Err(e) => return Err(e.to_string()),
+        };
+        let root = json::parse(&text).map_err(|e| e.to_string())?;
+        let Some(Value::Arr(entries)) = root.get("jobs") else {
+            return Err("expected a jobs array".into());
+        };
+        let mut jobs = Vec::new();
+        let mut ids = HashSet::new();
+        for entry in entries {
+            let job = Job::from_json(entry).ok_or("invalid job")?;
+            if !ids.insert(job.id.clone())
+                || !(job.is_finished()
+                    || job.pollable()
+                    || matches!(job.state.as_str(), "placing" | "unpacking"))
+            {
+                return Err(format!("invalid or duplicate job {}", job.id));
+            }
+            jobs.push(job);
+        }
+        Ok(jobs)
+    }
+
+    pub fn load_error(&self) -> Option<&str> {
+        self.load_error.as_deref()
     }
 
     pub fn has_aria2(&self) -> bool {
@@ -192,17 +236,16 @@ impl Ingest {
         self.aria.as_ref().is_some_and(|a| a.version().is_ok())
     }
 
+    fn lock(&self) -> std::sync::MutexGuard<'_, Queue> {
+        self.queue.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
     pub fn list(&self) -> Vec<Job> {
-        self.jobs.lock().unwrap_or_else(|p| p.into_inner()).clone()
+        self.lock().jobs.clone()
     }
 
     pub fn active_count(&self) -> usize {
-        self.jobs
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .iter()
-            .filter(|j| j.is_active())
-            .count()
+        self.lock().jobs.iter().filter(|j| j.is_active()).count()
     }
 
     /// Queues a download via `aria2c` into `<library>/.incoming/<job_id>/`.
@@ -235,14 +278,28 @@ impl Ingest {
             title = "Download".into();
         }
 
+        if let Some(e) = self.load_error() {
+            return Err((503, e.into()));
+        }
+        let mut g = self.lock();
+        if let Some(job) = g
+            .jobs
+            .iter()
+            .find(|j| j.is_active() && j.url == req.url.trim())
+        {
+            return Ok(job.clone());
+        }
         let id = format!("j_{}", rand_hex(6));
         let incoming = self.incoming_dir(&id);
         std::fs::create_dir_all(&incoming).map_err(|e| (500, e.to_string()))?;
-
-        let gid = aria
-            .add_uri(req.url.trim(), &incoming, None)
-            .map_err(|e| (502, format!("aria2: {e}")))?;
-
+        // aria2 accepts a caller-chosen 16-digit hexadecimal GID. Record it
+        // before submission so a lost reply or restart needs only tellStatus.
+        let gid = loop {
+            let id = rand_hex(8);
+            if id != "0000000000000000" {
+                break id;
+            }
+        };
         let now = unix_now();
         let job = Job {
             id,
@@ -253,7 +310,7 @@ impl Ingest {
             season: req.season,
             episode: req.episode,
             gid,
-            state: "downloading".into(),
+            state: "queued".into(),
             total_bytes: 0,
             done_bytes: 0,
             speed_bps: 0,
@@ -262,10 +319,34 @@ impl Ingest {
             created: now,
             updated: now,
         };
-        let mut g = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
-        g.push(job.clone());
-        self.save_locked(&g);
-        Ok(job)
+        g.jobs.push(job.clone());
+        if let Err(e) = self.save_locked(&g.jobs) {
+            g.jobs.pop();
+            let _ = std::fs::remove_dir(&incoming);
+            return Err(e);
+        }
+        // Keep the persisted queued record until the first successful poll.
+        // An ambiguous RPC failure must never trigger a second addUri.
+        g.busy.insert(job.id.clone());
+        drop(g);
+        let result = aria.submit(&job.url, &incoming, None, Some(&job.gid));
+        self.lock().busy.remove(&job.id);
+        match result {
+            Ok(gid) if gid == job.gid => Ok(job),
+            reply => {
+                let reason = reply
+                    .err()
+                    .unwrap_or_else(|| "unexpected download ID".into());
+                self.events.add(
+                    "download",
+                    format!("Checking submission of {}: {reason}", job.title),
+                );
+                Err((
+                    502,
+                    format!("Checking download status after aria2 error: {reason}"),
+                ))
+            }
+        }
     }
 
     /// Runs an action (`pause`, `resume`, `cancel`) on a job.
@@ -273,31 +354,39 @@ impl Ingest {
         let Some(aria) = &self.aria else {
             return Err((503, "aria2c is not configured".into()));
         };
-        let mut g = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(job) = g.iter_mut().find(|j| j.id == id) else {
+        if !matches!(act, "pause" | "resume" | "cancel") {
+            return Err((400, "unknown action (use pause, resume or cancel)".into()));
+        }
+        let mut g = self.lock();
+        let Some(job) = g.jobs.iter().find(|j| j.id == id) else {
             return Err((404, "job not found".into()));
         };
         if !job.pollable() {
             return Err((409, "download is already being imported or finished".into()));
         }
-        match act {
-            "pause" => {
-                aria.pause(&job.gid).map_err(|e| (502, e))?;
-                job.state = "paused".into();
-            }
-            "resume" => {
-                aria.unpause(&job.gid).map_err(|e| (502, e))?;
-                job.state = "downloading".into();
-            }
-            "cancel" => {
-                aria.remove(&job.gid).map_err(|e| (502, e))?;
-                job.state = "cancelled".into();
-            }
-            _ => return Err((400, "unknown action (use pause, resume or cancel)".into())),
+        let gid = job.gid.clone();
+        if !g.busy.insert(id.to_string()) {
+            return Err((409, "download command in progress".into()));
         }
+        drop(g);
+        let result = match act {
+            "pause" => aria.pause(&gid).map(|_| "paused"),
+            "resume" => aria.unpause(&gid).map(|_| "downloading"),
+            "cancel" => aria.remove(&gid).map(|_| "cancelled"),
+            _ => unreachable!(),
+        };
+        let mut g = self.lock();
+        g.busy.remove(id);
+        let state = result.map_err(|e| (502, e))?;
+        let job = g
+            .jobs
+            .iter_mut()
+            .find(|j| j.id == id)
+            .expect("busy job cannot be cleared");
+        job.state = state.into();
         job.updated = unix_now();
         let out = job.clone();
-        self.save_locked(&g);
+        self.save_locked(&g.jobs)?;
         drop(g);
         if act == "cancel" {
             let _ = std::fs::remove_dir_all(self.incoming_dir(&out.id));
@@ -307,15 +396,23 @@ impl Ingest {
     }
 
     /// Removes finished (`done`, `failed`, `cancelled`) jobs from the list.
-    pub fn clear_finished(&self) -> usize {
-        let mut g = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
-        let before = g.len();
-        g.retain(|j| !j.is_finished());
-        let removed = before - g.len();
-        if removed > 0 {
-            self.save_locked(&g);
+    pub fn clear_finished(&self) -> Result<usize, (u16, String)> {
+        if let Some(e) = self.load_error() {
+            return Err((503, e.into()));
         }
-        removed
+        let mut g = self.lock();
+        let keep: Vec<_> = g
+            .jobs
+            .iter()
+            .filter(|j| !j.is_finished())
+            .cloned()
+            .collect();
+        let removed = g.jobs.len() - keep.len();
+        if removed > 0 {
+            self.save_locked(&keep)?;
+            g.jobs = keep;
+        }
+        Ok(removed)
     }
 
     /// Polls `aria2` for active jobs and places any completed downloads into the library.
@@ -325,23 +422,39 @@ impl Ingest {
             return false;
         };
         let snapshot: Vec<_> = {
-            let g = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
-            g.iter()
-                .filter(|j| j.pollable())
+            let g = self.lock();
+            // Terminal jobs have no more status polls to trigger another save.
+            if self.retry_save.load(Ordering::Relaxed) && self.save_locked(&g.jobs).is_err() {
+                return false;
+            }
+            g.jobs
+                .iter()
+                .filter(|j| j.pollable() && !g.busy.contains(&j.id))
                 .map(|j| (j.id.clone(), j.gid.clone(), j.state.clone()))
                 .collect()
         };
         let mut placed_any = false;
         for (id, gid, state) in snapshot {
-            let Ok(st) = aria.tell_status(&gid) else {
-                continue;
+            let st = match aria.tell_status(&gid) {
+                Ok(st) => st,
+                Err(e) if e == format!("GID {gid} is not found") => crate::aria2::AriaStatus {
+                    status: "error".into(),
+                    error_message:
+                        "Downloader no longer has this job. Incoming files were preserved.".into(),
+                    ..Default::default()
+                },
+                Err(_) => continue, // A temporary outage cannot prove that a job is gone.
             };
             let mut ready_to_place = None;
             {
-                let mut g = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
-                let Some(job) = g.iter_mut().find(|j| j.id == id) else {
+                let mut g = self.lock();
+                let Some(index) = g.jobs.iter().position(|j| j.id == id) else {
                     continue;
                 };
+                if g.busy.contains(&id) {
+                    continue;
+                }
+                let job = &mut g.jobs[index];
                 // A command or another poll may have won while tellStatus was in flight.
                 if job.gid != gid || job.state != state {
                     continue;
@@ -372,14 +485,18 @@ impl Ingest {
                     }
                     _ => {}
                 }
-                self.save_locked(&g);
+                if self.save_locked(&g.jobs).is_err() && ready_to_place.is_some() {
+                    // Retry on a future poll, before moving any files.
+                    g.jobs[index].state = state;
+                    continue;
+                }
             }
 
             if let Some(job) = ready_to_place {
                 let incoming = self.incoming_dir(&job.id);
                 let result = place_downloaded_as(&self.root, &incoming, &job);
-                let mut g = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
-                if let Some(j) = g.iter_mut().find(|j| j.id == job.id) {
+                let mut g = self.lock();
+                if let Some(j) = g.jobs.iter_mut().find(|j| j.id == job.id) {
                     j.updated = unix_now();
                     match result {
                         Ok((placed, as_job)) => {
@@ -388,8 +505,6 @@ impl Ingest {
                             j.kind = as_job.kind;
                             j.title = as_job.title;
                             j.year = as_job.year;
-                            let _ = std::fs::remove_dir_all(&incoming);
-                            let _ = aria.forget_result(&j.gid);
                             placed_any = true;
                         }
                         Err(e) => {
@@ -398,7 +513,12 @@ impl Ingest {
                             j.error = e;
                         }
                     }
-                    self.save_locked(&g);
+                    let done = j.state == "done";
+                    if self.save_locked(&g.jobs).is_ok() && done {
+                        drop(g);
+                        let _ = std::fs::remove_dir_all(&incoming);
+                        let _ = aria.forget_result(&job.gid);
+                    }
                 }
             }
         }
@@ -409,13 +529,23 @@ impl Ingest {
         self.root.join(".incoming").join(id)
     }
 
-    fn save_locked(&self, jobs: &[Job]) {
+    fn save_locked(&self, jobs: &[Job]) -> Result<(), (u16, String)> {
+        if let Some(e) = self.load_error() {
+            return Err((503, e.into()));
+        }
         let Some(path) = &self.jobs_path else {
-            return;
+            return Ok(());
         };
         let mut root = Value::obj();
         root.push("jobs", Value::Arr(jobs.iter().map(Job::to_json).collect()));
-        let _ = write_atomic_private(path, root.to_json().as_bytes());
+        let result = write_atomic_private(path, root.to_json().as_bytes());
+        self.retry_save.store(result.is_err(), Ordering::Relaxed);
+        result.map_err(|e| {
+            let msg = format!("Cannot save jobs.json: {e}");
+            eprintln!("core-engine: {msg}");
+            self.events.add("download", &msg);
+            (500, msg)
+        })
     }
 }
 

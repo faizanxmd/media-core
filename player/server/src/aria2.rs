@@ -70,7 +70,20 @@ impl Aria2 {
     }
 
     pub fn add_uri(&self, uri: &str, dir: &Path, out: Option<&str>) -> Result<String, String> {
+        self.submit(uri, dir, out, None)
+    }
+
+    pub(crate) fn submit(
+        &self,
+        uri: &str,
+        dir: &Path,
+        out: Option<&str>,
+        gid: Option<&str>,
+    ) -> Result<String, String> {
         let mut opts = Value::obj();
+        if let Some(gid) = gid {
+            opts.push("gid", gid);
+        }
         opts.push("dir", dir.to_string_lossy().as_ref());
         if let Some(name) = out.filter(|s| !s.is_empty()) {
             opts.push("out", name);

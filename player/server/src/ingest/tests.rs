@@ -1,4 +1,3 @@
-
 use super::*;
 
 struct Tmp(PathBuf);
@@ -112,7 +111,7 @@ fn seed(ingest: &Ingest, state: &str) {
     let mut job = auto_job("https://example.com/forest.mkv");
     job.gid = "123456789abcdef0".into();
     job.state = state.into();
-    ingest.jobs.lock().unwrap().push(job);
+    ingest.lock().jobs.push(job);
 }
 
 #[test]
@@ -153,7 +152,7 @@ fn cancellation_requires_downloader_success_and_cannot_interrupt_placement() {
     });
     assert_eq!(ingest.list()[0].state, "downloading");
     for state in ["placing", "unpacking", "done", "failed", "cancelled"] {
-        ingest.jobs.lock().unwrap()[0].state = state.into();
+        ingest.lock().jobs[0].state = state.into();
         for act in ["cancel", "pause", "resume"] {
             assert_eq!(ingest.action("j_test", act).unwrap_err().0, 409);
         }
@@ -312,4 +311,194 @@ fn rejects_traversal_absolute_and_symlink_entries() {
 
     let symlink = "----------\nPath = link.mkv\nAttributes = L\n";
     assert!(validate_7z_slt_listing(symlink).is_err());
+}
+
+fn request() -> NewJob {
+    NewJob {
+        url: "https://example.com/forest.mkv".into(),
+        kind: "movie".into(),
+        title: "Forest".into(),
+        year: 0,
+        season: 0,
+        episode: 0,
+    }
+}
+
+#[test]
+fn malformed_history_cannot_be_replaced_by_an_empty_queue() {
+    for text in [
+        "{",
+        "{}",
+        r#"{"jobs":null}"#,
+        r#"{"jobs":[{"id":"x","state":"done"},{}]}"#,
+    ] {
+        let t = Tmp::new("damaged");
+        let path = t.0.join("jobs.json");
+        std::fs::write(&path, text).unwrap();
+        let rpc = Rpc::new();
+        let ingest = rpc.ingest(&t);
+        assert!(ingest.load_error().is_some());
+        assert_eq!(ingest.add_job(request()).unwrap_err().0, 503);
+        assert_eq!(ingest.clear_finished().unwrap_err().0, 503);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), text);
+    }
+}
+
+#[test]
+fn failed_save_prevents_submission_clearing_and_placement() {
+    let t = Tmp::new("no-save");
+    let rpc = Rpc::new();
+    let ingest = rpc.ingest(&t);
+    let path = t.0.join("jobs.json");
+    std::fs::create_dir(&path).unwrap();
+    assert_eq!(ingest.add_job(request()).unwrap_err().0, 500);
+    assert!(ingest.list().is_empty());
+    seed(&ingest, "done");
+    assert_eq!(ingest.clear_finished().unwrap_err().0, 500);
+    assert_eq!(ingest.list().len(), 1);
+    std::fs::remove_dir(&path).unwrap();
+    ingest.lock().jobs[0].state = "downloading".into();
+    t.put(".incoming/j_test/forest.mkv", 32);
+    std::thread::scope(|scope| {
+        let poll = scope.spawn(|| ingest.poll_once());
+        let (sock, _) = rpc.recv("tellStatus");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(path).unwrap();
+        Rpc::reply(sock, r#"{"result":{"status":"complete"}}"#);
+        assert!(!poll.join().unwrap());
+    });
+    assert!(t.0.join(".incoming/j_test/forest.mkv").exists());
+    assert_eq!(ingest.list()[0].state, "downloading");
+}
+
+#[test]
+fn lost_submission_reply_is_reconciled_without_a_second_download() {
+    let t = Tmp::new("lost");
+    let rpc = Rpc::new();
+    let ingest = rpc.ingest(&t);
+    let saved = std::thread::scope(|scope| {
+        let add = scope.spawn(|| ingest.add_job(request()));
+        let (sock, req) = rpc.recv("addUri");
+        let saved = rpc.ingest(&t).list().remove(0);
+        assert_eq!(ingest.list()[0].id, saved.id);
+        assert!(!ingest.poll_once());
+        assert_eq!(ingest.action(&saved.id, "cancel").unwrap_err().0, 409);
+        assert_eq!(saved.gid.len(), 16);
+        assert_eq!(req.get("params").unwrap().arr()[1].s("gid"), saved.gid);
+        drop(sock);
+        assert_eq!(add.join().unwrap().unwrap_err().0, 502);
+        saved
+    });
+    let restarted = rpc.ingest(&t);
+    assert_eq!(restarted.add_job(request()).unwrap().id, saved.id);
+    std::thread::scope(|scope| {
+        let poll = scope.spawn(|| restarted.poll_once());
+        let (sock, req) = rpc.recv("tellStatus");
+        assert_eq!(
+            req.get("params").unwrap().arr()[0].str(),
+            Some(saved.gid.as_str())
+        );
+        Rpc::reply(sock, r#"{"result":{"status":"active"}}"#);
+        assert!(!poll.join().unwrap());
+    });
+    assert_eq!(rpc.ingest(&t).list()[0].state, "downloading");
+}
+
+#[test]
+fn restart_does_not_repeat_an_interrupted_move() {
+    let t = Tmp::new("restart");
+    let rpc = Rpc::new();
+    let ingest = rpc.ingest(&t);
+    seed(&ingest, "placing");
+    ingest.save_locked(&ingest.list()).unwrap();
+    t.put(".incoming/j_test/other.mkv", 12);
+    let restarted = rpc.ingest(&t);
+    assert_eq!(restarted.list()[0].state, "failed");
+    assert!(!restarted.poll_once());
+    assert!(t.0.join(".incoming/j_test/other.mkv").exists());
+}
+
+#[test]
+fn accepted_job_survives_a_failed_status_save_and_restart() {
+    let t = Tmp::new("accepted");
+    let rpc = Rpc::new();
+    let ingest = rpc.ingest(&t);
+    let path = t.0.join("jobs.json");
+    std::thread::scope(|scope| {
+        let add = scope.spawn(|| ingest.add_job(request()));
+        let (sock, req) = rpc.recv("addUri");
+        let gid = req.get("params").unwrap().arr()[1].s("gid");
+        Rpc::reply(sock, &format!(r#"{{"result":"{gid}"}}"#));
+        assert_eq!(add.join().unwrap().unwrap().gid, gid);
+        let poll = scope.spawn(|| ingest.poll_once());
+        let (sock, _) = rpc.recv("tellStatus");
+        std::fs::rename(&path, t.0.join("saved")).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        Rpc::reply(
+            sock,
+            r#"{"result":{"status":"error","errorMessage":"interrupted"}}"#,
+        );
+        assert!(!poll.join().unwrap());
+    });
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::rename(t.0.join("saved"), &path).unwrap();
+    assert_eq!(rpc.ingest(&t).list()[0].state, "queued");
+    assert!(!ingest.poll_once());
+    assert_eq!(rpc.ingest(&t).list()[0].state, "failed");
+}
+
+#[test]
+fn only_a_confirmed_missing_gid_fails_a_queued_job() {
+    let t = Tmp::new("missing");
+    let rpc = Rpc::new();
+    let ingest = rpc.ingest(&t);
+    seed(&ingest, "queued");
+    for (msg, expected) in [
+        ("temporarily unavailable", "queued"),
+        ("GID 123456789abcdef0 is not found", "failed"),
+    ] {
+        std::thread::scope(|scope| {
+            let poll = scope.spawn(|| ingest.poll_once());
+            Rpc::reply(
+                rpc.recv("tellStatus").0,
+                &format!(r#"{{"error":{{"message":"{msg}"}}}}"#),
+            );
+            assert!(!poll.join().unwrap());
+        });
+        assert_eq!(ingest.list()[0].state, expected);
+    }
+}
+
+#[test]
+fn cleanup_follows_a_durable_success_only() {
+    for conflict in [true, false] {
+        let t = Tmp::new("cleanup");
+        let rpc = Rpc::new();
+        let ingest = rpc.ingest(&t);
+        seed(&ingest, "downloading");
+        t.put(".incoming/j_test/Forest.S01E01.A.mkv", 32);
+        if conflict {
+            t.put(".incoming/j_test/Forest.S01E01.B.mkv", 32);
+        }
+        std::thread::scope(|scope| {
+            let poll = scope.spawn(|| ingest.poll_once());
+            Rpc::reply(
+                rpc.recv("tellStatus").0,
+                r#"{"result":{"status":"complete"}}"#,
+            );
+            if !conflict {
+                let (sock, _) = rpc.recv("removeDownloadResult");
+                assert_eq!(rpc.ingest(&t).list()[0].state, "done");
+                Rpc::reply(sock, r#"{"result":"OK"}"#);
+            }
+            assert_eq!(poll.join().unwrap(), !conflict);
+        });
+        if conflict {
+            assert_eq!(rpc.ingest(&t).list()[0].state, "failed");
+            assert_eq!(walk_files(&t.0.join(".incoming/j_test")).len(), 2);
+        } else {
+            assert!(!t.0.join(".incoming/j_test").exists());
+            assert!(t.0.join(&ingest.list()[0].placed[0]).is_file());
+        }
+    }
 }

@@ -361,6 +361,9 @@ pub fn handle(core: &Handle, local: SocketAddr, req: &Request) -> Response {
             }
             match method {
                 "GET" => {
+                    if let Some(e) = app.ingest.load_error() {
+                        return err(503, e);
+                    }
                     let jobs: Vec<Value> = app.ingest.list().iter().map(|j| j.to_json()).collect();
                     json(200, &map(vec![("jobs", Value::Arr(jobs))]))
                 }
@@ -383,7 +386,10 @@ pub fn handle(core: &Handle, local: SocketAddr, req: &Request) -> Response {
             if !who.as_ref().is_some_and(Who::is_admin) {
                 return err(403, "admin");
             }
-            let cleared = app.ingest.clear_finished();
+            let cleared = match app.ingest.clear_finished() {
+                Ok(n) => n,
+                Err((s, m)) => return err(s, &m),
+            };
             json(
                 200,
                 &map(vec![
