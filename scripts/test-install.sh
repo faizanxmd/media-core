@@ -37,6 +37,7 @@ case "$*" in
       delayed) [ "$(grep -c probe "$TMPDIR/actions")" -ge 3 ] || exit 7 ;;
       timeout) exit 7 ;;
       invalid) echo '{"version":"2.0.0"}'; exit ;;
+      reordered) printf '{"version":"2.0.0","core_port":8791,"api":1}\n'; exit ;;
       update|wrong) version=1.0.0 ;;
       *) version=2.0.0 ;;
     esac
@@ -82,6 +83,7 @@ run_case() {
 }
 
 run_case fresh 0 'Running core-engine 2.0.0'
+run_case reordered 0 'Running core-engine 2.0.0'
 run_case delayed 0 'Running core-engine 2.0.0'
 run_case update 0 'Running core-engine 1.0.0'
 grep -Fq 'systemctl --user restart media-core.service' "$sandbox/output"

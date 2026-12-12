@@ -126,7 +126,7 @@ fun TitleScreen(nav: Nav, id: String) {
     val allWatched = if (show) main.unseen == 0 else main.watched
     val setWatched = { w: Boolean ->
         scope.launch {
-            runCatching { Api.post("/api/v1/watched", JSONObject().put("id", main.id).put("watched", w)) }
+            runCatching { Api.post("/api/v1/watched", JSONObject().put("id", main.id).put("watched", w), Api.viewer()) }
             load()
         }
         Unit

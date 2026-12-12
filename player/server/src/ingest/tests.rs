@@ -529,3 +529,31 @@ fn existing_destination_leaves_the_entire_pack_incoming() {
     assert_eq!(walk_files(&t.0.join("inc")).len(), 2);
     assert_eq!(walk_files(&t.0.join("lib")).len(), 1);
 }
+
+#[test]
+fn movie_with_trailer_and_extras_imports_main_feature() {
+    let t = Tmp::new("movie_extras");
+    let (root, inc) = (t.0.join("lib"), t.0.join("inc"));
+    t.put("inc/Dune.2024.2160p.mkv", 4000);
+    t.put("inc/Trailer.mkv", 400);
+    t.put("inc/Extras/Making.Of.mkv", 2000);
+    let mut job = auto_job("https://example.com/x");
+    job.kind = "movie".into();
+    job.title = "Dune".into();
+    job.year = 2024;
+    let (placed, _) = place_downloaded_as(&root, &inc, &job).unwrap();
+    assert_eq!(placed, vec!["Movies/Dune (2024)/Dune (2024).mkv"]);
+    assert!(root.join("Movies/Dune (2024)/Dune (2024).mkv").is_file());
+}
+
+#[test]
+fn multi_part_movie_in_extraction_folder_still_needs_review() {
+    let t = Tmp::new("movie_extraction");
+    let (root, inc) = (t.0.join("lib"), t.0.join("inc"));
+    t.put("inc/Extraction.2020.1080p/CD1.mkv", 1000);
+    t.put("inc/Extraction.2020.1080p/CD2.mkv", 950);
+    let mut job = auto_job("https://example.com/x");
+    job.kind = "movie".into();
+    assert!(place_downloaded_as(&root, &inc, &job).is_err());
+    assert_eq!(walk_files(&inc).len(), 2);
+}

@@ -46,21 +46,24 @@ object Api {
         .addInterceptor { chain ->
             val req = chain.request()
             val owner = req.tag(Viewer::class.java)
-            val tok = token
             val o = origin(req.url)
-            if (owner != null && (owner.server != viewer().server || !isServer(o))) {
-                throw IOException("Playback server changed")
-            }
-            if (!isServer(o)) chain.proceed(req)
-            else {
+            if (!isServer(o)) {
+                if (owner != null) throw IOException("Playback server changed")
+                chain.proceed(req)
+            } else {
+                val tok = token
+                if (owner != null && owner.server != viewer().server) {
+                    throw IOException("Playback server changed")
+                }
                 val b = req.newBuilder()
                 var changed = false
                 if (tok.isNotEmpty() && proven(o, tok) == Proof.OK) {
+                    // proven() may block on a network probe; re-check that pairing didn't change mid-flight.
+                    if (owner != null && (tok != token || owner.server != viewer().server)) {
+                        throw IOException("Playback server changed")
+                    }
                     b.header("Authorization", "Bearer $tok")
                     changed = true
-                }
-                if (owner != null && (tok != token || owner.server != viewer().server)) {
-                    throw IOException("Playback server changed")
                 }
                 val p = owner?.profile ?: profileId
                 if (p.isNotEmpty() && p != "default") {
@@ -461,7 +464,7 @@ object Api {
 
     suspend fun post(
         path: String, body: JSONObject,
-        owner: Viewer? = if (path == "/api/v1/watched") viewer() else null,
+        owner: Viewer? = null,
     ): JSONObject = call { b ->
         Request.Builder().url(b + path).tag(Viewer::class.java, owner)
             .post(body.toString().toRequestBody("application/json".toMediaType())).build()

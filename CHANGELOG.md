@@ -14,7 +14,7 @@
 - Downloads: show imports as active until the library is ready and retry missed library refreshes.
 - Downloads: save jobs before submission, recover interrupted requests by ID and preserve unreadable history and partially imported files.
 - Downloads: failed cancellations keep the files, and late status updates can no longer revive a cancelled job.
-- Downloads: keep conflicting imports and multi-video movie downloads for manual review instead of silently dropping files.
+- Downloads: keep conflicting imports and multi-part movie downloads for manual review instead of silently dropping files, while still importing movies that include trailers or extras.
 - Downloads: a pasted link is checked first. The site shows the file name, size, whether it resumes, the time it takes, and the picture, sound, subtitles and length, so you can fix the name before pressing Download.
 - Engine: `--tailnet-admin` lets Tailscale devices use the management site and API; video stays on the home network.
 - Engine: evict deleted or replaced files from the warm media cache on delete, rescan, and `/api/system`. On Unix, this includes replacements with unchanged size and timestamp. Active streams can finish using their original files.

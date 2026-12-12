@@ -67,9 +67,10 @@ pub fn now() -> f64 {
         .map_or(0.0, |d| d.as_millis() as f64 / 1000.0)
 }
 
-// Keep recent client sequences in the same file as the position. A retried
-// finish must still be a duplicate after a restart or a rewatch on another device.
-const RECENT_SESSIONS: usize = 8;
+// Keep the two most recent client sequences in the same file as the position:
+// enough for a retried finish after a restart or a rewatch on another device,
+// without bloating watch.json on every flush.
+const RECENT_SESSIONS: usize = 2;
 struct Inner {
     sequences: BTreeMap<String, Vec<(String, i64)>>,
     m: BTreeMap<String, WState>,

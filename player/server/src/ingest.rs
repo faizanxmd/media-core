@@ -656,14 +656,20 @@ pub fn place_downloaded_as(
     }
 
     if job.kind == "movie" {
-        if videos.len() > 1 {
+        let main_vid = &videos[0].0;
+        let main_sz = videos[0].1;
+        let main_dir = main_vid.parent().unwrap_or(&base);
+        let competing = videos[1..]
+            .iter()
+            .filter(|(p, sz)| !is_movie_extra(p, main_dir, *sz, main_sz))
+            .count();
+        if competing > 0 {
             return Err(format!(
                 "{} movie videos found. Files kept for manual import in {}",
-                videos.len(),
+                competing + 1,
                 incoming.display()
             ));
         }
-        let main_vid = &videos[0].0;
         let vext = ext(&main_vid.to_string_lossy());
         let folder_name = if job.year > 0 {
             format!("{title} ({})", job.year)
@@ -1103,6 +1109,37 @@ fn validate_7z_slt_listing(listing: &str) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn is_movie_extra(path: &Path, main_dir: &Path, sz: u64, main_sz: u64) -> bool {
+    // Trailers, featurettes, and small bonus clips should not block a movie import,
+    // while multi-part films (comparable sizes) still pause for manual review.
+    if sz.saturating_mul(4) < main_sz {
+        return true;
+    }
+    // Check only path segments below the main video's folder (never the shared release folder),
+    // and match whole tokens so titles like "Extraction" or "The Interview" never false-match.
+    let rel = path
+        .strip_prefix(main_dir)
+        .unwrap_or_else(|_| path.file_name().map(Path::new).unwrap_or(path));
+    rel.components().any(|c| {
+        let s = c.as_os_str().to_string_lossy().to_ascii_lowercase();
+        s.split(|ch: char| !ch.is_ascii_alphanumeric()).any(|tok| {
+            matches!(
+                tok,
+                "extra"
+                    | "extras"
+                    | "featurette"
+                    | "featurettes"
+                    | "trailer"
+                    | "trailers"
+                    | "bonus"
+                    | "deleted"
+                    | "interview"
+                    | "interviews"
+            )
+        })
+    })
 }
 
 fn unix_now() -> i64 {

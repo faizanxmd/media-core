@@ -101,9 +101,13 @@ EOF
     if hello=$(curl --noproxy '*' -fsS --max-time 2 http://127.0.0.1:8790/api/v1/hello 2>/dev/null) &&
        systemctl --user is-active --quiet "$unit"; then
       case "$hello" in
-        *'"api":1,'*'"core_port":'*)
-          running=$(printf '%s\n' "$hello" | sed -n 's/.*"version":"\([a-zA-Z0-9.+_-]*\)".*/\1/p')
-          [ -z "$running" ] || break
+        *'"api":1,'*|*'"api":1}'*)
+          case "$hello" in
+            *'"core_port":'*)
+              running=$(printf '%s\n' "$hello" | sed -n 's/.*"version":"\([a-zA-Z0-9.+_-]*\)".*/\1/p')
+              [ -z "$running" ] || break
+              ;;
+          esac
           ;;
       esac
     fi
