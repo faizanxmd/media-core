@@ -296,7 +296,7 @@ Type = zip
 ----------
 Path = Show.S01/Show.S01E01.mkv
 Folder = -
-Attributes = 
+Attributes =\x20
 ";
     assert!(validate_7z_slt_listing(listing).is_ok());
 }
@@ -509,4 +509,23 @@ fn cleanup_follows_a_durable_success_only() {
             assert!(t.0.join(&ingest.list()[0].placed[0]).is_file());
         }
     }
+}
+
+#[test]
+fn existing_destination_leaves_the_entire_pack_incoming() {
+    let t = Tmp::new("existing");
+    let dest = "lib/TV Shows/Forest/Season 01/Forest - S01E02.mkv";
+    t.put(dest, 99);
+    t.put("inc/Forest.S01E01.mkv", 40);
+    t.put("inc/Forest.S01E02.mkv", 32);
+    let err = place_downloaded(
+        &t.0.join("lib"),
+        &t.0.join("inc"),
+        &auto_job("https://example.com/x"),
+    )
+    .unwrap_err();
+    assert!(err.contains("destination already exists"), "{err}");
+    assert_eq!(std::fs::metadata(t.0.join(dest)).unwrap().len(), 99);
+    assert_eq!(walk_files(&t.0.join("inc")).len(), 2);
+    assert_eq!(walk_files(&t.0.join("lib")).len(), 1);
 }
