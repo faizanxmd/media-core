@@ -13,46 +13,47 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.layout.layout
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import app.mediacore.core.Info
 import app.mediacore.core.Item
 import app.mediacore.core.hm
 import coil3.compose.AsyncImage
 
-/** The picture melts into the page: clear at the top, the ground colour at the bottom, in soft steps. */
-val HeroMelt = Brush.verticalGradient(
-    0f to Base.copy(alpha = 0.5f), 0.18f to Base.copy(alpha = 0f), 0.34f to Base.copy(alpha = 0f),
-    0.48f to Base.copy(alpha = 0.22f), 0.62f to Base.copy(alpha = 0.6f), 0.76f to Base.copy(alpha = 0.86f),
-    0.9f to Base.copy(alpha = 0.97f), 1f to Base,
-)
-
-/** A full-span grid item that ignores the grid's side padding, so it runs edge to edge. */
-fun Modifier.bleed(side: Dp): Modifier = layout { m, c ->
-    val extra = (side * 2).roundToPx()
-    val w = c.maxWidth + extra
-    val p = m.measure(c.copy(minWidth = w, maxWidth = w))
-    layout(c.maxWidth, p.height) { p.place(-extra / 2, 0) }
-}
-
-/** Preserve the title's casing and punctuation, including subtitles after a colon. */
+/** Reserve the same space during decoding. An absent or failed logo leaves a readable title. */
 @Composable
-fun BigTitle(name: String, modifier: Modifier = Modifier, center: Boolean = false) {
-    Text(
-        name, style = Type.FeaturedTitle,
-        textAlign = if (center) TextAlign.Center else TextAlign.Start,
-        maxLines = 3, overflow = TextOverflow.Ellipsis, modifier = modifier.fillMaxWidth(),
-    )
+fun TitleArtwork(logo: String?, name: String, compact: Boolean) {
+    var ready by remember(logo) { mutableStateOf(false) }
+    var expanded by remember(name) { mutableStateOf(false) }
+    val height = if (compact) 40.dp else 84.dp
+    val alignment = if (compact) Alignment.CenterStart else Alignment.BottomStart
+    Box(Modifier.fillMaxWidth().heightIn(min = height), contentAlignment = alignment) {
+        if (logo != null) {
+            AsyncImage(
+                model = logo, contentDescription = if (ready) name else null,
+                modifier = Modifier.fillMaxWidth(if (compact) 1f else .8f).height(height),
+                contentScale = ContentScale.Fit, alignment = alignment,
+                onSuccess = { ready = true }, onError = { ready = false },
+            )
+        }
+        if (!ready) {
+            Text(name, style = if (compact) Type.ResumeTitle else Type.CompactTitle,
+                maxLines = when { compact -> 2; expanded -> Int.MAX_VALUE; else -> 3 },
+                overflow = TextOverflow.Ellipsis,
+                modifier = if (compact) Modifier else Modifier.tap { expanded = !expanded })
+        }
+    }
 }
 
 /** A hairline of progress on a picture's bottom edge: faint track, accent fill. */

@@ -1,7 +1,6 @@
 package app.mediacore.phone
 
 import android.widget.Toast
-import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -100,75 +99,78 @@ fun DownloadsScreen(nav: Nav) {
         (nav.home?.movies.orEmpty() + nav.home?.shows.orEmpty()).associateBy({ it.displayTitle.lowercase() }, { it.poster })
     }
 
-    LazyColumn(Modifier.fillMaxSize().safeDrawingPadding(), state = nav.downloadsList, contentPadding = PaddingValues(bottom = 28.dp)) {
-        item("title") {
-            PhoneHeader("Downloads", nav::back) {
-                if (admin) IconTap(AppIcons.Plus, "Add a download", Modifier.size(48.dp)) {
-                    nav.downloadsTab = 0
-                    nav.adding = ""
+    val bar = rememberPhonePrefs().bottomNavigation
+    PhonePage(nav, bar) {
+        LazyColumn(Modifier.fillMaxSize(), state = nav.downloadsList, contentPadding = PaddingValues(bottom = 28.dp)) {
+            item("title") {
+                PhoneHeader("Downloads", if (bar) null else nav::back) {
+                    if (admin) IconTap(AppIcons.Plus, "Add a download", Modifier.size(48.dp)) {
+                        nav.downloadsTab = 0
+                        nav.adding = ""
+                    }
                 }
             }
-        }
-        if (admin) item("seg") {
-            Row(Modifier.padding(start = 20.dp, bottom = 16.dp)) {
-                TextTab("This phone", tab == 1) { nav.downloadsTab = 1 }
-                TextTab("Server", tab == 0) { nav.downloadsTab = 0 }
+            if (admin) item("seg") {
+                Row(Modifier.padding(start = 20.dp, bottom = 16.dp)) {
+                    TextTab("This phone", tab == 1) { nav.downloadsTab = 1 }
+                    TextTab("Server", tab == 0) { nav.downloadsTab = 0 }
+                }
             }
-        }
-        if (tab == 0) {
-            val jobs = nav.jobs
-            when {
-                jobs == null && jobsError == null -> item("wait") { Box(Modifier.fillMaxWidth().padding(top = 48.dp), contentAlignment = Alignment.Center) { LoadingRing() } }
-                jobs == null -> item("err") { EmptyNote(Api.unreachable, jobsError) }
-                jobs.isNullOrEmpty() -> item("none") { EmptyNote("Nothing downloading", "Tap + to add a link or a magnet") }
-                else -> {
-                    val sorted = jobs.orEmpty().sortedWith(compareBy<JSONObject> { if (jobActive(it)) 0 else 1 }.thenByDescending { it.optLong("created") })
-                    item("jobs") {
-                        Group(sorted, inset = 16.dp) { j ->
-                            JobRow(j, posters[j.optString("title").lowercase()], onPause = { act(j.optString("id"), "pause") }, onResume = { act(j.optString("id"), "resume") }) { cancelling = j }
+            if (tab == 0) {
+                val jobs = nav.jobs
+                when {
+                    jobs == null && jobsError == null -> item("wait") { Box(Modifier.fillMaxWidth().padding(top = 48.dp), contentAlignment = Alignment.Center) { LoadingRing() } }
+                    jobs == null -> item("err") { EmptyNote(Api.unreachable, jobsError) }
+                    jobs.isNullOrEmpty() -> item("none") { EmptyNote("Nothing downloading", "Tap + to add a link or a magnet") }
+                    else -> {
+                        val sorted = jobs.orEmpty().sortedWith(compareBy<JSONObject> { if (jobActive(it)) 0 else 1 }.thenByDescending { it.optLong("created") })
+                        item("jobs") {
+                            Group(sorted, inset = 16.dp) { j ->
+                                JobRow(j, posters[j.optString("title").lowercase()], onPause = { act(j.optString("id"), "pause") }, onResume = { act(j.optString("id"), "resume") }) { cancelling = j }
+                            }
                         }
-                    }
-                    if (sorted.any { !jobActive(it) }) item("clear") {
-                        Box(Modifier.fillMaxWidth().padding(top = 12.dp), contentAlignment = Alignment.Center) {
-                            RowAction("Clear finished") {
-                                scope.launch {
-                                    runCatching { Api.post("/api/clear", JSONObject()) }
-                                    poke++
+                        if (sorted.any { !jobActive(it) }) item("clear") {
+                            Box(Modifier.fillMaxWidth().padding(top = 12.dp), contentAlignment = Alignment.Center) {
+                                RowAction("Clear finished") {
+                                    scope.launch {
+                                        runCatching { Api.post("/api/clear", JSONObject()) }
+                                        poke++
+                                    }
                                 }
                             }
                         }
                     }
                 }
-            }
-        } else {
-            val l = local
-            when {
-                l == null -> item("wait") { Box(Modifier.fillMaxWidth().padding(top = 48.dp), contentAlignment = Alignment.Center) { LoadingRing() } }
-                l.isNullOrEmpty() -> item("none") { EmptyNote("Nothing on this phone yet", "Download a film or an episode from its page to watch it without a connection.") }
-                else -> {
-                    item("local") {
-                        Group(l.orEmpty(), inset = 16.dp) { (item, s) ->
-                            LocalRow(item, s, onPlay = { scope.launch { PlayerActivity.play(ctx, listOf(item), 0) } },
-                                onRetry = {
-                                    if (item.id !in retrying) scope.launch {
-                                        retrying += item.id
-                                        try {
-                                            Offline.download(item)
-                                        } catch (e: java.io.IOException) {
-                                            Toast.makeText(ctx, "Couldn’t restart download.", Toast.LENGTH_SHORT).show()
-                                        } finally {
-                                            retrying -= item.id
-                                            localBump++
+            } else {
+                val l = local
+                when {
+                    l == null -> item("wait") { Box(Modifier.fillMaxWidth().padding(top = 48.dp), contentAlignment = Alignment.Center) { LoadingRing() } }
+                    l.isNullOrEmpty() -> item("none") { EmptyNote("Nothing on this phone yet", "Download a film or an episode from its page to watch it without a connection.") }
+                    else -> {
+                        item("local") {
+                            Group(l.orEmpty(), inset = 16.dp) { (item, s) ->
+                                LocalRow(item, s, onPlay = { scope.launch { PlayerActivity.play(ctx, listOf(item), 0) } },
+                                    onRetry = {
+                                        if (item.id !in retrying) scope.launch {
+                                            retrying += item.id
+                                            try {
+                                                Offline.download(item)
+                                            } catch (e: java.io.IOException) {
+                                                Toast.makeText(ctx, "Couldn’t restart download.", Toast.LENGTH_SHORT).show()
+                                            } finally {
+                                                retrying -= item.id
+                                                localBump++
+                                            }
                                         }
-                                    }
-                                },
-                                onRemove = { removing = item to s },
-                            )
+                                    },
+                                    onRemove = { removing = item to s },
+                                )
+                            }
                         }
-                    }
-                    val used = l.orEmpty().filter { it.second?.done == true }.sumOf { it.first.size }
-                    if (used > 0) item("used") {
-                        Text("${bytesText(used)} on this phone", style = Type.Sub.figures(), modifier = Modifier.fillMaxWidth().padding(start = 22.dp, top = 12.dp))
+                        val used = l.orEmpty().filter { it.second?.done == true }.sumOf { it.first.size }
+                        if (used > 0) item("used") {
+                            Text("${bytesText(used)} on this phone", style = Type.Sub.figures(), modifier = Modifier.fillMaxWidth().padding(start = 22.dp, top = 12.dp))
+                        }
                     }
                 }
             }

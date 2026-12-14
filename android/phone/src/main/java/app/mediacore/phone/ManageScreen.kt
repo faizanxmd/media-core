@@ -123,62 +123,68 @@ fun ManageScreen(nav: Nav, onUpdate: () -> Unit) {
     BackHandler(section.isNotEmpty()) { back() }
 
     if (section.isEmpty()) {
-        LazyColumn(Modifier.fillMaxSize().safeDrawingPadding(), state = nav.manageList, contentPadding = PaddingValues(bottom = 28.dp)) {
-            item { PhoneHeader("Settings", ::back) }
-            item {
-                Box(Modifier.padding(horizontal = 22.dp)) {
-                    val name = nav.profiles.find { it.first == activeProfile }?.second ?: "Profile"
-                    ProfileLine(activeProfile, name, { section = "Profiles" }) {
-                        RowQuiet("Profiles")
-                        Chevron()
-                    }
-                }
-            }
-            item {
-                GroupLabel("Appearance")
-                Group(listOf("Accent", "Density", "Customise Home")) { label ->
-                    when (label) {
-                        "Accent" -> GroupRow(label, onClick = { choosingAccent = true }) {
-                            Box(Modifier.size(14.dp).clip(androidx.compose.foundation.shape.CircleShape).background(Brand.accent.ink))
-                            RowQuiet(Brand.accent.label)
+        PhonePage(nav, prefs.bottomNavigation) {
+            LazyColumn(Modifier.fillMaxSize(), state = nav.manageList, contentPadding = PaddingValues(bottom = 28.dp)) {
+                item { PhoneHeader("Settings", if (prefs.bottomNavigation) null else ::back) }
+                item {
+                    Box(Modifier.padding(horizontal = 22.dp)) {
+                        val name = nav.profiles.find { it.first == activeProfile }?.second ?: "Profile"
+                        ProfileLine(activeProfile, name, { section = "Profiles" }) {
+                            RowQuiet("Profiles")
                             Chevron()
                         }
-                        "Density" -> {
-                            val options = listOf("Roomy", "Balanced", "Compact")
-                            Box {
-                                GroupRow(label, onClick = { density = true }) {
-                                    RowQuiet(options[prefs.columns - 2])
-                                    Chevron()
-                                }
-                                PopupList(density, { density = false }) {
-                                    options.forEachIndexed { i, name ->
-                                        ChoiceLine(name, prefs.columns == i + 2) { prefs.columns = i + 2; density = false }
+                    }
+                }
+                item {
+                    GroupLabel("Appearance")
+                    Group(listOf("Accent", "Density", "Bottom navigation", "Customise Home")) { label ->
+                        when (label) {
+                            "Bottom navigation" -> ToggleRow(label, prefs.bottomNavigation, "Home, Downloads and Settings") {
+                                prefs.bottomNavigation = !prefs.bottomNavigation
+                            }
+                            "Accent" -> GroupRow(label, onClick = { choosingAccent = true }) {
+                                Box(Modifier.size(14.dp).clip(androidx.compose.foundation.shape.CircleShape).background(Brand.accent.ink))
+                                RowQuiet(Brand.accent.label)
+                                Chevron()
+                            }
+                            "Density" -> {
+                                val options = listOf("Roomy", "Balanced", "Compact")
+                                Box {
+                                    GroupRow(label, onClick = { density = true }) {
+                                        RowQuiet(options[prefs.columns - 2])
+                                        Chevron()
+                                    }
+                                    PopupList(density, { density = false }) {
+                                        options.forEachIndexed { i, name ->
+                                            ChoiceLine(name, prefs.columns == i + 2) { prefs.columns = i + 2; density = false }
+                                        }
                                     }
                                 }
                             }
+                            else -> GroupRow(label, onClick = { section = label }) { Chevron() }
                         }
-                        else -> GroupRow(label, onClick = { section = label }) { Chevron() }
                     }
                 }
-            }
-            item {
-                GroupLabel("Playback and downloads")
-                Group(listOf("Left-handed player", "Wi-Fi only", "Downloads")) { label ->
-                    when (label) {
-                        "Downloads" -> GroupRow(label, onClick = { nav.downloadsTab = 1; nav.open(Screen.Downloads) }) { Chevron() }
-                        "Wi-Fi only" -> ToggleRow(label, prefs.wifiOnly, "For new downloads") { prefs.changeWifi(ctx) }
-                        else -> ToggleRow(label, prefs.leftPlay) { prefs.leftPlay = !prefs.leftPlay }
+                item {
+                    GroupLabel("Playback and downloads")
+                    val playback = listOf("Left-handed player", "Wi-Fi only")
+                    Group(if (prefs.bottomNavigation) playback else playback + "Downloads") { label ->
+                        when (label) {
+                            "Downloads" -> GroupRow(label, onClick = { nav.downloadsTab = 1; nav.open(Screen.Downloads) }) { Chevron() }
+                            "Wi-Fi only" -> ToggleRow(label, prefs.wifiOnly, "For new downloads") { prefs.changeWifi(ctx) }
+                            else -> ToggleRow(label, prefs.leftPlay) { prefs.leftPlay = !prefs.leftPlay }
+                        }
                     }
                 }
-            }
-            item {
-                GroupLabel("Connection")
-                Group(if (admin) listOf("Paired devices", "Server") else listOf("Server")) { label ->
-                    GroupRow(label, sub = if (label == "Server") Api.name else null, onClick = { section = label }) {
-                        if (label == "Server") RowQuiet(if (nav.update) "Update available" else "v${BuildConfig.VERSION_NAME}")
-                        else if (waiting.isNotEmpty()) RowQuiet("${waiting.size} waiting")
-                        else devices?.let { RowQuiet(it.size.toString()) }
-                        Chevron()
+                item {
+                    GroupLabel("Connection")
+                    Group(if (admin) listOf("Paired devices", "Server") else listOf("Server")) { label ->
+                        GroupRow(label, sub = if (label == "Server") Api.name else null, onClick = { section = label }) {
+                            if (label == "Server") RowQuiet(if (nav.update) "Update available" else "v${BuildConfig.VERSION_NAME}")
+                            else if (waiting.isNotEmpty()) RowQuiet("${waiting.size} waiting")
+                            else devices?.let { RowQuiet(it.size.toString()) }
+                            Chevron()
+                        }
                     }
                 }
             }
@@ -192,11 +198,10 @@ fun ManageScreen(nav: Nav, onUpdate: () -> Unit) {
                 }
             }
             if (section == "Customise Home") item {
-                Group(listOf("Movie and series tabs", "Poster titles", "Favourites shelf")) { label ->
+                Group(listOf("Movie and series tabs", "Poster titles")) { label ->
                     when (label) {
                         "Movie and series tabs" -> ToggleRow(label, prefs.tabs) { prefs.tabs = !prefs.tabs }
-                        "Poster titles" -> ToggleRow(label, prefs.labels) { prefs.labels = !prefs.labels }
-                        else -> ToggleRow(label, prefs.showFavourites) { prefs.showFavourites = !prefs.showFavourites }
+                        else -> ToggleRow(label, prefs.labels) { prefs.labels = !prefs.labels }
                     }
                 }
             }

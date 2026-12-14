@@ -2,8 +2,9 @@
 
 ## [Unreleased]
 - Media Core opens through the lens in the wordmark on Android phone, TV, Mac and the web manager. Skip the opening with a tap or click, or disable motion in system settings.
-- Phone Home now keeps Continue watching above the collection. Search, Downloads, profiles and Settings are accessible from the header. Set the grid density, show movie and series filters, or save favourites on this phone.
-- Phone playback puts the timeline and Play together, with audio, subtitles and episodes at the edge. Double taps show the signed time jump. Movie pages put Favourite and Download beside Play.
+- Phone Home keeps Continue watching above the collection. Use the header menu for Downloads and Settings or turn on bottom navigation in Appearance. Search stays in the header. Removed Favourites from the phone interface.
+- Phone details now layer title artwork and controls over the backdrop. Restart, Download and Info sit beside playback. Long descriptions expand from three lines. Continue watching uses the original title artwork or a smaller title.
+- Phone playback puts the timeline and Play together, with audio, subtitles and episodes at the edge. Double taps show the signed time jump.
 - Android phone uses Figtree throughout the interface and Newsreader for featured titles, preserving original casing and punctuation.
 - Keep Mac app panels and Android TV system bars dark when the device uses light mode.
 - The Mac Dock icon has a recessed lens. The running Dock icon, Android launcher icon and TV banner now follow your accent choice.

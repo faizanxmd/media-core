@@ -106,9 +106,9 @@ The phone values are reference measurements. Adapt the grid to the available wid
 
 ## Phone Home and navigation
 
-B1, the vertically scrolling shelf, is the approved phone design. Home contains the whole collection. Keep Search beside the three-line menu in the header. Open a compact pop-up anchored to that button with Downloads, Favourites and Settings. Leave the wordmark in the header. Keep Customise Home inside Settings. There is no separate Library destination or bottom navigation bar.
+Home contains the whole collection. Keep Search beside the wordmark. The three-line menu opens Downloads and Settings by default. Settings → Appearance → Bottom navigation replaces the menu with Home, Downloads and Settings along the bottom. Hide the bar during search, on title pages and in nested settings.
 
-Continue watching sits above Recently added. Each row has a still, a Newsreader title, progress, time remaining and a direct resume button. Include season and episode for series.
+Continue watching sits above Recently added. Each row has a still, original title artwork in a 40 dp slot, progress, time remaining and a direct resume button. Use the series logo and episode number for shows. Fall back to Newsreader if the logo is unavailable.
 
 - Hide an empty shelf and give the space back to the library. One title takes one row.
 - Show two rows for two or more titles. For longer lists, add See all with the total count, a fading scroll indicator and gentle alignment to the nearest row after scrolling.
@@ -116,7 +116,7 @@ Continue watching sits above Recently added. Each row has a still, a Newsreader 
 
 Start with a mixed grid, labels on and Balanced spacing. Keep sorting and filtering beside Recently added. Offer grouping by year in the same collection. Changing the view must preserve Continue watching and never add destinations to navigation. Check gesture handling on a physical phone, especially when a swipe crosses from the shelf into the grid.
 
-Use Search A with a single list of results. Use Movie C with the title above the still, followed by playback, synopsis, credits and expandable media information. Use Series A with season selection and episode rows. Put Favourite and Download beside Play or Resume. Reserve More for actions such as marking watched, restarting and inspecting media information. Back restores the previous screen, query and scroll position.
+Use one list of search results. On details, fade the backdrop behind the original logo, metadata and controls. Place Download and Info beside Play. Offer Restart when there is a position or watch history. More holds the watched toggle, plus Fix match and Delete from disk for admins. Show three lines of synopsis with Read more when needed. Keep the faint backdrop on Media information. Series retain the season selector and episode rows.
 
 ### Phone player C
 
@@ -126,9 +126,9 @@ Double-tap either side to move ten seconds. Show the signed change on that side 
 
 ### Phone acceptance checks
 
-- With five or more in-progress titles, swipe from the shelf across the grid boundary, then reverse the gesture from within the grid. Only the list under the initial touch should move. Check row alignment and See all. The shelf uses one row below 590 dp in height or when enlarged text makes two rows impractical.
-- Check *Harry Potter and the Deathly Hallows: Part 2* at 320 and 360 dp wide, with normal and enlarged system type. Verify the initial title fits within three lines, tapping reveals the full name, and Play remains reachable before the synopsis.
-- Switch between two profiles and return to the first. Check progress and favourites separately. Favourites are stored on the phone per server and profile. They do not sync.
+- With five or more in-progress titles, swipe from the shelf across the grid boundary, then reverse the gesture from within the grid. Only the list under the initial touch should move. Check row alignment and See all. The shelf uses one row below 590 dp of available height or when enlarged text makes two rows impractical. In short landscape windows, leave See all accessible and reserve the remaining space for the collection.
+- Check *Harry Potter and the Deathly Hallows: Part 2* at 320 and 360 dp wide, with normal and enlarged text, both with and without a logo. Check Resume, Restart, Download and Info, synopsis expansion and the fallback title.
+- Switch navigation styles and reopen the app. Verify that only the selected navigation is visible, that switching tabs preserves scroll positions and that the Back gesture returns to Home.
 - Open a search result, return, and check the query and position. Verify a download, a failed download and playback offline.
 
 ## Phone typography
@@ -137,8 +137,8 @@ Direction B reserves Newsreader for featured films and series, including the tit
 
 | Role | Family | Phone setting |
 | --- | --- | --- |
-| Featured title on details | Newsreader | 32 sp, 35 sp line height, weight 480, optical size 32, tracking −0.028 em |
-| Continue watching title on Home | Newsreader | 22 sp at Balanced density, up to two lines at standard text size |
+| Details fallback | Newsreader | 27 sp, 30 sp line height, up to three lines before expansion |
+| Continue watching fallback | Newsreader | 17 sp, 19 sp line height, up to two lines |
 | Current title in the compact player bar | Newsreader | 20 sp, 23 sp line height, weight 480, optical size 20, tracking −0.028 em |
 | Section headings, card labels, descriptions, metadata and controls | Figtree | Use the existing [phone type scale](../android/phone/src/main/java/app/mediacore/phone/Theme.kt). Use tabular figures for changing numbers. |
 
@@ -161,7 +161,7 @@ Neutral is the default inside the apps. Preferences stay on the device or in the
 | Platform | Choose an accent | Behaviour |
 | --- | --- | --- |
 | Android TV | Settings → Look → Accent colour | Left and right change the setting. The wordmark updates in Settings. Focused Play uses the deep shade with light text, or a light fill with dark text for Neutral. |
-| Android phone | Settings → Appearance → Accent | Available to viewers and admins. The wordmark, selected favourite and primary actions use the accent. Navigation stays neutral. |
+| Android phone | Settings → Appearance → Accent | Available to viewers and admins. The wordmark and primary actions use the accent. Navigation stays neutral. |
 | macOS | Settings → Appearance → Accent colour | The picker previews the wordmark. The selection applies to the connection and profile screens, primary actions, playback and library progress. |
 | Web manager | System → Accent colour | Applies to controls and the wordmarks in the sidebar, setup and sign-in. The browser saves the choice for this origin. If storage is unavailable the selection lasts for the page session. |
 

@@ -55,7 +55,6 @@ class Nav {
     val homeGrid = LazyGridState()
     val shelf = LazyListState()
     val searchList = LazyListState()
-    val favouriteGrid = LazyGridState()
     var collection by mutableStateOf(HomeCollection.Home)
     val searching = mutableStateOf(false)
     val downloadsList = LazyListState()

@@ -19,7 +19,9 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.style.TextAlign
-import app.mediacore.core.Api
+import androidx.compose.ui.semantics.Role
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import app.mediacore.core.Offline
 
 class PhonePrefs(private val storage: SharedPreferences) {
@@ -36,10 +38,10 @@ class PhonePrefs(private val storage: SharedPreferences) {
     var labels: Boolean
         get() = titles
         set(v) { titles = v; storage.edit().putBoolean("labels", v).apply() }
-    private var shelf by flag("favourites", false)
-    var showFavourites: Boolean
-        get() = shelf
-        set(v) { shelf = v; storage.edit().putBoolean("favourites", v).apply() }
+    private var bar by flag("bottomNavigation", false)
+    var bottomNavigation: Boolean
+        get() = bar
+        set(v) { bar = v; storage.edit().putBoolean("bottomNavigation", v).apply() }
     private var count by mutableIntStateOf(storage.getInt("columns", 3).coerceIn(2, 4))
     var columns: Int
         get() = count
@@ -65,19 +67,51 @@ fun rememberPhonePrefs(): PhonePrefs {
     return remember(ctx) { PhonePrefs(phoneSettings(ctx)) }
 }
 
-private fun favouriteKey() = Api.viewer().let { "saved/${it.server}/${it.profile}" }
-fun favourites(ctx: Context): Set<String> = phoneSettings(ctx).getStringSet(favouriteKey(), emptySet()).orEmpty()
-fun toggleFavourite(ctx: Context, id: String): Boolean {
-    val old = favourites(ctx)
-    val add = id !in old
-    phoneSettings(ctx).edit().putStringSet(favouriteKey(), if (add) old + id else old - id).apply()
-    return add
+/** A fixed baseline for the three destinations. Sheets and search cover the entire page. */
+@Composable
+fun PhonePage(nav: Nav, bar: Boolean, content: @Composable () -> Unit) {
+    Column(Modifier.fillMaxSize().safeDrawingPadding()) {
+        Box(Modifier.weight(1f)) { content() }
+        if (bar) {
+            Box(Modifier.fillMaxWidth().height(1.dp).background(Hair))
+            Row(Modifier.fillMaxWidth().selectableGroup().padding(vertical = 4.dp)) {
+                Destination(nav, Screen.Home, "Home", AppIcons.NavHome, AppIcons.NavHomeOn)
+                Destination(nav, Screen.Downloads, "Downloads", AppIcons.NavDownloads, AppIcons.NavDownloadsOn, nav.activeJobs)
+                Destination(nav, Screen.Manage, "Settings", AppIcons.NavManage, AppIcons.NavManageOn, nav.waitingPairs)
+            }
+        }
+    }
 }
 
 @Composable
-fun PhoneHeader(title: String, back: () -> Unit, action: @Composable () -> Unit = {}) {
+private fun RowScope.Destination(nav: Nav, screen: Screen, label: String, outline: ImageVector, solid: ImageVector, count: Int = 0) {
+    val current = nav.stack.last() == screen
+    val color = if (current) Ink else Muted
+    Column(
+        Modifier.weight(1f).selectable(selected = current, role = Role.Tab, onClick = {
+            if (!current) {
+                nav.collection = HomeCollection.Home
+                nav.searching.value = false
+                while (nav.stack.size > 1) nav.back()
+                if (screen != Screen.Home) nav.open(screen)
+            }
+        }).padding(vertical = 7.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Box {
+            Icon(if (current) solid else outline, null, Modifier.size(23.dp), tint = color)
+            if (count > 0) Box(Modifier.align(Alignment.TopEnd).offset(x = 5.dp).size(5.dp)
+                .background(Ink, androidx.compose.foundation.shape.CircleShape))
+        }
+        Text(label, style = Type.Meta, color = color, modifier = Modifier.padding(top = 3.dp),
+            maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+}
+
+@Composable
+fun PhoneHeader(title: String, back: (() -> Unit)?, action: @Composable () -> Unit = {}) {
     Box(Modifier.fillMaxWidth().height(60.dp).padding(horizontal = 8.dp)) {
-        IconTap(AppIcons.BackLine, "Back", Modifier.align(Alignment.CenterStart).size(48.dp), Ink, 22.dp, back)
+        if (back != null) IconTap(AppIcons.BackLine, "Back", Modifier.align(Alignment.CenterStart).size(48.dp), Ink, 22.dp, back)
         Text(title, style = Type.Heading, maxLines = 1, overflow = TextOverflow.Ellipsis,
             textAlign = TextAlign.Center, modifier = Modifier.align(Alignment.Center).padding(horizontal = 60.dp))
         Box(Modifier.align(Alignment.CenterEnd)) { action() }

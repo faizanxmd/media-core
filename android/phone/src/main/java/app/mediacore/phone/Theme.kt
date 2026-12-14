@@ -133,7 +133,7 @@ private fun featuredTitle(size: Int, line: Int): TextStyle {
 object Type {
     val Shelf = featuredTitle(22, 24)
     val CompactTitle = featuredTitle(27, 30)
-    val FeaturedTitle = featuredTitle(32, 35)
+    val ResumeTitle = featuredTitle(17, 19)
     val PlayerTitle = featuredTitle(20, 23)
     val Page = TextStyle(fontFamily = Figtree, color = Ink, fontSize = 30.sp, lineHeight = 33.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.025).em)
     val Display = TextStyle(fontFamily = Figtree, color = Ink, fontSize = 28.sp, lineHeight = 32.sp, fontWeight = FontWeight.Bold)
