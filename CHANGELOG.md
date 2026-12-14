@@ -1,6 +1,10 @@
 # Changelog
 
 ## [Unreleased]
+- Media Core opens through the lens in the wordmark on Android phone, TV, Mac and the web manager. Skip the opening with a tap or click, or disable motion in system settings.
+- Keep Mac app panels and Android TV system bars dark when the device uses light mode.
+- The Mac Dock icon has a recessed lens. The running Dock icon, Android launcher icon and TV banner now follow your accent choice.
+- Media Core now uses the Horizon icon and Studio wordmark. Choose Neutral, Mulberry, Dusty Rose, Sand or Denim on TV, phone, Mac and the web manager to change controls and the reflection inside the logo.
 - Android TV: stop downloading speed-test data at startup and on network changes. Connection diagnostics remain available in Settings.
 - Linux installer: check engine readiness, show installed and running versions, and flag pending updates without interrupting playback.
 - Mac: keep your place when skipping early, count Next during credits as finished, and keep the current episode available if loading the next one fails.

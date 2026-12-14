@@ -1,5 +1,6 @@
 package app.mediacore
 
+import app.mediacore.core.Brand
 import android.app.Application
 import android.content.ComponentCallbacks2
 import app.mediacore.core.Api
@@ -11,6 +12,11 @@ import coil3.request.crossfade
 
 /** Images share the API's connection to the server; full colour so dark backdrops don't band. */
 class App : Application(), SingletonImageLoader.Factory {
+    override fun onCreate() {
+        super.onCreate()
+        Brand.load(this)
+    }
+
     override fun newImageLoader(context: PlatformContext): ImageLoader =
         ImageLoader.Builder(context)
             .components { add(OkHttpNetworkFetcherFactory(callFactory = { Api.http })) }

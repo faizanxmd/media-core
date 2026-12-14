@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="android/brand/mark.svg" width="80" alt="Media Core">
+<img src="brand/studio-panel.svg" width="408" alt="Media Core">
 
 # Media Core
 

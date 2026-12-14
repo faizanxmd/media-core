@@ -1,0 +1,30 @@
+<svg xmlns:xlink="http://www.w3.org/1999/xlink" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <defs>
+    <path id="shell" d="M408 100H616C727 100 782 100 835 133C858 147 877 166 891 189C924 242 924 297 924 408V616C924 727 924 782 891 835C877 858 858 877 835 891C782 924 727 924 616 924H408C297 924 242 924 189 891C166 877 147 858 133 835C100 782 100 727 100 616V408C100 297 100 242 133 189C147 166 166 147 189 133C242 100 297 100 408 100Z"/>
+    <linearGradient id="edge" x2=".12" y2="1">
+      <stop stop-color="#b1adb6"/><stop offset=".22" stop-color="#585660"/>
+      <stop offset=".7" stop-color="#25242c"/><stop offset="1" stop-color="#09090e"/>
+    </linearGradient>
+    <linearGradient id="graphite" x1=".25" y1="0" x2=".62" y2="1">
+      <stop stop-color="#53535e"/><stop offset=".26" stop-color="#363640"/>
+      <stop offset=".7" stop-color="#1b1b23"/><stop offset="1" stop-color="#25242e"/>
+    </linearGradient>
+    <radialGradient id="seat">
+      <stop offset=".84" stop-color="#06060a"/>
+      <stop offset=".91" stop-color="#050509" stop-opacity=".85"/>
+      <stop offset="1" stop-color="#07070d" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="lip" x2="0" y2="1">
+      <stop stop-color="#09090c"/><stop offset=".58" stop-color="#111118"/>
+      <stop offset="1" stop-color="#64636d"/>
+    </linearGradient>
+  </defs>
+  <use xlink:href="#shell" fill="url(#edge)"/>
+  <use xlink:href="#shell" transform="translate(6 7) scale(.988)" fill="url(#graphite)"/>
+  <circle cx="512" cy="530" r="402" fill="url(#seat)"/>
+  <circle cx="512" cy="512" r="362" fill="url(#lip)"/>
+  <circle cx="512" cy="512" r="356" fill="#090910"/>
+  <g transform="translate(512 512) scale(3.3)">
+    <!-- Horizon -->
+  </g>
+</svg>

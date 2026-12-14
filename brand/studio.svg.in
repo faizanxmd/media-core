@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 998 118" fill="#f4f2f0" role="img" aria-label="Media Core">
+  <path transform="translate(2 9)" d="M0 100V0H20L58.5 73L97 0H117V100H101V25L65 93H52L16 25V100Z"/>
+  <path transform="translate(141 9)" d="M0 0H84V14H17V42H76V56H17V86H84V100H0Z"/>
+  <path transform="translate(245 9)" d="M0 0H47C83 0 102 18 102 50S83 100 47 100H0ZM17 15V85H46C72 85 84 73 84 50S72 15 46 15Z"/>
+  <path transform="translate(368 9)" d="M0 0H17V100H0Z"/>
+  <path transform="translate(398 9)" d="M0 100L46 0H65L111 100H92L82 77H29L19 100ZM35 63H76L55.5 16Z"/>
+  <path transform="translate(557 9)" d="M105 33H87C82 20 71 13 54 13C32 13 18 27 18 50S32 87 54 87C71 87 82 80 87 67H105C100 89 81 102 54 102C22 102 0 82 0 50S22 -2 54 -2C81 -2 100 11 105 33Z"/>
+  <g transform="translate(727 59)">
+    <g transform="scale(0.47)">
+      <!-- Horizon -->
+    </g>
+    <circle r="47.0" stroke="#f4f2f0" stroke-width="12" fill="none"/>
+  </g>
+  <path transform="translate(797 9)" d="M0 0H57Q95 0 95 32Q95 57 69 63L98 100H77L50 65H17V100H0ZM17 14V51H55Q78 51 78 32Q78 14 55 14Z"/>
+  <path transform="translate(912 9)" d="M0 0H84V14H17V42H76V56H17V86H84V100H0Z"/>
+</svg>

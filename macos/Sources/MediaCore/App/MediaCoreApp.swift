@@ -7,12 +7,16 @@ struct MediaCoreApp: App {
 
     init() {
         // Run straight from `swift run`, the binary needs telling it is a regular app.
+        NSApplication.shared.appearance = NSAppearance(named: .darkAqua)
         NSApplication.shared.setActivationPolicy(.regular)
+        let saved = UserDefaults.standard.string(forKey: "accent")
+        (saved.flatMap(BrandAccent.init(rawValue:)) ?? .mulberry).applyDockIcon()
     }
 
     var body: some Scene {
         WindowGroup("Media Core", id: "main") {
             RootView()
+                .overlay { StudioOpening() }
                 .environmentObject(app)
                 .preferredColorScheme(.dark)
                 .frame(minWidth: 900, minHeight: 580)
@@ -93,6 +97,7 @@ struct RootView: View {
 
 struct SettingsView: View {
     @EnvironmentObject private var app: AppModel
+    @AppStorage("accent") private var accent = BrandAccent.neutral
     @AppStorage("subtitlesOn") private var subtitlesOn = false
 
     var body: some View {
@@ -103,6 +108,15 @@ struct SettingsView: View {
                 LabeledContent("This Mac", value: app.isAdmin ? "Admin" : "Player")
                 LabeledContent("Streaming", value: app.corePort > 0 ? "core:// on port \(app.corePort)" : "HTTP")
                 Button("Forget This Server…", role: .destructive) { app.forget() }
+            }
+            Section("Appearance") {
+                Picker("Accent colour", selection: $accent) {
+                    ForEach(BrandAccent.allCases, id: \.self) { choice in
+                        Text(choice.label).tag(choice)
+                    }
+                }
+                .onChange(of: accent) { _, choice in choice.applyDockIcon() }
+                Wordmark(size: 20)
             }
             Section("Playback") {
                 Toggle("Show subtitles", isOn: $subtitlesOn)

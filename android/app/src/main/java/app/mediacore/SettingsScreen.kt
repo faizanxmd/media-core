@@ -1,6 +1,7 @@
 package app.mediacore
 
-import android.content.Context
+import app.mediacore.core.Brand
+import app.mediacore.core.Accent
 import android.os.SystemClock
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.fadeIn
@@ -51,30 +52,21 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.Request
 
-/** One setting: its name, the values it steps through, and where it's kept. */
-private class Setting(val key: String, val name: String, val values: List<String>, val default: String, val onChange: (String) -> Unit = {})
+/** One setting and the values it steps through. */
+private class Setting(val key: String, val name: String, val values: List<String>)
 
 private val Look = listOf(
-    Setting("accent", "Accent colour", AccentColor.entries.map { it.name }, AccentColor.Blue.name) { v -> Pal.accent = AccentColor.valueOf(v) },
+    Setting("accent", "Accent colour", Accent.entries.map { it.label }),
 )
-
-/** The accent kept in Settings, read once at start. */
-fun loadAccent(ctx: Context) {
-    val v = ctx.getSharedPreferences("settings", Context.MODE_PRIVATE).getString("accent", null)
-    Pal.accent = AccentColor.entries.firstOrNull { it.name == v } ?: AccentColor.Blue
-}
 
 /**
  * Settings (board 12): one list. Up and Down move, Left and Right change the value in place. On the right, read-only,
  * how well the server reaches this TV, measured when the screen opens.
- *
- * The values are kept in "settings". Only real settings belong here: one the app doesn't act on is not shown.
  */
 @Composable
 fun SettingsScreen(nav: Nav) {
     val ctx = LocalContext.current
     val art = LocalArt.current
-    val prefs = remember { ctx.getSharedPreferences("settings", Context.MODE_PRIVATE) }
     LaunchedEffect(Unit) {
         val h = nav.home?.let { (it.cont + it.recent).firstOrNull() }
         // blurred and darkened to near black: a small picture does, no need for the original
@@ -95,8 +87,7 @@ fun SettingsScreen(nav: Nav) {
     val profileSetting = remember(profiles) {
         if (profiles.size < 2) null
         else {
-            val curIdx = profiles.indexOfFirst { it.first == Api.profileId }.coerceAtLeast(0)
-            Setting("profile_ui", "Profile", profiles.map { it.second }, profiles[curIdx].second) { _ -> }
+            Setting("profile_ui", "Profile", profiles.map { it.second })
         }
     }
     val requesters = remember { (all.map { it.key } + "profile_ui").associateWith { FocusRequester() } }
@@ -114,11 +105,8 @@ fun SettingsScreen(nav: Nav) {
                 val initialIndex = profiles.indexOfFirst { it.first == Api.profileId }.coerceAtLeast(0)
                 SettingRow(
                     profileSetting,
-                    prefs,
                     requesters.getValue("profile_ui"),
-                    up = null,
-                    initialIndexOverride = initialIndex,
-                    persist = false,
+                    initialIndex = initialIndex,
                     onIndexChange = { idx ->
                         val id = profiles.getOrNull(idx)?.first ?: "default"
                         Api.setProfile(id)
@@ -131,8 +119,15 @@ fun SettingsScreen(nav: Nav) {
                 )
             }
             Section("Look", top = if (profileSetting != null) 32 else 0)
-            Look.forEach { s -> SettingRow(s, prefs, requesters.getValue(s.key), up = null) }
+            Look.forEach { s ->
+                SettingRow(
+                    s, requesters.getValue(s.key),
+                    initialIndex = Brand.accent.ordinal,
+                    onIndexChange = { Brand.select(ctx, Accent.entries[it]) },
+                )
+            }
         }
+        Wordmark(Modifier.align(Alignment.TopEnd).padding(top = TOP.px, end = EDGE.px))
         Connection(nav, Modifier.offset(1180.px, 210.px).width(660.px))
         Text(
             "Film and show information from TMDB. This app is not endorsed or certified by TMDB.",
@@ -150,16 +145,13 @@ private fun Section(text: String, top: Int) {
 @Composable
 private fun SettingRow(
     s: Setting,
-    prefs: android.content.SharedPreferences,
     fr: FocusRequester,
-    @Suppress("UNUSED_PARAMETER") up: FocusRequester?,
-    initialIndexOverride: Int? = null,
-    persist: Boolean = true,
-    onIndexChange: ((Int) -> Unit)? = null,
+    initialIndex: Int,
+    onIndexChange: (Int) -> Unit,
 ) {
     var focused by remember { mutableStateOf(false) }
-    var index by remember(s.key, initialIndexOverride) {
-        mutableIntStateOf(initialIndexOverride ?: s.values.indexOf(prefs.getString(s.key, s.default)).coerceAtLeast(0))
+    var index by remember(s.key, initialIndex) {
+        mutableIntStateOf(initialIndex)
     }
     var dir by remember { mutableIntStateOf(1) }
     val fill = focusFill(focused, Pal.Ink.copy(alpha = 0f), Pal.Ink)
@@ -169,8 +161,7 @@ private fun SettingRow(
         if (n != index) {
             dir = d
             index = n
-            if (persist) prefs.edit().putString(s.key, s.values[n]).apply()
-            if (onIndexChange != null) onIndexChange(n) else s.onChange(s.values[n])
+            onIndexChange(n)
         }
     }
     Row(

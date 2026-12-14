@@ -29,7 +29,16 @@ printf 'APPL????' > "$app/Contents/PkgInfo"
 
 iconset="$out/AppIcon.iconset"
 rm -rf "$iconset"
-swift "$here/scripts/make_icon.swift" "$iconset"
+cp "$here"/Sources/MediaCore/Brand/*.png "$app/Contents/Resources/"
+mkdir -p "$iconset"
+for pt in 16 32 128 256 512; do
+  for scale in 1 2; do
+    suffix=""
+    if [[ "$scale" == 2 ]]; then suffix="@2x"; fi
+    sips -Z "$((pt * scale))" "$here/Resources/AppIcon.png" \
+      --out "$iconset/icon_${pt}x${pt}${suffix}.png" >/dev/null
+  done
+done
 iconutil -c icns -o "$app/Contents/Resources/AppIcon.icns" "$iconset"
 rm -rf "$iconset"
 

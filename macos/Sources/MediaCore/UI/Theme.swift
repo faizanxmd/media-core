@@ -1,13 +1,10 @@
 import SwiftUI
 
-/// Media Core's restrained monochrome Graphite look: deep ground, crisp white type.
+/// Media Core's graphite surfaces: deep ground, crisp white type.
 enum Theme {
     static let background = Color(red: 0.043, green: 0.047, blue: 0.059) // #0B0C0F
     static let surface = Color(red: 0.075, green: 0.082, blue: 0.106)    // #13151B
     static let raised = Color(red: 0.110, green: 0.122, blue: 0.153)     // #1C1F27
-    /// Blue, kept only for the player's HUD; the rest of the app is monochrome.
-    static let accent = Color(red: 0.431, green: 0.549, blue: 0.984)     // #6E8CFB
-    static let accentHi = Color(red: 0.486, green: 0.608, blue: 1.0)   // #7C9BFF
     /// Dark type on a white pill.
     static let ink = Color(red: 0.043, green: 0.047, blue: 0.059)        // #0B0C0F
     static let paper = Color(red: 0.949, green: 0.957, blue: 0.973)      // #F2F4F8
@@ -16,9 +13,10 @@ enum Theme {
     static let hairline = Color.white.opacity(0.08)
 }
 
-/// The primary action: a crisp white pill with dark type (Play, Resume, Add).
+/// The primary action: an accent pill with dark type (Play, Resume, Add).
 struct PrimaryPillStyle: ButtonStyle {
     @Environment(\.isEnabled) private var enabled
+    @AppStorage("accent") private var accent = BrandAccent.neutral
     var large = true
 
     func makeBody(configuration: Configuration) -> some View {
@@ -28,7 +26,7 @@ struct PrimaryPillStyle: ButtonStyle {
             .foregroundStyle(Theme.ink)
             .padding(.horizontal, large ? 18 : 12)
             .padding(.vertical, large ? 8 : 4)
-            .background(Theme.paper.opacity(configuration.isPressed ? 0.78 : 1), in: Capsule())
+            .background(accent.ink.opacity(configuration.isPressed ? 0.78 : 1), in: Capsule())
             .opacity(enabled ? 1 : 0.4)
             .contentShape(Capsule())
     }
@@ -111,67 +109,60 @@ extension View {
     }
 }
 
-/// Machined graphite disc mark (matches the Graphite admin site & mobile app).
-struct DiscMark: View {
-    var size: CGFloat = 28
+enum BrandAccent: String, CaseIterable {
+    case neutral, mulberry, dustyRose = "dusty_rose", sand, denim
 
-    var body: some View {
-        Canvas { ctx, sz in
-            let s = min(sz.width, sz.height)
-            let c = CGPoint(x: sz.width / 2, y: sz.height / 2)
-            let outer = Path(ellipseIn: CGRect(x: c.x - s / 2, y: c.y - s / 2, width: s, height: s))
-            ctx.fill(outer, with: .conicGradient(
-                Gradient(colors: [
-                    Color(red: 0.165, green: 0.176, blue: 0.200),
-                    Color(red: 0.553, green: 0.573, blue: 0.612),
-                    Color(red: 0.169, green: 0.180, blue: 0.204),
-                    Color(red: 0.090, green: 0.098, blue: 0.114),
-                    Color(red: 0.435, green: 0.455, blue: 0.494),
-                    Color(red: 0.812, green: 0.827, blue: 0.855),
-                    Color(red: 0.290, green: 0.306, blue: 0.337),
-                    Color(red: 0.086, green: 0.094, blue: 0.110),
-                    Color(red: 0.361, green: 0.376, blue: 0.412),
-                    Color(red: 0.165, green: 0.176, blue: 0.200),
-                ]),
-                center: c,
-                angle: .degrees(20)
-            ))
-            ctx.stroke(outer, with: .color(.white.opacity(0.22)), lineWidth: max(0.5, s * 0.018))
-            let wellR = s * 0.23
-            let well = Path(ellipseIn: CGRect(x: c.x - wellR, y: c.y - wellR, width: wellR * 2, height: wellR * 2))
-            ctx.fill(well, with: .radialGradient(
-                Gradient(colors: [Color(red: 0.086, green: 0.094, blue: 0.114), Color(red: 0.027, green: 0.031, blue: 0.039)]),
-                center: CGPoint(x: c.x, y: c.y - wellR * 0.18), startRadius: 0, endRadius: wellR))
-            ctx.stroke(well, with: .color(.white.opacity(0.24)), lineWidth: max(0.5, s * 0.018))
-            let coreR = s * 0.13
-            let core = Path(ellipseIn: CGRect(x: c.x - coreR, y: c.y - coreR, width: coreR * 2, height: coreR * 2))
-            ctx.fill(core, with: .radialGradient(
-                Gradient(stops: [
-                    .init(color: Color(red: 0.910, green: 0.933, blue: 1.000), location: 0.06), // #E8EEFF
-                    .init(color: Color(red: 0.616, green: 0.706, blue: 1.000), location: 0.14), // #9DB4FF
-                    .init(color: Color(red: 0.337, green: 0.467, blue: 0.961), location: 0.40), // #5677F5
-                    .init(color: Color(red: 0.165, green: 0.247, blue: 0.769), location: 0.72), // #2A3FC4
-                    .init(color: Color(red: 0.086, green: 0.133, blue: 0.431), location: 1.00), // #16226E
-                ]),
-                center: CGPoint(x: c.x - coreR * 0.28, y: c.y - coreR * 0.36), startRadius: 0, endRadius: coreR * 1.25))
+    var label: String { rawValue.replacingOccurrences(of: "_", with: " ").capitalized }
+
+    var ink: Color {
+        let rgb: Int
+        switch self {
+        case .neutral: rgb = 0xEEEDE9
+        case .mulberry: rgb = 0xCE94BC
+        case .dustyRose: rgb = 0xE79CAF
+        case .sand: rgb = 0xD4B896
+        case .denim: rgb = 0x91A8D6
         }
-        .frame(width: size, height: size)
-        .accessibilityHidden(true)
+        return Color(red: Double(rgb >> 16) / 255, green: Double((rgb >> 8) & 255) / 255,
+                     blue: Double(rgb & 255) / 255)
+    }
+
+    private var bundle: Bundle {
+        // build.sh puts the resources in the signed app. swift run uses SwiftPM's bundle.
+        Bundle.main.bundleURL.pathExtension == "app" ? .main : .module
+    }
+
+    @MainActor
+    func applyDockIcon() {
+        guard let url = bundle.url(forResource: "dock_\(rawValue)", withExtension: "png"),
+              let icon = NSImage(contentsOf: url) else { return }
+        NSApplication.shared.applicationIconImage = icon
+    }
+
+    func image(_ name: String) -> Image {
+        return Image("\(name)_\(rawValue)", bundle: bundle).renderingMode(.original).resizable()
     }
 }
 
-/// "MEDIA CORE" beside the mark, for the sidebar and the connect screen.
-struct Wordmark: View {
-    var size: CGFloat = 15
+struct DiscMark: View {
+    @AppStorage("accent") private var accent = BrandAccent.neutral
+    var size: CGFloat = 28
+
     var body: some View {
-        HStack(spacing: size * 0.45) {
-            DiscMark(size: size * 1.9)
-            Text("MEDIA CORE")
-                .font(.system(size: size, weight: .semibold, design: .default))
-                .tracking(size * 0.22)
-                .foregroundStyle(Theme.paper)
-        }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Media Core")
+        accent.image("horizon")
+            .frame(width: size, height: size)
+            .accessibilityHidden(true)
+    }
+}
+
+struct Wordmark: View {
+    @AppStorage("accent") private var accent = BrandAccent.neutral
+    var size: CGFloat = 15
+
+    var body: some View {
+        accent.image("studio")
+            .scaledToFit()
+            .frame(height: size)
+            .accessibilityLabel("Media Core")
     }
 }

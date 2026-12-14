@@ -10,8 +10,10 @@ import android.os.Bundle
 import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
+import app.mediacore.core.StudioOpening
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
@@ -87,12 +89,16 @@ class MainActivity : ComponentActivity() {
         Api.connect(intent?.data)
         Px.init(this)
         Move.read(this)
-        loadAccent(this)
         Offline.init(this, overMetered = true)
-        enableEdgeToEdge()
+        val bars = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+        enableEdgeToEdge(statusBarStyle = bars, navigationBarStyle = bars)
         val tv = isTv(this)
         setContent {
-            AppTheme { if (Api.needsPair) PairScreen { nav.refresh++ } else Root(nav, ::installUpdate) }
+            AppTheme {
+                StudioOpening(savedInstanceState == null && intent.action == android.content.Intent.ACTION_MAIN) {
+                    if (Api.needsPair) PairScreen { nav.refresh++ } else Root(nav, ::installUpdate)
+                }
+            }
         }
         // the TV's Root paints the whole screen itself; the window's own fill under it was one more full-screen pass a frame
         if (tv) window.setBackgroundDrawable(null)

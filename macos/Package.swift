@@ -33,7 +33,8 @@ let package = Package(
         .executableTarget(
             name: "MediaCore",
             dependencies: ["CCorePlayer"],
-            path: "Sources/MediaCore"
+            path: "Sources/MediaCore",
+            resources: [.process("Brand")]
         ),
         .testTarget(name: "MediaCoreTests", dependencies: ["MediaCore"]),
     ],

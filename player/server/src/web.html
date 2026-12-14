@@ -6,13 +6,13 @@
 <meta name="color-scheme" content="dark">
 <meta name="theme-color" content="#0B0C0F">
 <title>Media Core</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='15' fill='%23303339'/%3E%3Ccircle cx='16' cy='16' r='8' fill='%2307080a'/%3E%3Ccircle cx='16' cy='16' r='5' fill='%236E8CFB'/%3E%3C/svg%3E">
+<link id="favicon" rel="icon" type="image/svg+xml">
 <style>
 :root{
   --g0:#0B0C0F;--g1:#111318;--g2:#171A21;--g3:#1D2129;
   --line:rgba(255,255,255,.07);--line2:rgba(255,255,255,.12);--line3:rgba(255,255,255,.18);
   --ink:#F2F4F8;--ink2:#9BA1AE;--ink3:#68707E;
-  --blue:#6E8CFB;--blue2:#7C9BFF;--blue-wash:rgba(110,140,251,.10);
+  --accent:#EEEDE9;--accent-rgb:238,237,233;--accent-wash:rgba(var(--accent-rgb),.10);
   --amber:#D9A441;--red:#D96B6B;--red-wash:rgba(217,107,107,.09);
   --sans:"Inter","Ubuntu Sans",ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;
   --mono:"Ubuntu Sans Mono",ui-monospace,"SF Mono","Cascadia Mono",Menlo,Consolas,monospace;
@@ -25,10 +25,10 @@ body{background:var(--g0);color:var(--ink);font:13.5px/1.45 var(--sans);-webkit-
 button,input{font:inherit;color:inherit;background:none;border:0}
 button{cursor:pointer;-webkit-tap-highlight-color:transparent}
 button:disabled{cursor:default;opacity:.45}
-a{color:var(--blue2);text-decoration:none}
+a{color:var(--accent);text-decoration:none}
 a:hover{text-decoration:underline;text-underline-offset:3px}
-:focus-visible{outline:1.5px solid var(--blue);outline-offset:2px;border-radius:3px}
-::selection{background:var(--blue);color:var(--g0)}
+:focus-visible{outline:1.5px solid var(--accent);outline-offset:2px;border-radius:3px}
+::selection{background:var(--accent);color:var(--g0)}
 .num{font-variant-numeric:tabular-nums}
 .hide{display:none!important}
 .sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
@@ -42,37 +42,29 @@ a:hover{text-decoration:underline;text-underline-offset:3px}
 .hair{position:relative;display:block;width:72px;height:2px;background:rgba(255,255,255,.09);border-radius:1px;overflow:hidden}
 .hair i{position:absolute;inset:0 auto 0 0;background:var(--ink2);border-radius:1px}
 .hair.low i{background:var(--red)}
-.status .pair{gap:12px;background:linear-gradient(90deg,var(--blue-wash),transparent 85%)}
-.status .pair .dot{width:6px;height:6px;border-radius:50%;background:var(--blue)}
+.status .pair{gap:12px;background:linear-gradient(90deg,var(--accent-wash),transparent 85%)}
+.status .pair .dot{width:6px;height:6px;border-radius:50%;background:var(--accent)}
 .tlink{white-space:nowrap;font-size:12px;font-weight:500;padding:3px 8px;border-radius:4px;color:var(--ink2)}
 .tlink:hover:not(:disabled){background:rgba(255,255,255,.06);color:var(--ink)}
-.tlink.pri{color:var(--blue2)}
+.tlink.pri{color:var(--accent)}
 .tlink.red{color:var(--red)}
 .status #sDl{min-width:0;max-width:min(640px,60vw)}
 .status #sDl>span{min-width:0;overflow:hidden;text-overflow:ellipsis}
-.status #sDl .hair i{background:var(--blue)}
+.status #sDl .hair i{background:var(--accent)}
 .status .ver{margin-left:auto;color:var(--ink3);font-size:11.5px}
 
 /* ---------- shell ---------- */
 .shell{display:grid;grid-template-columns:220px minmax(0,1fr);height:calc(100vh - 34px);height:calc(100dvh - 34px)}
 aside{border-right:1px solid var(--line);background:var(--g1);display:flex;flex-direction:column;min-height:0;overflow:auto}
 .lockup{display:flex;align-items:center;gap:11px;padding:20px 18px 22px}
-.word{font-size:14px;letter-spacing:.17em;line-height:1;white-space:nowrap}
-.word .m{font-weight:650;color:var(--ink)}
-.word .c{font-weight:350;color:var(--blue2);margin-left:.32em}
-.disc{--s:36px;position:relative;width:var(--s);height:var(--s);border-radius:50%;flex:none;
-  background:
-    repeating-radial-gradient(circle at 50% 50%,rgba(255,255,255,.035) 0 .5px,transparent .5px 1.2px),
-    conic-gradient(from 20deg,#2a2d33 0deg,#8d929c 28deg,#2b2e34 70deg,#17191d 120deg,#6f747e 170deg,#cfd3da 200deg,#4a4e56 235deg,#16181c 290deg,#5c6069 335deg,#2a2d33 360deg);
-  box-shadow:0 0 0 .5px rgba(255,255,255,.22) inset,0 1px 3px rgba(0,0,0,.6)}
-.disc::before{content:"";position:absolute;inset:27%;border-radius:50%;background:radial-gradient(circle at 50% 40%,#16181d,#07080a 70%);box-shadow:0 0 0 .6px rgba(255,255,255,.25),0 0 0 1.6px rgba(0,0,0,.65)}
-.disc::after{content:"";position:absolute;inset:37%;border-radius:50%;background:radial-gradient(circle at 36% 32%,#e8eeff 0 6%,#9db4ff 14%,#5677f5 40%,#2a3fc4 72%,#16226e 100%)}
-
+.lockup img{display:block;width:176px;max-width:100%;height:auto}
+.appearance{display:flex;gap:10px;align-items:center;color:var(--ink2);margin-left:auto}
+.appearance select{font:inherit;color:var(--ink);background:var(--g2);border:1px solid var(--line2);border-radius:var(--r);padding:6px}
 .nav{padding:4px 10px 16px;display:flex;flex-direction:column;gap:1px}
 .nav>a{position:relative;display:flex;align-items:center;height:34px;padding:0 12px;border-radius:var(--r);color:var(--ink2);font-weight:500;text-decoration:none}
 .nav>a:hover{color:var(--ink);background:rgba(255,255,255,.035)}
 .nav>a[aria-current=page]{color:var(--ink);background:linear-gradient(180deg,#20242c,#1a1d24);box-shadow:inset 0 0 0 1px var(--line),inset 0 1px 0 rgba(255,255,255,.05)}
-.nav>a[aria-current=page]::before{content:"";position:absolute;left:0;top:10px;bottom:10px;width:2px;border-radius:2px;background:var(--blue)}
+.nav>a[aria-current=page]::before{content:"";position:absolute;left:0;top:10px;bottom:10px;width:2px;border-radius:2px;background:var(--accent)}
 .filters{display:flex;flex-direction:column;gap:1px;margin:4px 0 10px 12px;padding-left:10px;border-left:1px solid var(--line)}
 .filters button{display:flex;align-items:center;justify-content:space-between;gap:10px;height:28px;padding:0 10px;border-radius:5px;font-size:12.5px;color:var(--ink3);text-align:left}
 .filters button:hover{color:var(--ink2);background:rgba(255,255,255,.03)}
@@ -89,14 +81,14 @@ main{min-width:0;overflow:auto;scrollbar-color:#2a2e37 transparent}
 h1{font-size:22px;font-weight:600;letter-spacing:-.015em;line-height:1}
 .spacer{flex:1}
 .field{display:flex;align-items:center;height:34px;background:var(--g1);border:1px solid var(--line2);border-radius:var(--r);transition:border-color .12s}
-.field:focus-within{border-color:rgba(110,140,251,.55)}
+.field:focus-within{border-color:rgba(var(--accent-rgb),.55)}
 .field input{flex:1;min-width:0;height:100%;padding:0 12px;outline:none;font-size:13px}
 .field input::placeholder{color:var(--ink3)}
 .field svg{margin-left:11px;flex:none;color:var(--ink3)}
 .field svg+input{padding-left:8px}
 .add{width:340px;max-width:100%}
-.add button{height:26px;margin-right:4px;padding:0 12px;border-radius:4px;background:var(--blue);color:var(--g0);font-weight:600;font-size:12.5px}
-.add button:hover{background:var(--blue2)}
+.add button{height:26px;margin-right:4px;padding:0 12px;border-radius:4px;background:var(--accent);color:var(--g0);font-weight:600;font-size:12.5px}
+.add button:hover,.btn.pri:hover:not(:disabled){filter:brightness(1.08)}
 .seg2{display:flex;height:34px;padding:3px;border:1px solid var(--line2);border-radius:var(--r);background:var(--g1)}
 .seg2 button{padding:0 13px;border-radius:4px;font-size:12.5px;font-weight:500;color:var(--ink3)}
 .seg2 button[aria-pressed=true]{background:var(--g3);color:var(--ink);box-shadow:inset 0 0 0 1px var(--line2)}
@@ -105,8 +97,7 @@ h1{font-size:22px;font-weight:600;letter-spacing:-.015em;line-height:1}
 .quiet{color:var(--ink3);font-size:12.5px;white-space:nowrap}
 .btn{display:inline-flex;align-items:center;gap:8px;height:32px;padding:0 14px;border-radius:var(--r);border:1px solid var(--line2);background:var(--g2);font-weight:500;font-size:13px;color:var(--ink);white-space:nowrap}
 .btn:hover:not(:disabled){border-color:var(--line3);background:var(--g3)}
-.btn.pri{background:var(--blue);border-color:var(--blue);color:var(--g0);font-weight:600}
-.btn.pri:hover:not(:disabled){background:var(--blue2);border-color:var(--blue2)}
+.btn.pri{background:var(--accent);border-color:var(--accent);color:var(--g0);font-weight:600}
 .btn.del{color:var(--red);border-color:rgba(217,107,107,.28);background:transparent}
 .btn.del:hover:not(:disabled){background:var(--red-wash);border-color:rgba(217,107,107,.5)}
 .btn.del.solid{background:var(--red);border-color:var(--red);color:#1a0808;font-weight:600}
@@ -171,7 +162,7 @@ td.y,td.f{color:var(--ink2)}
 .cands{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:14px;margin-top:16px}
 .cand{display:grid;grid-template-columns:52px minmax(0,1fr);gap:12px;align-items:center;text-align:left;padding:10px;border-radius:7px;border:1px solid var(--line);background:var(--g1);min-width:0}
 .cand:hover:not(:disabled){border-color:var(--line3)}
-.cand[aria-pressed=true]{border-color:var(--blue);background:linear-gradient(180deg,rgba(110,140,251,.08),rgba(110,140,251,.03))}
+.cand[aria-pressed=true]{border-color:var(--accent);background:linear-gradient(180deg,rgba(var(--accent-rgb),.08),rgba(var(--accent-rgb),.03))}
 .cand .cp{position:relative;aspect-ratio:2/3;border-radius:3px;overflow:hidden;background:var(--g2);box-shadow:0 0 0 1px var(--line2)}
 .cand b{display:block;color:var(--ink);font-weight:500;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .cand span{display:block;font-size:12px;color:var(--ink3);margin-top:2px}
@@ -227,7 +218,7 @@ td.y,td.f{color:var(--ink2)}
 .dl{grid-template-columns:minmax(0,1fr) 220px 92px 70px 128px}
 .prog{display:flex;align-items:center;gap:12px}
 .prog .hair{flex:1;width:auto}
-.prog .hair i{background:var(--blue)}
+.prog .hair i{background:var(--accent)}
 .prog.paused .hair i{background:var(--ink3)}
 .prog .num{width:38px;text-align:right;color:var(--ink2);font-size:12.5px}
 .dl .v,.done .v,.dev .v{color:var(--ink2);font-size:12.5px}
@@ -255,7 +246,7 @@ td.y,td.f{color:var(--ink2)}
 .dev .v{white-space:nowrap}
 /* System shows disk and version itself */
 .on-system #sDisk,.on-system #sVer{display:none}
-.pending{border:1px solid rgba(110,140,251,.35);border-radius:8px;background:linear-gradient(180deg,rgba(110,140,251,.07),rgba(110,140,251,.02));padding:16px 18px;display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:20px;margin-bottom:10px}
+.pending{border:1px solid rgba(var(--accent-rgb),.35);border-radius:8px;background:linear-gradient(180deg,rgba(var(--accent-rgb),.07),rgba(var(--accent-rgb),.02));padding:16px 18px;display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:20px;margin-bottom:10px}
 .pending .nm{font-weight:600}
 .pending .nm small{color:var(--ink2);font-size:12.5px;margin-top:3px}
 .code{font-family:var(--mono);color:var(--ink);letter-spacing:.12em}
@@ -298,8 +289,7 @@ td.y,td.f{color:var(--ink2)}
 .gatewrap{min-height:100vh;display:grid;place-items:center;padding:24px 16px}
 .gate{width:100%;max-width:360px}
 .gate .lockup{padding:0 0 30px;justify-content:center}
-.gate .disc{--s:44px}
-.gate .word{font-size:16px}
+.gate .lockup img{width:232px}
 .gate h1{font-size:15px;font-weight:600;text-align:center;margin-bottom:18px;letter-spacing:0}
 .stack{display:flex;flex-direction:column;gap:10px}
 .stack .field{height:38px}
@@ -349,7 +339,7 @@ td.y,td.f{color:var(--ink2)}
   </header>
   <div class="shell">
     <aside>
-      <div class="lockup"><span class="disc" aria-hidden="true"></span><span class="word"><span class="m">MEDIA</span><span class="c">CORE</span></span></div>
+      <div class="lockup"><img alt="Media Core" width="998" height="118"></div>
       <nav class="nav" aria-label="Sections">
         <a href="#library" data-tab="library">Library</a>
         <div class="filters" id="filters" role="group" aria-label="Show"></div>
@@ -391,7 +381,9 @@ td.y,td.f{color:var(--ink2)}
       </section>
 
       <section id="tab-system" class="pane" hidden>
-        <div class="head"><h1>System</h1></div>
+        <div class="head"><h1>System</h1>
+          <label class="appearance">Accent colour<select id="accent"></select></label>
+        </div>
         <div class="warns hide" id="warns" role="alert"></div>
         <div class="gauges" id="gauges"></div>
         <div class="cols">
@@ -410,7 +402,7 @@ td.y,td.f{color:var(--ink2)}
 
 <div class="gatewrap hide" id="setupView">
   <section class="gate">
-    <div class="lockup"><span class="disc" aria-hidden="true"></span><span class="word"><span class="m">MEDIA</span><span class="c">CORE</span></span></div>
+    <div class="lockup"><img alt="Media Core" width="998" height="118"></div>
     <h1>Claim this server</h1>
     <form class="stack" id="setupForm" autocomplete="off">
       <label class="field"><input class="num" id="setupCode" placeholder="Setup code" spellcheck="false" aria-label="Setup code"></label>
@@ -422,7 +414,7 @@ td.y,td.f{color:var(--ink2)}
 
 <div class="gatewrap hide" id="authView">
   <section class="gate">
-    <div class="lockup"><span class="disc" aria-hidden="true"></span><span class="word"><span class="m">MEDIA</span><span class="c">CORE</span></span></div>
+    <div class="lockup"><img alt="Media Core" width="998" height="118"></div>
     <div class="stack">
       <button class="btn pri" id="pairBtn" type="button">Pair this browser</button>
       <div id="pairBox" class="hide">
@@ -440,6 +432,9 @@ td.y,td.f{color:var(--ink2)}
 
 <div class="dock" id="dock" aria-live="polite"></div>
 
+<script type="application/json" id="palette"><!-- palette --></script>
+<script type="image/svg+xml" id="horizon"><!-- horizon --></script>
+<script type="image/svg+xml" id="studio"><!-- studio --></script>
 <script>
 'use strict';
 const $ = id => document.getElementById(id);
@@ -1307,6 +1302,152 @@ $('btnRescan').onclick = async () => {
   catch (err) { fail(err); } finally { b.disabled = false; }
 };
 
+// Only the reflection changes. Keep the launch mark and browser tab in Mulberry.
+function applyAccent(palette, name) {
+  if (!Object.hasOwn(palette, name)) name = 'Neutral';
+  const p = palette[name];
+  const colours = a => [...a.sky, ...a.water, ...a.halo, a.sun, a.reflection, a.film, a.glint, ...a.shadows];
+  const target = colours(p);
+  const replacements = new Map(colours(palette.Mulberry).map((hex, i) => [hex, target[i]]));
+  const logo = $('studio').textContent.replace(/#([0-9a-f]{6})/g, (s, hex) => '#' + (replacements.get(hex) || hex));
+  document.querySelectorAll('.lockup img').forEach(img => {
+    img.src = 'data:image/svg+xml,' + encodeURIComponent(logo);
+  });
+  const style = document.documentElement.style;
+  style.setProperty('--accent', '#' + p.accent);
+  style.setProperty('--accent-rgb', p.accent.match(/../g).map(hex => parseInt(hex, 16)).join(','));
+  $('accent').value = name;
+}
+
+function initAppearance() {
+  const palette = JSON.parse($('palette').textContent);
+  $('favicon').href = 'data:image/svg+xml,' + encodeURIComponent($('horizon').textContent);
+  const picker = $('accent');
+  for (const name of Object.keys(palette)) picker.add(new Option(name, name));
+  let choice;
+  try { choice = localStorage.getItem('mc_accent'); } catch {}
+  applyAccent(palette, choice);
+  studioOpening().catch(() => {});
+  picker.onchange = () => {
+    applyAccent(palette, picker.value);
+    try { localStorage.setItem('mc_accent', picker.value); } catch {}
+  };
+}
+
+// Milliseconds from launch, shared with Android and Mac (brand/README.md).
+const STUDIO = { ink: 200, push: [360, 980], letters: [400, 780], film: [760, 1340],
+  through: 1160, hole: 1240, end: 1700 };
+
+// Studio's O is at (727,59) in the 998 × 118 lockup. The film glides four
+// pitches in the 0.9-scale inner glass before the aperture clears the diagonal.
+function studioFrame(ctx, w, h, t, word, lens, film) {
+  const ease = (a, b, time = t) => {
+    const x = Math.max(0, Math.min(1, (time - a) / (b - a)));
+    return x * x * (3 - 2 * x);
+  };
+  const push = ease(...STUDIO.push), through = ease(STUDIO.through, STUDIO.end);
+  const width = Math.min(w * .69, h * 1.04), end = Math.hypot(w, h) / 2;
+  const start = width * 47 / 998, stop = Math.min(w, h) * .318;
+  const r = start * (stop / start) ** push * (end * 1.4 / stop) ** through;
+  const x = w / 2 + width * 228 / 998 * (1 - push), y = h / 2;
+  ctx.clearRect(0, 0, w, h);
+  ctx.save();
+  if (t > STUDIO.hole) {
+    const hole = end * ease(STUDIO.hole, STUDIO.end);
+    ctx.beginPath();
+    ctx.rect(0, 0, w, h);
+    ctx.moveTo(x + hole, y);
+    ctx.arc(x, y, hole, 0, 2 * Math.PI, true);
+    ctx.clip('evenodd');
+  }
+  ctx.fillStyle = '#0c0d10';
+  ctx.fillRect(0, 0, w, h);
+  ctx.translate(x, y);
+  const ink = ease(0, STUDIO.ink), u = r / 47;
+  ctx.globalAlpha = ink * (1 - ease(...STUDIO.letters));
+  if (ctx.globalAlpha) ctx.drawImage(word, -727*u, -59*u, 998*u, 118*u);
+  ctx.globalAlpha = ink;
+  ctx.drawImage(lens, -1.05*r, -1.05*r, 2.1*r, 2.1*r);
+  ctx.scale(.009*r, .009*r);
+  // One glide of four pitches, so the holes never stop between steps.
+  const travel = 104 * ease(...STUDIO.film);
+  ctx.fillStyle = '#' + film;
+  for (let i = -3; i <= 7; i++) {
+    const dx = 26*i - travel, d = Math.abs(dx);
+    if (d > 70) continue;
+    ctx.globalAlpha = ink * (1 - ease(52,70,d)) * (.49 - .07*d/52);
+    for (const dy of [-64,64]) {
+      ctx.beginPath();
+      ctx.roundRect(dx-5.7, dy-3.6, 11.4, 7.2, 1.8);
+      ctx.fill();
+    }
+  }
+  ctx.restore();
+}
+
+// Rasterise an SVG once. Drawing the SVG itself makes the browser re-render
+// the vectors at a new size on every frame.
+function studioBitmap(img, w, h) {
+  const out = document.createElement('canvas');
+  out.width = Math.round(w); out.height = Math.round(h);
+  out.getContext('2d').drawImage(img, 0, 0, out.width, out.height);
+  return out;
+}
+
+async function studioOpening() {
+  if (matchMedia('(prefers-reduced-motion: reduce)').matches || document.hidden) return;
+  const surface = document.createElement('canvas');
+  const ctx = surface.getContext('2d');
+  if (!ctx || !ctx.roundRect) return;
+  const word = document.querySelector('.lockup img');
+  const name = $('accent').value, palette = JSON.parse($('palette').textContent);
+  const target = palette[name], base = palette.Mulberry;
+  const lens = new Image();
+  const stops = p => [...p.sky, ...p.water, ...p.halo, p.sun, p.reflection, p.glint, ...p.shadows];
+  const colours = new Map(stops(base).map((v,i) => [v, stops(target)[i]]));
+  const svg = $('horizon').textContent.replace(/<rect [^>]*width="11.4"[^>]*\/>/g, '')
+    .replace(/#([0-9a-f]{6})/g, (m, hex) => '#' + (colours.get(hex) || hex))
+    .replace('<svg ', '<svg width="840" height="840" ');
+  lens.src = 'data:image/svg+xml,' + encodeURIComponent(svg);
+  surface.setAttribute('aria-hidden', 'true');
+  surface.style.cssText = 'position:fixed;inset:0;width:100%;height:100%;z-index:1000;background:#0c0d10';
+  const finish = () => {
+    surface.remove();
+    document.removeEventListener('keydown', finish);
+    removeEventListener('resize', measure);
+  };
+  let w = 0, h = 0;
+  function measure() {
+    const scale = Math.min(devicePixelRatio, 2);
+    w = Math.round(innerWidth*scale); h = Math.round(innerHeight*scale);
+  }
+  measure();
+  addEventListener('resize', measure);
+  surface.onclick = finish;
+  document.addEventListener('keydown', finish);
+  document.body.append(surface);
+  const timeout = setTimeout(finish, STUDIO.end + 1000);
+  try {
+    await Promise.all([word.decode(), lens.decode()]);
+    // Three times the first width keeps the name sharp until it has mostly faded.
+    const wordWidth = Math.min(4096, Math.max(1497, 3 * Math.min(w * .69, h * 1.04)));
+    const wordBitmap = studioBitmap(word, wordWidth, wordWidth * 118 / 998);
+    const lensBitmap = studioBitmap(lens, 840, 840);
+    surface.style.background = 'transparent';
+    let start;
+    function frame(now) {
+      start ??= now;
+      if (!surface.isConnected || now - start >= STUDIO.end) {
+        clearTimeout(timeout); finish(); return;
+      }
+      if (surface.width !== w || surface.height !== h) { surface.width = w; surface.height = h; }
+      studioFrame(ctx, w, h, now-start, wordBitmap, lensBitmap, target.film);
+      requestAnimationFrame(frame);
+    }
+    requestAnimationFrame(frame);
+  } catch { finish(); }
+}
+
 /* ---------- start ---------- */
 async function start() {
   try { await loadStrip(); }
@@ -1331,6 +1472,7 @@ setInterval(() => {
   if (tick % 3 === 0) (tab === 'system' ? loadSystem() : loadStrip()).catch(() => {});
 }, 2000);
 document.addEventListener('visibilitychange', () => { if (!document.hidden && signed) { loadJobs().catch(() => {}); pollDevices().catch(() => {}); } });
+initAppearance();
 start();
 </script>
 </body>

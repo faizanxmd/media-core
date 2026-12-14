@@ -94,7 +94,19 @@ fn home_only_route(path: &str) -> bool {
         || path == "/api/setup/claim"
 }
 
-const WEB_HTML: &[u8] = include_bytes!("web.html");
+// The manager remains a single self-contained response, including before pairing.
+static WEB_HTML: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    include_str!("web.html")
+        .replace(
+            "<!-- palette -->",
+            include_str!("../../../brand/palette.json"),
+        )
+        .replace(
+            "<!-- horizon -->",
+            include_str!("../../../brand/horizon.svg"),
+        )
+        .replace("<!-- studio -->", include_str!("../../../brand/studio.svg"))
+});
 
 const IMG_SIZES: &[&str] = &[
     "w92", "w154", "w185", "w300", "w342", "w500", "w780", "w1280", "original",
@@ -204,8 +216,12 @@ pub fn handle(core: &Handle, local: SocketAddr, req: &Request) -> Response {
     match parts[..] {
         [""] | ["index.html"] => {
             only!("GET");
-            Response::new(200, "text/html; charset=utf-8", WEB_HTML.to_vec())
-                .header("Cache-Control", "no-store")
+            Response::new(
+                200,
+                "text/html; charset=utf-8",
+                WEB_HTML.as_bytes().to_vec(),
+            )
+            .header("Cache-Control", "no-store")
         }
         ["api", "v1", "hello"] => {
             only!("GET");
@@ -1543,7 +1559,18 @@ fn library_delete(core: &Handle, req: &Request) -> Response {
 
 #[cfg(test)]
 mod tests {
-    use super::home_only_route;
+    use super::{home_only_route, WEB_HTML};
+
+    #[test]
+    fn manager_embeds_the_brand_before_pairing() {
+        for (name, data) in [
+            ("palette", include_str!("../../../brand/palette.json")),
+            ("studio", include_str!("../../../brand/studio.svg")),
+            ("horizon", include_str!("../../../brand/horizon.svg")),
+        ] {
+            assert!(WEB_HTML.contains(&format!(r#"id="{name}">{data}</script>"#)));
+        }
+    }
 
     #[test]
     fn video_and_claiming_stay_home_only() {

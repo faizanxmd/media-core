@@ -246,6 +246,7 @@ struct SubtitleOverlay: View {
 // ---- the HUD ----
 
 private struct HUD: View {
+    @AppStorage("accent") private var accent = BrandAccent.neutral
     @ObservedObject var model: PlayerModel
 
     var body: some View {
@@ -327,7 +328,7 @@ private struct HUD: View {
                         )
                         .frame(width: 104)
                         .controlSize(.small)
-                        .tint(.white)
+                        .tint(accent.ink)
                         Button { model.toggleMute() } label: {
                             Image(systemName: volumeSymbol)
                                 .font(.system(size: 13, weight: .semibold))
@@ -435,6 +436,7 @@ private struct HUD: View {
 /// The Apple TV scrubbing bar: hover anywhere with the pointer for a single thumbnail preview,
 /// drag/click to seek.
 private struct Timeline: View {
+    @AppStorage("accent") private var accent = BrandAccent.neutral
     @ObservedObject var model: PlayerModel
     @State private var hoverX: CGFloat?
 
@@ -448,8 +450,8 @@ private struct Timeline: View {
             ZStack(alignment: .leading) {
                 Capsule().fill(.white.opacity(0.20)).frame(height: 5)
                 Capsule().fill(.white.opacity(0.34)).frame(width: min(w, max(0, loaded)), height: 5)
-                Capsule().fill(.white).frame(width: min(w, max(0, played)), height: 5)
-                Circle().fill(.white)
+                Capsule().fill(accent.ink).frame(width: min(w, max(0, played)), height: 5)
+                Circle().fill(accent.ink)
                     .frame(width: model.scrubMs != nil ? 15 : 13, height: model.scrubMs != nil ? 15 : 13)
                     .shadow(color: .black.opacity(0.5), radius: 3)
                     .offset(x: min(w, max(0, played)) - (model.scrubMs != nil ? 7.5 : 6.5))
@@ -574,6 +576,7 @@ private struct Overlays: View {
 }
 
 private struct UpNextCard: View {
+    @AppStorage("accent") private var accent = BrandAccent.neutral
     @EnvironmentObject private var app: AppModel
     @ObservedObject var model: PlayerModel
     let next: Item
@@ -585,7 +588,7 @@ private struct UpNextCard: View {
                 .frame(width: 160, height: 90)
                 .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
             VStack(alignment: .leading, spacing: 4) {
-                Text("UP NEXT").font(.caption.weight(.bold)).tracking(1).foregroundStyle(Theme.accentHi)
+                Text("UP NEXT").font(.caption.weight(.bold)).tracking(1).foregroundStyle(accent.ink)
                 Text(next.episodeCode).font(.caption.monospacedDigit()).foregroundStyle(Theme.secondary)
                 Text(next.title).font(.headline).lineLimit(2).frame(maxWidth: 220, alignment: .leading)
                 HStack {
@@ -593,7 +596,7 @@ private struct UpNextCard: View {
                         Label(model.upNextCountdown.map { "Play in \($0)" } ?? "Play", systemImage: "play.fill")
                     }
                     .buttonStyle(.borderedProminent)
-                    .tint(Theme.accent)
+                    .tint(accent.ink)
                     if model.upNextCountdown != nil {
                         Button("Cancel") { model.cancelUpNext() }.buttonStyle(.bordered)
                     }

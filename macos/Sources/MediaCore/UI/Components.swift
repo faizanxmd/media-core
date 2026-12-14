@@ -64,13 +64,14 @@ struct Badge: View {
 }
 
 struct ProgressLine: View {
+    @AppStorage("accent") private var accent = BrandAccent.neutral
     let value: Double
     var height: CGFloat = 3
     var body: some View {
         GeometryReader { g in
             ZStack(alignment: .leading) {
                 Capsule().fill(.white.opacity(0.22))
-                Capsule().fill(Theme.paper).frame(width: max(height, g.size.width * value))
+                Capsule().fill(accent.ink).frame(width: max(height, g.size.width * value))
             }
         }
         .frame(height: height)

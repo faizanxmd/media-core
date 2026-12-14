@@ -1,0 +1,62 @@
+{
+  "Neutral": {
+    "accent": "EEEDE9",
+    "deep": "343536",
+    "sky": ["414249", "828388", "bcbcbf", "eeeae1"],
+    "water": ["d9d8d4", "b2b3b6", "77797d", "2d2e35"],
+    "halo": ["fffcf4", "e6dfd4", "c8c8c4", "aeaeae"],
+    "sun": "fffbf2",
+    "reflection": "fffdf6",
+    "film": "c7c7c9",
+    "glint": "d7d8dc",
+    "shadows": ["323239", "2d2e33"]
+  },
+  "Mulberry": {
+    "accent": "CE94BC",
+    "deep": "743963",
+    "sky": ["503258", "98658f", "d493ae", "ffdbc2"],
+    "water": ["f8c6b7", "d69ab3", "935983", "342039"],
+    "halo": ["fff3db", "ffd6af", "e89aab", "ce719a"],
+    "sun": "fff0d8",
+    "reflection": "fff1df",
+    "film": "d6b9d0",
+    "glint": "e6b8df",
+    "shadows": ["342b40", "392539"]
+  },
+  "Dusty Rose": {
+    "accent": "E79CAF",
+    "deep": "783A49",
+    "sky": ["603044", "ad586e", "dc8e9c", "ffd3be"],
+    "water": ["f8bbae", "dd8d99", "aa5368", "47212e"],
+    "halo": ["fff4e6", "ffd6bd", "ee9c98", "cf7180"],
+    "sun": "fff0df",
+    "reflection": "fff1e7",
+    "film": "e0b6ba",
+    "glint": "e6b1b8",
+    "shadows": ["3d2935", "40242f"]
+  },
+  "Sand": {
+    "accent": "D4B896",
+    "deep": "684B32",
+    "sky": ["634b3c", "a47b52", "d7ad79", "ffe5b7"],
+    "water": ["fbd9a2", "deb37d", "986e49", "3e2c26"],
+    "halo": ["fff5e2", "ffe2b2", "e3b477", "d5a771"],
+    "sun": "fff4d9",
+    "reflection": "fff0cf",
+    "film": "dac4ac",
+    "glint": "f0d4af",
+    "shadows": ["393132", "392d27"]
+  },
+  "Denim": {
+    "accent": "91A8D6",
+    "deep": "374E7A",
+    "sky": ["263a59", "536d9c", "91a6cb", "edd5ce"],
+    "water": ["d3c9d4", "92a5cb", "526f9e", "202e47"],
+    "halo": ["fff9eb", "f5dfcf", "aebddc", "8da8d4"],
+    "sun": "fff2de",
+    "reflection": "f8f4ef",
+    "film": "bbc9e2",
+    "glint": "b9cdf0",
+    "shadows": ["252e41", "242c40"]
+  }
+}
