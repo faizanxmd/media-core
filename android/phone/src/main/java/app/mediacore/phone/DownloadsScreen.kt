@@ -1,23 +1,21 @@
 package app.mediacore.phone
 
 import android.widget.Toast
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -32,10 +30,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
@@ -104,27 +100,20 @@ fun DownloadsScreen(nav: Nav) {
         (nav.home?.movies.orEmpty() + nav.home?.shows.orEmpty()).associateBy({ it.displayTitle.lowercase() }, { it.poster })
     }
 
-    LazyColumn(Modifier.fillMaxSize(), state = nav.downloadsList, contentPadding = PaddingValues(bottom = 140.dp)) {
+    LazyColumn(Modifier.fillMaxSize().safeDrawingPadding(), state = nav.downloadsList, contentPadding = PaddingValues(bottom = 28.dp)) {
         item("title") {
-            Row(
-                Modifier.fillMaxWidth().padding(end = 20.dp),
-                verticalAlignment = Alignment.Bottom,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                PageTitle("Downloads")
-                if (admin) {
-                    Box(
-                        Modifier.size(38.dp).clip(CircleShape).background(Ink)
-                            .tap { nav.downloadsTab = 0; nav.adding = "" }
-                            .semantics { contentDescription = "Add a download" },
-                        contentAlignment = Alignment.Center,
-                    ) { Icon(AppIcons.Plus, null, tint = Base, modifier = Modifier.size(20.dp)) }
+            PhoneHeader("Downloads", nav::back) {
+                if (admin) IconTap(AppIcons.Plus, "Add a download", Modifier.size(48.dp)) {
+                    nav.downloadsTab = 0
+                    nav.adding = ""
                 }
             }
         }
-        item("seg") {
-            if (admin) Segmented(listOf("Server", "On Phone"), nav.downloadsTab, Modifier.padding(start = 16.dp, end = 16.dp, top = 22.dp, bottom = 20.dp)) { nav.downloadsTab = it }
-            else Spacer(Modifier.height(22.dp))
+        if (admin) item("seg") {
+            Row(Modifier.padding(start = 20.dp, bottom = 16.dp)) {
+                TextTab("This phone", tab == 1) { nav.downloadsTab = 1 }
+                TextTab("Server", tab == 0) { nav.downloadsTab = 0 }
+            }
         }
         if (tab == 0) {
             val jobs = nav.jobs
@@ -278,7 +267,7 @@ private fun LocalRow(it: Item, s: Offline.State?, onPlay: () -> Unit, onRetry: (
 private fun AddSheet(nav: Nav, onAdded: () -> Unit) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
-    val clipboard = LocalClipboardManager.current
+    val clipboard = LocalClipboard.current
     var url by remember { mutableStateOf(nav.adding.orEmpty()) }
     var kind by remember { mutableIntStateOf(guessKind(url)) }
     var title by remember { mutableStateOf("") }
@@ -310,7 +299,12 @@ private fun AddSheet(nav: Nav, onAdded: () -> Unit) {
             singleLine = false, keyboard = KeyboardType.Uri, ime = ImeAction.Done,
             leading = if (url.startsWith("magnet:", true)) AppIcons.Magnet else AppIcons.Link,
             trailing = {
-                if (url.isEmpty()) RowAction("Paste") { clipboard.getText()?.text?.let { t -> url = sharedLink(t) ?: t.trim(); kind = guessKind(url) } }
+                if (url.isEmpty()) RowAction("Paste") {
+                    scope.launch {
+                        clipboard.getClipEntry()?.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(ctx)?.toString()
+                            ?.let { t -> url = sharedLink(t) ?: t.trim(); kind = guessKind(url) }
+                    }
+                }
                 else IconTap(AppIcons.X, "Clear", iconSize = 17.dp) { url = "" }
             },
         )

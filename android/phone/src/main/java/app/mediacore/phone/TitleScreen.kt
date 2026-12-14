@@ -1,6 +1,10 @@
 package app.mediacore.phone
 
 import android.widget.Toast
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import app.mediacore.core.Brand
+import androidx.compose.ui.text.style.TextAlign
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -32,7 +36,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -56,7 +59,6 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -140,7 +142,14 @@ fun TitleScreen(nav: Nav, id: String) {
         mutableIntStateOf(main.seasons.indexOfFirst { s -> upNext != null && s.episodes.any { it.id == upNext.id } }.coerceAtLeast(0))
     }
     val onOffline = { it: Item, s: Offline.State? ->
-        if (s == null) scope.launch { Offline.download(it); offlineBump++ } else dropping = it to s.done
+        if (s == null) scope.launch {
+            try {
+                Offline.download(it)
+                offlineBump++
+            } catch (e: java.io.IOException) {
+                Toast.makeText(ctx, e.message ?: "Couldn’t download this title", Toast.LENGTH_LONG).show()
+            }
+        } else dropping = it to s.done
         Unit
     }
     val bottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding() + 40.dp
@@ -157,7 +166,7 @@ fun TitleScreen(nav: Nav, id: String) {
             item("seasons") {
                 Pills(
                     main.seasons.map { it.title }, season,
-                    Modifier.horizontalScroll(rememberScrollState()).padding(start = 22.dp, end = 22.dp, top = 34.dp, bottom = 18.dp),
+                    Modifier.horizontalScroll(rememberScrollState()).padding(start = 22.dp, end = 22.dp, top = 12.dp, bottom = 10.dp),
                 ) { season = it }
             }
             items(main.seasons.getOrNull(season)?.episodes.orEmpty(), key = { it.id }) { ep ->
@@ -206,71 +215,100 @@ fun TitleScreen(nav: Nav, id: String) {
     }
 }
 
-/** The picture, then the name, one quiet line of facts, two lines of story, Resume, and three round actions. */
+/** Keep the primary actions above the synopsis, even with long titles. */
 @Composable
 private fun Head(
     nav: Nav, main: Item, target: Item?, show: Boolean, allWatched: Boolean, bump: Int,
     onPlay: (Boolean) -> Unit, onWatched: () -> Unit, onDetails: () -> Unit,
     onOffline: (Item, Offline.State?) -> Unit, onFix: () -> Unit, onDelete: () -> Unit,
 ) {
-    val heroH = (LocalConfiguration.current.screenWidthDp * 1.08f).dp
+    val ctx = LocalContext.current
+    val config = LocalConfiguration.current
+    val compact = config.screenWidthDp < 360 || config.fontScale > 1.15f
+    val artHeight = minOf(config.screenWidthDp * .50f, config.screenHeightDp * if (compact) .18f else .25f).dp
     var menu by remember { mutableStateOf(false) }
-    Box(Modifier.fillMaxWidth()) {
-        Box(Modifier.fillMaxWidth().height(heroH)) {
-            AsyncImage(main.banner ?: main.wide, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
-            Box(Modifier.fillMaxSize().background(DetailMelt))
-        }
-        Row(Modifier.fillMaxWidth().statusBarsPadding().padding(start = 16.dp, end = 16.dp, top = 8.dp)) {
-            RoundButton(AppIcons.BackLine, "Back", bg = Base.copy(alpha = 0.42f)) { nav.back() }
-            Spacer(Modifier.weight(1f))
-            if (nav.admin) Box {
-                RoundButton(AppIcons.More, "More", bg = Base.copy(alpha = 0.42f)) { menu = true }
-                DropdownMenu(menu, { menu = false }, shape = RoundedCornerShape(14.dp), containerColor = Overlay, tonalElevation = 0.dp, shadowElevation = 8.dp) {
+    var favourite by remember(main.id, Api.viewer()) { mutableStateOf(main.id in favourites(ctx)) }
+    Column(Modifier.fillMaxWidth().statusBarsPadding()) {
+        PhoneHeader(if (show) "Series" else "Movie", nav::back) {
+            IconTap(AppIcons.More, "More", Modifier.size(48.dp), Ink, 22.dp) { menu = true }
+            PopupList(menu, { menu = false }) {
+                if (target != null) MenuLine("Play from start", AppIcons.ReplayLine) { menu = false; onPlay(true) }
+                MenuLine(if (allWatched) "Mark as unwatched" else "Mark as watched", AppIcons.Watched) { menu = false; onWatched() }
+                MenuLine("Media information", AppIcons.InfoLine) { menu = false; onDetails() }
+                if (nav.admin) {
                     DropdownMenuItem(text = { Text("Fix match", style = Type.Label) }, onClick = { menu = false; onFix() })
-                    DropdownMenuItem(text = { Text("Delete from disk", style = Type.Label.copy(color = Red)) }, onClick = { menu = false; onDelete() })
+                    DropdownMenuItem(text = { Text("Delete from disk", style = Type.Label, color = Red) }, onClick = { menu = false; onDelete() })
                 }
             }
         }
-        Column(Modifier.padding(top = heroH - 112.dp).padding(horizontal = 22.dp)) {
-            BigTitle(main.displayTitle, light = false)
-            val len = if (show) 0L else main.durMs.takeIf { it > 0 } ?: ((main.meta?.runtime ?: 0) * 60000L)
-            val facts = listOfNotNull(main.displayYear.takeIf { it > 0 }?.toString(), len.takeIf { it > 0 }?.let(::hm)) +
-                formats(target?.info ?: main.info).take(2)
-            if (facts.isNotEmpty()) Text(facts.joinToString(" · "), style = Type.Body.figures().copy(fontSize = 13.5.sp, color = Muted), modifier = Modifier.padding(top = 14.dp))
-            val story = main.meta?.overview.orEmpty()
-            if (story.isNotEmpty()) Text(
-                story, style = Type.Body.copy(color = Ink.copy(alpha = 0.68f), lineHeight = 21.sp),
-                maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 12.dp),
-            )
-            val left = timeLeft(target)
-            val ep = if (target?.isEpisode == true) " ${target.code}" else ""
-            WhitePill(
-                (if (left != null) "Resume" else "Play") + ep,
-                Modifier.fillMaxWidth().padding(top = 22.dp),
-                icon = AppIcons.PlayFill, quiet = left, height = 54.dp, enabled = target != null,
-            ) { onPlay(false) }
-            Row(Modifier.fillMaxWidth().padding(top = 22.dp), horizontalArrangement = Arrangement.SpaceAround) {
-                QuickAction(AppIcons.ReplayLine, "Replay") { onPlay(true) }
-                QuickAction(AppIcons.Watched, "Watched", on = allWatched, onClick = onWatched)
-                if (!show && target != null) {
-                    val s = offlineState(target.id, bump)
-                    QuickAction(null, if (s?.done == true) "On phone" else "Download", glyph = { OfflineGlyph(s, 52.dp) }) { onOffline(target, s) }
+        Column(Modifier.padding(horizontal = Side)) {
+            var expanded by remember(main.id) { mutableStateOf(false) }
+            Text(main.displayTitle, style = if (compact) Type.CompactTitle else Type.FeaturedTitle,
+                maxLines = if (expanded) Int.MAX_VALUE else 3, overflow = TextOverflow.Ellipsis, modifier = Modifier.tap { expanded = !expanded })
+            val len = main.durMs.takeIf { it > 0 } ?: ((main.meta?.runtime ?: 0) * 60000L)
+            val facts = listOfNotNull(main.displayYear.takeIf { it > 0 }?.toString(),
+                if (show) "${main.seasons.size} seasons" else len.takeIf { it > 0 }?.let(::hm),
+                main.meta?.genres?.firstOrNull())
+            Row(Modifier.padding(top = 8.dp, bottom = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(facts.joinToString(" · "), style = Type.Small.figures(), color = Muted,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+                val source = target ?: main
+                val info = source.raw.optJSONObject("info")
+                QualityBadge(qualityClass(info?.optInt("w") ?: 0, info?.optInt("h") ?: 0) ?: source.info?.res)
+            }
+            if (!show && main.wide != null) Art(main.banner ?: main.wide, main.displayTitle,
+                Modifier.fillMaxWidth().height(artHeight).tap(target != null) { onPlay(false) }) {
+                CardProgress(main.progress)
+            }
+            Row(Modifier.fillMaxWidth().padding(top = if (show) 0.dp else 14.dp), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(9.dp)) {
+                val left = timeLeft(target)
+                val label = if (left != null) "Resume" else "Play"
+                val extra = if (target?.isEpisode == true) target.code else left
+                WhitePill(if (extra != null && !compact) "$label · $extra" else label,
+                    Modifier.weight(1f), icon = AppIcons.Play, height = 48.dp, enabled = target != null) { onPlay(false) }
+                IconTap(if (favourite) AppIcons.HeartOn else AppIcons.Heart, if (favourite) "Remove from favourites" else "Add to favourites",
+                    Modifier.size(48.dp).clip(CardShape).background(Lift), if (favourite) Brand.accent.ink else Ink, 21.dp) {
+                    favourite = toggleFavourite(ctx, main.id)
                 }
-                QuickAction(AppIcons.InfoLine, "Details", onClick = onDetails)
+                if (target != null) {
+                    val status = offlineState(target.id, bump)
+                    Box(Modifier.size(48.dp).clip(CardShape).background(Lift).semantics {
+                        contentDescription = when {
+                            status == null -> "Download"
+                            status.done -> "Remove download"
+                            else -> "Stop download"
+                        }
+                    }.tap { onOffline(target, status) }, contentAlignment = Alignment.Center) {
+                        OfflineGlyph(status, 48.dp)
+                    }
+                }
+            }
+            if (compact && target != null) {
+                val context = listOfNotNull(target.code.takeIf { target.isEpisode }, timeLeft(target))
+                if (context.isNotEmpty()) Text(context.joinToString(" · "), style = Type.Small, color = Muted, modifier = Modifier.padding(top = 6.dp))
+            }
+            if (!show) {
+                val meta = main.meta
+                if (!meta?.overview.isNullOrBlank()) {
+                    Text("Synopsis", style = Type.Section, modifier = Modifier.padding(top = 22.dp, bottom = 8.dp))
+                    Text(meta?.overview.orEmpty(), style = Type.Body.copy(fontSize = 16.sp, lineHeight = 24.sp), color = Ink.copy(alpha = .86f))
+                }
+                Text("Film details", style = Type.Section, modifier = Modifier.padding(top = 22.dp, bottom = 8.dp))
+                listOf("Directed by" to meta?.director.orEmpty().joinToString(),
+                    "Studio" to meta?.studio.orEmpty(), "Music" to meta?.music.orEmpty().joinToString(),
+                    "Genres" to meta?.genres.orEmpty().joinToString()).forEach { (label, value) ->
+                    if (value.isNotBlank()) Row(Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
+                        Text(label, style = Type.Body, color = Muted, modifier = Modifier.weight(.38f))
+                        Text(value, style = Type.Row, modifier = Modifier.weight(.62f), textAlign = TextAlign.End)
+                    }
+                }
+                Row(Modifier.fillMaxWidth().heightIn(min = 52.dp).tap(onClick = onDetails), verticalAlignment = Alignment.CenterVertically) {
+                    Text("Picture, sound & subtitles", style = Type.Row, modifier = Modifier.weight(1f))
+                    Icon(AppIcons.Chevron, null, tint = Muted, modifier = Modifier.size(18.dp))
+                }
             }
         }
-    }
-}
-
-/** A round 52 dp button with its word under it. [on] is a state that stays, like watched. */
-@Composable
-private fun QuickAction(icon: androidx.compose.ui.graphics.vector.ImageVector?, label: String, on: Boolean = false, glyph: (@Composable () -> Unit)? = null, onClick: () -> Unit) {
-    Column(Modifier.width(76.dp).tap(onClick = onClick), horizontalAlignment = Alignment.CenterHorizontally) {
-        Box(Modifier.size(52.dp).clip(CircleShape).background(if (on) Ink else Raised), contentAlignment = Alignment.Center) {
-            if (icon != null) Icon(icon, null, tint = if (on) Base else Ink, modifier = Modifier.size(21.dp))
-            glyph?.invoke()
-        }
-        Text(label, style = Type.Caption.copy(fontSize = 11.5.sp, fontWeight = FontWeight.Medium, color = Muted), maxLines = 1, modifier = Modifier.padding(top = 8.dp))
     }
 }
 

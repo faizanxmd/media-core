@@ -1,5 +1,6 @@
 package app.mediacore.phone
 
+import app.mediacore.core.Brand
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
@@ -20,14 +21,10 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.layout
-import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.em
-import androidx.compose.ui.unit.sp
 import app.mediacore.core.Info
 import app.mediacore.core.Item
 import app.mediacore.core.hm
@@ -48,41 +45,22 @@ fun Modifier.bleed(side: Dp): Modifier = layout { m, c ->
     layout(c.maxWidth, p.height) { p.place(-extra / 2, 0) }
 }
 
-/** Big tracked capitals, the way a title card sets them: "DUNE" over a smaller "PART TWO" after a colon. */
+/** Preserve the title's casing and punctuation, including subtitles after a colon. */
 @Composable
-fun BigTitle(name: String, modifier: Modifier = Modifier, center: Boolean = false, light: Boolean = true) {
-    val main = name.substringBefore(": ").uppercase()
-    val second = name.substringAfter(": ", "").uppercase()
-    val size = when {
-        main.length <= 8 -> if (light) 46 else 40
-        main.length <= 14 -> if (light) 34 else 32
-        else -> 26
-    }
-    val align = if (center) TextAlign.Center else TextAlign.Start
-    Column(modifier) {
-        Text(
-            main,
-            style = TextStyle(
-                fontFamily = Inter, color = Color(0xFFFFF8F0), fontSize = size.sp, lineHeight = (size * 1.08).sp,
-                fontWeight = if (light) FontWeight.Light else FontWeight.Bold, letterSpacing = if (light) 0.22.em else 0.12.em,
-                textAlign = align,
-            ),
-            maxLines = 3, overflow = TextOverflow.Ellipsis, modifier = Modifier.fillMaxWidth(),
-        )
-        if (second.isNotEmpty()) Text(
-            second,
-            style = TextStyle(fontFamily = Inter, color = Ink.copy(alpha = 0.8f), fontSize = 13.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 0.45.em, textAlign = align),
-            maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
-        )
-    }
+fun BigTitle(name: String, modifier: Modifier = Modifier, center: Boolean = false) {
+    Text(
+        name, style = Type.FeaturedTitle,
+        textAlign = if (center) TextAlign.Center else TextAlign.Start,
+        maxLines = 3, overflow = TextOverflow.Ellipsis, modifier = modifier.fillMaxWidth(),
+    )
 }
 
-/** A hairline of progress on a picture's bottom edge: faint track, white fill. */
+/** A hairline of progress on a picture's bottom edge: faint track, accent fill. */
 @Composable
 fun BoxScope.CardProgress(f: Float) {
     if (f <= 0f) return
     Box(Modifier.align(Alignment.BottomStart).fillMaxWidth().height(2.dp).background(Color.White.copy(alpha = 0.22f))) {
-        Box(Modifier.fillMaxWidth(f).height(2.dp).background(Ink))
+        Box(Modifier.fillMaxWidth(f).height(2.dp).background(Brand.accent.ink))
     }
 }
 

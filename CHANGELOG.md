@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 - Media Core opens through the lens in the wordmark on Android phone, TV, Mac and the web manager. Skip the opening with a tap or click, or disable motion in system settings.
+- Phone Home now keeps Continue watching above the collection. Search, Downloads, profiles and Settings are accessible from the header. Set the grid density, show movie and series filters, or save favourites on this phone.
+- Android phone uses Figtree throughout the interface and Newsreader for featured titles, preserving original casing and punctuation.
 - Keep Mac app panels and Android TV system bars dark when the device uses light mode.
 - The Mac Dock icon has a recessed lens. The running Dock icon, Android launcher icon and TV banner now follow your accent choice.
 - Media Core now uses the Horizon icon and Studio wordmark. Choose Neutral, Mulberry, Dusty Rose, Sand or Denim on TV, phone, Mac and the web manager to change controls and the reflection inside the logo.

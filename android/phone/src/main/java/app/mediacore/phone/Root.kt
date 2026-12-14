@@ -5,32 +5,20 @@ import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBars
-import androidx.compose.foundation.layout.windowInsetsBottomHeight
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
-import androidx.compose.ui.input.nestedscroll.NestedScrollSource
-import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.unit.dp
 import app.mediacore.core.Api
 import app.mediacore.core.objects
 import kotlinx.coroutines.delay
 import org.json.JSONObject
 
-/** The three tabs under the floating pill; a title page covers everything. */
+/** Home owns the collection. Other screens are pushed on top. */
 @Composable
 fun Root(nav: Nav, onUpdate: () -> Unit) {
     val ctx = LocalContext.current
@@ -97,39 +85,17 @@ fun Root(nav: Nav, onUpdate: () -> Unit) {
             nav.adding = null
         }
     }
-    // scrolling down folds the pill to one circle; scrolling up opens it again
-    val fold = remember {
-        object : NestedScrollConnection {
-            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
-                if (available.y < -6f) nav.collapsed = true else if (available.y > 6f) nav.collapsed = false
-                return Offset.Zero
-            }
-        }
-    }
     Box(Modifier.fillMaxSize().background(Base)) {
         BackHandler(enabled = nav.stack.size > 1) { nav.back() }
-        val s = nav.stack.last()
-        if (s is Screen.Detail) {
-            key(s) { FadeIn { TitleScreen(nav, s.id) } }
-        } else {
-            Box(Modifier.fillMaxSize().nestedScroll(fold)) {
-                key(s) {
-                    FadeIn {
-                        when (s) {
-                            Screen.Downloads -> DownloadsScreen(nav)
-                            Screen.Manage -> ManageScreen(nav, onUpdate)
-                            else -> HomeScreen(nav)
-                        }
-                    }
+        val screen = nav.stack.last()
+        key(screen) {
+            FadeIn {
+                when (screen) {
+                    Screen.Downloads -> DownloadsScreen(nav)
+                    Screen.Manage -> ManageScreen(nav, onUpdate)
+                    is Screen.Detail -> TitleScreen(nav, screen.id)
+                    Screen.Home -> HomeScreen(nav)
                 }
-            }
-            if (Sheets.open == 0) {
-                // content melts away under the pill
-                Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth()) {
-                    Box(Modifier.fillMaxWidth().height(110.dp).background(Brush.verticalGradient(0f to Base.copy(alpha = 0f), 0.5f to Base.copy(alpha = 0.7f), 1f to Base.copy(alpha = 0.95f))))
-                    Box(Modifier.fillMaxWidth().windowInsetsBottomHeight(WindowInsets.navigationBars).background(Base.copy(alpha = 0.95f)))
-                }
-                FloatingNav(nav)
             }
         }
     }
@@ -154,7 +120,7 @@ private fun WhoAmI(nav: Nav) {
 
 private fun parseMe(j: JSONObject) = Me(j.optString("id"), j.optString("name"), j.optString("role"))
 
-/** On an admin phone: devices asking to pair and downloads under way, for the pill's dots. */
+/** On an admin phone: devices asking to pair and downloads under way, for the Home menu. */
 @Composable
 private fun AdminWatch(nav: Nav) {
     LaunchedEffect(nav.admin, nav.visible) {

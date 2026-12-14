@@ -9,6 +9,7 @@ import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
+import app.mediacore.core.StudioOpening
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
 import androidx.compose.foundation.lazy.LazyListState
@@ -39,7 +40,6 @@ sealed interface Screen {
     data class Detail(val id: String) : Screen
 }
 
-enum class Tab { Home, Downloads, Manage }
 
 /** Who this phone is to the server, from /api/v1/me: an admin phone also runs the server from here. */
 data class Me(val id: String, val name: String, val role: String) {
@@ -53,12 +53,17 @@ class Nav {
     var home by mutableStateOf<Home?>(null)
     var homeJson: String? = null // what [home] was parsed from: an identical answer changes nothing on screen
     val homeGrid = LazyGridState()
+    val shelf = LazyListState()
+    val searchList = LazyListState()
+    val favouriteGrid = LazyGridState()
+    var collection by mutableStateOf(HomeCollection.Home)
+    val searching = mutableStateOf(false)
     val downloadsList = LazyListState()
     val manageList = LazyListState()
     val titles = mutableMapOf<String, JSONObject>() // each title page's last answer
     var query = ""
     var filter by mutableIntStateOf(0) // Home's library: All, Films, Shows
-    var downloadsTab by mutableIntStateOf(0) // Server, On Phone
+    var downloadsTab by mutableIntStateOf(1) // Server, On Phone
     var jobs by mutableStateOf<List<JSONObject>?>(null) // the server's downloads, last seen
     var update by mutableStateOf(false) // a newer app build is on the server
     var me by mutableStateOf<Me?>(null)
@@ -66,31 +71,11 @@ class Nav {
     var visible by mutableStateOf(false) // the app is on screen: pollers run only then
     var waitingPairs by mutableIntStateOf(0) // devices asking to pair (a dot on Manage)
     var activeJobs by mutableIntStateOf(0) // server downloads under way (a dot on Downloads)
-    var collapsed by mutableStateOf(false) // the floating pill folded to one circle
     var profilesLoaded by mutableStateOf(false)
     var profilePicked by mutableStateOf(false)
     var profiles by mutableStateOf<List<Pair<String, String>>>(emptyList())
 
     val admin: Boolean get() = me?.admin == true
-
-    val tab: Tab get() = when (stack.lastOrNull { it !is Screen.Detail }) {
-        Screen.Downloads -> Tab.Downloads
-        Screen.Manage -> Tab.Manage
-        else -> Tab.Home
-    }
-
-    /** The pill: Home is always underneath, so Back from a tab lands on Home. */
-    fun go(t: Tab) {
-        if (t == tab && stack.size == (if (t == Tab.Home) 1 else 2)) return
-        stack.clear()
-        stack.add(Screen.Home)
-        when (t) {
-            Tab.Downloads -> stack.add(Screen.Downloads)
-            Tab.Manage -> stack.add(Screen.Manage)
-            Tab.Home -> {}
-        }
-        collapsed = false
-    }
 
     fun open(s: Screen) { stack.add(s) }
     fun back() { if (stack.size > 1) stack.removeAt(stack.lastIndex) }
@@ -117,12 +102,18 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         Api.init(this)
         Api.connect(intent?.data)
-        Offline.init(this)
+        Offline.init(this, overMetered = !phoneSettings(this).getBoolean("wifi", true))
         // always light icons: the app is dark whatever the phone's own theme is
         val bars = SystemBarStyle.dark(Color.TRANSPARENT)
         enableEdgeToEdge(statusBarStyle = bars, navigationBarStyle = bars)
         if (savedInstanceState == null) takeShare(intent)
-        setContent { AppTheme { if (Api.needsPair) PairScreen { nav.refresh++ } else Root(nav, ::installUpdate) } }
+        setContent {
+            AppTheme {
+                StudioOpening(savedInstanceState == null && intent.action == android.content.Intent.ACTION_MAIN) {
+                    if (Api.needsPair) PairScreen { nav.refresh++ } else Root(nav, ::installUpdate)
+                }
+            }
+        }
     }
 
     // while the app sits open, pick up what's being watched on other devices
@@ -147,7 +138,9 @@ class MainActivity : ComponentActivity() {
         val link = sharedLink(intent.getStringExtra(Intent.EXTRA_TEXT)) ?: return
         nav.adding = link
         nav.downloadsTab = 0
-        nav.go(Tab.Downloads)
+        nav.stack.clear()
+        nav.stack.add(Screen.Home)
+        nav.open(Screen.Downloads)
     }
 
     override fun onPause() {

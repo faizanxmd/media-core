@@ -1,7 +1,10 @@
-@file:OptIn(ExperimentalTextApi::class)
+@file:OptIn(androidx.compose.ui.text.ExperimentalTextApi::class)
 
 package app.mediacore.phone
 
+import app.mediacore.core.Brand
+import androidx.compose.foundation.Image
+import androidx.compose.ui.res.painterResource
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
@@ -38,7 +41,6 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
@@ -53,11 +55,9 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -71,14 +71,12 @@ import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.text.ExperimentalTextApi
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
@@ -94,19 +92,19 @@ import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.launch
 
-// The phone's look: monochrome graphite and white (notes/phone-mockups.html, v4). A value that isn't here doesn't get used.
+// Graphite surfaces and type stay neutral. Brand.accent supplies the selected colour.
 val Base = Color(0xFF0B0C0F) // every page
 val Raised = Color(0xFF13151B) // grouped panels, sheets, empty art
 val Overlay = Color(0xFF1C1F27) // round buttons, fields, controls at rest
 val Lift = Color(0xFF252933) // the selected segment, quiet buttons on a panel
-val Ink = Color(0xFFF2F4F8) // titles, progress, the one white button
+val Ink = Color(0xFFF2F4F8) // titles and controls
 val Muted = Color(0xFF9BA1AE) // everything secondary
 val Faint = Color(0xFF68707E) // meta lines, labels
 val Off = Color(0xFF7E8492) // idle tab icons
 val Red = Color(0xFFD96B6B) // destructive, and errors
 val Amber = Color(0xFFD9A441) // paused
 val Hair = Color.White.copy(alpha = 0.055f) // dividers inside a panel
-val Rim = Color.White.copy(alpha = 0.12f) // the floating pill's one border
+val Rim = Color.White.copy(alpha = 0.12f) // fine dividers on dark surfaces
 
 val CardShape = RoundedCornerShape(10.dp) // posters, stills, small panels
 val ArtShape = RoundedCornerShape(12.dp) // wide cards
@@ -114,34 +112,43 @@ val GroupShape = RoundedCornerShape(18.dp) // grouped lists
 val Side = 20.dp // the page's side margin
 val ButtonHeight = 48.dp // the smallest thing a thumb should have to hit
 
-private fun weight(w: Int) = FontVariation.Settings(FontVariation.weight(w))
-
-val Inter = FontFamily(
-    Font(R.font.inter, FontWeight.Light, variationSettings = weight(300)),
-    Font(R.font.inter, FontWeight.Normal, variationSettings = weight(420)),
-    Font(R.font.inter, FontWeight.Medium, variationSettings = weight(530)),
-    Font(R.font.inter, FontWeight.SemiBold, variationSettings = weight(600)),
-    Font(R.font.inter, FontWeight(650), variationSettings = weight(650)),
-    Font(R.font.inter, FontWeight.Bold, variationSettings = weight(700)),
+private val Figtree = FontFamily(
+    listOf(300, 400, 500, 600, 650, 700).map { w ->
+        Font(R.font.figtree, FontWeight(w), variationSettings = FontVariation.Settings(FontVariation.weight(w)))
+    },
 )
 
 val W650 = FontWeight(650)
 
+// Newsreader belongs to the featured work. Navigation and library labels stay in Figtree.
+private fun featuredTitle(size: Int, line: Int): TextStyle {
+    val weight = FontWeight(480)
+    val settings = FontVariation.Settings(FontVariation.weight(weight.weight), FontVariation.Setting("opsz", size.toFloat()))
+    return TextStyle(
+        fontFamily = FontFamily(Font(R.font.newsreader, weight, variationSettings = settings)),
+        fontWeight = weight, color = Ink, fontSize = size.sp, lineHeight = line.sp, letterSpacing = (-0.028).em,
+    )
+}
+
 object Type {
-    val Page = TextStyle(fontFamily = Inter, color = Ink, fontSize = 30.sp, lineHeight = 33.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.025).em)
-    val Display = TextStyle(fontFamily = Inter, color = Ink, fontSize = 28.sp, lineHeight = 32.sp, fontWeight = FontWeight.Bold)
-    val Title = TextStyle(fontFamily = Inter, color = Ink, fontSize = 20.sp, lineHeight = 24.sp, fontWeight = FontWeight.SemiBold)
-    val Section = TextStyle(fontFamily = Inter, color = Ink, fontSize = 19.sp, lineHeight = 24.sp, fontWeight = W650, letterSpacing = (-0.015).em)
-    val Heading = TextStyle(fontFamily = Inter, color = Ink, fontSize = 16.sp, lineHeight = 20.sp, fontWeight = FontWeight.SemiBold)
-    val Card = TextStyle(fontFamily = Inter, color = Ink, fontSize = 15.sp, lineHeight = 20.sp, fontWeight = FontWeight.SemiBold, letterSpacing = (-0.01).em)
-    val Row = TextStyle(fontFamily = Inter, color = Ink, fontSize = 15.sp, lineHeight = 20.sp, fontWeight = FontWeight.Medium, letterSpacing = (-0.01).em)
-    val Button = TextStyle(fontFamily = Inter, color = Base, fontSize = 15.sp, lineHeight = 20.sp, fontWeight = W650, letterSpacing = (-0.005).em)
-    val Body = TextStyle(fontFamily = Inter, color = Ink, fontSize = 14.sp, lineHeight = 21.sp, fontWeight = FontWeight.Normal)
-    val Label = TextStyle(fontFamily = Inter, color = Ink, fontSize = 14.sp, lineHeight = 20.sp, fontWeight = FontWeight.SemiBold)
-    val Small = TextStyle(fontFamily = Inter, color = Ink, fontSize = 13.sp, lineHeight = 18.sp, fontWeight = FontWeight.Medium)
-    val Sub = TextStyle(fontFamily = Inter, color = Faint, fontSize = 12.5.sp, lineHeight = 17.sp, fontWeight = FontWeight.Normal)
-    val Meta = TextStyle(fontFamily = Inter, color = Ink, fontSize = 12.sp, lineHeight = 16.sp, fontWeight = FontWeight.Medium)
-    val Caption = TextStyle(fontFamily = Inter, color = Ink, fontSize = 11.sp, lineHeight = 14.sp, fontWeight = FontWeight.SemiBold)
+    val Shelf = featuredTitle(22, 24)
+    val CompactTitle = featuredTitle(27, 30)
+    val FeaturedTitle = featuredTitle(32, 35)
+    val PlayerTitle = featuredTitle(20, 23)
+    val Page = TextStyle(fontFamily = Figtree, color = Ink, fontSize = 30.sp, lineHeight = 33.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.025).em)
+    val Display = TextStyle(fontFamily = Figtree, color = Ink, fontSize = 28.sp, lineHeight = 32.sp, fontWeight = FontWeight.Bold)
+    val Title = TextStyle(fontFamily = Figtree, color = Ink, fontSize = 20.sp, lineHeight = 24.sp, fontWeight = FontWeight.SemiBold)
+    val Section = TextStyle(fontFamily = Figtree, color = Ink, fontSize = 19.sp, lineHeight = 24.sp, fontWeight = W650, letterSpacing = (-0.015).em)
+    val Heading = TextStyle(fontFamily = Figtree, color = Ink, fontSize = 16.sp, lineHeight = 20.sp, fontWeight = FontWeight.SemiBold)
+    val Card = TextStyle(fontFamily = Figtree, color = Ink, fontSize = 15.sp, lineHeight = 20.sp, fontWeight = FontWeight.SemiBold, letterSpacing = (-0.01).em)
+    val Row = TextStyle(fontFamily = Figtree, color = Ink, fontSize = 15.sp, lineHeight = 20.sp, fontWeight = FontWeight.Medium, letterSpacing = (-0.01).em)
+    val Button = TextStyle(fontFamily = Figtree, color = Base, fontSize = 15.sp, lineHeight = 20.sp, fontWeight = W650, letterSpacing = (-0.005).em)
+    val Body = TextStyle(fontFamily = Figtree, color = Ink, fontSize = 14.sp, lineHeight = 21.sp, fontWeight = FontWeight.Normal)
+    val Label = TextStyle(fontFamily = Figtree, color = Ink, fontSize = 14.sp, lineHeight = 20.sp, fontWeight = FontWeight.SemiBold)
+    val Small = TextStyle(fontFamily = Figtree, color = Ink, fontSize = 13.sp, lineHeight = 18.sp, fontWeight = FontWeight.Medium)
+    val Sub = TextStyle(fontFamily = Figtree, color = Faint, fontSize = 12.5.sp, lineHeight = 17.sp, fontWeight = FontWeight.Normal)
+    val Meta = TextStyle(fontFamily = Figtree, color = Ink, fontSize = 12.sp, lineHeight = 16.sp, fontWeight = FontWeight.Medium)
+    val Caption = TextStyle(fontFamily = Figtree, color = Ink, fontSize = 11.sp, lineHeight = 14.sp, fontWeight = FontWeight.SemiBold)
 }
 
 /** Digits of one width, for values that change or stack. */
@@ -151,11 +158,11 @@ fun TextStyle.figures() = copy(fontFeatureSettings = "tnum")
 fun AppTheme(content: @Composable () -> Unit) {
     MaterialTheme(
         colorScheme = darkColorScheme(
-            background = Base, surface = Base, primary = Ink, onPrimary = Base,
+            background = Base, surface = Base, primary = Brand.accent.ink, onPrimary = Base,
             onBackground = Ink, onSurface = Ink, surfaceVariant = Raised, onSurfaceVariant = Muted,
         ),
     ) {
-        CompositionLocalProvider(LocalTextStyle provides TextStyle(fontFamily = Inter, color = Ink), content = content)
+        CompositionLocalProvider(LocalTextStyle provides TextStyle(fontFamily = Figtree, color = Ink), content = content)
     }
 }
 
@@ -163,7 +170,7 @@ fun AppTheme(content: @Composable () -> Unit) {
 object Motion {
     const val FadeInMs = 160 // pages, controls and panels appearing
     const val FadeOutMs = 200 // and leaving
-    const val Damping = 0.78f // the pill's springs: a little give, no wobble
+    const val Damping = 0.78f // a little give without wobble
     const val Stiffness = 420f
 }
 
@@ -184,7 +191,7 @@ fun Modifier.tap(enabled: Boolean = true, onClick: () -> Unit): Modifier = compo
 
 // ---------- buttons ----------
 
-/** The one white button on a page: Play, Resume, Approve, Add. [quiet] is the soft words after the label. */
+/** The primary button on a page: Play, Resume, Approve, Add. [quiet] is the soft words after the label. */
 @Composable
 fun WhitePill(
     label: String,
@@ -196,8 +203,8 @@ fun WhitePill(
     onClick: () -> Unit,
 ) {
     Row(
-        modifier.height(height).clip(CircleShape).background(if (enabled) Ink else Ink.copy(alpha = 0.4f))
-            .tap(enabled, onClick).padding(horizontal = 24.dp),
+        modifier.height(height).clip(CardShape).background(if (enabled) Brand.accent.ink else Ink.copy(alpha = 0.4f))
+            .tap(enabled, onClick).padding(horizontal = 12.dp),
         horizontalArrangement = Arrangement.Center,
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -211,7 +218,7 @@ fun WhitePill(
 @Composable
 fun GreyPill(label: String, modifier: Modifier = Modifier, height: Dp = 46.dp, color: Color = Muted, bg: Color = Lift, onClick: () -> Unit) {
     Box(
-        modifier.height(height).clip(CircleShape).background(bg).tap(onClick = onClick).padding(horizontal = 16.dp),
+        modifier.height(height).clip(CardShape).background(bg).tap(onClick = onClick).padding(horizontal = 16.dp),
         contentAlignment = Alignment.Center,
     ) { Text(label, style = Type.Label.copy(color = color), maxLines = 1) }
 }
@@ -241,11 +248,11 @@ fun WordButton(text: String, onClick: () -> Unit) {
     ) { Text(text, style = Type.Label, maxLines = 1) }
 }
 
-/** Soft choice pills: All / Films / Shows, Season 1 / Season 2. */
+/** Text tabs for season selection. */
 @Composable
 fun Pills(options: List<String>, selected: Int, modifier: Modifier = Modifier, onPick: (Int) -> Unit) {
     Row(modifier, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        options.forEachIndexed { i, o -> Pill(o, i == selected) { onPick(i) } }
+        options.forEachIndexed { i, o -> TextTab(o, i == selected) { onPick(i) } }
     }
 }
 
@@ -281,12 +288,6 @@ fun Segmented(options: List<String>, selected: Int, modifier: Modifier = Modifie
 }
 
 // ---------- pages and grouped lists ----------
-
-/** A tab's big title under the status bar. */
-@Composable
-fun PageTitle(text: String) {
-    Text(text, style = Type.Page, modifier = Modifier.statusBarsPadding().padding(start = 22.dp, end = 22.dp, top = 20.dp))
-}
 
 /** The small grey words over a group. */
 @Composable
@@ -347,29 +348,20 @@ fun RowQuiet(text: String, color: Color = Faint) {
     Text(text, style = Type.Small.figures().copy(color = color, fontWeight = FontWeight.Normal), maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.widthIn(max = 200.dp))
 }
 
-/** A thin white bar on a faint track. [dim] for something paused. */
+/** A thin accent bar on a faint track. [dim] for something paused. */
 @Composable
 fun ProgressBar(f: Float, modifier: Modifier = Modifier, dim: Boolean = false) {
     Box(modifier.fillMaxWidth().height(3.dp).clip(CircleShape).background(Color.White.copy(alpha = 0.1f))) {
-        Box(Modifier.fillMaxWidth(f.coerceIn(0f, 1f)).height(3.dp).clip(CircleShape).background(if (dim) Faint else Ink))
+        Box(Modifier.fillMaxWidth(f.coerceIn(0f, 1f)).height(3.dp).clip(CircleShape).background(if (dim) Faint else Brand.accent.ink))
     }
 }
 
 // ---------- sheets ----------
 
-/** How many sheets are open: the floating pill steps aside while any is. */
-object Sheets {
-    var open by mutableIntStateOf(0)
-}
-
 /** A matte panel rising from the bottom over a dark veil. Back or a tap on the veil closes it. */
 @Composable
 fun Sheet(onDismiss: () -> Unit, title: String? = null, content: @Composable ColumnScope.() -> Unit) {
     BackHandler(onBack = onDismiss)
-    DisposableEffect(Unit) {
-        Sheets.open++
-        onDispose { Sheets.open-- }
-    }
     val shown = remember { MutableTransitionState(false).apply { targetState = true } }
     val scope = rememberCoroutineScope()
     val dragY = remember { Animatable(0f) }
@@ -514,38 +506,9 @@ fun EmptyNote(title: String, body: String? = null, modifier: Modifier = Modifier
 
 // ---------- the brand ----------
 
-/** The machined disc: a brushed-metal ring around a dark well with a bright hub. */
-@Composable
-fun Disc(size: Dp, modifier: Modifier = Modifier) {
-    Canvas(modifier.size(size)) {
-        val r = this.size.minDimension / 2
-        drawCircle(
-            Brush.sweepGradient(
-                0f to Color(0xFF2A2D33), 0.078f to Color(0xFF8D929C), 0.194f to Color(0xFF2B2E34), 0.333f to Color(0xFF17191D),
-                0.472f to Color(0xFF6F747E), 0.556f to Color(0xFFCFD3DA), 0.653f to Color(0xFF4A4E56), 0.806f to Color(0xFF16181C),
-                0.93f to Color(0xFF5C6069), 1f to Color(0xFF2A2D33),
-            ),
-            radius = r,
-        )
-        drawCircle(Brush.radialGradient(listOf(Color(0xFF16181D), Color(0xFF07080A)), center = center, radius = r * 0.46f), radius = r * 0.46f)
-        drawCircle(
-            Brush.radialGradient(
-                0.06f to Color(0xFFE8EEFF), 0.14f to Color(0xFF9DB4FF), 0.40f to Color(0xFF5677F5), 0.72f to Color(0xFF2A3FC4), 1f to Color(0xFF16226E),
-                center = Offset(center.x - r * 0.07f, center.y - r * 0.09f), radius = r * 0.28f,
-            ),
-            radius = r * 0.26f,
-        )
-    }
-}
-
-/** MEDIA CORE, tracked wide: the first word bright, the second soft. */
 @Composable
 fun Wordmark(modifier: Modifier = Modifier) {
-    Row(modifier, verticalAlignment = Alignment.CenterVertically) {
-        val s = TextStyle(fontFamily = Inter, fontSize = 11.5.sp, letterSpacing = 0.2.em, lineHeight = 12.sp)
-        Text("MEDIA", style = s.copy(color = Ink, fontWeight = W650))
-        Text("CORE", style = s.copy(color = Muted, fontWeight = FontWeight.Light), modifier = Modifier.padding(start = 4.dp))
-    }
+    Image(painterResource(Brand.accent.logo), "Media Core", modifier.height(18.dp))
 }
 
 @Composable

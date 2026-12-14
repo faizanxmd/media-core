@@ -1,103 +1,63 @@
 package app.mediacore.phone
 
+import android.content.Context
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.safeDrawingPadding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
 import app.mediacore.core.Api
 
-/** Shown on launch when the server has more than one profile. */
-@OptIn(ExperimentalLayoutApi::class)
+fun Nav.selectProfile(ctx: Context, id: String) {
+    if (id != Api.profileId) {
+        Api.setProfile(id)
+        java.io.File(ctx.cacheDir, "home.json").delete()
+        home = null
+        homeJson = null
+        titles.clear()
+        query = ""
+        searching.value = false
+        collection = HomeCollection.Home
+        filter = 0
+        refresh++
+    }
+    profilePicked = true
+}
+
+@Composable
+fun ProfileLine(id: String, name: String, action: () -> Unit, trailing: @Composable () -> Unit) {
+    val scenes = listOf(R.drawable.profile_coast, R.drawable.profile_summit, R.drawable.profile_valley)
+    val scene = if (id == "default") 0 else 1 + (id.hashCode() and 1)
+    Row(Modifier.fillMaxWidth().tap(onClick = action).padding(vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+        Image(painterResource(scenes[scene]), null, Modifier.size(88.dp, 55.dp).clip(CardShape))
+        Text(name, style = Type.Heading, modifier = Modifier.weight(1f))
+        trailing()
+    }
+}
+
 @Composable
 fun ProfilePickerScreen(nav: Nav) {
     val ctx = LocalContext.current
-
-    Column(
-        Modifier
-            .fillMaxSize()
-            .background(Base)
-            .safeDrawingPadding()
-            .padding(horizontal = 28.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center,
-    ) {
-        Wordmark()
-        Spacer(Modifier.height(24.dp))
-        Text("Who's watching?", style = Type.Display, textAlign = TextAlign.Center)
-        Spacer(Modifier.height(36.dp))
-        FlowRow(
-            horizontalArrangement = Arrangement.spacedBy(24.dp, Alignment.CenterHorizontally),
-            verticalArrangement = Arrangement.spacedBy(24.dp),
-            maxItemsInEachRow = 2,
-        ) {
-            nav.profiles.forEach { (id, name) ->
-                val active = id == Api.profileId
-                val initials = remember(name) {
-                    name.trim().split(Regex("\\s+")).take(2)
-                        .mapNotNull { it.firstOrNull()?.uppercaseChar() }
-                        .joinToString("")
-                        .ifEmpty { "?" }
-                }
-                Column(
-                    Modifier
-                        .width(120.dp)
-                        .tap {
-                            if (id != Api.profileId) {
-                                Api.setProfile(id)
-                                java.io.File(ctx.cacheDir, "home.json").delete()
-                                nav.home = null
-                                nav.homeJson = null
-                                nav.titles.clear()
-                                nav.refresh++
-                            }
-                            nav.profilePicked = true
-                        },
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                ) {
-                    Box(
-                        Modifier
-                            .size(92.dp)
-                            .clip(CircleShape)
-                            .background(if (active) Overlay else Raised)
-                            .border(
-                                if (active) 1.5.dp else 1.dp,
-                                if (active) Ink.copy(alpha = 0.55f) else Rim,
-                                CircleShape,
-                            ),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(initials, style = Type.Display)
-                    }
-                    Spacer(Modifier.height(10.dp))
-                    Text(
-                        name,
-                        style = Type.Label.copy(color = if (active) Ink else Muted),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        textAlign = TextAlign.Center,
-                    )
-                }
+    LazyColumn(Modifier.fillMaxSize().background(Base).safeDrawingPadding(),
+        contentPadding = PaddingValues(28.dp), verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally) {
+        item {
+            Wordmark()
+            Text("Who’s watching?", style = Type.Heading, modifier = Modifier.padding(vertical = 28.dp))
+        }
+        items(nav.profiles, key = { it.first }) { (id, name) ->
+            ProfileLine(id, name, { nav.selectProfile(ctx, id) }) {
+                if (id == Api.profileId) Icon(AppIcons.CheckLine, "Current profile", tint = Ink)
             }
         }
     }

@@ -1,6 +1,21 @@
 package app.mediacore.phone
 
+import app.mediacore.core.Brand
+import app.mediacore.core.Accent
+import androidx.compose.foundation.Image
+import androidx.compose.ui.res.painterResource
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.toggleableState
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.state.ToggleableState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -45,6 +60,7 @@ import org.json.JSONObject
 fun ManageScreen(nav: Nav, onUpdate: () -> Unit) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
+    var choosingAccent by remember { mutableStateOf(false) }
     val admin = nav.admin
     var waiting by remember { mutableStateOf<List<JSONObject>>(emptyList()) }
     var devices by remember { mutableStateOf<List<JSONObject>?>(null) }
@@ -58,14 +74,11 @@ fun ManageScreen(nav: Nav, onUpdate: () -> Unit) {
         runCatching {
             val list = Api.get("/api/v1/profiles").optJSONArray("profiles").objects()
             profiles = list
+            nav.profiles = list.map { it.optString("id") to it.optString("name") }
+            phoneSettings(ctx).edit().putString("profiles", org.json.JSONArray(list).toString()).apply()
             if (list.isNotEmpty() && list.none { it.optString("id") == activeProfile }) {
-                Api.setProfile("default")
+                nav.selectProfile(ctx, "default")
                 activeProfile = "default"
-                java.io.File(ctx.cacheDir, "home.json").delete()
-                nav.home = null
-                nav.homeJson = null
-                nav.titles.clear()
-                nav.refresh++
             }
         }
     }
@@ -99,115 +112,197 @@ fun ManageScreen(nav: Nav, onUpdate: () -> Unit) {
     var unpairing by remember { mutableStateOf(false) }
     var switching by remember { mutableStateOf(false) }
 
-    LazyColumn(Modifier.fillMaxSize(), state = nav.manageList, contentPadding = PaddingValues(bottom = 140.dp)) {
-        item("title") { PageTitle("Manage") }
-        if (admin) {
-            if (waiting.isNotEmpty()) {
-                item("pair-label") { GroupLabel("Waiting to pair", Modifier.padding(top = 0.dp)) }
-                items(waiting, key = { "pair-" + it.optString("code") }) { p ->
-                    PairCard(
-                        p,
-                        onApprove = { post("/api/pair/approve", JSONObject().put("code", p.optString("code")).put("name", p.optString("name")).put("role", "player"), "${p.optString("name")} paired") },
-                        onAdmin = { post("/api/pair/approve", JSONObject().put("code", p.optString("code")).put("name", p.optString("name")).put("role", "admin"), "${p.optString("name")} paired as admin") },
-                        onDeny = { post("/api/pair/deny", JSONObject().put("code", p.optString("code"))) },
-                    )
-                }
-            }
-            if (playing.isNotEmpty()) {
-                item("playing-label") { GroupLabel("Now playing") }
-                item("playing") {
-                    Group(playing) { p ->
-                        val what = if (p.has("show")) "${p.optString("show")} · S${p.optInt("season")} E${p.optInt("episode")}" else p.optString("title")
-                        GroupRow(p.optString("device")) { RowQuiet(what) }
+    val prefs = rememberPhonePrefs()
+    var section by rememberSaveable { mutableStateOf("") }
+    var editing by remember { mutableStateOf(false) }
+    var density by remember { mutableStateOf(false) }
+    fun back() {
+        editing = false
+        if (section.isEmpty()) nav.back() else section = ""
+    }
+    BackHandler(section.isNotEmpty()) { back() }
+
+    if (section.isEmpty()) {
+        LazyColumn(Modifier.fillMaxSize().safeDrawingPadding(), state = nav.manageList, contentPadding = PaddingValues(bottom = 28.dp)) {
+            item { PhoneHeader("Settings", ::back) }
+            item {
+                Box(Modifier.padding(horizontal = 22.dp)) {
+                    val name = nav.profiles.find { it.first == activeProfile }?.second ?: "Profile"
+                    ProfileLine(activeProfile, name, { section = "Profiles" }) {
+                        RowQuiet("Profiles")
+                        Chevron()
                     }
                 }
             }
-            item("devices-label") { GroupLabel("Devices") }
-            item("devices") {
-                val list = devices
-                if (list == null) EmptyNote("Loading…")
-                else Group(list) { d ->
-                    val self = d.optString("id") == nav.me?.id
-                    GroupRow(if (self) "This phone" else d.optString("name"), sub = if (self) d.optString("name") else kindName(d.optString("kind"))) {
-                        RowQuiet(d.optString("role").replaceFirstChar { it.uppercase() })
-                        if (!self) RowAction("Revoke", red = true) { revoking = d }
-                    }
-                }
-            }
-            item("library-label") { GroupLabel("Library") }
-            item("library") {
-                Group(listOf(0, 1)) { i ->
-                    if (i == 0) JobLine("Rescan library") {
-                        val r = Api.post("/api/library/rescan", JSONObject())
-                        "${r.optInt("items")} items"
-                    } else JobLine("Sync metadata") {
-                        val r = Api.post("/api/tmdb/sync", JSONObject())
-                        when (val n = r.optInt("updated")) {
-                            0 -> "Up to date"
-                            1 -> "1 updated"
-                            else -> "$n updated"
+            item {
+                GroupLabel("Appearance")
+                Group(listOf("Accent", "Density", "Customise Home")) { label ->
+                    when (label) {
+                        "Accent" -> GroupRow(label, onClick = { choosingAccent = true }) {
+                            Box(Modifier.size(14.dp).clip(androidx.compose.foundation.shape.CircleShape).background(Brand.accent.ink))
+                            RowQuiet(Brand.accent.label)
+                            Chevron()
                         }
-                    }
-                }
-            }
-        }
-        if (profiles.isNotEmpty() || admin) {
-            item("profiles-label") { GroupLabel("Profiles") }
-            item("profiles") {
-                val rows = profiles + if (admin) listOf(JSONObject().put("_add", true)) else emptyList()
-                Group(rows) { p ->
-                    if (p.optBoolean("_add")) {
-                        GroupRow("Add profile", onClick = { addingProfile = true }) {
-                            Icon(AppIcons.Plus, null, tint = Muted, modifier = Modifier.size(18.dp))
-                        }
-                    } else {
-                        val id = p.optString("id")
-                        val on = id == activeProfile
-                        GroupRow(
-                            p.optString("name"),
-                            onClick = {
-                                if (!on) {
-                                    Api.setProfile(id)
-                                    activeProfile = id
-                                    java.io.File(ctx.cacheDir, "home.json").delete()
-                                    nav.home = null
-                                    nav.homeJson = null
-                                    nav.titles.clear()
-                                    nav.refresh++
+                        "Density" -> {
+                            val options = listOf("Roomy", "Balanced", "Compact")
+                            Box {
+                                GroupRow(label, onClick = { density = true }) {
+                                    RowQuiet(options[prefs.columns - 2])
+                                    Chevron()
                                 }
-                            },
-                        ) {
-                            if (on) Icon(AppIcons.Check, null, tint = Ink, modifier = Modifier.size(18.dp))
-                            if (admin && !p.optBoolean("default")) RowAction("Remove", red = true) { deletingProfile = p }
-                        }
-                    }
-                }
-            }
-        }
-        item("server-label") { GroupLabel("Server") }
-        item("server") {
-            val version = system?.optString("version")?.ifEmpty { null }
-            val engineNews = system?.optJSONObject("update")?.let { u -> if (u.optBoolean("available")) u.optString("latest") else null }
-            Group(listOf(0, 1, 2)) { i ->
-                when (i) {
-                    0 -> GroupRow(
-                        Api.name,
-                        sub = listOfNotNull(version?.let { "v$it" }, engineNews?.let { "v$it available" }, if (admin) "Admin" else "Player").joinToString(" · "),
-                    ) { RowAction("Switch server") { switching = true } }
-                    1 -> GroupRow("App", sub = "v${BuildConfig.VERSION_NAME}") {
-                        if (nav.update) WhitePill("Update", height = 36.dp, onClick = onUpdate)
-                        else RowAction("Check") {
-                            scope.launch {
-                                val code = runCatching { Api.get("/api/v1/phone-app").optInt("version_code") }.getOrNull()
-                                when {
-                                    code == null -> Toast.makeText(ctx, Api.unreachable, Toast.LENGTH_SHORT).show()
-                                    code > BuildConfig.VERSION_CODE -> nav.update = true
-                                    else -> Toast.makeText(ctx, "You have the latest app", Toast.LENGTH_SHORT).show()
+                                PopupList(density, { density = false }) {
+                                    options.forEachIndexed { i, name ->
+                                        ChoiceLine(name, prefs.columns == i + 2) { prefs.columns = i + 2; density = false }
+                                    }
                                 }
                             }
                         }
+                        else -> GroupRow(label, onClick = { section = label }) { Chevron() }
                     }
-                    else -> GroupRow("Unpair this phone", titleColor = Red, onClick = { unpairing = true })
+                }
+            }
+            item {
+                GroupLabel("Playback and downloads")
+                Group(listOf("Left-handed player", "Wi-Fi only", "Downloads")) { label ->
+                    when (label) {
+                        "Downloads" -> GroupRow(label, onClick = { nav.downloadsTab = 1; nav.open(Screen.Downloads) }) { Chevron() }
+                        "Wi-Fi only" -> ToggleRow(label, prefs.wifiOnly, "For new downloads") { prefs.changeWifi(ctx) }
+                        else -> ToggleRow(label, prefs.leftPlay) { prefs.leftPlay = !prefs.leftPlay }
+                    }
+                }
+            }
+            item {
+                GroupLabel("Connection")
+                Group(if (admin) listOf("Paired devices", "Server") else listOf("Server")) { label ->
+                    GroupRow(label, sub = if (label == "Server") Api.name else null, onClick = { section = label }) {
+                        if (label == "Server") RowQuiet(if (nav.update) "Update available" else "v${BuildConfig.VERSION_NAME}")
+                        else if (waiting.isNotEmpty()) RowQuiet("${waiting.size} waiting")
+                        else devices?.let { RowQuiet(it.size.toString()) }
+                        Chevron()
+                    }
+                }
+            }
+        }
+    } else androidx.compose.runtime.key(section) {
+        LazyColumn(Modifier.fillMaxSize().safeDrawingPadding(), contentPadding = PaddingValues(bottom = 28.dp)) {
+            item("title") {
+                PhoneHeader(section, ::back) {
+                    if (section == "Profiles" && admin) Text(if (editing) "Done" else "Edit",
+                        style = Type.Label, modifier = Modifier.tap { editing = !editing }.padding(12.dp))
+                }
+            }
+            if (section == "Customise Home") item {
+                Group(listOf("Movie and series tabs", "Poster titles", "Favourites shelf")) { label ->
+                    when (label) {
+                        "Movie and series tabs" -> ToggleRow(label, prefs.tabs) { prefs.tabs = !prefs.tabs }
+                        "Poster titles" -> ToggleRow(label, prefs.labels) { prefs.labels = !prefs.labels }
+                        else -> ToggleRow(label, prefs.showFavourites) { prefs.showFavourites = !prefs.showFavourites }
+                    }
+                }
+            }
+            if (section == "Profiles") {
+                items(nav.profiles, key = { "profile-" + it.first }) { (id, name) ->
+                    val profile = profiles.find { it.optString("id") == id }
+                    Box(Modifier.padding(horizontal = 22.dp)) {
+                        ProfileLine(id, name, {
+                            if (!editing) {
+                                nav.selectProfile(ctx, id)
+                                activeProfile = id
+                                section = ""
+                                nav.back()
+                            }
+                        }) {
+                            if (editing && admin && profile != null && !profile.optBoolean("default") && id != "default")
+                                RowAction("Remove", red = true) { deletingProfile = profile }
+                            else if (id == activeProfile) Icon(AppIcons.CheckLine, "Current profile", tint = Ink)
+                        }
+                    }
+                }
+                if (admin) item {
+                    GroupRow("Add profile", Modifier.padding(horizontal = 6.dp), onClick = { addingProfile = true }) {
+                        Icon(AppIcons.Plus, null, tint = Ink)
+                    }
+                }
+            }
+            if (admin && section == "Paired devices") {
+                if (waiting.isNotEmpty()) {
+                    item("pair-label") { GroupLabel("Waiting to pair", Modifier.padding(top = 0.dp)) }
+                    items(waiting, key = { "pair-" + it.optString("code") }) { p ->
+                        PairCard(
+                            p,
+                            onApprove = { post("/api/pair/approve", JSONObject().put("code", p.optString("code")).put("name", p.optString("name")).put("role", "player"), "${p.optString("name")} paired") },
+                            onAdmin = { post("/api/pair/approve", JSONObject().put("code", p.optString("code")).put("name", p.optString("name")).put("role", "admin"), "${p.optString("name")} paired as admin") },
+                            onDeny = { post("/api/pair/deny", JSONObject().put("code", p.optString("code"))) },
+                        )
+                    }
+                }
+                if (playing.isNotEmpty()) {
+                    item("playing-label") { GroupLabel("Now playing") }
+                    item("playing") {
+                        Group(playing) { p ->
+                            val what = if (p.has("show")) "${p.optString("show")} · S${p.optInt("season")} E${p.optInt("episode")}" else p.optString("title")
+                            GroupRow(p.optString("device")) { RowQuiet(what) }
+                        }
+                    }
+                }
+                item("devices-label") { GroupLabel("Devices") }
+                item("devices") {
+                    val list = devices
+                    if (list == null) EmptyNote("Loading…")
+                    else Group(list) { d ->
+                        val self = d.optString("id") == nav.me?.id
+                        GroupRow(if (self) "This phone" else d.optString("name"), sub = if (self) d.optString("name") else kindName(d.optString("kind"))) {
+                            RowQuiet(d.optString("role").replaceFirstChar { it.uppercase() })
+                            if (!self) RowAction("Revoke", red = true) { revoking = d }
+                        }
+                    }
+                }
+            }
+            if (admin && section == "Server") {
+                item("library-label") { GroupLabel("Library") }
+                item("library") {
+                    Group(listOf(0, 1)) { i ->
+                        if (i == 0) JobLine("Rescan library") {
+                            val r = Api.post("/api/library/rescan", JSONObject())
+                            "${r.optInt("items")} items"
+                        } else JobLine("Sync metadata") {
+                            val r = Api.post("/api/tmdb/sync", JSONObject())
+                            when (val n = r.optInt("updated")) {
+                                0 -> "Up to date"
+                                1 -> "1 updated"
+                                else -> "$n updated"
+                            }
+                        }
+                    }
+                }
+            }
+            if (section == "Server") {
+                item("server-label") { GroupLabel("Server") }
+                item("server") {
+                    val version = system?.optString("version")?.ifEmpty { null }
+                    val engineNews = system?.optJSONObject("update")?.let { u -> if (u.optBoolean("available")) u.optString("latest") else null }
+                    Group(listOf(0, 1, 2)) { i ->
+                        when (i) {
+                            0 -> GroupRow(
+                                Api.name,
+                                sub = listOfNotNull(version?.let { "v$it" }, engineNews?.let { "v$it available" }, if (admin) "Admin" else "Player").joinToString(" · "),
+                            ) { RowAction("Switch server") { switching = true } }
+                            1 -> GroupRow("App", sub = "v${BuildConfig.VERSION_NAME}") {
+                                if (nav.update) WhitePill("Update", height = 36.dp, onClick = onUpdate)
+                                else RowAction("Check") {
+                                    scope.launch {
+                                        val code = runCatching { Api.get("/api/v1/phone-app").optInt("version_code") }.getOrNull()
+                                        when {
+                                            code == null -> Toast.makeText(ctx, Api.unreachable, Toast.LENGTH_SHORT).show()
+                                            code > BuildConfig.VERSION_CODE -> nav.update = true
+                                            else -> Toast.makeText(ctx, "You have the latest app", Toast.LENGTH_SHORT).show()
+                                        }
+                                    }
+                                }
+                            }
+                            else -> GroupRow("Unpair this phone", titleColor = Red, onClick = { unpairing = true })
+                        }
+                    }
                 }
             }
         }
@@ -219,6 +314,17 @@ fun ManageScreen(nav: Nav, onUpdate: () -> Unit) {
             onConfirm = { post("/api/devices/${d.optString("id")}/revoke", JSONObject(), "${d.optString("name")} revoked") },
             onDismiss = { revoking = null },
         )
+    }
+    if (choosingAccent) Sheet({ choosingAccent = false }, "Accent colour") {
+        Accent.entries.forEach { accent ->
+            GroupRow(accent.label, onClick = {
+                Brand.select(ctx, accent)
+                choosingAccent = false
+            }) {
+                if (Brand.accent == accent) Icon(AppIcons.Check, "Selected", tint = accent.ink)
+                Image(painterResource(accent.mark), null, Modifier.size(32.dp))
+            }
+        }
     }
     if (unpairing) ConfirmSheet(
         "Unpair this phone?", "It forgets its key for ${Api.name}. To use it again, it pairs with a new code.", "Unpair",
@@ -234,13 +340,8 @@ fun ManageScreen(nav: Nav, onUpdate: () -> Unit) {
                     try {
                         Api.post("/api/profiles/$id/delete", JSONObject())
                         if (activeProfile == id) {
-                            Api.setProfile("default")
+                            nav.selectProfile(ctx, "default")
                             activeProfile = "default"
-                            java.io.File(ctx.cacheDir, "home.json").delete()
-                            nav.home = null
-                            nav.homeJson = null
-                            nav.titles.clear()
-                            nav.refresh++
                         }
                         Toast.makeText(ctx, "$pname removed", Toast.LENGTH_SHORT).show()
                         poke++
@@ -366,4 +467,22 @@ private fun kindName(kind: String) = when (kind) {
     "web" -> "Browser"
     "cli" -> "Computer"
     else -> kind.replaceFirstChar { it.uppercase() }
+}
+
+@Composable
+private fun Chevron() {
+    Icon(AppIcons.Chevron, null, tint = Faint, modifier = Modifier.size(18.dp))
+}
+
+@Composable
+private fun ToggleRow(label: String, value: Boolean, sub: String? = null, toggle: () -> Unit) {
+    GroupRow(label, Modifier.semantics {
+        role = Role.Switch
+        toggleableState = ToggleableState(value)
+    }, sub = sub, onClick = toggle) {
+        Switch(value, onCheckedChange = null, colors = SwitchDefaults.colors(
+            checkedTrackColor = Ink, checkedThumbColor = Base,
+            uncheckedTrackColor = Overlay, uncheckedThumbColor = Muted, uncheckedBorderColor = Faint,
+        ))
+    }
 }

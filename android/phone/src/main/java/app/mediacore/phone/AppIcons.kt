@@ -9,18 +9,22 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.addPathNodes
 import androidx.compose.ui.unit.dp
 
-/** The phone's icons: Microsoft's Fluent System Icons, filled, as on the TV (see android/brand/README.md). */
+/** Contour controls alongside the remaining Fluent System Icons. */
 object AppIcons {
-    val Play: ImageVector by lazy { icon("Play", 24f, "M5 5.27c0-1.7 1.83-2.79 3.33-1.97l12.36 6.72a2.25 2.25 0 0 1 0 3.96L8.33 20.7A2.25 2.25 0 0 1 5 18.73V5.27Z") }
+    val Menu: ImageVector by lazy { contour("Menu", 24f, L("M3 5.75H21M3 12H21M3 18.25H15", fill = false, w = 2.05f)) }
+    val Sort: ImageVector by lazy { contour("Sort", 24f, L("M3.25 5H13M3.25 11H10M3.25 17H7M17 5V20M12.75 16L17 20.25L21.25 16", fill = false, w = 2.05f)) }
+    val HeartOn: ImageVector by lazy { contour("HeartOn", 20f, L("M10 6C7.3 1.35 2 3.05 2 7.5C2 10.8 5.65 14.4 9.1 16.55Q10 17.15 10.9 16.55C14.35 14.4 18 10.8 18 7.5C18 3.05 12.7 1.35 10 6Z", fill = true, w = 1.72f)) }
+    val Heart: ImageVector by lazy { contour("Heart", 20f, L("M10 6C7.3 1.35 2 3.05 2 7.5C2 10.8 5.65 14.4 9.1 16.55Q10 17.15 10.9 16.55C14.35 14.4 18 10.8 18 7.5C18 3.05 12.7 1.35 10 6Z", fill = false, w = 1.72f)) }
+    val Play: ImageVector by lazy { contour("Play", 20f, L("M4.35 8.1C4.35 3.6 4.85 2.26 7.1 3.2Q12.28 5.45 16.1 8.48Q18 10 16.1 11.52Q12.28 14.55 7.1 16.8C4.85 17.74 4.35 16.4 4.35 11.9", fill = false, w = 1.85f)) }
     val Pause: ImageVector by lazy { icon("Pause", 24f, "M5.75 3C4.78 3 4 3.78 4 4.75v14.5c0 .97.78 1.75 1.75 1.75h3.5c.96 0 1.75-.78 1.75-1.75V4.75C11 3.78 10.2 3 9.25 3h-3.5Zm9 0C13.78 3 13 3.78 13 4.75v14.5c0 .97.78 1.75 1.75 1.75h3.5c.96 0 1.75-.78 1.75-1.75V4.75C20 3.78 19.2 3 18.25 3h-3.5Z") }
     val Replay: ImageVector by lazy { icon("Replay", 24f, "M19 12A7 7 0 0 0 8.4 6H9a1 1 0 0 1 0 2H6a1 1 0 0 1-1-1V4a1 1 0 0 1 2 0v.52a9 9 0 1 1-3.93 6.36 1 1 0 1 1 1.98.24A7 7 0 1 0 19 12Z") }
     val Check: ImageVector by lazy { icon("Check", 24f, "m8.5 16.59-3.8-3.8a1 1 0 0 0-1.4 1.42l4.5 4.5a1 1 0 0 0 1.4 0l11-11a1 1 0 0 0-1.4-1.42L8.5 16.6Z") }
     val Info: ImageVector by lazy { icon("Info", 24f, "M12 2a10 10 0 1 1 0 20 10 10 0 0 1 0-20Zm0 8.5a.75.75 0 0 0-.75.75v5a.75.75 0 0 0 1.5 0v-5a.75.75 0 0 0-.75-.75ZM12 9a1 1 0 1 0 0-2 1 1 0 0 0 0 2Z") }
-    val Audio: ImageVector by lazy { icon("Audio", 24f, "M12 2C6.47715 2 2 6.47715 2 12C2 17.5228 6.47715 22 12 22C17.5228 22 22 17.5228 22 12C22 6.47715 17.5228 2 12 2ZM11 8.75V15.25C11 15.6642 10.6642 16 10.25 16C9.83579 16 9.5 15.6642 9.5 15.25V8.75C9.5 8.33579 9.83579 8 10.25 8C10.6642 8 11 8.33579 11 8.75ZM17 8.75V15.25C17 15.6642 16.6642 16 16.25 16C15.8358 16 15.5 15.6642 15.5 15.25V8.75C15.5 8.33579 15.8358 8 16.25 8C16.6642 8 17 8.33579 17 8.75ZM14 10.25V13.75C14 14.1642 13.6642 14.5 13.25 14.5C12.8358 14.5 12.5 14.1642 12.5 13.75V10.25C12.5 9.83579 12.8358 9.5 13.25 9.5C13.6642 9.5 14 9.83579 14 10.25ZM8 10.75V13.25C8 13.6642 7.66421 14 7.25 14C6.83579 14 6.5 13.6642 6.5 13.25V10.75C6.5 10.3358 6.83579 10 7.25 10C7.66421 10 8 10.3358 8 10.75Z") }
-    val Subtitles: ImageVector by lazy { icon("Subtitles", 24f, "M2 7.25C2 5.45 3.46 4 5.25 4h13.5C20.55 4 22 5.46 22 7.25v9.5c0 1.8-1.46 3.25-3.25 3.25H5.25A3.25 3.25 0 0 1 2 16.75v-9.5Zm3 6c0 .41.34.75.75.75h7.5a.75.75 0 0 0 0-1.5h-7.5a.75.75 0 0 0-.75.75Zm10.75-.75a.75.75 0 0 0 0 1.5h2.5a.75.75 0 0 0 0-1.5h-2.5ZM5 16.25c0 .41.34.75.75.75h3.5a.75.75 0 0 0 0-1.5h-3.5a.75.75 0 0 0-.75.75Zm6.75-.75a.75.75 0 0 0 0 1.5h6.5a.75.75 0 0 0 0-1.5h-6.5Z") }
+    val Audio: ImageVector by lazy { contour("Audio", 20f, L("M1.5 10H3C5.5 10 5 4 6.65 4S8.85 16 10.65 16S12.1 7 13.7 7S15.05 10 16.75 10H18.5", fill = false, w = 1.8f)) }
+    val Subtitles: ImageVector by lazy { contour("Subtitles", 20f, L("M2 10C2 4.3 2.88 3.75 10 3.75S18 4.3 18 10S17.12 16.25 10 16.25S2 15.7 2 10ZM5.5 8.9H14.5M5.5 12.4H7.25M10.5 12.4H14.5", fill = false, w = 1.65f)) }
     val AspectFill: ImageVector by lazy { icon("AspectFill", 24f, "M4 9V5a1 1 0 0 1 1-1h4a1 1 0 1 1 0 2H6v3a1 1 0 1 1-2 0Zm16 0V5a1 1 0 0 0-1-1h-4a1 1 0 1 0 0 2h3v3a1 1 0 1 0 2 0ZM4 15v4a1 1 0 0 0 1 1h4a1 1 0 1 0 0-2H6v-3a1 1 0 1 0-2 0Zm16 0v4a1 1 0 0 1-1 1h-4a1 1 0 1 1 0-2h3v-3a1 1 0 1 1 2 0Z") }
     val AspectFit: ImageVector by lazy { icon("AspectFit", 24f, "M9 4a1 1 0 0 1 1 1v4a1 1 0 0 1-1 1H5a1 1 0 1 1 0-2h3V5a1 1 0 0 1 1-1Zm6 0a1 1 0 0 0-1 1v4a1 1 0 0 0 1 1h4a1 1 0 1 0 0-2h-3V5a1 1 0 0 0-1-1ZM9 20a1 1 0 0 0 1-1v-4a1 1 0 0 0-1-1H5a1 1 0 1 0 0 2h3v3a1 1 0 0 0 1 1Zm6 0a1 1 0 0 1-1-1v-4a1 1 0 0 1 1-1h4a1 1 0 1 1 0 2h-3v3a1 1 0 0 1-1 1Z") }
-    val Episodes: ImageVector by lazy { icon("Episodes", 24f, "M5.25 3A3.25 3.25 0 0 0 2 6.25v9c0 1.8 1.46 3.25 3.25 3.25h10.5c1.8 0 3.25-1.46 3.25-3.25v-9C19 4.45 17.54 3 15.75 3H5.25ZM8 13.25v-5.5c0-.6.66-.95 1.15-.63l4.62 2.96c.31.2.31.64 0 .84l-4.62 2.96A.75.75 0 0 1 8 13.25ZM7.75 21c-1.15 0-2.16-.6-2.74-1.5h11.24A3.75 3.75 0 0 0 20 15.75V6.01c.9.58 1.5 1.59 1.5 2.74v7c0 2.9-2.35 5.25-5.25 5.25h-8.5Z") }
+    val Episodes: ImageVector by lazy { contour("Episodes", 24f, L("M3 10C3 4 4 3.3 11 3.3S19 4 19 10S18 16.7 11 16.7S3 16 3 10ZM7.2 20.2H16Q22 20.2 22 14.25V8.5", fill = false, w = 2.05f), L("M9.25 7.45Q9.25 6.45 10.3 7.1L14 9.4Q14.95 10 14 10.6L10.3 12.9Q9.25 13.55 9.25 12.55Z", fill = false, w = 1.8f)) }
     val SkipNext: ImageVector by lazy { icon("SkipNext", 24f, "M3 4.75c0-1.4 1.58-2.24 2.74-1.44l10.5 7.2c1 .68 1.01 2.17 0 2.87l-10.5 7.3A1.75 1.75 0 0 1 3 19.25V4.75Zm18-1a.75.75 0 0 0-1.5 0v16.5a.75.75 0 0 0 1.5 0V3.75Z") }
     val SkipAhead: ImageVector by lazy { icon("SkipAhead", 24f, "M13.97 4.36A1.5 1.5 0 0 0 11.5 5.5v4L5.47 4.35A1.5 1.5 0 0 0 3 5.51V18.5c0 .88.7 1.48 1.46 1.5h.09c.32 0 .64-.12.92-.36l6.03-5.13v3.99a1.5 1.5 0 0 0 2.47 1.14l7.41-6.3c.82-.7.82-1.97 0-2.67l-7.4-6.3Z") }
     val SkipBack: ImageVector by lazy { icon("SkipBack", 24f, "M10.03 4.36A1.5 1.5 0 0 1 12.5 5.5v4l6.03-5.14A1.5 1.5 0 0 1 21 5.51V18.5c0 .88-.7 1.48-1.46 1.5h-.09c-.32 0-.64-.12-.92-.36l-6.03-5.13v3.99a1.5 1.5 0 0 1-2.47 1.14l-7.41-6.3a1.75 1.75 0 0 1 0-2.67l7.41-6.3Zm-7.41 6.3.49.58Z") }
@@ -57,10 +61,10 @@ object AppIcons {
     val Watched: ImageVector by lazy { line("Watched", L(circle(12f, 12f, 8.2f)), L("m8.3 12.2 2.5 2.5 4.9-5")) }
     val InfoLine: ImageVector by lazy { line("InfoLine", L(circle(12f, 12f, 8.2f)), L("M12 11v5.2M12 7.9v.1")) }
     val More: ImageVector by lazy { line("More", L(circle(12f, 5.5f, 1.7f), fill = true, w = 0f), L(circle(12f, 12f, 1.7f), fill = true, w = 0f), L(circle(12f, 18.5f, 1.7f), fill = true, w = 0f)) }
-    val BackLine: ImageVector by lazy { line("BackLine", L("M19 12H5.5m5.5-6.5L4.5 12l6.5 6.5")) }
-    val SearchLine: ImageVector by lazy { line("SearchLine", L(circle(11f, 11f, 6.3f)), L("m15.8 15.8 4 4")) }
+    val BackLine: ImageVector by lazy { contour("BackLine", 24f, L("M10 4.75L3.9 10.85Q2.75 12 3.9 13.15L10 19.25M3.65 12H20.8", fill = false, w = 2.05f)) }
+    val SearchLine: ImageVector by lazy { contour("SearchLine", 24f, L("M18 10.4A7.6 7.6 0 1 1 2.8 10.4A7.6 7.6 0 1 1 18 10.4ZM18.4 18.4L21.35 21.35", fill = false, w = 2.05f)) }
     val Chevron: ImageVector by lazy { line("Chevron", L("m9.5 6 6 6-6 6")) }
-    val DownloadLine: ImageVector by lazy { line("DownloadLine", L("M12 4v11m0 0-4.5-4.5M12 15l4.5-4.5M5 19.5h14")) }
+    val DownloadLine: ImageVector by lazy { contour("DownloadLine", 24f, L("M12 2.75V14.9M7 10.6L10.8 14.4Q12 15.6 13.2 14.4L17 10.6M3.45 16.25C3.45 20 4.7 20.65 12 20.65S20.55 20 20.55 16.25", fill = false, w = 2.05f)) }
     val Magnet: ImageVector by lazy { line("Magnet", L("M6 4v8a6 6 0 0 0 12 0V4h-4v8a2 2 0 0 1-4 0V4zM6 8h4M14 8h4")) }
     val Link: ImageVector by lazy { line("Link", L("M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1")) }
     val Tv2: ImageVector by lazy { line("Tv2", L("M4.8 5h14.4A1.8 1.8 0 0 1 21 6.8v8.4a1.8 1.8 0 0 1-1.8 1.8H4.8A1.8 1.8 0 0 1 3 15.2V6.8A1.8 1.8 0 0 1 4.8 5zM8.5 20.3h7")) }
@@ -71,8 +75,10 @@ object AppIcons {
 
     private fun circle(cx: Float, cy: Float, r: Float) = "M${cx - r} ${cy}a$r $r 0 1 0 ${2 * r} 0a$r $r 0 1 0 ${-2 * r} 0z"
 
-    private fun line(name: String, vararg parts: L): ImageVector =
-        ImageVector.Builder(name, 24.dp, 24.dp, 24f, 24f).apply {
+    private fun line(name: String, vararg parts: L) = contour(name, 24f, *parts)
+
+    private fun contour(name: String, box: Float, vararg parts: L): ImageVector =
+        ImageVector.Builder(name, 24.dp, 24.dp, box, box).apply {
             parts.forEach { p ->
                 addPath(
                     addPathNodes(p.d),

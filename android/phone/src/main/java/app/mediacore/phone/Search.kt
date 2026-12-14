@@ -14,12 +14,11 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.lazy.grid.GridCells
-import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -41,20 +40,24 @@ import kotlinx.coroutines.delay
 @Composable
 fun SearchOverlay(nav: Nav, onClose: () -> Unit) {
     BackHandler(onBack = onClose)
-    DisposableEffect(Unit) {
-        Sheets.open++
-        onDispose { Sheets.open-- }
-    }
     var q by remember { mutableStateOf(nav.query) }
     var results by remember { mutableStateOf<List<Item>?>(null) }
+    var failed by remember { mutableStateOf(false) }
     val keyboard = LocalSoftwareKeyboardController.current
     val focus = remember { FocusRequester() }
-    LaunchedEffect(Unit) { runCatching { focus.requestFocus() } }
+    LaunchedEffect(Unit) { if (q.isBlank()) runCatching { focus.requestFocus() } }
     LaunchedEffect(q) {
+        if (q != nav.query) nav.searchList.requestScrollToItem(0)
         nav.query = q
+        failed = false
         if (q.isBlank()) { results = null; return@LaunchedEffect }
+        results = null
         delay(250)
-        results = runCatching { Api.items("/api/v1/search?q=" + java.net.URLEncoder.encode(q, "UTF-8")) }.getOrDefault(results)
+        results = runCatching { Api.items("/api/v1/search?q=" + java.net.URLEncoder.encode(q, "UTF-8")) }.getOrElse { error ->
+            if (error is kotlinx.coroutines.CancellationException) throw error
+            failed = true
+            emptyList()
+        }
     }
     Box(
         Modifier.fillMaxSize().background(Base).clickable(remember { MutableInteractionSource() }, null) {}.imePadding(),
@@ -76,18 +79,22 @@ fun SearchOverlay(nav: Nav, onClose: () -> Unit) {
             val r = results
             when {
                 q.isBlank() -> EmptyNote("Search your library", "Titles, and the people in them")
+                failed -> EmptyNote(Api.unreachable)
                 r == null -> Box(Modifier.fillMaxWidth().padding(top = 48.dp), contentAlignment = Alignment.TopCenter) { LoadingRing() }
                 r.isEmpty() -> EmptyNote("Nothing matches “$q”")
-                else -> LazyVerticalGrid(
-                    GridCells.Fixed(3), Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = 32.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    items(r, key = { it.id }) {
-                        PosterCard(it) {
+                else -> LazyColumn(Modifier.fillMaxSize(), state = nav.searchList, contentPadding = PaddingValues(bottom = 32.dp)) {
+                    items(r, key = { it.id }) { item ->
+                        Row(Modifier.fillMaxWidth().tap {
                             keyboard?.hide()
-                            onClose()
-                            nav.open(Screen.Detail(if (it.isEpisode) it.showId.ifEmpty { it.id } else it.id))
+                            nav.open(Screen.Detail(if (item.isEpisode) item.showId.ifEmpty { item.id } else item.id))
+                        }.padding(horizontal = 20.dp, vertical = 7.dp),
+                            horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Art(item.poster, item.displayTitle, Modifier.size(48.dp, 72.dp))
+                            Column {
+                                Text(item.displayTitle, style = Type.Row)
+                                val kind = when { item.isShow -> "Series"; item.isEpisode -> "Episode"; else -> "Movie" }
+                                Text(listOfNotNull(kind, item.year.takeIf { it > 0 }).joinToString(" · "), style = Type.Sub)
+                            }
                         }
                     }
                 }

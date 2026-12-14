@@ -67,6 +67,7 @@ fun PairScreen(onPaired: () -> Unit) {
 
     Box(Modifier.fillMaxSize().background(Base).safeDrawingPadding().padding(horizontal = Side), contentAlignment = Alignment.Center) {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Wordmark(Modifier.padding(bottom = 22.dp))
             Text("Pair with ${Api.name}", style = Type.Display, textAlign = TextAlign.Center)
             Spacer(Modifier.height(12.dp))
             val c = code
