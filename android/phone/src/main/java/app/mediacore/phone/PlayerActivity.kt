@@ -109,6 +109,27 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
     private val clearSkipped = Runnable { st.skipped = 0 }
     private var scrubResume = false
     private var scrubFrom = Mode.Hidden
+    // Where the film was when a scrub began. Until the scrub lands, this (not the preview the
+    // player shows) is what is saved and reported as watch progress.
+    private var holdOrigin = 0L
+
+    /** A finger is on the bar, or a live preview is showing that hasn't landed yet. */
+    private val scrubbing get() = st.mode == Mode.Scrub || scrubbedLive
+
+    // A cancelled scrub's way back to [holdOrigin], until the player's position shows it.
+    private var landing: Long? = null
+
+    /** Where the film really is: during a scrub, where it was when the scrub began. */
+    private fun committedPosition(): Long {
+        if (scrubbing) return holdOrigin
+        val pos = player.currentPosition
+        landing?.let { if (abs(pos - it) > 1500) return it }
+        landing = null
+        return pos
+    }
+
+    /** Whether the film is meant to play: during a scrub, whether it was playing before. */
+    private fun committedPlaying(): Boolean = if (st.mode == Mode.Scrub) scrubResume else player.playWhenReady
 
     private fun refresh() {
         st.pos = player.currentPosition
@@ -223,6 +244,9 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         st.skipped = 0
         scrubFrom = Mode.Full
         scrubResume = player.playWhenReady
+        // Taps waiting to land haven't moved the film yet; a live preview has.
+        if (!scrubbedLive) holdOrigin = committedPosition()
+        landing = null
         st.scrub = st.scrub ?: player.currentPosition
         player.playWhenReady = false
         st.mode = Mode.Scrub
@@ -238,11 +262,38 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
     }
 
     override fun scrubEnd() {
+        if (st.mode != Mode.Scrub) return
+        // Land on the very picture the preview shows, when the strip knows its time.
+        val store = st.thumbs
+        val to = st.scrub
+        if (store != null && to != null) {
+            val step = store.stepMs.coerceAtLeast(1000L) // the preview's picture, as the scrub bar picks it
+            store.landing(to / step * step)?.let { st.scrub = it.coerceIn(0, maxOf(0, st.dur - 1000)) }
+        }
         view.subtitleView?.visibility = android.view.View.VISIBLE
         st.mode = scrubFrom
         commitScrub()
         if (scrubResume) player.playWhenReady = true
         poke()
+    }
+
+    /** The drag was cut short (the gesture cancelled, the app sent to the background): back to where it began. */
+    override fun scrubCancel() {
+        if (!scrubbing) return
+        ui.removeCallbacks(commit)
+        view.subtitleView?.visibility = android.view.View.VISIBLE
+        if (st.mode == Mode.Scrub) st.mode = scrubFrom
+        st.scrub = null
+        if (scrubbedLive) {
+            // A live preview always lands: it holds the sound until it does.
+            scrubbedLive = false
+            lastLiveMs = -1L
+            player.commitScrub(holdOrigin, exact = true)
+            landing = holdOrigin
+        }
+        if (scrubResume) player.playWhenReady = true
+        scrubResume = false
+        refresh()
     }
 
     private fun liveScrub(ms: Long?) {
@@ -259,6 +310,7 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         ui.removeCallbacks(commit)
         val to = st.scrub ?: return
         st.scrub = null
+        landing = null
         if (scrubbedLive) {
             scrubbedLive = false
             lastLiveMs = -1L
@@ -431,17 +483,19 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
     private var resumeIndex = 0
     private var resumePosition = 0L
     private var resumePlaying = true
+    private var stopped = false
 
     private fun rememberPlayback() {
         if (!::player.isInitialized || released) return
         resumeIndex = player.currentMediaItemIndex
-        resumePosition = player.currentPosition.coerceAtLeast(0L)
-        resumePlaying = player.playWhenReady
+        resumePosition = committedPosition().coerceAtLeast(0L)
+        resumePlaying = committedPlaying()
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
-        rememberPlayback()
+        // After onStop (Android 9 and later) what onStop remembered stands.
+        if (!stopped) rememberPlayback()
         outState.putInt("index", resumeIndex)
         outState.putLong("pos", resumePosition)
         outState.putBoolean("playing", resumePlaying)
@@ -625,6 +679,7 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
                 st.resolution = null
                 scrubbedLive = false
                 lastLiveMs = -1L
+                landing = null
                 ui.removeCallbacks(commit)
                 st.scrub = null
                 st.mode = Mode.Hidden
@@ -696,7 +751,7 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
     private fun report(ended: Boolean) {
         if (currentId.isEmpty() || finishedCurrent || released) return
         val dur = player.duration.takeIf { it != C.TIME_UNSET && it > 0 } ?: 0
-        send(currentId, player.currentPosition, dur, ended)
+        send(currentId, committedPosition(), dur, ended)
     }
 
     private fun send(id: String, pos: Long, dur: Long, ended: Boolean) {
@@ -779,6 +834,7 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
 
     override fun onStart() {
         super.onStart()
+        stopped = false
         if (!released && ::player.isInitialized) {
             ui.removeCallbacks(tick)
             ui.removeCallbacks(report10s)
@@ -816,7 +872,12 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         report(false)
         if (isFinishing) {
             release()
-        } else if (!isChangingConfigurations && !released && ::player.isInitialized) {
+            return
+        }
+        if (released || !::player.isInitialized) return
+        // Sent away (or recreated) mid-scrub: it never landed, so the film goes back to where it was.
+        scrubCancel()
+        if (!isChangingConfigurations) {
             ui.removeCallbacks(tick)
             ui.removeCallbacks(report10s)
             ui.removeCallbacks(autoHide)
@@ -826,6 +887,8 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
             }
             if (!st.inPip) showFull()
         }
+        rememberPlayback()
+        stopped = true
     }
 
     override fun onDestroy() {

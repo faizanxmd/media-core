@@ -3,6 +3,7 @@ package app.mediacore.player
 import android.content.Context
 import android.content.IntentFilter
 import android.hardware.display.DisplayManager
+import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.MediaCodecList
@@ -11,7 +12,8 @@ import android.view.Display
 
 /**
  * What this device can decode and pass through, as the engine reads it (player/android/src/device.rs):
- * `video|mime|name|maxW|maxH|profile:level;…`, `audio|…`, `pass|encoding|channels`, `vsync|ns`.
+ * `video|mime|name|maxW|maxH|profile:level;…`, `audio|…`, `pass|encoding|channels`, `vsync|ns`,
+ * `memory|bytes`, `pcm|channels`.
  * Hardware decoders come first; the engine takes the first that fits.
  */
 object DeviceCaps {
@@ -19,7 +21,7 @@ object DeviceCaps {
     @Volatile private var decoders: Array<String>? = null
 
     fun lines(context: Context): Array<String> =
-        (decoders ?: listDecoders().also { decoders = it }) + passthrough(context) + live(context)
+        (decoders ?: listDecoders().also { decoders = it }) + passthrough(context) + live(context) + pcm(context)
 
     private fun listDecoders(): Array<String> {
         val out = ArrayList<String>()
@@ -78,6 +80,37 @@ object DeviceCaps {
         val takes = hdmi.getIntArrayExtra(AudioManager.EXTRA_ENCODINGS) ?: return emptyList()
         val ch = hdmi.getIntExtra(AudioManager.EXTRA_MAX_CHANNEL_COUNT, 2).coerceAtLeast(2)
         return compressed.filter { it in takes }.map { "pass|$it|$ch" }
+    }
+
+    /**
+     * The most PCM channels the sound plays in now, so the server mixes down what it decodes rather
+     * than send 7.1 to stereo speakers. Headphones and Bluetooth take the sound when connected, and
+     * are stereo; HDMI says what the TV or receiver takes (nothing listed: any); else the built-in
+     * speakers, stereo.
+     */
+    private fun pcm(context: Context): Array<String> {
+        val am = context.getSystemService(AudioManager::class.java) ?: return emptyArray()
+        val outs = runCatching { am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).toList() }.getOrNull()
+            ?: return emptyArray()
+        val personal = setOf(
+            AudioDeviceInfo.TYPE_WIRED_HEADSET,
+            AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
+            AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
+            AudioDeviceInfo.TYPE_USB_HEADSET,
+            26, // AudioDeviceInfo.TYPE_BLE_HEADSET (API 31)
+        )
+        val hdmi = setOf(
+            AudioDeviceInfo.TYPE_HDMI,
+            AudioDeviceInfo.TYPE_HDMI_ARC,
+            29, // AudioDeviceInfo.TYPE_HDMI_EARC (API 31)
+        )
+        val ch = when {
+            outs.any { it.type in personal } -> 2
+            outs.any { it.type in hdmi } -> outs.filter { it.type in hdmi }
+                .maxOf { d -> d.channelCounts.maxOrNull() ?: 8 }
+            else -> 2
+        }
+        return arrayOf("pcm|${ch.coerceIn(1, 8)}")
     }
 
     /** What changes from one open to the next: the display's rate, the memory. */

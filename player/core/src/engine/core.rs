@@ -80,6 +80,11 @@ pub(super) enum Msg {
     },
     /// The loader thread panicked.
     LoaderCrashed(Error),
+    /// The source couldn't re-read the new sound alone for a sound switch: control switches
+    /// with a seek instead.
+    RereadFailed {
+        gen: u64,
+    },
 }
 
 /// How the current audio track reaches the speakers.
@@ -144,8 +149,12 @@ pub(super) struct Core {
     /// every preview's generation.
     pub scrubbing: AtomicBool,
     pub volume: Mutex<f32>,
-    /// The sound for the audio lane to pick up at the next generation.
+    /// The sound for the audio lane to pick up at the next generation, or at the next sound
+    /// switch.
     pub audio_next: Mutex<Option<AudioWant>>,
+    /// Bumped for a sound switch within the generation (the picture plays on): the audio
+    /// lane lets go of what it holds, builds `audio_next` and joins the running clock.
+    pub audio_switch: AtomicU64,
     pub stats: Mutex<Stats>,
     pub phase: Mutex<Option<Phase>>,
     pub playing: AtomicBool,
@@ -209,6 +218,7 @@ impl Core {
             scrubbing: AtomicBool::new(false),
             volume: Mutex::new(1.0),
             audio_next: Mutex::new(None),
+            audio_switch: AtomicU64::new(0),
             stats: Mutex::new(Stats::default()),
             phase: Mutex::new(Some(Phase::Opening)),
             playing: AtomicBool::new(true),

@@ -123,7 +123,7 @@ final class APIClient: @unchecked Sendable {
     func hello() async throws -> Hello { try await get("/api/v1/hello") }
     func me() async throws -> Me { try await get("/api/v1/me") }
     func profiles() async throws -> [ProfileInfo] { try await get("/api/v1/profiles", as: ProfileList.self).profiles }
-    func thumbsData(_ id: String) async throws -> Data { try await imageData(url("/api/v1/thumbs/\(escape(id))")) }
+    func thumbsData(_ id: String) async throws -> Data { try await imageData(url("/api/v1/thumbs/\(escape(id))?v=2")) }
     func home() async throws -> HomeFeed { try await get("/api/v1/home") }
     func item(_ id: String, profile: String? = nil) async throws -> ItemPage {
         try await get("/api/v1/item/\(escape(id))", profile: profile)

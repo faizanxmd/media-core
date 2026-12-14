@@ -72,6 +72,8 @@ pub struct SimConfig {
     pub max_audio_decoders: usize,
     /// Codecs (by MIME type) this device has no decoder for.
     pub unsupported: Vec<&'static str>,
+    /// The most PCM channels the output plays as they are (`Platform::max_pcm_channels`).
+    pub max_pcm_channels: u16,
 }
 
 impl Default for SimConfig {
@@ -100,6 +102,7 @@ impl Default for SimConfig {
             max_audio_decoders: 1,
             unsupported: Vec::new(),
             dolby_vision_profiles: Vec::new(),
+            max_pcm_channels: 8,
         }
     }
 }
@@ -237,6 +240,10 @@ impl Platform for SimPlatform {
             failed: false,
         }))
     }
+    fn max_pcm_channels(&self) -> u16 {
+        self.cfg.max_pcm_channels
+    }
+
     fn passthrough(&self, encoding: i32, _rate: u32, _ch: u16) -> bool {
         self.cfg.passthrough.contains(&encoding)
     }

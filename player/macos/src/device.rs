@@ -55,6 +55,13 @@ impl Platform for Device {
         false
     }
 
+    fn max_pcm_channels(&self) -> u16 {
+        match self.caps.max_channels {
+            0 => 8, // asked of the device when the output opens: it mixes down itself
+            n => n,
+        }
+    }
+
     fn audio_output(&self, f: &AudioFormat) -> Result<Box<dyn AudioOutput>> {
         if self.sink.is_none() {
             return Err(coreplayer::Error::platform("no sound for a prewarm"));

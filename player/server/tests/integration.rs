@@ -12,6 +12,8 @@ mod catalog;
 mod flow;
 #[path = "suite/interlock.rs"]
 mod interlock;
+#[path = "suite/markers.rs"]
+mod markers;
 #[path = "suite/navigation.rs"]
 mod navigation;
 #[path = "suite/prewarm.rs"]

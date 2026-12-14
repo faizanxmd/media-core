@@ -324,6 +324,54 @@ fn a_reconnect_picks_up_the_same_packets() {
     assert!(!got.is_empty() && clean.starts_with(&got));
 }
 
+/// A file swapped on the server between connections for one of the same length and track
+/// count (the same film remuxed with its tracks in another order) is not taken for it.
+#[test]
+fn a_reconnect_to_a_swapped_file_fails() {
+    let _one_at_a_time = ffmpeg_lock();
+    let ffmpeg = std::env::var("CORE_ENGINE_FFMPEG").unwrap_or_else(|_| "ffmpeg".into());
+    let lib = Library::new();
+    lib.add("clip.mkv", FILM);
+    let srv = lib.serve();
+    let swapped = lib.root.join("swapped.mkv");
+    let made = std::process::Command::new(&ffmpeg)
+        .args(["-v", "error", "-y", "-i"])
+        .arg(data("clip.mkv"))
+        .args([
+            "-map", "0:1", "-map", "0:0", "-map", "0:2", "-map", "0:3", "-c", "copy",
+        ])
+        .arg(&swapped)
+        .stdin(std::process::Stdio::null())
+        .status();
+    if !made.is_ok_and(|s| s.success()) {
+        eprintln!("no ffmpeg here: skipped");
+        return;
+    }
+    let mut d = CoreStreamDemuxer::open(&srv.url(FILM), HttpOptions::default()).unwrap();
+    let before = d.info().clone();
+    d.seek(Us::from_secs(2)).unwrap();
+    d.read().unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    std::fs::rename(&swapped, lib.root.join(FILM)).unwrap();
+    // What the old check looked at is the same.
+    let other = CoreStreamDemuxer::open(&srv.url(FILM), HttpOptions::default()).unwrap();
+    assert_eq!(other.info().tracks.len(), before.tracks.len());
+    assert_eq!(other.info().duration, before.duration);
+    assert_ne!(other.info().tracks[0].kind, before.tracks[0].kind);
+    drop(other);
+    // The connection drops; seeking again (as the loader does) reconnects, and is refused.
+    srv.drop_connections();
+    let until = Instant::now() + Duration::from_secs(5);
+    let e = loop {
+        assert!(Instant::now() < until, "never reconnected");
+        match d.seek(Us::from_secs(2)) {
+            Err(e) if !e.is_transient() => break e,
+            _ => std::thread::sleep(Duration::from_millis(20)),
+        }
+    };
+    assert!(e.to_string().contains("the file changed"), "{e}");
+}
+
 #[test]
 #[ignore = "slow soak"]
 fn a_wrong_key_is_refused() {
@@ -644,4 +692,158 @@ fn a_changed_file_is_parsed_again() {
     let s = srv.stats();
     assert_eq!((s.opens_cold, s.opens_forked), (1, 0), "{s:?}");
     assert_eq!(srv.cached_films(), 1);
+}
+
+/// Every packet of `tracks` from `to` on, read from the file itself.
+fn file_packets(film: &std::path::Path, tracks: &[u32], to: Us) -> Vec<coreplayer::media::Packet> {
+    let mut f = coreplayer::container::open(
+        coreplayer::io::open(film.to_str().unwrap(), HttpOptions::default()).unwrap(),
+    )
+    .unwrap();
+    f.select(tracks);
+    f.seek(to).unwrap();
+    every_packet(f.as_mut())
+}
+
+/// A sound switch over `core://`: the new sound alone from the switch, then every track again
+/// from the first packet past what was read, none lost and none twice.
+#[test]
+fn a_reread_sends_the_new_sound_alone_then_carries_on() {
+    let lib = Library::new();
+    lib.add("dual.mkv", FILM);
+    let srv = lib.serve();
+    let film = lib.root.join(FILM);
+    let mut d = CoreStreamDemuxer::open(&srv.url(FILM), HttpOptions::default()).unwrap();
+    assert!(d.can_reread());
+    // Playing with the English sound: the picture read to 9 s.
+    d.select(&[0, 1]);
+    d.seek(Us::ZERO).unwrap();
+    let mut after = 0u64;
+    loop {
+        let p = d.read().unwrap();
+        after = after.max(p.pos);
+        if p.track == 0 && p.pts >= Us::from_secs(9) {
+            break;
+        }
+    }
+    // French from 4 s (where the film is), the picture as it was.
+    d.select(&[0, 2]);
+    let kf = d.reread(Us::from_secs(4), &[2], after).unwrap();
+    let got = every_packet(&mut d);
+    // First the new sound alone, up to where the player had read.
+    let first_late = got.iter().position(|p| p.pos > after).unwrap();
+    assert!(first_late > 0);
+    assert!(got[..first_late]
+        .iter()
+        .all(|p| p.track == 2 && p.pos <= after));
+    assert!(got[first_late..].iter().all(|p| p.pos > after));
+    // Every track exactly as the file has it, each in its order: the new sound from the
+    // keyframe, the picture from where it was read; nothing lost, nothing twice.
+    let want = file_packets(&film, &[0, 2], kf);
+    for track in [0, 2] {
+        let mine: Vec<_> = got.iter().filter(|p| p.track == track).collect();
+        let file: Vec<_> = want
+            .iter()
+            .filter(|p| p.track == track && (track == 2 || p.pos > after))
+            .collect();
+        assert!(!mine.is_empty());
+        assert!(
+            mine == file,
+            "track {track}: {} packets, the file {}",
+            mine.len(),
+            file.len()
+        );
+    }
+    // What the client had queued, or was still on its way, wasn't sent again: each picture
+    // crossed the wire once.
+    let pictures = file_packets(&film, &[0], Us::MIN).len() as u64;
+    let sent = srv.stats().by_track.get(&0).map_or(0, |t| t.0);
+    assert!(sent <= pictures, "{sent} pictures sent of {pictures}");
+    assert_eq!(srv.stats().connections, 1);
+}
+
+/// The worst gap between two pictures shown one after the other from `from` to `to`, by
+/// screen time; and whether their times only ever went forward.
+fn pacing(w: &coreplayer::sim::World, from: Us, to: Us) -> (Duration, bool) {
+    let shown: Vec<_> = w
+        .shown
+        .iter()
+        .filter(|(p, _)| (from..to).contains(p))
+        .copied()
+        .collect();
+    let gap = shown
+        .windows(2)
+        .map(|w| Duration::from_nanos((w[1].1 - w[0].1).max(0) as u64))
+        .max()
+        .unwrap_or_default();
+    (gap, shown.windows(2).all(|w| w[1].0 > w[0].0))
+}
+
+/// Switching sound over `core://` leaves the picture alone: its decoder is never flushed, it
+/// plays on without a gap, the new sound comes in step with it, and no picture is sent twice.
+#[test]
+fn switching_sound_keeps_the_picture_playing() {
+    let lib = Library::new();
+    lib.add("dual.mkv", FILM);
+    let srv = lib.serve();
+    let mut r = start(&srv.url(FILM), lean());
+    r.wait(5.0, "ready", |r| r.phase() == Some(Phase::Ready));
+    assert_eq!(r.opened().audio, Some(1));
+    r.wait(6.0, "3 s in", |r| r.last_heard() > Us::from_secs(3));
+    let flushes = r.world.lock().unwrap().decoder_flushes;
+    let at = r.p().snapshot().position;
+    r.p().select_audio(2);
+    r.wait(5.0, "French sound", |_| {
+        srv.stats().by_track.get(&2).is_some_and(|t| t.0 > 40)
+    });
+    r.wait(6.0, "3 s more", |r| r.last_heard() > at + Us::from_secs(3));
+    // And back to English, a little later.
+    let back = r.p().snapshot().position;
+    r.p().select_audio(1);
+    r.wait(6.0, "3 s more", |r| {
+        r.last_heard() > back + Us::from_secs(3)
+    });
+    let s = r.p().snapshot();
+    assert_eq!(s.stats.seamless_audio_switches, 2, "{:?}", s.stats);
+    assert_eq!(s.phase, Some(Phase::Ready));
+    assert!(r.errors().is_empty(), "{:?}", r.errors());
+    {
+        let w = r.world.lock().unwrap();
+        assert_eq!(
+            w.decoder_flushes, flushes,
+            "the picture's decoder was flushed"
+        );
+        // 24 fps: never a picture held for more than about two frames.
+        let (gap, forward) = pacing(&w, at - Us::from_secs(1), back + Us::from_secs(2));
+        assert!(gap < Duration::from_millis(100), "picture held {gap:?}");
+        assert!(forward, "a picture shown again");
+        // In step: once the new sound has joined, picture and sound within a frame or so.
+        for t in [at, back] {
+            let worst = worst_sync(&w, t + Us::from_ms(800), t + Us::from_secs(2)).unwrap();
+            assert!(worst < Us::from_ms(45), "out of step by {worst} after {t}");
+        }
+    }
+    // No picture crossed the wire twice: the server sent each one once.
+    let film = lib.root.join(FILM);
+    let pictures = file_packets(&film, &[0], Us::MIN).len() as u64;
+    let sent = srv.stats().by_track.get(&0).map_or(0, |t| t.0);
+    assert!(sent <= pictures, "{sent} pictures sent of {pictures}");
+    assert_eq!(srv.stats().connections, 1);
+    r.close();
+}
+
+/// A local file can't send the new sound alone: switching is the seek it always was.
+#[test]
+fn switching_sound_in_a_file_still_seeks() {
+    let mut r = start(data("dual.mkv").to_str().unwrap(), lean());
+    r.wait(5.0, "ready", |r| r.phase() == Some(Phase::Ready));
+    r.wait(6.0, "1 s in", |r| r.last_heard() > Us::from_secs(1));
+    let at = r.p().snapshot().position;
+    r.p().select_audio(2);
+    r.wait(6.0, "sound again", |r| {
+        r.last_heard() > at + Us::from_secs(1)
+    });
+    assert_eq!(r.p().snapshot().stats.seamless_audio_switches, 0);
+    assert!(r.errors().is_empty(), "{:?}", r.errors());
+    r.close();
 }

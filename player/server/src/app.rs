@@ -6,6 +6,7 @@ use crate::auth::Auth;
 use crate::catalog::{signature, Catalog};
 use crate::events::Events;
 use crate::ingest::Ingest;
+use crate::markers::{Markers, Pass};
 use crate::pair::Pairing;
 use crate::profiles::Profiles;
 use crate::system::{Cpu, Updates};
@@ -31,6 +32,8 @@ pub struct App {
     pub watch: Arc<Watch>,
     pub profiles: Profiles,
     pub thumbs: Thumbs,
+    /// Intros and credits found by listening.
+    pub markers: Markers,
     /// Recent problems, for the admin page.
     pub events: Arc<Events>,
     /// How busy the processors are (`/api/system`).
@@ -67,6 +70,7 @@ impl App {
         });
         let profiles = Profiles::load(state.as_deref(), watch.clone());
         let thumbs = Thumbs::new(state.as_deref());
+        let markers = Markers::new(state.as_deref());
         let setup_path = state.as_ref().map(|s| s.join("setup.code"));
         let events = Arc::new(Events::load(state.as_deref()));
         let ingest = Ingest::new(root.to_path_buf(), state.as_deref(), aria, events.clone());
@@ -81,6 +85,7 @@ impl App {
             watch,
             profiles,
             thumbs,
+            markers,
             events,
             cpu: Cpu::default(),
             updates: Arc::new(Updates::new("")),
@@ -96,6 +101,7 @@ impl App {
     /// the catalog and triggers TMDB sync immediately.
     pub fn poll_ingest(&self) -> bool {
         if self.ingest.poll_with_refresh(|| self.refresh(true)) {
+            self.markers.nudge();
             self.sync_tmdb();
             return true;
         }
@@ -166,6 +172,16 @@ impl App {
     /// Generates missing scrub thumbnail strips for the current catalog.
     pub fn generate_thumbs(&self) -> usize {
         self.thumbs.generate_missing(&self.catalog())
+    }
+
+    /// Looks for intros and credits in files not looked at yet (for up to `budget`, never
+    /// while `busy()`), and shows what it found in the catalog.
+    pub fn detect_markers(&self, busy: &dyn Fn() -> bool, budget: Duration) -> Pass {
+        let pass = self.markers.detect_missing(&self.catalog(), busy, budget);
+        if pass.done > 0 {
+            self.refresh(true);
+        }
+        pass
     }
 
     /// The video an item id names (films and episodes).

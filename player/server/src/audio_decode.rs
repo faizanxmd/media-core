@@ -16,7 +16,7 @@
 //! joins the two threads that move its bytes, whose pipes close with it.
 
 use coreplayer::codec::audio::matroska_codec;
-use coreplayer::codec::pcm_params;
+use coreplayer::codec::pcm_params_max;
 use coreplayer::media::{AudioParams, Packet, Track, TrackId};
 use coreplayer::{Error, Result, Us};
 use std::io::{Read, Write};
@@ -161,13 +161,13 @@ fn layout(n: u16) -> &'static str {
 }
 
 impl PcmDecoder {
-    /// Starts decoding `t` with its first packet at `base`. `wake` is called whenever PCM
-    /// comes out.
-    pub fn start(t: &Track, base: Us, wake: Wake) -> Result<PcmDecoder> {
+    /// Starts decoding `t`, mixed down to at most `max_channels` (`pcm_params_max`), with its
+    /// first packet at `base`. `wake` is called whenever PCM comes out.
+    pub fn start(t: &Track, max_channels: u16, base: Us, wake: Wake) -> Result<PcmDecoder> {
         let (codec_id, private) = matroska_codec(t)
             .ok_or_else(|| Error::unsupported(format!("decoding {}", t.codec.label())))?;
         let src = t.audio.clone().unwrap_or_default();
-        let params = pcm_params(&src);
+        let params = pcm_params_max(&src, max_channels);
         let filter = format!(
             "aresample=async=1:first_pts=0,aformat=sample_fmts=s16:sample_rates={}:channel_layouts={}",
             params.sample_rate,
@@ -427,7 +427,7 @@ mod tests {
         if !available() {
             return;
         }
-        let mut d = PcmDecoder::start(&ac3_track(), Us::from_secs(10), Arc::new(|| {})).unwrap();
+        let mut d = PcmDecoder::start(&ac3_track(), 8, Us::from_secs(10), Arc::new(|| {})).unwrap();
         // 7 stereo frames and half of one: 7 frames out, the half waits.
         d.partial = vec![0u8; 4 * 7 + 2];
         let p = d.cut();
@@ -449,11 +449,34 @@ mod tests {
     }
 
     #[test]
+    fn surround_is_mixed_down_to_what_the_device_takes() {
+        if !available() {
+            return;
+        }
+        let mut t = ac3_track();
+        t.audio = Some(AudioParams {
+            sample_rate: 48_000,
+            channels: 6,
+            bits: 0,
+        });
+        let wake: Wake = Arc::new(|| {});
+        let full = PcmDecoder::start(&t, 8, Us::ZERO, wake.clone()).unwrap();
+        assert_eq!(full.params().channels, 6);
+        let stereo = PcmDecoder::start(&t, 2, Us::ZERO, wake).unwrap();
+        assert_eq!(stereo.params().channels, 2);
+        // Cut in stereo frames: 4 bytes each.
+        let mut stereo = stereo;
+        stereo.partial = vec![0u8; 4 * 48];
+        let p = stereo.cut();
+        assert_eq!(p[0].duration, Some(Us(1_000)));
+    }
+
+    #[test]
     fn dropping_reaps_the_child() {
         if !available() {
             return;
         }
-        let d = PcmDecoder::start(&ac3_track(), Us::ZERO, Arc::new(|| {})).unwrap();
+        let d = PcmDecoder::start(&ac3_track(), 8, Us::ZERO, Arc::new(|| {})).unwrap();
         let pid = d.pid();
         assert!(std::path::Path::new(&format!("/proc/{pid}")).exists());
         drop(d);
@@ -465,6 +488,6 @@ mod tests {
     fn sound_it_cant_decode_is_refused() {
         let mut t = ac3_track();
         t.codec = Codec::Other("A_WEIRD".into());
-        assert!(PcmDecoder::start(&t, Us::ZERO, Arc::new(|| {})).is_err());
+        assert!(PcmDecoder::start(&t, 8, Us::ZERO, Arc::new(|| {})).is_err());
     }
 }

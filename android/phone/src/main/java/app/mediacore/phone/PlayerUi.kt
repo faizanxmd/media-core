@@ -357,14 +357,21 @@ private fun Seekbar(st: PlayerState, a: PlayerActions) {
                     down.consume()
                     if (st.dur <= 0) return@awaitEachGesture
                     a.scrubStart()
-                    a.scrubMove(((down.position.x / size.width).coerceIn(0f, 1f) * st.dur).toLong())
-                    while (true) {
-                        val change = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
-                        if (!change.pressed) break
-                        change.consume()
-                        a.scrubMove(((change.position.x / size.width).coerceIn(0f, 1f) * st.dur).toLong())
+                    var landed = false
+                    try {
+                        a.scrubMove(((down.position.x / size.width).coerceIn(0f, 1f) * st.dur).toLong())
+                        while (true) {
+                            val change = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
+                            if (!change.pressed) break
+                            change.consume()
+                            a.scrubMove(((change.position.x / size.width).coerceIn(0f, 1f) * st.dur).toLong())
+                        }
+                        landed = true
+                        a.scrubEnd()
+                    } finally {
+                        // The gesture was cancelled (the bar left the screen): nothing lands.
+                        if (!landed) a.scrubCancel()
                     }
-                    a.scrubEnd()
                 }
             },
     ) {

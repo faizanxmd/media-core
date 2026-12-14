@@ -20,8 +20,11 @@ import java.io.File
 import java.io.RandomAccessFile
 
 /**
- * The scrub pictures of what's playing (the server's thumbs.go makes them). The whole file is
+ * The scrub pictures of what's playing (the server's thumbs.rs makes them). The whole file is
  * downloaded once and pictures are read out of it locally, so scrubbing never waits on the network.
+ *
+ * An `MCT2` strip also gives each picture's exact time (a real keyframe): a scrub released on a
+ * picture lands on it ([landing]). An `MCT1` strip has a picture every [stepMs].
  */
 class ThumbStore(ctx: Context, private val scope: CoroutineScope) {
     private val dir = File(ctx.cacheDir, "thumbs").apply { mkdirs() }
@@ -32,6 +35,7 @@ class ThumbStore(ctx: Context, private val scope: CoroutineScope) {
     private var version by mutableIntStateOf(0) // a picture arrived
     private var raf: RandomAccessFile? = null // accessed only on [reader]
     private var offsets = LongArray(0) // accessed on Main for bounds, passed to [reader]
+    private var pts: LongArray? = null // µs of each picture (MCT2), sorted
     private var every = 10
     private var thumbCount = 0
     private var id = ""
@@ -65,7 +69,7 @@ class ThumbStore(ctx: Context, private val scope: CoroutineScope) {
     fun at(ms: Long): ImageBitmap? {
         version
         if (!ready || thumbCount <= 0) return null
-        val i = (ms / 1000 / every).toInt().coerceIn(0, thumbCount - 1)
+        val i = slot(ms)
         cache.get(i)?.let { return it }
         request(i)
         return null
@@ -75,7 +79,7 @@ class ThumbStore(ctx: Context, private val scope: CoroutineScope) {
     fun near(ms: Long): ImageBitmap? {
         version
         if (!ready || thumbCount <= 0) return null
-        val i = (ms / 1000 / every).toInt().coerceIn(0, thumbCount - 1)
+        val i = slot(ms)
         for (d in 1..3) {
             cache.get(i - d)?.let { return it }
             cache.get(i + d)?.let { return it }
@@ -86,11 +90,34 @@ class ThumbStore(ctx: Context, private val scope: CoroutineScope) {
     /** Pre-decodes the neighbor frames around [ms] so a 7-frame filmstrip never flashes empty. */
     fun prefetch(ms: Long) {
         if (!ready || thumbCount <= 0) return
-        val center = (ms / 1000 / every).toInt().coerceIn(0, thumbCount - 1)
+        val center = slot(ms)
         for (d in listOf(-3, 3, -2, 2, -1, 1, 0)) { // newest is read first: the center, then its neighbors
             val i = center + d
             if (i in 0 until thumbCount && cache.get(i) == null) request(i)
         }
+    }
+
+    /**
+     * Where a scrub should land when the picture shown is the one for [ms] (as [at] picks it): that picture's
+     * own time, in ms. Null when the strip doesn't know its pictures' times (MCT1).
+     */
+    fun landing(ms: Long): Long? {
+        val p = pts ?: return null
+        if (!ready || thumbCount <= 0) return null
+        // Up to the next ms: a keyframe seek lands on the keyframe at or before it, this one.
+        return (p[slot(ms)] + 999) / 1000
+    }
+
+    /** The picture shown for [ms]: the one nearest it in time (MCT2), else the one of its step. */
+    private fun slot(ms: Long): Int {
+        val p = pts ?: return (ms / 1000 / every).toInt().coerceIn(0, thumbCount - 1)
+        val us = ms * 1000
+        var i = p.binarySearch(us)
+        if (i >= 0) return i.coerceIn(0, thumbCount - 1)
+        i = -i - 1 // the first after
+        if (i <= 0) return 0
+        if (i >= thumbCount) return thumbCount - 1
+        return if (us - p[i - 1] <= p[i] - us) i - 1 else i
     }
 
     private fun request(i: Int) {
@@ -126,7 +153,7 @@ class ThumbStore(ctx: Context, private val scope: CoroutineScope) {
         return BitmapFactory.decodeByteArray(b, 0, b.size)?.asImageBitmap()
     }
 
-    private fun file() = File(dir, "$id-$count.bin")
+    private fun file() = File(dir, "$id-$count.v2.bin")
 
     private suspend fun fetch(f: File) {
         val base = Api.base
@@ -134,7 +161,7 @@ class ThumbStore(ctx: Context, private val scope: CoroutineScope) {
         val part = File(f.path + ".part")
         val ok = withContext(Dispatchers.IO) {
             runCatching {
-                val call = Api.http.newCall(Request.Builder().url("$base/api/v1/thumbs/$id").build())
+                val call = Api.http.newCall(Request.Builder().url("$base/api/v1/thumbs/$id?v=2").build())
                 coroutineContext[Job]?.invokeOnCompletion { if (it != null) call.cancel() }
                 call.execute().use { r ->
                     if (!r.isSuccessful) error("HTTP ${r.code}")
@@ -154,20 +181,22 @@ class ThumbStore(ctx: Context, private val scope: CoroutineScope) {
             var r: RandomAccessFile? = null
             runCatching {
                 r = RandomAccessFile(f, "r")
-                val magic = ByteArray(4).also { r!!.readFully(it) }
-                check(String(magic) == "MCT1")
+                val magic = String(ByteArray(4).also { r!!.readFully(it) })
+                check(magic == "MCT1" || magic == "MCT2")
                 val secs = r!!.readInt()
                 val n = r!!.readInt()
                 check(n > 0)
                 val offs = LongArray(n + 1) { r!!.readLong() }
+                val times = if (magic == "MCT2") LongArray(n) { r!!.readLong() } else null
                 runCatching { raf?.close() }
                 raf = r
-                Pair(secs, offs)
+                Triple(secs, offs, times)
             }.onFailure { runCatching { r?.close() } }.getOrNull()
         } ?: return
         if (forId != id) { withContext(reader) { runCatching { raf?.close() }; raf = null }; return }
         every = opened.first.coerceAtLeast(1)
         offsets = opened.second
+        pts = opened.third
         thumbCount = (offsets.size - 1).coerceAtLeast(0)
         ready = thumbCount > 0
     }
@@ -176,6 +205,7 @@ class ThumbStore(ctx: Context, private val scope: CoroutineScope) {
         job?.cancel()
         ready = false
         thumbCount = 0
+        pts = null
         wanted.clear()
         cache.evictAll()
         // Close non-cancellably on reader so an immediate `scope.cancel()` in Activity.release() never leaks the FD.

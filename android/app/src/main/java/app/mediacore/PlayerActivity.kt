@@ -422,9 +422,15 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         st.scrub = null
     }
 
-    /** OK: land there and play. */
+    /** OK: land there and play: on the very picture the strip shows, when its time is known. */
     private fun landHold() {
         stopHold()
+        val store = st.thumbs
+        val to = st.scrub
+        if (store != null && to != null && st.mode == Mode.Scrub) {
+            val step = store.stepMs.coerceAtLeast(1000L) // the strip's center picture, as ScrubPreview picks it
+            store.landing(to / step * step)?.let { st.scrub = it.coerceIn(0, maxOf(0, st.dur - 1000)) }
+        }
         view.subtitleView?.visibility = android.view.View.VISIBLE
         st.focusTo = null
         st.mode = Mode.Hidden

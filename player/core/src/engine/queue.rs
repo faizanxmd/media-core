@@ -46,6 +46,9 @@ struct Q {
     /// Pictures before this were thinned out (an exact seek's pre-roll): fit to decode
     /// through, never to play from.
     thinned_before: Option<Us>,
+    /// Since a `switch`: only this track's packets are taken (the loader may still push the
+    /// old one's for a moment).
+    only: Option<crate::media::TrackId>,
 }
 
 impl Q {
@@ -100,10 +103,25 @@ impl Queue {
         self.cv.notify_all();
     }
 
+    /// Empties the queue (history too) for another track of the same stream, staying in its
+    /// generation: a sound switch that leaves the picture as it is. From now on only `track`'s
+    /// packets are taken, until the next reset.
+    pub fn switch(&self, track: crate::media::TrackId) {
+        let mut q = self.lock();
+        let (gen, since) = (q.gen, q.since);
+        *q = Q {
+            gen,
+            since,
+            only: Some(track),
+            ..Q::default()
+        };
+        self.cv.notify_all();
+    }
+
     /// Adds a packet read in `gen`; dropped if the queue has moved on.
     pub fn push(&self, p: Packet, gen: u64) {
         let mut q = self.lock();
-        if !q.accepts(gen) {
+        if !q.accepts(gen) || q.only.is_some_and(|t| t != p.track) {
             return;
         }
         q.ahead_bytes += p.data.len();
@@ -357,6 +375,37 @@ mod tests {
         // A generation the queue no longer takes changes nothing.
         q.thinned_before(2, Us::from_secs(9));
         assert!(q.playable_from(Us::ZERO));
+    }
+
+    #[test]
+    fn a_switch_keeps_the_generation_and_takes_only_the_new_track() {
+        let q = Queue::new(History {
+            time: Us::from_secs(60),
+            bytes: 1 << 20,
+        });
+        q.reset(1);
+        for i in 0..5 {
+            q.push(pkt(i * 100, true), 1);
+        }
+        q.pop(1, Duration::ZERO);
+        q.switch(7);
+        assert!(q.is_empty());
+        assert_eq!((q.bytes(), q.last()), (0, None));
+        // The old track's stragglers are dropped; the new one's go in, under the same
+        // generation (and the stream's older ones, as before).
+        q.push(pkt(600, true), 1);
+        assert!(q.is_empty());
+        let mut p = pkt(700, true);
+        p.track = 7;
+        q.push(p, 1);
+        match q.pop(1, Duration::ZERO) {
+            Pop::Packet(p) => assert_eq!((p.track, p.pts), (7, Us::from_ms(700))),
+            _ => panic!(),
+        }
+        // A reset takes every track again.
+        q.reset(2);
+        q.push(pkt(800, true), 2);
+        assert!(!q.is_empty());
     }
 
     #[test]

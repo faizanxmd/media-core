@@ -54,6 +54,8 @@ interface PlayerActions {
     fun scrubStart()
     fun scrubMove(ms: Long)
     fun scrubEnd()
+    /** The drag ended without landing (the gesture was cancelled): as if it never happened. */
+    fun scrubCancel()
     fun next()
     fun takeOffer()
     fun openSheet(s: Sheet)

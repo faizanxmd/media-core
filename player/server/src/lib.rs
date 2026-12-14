@@ -45,6 +45,7 @@ pub mod hash;
 pub mod http;
 pub mod ingest;
 pub mod json;
+pub mod markers;
 pub mod media;
 pub mod mediainfo;
 pub mod names;
@@ -522,9 +523,9 @@ fn unix_now() -> i64 {
 /// What this server takes beyond the first protocol version: exact seeks and Dolby Vision
 /// 8.1 always, decoding sound when ffmpeg is there.
 pub fn features() -> u32 {
-    let mut f = proto::FEATURE_SEEK_EXACT | proto::FEATURE_DV_P81;
+    let mut f = proto::FEATURE_SEEK_EXACT | proto::FEATURE_DV_P81 | proto::FEATURE_REREAD;
     if audio_decode::available() {
-        f |= proto::FEATURE_AUDIO_PCM;
+        f |= proto::FEATURE_AUDIO_PCM | proto::FEATURE_PCM_CHANNELS;
     }
     f
 }
@@ -615,11 +616,31 @@ impl Thin {
     }
 }
 
+/// After a REREAD: only these tracks are sent until the read position passes `after`.
+struct Reread {
+    only: Vec<TrackId>,
+    after: u64,
+}
+
+impl Reread {
+    /// Whether `p` (as read from the film, before any change) is left out; `done` turns true
+    /// at the first packet past `after`, from which everything selected goes again.
+    fn skips(&self, p: &Packet, done: &mut bool) -> bool {
+        if p.pos > self.after {
+            *done = true;
+            return false;
+        }
+        !self.only.contains(&p.track)
+    }
+}
+
 /// What the request reader hands the sender.
 #[derive(Default)]
 struct Requests {
     /// Only the latest seek or scrub matters.
     seek: Option<(u64, Us, Ask)>,
+    /// What the latest seek re-reads, when it was a REREAD.
+    reread: Option<Reread>,
     select: Option<Vec<TrackId>>,
     /// The player's latest ACK, and when it came in.
     ack: Option<(u64, Instant)>,
@@ -802,9 +823,27 @@ fn requests(mut r: BufReader<TcpStream>, inbox: &Inbox) {
         let msg = proto::read_client(&mut r);
         let mut q = inbox.lock();
         match msg {
-            Ok(ClientMsg::Seek { gen, to }) => q.seek = Some((gen, to, Ask::Seek)),
-            Ok(ClientMsg::Scrub { gen, to }) => q.seek = Some((gen, to, Ask::Scrub)),
-            Ok(ClientMsg::SeekExact { gen, to }) => q.seek = Some((gen, to, Ask::Exact)),
+            Ok(ClientMsg::Seek { gen, to }) => {
+                q.seek = Some((gen, to, Ask::Seek));
+                q.reread = None;
+            }
+            Ok(ClientMsg::Scrub { gen, to }) => {
+                q.seek = Some((gen, to, Ask::Scrub));
+                q.reread = None;
+            }
+            Ok(ClientMsg::SeekExact { gen, to }) => {
+                q.seek = Some((gen, to, Ask::Exact));
+                q.reread = None;
+            }
+            Ok(ClientMsg::Reread {
+                gen,
+                to,
+                only,
+                after,
+            }) => {
+                q.seek = Some((gen, to, Ask::Seek));
+                q.reread = Some(Reread { only, after });
+            }
             Ok(ClientMsg::Select { tracks }) => q.select = Some(tracks),
             Ok(ClientMsg::Transform { track, kind }) => q.transforms.push((track, kind)),
             Ok(ClientMsg::Ack { received }) => {
@@ -844,6 +883,11 @@ fn send(
     let mut streaming = false;
     // After an exact seek: the pictures still to leave out.
     let mut thin: Option<Thin> = None;
+    // After a REREAD: the tracks sent until it has caught up.
+    let mut reread: Option<Reread> = None;
+    // The furthest file position read in the current stream: a REREAD carries it on past
+    // there, the player having kept everything up to it.
+    let mut read_upto = 0u64;
     let mut flow = flow::Flow::new(shared.window, Instant::now());
     // Counted locally, added to the shared stats now and then.
     let mut local = Stats::default();
@@ -882,7 +926,7 @@ fn send(
     };
     let res = (|| -> Result<()> {
         loop {
-            let (seek, select, transforms, pcm_ready) = {
+            let (seek, select, transforms, pcm_ready, rereads) = {
                 let mut q = inbox.lock();
                 if let Some((n, at)) = q.ack.take() {
                     flow.ack(n, at);
@@ -916,6 +960,7 @@ fn send(
                     q.select.take(),
                     std::mem::take(&mut q.transforms),
                     pcm_ready,
+                    q.reread.take(),
                 )
             };
             for (track, kind) in transforms {
@@ -930,6 +975,13 @@ fn send(
             }
             if seek.is_some() {
                 thin = None;
+                // A REREAD re-reads at least to where this stream got (the player keeps what
+                // it was sent of it, in flight too).
+                reread = rereads.map(|mut r| {
+                    r.after = r.after.max(read_upto);
+                    r
+                });
+                read_upto = reread.as_ref().map_or(0, |r| r.after);
                 // What the decoders still hold belongs before the seek.
                 changes.restart();
             }
@@ -1002,6 +1054,17 @@ fn send(
             }
             match media.read() {
                 Ok(p) => {
+                    read_upto = read_upto.max(p.pos);
+                    if let Some(r) = &reread {
+                        let mut done = false;
+                        let skip = r.skips(&p, &mut done);
+                        if done {
+                            reread = None;
+                        }
+                        if skip {
+                            continue;
+                        }
+                    }
                     if let Some(t) = &thin {
                         let mut done = false;
                         let skip = t.skips(&p, &mut done);
@@ -1065,8 +1128,9 @@ fn put(
 struct Changes {
     /// Video tracks sent as Dolby Vision 8.1, each with its converter.
     dovi: HashMap<TrackId, P7ToP81>,
-    /// Sound tracks sent as PCM; their decoders, made at the first packet after each seek.
-    pcm: HashMap<TrackId, Track>,
+    /// Sound tracks sent as PCM, with the most channels each may have; their decoders, made
+    /// at the first packet after each seek.
+    pcm: HashMap<TrackId, (Track, u16)>,
     decoders: HashMap<TrackId, PcmDecoder>,
     /// Decoders that failed since the last seek: that sound is left out until the next.
     broken: HashSet<TrackId>,
@@ -1100,11 +1164,12 @@ impl Changes {
                 let len = nal::parse_hvcc(&t.private).map_or(0, |h| h.length_size);
                 self.dovi.entry(track).or_insert_with(|| P7ToP81::new(len));
             }
-            Transform::AudioPcm => {
+            Transform::AudioPcm | Transform::AudioPcmMax(_) => {
                 if !audio_decode::available() {
                     return Err(Error::unsupported("no ffmpeg to decode sound with"));
                 }
-                self.pcm.insert(track, t.clone());
+                let max = kind.max_channels().unwrap_or(8);
+                self.pcm.insert(track, (t.clone(), max));
             }
         }
         Ok(())
@@ -1133,7 +1198,7 @@ impl Changes {
     /// What goes out for packet `p`: itself, changed or not, or for a decoded track the PCM
     /// made so far.
     fn pass(&mut self, mut p: Packet, local: &mut Stats) -> Vec<Packet> {
-        let Some(t) = self.pcm.get(&p.track) else {
+        let Some((t, max)) = self.pcm.get(&p.track) else {
             self.video(&mut p, local);
             return vec![p];
         };
@@ -1141,7 +1206,7 @@ impl Changes {
             return Vec::new();
         }
         if !self.decoders.contains_key(&p.track) {
-            match PcmDecoder::start(t, p.pts, self.wake.clone()) {
+            match PcmDecoder::start(t, *max, p.pts, self.wake.clone()) {
                 Ok(d) => {
                     local.pcm_decoders += 1;
                     self.decoders.insert(p.track, d);

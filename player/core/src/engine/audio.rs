@@ -111,6 +111,11 @@ struct Lane {
     /// When outputs that died were replaced, and decoders that failed, recently.
     revived: VecDeque<Instant>,
     replaced: VecDeque<Instant>,
+    /// The `Core::audio_switch` last followed.
+    switch: u64,
+    /// After a sound switch, until the first byte is written: the new sound joins the clock
+    /// where it stands, cut to the sample (it plays on, or is paused there).
+    joining: bool,
 }
 
 /// Stands in while a failed decoder is replaced.
@@ -160,7 +165,10 @@ pub(super) fn run(core: Arc<Core>, path: AudioPath, _hw: HwToken) {
         revive_at: None,
         revived: VecDeque::new(),
         replaced: VecDeque::new(),
+        switch: 0,
+        joining: false,
     };
+    lane.switch = lane.core.audio_switch.load(Ordering::Acquire);
     lane.set_path(Some(path));
     while !lane.core.stopping() {
         let error = match lane.step() {
@@ -222,6 +230,25 @@ impl Lane {
         // instead of being tried again at once.
         self.gen = gen;
         self.keep_from = None;
+        // A seek takes any switch asked before it along (it builds `audio_next` too).
+        self.switch = self.core.audio_switch.load(Ordering::Acquire);
+        self.joining = false;
+        self.restart()
+    }
+
+    /// A sound switch inside the generation: the picture and the clock go on. What the output
+    /// and decoder hold goes, the new track's way to play is made, and its sound joins the
+    /// clock where it stands (`write`).
+    fn switch_track(&mut self, switch: u64) -> Step<()> {
+        self.switch = switch;
+        self.joining = true;
+        self.core
+            .log("sound switch: joining the picture where it is");
+        self.restart()
+    }
+
+    /// Lets go of everything written and held, and picks up `audio_next`.
+    fn restart(&mut self) -> Step<()> {
         self.anchor = None;
         self.next_pts = None;
         self.gaps.clear();
@@ -315,6 +342,10 @@ impl Lane {
         let g = self.core.gen();
         if g != self.gen {
             self.reset(g)?;
+        }
+        let sw = self.core.audio_switch.load(Ordering::Acquire);
+        if sw != self.switch {
+            self.switch_track(sw)?;
         }
         if self.path.is_none() {
             std::thread::sleep(Duration::from_millis(20));
@@ -541,18 +572,26 @@ impl Lane {
         let Some(chunk) = self.chunk.as_ref() else {
             return Ok(false);
         };
-        // Into a fresh output while the clock runs (the picture plays on its own, or the old
-        // output died): sound from before now is dropped, and sound from later waits until
-        // it is due. Either way the clock would jump to it.
+        // Into a fresh output while the clock runs (the picture plays on its own, the old
+        // output died, or the sound was switched): sound from before now is dropped, and sound
+        // from later waits until it is due. Either way the clock would jump to it. A switched
+        // sound is cut to the sample, paused or not.
         let clock = &self.core.clock;
-        if self.anchor.is_none() && clock.running() {
+        let running = clock.running();
+        if self.anchor.is_none() && (running || self.joining) {
             let now = clock.now(self.core.now_ns());
             if chunk.pts + chunk.dur < now {
                 self.chunk = None;
                 return Ok(true);
             }
-            if chunk.pts > now + Us::from_ms(40) {
+            if running && chunk.pts > now + Us::from_ms(40) {
                 return Ok(false);
+            }
+            if self.joining && chunk.pts < now {
+                self.cut_to(now);
+                if self.chunk.is_none() {
+                    return Ok(true);
+                }
             }
         }
         if let Some(at) = self.revive_at {
@@ -612,6 +651,15 @@ impl Lane {
         if n > 0 {
             if self.anchor.is_none() {
                 self.anchor = Some(pts);
+                if std::mem::take(&mut self.joining) {
+                    // Its reports pull a running clock over gently (`Clock::glide`): the new
+                    // output's latency never jumps or stalls the picture.
+                    if self.core.clock.running() {
+                        self.core.clock.glide();
+                    }
+                    self.core
+                        .log(&format!("sound switch: new sound joined at {pts}"));
+                }
             }
             self.drained_by = None;
             self.written_since_flush = true;
@@ -619,6 +667,35 @@ impl Lane {
             self.reviving = false;
         }
         Ok(n > 0)
+    }
+
+    /// Cuts the start of the current chunk off up to `now`, to the sample: decoded PCM only
+    /// (a compressed frame for the TV plays whole, or not at all).
+    fn cut_to(&mut self, now: Us) {
+        let fmt = match &self.path {
+            Some(AudioPath::Decode { decoder, .. }) => decoder.format(),
+            _ => None,
+        };
+        let (Some(fmt), Some(c)) = (fmt, self.chunk.as_mut()) else {
+            return;
+        };
+        let ChunkBuf::Owned(data) = &mut c.data else {
+            return;
+        };
+        if c.at != 0 || !fmt.is_pcm() || fmt.sample_rate == 0 {
+            return;
+        }
+        let fb = fmt.frame_bytes().max(1);
+        let cut = trim_bytes(now - c.pts, fmt.sample_rate, fb, data.len());
+        if cut >= data.len() {
+            self.chunk = None;
+            return;
+        }
+        data.drain(..cut);
+        let frames = (cut / fb) as i64;
+        let shift = Us(frames * 1_000_000 / fmt.sample_rate as i64);
+        c.pts += shift;
+        c.dur = (c.dur - shift).max(Us::ZERO);
     }
 
     /// The output failed. One that worked died under us (Android's dead AudioTrack: HDMI

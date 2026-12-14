@@ -407,7 +407,9 @@ final class PlayerModel: ObservableObject, CoreEngineDelegate {
     }
 
     func endScrub() {
-        guard let t = scrubMs else { return }
+        guard var t = scrubMs else { return }
+        // Land on the very picture the preview shows, when the strip knows its time (MCT2).
+        if thumbsReady, let at = thumbStrip?.landing(atMs: t) { t = max(0, min(durationMs, at)) }
         engine.commitScrub(ms: t)
         positionMs = t
         scrubMs = nil
@@ -526,20 +528,25 @@ final class NowPlaying {
     }
 }
 
-/// Parses an `MCT1` binary thumbnail strip from `/api/v1/thumbs/{id}` and decodes frames on demand.
+/// Parses an `MCT1` or `MCT2` binary thumbnail strip from `/api/v1/thumbs/{id}?v=2` and decodes frames
+/// on demand. `MCT2` adds each picture's exact time (µs, a real keyframe) after the offsets.
 private final class ThumbStrip {
     private let data: Data
     private let everySecs: Int
     private let offsets: [Int]
+    private let pts: [Int64]?
     private let cache = NSCache<NSNumber, NSImage>()
 
     init?(data: Data) {
         guard data.count >= 12,
-              data[0] == 0x4D, data[1] == 0x43, data[2] == 0x54, data[3] == 0x31 else { return nil } // "MCT1"
+              data[0] == 0x4D, data[1] == 0x43, data[2] == 0x54,
+              data[3] == 0x31 || data[3] == 0x32 else { return nil } // "MCT1" or "MCT2"
+        let v2 = data[3] == 0x32
         let every = Self.readI32(data, 4)
         let n = Self.readI32(data, 8)
         guard every > 0, n > 0 else { return nil }
-        let tableEnd = 12 + (n + 1) * 8
+        let offsetsEnd = 12 + (n + 1) * 8
+        let tableEnd = offsetsEnd + (v2 ? n * 8 : 0)
         guard data.count >= tableEnd else { return nil }
         var offs: [Int] = []
         offs.reserveCapacity(n + 1)
@@ -548,16 +555,45 @@ private final class ThumbStrip {
             guard o >= tableEnd, o <= data.count else { return nil }
             offs.append(o)
         }
+        var times: [Int64]? = nil
+        if v2 {
+            let t = (0..<n).map { Int64(Self.readI64(data, offsetsEnd + $0 * 8)) }
+            guard zip(t, t.dropFirst()).allSatisfy({ $0 < $1 }) else { return nil }
+            times = t
+        }
         self.data = data
         self.everySecs = every
         self.offsets = offs
+        self.pts = times
         cache.countLimit = 48
+    }
+
+    /// The picture shown for `ms`: the one nearest in time (MCT2), else the one of its step.
+    private func slot(_ ms: Int64) -> Int {
+        let count = offsets.count - 1
+        guard let p = pts else { return max(0, min(count - 1, Int(ms / 1000) / everySecs)) }
+        let us = ms * 1000
+        var lo = 0, hi = p.count // first index with p[i] >= us
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if p[mid] < us { lo = mid + 1 } else { hi = mid }
+        }
+        if lo == 0 { return 0 }
+        if lo >= p.count { return p.count - 1 }
+        return us - p[lo - 1] <= p[lo] - us ? lo - 1 : lo
+    }
+
+    /// Where a scrub showing the picture for `ms` should land: that picture's time in ms, rounded up so a
+    /// keyframe seek lands on it. Nil when the strip doesn't know its pictures' times (MCT1).
+    func landing(atMs ms: Int64) -> Int64? {
+        guard let p = pts, !p.isEmpty else { return nil }
+        return (p[slot(ms)] + 999) / 1000
     }
 
     func image(atMs ms: Int64) -> NSImage? {
         let count = offsets.count - 1
         guard count > 0 else { return nil }
-        let idx = max(0, min(count - 1, Int(ms / 1000) / everySecs))
+        let idx = slot(ms)
         let key = NSNumber(value: idx)
         if let hit = cache.object(forKey: key) { return hit }
         let start = offsets[idx], end = offsets[idx + 1]

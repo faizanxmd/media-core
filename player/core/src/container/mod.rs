@@ -49,6 +49,23 @@ pub trait Demuxer: Send {
         Err(Error::unsupported("this source can't transform tracks"))
     }
 
+    /// Whether `reread` can work here: a `core://` server that lists the feature. A file
+    /// can't (it would read everything again).
+    fn can_reread(&self) -> bool {
+        false
+    }
+
+    /// A seek to `to` that, until the read position passes file position `after`, returns
+    /// only packets of `only`; past `after` (everything up to it was read already) every
+    /// selected track again, from the first packet after it. A player switching sound uses it
+    /// to fetch the new sound from where the film is without its pictures again. Returns the
+    /// keyframe, as `seek` does.
+    fn reread(&mut self, _to: Us, _only: &[TrackId], _after: u64) -> Result<Us> {
+        Err(Error::unsupported(
+            "this source can't re-read some tracks alone",
+        ))
+    }
+
     /// Keyframe times of the main video track, when the file has an index.
     fn keyframes(&self) -> &[Us] {
         &[]

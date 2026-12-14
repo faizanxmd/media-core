@@ -51,6 +51,24 @@
 //!  TRANSFORM{track, kind}          ──▶     (nothing back: the track's packets change)
 //! ```
 //!
+//! A TRANSFORM to PCM may cap the channels (`FEATURE_PCM_CHANNELS`, kind 3 followed by a
+//! channel count byte): a device whose output takes only stereo gets the sound mixed down to
+//! stereo on the server, in a quarter of 7.1's bytes.
+//!
+//! A REREAD is a SEEK that sends, from the seek point up to file position `after`, only the
+//! packets of the tracks in `only`; past `after` everything selected comes again. A player
+//! switching sound asks for it: the pictures it already holds stay where they are, the new
+//! sound comes from where the film is, and the stream carries on from the last packet it read
+//! with every track. Packets at `after` itself were read already and are left out. Only to a
+//! server whose MANIFEST lists `FEATURE_REREAD`.
+//!
+//! ```text
+//!  SELECT{video, new sound, subtitles}
+//!  REREAD{gen, to, only: [new sound], after}  ──▶
+//!                                  ◀──     SEEK_OK{gen, keyframe}  PACKET{gen, new sound}…  (up to `after`)
+//!                                  ◀──     PACKET{gen, …}…   (every selected track, past `after`)
+//! ```
+//!
 //! The MANIFEST ends with a `u32` of feature bits. A client that predates it stops reading
 //! before it, and a server that predates it sends none (no features).
 //!
@@ -104,6 +122,7 @@ const TAG_ACK: u8 = 0x05;
 const TAG_SCRUB: u8 = 0x06;
 const TAG_SEEK_EXACT: u8 = 0x07;
 const TAG_TRANSFORM: u8 = 0x08;
+const TAG_REREAD: u8 = 0x09;
 
 /// The server thins the pictures before an exact seek's target (`ClientMsg::SeekExact`).
 pub const FEATURE_SEEK_EXACT: u32 = 1;
@@ -111,13 +130,24 @@ pub const FEATURE_SEEK_EXACT: u32 = 1;
 pub const FEATURE_DV_P81: u32 = 2;
 /// The server decodes a sound track to 16-bit PCM (`Transform::AudioPcm`).
 pub const FEATURE_AUDIO_PCM: u32 = 4;
+/// The server mixes decoded sound down to fewer channels (`Transform::AudioPcmMax`).
+pub const FEATURE_PCM_CHANNELS: u32 = 8;
+/// The server takes a REREAD (`ClientMsg::Reread`).
+pub const FEATURE_REREAD: u32 = 16;
 
-/// The feature bit a server lists when it can make `t`.
+/// The feature bits a server lists when it can make `t` (all of them are needed).
 pub fn feature_of(t: Transform) -> u32 {
     match t {
         Transform::DoviP81 => FEATURE_DV_P81,
         Transform::AudioPcm => FEATURE_AUDIO_PCM,
+        Transform::AudioPcmMax(_) => FEATURE_AUDIO_PCM | FEATURE_PCM_CHANNELS,
     }
+}
+
+/// Whether a server listing `features` can make `t`.
+pub fn can_make(features: u32, t: Transform) -> bool {
+    let need = feature_of(t);
+    features & need == need
 }
 
 const TAG_MANIFEST: u8 = 0x81;
@@ -209,6 +239,14 @@ pub enum ClientMsg {
     /// Bytes of server frames taken off the socket since the manifest, in all.
     Ack {
         received: u64,
+    },
+    /// A seek that sends only `only`'s packets up to file position `after` (read already, the
+    /// rest), then every selected track. Only to a server with `FEATURE_REREAD`.
+    Reread {
+        gen: u64,
+        to: Us,
+        only: Vec<TrackId>,
+        after: u64,
     },
 }
 
@@ -686,7 +724,25 @@ pub fn write_client(w: &mut impl Write, msg: &ClientMsg) -> Result<usize> {
         ClientMsg::Transform { track, kind } => {
             e.u32(*track);
             e.u8(kind.code());
+            if let Transform::AudioPcmMax(n) = kind {
+                e.u8((*n).min(255) as u8);
+            }
             TAG_TRANSFORM
+        }
+        ClientMsg::Reread {
+            gen,
+            to,
+            only,
+            after,
+        } => {
+            e.u64(*gen);
+            e.i64(to.0);
+            e.u32(only.len() as u32);
+            for &id in only {
+                e.u32(id);
+            }
+            e.u64(*after);
+            TAG_REREAD
         }
         ClientMsg::Ack { received } => {
             e.u64(*received);
@@ -729,9 +785,25 @@ pub fn read_client(r: &mut impl Read) -> Result<ClientMsg> {
         TAG_TRANSFORM => {
             let track = d.u32()?;
             let code = d.u8()?;
-            let kind = Transform::from_code(code)
+            let arg = if code == 3 { Some(d.u8()?) } else { None };
+            let kind = Transform::from_code(code, arg)
                 .ok_or_else(|| Error::malformed(format!("unknown transform {code}")))?;
             ClientMsg::Transform { track, kind }
+        }
+        TAG_REREAD => {
+            let gen = d.u64()?;
+            let to = Us(d.i64()?);
+            let n = d.u32()? as usize;
+            let mut only = Vec::with_capacity(n.min(1024));
+            for _ in 0..n {
+                only.push(d.u32()?);
+            }
+            ClientMsg::Reread {
+                gen,
+                to,
+                only,
+                after: d.u64()?,
+            }
         }
         TAG_ACK => ClientMsg::Ack { received: d.u64()? },
         x => {
@@ -1164,6 +1236,22 @@ mod tests {
                 track: u32::MAX,
                 kind: Transform::AudioPcm,
             },
+            ClientMsg::Transform {
+                track: 3,
+                kind: Transform::AudioPcmMax(2),
+            },
+            ClientMsg::Reread {
+                gen: 45,
+                to: Us::from_ms(61_234),
+                only: vec![2],
+                after: 123_456_789,
+            },
+            ClientMsg::Reread {
+                gen: 0,
+                to: Us::MIN,
+                only: vec![],
+                after: u64::MAX,
+            },
             ClientMsg::Ack { received: 0 },
             ClientMsg::Ack { received: u64::MAX },
         ];
@@ -1350,6 +1438,38 @@ mod tests {
         );
         assert_eq!(feature_of(Transform::DoviP81), FEATURE_DV_P81);
         assert_eq!(feature_of(Transform::AudioPcm), FEATURE_AUDIO_PCM);
+        assert_eq!((FEATURE_PCM_CHANNELS, FEATURE_REREAD), (8, 16));
+    }
+
+    #[test]
+    fn a_channel_cap_rides_after_its_kind() {
+        let mut wire = Vec::new();
+        write_client(
+            &mut wire,
+            &ClientMsg::Transform {
+                track: 7,
+                kind: Transform::AudioPcmMax(2),
+            },
+        )
+        .unwrap();
+        assert_eq!(wire, [0x08, 0, 0, 0, 6, 0, 0, 0, 7, 3, 2]);
+        // Without its count, or with none, it is refused.
+        let short = [0x08, 0, 0, 0, 5, 0, 0, 0, 7, 3];
+        assert!(read_client(&mut Cursor::new(short.to_vec())).is_err());
+        let zero = [0x08, 0, 0, 0, 6, 0, 0, 0, 7, 3, 0];
+        assert!(matches!(
+            read_client(&mut Cursor::new(zero.to_vec())),
+            Err(Error::Malformed(_))
+        ));
+        // Both bits are needed: a server that decodes but can't mix down can't make it.
+        let pcm = FEATURE_AUDIO_PCM;
+        assert!(can_make(pcm, Transform::AudioPcm));
+        assert!(!can_make(pcm, Transform::AudioPcmMax(2)));
+        assert!(can_make(
+            pcm | FEATURE_PCM_CHANNELS,
+            Transform::AudioPcmMax(2)
+        ));
+        assert!(!can_make(FEATURE_PCM_CHANNELS, Transform::AudioPcmMax(2)));
     }
 
     #[test]

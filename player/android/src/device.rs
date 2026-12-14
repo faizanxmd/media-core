@@ -93,6 +93,13 @@ impl Platform for Device {
         None
     }
 
+    fn max_pcm_channels(&self) -> u16 {
+        match self.caps.max_pcm {
+            0 => 8,
+            n => n,
+        }
+    }
+
     fn passthrough(&self, encoding: i32, _rate: u32, channels: u16) -> bool {
         self.caps
             .passthrough

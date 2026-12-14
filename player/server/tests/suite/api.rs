@@ -653,3 +653,44 @@ fn playback_sequences_are_scoped_to_the_viewer_and_episode() {
     );
     assert!(profiles.watch_for(None).get(&first).is_none());
 }
+
+/// The film's strip is made with each picture's time (`MCT2`); apps that ask for `v=2` get
+/// it, the rest the same pictures as `MCT1`. A strip made before (`MCT1`) is made again once.
+#[test]
+fn scrub_strips_carry_their_times_to_apps_that_ask() {
+    let _one_at_a_time = util::ffmpeg_lock();
+    if std::process::Command::new("ffmpeg")
+        .arg("-version")
+        .output()
+        .is_err()
+    {
+        eprintln!("no ffmpeg: skipped");
+        return;
+    }
+    let (lib, core, http) = setup(|_| {});
+    let id = film_id();
+    let strip = lib.dir.join(format!("state/thumbs/{id}.bin"));
+    // A strip from before: one picture, no times.
+    std::fs::create_dir_all(strip.parent().unwrap()).unwrap();
+    let old = core_engine::thumbs::encode_mct1(10, &[vec![0xFF, 0xD8, 0xFF, 0xD9]]);
+    std::fs::write(&strip, &old).unwrap();
+    let a = http.addr();
+    let path = format!("/api/v1/thumbs/{id}");
+    assert_eq!(get(a, &path, Some(KEY)).body, old);
+
+    assert!(core.app().generate_thumbs() >= 1);
+    let v2 = get(a, &format!("{path}?v=2"), Some(KEY));
+    assert_eq!(v2.status, 200);
+    let s = core_engine::thumbs::decode(&v2.body).expect("a strip");
+    let pts = s.pts_us.clone().expect("MCT2, with times");
+    // clip.mkv (20.005 s) has a keyframe every 2 s from 5 ms: nearest 0, 10 and 20 s.
+    assert_eq!(pts, vec![5_000, 10_005_000, 18_005_000]);
+    let v1 = get(a, &path, Some(KEY));
+    assert_eq!(v1.status, 200);
+    assert_eq!(v1.body, core_engine::thumbs::as_mct1(&v2.body).unwrap());
+    assert_eq!(&v1.body[..4], b"MCT1");
+    // Made once: the next pass leaves it alone.
+    let before = std::fs::read(&strip).unwrap();
+    core.app().generate_thumbs();
+    assert_eq!(std::fs::read(&strip).unwrap(), before);
+}

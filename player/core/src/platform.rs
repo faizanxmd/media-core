@@ -20,6 +20,12 @@ pub trait Platform: Send + Sync {
     /// Can compressed audio of this AudioFormat encoding go straight to the output?
     fn passthrough(&self, encoding: i32, sample_rate: u32, channels: u16) -> bool;
     fn audio_output(&self, format: &AudioFormat) -> Result<Box<dyn AudioOutput>>;
+    /// The most channels of PCM the output plays as they are (2: stereo speakers,
+    /// headphones; 6 or 8: a receiver over HDMI). Sound a server decodes is mixed down to
+    /// this on its side, so no more is sent than is heard.
+    fn max_pcm_channels(&self) -> u16 {
+        8
+    }
     /// Monotonic time in nanoseconds, the clock decoders schedule frames against
     /// (System.nanoTime on Android).
     fn now_ns(&self) -> i64 {

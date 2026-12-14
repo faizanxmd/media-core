@@ -26,22 +26,39 @@ pub enum Transform {
     DoviP81,
     /// Sound decoded on the server and sent as 16-bit little-endian PCM (`pcm_params`).
     AudioPcm,
+    /// `AudioPcm` mixed down to at most this many channels (`pcm_params_max`): for a device
+    /// whose output takes no more, so the server sends a quarter of 7.1's bytes as stereo.
+    AudioPcmMax(u16),
 }
 
 impl Transform {
-    /// Wire value.
+    /// Wire value (`AudioPcmMax` is followed on the wire by its channel count).
     pub fn code(self) -> u8 {
         match self {
             Transform::DoviP81 => 1,
             Transform::AudioPcm => 2,
+            Transform::AudioPcmMax(_) => 3,
         }
     }
 
-    pub fn from_code(c: u8) -> Option<Transform> {
+    /// The transform of a wire value; `arg` is the byte after it, for the codes that take one.
+    pub fn from_code(c: u8, arg: Option<u8>) -> Option<Transform> {
         match c {
             1 => Some(Transform::DoviP81),
             2 => Some(Transform::AudioPcm),
+            3 => arg
+                .filter(|&n| n > 0)
+                .map(|n| Transform::AudioPcmMax(n as u16)),
             _ => None,
+        }
+    }
+
+    /// The most channels decoded sound comes in, for the sound transforms.
+    pub fn max_channels(self) -> Option<u16> {
+        match self {
+            Transform::DoviP81 => None,
+            Transform::AudioPcm => Some(8),
+            Transform::AudioPcmMax(n) => Some(n),
         }
     }
 
@@ -55,7 +72,9 @@ impl Transform {
                         .and_then(|v| v.dovi)
                         .is_some_and(|d| d.profile == 7)
             }
-            Transform::AudioPcm => t.kind == Kind::Audio && audio::server_decodable(t),
+            Transform::AudioPcm | Transform::AudioPcmMax(_) => {
+                t.kind == Kind::Audio && audio::server_decodable(t)
+            }
         }
     }
 
@@ -69,8 +88,9 @@ impl Transform {
                     d.bl_compat_id = 1;
                 }
             }
-            Transform::AudioPcm => {
-                let a = pcm_params(&t.audio.clone().unwrap_or_default());
+            Transform::AudioPcm | Transform::AudioPcmMax(_) => {
+                let max = self.max_channels().unwrap_or(8);
+                let a = pcm_params_max(&t.audio.clone().unwrap_or_default(), max);
                 t.codec = Codec::Pcm {
                     bits: 16,
                     big_endian: false,
@@ -89,6 +109,13 @@ impl Transform {
 /// when unknown), and mono, stereo, 5.1 or 7.1, the layouts every output takes in the same
 /// channel order (FL FR FC LFE BL BR SL SR).
 pub fn pcm_params(a: &AudioParams) -> AudioParams {
+    pcm_params_max(a, 8)
+}
+
+/// `pcm_params` for an output that takes at most `max` channels: more are mixed down to the
+/// largest of those layouts that fits (5.1 for six or seven, stereo for two to five; one
+/// stays mono). Fewer are never mixed up.
+pub fn pcm_params_max(a: &AudioParams, max: u16) -> AudioParams {
     let sample_rate = match a.sample_rate {
         0 => 48_000,
         r if r > 48_000 => 48_000,
@@ -99,6 +126,11 @@ pub fn pcm_params(a: &AudioParams) -> AudioParams {
         1 => 1,
         3..=6 => 6,
         _ => 8,
+    };
+    let channels = match max {
+        0 | 8.. => channels,
+        6 | 7 => channels.min(6),
+        _ => channels.min(2),
     };
     AudioParams {
         sample_rate,
@@ -501,6 +533,57 @@ fn dolby_vision(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pcm_is_mixed_down_only_past_what_the_output_takes() {
+        let a = |ch| AudioParams {
+            sample_rate: 96_000,
+            channels: ch,
+            bits: 24,
+        };
+        let ch = |src, max| pcm_params_max(&a(src), max).channels;
+        // No cap (or 8): the layouts as before.
+        for (src, want) in [(1, 1), (2, 2), (6, 6), (8, 8), (5, 6), (7, 8)] {
+            assert_eq!(ch(src, 8), want, "{src} ch");
+            assert_eq!(ch(src, 0), want, "{src} ch, no cap");
+            assert_eq!(pcm_params(&a(src)).channels, want);
+        }
+        // A stereo output: everything wider comes as stereo; mono stays mono.
+        for (src, want) in [(1, 1), (2, 2), (6, 2), (8, 2)] {
+            assert_eq!(ch(src, 2), want, "{src} ch to stereo");
+        }
+        // A 5.1 output: 7.1 to 5.1, nothing mixed up.
+        for (src, want) in [(2, 2), (6, 6), (8, 6)] {
+            assert_eq!(ch(src, 6), want, "{src} ch to 5.1");
+        }
+        // The rate is capped as ever.
+        assert_eq!(pcm_params_max(&a(8), 2).sample_rate, 48_000);
+        // And the track says so once changed.
+        let mut t = Track {
+            id: 1,
+            kind: Kind::Audio,
+            codec: Codec::TrueHd,
+            codec_id: "A_TRUEHD".into(),
+            private: std::sync::Arc::from(Vec::new()),
+            language: String::new(),
+            name: String::new(),
+            default: true,
+            forced: false,
+            hearing_impaired: false,
+            commentary: false,
+            video: None,
+            audio: Some(a(8)),
+        };
+        assert!(Transform::AudioPcmMax(2).applies(&t));
+        Transform::AudioPcmMax(2).apply_to(&mut t);
+        assert_eq!(t.audio.unwrap().channels, 2);
+        assert_eq!(
+            Transform::from_code(3, Some(2)),
+            Some(Transform::AudioPcmMax(2))
+        );
+        assert_eq!(Transform::from_code(3, None), None);
+        assert_eq!(Transform::from_code(2, None), Some(Transform::AudioPcm));
+    }
 
     #[test]
     fn pcm_to_16_bit() {

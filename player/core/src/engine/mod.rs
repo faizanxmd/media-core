@@ -253,6 +253,10 @@ pub struct Stats {
     pub video_stalls: u32,
     /// The player started from a `Prewarm`'s session (false: it opened the film itself).
     pub prewarmed: bool,
+    /// The prewarm handed over before it had loaded all it meant to (Play came mid-load).
+    pub prewarm_early: bool,
+    /// Sound switches that left the picture playing (the rest were seeks).
+    pub seamless_audio_switches: u32,
     /// Preview pictures shown while scrubbing, and how long the last and the slowest took
     /// from the app's `scrub` to the screen.
     pub scrub_frames: u32,

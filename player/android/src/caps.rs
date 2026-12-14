@@ -20,12 +20,14 @@ pub struct Caps {
     pub vsync_ns: u64,
     /// The device's RAM in bytes, when Kotlin said.
     pub ram: Option<u64>,
+    /// The most PCM channels the output plays now (0: Kotlin didn't say; 7.1 assumed).
+    pub max_pcm: u16,
 }
 
 impl Caps {
     /// Lines from Kotlin, one per fact:
     /// `video|mime|name|maxW|maxH|p:l;p:l`, `audio|mime|name`, `pass|encoding|channels`, `vsync|ns`,
-    /// `memory|bytes`.
+    /// `memory|bytes`, `pcm|channels`.
     pub fn parse(lines: &[String]) -> Caps {
         let mut c = Caps {
             vsync_ns: 16_683_333,
@@ -56,6 +58,7 @@ impl Caps {
                 }
                 ["vsync", ns] => c.vsync_ns = ns.parse().unwrap_or(16_683_333),
                 ["memory", b] => c.ram = b.parse().ok(),
+                ["pcm", ch] => c.max_pcm = ch.parse().unwrap_or(0),
                 _ => {}
             }
         }
@@ -129,6 +132,7 @@ mod tests {
             "pass|x|8",
             "vsync|16666666",
             "memory|2147483648",
+            "pcm|2",
             "nonsense",
         ];
         Caps::parse(&lines.map(String::from))
@@ -146,6 +150,9 @@ mod tests {
         assert_eq!(c.passthrough, [(18, 8)]);
         assert_eq!((c.vsync_ns, c.ram), (16_666_666, Some(2 << 30)));
         assert_eq!(Caps::parse(&[]).vsync_ns, 16_683_333);
+        // The output's channels; an older app that doesn't say leaves 0 (7.1 assumed).
+        assert_eq!(c.max_pcm, 2);
+        assert_eq!(Caps::parse(&[]).max_pcm, 0);
     }
 
     #[test]

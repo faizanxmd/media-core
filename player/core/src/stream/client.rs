@@ -37,12 +37,14 @@ const OPEN_RETRY_FOR: Duration = Duration::from_secs(8);
 const READ_BUFFER: usize = 256 << 10;
 
 /// What a request to the server asks for.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum SeekKind {
     Plain,
     Scrub,
     /// The pictures before the target nothing refers to may be left out.
     Exact,
+    /// Only these tracks up to this file position, then every selected one (`Reread`).
+    Reread(Vec<TrackId>, u64),
 }
 
 /// The connection's state, shared by the demuxer, its reader thread and the engine (which
@@ -60,6 +62,14 @@ pub struct CoreStreamSource {
 struct State {
     queue: VecDeque<Packet>,
     queued: usize,
+    /// After a REREAD: the old seek's stream, past where the player had read (`keep`), and the
+    /// furthest file position in it. The server sends again only what is past that, so these
+    /// go to the player once the re-read sound reaches it.
+    kept: VecDeque<Packet>,
+    kept_upto: u64,
+    /// The old seek's generation whose packets are kept, and the tracks that are not (the new
+    /// sound: it comes again from the re-read).
+    keep: Option<(u64, Vec<TrackId>)>,
     /// The seek generation wanted: packets of any other are dropped.
     gen: u64,
     /// The tracks wanted, when selected.
@@ -100,6 +110,9 @@ impl CoreStreamSource {
             s: Mutex::new(State {
                 queue: VecDeque::new(),
                 queued: 0,
+                kept: VecDeque::new(),
+                kept_upto: 0,
+                keep: None,
                 gen: 0,
                 selected: None,
                 seek_ok: None,
@@ -185,6 +198,16 @@ impl State {
     fn wants(&self, track: TrackId) -> bool {
         self.selected.as_ref().is_none_or(|s| s.contains(&track))
     }
+
+    /// Keeps `p` of the stream before a REREAD, when it is wanted and not re-read.
+    fn keep_packet(&mut self, p: Packet) {
+        let Some((_, only)) = &self.keep else { return };
+        if only.contains(&p.track) || !self.wants(p.track) {
+            return;
+        }
+        self.kept_upto = self.kept_upto.max(p.pos);
+        self.kept.push_back(p);
+    }
 }
 
 impl ByteSource for CoreStreamSource {
@@ -226,7 +249,11 @@ pub struct CoreStreamDemuxer {
     path: String,
     auth: String,
     opts: HttpOptions,
+    /// The tracks as the player takes them: the server's, with `transforms` made to them.
     info: MediaInfo,
+    /// The first connection's manifest as the server sent it, unchanged: every reconnect
+    /// must find the same file.
+    manifest: MediaInfo,
     keyframes: Vec<Us>,
     /// The current connection (`State::epoch` it was given); None once it broke.
     conn: Option<u64>,
@@ -267,6 +294,7 @@ impl CoreStreamDemuxer {
             auth,
             opts,
             info: MediaInfo::default(),
+            manifest: MediaInfo::default(),
             keyframes: Vec::new(),
             conn: None,
             gen: 0,
@@ -353,16 +381,18 @@ impl CoreStreamDemuxer {
         };
         if reconnect {
             // The same file, or the packets' track numbers would mean something else.
-            if info.tracks.len() != self.info.tracks.len() || info.duration != self.info.duration {
+            if let Some(what) = changed(&self.manifest, &info) {
                 let _ = sock.shutdown(Shutdown::Both);
-                return Err(Error::malformed("the file changed on the server"));
+                return Err(Error::malformed(format!(
+                    "the file changed on the server ({what})"
+                )));
             }
             // A server that came back without what the tracks were changed with would send
             // them as the player no longer expects them.
             let lost = self
                 .transforms
                 .iter()
-                .any(|&(_, k)| features & proto::feature_of(k) == 0);
+                .any(|&(_, k)| !proto::can_make(features, k));
             if lost {
                 let _ = sock.shutdown(Shutdown::Both);
                 return Err(Error::unsupported(
@@ -370,6 +400,7 @@ impl CoreStreamDemuxer {
                 ));
             }
         } else {
+            self.manifest = info.clone();
             self.info = info;
             self.keyframes = keyframes;
             self.opened = true;
@@ -387,6 +418,9 @@ impl CoreStreamDemuxer {
             st.eof = false;
             st.queue.clear();
             st.queued = 0;
+            st.kept.clear();
+            st.kept_upto = 0;
+            st.keep = None;
             st.last_in = Instant::now();
             st.selected = self.selected.clone();
             if reconnect {
@@ -487,8 +521,20 @@ impl CoreStreamDemuxer {
         let gen = self.gen;
         let (wake, started) = {
             let mut st = self.src.lock();
-            st.gen = gen;
-            st.queue.clear();
+            let old = std::mem::replace(&mut st.gen, gen);
+            let held = std::mem::take(&mut st.queue);
+            st.kept.clear();
+            st.kept_upto = 0;
+            st.keep = None;
+            if let SeekKind::Reread(only, _) = &how {
+                // The stream so far goes on past where the server re-reads to: what is queued,
+                // and what is still on its way of the old seek, is kept (but the new sound,
+                // which comes again).
+                st.keep = Some((old, only.clone()));
+                for p in held {
+                    st.keep_packet(p);
+                }
+            }
             st.queued = 0;
             st.seek_ok = None;
             st.eof = false;
@@ -496,14 +542,21 @@ impl CoreStreamDemuxer {
             self.src.cv.notify_all();
             (st.interrupts, Instant::now())
         };
+        let scrub = how == SeekKind::Scrub;
         let msg = match how {
             SeekKind::Scrub => ClientMsg::Scrub { gen, to },
             SeekKind::Exact => ClientMsg::SeekExact { gen, to },
             SeekKind::Plain => ClientMsg::Seek { gen, to },
+            SeekKind::Reread(only, after) => ClientMsg::Reread {
+                gen,
+                to,
+                only,
+                after,
+            },
         };
         self.send(&msg)?;
         self.started = true;
-        self.scrubbed = how == SeekKind::Scrub;
+        self.scrubbed = scrub;
         let mut st = self.src.lock();
         loop {
             if self.src.stopped(&st) || st.interrupts != wake {
@@ -539,6 +592,19 @@ impl CoreStreamDemuxer {
             if self.src.stopped(&st) || st.interrupts != wake {
                 return Err(Error::Cancelled);
             }
+            // After a re-read: the new sound up to where the kept stream ends comes first,
+            // then the kept stream, then the rest.
+            if !st.kept.is_empty() {
+                let caught_up = match st.queue.front() {
+                    Some(p) => p.pos > st.kept_upto,
+                    None => st.eof || st.failed.is_some(),
+                };
+                if caught_up {
+                    if let Some(p) = st.kept.pop_front() {
+                        return Ok(p);
+                    }
+                }
+            }
             if let Some(p) = st.queue.pop_front() {
                 st.queued -= p.data.len();
                 self.src.cv.notify_all();
@@ -564,6 +630,33 @@ impl CoreStreamDemuxer {
             st = self.src.wait(st);
         }
     }
+}
+
+/// What tells the file a reconnect found from the one first opened, if anything: its length,
+/// or a track's number, kind, codec or codec setup (both manifests as the server sent them,
+/// before any change the player asked for).
+fn changed(was: &MediaInfo, now: &MediaInfo) -> Option<String> {
+    if was.duration != now.duration {
+        return Some("its length".into());
+    }
+    if was.tracks.len() != now.tracks.len() {
+        return Some("its tracks".into());
+    }
+    for (a, b) in was.tracks.iter().zip(&now.tracks) {
+        let what = if a.id != b.id {
+            "number"
+        } else if a.kind != b.kind {
+            "kind"
+        } else if a.codec != b.codec {
+            "codec"
+        } else if a.private != b.private {
+            "codec setup"
+        } else {
+            continue;
+        };
+        return Some(format!("track {}'s {what}", a.id));
+    }
+    None
 }
 
 impl Demuxer for CoreStreamDemuxer {
@@ -618,6 +711,7 @@ impl Demuxer for CoreStreamDemuxer {
         {
             let mut st = self.src.lock();
             st.selected = self.selected.clone();
+            st.kept.retain(|p| tracks.contains(&p.track));
             let before = st.queue.len();
             st.queue.retain(|p| tracks.contains(&p.track));
             if st.queue.len() != before {
@@ -637,8 +731,27 @@ impl Demuxer for CoreStreamDemuxer {
         &self.keyframes
     }
 
+    fn can_reread(&self) -> bool {
+        self.features & proto::FEATURE_REREAD != 0
+    }
+
+    /// The server sends `only` from `to` and everything selected past `after`; the queue's
+    /// packets (not read yet, so past `after`) go: they come again.
+    fn reread(&mut self, to: Us, only: &[TrackId], after: u64) -> Result<Us> {
+        if self.conn.is_none() || self.src.lock().dead.is_some() {
+            self.drop_conn("broken");
+            self.connect()?;
+        }
+        if !self.can_reread() {
+            return Err(Error::unsupported(
+                "the server can't re-read some tracks alone",
+            ));
+        }
+        self.seek_to(to, SeekKind::Reread(only.to_vec(), after))
+    }
+
     fn can_transform(&self, kind: Transform) -> bool {
-        self.features & proto::feature_of(kind) != 0
+        proto::can_make(self.features, kind)
     }
 
     fn transform(&mut self, track: TrackId, kind: Transform) -> Result<()> {
@@ -662,6 +775,7 @@ impl Demuxer for CoreStreamDemuxer {
         // Packets already queued came unchanged: the next seek starts afresh. Before one, the
         // server has sent nothing of the track yet.
         let mut st = self.src.lock();
+        st.kept.retain(|p| p.track != track);
         let before = st.queue.len();
         st.queue.retain(|p| p.track != track);
         if st.queue.len() != before {
@@ -685,6 +799,7 @@ impl Drop for CoreStreamDemuxer {
         st.epoch += 1;
         st.queue.clear();
         st.queued = 0;
+        st.kept.clear();
         self.src.cv.notify_all();
     }
 }
@@ -727,6 +842,11 @@ fn read_loop(src: Arc<CoreStreamSource>, epoch: u64, sock: TcpStream) {
                 if st.epoch != epoch || src.stopped(&st) {
                     return;
                 }
+                if st.keep.as_ref().is_some_and(|k| k.0 == gen) {
+                    st.keep_packet(packet);
+                    src.cv.notify_all();
+                    break; // the stream a REREAD carries on
+                }
                 if gen != st.gen || !st.wants(packet.track) {
                     break; // from before a seek, or a track no longer wanted
                 }
@@ -755,5 +875,87 @@ fn read_loop(src: Arc<CoreStreamSource>, epoch: u64, sock: TcpStream) {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codec::Transform;
+    use crate::media::{AudioParams, Codec, Kind, Track};
+
+    fn film() -> MediaInfo {
+        let t = |id, kind, codec, private: &[u8]| Track {
+            id,
+            kind,
+            codec,
+            codec_id: String::new(),
+            private: private.into(),
+            language: String::new(),
+            name: String::new(),
+            default: false,
+            forced: false,
+            hearing_impaired: false,
+            commentary: false,
+            video: None,
+            audio: (kind == Kind::Audio).then_some(AudioParams {
+                sample_rate: 48_000,
+                channels: 6,
+                bits: 0,
+            }),
+        };
+        MediaInfo {
+            duration: Some(Us::from_secs(20)),
+            tracks: vec![
+                t(0, Kind::Video, Codec::H264, &[1, 2, 3]),
+                t(1, Kind::Audio, Codec::TrueHd, &[]),
+                t(2, Kind::Subtitle, Codec::Srt, &[]),
+            ],
+            ..MediaInfo::default()
+        }
+    }
+
+    #[test]
+    fn the_same_file_passes() {
+        assert_eq!(changed(&film(), &film()), None);
+    }
+
+    #[test]
+    fn a_swapped_file_with_the_same_length_and_track_count_is_caught() {
+        let was = film();
+        // The sound and subtitle tracks swapped places.
+        let mut now = film();
+        now.tracks.swap(1, 2);
+        assert!(changed(&was, &now).is_some());
+        let mut now = film();
+        now.tracks[1].kind = Kind::Subtitle;
+        assert_eq!(changed(&was, &now).as_deref(), Some("track 1's kind"));
+        // Another encode: same tracks, other codecs or setup.
+        let mut now = film();
+        now.tracks[1].codec = Codec::Ac3;
+        assert_eq!(changed(&was, &now).as_deref(), Some("track 1's codec"));
+        let mut now = film();
+        now.tracks[0].private = vec![1, 2, 4].into();
+        assert_eq!(
+            changed(&was, &now).as_deref(),
+            Some("track 0's codec setup")
+        );
+        let mut now = film();
+        now.tracks[2].id = 3;
+        assert_eq!(changed(&was, &now).as_deref(), Some("track 2's number"));
+        let mut now = film();
+        now.duration = Some(Us::from_secs(21));
+        assert_eq!(changed(&was, &now).as_deref(), Some("its length"));
+    }
+
+    #[test]
+    fn tracks_the_player_changed_are_compared_as_the_server_sent_them() {
+        // The player's own view after asking for PCM differs from the server's manifest;
+        // the check is against the manifest kept as it came.
+        let manifest = film();
+        let mut local = film();
+        Transform::AudioPcm.apply_to(&mut local.tracks[1]);
+        assert!(changed(&local, &film()).is_some());
+        assert_eq!(changed(&manifest, &film()), None);
     }
 }

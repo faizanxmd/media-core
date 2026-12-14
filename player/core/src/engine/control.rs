@@ -80,6 +80,9 @@ struct Ctl {
     passthrough_refused: bool,
     /// The file's keyframe times, when it has an index.
     keyframes: Vec<Us>,
+    /// The source re-reads the new sound alone on a sound switch (`Demuxer::reread`): the
+    /// picture plays on. Else a switch is a seek.
+    can_reread: bool,
     started_at: Option<Instant>,
     seek_at: Instant,
     first_frame_done: bool,
@@ -284,10 +287,16 @@ fn prepared(core: &Arc<Core>, pw: Prewarm) -> (Result<Ctl>, Option<Primed>) {
                 roles,
                 target,
                 primed,
+                early,
             } = w;
+            if early {
+                let n = primed.packets.len();
+                core.log(&format!("prewarm handed over early ({n} packets loaded)"));
+            }
             match open_with(core, source, demux) {
                 Ok(ctl) => {
                     core.stats().prewarmed = true;
+                    core.stats().prewarm_early = early;
                     let same = (ctl.roles.video, ctl.roles.audio) == (roles.video, roles.audio)
                         && ctl.clamp(core.opts.start_at) == target;
                     if !same {
@@ -382,6 +391,7 @@ fn open_with(core: &Arc<Core>, source: Source, demux: Box<dyn Demuxer>) -> Resul
         keyframes: demux.keyframes().to_vec(),
     }));
     let keyframes = demux.keyframes().to_vec();
+    let can_reread = demux.can_reread();
 
     let loader = Arc::new(LoaderControl::default());
     let (mut lanes, mut others) = (Vec::new(), Vec::new());
@@ -466,6 +476,7 @@ fn open_with(core: &Arc<Core>, source: Source, demux: Box<dyn Demuxer>) -> Resul
         audio_ended: false,
         passthrough_refused: false,
         keyframes,
+        can_reread,
         started_at: None,
         seek_at: Instant::now(),
         first_frame_done: false,
@@ -621,6 +632,14 @@ impl Ctl {
                 _ => self.fail(error),
             },
             Msg::LoaderCrashed(error) => self.fail(error),
+            // The sound switch couldn't keep the picture: switch with a seek (the lane already
+            // has, or will make, the new track's way to play).
+            Msg::RereadFailed { gen } if gen >= self.stream => {
+                self.core
+                    .log("sound switch: the source can't send the sound alone; seeking");
+                let at = self.position();
+                self.seek(at, SeekMode::Exact);
+            }
             _ => {} // a report from an older generation
         }
     }
@@ -1185,13 +1204,38 @@ impl Ctl {
             passthrough: prefs.passthrough,
         });
         self.roles.audio = Some(id);
-        self.loader.roles(self.roles);
         let at = self.position();
-        self.seek(at, SeekMode::Exact);
+        if self.seamless_switch() {
+            // The picture, its decoder and the clock go on. Only the sound starts again: the
+            // source sends the new track alone from here, then the stream on from where it
+            // was read; the lane joins it to the clock to the sample.
+            self.core.audio.switch(id);
+            self.audio_ended = false;
+            self.core.audio_switch.fetch_add(1, Ordering::AcqRel);
+            self.loader.reread(at, self.roles);
+            self.core.stats().seamless_audio_switches += 1;
+            self.core.log(&format!(
+                "sound switch to track {id} at {at}: the picture plays on"
+            ));
+        } else {
+            self.loader.roles(self.roles);
+            self.seek(at, SeekMode::Exact);
+        }
         self.core.emit(Event::TracksChanged {
             audio: self.roles.audio,
             subtitle: self.roles.subtitle,
         });
+    }
+
+    /// Whether a sound switch can leave the picture as it is: the source can send the new sound
+    /// alone, and the film is playing (or paused) with its stream going, not seeking, scrubbing
+    /// or failing.
+    fn seamless_switch(&self) -> bool {
+        self.can_reread
+            && self.phase == Phase::Ready
+            && !self.scrubbing
+            && self.has_video()
+            && self.loader_dead.is_none()
     }
 
     fn switch_subtitle(&mut self, id: Option<crate::media::TrackId>) {

@@ -1,15 +1,25 @@
-//! Netflix-style scrub thumbnail strips (`MCT1` binary format, read directly by
-//! `android/core/.../Thumbs.kt`).
+//! Netflix-style scrub thumbnail strips, read directly by `android/core/.../Thumbs.kt` and
+//! the Mac app.
 //!
-//! Format:
+//! `MCT1`:
 //! - 4 bytes: `"MCT1"`
 //! - 4 bytes BE i32: interval in seconds (10)
 //! - 4 bytes BE i32: frame count N
 //! - (N + 1) × 8 bytes BE i64: byte offsets into the file for each JPEG (`offsets[i]..offsets[i+1]`)
 //! - N concatenated JPEG images
+//!
+//! `MCT2` is the same with `"MCT2"` and, after the offsets, N × 8 bytes BE i64: the exact time
+//! (µs, the player's timeline) of each picture. Each is a real keyframe, the one nearest its
+//! 10 s point, so a scrub released on a picture lands on exactly that picture.
+//!
+//! Strips are stored as `MCT2` when the film allows it; `/api/v1/thumbs/{id}` serves `MCT1`
+//! (made from it on the fly) to apps that don't ask for `?v=2`.
 
 use crate::audio_decode;
 use crate::catalog::{write_atomic_private, Catalog};
+use coreplayer::io::{FileSource, Source};
+use coreplayer::media::Kind;
+use coreplayer::Us;
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -20,6 +30,9 @@ use std::time::SystemTime;
 /// Seconds between consecutive scrub thumbnails (matches `ThumbStore.every = 10`).
 pub const INTERVAL_SECS: i32 = 10;
 const MAGIC: &[u8; 4] = b"MCT1";
+const MAGIC2: &[u8; 4] = b"MCT2";
+/// A selected keyframe and ffmpeg's frame must be this close to be the same picture.
+const SAME_FRAME: f64 = 0.005;
 
 pub struct Thumbs {
     dir: Option<PathBuf>,
@@ -54,6 +67,7 @@ impl Thumbs {
             .remove(id);
         if let Some(dir) = &self.dir {
             let _ = std::fs::remove_file(dir.join(format!("{id}.bin")));
+            let _ = std::fs::remove_file(dir.join(format!("{id}.v1")));
         }
     }
 
@@ -116,12 +130,17 @@ impl Thumbs {
                 (Some(src_m), Some(bin_m)) => src_m > bin_m,
                 _ => false,
             };
+            // An `MCT1` strip is made again as `MCT2`, once: `<id>.v1` marks a film that
+            // can't have one (its keyframes don't line up with what ffmpeg decodes).
+            let marker = dir.join(format!("{}.v1", it.id));
+            let upgrade = !stale && is_mct1(&out_path) && !marker.exists();
             if stale {
                 self.counts
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .remove(&it.id);
-            } else if self.count(&it.id) > 0 {
+                let _ = std::fs::remove_file(&marker);
+            } else if self.count(&it.id) > 0 && !upgrade {
                 continue;
             }
             if self
@@ -133,7 +152,21 @@ impl Thumbs {
             {
                 continue;
             }
-            match generate_file(file, &out_path) {
+            let made_now = if upgrade {
+                match generate_mct2(file) {
+                    Some(bin) => {
+                        let n = read_count(&bin).unwrap_or(0);
+                        write_atomic_private(&out_path, &bin).map(|_| n)
+                    }
+                    None => {
+                        let _ = write_atomic_private(&marker, b"");
+                        continue;
+                    }
+                }
+            } else {
+                generate_file(file, &out_path)
+            };
+            match made_now {
                 Ok(n) if n > 0 => {
                     self.counts
                         .lock()
@@ -157,25 +190,98 @@ impl Thumbs {
     }
 }
 
-/// Reads the frame count from an `MCT1` file header (12 bytes).
+/// Reads the frame count from an `MCT1` or `MCT2` file header (12 bytes).
 pub fn read_header_count(path: &Path) -> Option<usize> {
     let mut f = std::fs::File::open(path).ok()?;
     let mut hdr = [0u8; 12];
     f.read_exact(&mut hdr).ok()?;
-    if &hdr[..4] != MAGIC {
+    read_count(&hdr)
+}
+
+fn read_count(hdr: &[u8]) -> Option<usize> {
+    if hdr.len() < 12 || (&hdr[..4] != MAGIC && &hdr[..4] != MAGIC2) {
         return None;
     }
     let n = i32::from_be_bytes(hdr[8..12].try_into().ok()?);
     (n > 0).then_some(n as usize)
 }
 
+/// Whether the strip at `path` is an `MCT1` one.
+pub fn is_mct1(path: &Path) -> bool {
+    let mut hdr = [0u8; 4];
+    std::fs::File::open(path)
+        .and_then(|mut f| f.read_exact(&mut hdr))
+        .is_ok()
+        && &hdr == MAGIC
+}
+
+/// A strip read back: its interval, its pictures, and (`MCT2`) the time of each.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Strip<'a> {
+    pub interval_secs: i32,
+    pub frames: Vec<&'a [u8]>,
+    pub pts_us: Option<Vec<i64>>,
+}
+
+/// Reads an `MCT1` or `MCT2` strip; None when it isn't one or doesn't add up.
+pub fn decode(bin: &[u8]) -> Option<Strip<'_>> {
+    let n = read_count(bin)?;
+    let v2 = &bin[..4] == MAGIC2;
+    let interval_secs = i32::from_be_bytes(bin[4..8].try_into().ok()?);
+    let be = |at: usize| -> Option<i64> {
+        Some(i64::from_be_bytes(bin.get(at..at + 8)?.try_into().ok()?))
+    };
+    let offs: Vec<usize> = (0..=n)
+        .map(|i| be(12 + i * 8).and_then(|o| usize::try_from(o).ok()))
+        .collect::<Option<_>>()?;
+    let table = 12 + (n + 1) * 8;
+    let pts_us = if v2 {
+        Some(
+            (0..n)
+                .map(|i| be(table + i * 8))
+                .collect::<Option<Vec<_>>>()?,
+        )
+    } else {
+        None
+    };
+    let frames = offs
+        .windows(2)
+        .map(|w| bin.get(w[0]..w[1]))
+        .collect::<Option<Vec<_>>>()?;
+    Some(Strip {
+        interval_secs,
+        frames,
+        pts_us,
+    })
+}
+
+/// The strip as `MCT1`, for apps that read only that (an `MCT1` strip comes back as it is).
+pub fn as_mct1(bin: &[u8]) -> Option<Vec<u8>> {
+    let s = decode(bin)?;
+    if s.pts_us.is_none() {
+        return Some(bin.to_vec());
+    }
+    let frames: Vec<Vec<u8>> = s.frames.iter().map(|f| f.to_vec()).collect();
+    Some(encode_mct1(s.interval_secs, &frames))
+}
+
 /// Encodes `frames` (raw JPEG byte slices) into the `MCT1` binary container.
 pub fn encode_mct1(interval_secs: i32, frames: &[Vec<u8>]) -> Vec<u8> {
+    encode(MAGIC, interval_secs, frames, &[])
+}
+
+/// Encodes `frames` and the time of each (µs) into the `MCT2` binary container.
+pub fn encode_mct2(interval_secs: i32, frames: &[Vec<u8>], pts_us: &[i64]) -> Vec<u8> {
+    assert_eq!(frames.len(), pts_us.len());
+    encode(MAGIC2, interval_secs, frames, pts_us)
+}
+
+fn encode(magic: &[u8; 4], interval_secs: i32, frames: &[Vec<u8>], pts_us: &[i64]) -> Vec<u8> {
     let n = frames.len();
-    let header_len = 12 + (n + 1) * 8;
+    let header_len = 12 + (n + 1) * 8 + pts_us.len() * 8;
     let body_len: usize = frames.iter().map(Vec::len).sum();
     let mut out = Vec::with_capacity(header_len + body_len);
-    out.extend_from_slice(MAGIC);
+    out.extend_from_slice(magic);
     out.extend_from_slice(&interval_secs.to_be_bytes());
     out.extend_from_slice(&(n as i32).to_be_bytes());
     let mut off = header_len as i64;
@@ -184,14 +290,177 @@ pub fn encode_mct1(interval_secs: i32, frames: &[Vec<u8>]) -> Vec<u8> {
         off += f.len() as i64;
         out.extend_from_slice(&off.to_be_bytes());
     }
+    for p in pts_us {
+        out.extend_from_slice(&p.to_be_bytes());
+    }
     for f in frames {
         out.extend_from_slice(f);
     }
     out
 }
 
-/// Extracts keyframe-sampled 320px JPEGs every `INTERVAL_SECS` via `ffmpeg` and writes `MCT1`.
+/// The keyframe nearest each `interval` point from 0 through the film (the earlier one on a
+/// tie), each once. `keyframes` is sorted.
+pub fn pick_keyframes(keyframes: &[Us], duration: Option<Us>, interval: Us) -> Vec<Us> {
+    let Some(&last) = keyframes.last() else {
+        return Vec::new();
+    };
+    let end = duration.filter(|d| *d > Us::ZERO).unwrap_or(last);
+    let mut out: Vec<Us> = Vec::new();
+    let mut t = Us::ZERO;
+    while t < end || out.is_empty() {
+        let i = keyframes.partition_point(|&k| k < t);
+        let after = keyframes.get(i).copied();
+        let before = i.checked_sub(1).map(|j| keyframes[j]);
+        let pick = match (before, after) {
+            (Some(b), Some(a)) if (t - b) <= (a - t) => b,
+            (_, Some(a)) => a,
+            (Some(b), None) => b,
+            (None, None) => break,
+        };
+        if out.last() != Some(&pick) {
+            out.push(pick);
+        }
+        t += interval;
+    }
+    out
+}
+
+/// The main picture's keyframe times, from the file's index or, without one, from reading
+/// its packets; and the film's length.
+fn keyframes_of(video: &Path) -> Option<(Vec<Us>, Option<Us>)> {
+    let src: Source = std::sync::Arc::new(FileSource::open(video.to_str()?).ok()?);
+    let mut demux = coreplayer::container::open_with_chunk(src, 256 * 1024).ok()?;
+    let duration = demux.info().duration;
+    let mut kfs = demux.keyframes().to_vec();
+    if kfs.is_empty() {
+        let v = demux.info().of_kind(Kind::Video).next()?.id;
+        demux.select(&[v]);
+        while let Ok(p) = demux.read() {
+            if p.track == v && p.key {
+                kfs.push(p.pts);
+            }
+        }
+    }
+    kfs.sort();
+    kfs.dedup();
+    Some((kfs, duration))
+}
+
+/// An `MCT2` strip of `video`: the keyframe nearest each 10 s point, decoded by ffmpeg in one
+/// pass. None when the keyframes can't be had or ffmpeg's frames don't line up with them.
+pub fn generate_mct2(video: &Path) -> Option<Vec<u8>> {
+    let (kfs, duration) = keyframes_of(video)?;
+    let picks = pick_keyframes(&kfs, duration, Us::from_secs(INTERVAL_SECS as i64));
+    if picks.is_empty() {
+        return None;
+    }
+    let terms: Vec<String> = picks
+        .iter()
+        .map(|p| format!("lt(abs(t-{:.6}),{SAME_FRAME})", p.secs_f64()))
+        .collect();
+    let vf = format!(
+        "select='{}',showinfo,scale=320:-2,format=yuvj420p",
+        terms.join("+")
+    );
+    let out = Command::new(audio_decode::ffmpeg())
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "info",
+            "-nostdin",
+            "-copyts",
+            "-skip_frame",
+            "nokey",
+            "-i",
+        ])
+        .arg(video)
+        .args([
+            "-map",
+            "0:V:0",
+            "-an",
+            "-sn",
+            "-dn",
+            "-vf",
+            &vf,
+            "-fps_mode",
+            "passthrough",
+            "-q:v",
+            "8",
+            "-f",
+            "image2pipe",
+            "-vcodec",
+            "mjpeg",
+            "pipe:1",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let frames = split_jpegs(&out.stdout);
+    let times = shown_times(&String::from_utf8_lossy(&out.stderr));
+    match_frames(&picks, frames, &times)
+        .map(|(frames, pts)| encode_mct2(INTERVAL_SECS, &frames, &pts))
+}
+
+/// The `pts_time` of each frame ffmpeg's `showinfo` reports, in order.
+fn shown_times(log: &str) -> Vec<f64> {
+    log.lines()
+        .filter(|l| l.contains("Parsed_showinfo") && l.contains(" n:"))
+        .filter_map(|l| {
+            let rest = &l[l.find("pts_time:")? + 9..];
+            rest.split_whitespace().next()?.parse().ok()
+        })
+        .collect()
+}
+
+/// Pairs each decoded picture with the selected keyframe it is (by time): the strip's
+/// pictures and their exact times. None when they don't line up well enough to trust.
+fn match_frames(
+    picks: &[Us],
+    frames: Vec<Vec<u8>>,
+    times: &[f64],
+) -> Option<(Vec<Vec<u8>>, Vec<i64>)> {
+    if frames.len() != times.len() || frames.is_empty() {
+        return None;
+    }
+    let (mut out, mut pts): (Vec<Vec<u8>>, Vec<i64>) = (Vec::new(), Vec::new());
+    for (f, &t) in frames.into_iter().zip(times) {
+        let at = Us::from_secs_f64(t);
+        let i = picks.partition_point(|&p| p < at);
+        let near = [i.checked_sub(1), Some(i)]
+            .into_iter()
+            .flatten()
+            .filter_map(|j| picks.get(j))
+            .min_by_key(|p| (**p - at).abs());
+        let Some(&p) = near.filter(|p| (**p - at).abs().secs_f64() <= SAME_FRAME) else {
+            continue;
+        };
+        if pts.last().is_some_and(|&l| l >= p.0) {
+            continue;
+        }
+        out.push(f);
+        pts.push(p.0);
+    }
+    // Most pictures found: the rest are keyframes ffmpeg doesn't treat as such.
+    (out.len() * 2 >= picks.len()).then_some((out, pts))
+}
+
+/// Writes `video`'s strip to `dest`: `MCT2` when it can, else `MCT1`. Returns its pictures.
 pub fn generate_file(video: &Path, dest: &Path) -> std::io::Result<usize> {
+    if let Some(bin) = generate_mct2(video) {
+        write_atomic_private(dest, &bin)?;
+        return Ok(read_count(&bin).unwrap_or(0));
+    }
+    generate_mct1(video, dest)
+}
+
+/// Extracts keyframe-sampled 320px JPEGs every `INTERVAL_SECS` via `ffmpeg` and writes `MCT1`.
+pub fn generate_mct1(video: &Path, dest: &Path) -> std::io::Result<usize> {
     let vf = format!("fps=1/{INTERVAL_SECS}:eof_action=pass,scale=320:-2,format=yuvj420p");
     let out = Command::new(audio_decode::ffmpeg())
         .args([
@@ -332,5 +601,95 @@ mod tests {
         let off2 = i64::from_be_bytes(bin[28..36].try_into().unwrap()) as usize;
         assert_eq!(&bin[off0..off1], j1.as_slice());
         assert_eq!(&bin[off1..off2], j2.as_slice());
+    }
+
+    #[test]
+    fn mct2_carries_each_pictures_time_and_reads_back_as_mct1_too() {
+        let frames = vec![
+            vec![0xFF, 0xD8, 1, 0xFF, 0xD9],
+            vec![0xFF, 0xD8, 2, 3, 0xFF, 0xD9],
+        ];
+        let pts = vec![0, 10_427_000];
+        let bin = encode_mct2(10, &frames, &pts);
+        assert_eq!(&bin[..4], b"MCT2");
+        assert_eq!(read_count(&bin), Some(2));
+        let s = decode(&bin).unwrap();
+        assert_eq!(s.interval_secs, 10);
+        assert_eq!(s.pts_us, Some(pts));
+        assert_eq!(s.frames, vec![&frames[0][..], &frames[1][..]]);
+        // Old apps get the same pictures without the times.
+        let v1 = as_mct1(&bin).unwrap();
+        assert_eq!(v1, encode_mct1(10, &frames));
+        let s1 = decode(&v1).unwrap();
+        assert_eq!((s1.pts_us, s1.frames.len()), (None, 2));
+        assert_eq!(as_mct1(&v1).unwrap(), v1);
+        // Cut short: not a strip.
+        assert!(decode(&bin[..bin.len() - 3]).is_none());
+        assert!(decode(b"MCT3\0\0\0\x0a\0\0\0\x01").is_none());
+    }
+
+    #[test]
+    fn the_keyframe_nearest_each_point_is_picked_once() {
+        let s = |v: &[i64]| v.iter().map(|&ms| Us::from_ms(ms)).collect::<Vec<_>>();
+        let kfs = s(&[0, 4_000, 8_005, 12_500, 21_000, 22_000, 40_000]);
+        let picks = pick_keyframes(&kfs, Some(Us::from_secs(45)), Us::from_secs(10));
+        // 0 -> 0; 10 -> 8.005 (1.995 away, 12.5 is 2.5); 20 -> 21; 30 -> 22 (8 vs 10);
+        // 40 -> 40.
+        assert_eq!(picks, s(&[0, 8_005, 21_000, 22_000, 40_000]));
+        // Keyframes far apart: the same one is nearest several points, and comes once.
+        let sparse = s(&[0, 30_000]);
+        let picks = pick_keyframes(&sparse, Some(Us::from_secs(60)), Us::from_secs(10));
+        assert_eq!(picks, s(&[0, 30_000]));
+        // A tie goes to the earlier keyframe.
+        let tie = s(&[5_000, 15_000]);
+        assert_eq!(
+            pick_keyframes(&tie, Some(Us::from_secs(11)), Us::from_secs(10)),
+            s(&[5_000])
+        );
+        assert!(pick_keyframes(&[], Some(Us::from_secs(60)), Us::from_secs(10)).is_empty());
+    }
+
+    #[test]
+    fn decoded_pictures_are_paired_with_their_keyframes_by_time() {
+        let picks = vec![Us::ZERO, Us::from_ms(8_005), Us::from_ms(21_000)];
+        let f = |b: u8| vec![b];
+        // 8.005 came back as 8.0049 (rounding); one picture matches nothing.
+        let (frames, pts) = match_frames(
+            &picks,
+            vec![f(1), f(2), f(3), f(4)],
+            &[0.0, 8.0049, 15.0, 21.0],
+        )
+        .unwrap();
+        assert_eq!(frames, vec![f(1), f(2), f(4)]);
+        assert_eq!(pts, vec![0, 8_005_000, 21_000_000]);
+        // The log and the pictures disagree: not trusted.
+        assert!(match_frames(&picks, vec![f(1)], &[0.0, 8.005]).is_none());
+        // Too few found.
+        assert!(match_frames(&picks, vec![f(1)], &[0.0]).is_none());
+        let log = "[Parsed_showinfo_1 @ 0x1] n:   0 pts:      0 pts_time:0       duration:1\n\
+                   [Parsed_showinfo_1 @ 0x1] config in time_base: 1/1000\n\
+                   [Parsed_showinfo_1 @ 0x1] n:   1 pts:   8005 pts_time:8.005   duration:1\n";
+        assert_eq!(shown_times(log), vec![0.0, 8.005]);
+    }
+
+    /// The real thing (needs ffmpeg): each picture is a keyframe of the film, the one nearest
+    /// its 10 s point.
+    #[test]
+    fn a_film_gets_a_strip_of_its_real_keyframes() {
+        if !audio_decode::available() {
+            eprintln!("no ffmpeg: skipped");
+            return;
+        }
+        let clip = Path::new(env!("CARGO_MANIFEST_DIR")).join("../core/tests/data/clip.mkv");
+        let (kfs, duration) = keyframes_of(&clip).unwrap();
+        let bin = generate_mct2(&clip).expect("an MCT2 strip");
+        let s = decode(&bin).unwrap();
+        let pts = s.pts_us.unwrap();
+        assert_eq!(pts.len(), s.frames.len());
+        let want = pick_keyframes(&kfs, duration, Us::from_secs(10));
+        assert_eq!(pts, want.iter().map(|k| k.0).collect::<Vec<_>>());
+        for f in &s.frames {
+            assert!(f.starts_with(&[0xFF, 0xD8]) && f.ends_with(&[0xFF, 0xD9]));
+        }
     }
 }

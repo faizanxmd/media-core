@@ -62,7 +62,7 @@ pub struct Item {
     /// Picture and sound details, as the Go engine cached them (`MInfo`).
     pub info: Option<Value>,
     pub subs: Vec<Sub>,
-    /// Seconds, from the file's chapters.
+    /// Seconds, from the file's chapters or, without them, found by listening (`markers`).
     pub intro: Option<(f64, f64)>,
     pub credits: Option<(f64, f64)>,
     pub count: usize,
@@ -283,6 +283,8 @@ struct Saved {
     movies: HashMap<String, Value>,
     shows: HashMap<String, Value>,
     seasons: HashMap<String, Value>,
+    /// Absolute path → intro and credits found by listening (`markers.json`).
+    markers: HashMap<String, crate::markers::Entry>,
 }
 
 fn read_json(p: &Path) -> Option<Value> {
@@ -327,6 +329,7 @@ impl Saved {
             movies: tmetas(read_json(&t.join("movies.json"))),
             shows: tmetas(read_json(&t.join("shows.json"))),
             seasons: as_map(read_json(&t.join("seasons.json"))),
+            markers: crate::markers::load(st),
         }
     }
 
@@ -334,6 +337,19 @@ impl Saved {
         let abs = root.join(rel);
         let (s, m, info) = self.media.get(abs.to_str()?)?;
         (*s == size && *m == added).then(|| info.clone())
+    }
+
+    /// Intro and credits found by listening to the file, if it hasn't changed since.
+    fn markers(
+        &self,
+        root: &Path,
+        rel: &str,
+        size: i64,
+        added: i64,
+    ) -> Option<&crate::markers::Entry> {
+        let abs = root.join(rel);
+        let e = self.markers.get(abs.to_str()?)?;
+        (e.size == size && e.mtime == added).then_some(e)
     }
 }
 
@@ -369,6 +385,7 @@ pub fn signature(root: &Path, state: Option<&Path>) -> u64 {
     if let Some(st) = state {
         for f in [
             "mediainfo.json",
+            "markers.json",
             "tmdb/matches.json",
             "tmdb/movies.json",
             "tmdb/shows.json",
@@ -540,6 +557,11 @@ impl Catalog {
             if let Some(chs) = it.info.as_ref().and_then(|i| i.get("chapters")) {
                 it.intro = chapter_intro(chs.arr());
                 it.credits = chapter_credits(chs.arr());
+            }
+            // Chapters that name them win; what listening found fills the gaps.
+            if let Some(m) = saved.markers(root, &it.rel, it.size, it.added) {
+                it.intro = it.intro.or(m.intro);
+                it.credits = it.credits.or(m.credits);
             }
         }
         if !new_media.is_empty() {

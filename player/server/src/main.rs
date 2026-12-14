@@ -148,12 +148,26 @@ fn main() {
             .name("core-engine-thumbs".into())
             .spawn(move || {
                 std::thread::sleep(std::time::Duration::from_secs(15));
+                let busy = || !bg.playing().is_empty();
                 loop {
                     let n = bg.app().generate_thumbs();
                     if n > 0 {
                         eprintln!("core-engine: generated scrub thumbs for {n} item(s)");
                     }
-                    std::thread::sleep(std::time::Duration::from_secs(600));
+                    // Intros and credits, a few minutes' work at a time so new films still
+                    // get their thumbs soon.
+                    let pass = bg
+                        .app()
+                        .detect_markers(&busy, std::time::Duration::from_secs(600));
+                    if pass.done > 0 {
+                        eprintln!(
+                            "core-engine: looked for intros and credits in {} file(s)",
+                            pass.done
+                        );
+                    }
+                    if !pass.more {
+                        bg.app().markers.wait(std::time::Duration::from_secs(600));
+                    }
                 }
             });
     }

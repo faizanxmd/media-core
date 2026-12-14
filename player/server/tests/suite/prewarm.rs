@@ -93,6 +93,7 @@ fn prewarmed_play_beats_a_cold_open() {
     let slow = proxy(srv.addr(), |_| Leg {
         delay: Duration::from_millis(40),
         cut: None,
+        ..Leg::default()
     });
     let url = slow.url(&srv, FILM);
 
@@ -130,6 +131,7 @@ fn play_pressed_mid_open_waits_for_it() {
     let slow = proxy(srv.addr(), |_| Leg {
         delay: Duration::from_millis(300),
         cut: None,
+        ..Leg::default()
     });
     let dev = sim();
     let pw = Prewarm::start(&slow.url(&srv, FILM), dev.clone(), Options::default());
@@ -151,6 +153,59 @@ fn play_pressed_mid_open_waits_for_it() {
     r.close();
 }
 
+/// Play pressed while the prewarm is still loading its start: it hands over at once with what
+/// it has, and the player reads on from the same session, no picture lost or shown twice.
+#[test]
+fn play_pressed_mid_load_takes_over_at_once() {
+    let _one = one_at_a_time();
+    let lib = Library::new();
+    lib.add("clip.mkv", FILM);
+    let srv = lib.serve();
+    // A slow link: the film's start takes a second or more to come.
+    let slow = proxy(srv.addr(), |_| Leg {
+        trickle: Some((1_000, Duration::from_millis(40))),
+        ..Leg::default()
+    });
+    let dev = sim();
+    let pw = Prewarm::start(&slow.url(&srv, FILM), dev.clone(), Options::default());
+    until(5.0, "loading", || pw.state() == PrewarmState::Loading);
+    until(5.0, "some loaded", || pw.loaded() > Us::ZERO);
+    assert!(pw.loaded() < Us::from_ms(1500), "loaded {}", pw.loaded());
+    let pressed = Instant::now();
+    let mut r = start_prepared(pw, dev, Options::default());
+    r.wait(5.0, "ready", |r| r.phase() == Some(Phase::Ready));
+    let took = pressed.elapsed();
+    r.wait(10.0, "three seconds of pictures", |r| {
+        r.shown_from(Us::ZERO) >= 72
+    });
+    let s = r.p().snapshot();
+    assert!(s.stats.prewarmed && s.stats.prewarm_early, "{:?}", s.stats);
+    let st = srv.stats();
+    assert_eq!((st.connections, st.seeks), (1, 1), "{st:?}");
+    assert_eq!(
+        slow.connections.load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+    // Every picture once, in order, none missing (24 a second).
+    let w = r.world.lock().unwrap();
+    let shown: Vec<Us> = w.shown.iter().map(|s| s.0).take(72).collect();
+    assert_eq!(w.dropped, 0);
+    assert!(shown[0] < Us::from_ms(42), "first picture {}", shown[0]);
+    for p in shown.windows(2) {
+        let step = p[1] - p[0];
+        assert!(
+            step > Us::ZERO && step < Us::from_ms(60),
+            "{} then {}",
+            p[0],
+            p[1]
+        );
+    }
+    drop(w);
+    eprintln!("mid-load Play: ready after {took:?}");
+    assert!(r.errors().is_empty(), "{:?}", r.errors());
+    r.close();
+}
+
 #[test]
 #[ignore = "slow soak"]
 fn dropping_a_prewarm_mid_open_lets_everything_go_at_once() {
@@ -163,6 +218,7 @@ fn dropping_a_prewarm_mid_open_lets_everything_go_at_once() {
     let stuck = proxy(srv.addr(), |_| Leg {
         delay: Duration::from_secs(30),
         cut: None,
+        ..Leg::default()
     });
     let pw = Prewarm::start(&stuck.url(&srv, FILM), sim(), Options::default());
     until(2.0, "the connection", || srv.open_connections() == 1);
@@ -218,6 +274,7 @@ fn closing_the_player_while_it_waits_for_the_prewarm_is_quick() {
     let stuck = proxy(srv.addr(), |_| Leg {
         delay: Duration::from_secs(30),
         cut: None,
+        ..Leg::default()
     });
     let dev = sim();
     let pw = Prewarm::start(&stuck.url(&srv, FILM), dev.clone(), Options::default());
@@ -243,6 +300,7 @@ fn a_prewarm_cut_off_by_the_network_falls_back_to_a_fresh_open() {
     let flaky = proxy(srv.addr(), |n| Leg {
         delay: Duration::ZERO,
         cut: (n == 0).then_some(3_000),
+        ..Leg::default()
     });
     let dev = sim();
     let pw = Prewarm::start(&flaky.url(&srv, FILM), dev.clone(), Options::default());

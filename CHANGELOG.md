@@ -1,6 +1,14 @@
 # Changelog
 
 ## [Unreleased]
+- Skip Intro and Next Episode now work on episodes and films without chapter markers: the server listens for each season's shared title and end music in the background, or spots rolling credits, and remembers what it found.
+- Core Player: after a network drop, sound the server decodes for the TV (TrueHD, DTS and the like) picks up where it stopped, without lost or repeated sound or repeated pictures.
+- Core Player: a reconnect that finds a different file on the server (tracks swapped or re-encoded) stops with an error instead of playing the wrong tracks.
+- Core Player: switching the sound language over `core://` keeps the picture playing; only the new sound is fetched, and it joins in step. Files and older servers still switch with a seek.
+- Core Player: surround sound the server decodes is mixed down to stereo when the TV or phone outputs only stereo (headphones, Bluetooth, TV speakers).
+- Core Player: Play pressed while a film is still being made ready starts at once with what has loaded, instead of waiting for the rest.
+- Scrub pictures are now real keyframes, and releasing a scrub lands on exactly the picture shown (TV, phone and Mac). Strips made before are made again once; older apps still get the old format.
+- Phone: leaving the player, rotating, or having a drag on the seek bar cut short no longer saves the preview spot as your watch progress.
 - Media Core opens through the lens in the wordmark on Android phone, TV, Mac and the web manager. Skip the opening with a tap or click, or disable motion in system settings.
 - Phone Home keeps Continue watching above the collection. Use the header menu for Downloads and Settings or turn on bottom navigation in Appearance. Search stays in the header. Removed Favourites from the phone interface.
 - Phone details now layer title artwork and controls over the backdrop. Restart, Download and Info sit beside playback. Long descriptions expand from three lines. Continue watching uses the original title artwork or a smaller title.

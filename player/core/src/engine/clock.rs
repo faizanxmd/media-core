@@ -19,6 +19,10 @@ pub enum Mode {
 
 /// An audio report this far off is a jump to follow at once, not noise to smooth.
 const SNAP: Us = Us::from_ms(40);
+/// While gliding, the clock moves at most this fraction faster or slower than real time.
+const GLIDE_RATE: i64 = 10; // 1/10: 10 %
+/// Gliding ends once the clock is this close to the sound.
+const GLIDE_DONE: Us = Us::from_ms(4);
 
 #[derive(Debug)]
 struct State {
@@ -34,6 +38,10 @@ struct State {
     /// When the last audio report taken was made: the same report again is no news (taken
     /// twice, the smoothing would move the clock twice for one report).
     report_ns: i64,
+    /// New sound joined a running clock (a sound switch): its reports pull the clock over
+    /// gently, never faster than `GLIDE_RATE`, until the two agree, instead of jumping the
+    /// picture by the new output's latency.
+    glide: bool,
 }
 
 pub struct Clock {
@@ -50,6 +58,7 @@ impl Default for Clock {
                 from_audio: false,
                 started_ns: 0,
                 report_ns: i64::MIN,
+                glide: false,
             }),
         }
     }
@@ -92,6 +101,7 @@ impl Clock {
         s.mode = Mode::Stopped;
         s.at_ns = now_ns;
         s.from_audio = false;
+        s.glide = false;
     }
 
     /// Jumps to `media` and stops there (a seek).
@@ -104,7 +114,18 @@ impl Clock {
             from_audio: false,
             started_ns: now_ns,
             report_ns: i64::MIN,
+            glide: false,
         };
+    }
+
+    /// New sound is joining the running clock (or will when it starts): the next reports pull
+    /// the clock over at most `GLIDE_RATE`, so the picture never jumps or stalls for it.
+    pub fn glide(&self) {
+        self.lock().glide = true;
+    }
+
+    pub fn gliding(&self) -> bool {
+        self.lock().glide
     }
 
     /// Starts from where it stands. With `wait_audio`, holds until audio reports in.
@@ -151,6 +172,19 @@ impl Clock {
                 s.from_audio = true;
                 Some(Us::ZERO)
             }
+            Mode::Running if s.glide => {
+                let ours = s.media + Us((at_ns - s.at_ns) / 1000);
+                let err = media - ours;
+                let most = Us(((at_ns - s.at_ns) / 1000 / GLIDE_RATE).max(0));
+                let step = Us(err.0.clamp(-most.0, most.0));
+                s.media = ours + step;
+                s.at_ns = at_ns;
+                s.from_audio = true;
+                if (err - step).0.abs() <= GLIDE_DONE.0 {
+                    s.glide = false;
+                }
+                Some(err)
+            }
             Mode::Running => {
                 // Reports are noisy (a TV without hardware timestamps reports in 10-40 ms
                 // steps), so a small error is taken in eighths: the clock glides onto the
@@ -177,6 +211,43 @@ impl Clock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_sound_pulls_a_running_clock_over_gently() {
+        let c = Clock::default();
+        c.set(Us::from_secs(10), 0);
+        c.start(0, false);
+        c.glide();
+        // The new output is 120 ms behind the picture (its latency): no jump back; 10 % of
+        // the 100 ms since the last anchor at most.
+        let ms = 1_000_000i64;
+        c.sync_audio(Us::from_ms(10_100 - 120), 100 * ms);
+        assert_eq!(c.now(100 * ms), Us::from_ms(10_090));
+        assert!(c.gliding());
+        // It keeps closing in, report by report, never faster.
+        let mut t = 100;
+        let mut heard = 10_100 - 120;
+        let mut last = c.now(100 * ms);
+        while c.gliding() {
+            t += 20;
+            heard += 20;
+            c.sync_audio(Us::from_ms(heard), t * ms);
+            let now = c.now(t * ms);
+            let moved = (now - last).0;
+            assert!(
+                (18_000..=22_000).contains(&moved),
+                "moved {moved} us in 20 ms"
+            );
+            last = now;
+            assert!(t < 2_000, "never caught up");
+        }
+        // Then it follows the sound as ever.
+        assert!((c.now(t * ms) - Us::from_ms(heard)).0.abs() <= GLIDE_DONE.0);
+        // A seek ends any glide.
+        c.glide();
+        c.set(Us::ZERO, t * ms);
+        assert!(!c.gliding());
+    }
 
     #[test]
     fn runs_stops_and_follows_audio() {

@@ -15,6 +15,13 @@ pub fn data(name: &str) -> PathBuf {
         .join(name)
 }
 
+/// Serialises integration tests that spawn `ffmpeg` so `transform`'s child-process check
+/// never sees another test's `ffmpeg`.
+pub fn ffmpeg_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|p| p.into_inner())
+}
+
 /// A folder under the system's temp dir, removed when dropped.
 pub struct Library {
     pub dir: PathBuf,
@@ -62,11 +69,13 @@ impl Drop for Library {
 pub const FILM: &str = "Movies/A Film (2024)/A Film (2024).mkv";
 
 /// How the proxy treats one connection: the server's bytes wait `delay` before they start
-/// coming, and stop (the connection cut) after `cut` of them.
+/// coming, and stop (the connection cut) after `cut` of them; with `trickle`, at most so many
+/// bytes go each so often (a slow link).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Leg {
     pub delay: Duration,
     pub cut: Option<usize>,
+    pub trickle: Option<(usize, Duration)>,
 }
 
 /// A TCP proxy in front of a server, slow or broken on purpose.
@@ -123,7 +132,14 @@ fn pipe(mut from: TcpStream, mut to: TcpStream, how: Leg) {
             Some(c) => n.min(c - moved),
             None => n,
         };
-        if to.write_all(&buf[..n]).is_err() {
+        let sent = match how.trickle {
+            Some((step, every)) => buf[..n].chunks(step.max(1)).all(|c| {
+                std::thread::sleep(every);
+                to.write_all(c).is_ok()
+            }),
+            None => to.write_all(&buf[..n]).is_ok(),
+        };
+        if !sent {
             break;
         }
         moved += n;

@@ -91,6 +91,23 @@ pub(super) fn video(info: &MediaInfo, p: &dyn Platform) -> Option<Result<VideoSe
     ))))
 }
 
+/// How the source should decode sound to PCM for `p`: capped at the channels its output
+/// plays when that is fewer than 7.1 and the source can mix down, else as it is (an older
+/// server: the output mixes down itself, as before).
+fn pcm_transform(demux: &dyn Demuxer, p: &dyn Platform) -> Transform {
+    let n = match p.max_pcm_channels() {
+        0 | 8.. => return Transform::AudioPcm,
+        6 | 7 => 6,
+        _ => 2,
+    };
+    let capped = Transform::AudioPcmMax(n);
+    if demux.can_transform(capped) {
+        capped
+    } else {
+        Transform::AudioPcm
+    }
+}
+
 /// What the source should change on its side before tracks are chosen, so this device can
 /// play them (only a `core://` server can): Dolby Vision 7 as 8.1 where the device's best
 /// way would otherwise be converting here, and sound it can't play as PCM. Tracks it plays as
@@ -116,17 +133,30 @@ pub(super) fn adapt(demux: &mut dyn Demuxer, p: &dyn Platform, prefs: &Prefs) ->
         }
     }
     if demux.can_transform(Transform::AudioPcm) {
+        let pcm_kind = pcm_transform(demux, p);
         for t in info.of_kind(Kind::Audio) {
             if playable(t, p, prefs) || !Transform::AudioPcm.applies(t) {
                 continue;
             }
+            // Mixed down on the server only when it would send more channels than are heard.
+            let kind = match pcm_kind {
+                Transform::AudioPcmMax(n) => {
+                    let all = codec::pcm_params(&t.audio.clone().unwrap_or_default());
+                    if all.channels > n {
+                        pcm_kind
+                    } else {
+                        Transform::AudioPcm
+                    }
+                }
+                k => k,
+            };
             let mut pcm = t.clone();
-            Transform::AudioPcm.apply_to(&mut pcm);
+            kind.apply_to(&mut pcm);
             if playable(&pcm, p, prefs) {
                 let ch = pcm.audio.as_ref().map_or(0, |a| a.channels);
                 asks.push((
                     t.id,
-                    Transform::AudioPcm,
+                    kind,
                     format!(
                         "track {}: {} decoded by the server to PCM ({ch} ch)",
                         t.id,

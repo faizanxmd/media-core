@@ -10,7 +10,8 @@
 //!
 //! `Player::open_prepared` takes it as it is: no connecting, no `OPEN`, no `MANIFEST`, no
 //! `SEEK`; the packets go to the decoders at once. Play pressed while it is still at work
-//! waits for it rather than starting over. Dropped without Play (the app moved on), it is
+//! waits for it rather than starting over, and once it has sought it hands over at once,
+//! with what it has loaded so far: the player reads on from the same session. Dropped without Play (the app moved on), it is
 //! halted at once: whatever it was waiting on is cut off, and its thread and connection end.
 //!
 //! Nothing here makes a decoder: the surface to draw on doesn't exist yet on a title page,
@@ -27,6 +28,7 @@ use crate::io::{Halt, Source};
 use crate::media::Packet;
 use crate::platform::Platform;
 use crate::time::Us;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -59,6 +61,8 @@ pub(super) struct Warm {
     pub roles: Roles,
     pub target: Us,
     pub primed: Primed,
+    /// Play came before it had loaded all it meant to: it handed over what it had.
+    pub early: bool,
 }
 
 struct Slot {
@@ -72,6 +76,8 @@ struct Inner {
     slot: Mutex<Slot>,
     cv: Condvar,
     halt: Arc<Halt>,
+    /// Play is waiting: hand over as soon as the seek is made.
+    early: AtomicBool,
 }
 
 impl Inner {
@@ -105,6 +111,7 @@ impl Prewarm {
             }),
             cv: Condvar::new(),
             halt,
+            early: AtomicBool::new(false),
         });
         let start_at = opts.start_at;
         let (i, u) = (inner.clone(), uri.to_string());
@@ -195,6 +202,8 @@ impl Prewarm {
     /// The finished session, waiting for it while `stop` says to go on; None when told to
     /// stop first. After this, dropping the prewarm doesn't halt what it handed over.
     pub(super) fn take(mut self, stop: impl Fn() -> bool) -> Option<Result<Warm>> {
+        // Still at work: it stops loading once it has sought, and the player loads the rest.
+        self.inner.early.store(true, Ordering::SeqCst);
         let res = {
             let mut s = lock(&self.inner.slot);
             loop {
@@ -263,10 +272,14 @@ fn work(inner: &Inner, uri: &str, p: &dyn Platform, opts: &Options) -> Result<Wa
     let until = target.max(keyframe) + AHEAD.max(opts.start_after);
     let cap = MAX_BYTES.min(opts.buffer_bytes / 2);
     let (mut packets, mut bytes): (Vec<Packet>, usize) = (Vec::new(), 0);
-    let mut ended = false;
+    let (mut ended, mut early) = (false, false);
     loop {
         if halted() {
             return Err(Error::Cancelled);
+        }
+        if inner.early.load(Ordering::SeqCst) {
+            early = true;
+            break;
         }
         let p = match demux.read() {
             Ok(p) => p,
@@ -296,5 +309,6 @@ fn work(inner: &Inner, uri: &str, p: &dyn Platform, opts: &Options) -> Result<Wa
             packets,
             ended,
         },
+        early,
     })
 }
