@@ -19,6 +19,7 @@ enum class Sheet { Audio, Subtitles, Episodes }
 class PlayerState {
     var mode by mutableStateOf(Mode.Full)
     var sheet by mutableStateOf<Sheet?>(null)
+    var resolution by mutableStateOf<String?>(null)
     var playing by mutableStateOf(false)
     var buffering by mutableStateOf(true)
     var firstFrame by mutableStateOf(false) // until then: artwork instead of a black screen
@@ -26,8 +27,7 @@ class PlayerState {
     var buffered by mutableLongStateOf(0L)
     var dur by mutableLongStateOf(0L)
     var scrub by mutableStateOf<Long?>(null) // where you'll land while still skipping or scrubbing
-    var skipped by mutableIntStateOf(0) // seconds the last few skips add up to; shows the side ripple
-    var skipDir by mutableIntStateOf(0) // -1 left, +1 right, for the side ripple direction
+    var skipped by mutableIntStateOf(0) // signed seconds moved in the current burst
     var subsActive by mutableStateOf(false) // highlights the CC button when a subtitle track is on
     var zoomed by mutableStateOf(false)
     var inPip by mutableStateOf(false)

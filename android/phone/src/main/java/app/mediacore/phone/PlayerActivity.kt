@@ -106,7 +106,7 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
     }
 
     private val commit = Runnable { commitScrub() }
-    private val clearSkipped = Runnable { st.skipped = 0; st.skipDir = 0 }
+    private val clearSkipped = Runnable { st.skipped = 0 }
     private var scrubResume = false
     private var scrubFrom = Mode.Hidden
 
@@ -203,13 +203,10 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         if (st.dur <= 0) return
         val from = st.scrub ?: player.currentPosition
         val to = (from + dir * 10_000L).coerceIn(0, maxOf(0, st.dur - 1000))
+        if (to == from || (to > from) != (dir > 0)) return
         st.scrub = to
-        st.skipDir = dir
-        st.skipped = if (st.skipped != 0 && (st.skipped > 0) == (dir > 0)) {
-            st.skipped + dir * 10
-        } else {
-            dir * 10
-        }
+        val seconds = ((kotlin.math.abs(to - from) + 500) / 1000).coerceAtLeast(1).toInt() * dir
+        st.skipped = if (st.skipped * dir > 0) st.skipped + seconds else seconds
         ui.removeCallbacks(clearSkipped)
         ui.postDelayed(clearSkipped, 850)
         ui.removeCallbacks(commit)
@@ -224,7 +221,6 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         ui.removeCallbacks(autoHide)
         ui.removeCallbacks(clearSkipped)
         st.skipped = 0
-        st.skipDir = 0
         scrubFrom = Mode.Full
         scrubResume = player.playWhenReady
         st.scrub = st.scrub ?: player.currentPosition
@@ -626,6 +622,7 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
             buildEpisodes()
             if (changed) {
                 st.firstFrame = false
+                st.resolution = null
                 scrubbedLive = false
                 lastLiveMs = -1L
                 ui.removeCallbacks(commit)
@@ -636,7 +633,12 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
             refresh()
         }
 
+        override fun onVideoSizeChanged(videoSize: androidx.media3.common.VideoSize) {
+            st.resolution = qualityClass(videoSize.width, videoSize.height)
+        }
+
         override fun onRenderedFirstFrame() {
+            onVideoSizeChanged(player.videoSize)
             st.firstFrame = true
             poke()
         }

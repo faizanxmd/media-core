@@ -1,8 +1,15 @@
 package app.mediacore.phone
 
+import androidx.compose.ui.graphics.Shadow
+import androidx.compose.ui.unit.sp
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.ui.semantics.*
+import androidx.compose.foundation.progressSemantics
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateDpAsState
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -10,10 +17,8 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
@@ -31,10 +36,8 @@ import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -73,15 +76,6 @@ private const val DoubleTapMs = 240L
 /** Further taps within this window keep adding 10 s without waiting for a second double-tap. */
 private const val SkipRunMs = 750L
 
-/**
- * Toned-down YouTube mobile player experience:
- * - Single tap on the video toggles the controls overlay (center play/pause + 10s skip,
- *   clean top bar with title & track actions, bottom time + full-width scrubbable seekbar).
- * - Double tap left or right side of the video seeks -10 s / +10 s with a translucent side
- *   feedback overlay, and consecutive taps accumulate.
- * - Controls sit above the video gesture layer so buttons and the seekbar always respond
- *   immediately without gesture conflicts.
- */
 @Composable
 fun PlayerOverlay(st: PlayerState, a: PlayerActions, onChrome: (Boolean) -> Unit) {
     val chrome = st.mode != Mode.Hidden
@@ -105,10 +99,8 @@ fun PlayerOverlay(st: PlayerState, a: PlayerActions, onChrome: (Boolean) -> Unit
         // Quiet spinner when buffering with controls hidden.
         QuietLoading(st.firstFrame && st.buffering && st.error == null && !chrome, Modifier.align(Alignment.Center))
 
-        // YouTube-style left/right double-tap skip feedback.
-        SkipRipple(st.skipped, st.skipDir)
+        SeekFeedback(st)
 
-        // Main controls overlay (top bar, center transport, bottom time + seekbar).
         AnimatedVisibility(chrome, enter = fadeIn(tween(Motion.FadeInMs)), exit = fadeOut(tween(Motion.FadeOutMs))) {
             Controls(st, a)
         }
@@ -116,28 +108,13 @@ fun PlayerOverlay(st: PlayerState, a: PlayerActions, onChrome: (Boolean) -> Unit
         // Skip Intro / Up Next floating card.
         val offer = st.offer
         if (offer != null && st.sheet == null && st.error == null && st.mode != Mode.Scrub) {
-            Box(Modifier.align(Alignment.BottomEnd).safeDrawingPadding().padding(end = 20.dp, bottom = if (full) 96.dp else 20.dp)) {
+            Box(Modifier.align(Alignment.BottomEnd).safeDrawingPadding().padding(end = 20.dp, bottom = if (full) 142.dp else 20.dp)) {
                 if (offer.kind == "next") NextCard(offer, st.countdown, a::takeOffer)
                 else Box(
                     Modifier.height(40.dp).clip(RoundedCornerShape(999.dp)).background(Ink).tap(onClick = a::takeOffer).padding(horizontal = 18.dp),
                     contentAlignment = Alignment.Center,
                 ) { Text(offer.title, style = Type.Label, color = Base) }
             }
-        }
-
-        // Track / Episode sheet scrim + side panel.
-        if (st.sheet != null) {
-            Box(
-                Modifier.fillMaxSize()
-                    .background(Color.Black.copy(alpha = 0.45f))
-                    .clickable(remember { MutableInteractionSource() }, null) { a.closeSheet() },
-            )
-        }
-        when (st.sheet) {
-            Sheet.Audio -> Panel("Audio", st.audio, a)
-            Sheet.Subtitles -> Panel("Subtitles", st.text, a)
-            Sheet.Episodes -> Panel("Episodes", st.episodes, a)
-            null -> {}
         }
 
         st.error?.let { ErrorCard(it, a) }
@@ -212,47 +189,25 @@ private fun Modifier.videoSurfaceGestures(st: PlayerState, a: PlayerActions): Mo
     }
 }
 
-/** YouTube-style translucent side feedback when skipping -10s / +10s. */
+/** Keep the last number stable during the exit fade, including a burst of taps. */
 @Composable
-private fun BoxScope.SkipRipple(seconds: Int, dir: Int) {
-    val lastSec = remember { intArrayOf(0) }
-    val lastDir = remember { intArrayOf(1) }
-    if (seconds != 0) lastSec[0] = abs(seconds)
-    if (dir != 0) lastDir[0] = dir
-    val forward = lastDir[0] > 0
-
+private fun BoxScope.SeekFeedback(st: PlayerState) {
+    val last = remember { intArrayOf(0) }
+    if (st.skipped != 0) last[0] = st.skipped
+    val forward = last[0] > 0
     AnimatedVisibility(
-        visible = seconds != 0,
-        modifier = Modifier
-            .align(if (forward) Alignment.CenterEnd else Alignment.CenterStart)
-            .fillMaxHeight()
-            .fillMaxWidth(0.36f),
-        enter = fadeIn(tween(120)),
-        exit = fadeOut(tween(220)),
+        visible = st.skipped != 0 && st.sheet == null,
+        modifier = Modifier.align(if (forward) Alignment.CenterEnd else Alignment.CenterStart)
+            .fillMaxHeight().fillMaxWidth(.42f),
+        enter = fadeIn(tween(100)), exit = fadeOut(tween(230)),
     ) {
-        Box(
-            Modifier
-                .fillMaxSize()
-                .clip(
-                    RoundedCornerShape(
-                        topStart = if (forward) 999.dp else 0.dp,
-                        bottomStart = if (forward) 999.dp else 0.dp,
-                        topEnd = if (forward) 0.dp else 999.dp,
-                        bottomEnd = if (forward) 0.dp else 999.dp,
-                    ),
-                )
-                .background(Color.White.copy(alpha = 0.14f)),
-            contentAlignment = Alignment.Center,
-        ) {
-            Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Icon(
-                    if (forward) AppIcons.SkipAhead else AppIcons.SkipBack,
-                    contentDescription = null,
-                    tint = Ink,
-                    modifier = Modifier.size(30.dp),
-                )
-                Text("${lastSec[0]} seconds", style = Type.Label.figures(), color = Ink)
-            }
+        val dark = Color.Black.copy(alpha = .33f)
+        val shade = if (forward) Brush.horizontalGradient(listOf(Color.Transparent, dark))
+            else Brush.horizontalGradient(listOf(dark, Color.Transparent))
+        Column(Modifier.fillMaxSize().background(shade), verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
+            val shadow = Shadow(Color.Black.copy(alpha = .7f), Offset(0f, 2f), 8f)
+            Text((if (forward) "+" else "−") + abs(last[0]) + "s", style = Type.Display.figures().copy(shadow = shadow))
+            if (st.mode == Mode.Hidden) Text(clock(st.scrub ?: st.pos), style = Type.Small.figures().copy(shadow = shadow))
         }
     }
 }
@@ -268,156 +223,76 @@ private fun QuietLoading(on: Boolean, modifier: Modifier) {
     if (on && show) LoadingRing(modifier, size = 34.dp)
 }
 
-// ---------- YouTube-style controls overlay ----------
-
 @Composable
 private fun Controls(st: PlayerState, a: PlayerActions) {
-    val scrubbing = st.mode == Mode.Scrub
-    val chromeAlpha by animateFloatAsState(if (scrubbing) 0f else 1f, tween(Motion.FadeInMs), label = "chrome")
-
+    val dragging = st.mode == Mode.Scrub
+    val sheet = st.sheet
+    val left = rememberPhonePrefs().leftPlay
+    fun choose(kind: Sheet) {
+        if (sheet == kind) a.closeSheet() else a.openSheet(kind)
+    }
     Box(Modifier.fillMaxSize()) {
-        // Soft scrim behind controls (fades lightly while scrubbing so the video / preview stays clear).
-        Box(
-            Modifier.fillMaxSize()
-                .graphicsLayer { alpha = if (scrubbing) 0.35f else 1f }
-                .background(
-                    Brush.verticalGradient(
-                        0f to Color.Black.copy(alpha = 0.62f),
-                        0.28f to Color.Black.copy(alpha = 0.36f),
-                        0.70f to Color.Black.copy(alpha = 0.36f),
-                        1f to Color.Black.copy(alpha = 0.78f),
-                    ),
-                ),
+        val shade = if (sheet == null) Brush.verticalGradient(
+            0f to Color.Black.copy(alpha = .52f), .28f to Color.Transparent,
+            .52f to Color.Transparent, 1f to Color.Black.copy(alpha = .85f),
+        ) else Brush.horizontalGradient(
+            .25f to Color.Transparent, .64f to Color.Black.copy(alpha = .8f), 1f to Color.Black.copy(alpha = .96f),
         )
-
-        // Thumbnail preview above the seekbar while scrubbing.
-        if (scrubbing) ScrubPreview(st)
-
-        // Top bar: Back, Title/Subtitle, and compact track actions (Episodes, CC, Audio).
-        Row(
-            Modifier
-                .align(Alignment.TopStart)
-                .safeDrawingPadding()
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 10.dp)
-                .graphicsLayer { alpha = chromeAlpha },
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            IconButton(AppIcons.Back, "Back", enabled = !scrubbing, onClick = a::close)
-            Column(Modifier.weight(1f).padding(horizontal = 4.dp)) {
-                Text(st.title, style = Type.Heading, color = Ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                if (st.sub.isNotEmpty()) {
-                    Text(st.sub, style = Type.Meta, color = Ink.copy(alpha = 0.72f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
-            }
-            if (st.episodes.size > 1) {
-                IconButton(AppIcons.Episodes, "Episodes", enabled = !scrubbing) { a.openSheet(Sheet.Episodes) }
-            }
-            IconButton(
-                AppIcons.Subtitles,
-                "Subtitles",
-                active = st.subsActive,
-                enabled = !scrubbing,
-            ) { a.openSheet(Sheet.Subtitles) }
-            IconButton(AppIcons.Audio, "Audio", enabled = !scrubbing) { a.openSheet(Sheet.Audio) }
-        }
-
-        // Center YouTube-style transport: -10s, Play/Pause, +10s.
-        Row(
-            Modifier
-                .align(Alignment.Center)
-                .graphicsLayer { alpha = chromeAlpha },
-            horizontalArrangement = Arrangement.spacedBy(44.dp),
+        Box(Modifier.fillMaxSize().background(shade))
+        if (dragging) ScrubPreview(st)
+        if (!dragging) Row(
+            Modifier.align(Alignment.TopCenter).fillMaxWidth().safeDrawingPadding().padding(horizontal = 18.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            TransportCircle(AppIcons.Skip10Back, "Back 10 seconds", sizeDp = 52, iconDp = 26, enabled = !scrubbing) { a.skip(-1) }
-            if (st.buffering && st.firstFrame) {
-                Box(
-                    Modifier.size(68.dp).clip(CircleShape).background(Color.Black.copy(alpha = 0.52f)),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    LoadingRing(size = 30.dp)
-                }
-            } else {
-                TransportCircle(
-                    if (st.playing) AppIcons.Pause else AppIcons.Play,
-                    if (st.playing) "Pause" else "Play",
-                    sizeDp = 68,
-                    iconDp = 34,
-                    bgAlpha = 0.56f,
-                    enabled = !scrubbing,
-                    onClick = a::togglePlay,
-                )
+            IconButton(AppIcons.BackLine, "Back", onClick = { if (sheet != null) a.closeSheet() else a.close() })
+            Spacer(Modifier.weight(1f))
+            if (st.episodes.size > 1) IconButton(AppIcons.Episodes, "Episodes", active = sheet == Sheet.Episodes) { choose(Sheet.Episodes) }
+            IconButton(AppIcons.Audio, "Audio", active = sheet == Sheet.Audio) { choose(Sheet.Audio) }
+            IconButton(AppIcons.Subtitles, "Subtitles", active = sheet == Sheet.Subtitles || (sheet == null && st.subsActive)) { choose(Sheet.Subtitles) }
+            IconButton(if (st.zoomed) AppIcons.AspectFit else AppIcons.AspectFill, if (st.zoomed) "Fit picture" else "Fill screen") {
+                if (sheet != null) a.closeSheet()
+                a.toggleZoom()
             }
-            TransportCircle(AppIcons.Skip10Forward, "Forward 10 seconds", sizeDp = 52, iconDp = 26, enabled = !scrubbing) { a.skip(1) }
         }
-
-        // Bottom bar: Time + Next/Aspect row above a full-width scrubbable Seekbar.
-        Column(
-            Modifier
-                .align(Alignment.BottomCenter)
-                .safeDrawingPadding()
-                .fillMaxWidth()
-                .padding(horizontal = 20.dp)
-                .padding(bottom = 10.dp),
-        ) {
-            Row(
-                Modifier.fillMaxWidth().height(40.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+        when (sheet) {
+            Sheet.Audio -> Panel("Audio", st.audio, a)
+            Sheet.Subtitles -> Panel("Subtitles", st.text, a)
+            Sheet.Episodes -> Panel("Episodes", st.episodes, a)
+            null -> Column(
+                Modifier.align(Alignment.BottomCenter).safeDrawingPadding().padding(horizontal = 24.dp, vertical = 14.dp),
             ) {
-                TimeReadout(st)
-                Spacer(Modifier.weight(1f))
-                if (st.hasNext && !scrubbing) {
-                    Row(
-                        Modifier
-                            .height(32.dp)
-                            .clip(RoundedCornerShape(999.dp))
-                            .background(Color.White.copy(alpha = 0.18f))
-                            .tap(onClick = a::next)
-                            .padding(horizontal = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        Text("Next", style = Type.Small, color = Ink)
-                        Icon(AppIcons.SkipNext, null, tint = Ink, modifier = Modifier.size(15.dp))
+                if (!dragging) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(st.title, style = Type.PlayerTitle.copy(fontSize = 27.sp, lineHeight = 31.sp),
+                            modifier = Modifier.weight(1f, fill = false), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        if (st.firstFrame) QualityBadge(st.resolution)
+                    }
+                    if (st.episodes.size > 1 && st.sub.isNotEmpty()) {
+                        Text(st.sub, style = Type.Small, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
-                if (!scrubbing) {
-                    IconButton(
-                        if (st.zoomed) AppIcons.AspectFit else AppIcons.AspectFill,
-                        if (st.zoomed) "Fit screen" else "Fill screen",
-                        sizeDp = 40,
-                        iconDp = 21,
-                        onClick = a::toggleZoom,
-                    )
+                Row(Modifier.fillMaxWidth().padding(top = 5.dp), horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                    if (left) ThumbPlay(st, a, dragging)
+                    val time = st.scrub ?: st.pos
+                    Text(clock(time), style = Type.Small.figures(), maxLines = 1)
+                    Box(Modifier.weight(1f)) { Seekbar(st, a) }
+                    Text("−" + clock((st.dur - time).coerceAtLeast(0L)), style = Type.Small.figures(), maxLines = 1)
+                    if (!left) ThumbPlay(st, a, dragging)
                 }
             }
-            Seekbar(st, a)
         }
     }
 }
 
 @Composable
-private fun TransportCircle(
-    icon: ImageVector,
-    label: String,
-    sizeDp: Int,
-    iconDp: Int,
-    bgAlpha: Float = 0.42f,
-    enabled: Boolean = true,
-    onClick: () -> Unit,
-) {
-    Box(
-        Modifier
-            .size(sizeDp.dp)
-            .clip(CircleShape)
-            .background(Color.Black.copy(alpha = bgAlpha))
-            .tap(enabled, onClick),
-        contentAlignment = Alignment.Center,
-    ) {
-        Icon(icon, label, tint = Ink, modifier = Modifier.size(iconDp.dp))
+private fun ThumbPlay(st: PlayerState, a: PlayerActions, dragging: Boolean) {
+    Box(Modifier.size(54.dp).graphicsLayer { alpha = if (dragging) 0f else 1f }
+        .clip(CircleShape).background(Ink).tap(!dragging, a::togglePlay), contentAlignment = Alignment.Center) {
+        if (st.buffering && st.firstFrame) {
+            androidx.compose.material3.CircularProgressIndicator(Modifier.size(23.dp), color = Base, strokeWidth = 2.dp)
+        } else {
+            Icon(if (st.playing) AppIcons.PauseLine else AppIcons.PlayFill, if (st.playing) "Pause" else "Play", Modifier.size(27.dp), tint = Base)
+        }
     }
 }
 
@@ -425,7 +300,7 @@ private fun TransportCircle(
 private fun IconButton(
     icon: ImageVector,
     label: String,
-    sizeDp: Int = 44,
+    sizeDp: Int = 48,
     iconDp: Int = 22,
     active: Boolean = false,
     enabled: Boolean = true,
@@ -450,15 +325,6 @@ private fun IconButton(
     }
 }
 
-/** "12:34 / 1:42:10": current time bright, total duration softer. */
-@Composable
-private fun TimeReadout(st: PlayerState) {
-    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-        Text(clock(st.scrub ?: st.pos), style = Type.Small.figures(), color = Ink)
-        Text("/ ${clock(st.dur)}", style = Type.Small.figures(), color = Ink.copy(alpha = 0.65f))
-    }
-}
-
 /**
  * Full-width YouTube-style scrubbable seekbar: generous vertical touch target,
  * crisp played track + buffered track + draggable thumb that grows while scrubbing.
@@ -472,7 +338,19 @@ private fun Seekbar(st: PlayerState, a: PlayerActions) {
     Canvas(
         Modifier
             .fillMaxWidth()
-            .height(34.dp)
+            .height(48.dp)
+            .progressSemantics(((st.scrub ?: st.pos).toFloat() / st.dur.coerceAtLeast(1L)).coerceIn(0f, 1f))
+            .semantics {
+                contentDescription = "Playback position"
+                setProgress { value ->
+                    if (st.dur <= 0) false else {
+                        a.scrubStart()
+                        a.scrubMove((value.coerceIn(0f, 1f) * st.dur).toLong())
+                        a.scrubEnd()
+                        true
+                    }
+                }
+            }
             .pointerInput(Unit) {
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
@@ -564,57 +442,32 @@ private fun ThumbPicture(store: ThumbStore, ms: Long) {
 /** Clean side drawer for Audio, Subtitles, and Episodes. */
 @Composable
 private fun BoxScope.Panel(title: String, options: List<TrackOption>, a: PlayerActions) {
-    Column(
-        Modifier
-            .align(Alignment.CenterEnd)
-            .width(340.dp)
-            .fillMaxHeight()
-            .background(Raised)
-            .clickable(remember { MutableInteractionSource() }, null) {}
-            .safeDrawingPadding()
-            .padding(horizontal = 10.dp, vertical = 12.dp),
-    ) {
-        Row(
-            Modifier.fillMaxWidth().padding(start = 8.dp, bottom = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(title, style = Type.Heading, color = Ink, modifier = Modifier.weight(1f))
-            IconButton(AppIcons.Close, "Close", sizeDp = 36, iconDp = 18, onClick = a::closeSheet)
-        }
-        Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
-            if (options.isEmpty()) {
-                Text("None in this file", style = Type.Body, color = Muted, modifier = Modifier.padding(8.dp))
-            }
-            options.forEach { o ->
-                Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .heightForOption(o)
-                        .clip(CardShape)
-                        .tap { o.pick(); a.closeSheet() }
-                        .padding(horizontal = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Box(Modifier.width(28.dp)) {
-                        if (o.selected) Icon(AppIcons.Check, null, tint = Ink, modifier = Modifier.size(20.dp))
+    val selected = options.indexOfFirst { it.selected }.coerceAtLeast(0)
+    val list = rememberLazyListState()
+    LaunchedEffect(title, selected, options.size) {
+        if (options.isNotEmpty()) list.scrollToItem((selected - 1).coerceAtLeast(0))
+    }
+    Column(Modifier.align(Alignment.TopEnd).safeDrawingPadding().padding(top = 70.dp, end = 28.dp, bottom = 12.dp)
+        .width(if (title == "Episodes") 316.dp else 252.dp)) {
+        Text(title, style = Type.Section, modifier = Modifier.padding(bottom = 8.dp))
+        if (options.isEmpty()) Text("None in this file", style = Type.Body)
+        LazyColumn(state = list) {
+            items(options) { o ->
+                Box(Modifier.fillMaxWidth().height(1.dp).background(Rim))
+                Row(Modifier.fillMaxWidth().heightIn(min = if (o.image != null) 58.dp else ButtonHeight)
+                    .tap { a.closeSheet(); o.pick() }.padding(vertical = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                    if (o.image != null) AsyncImage(o.image, null, Modifier.width(66.dp).aspectRatio(16f/9f).clip(CardShape), contentScale = ContentScale.Crop)
+                    Column(Modifier.weight(1f)) {
+                        Text(o.title, style = if (o.selected) Type.Heading else Type.Row, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        if (o.detail.isNotEmpty()) Text(o.detail, style = Type.Meta, color = Ink.copy(alpha = .8f))
                     }
-                    if (o.image != null) {
-                        Box(Modifier.padding(end = 12.dp).width(96.dp).aspectRatio(16f / 9f).clip(CardShape).background(Overlay)) {
-                            AsyncImage(o.image, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
-                        }
-                    }
-                    Text(o.title, style = Type.Label, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
-                    if (o.detail.isNotEmpty()) {
-                        Spacer(Modifier.weight(1f))
-                        Text(o.detail, style = Type.Meta, color = Muted, maxLines = 1, modifier = Modifier.padding(start = 8.dp))
-                    }
+                    if (o.selected) Icon(AppIcons.CheckLine, "Selected", tint = Ink, modifier = Modifier.size(19.dp))
                 }
             }
         }
     }
 }
-
-private fun Modifier.heightForOption(o: TrackOption): Modifier = height(if (o.image != null) 70.dp else ButtonHeight)
 
 @Composable
 private fun NextCard(o: Offer, countdown: Int, onClick: () -> Unit) {
