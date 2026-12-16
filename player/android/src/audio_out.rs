@@ -16,9 +16,14 @@ pub struct JavaAudioOut {
     out: GlobalRef,
     buf: *mut u8,
     cap: usize,
-    /// Media time written since the last flush, and the last position heard (at `heard_at`,
-    /// monotonic ns: the clock Kotlin's System.nanoTime reads).
-    written: Us,
+    format: AudioFormat,
+    /// Exact PCM bytes written since the last flush (zero rounding drift for PCM).
+    written_bytes: u64,
+    /// Exact media nanoseconds written since the last flush (avoids µs truncation drift on
+    /// short compressed units like TrueHD or partial writes).
+    written_ns: i64,
+    /// The last position heard (at `heard_at`, monotonic ns: the clock Kotlin's
+    /// System.nanoTime reads).
     heard: Us,
     heard_at: i64,
     playing: bool,
@@ -84,7 +89,9 @@ impl JavaAudioOut {
             out,
             buf,
             cap,
-            written: Us::ZERO,
+            format: *f,
+            written_bytes: 0,
+            written_ns: 0,
             heard: Us::ZERO,
             heard_at: 0,
             playing: false,
@@ -138,7 +145,9 @@ impl AudioOutput for JavaAudioOut {
             std::thread::sleep(wait);
             return Ok(0);
         }
-        self.written += Us(dur.0 * took as i64 / data.len().max(1) as i64);
+        self.written_bytes += took as u64;
+        self.written_ns +=
+            (dur.0 as i128 * 1_000 * took as i128 / data.len().max(1) as i128) as i64;
         Ok(took)
     }
     fn play(&mut self) {
@@ -162,7 +171,8 @@ impl AudioOutput for JavaAudioOut {
     }
     fn flush(&mut self) {
         self.void("flush");
-        self.written = Us::ZERO;
+        self.written_bytes = 0;
+        self.written_ns = 0;
         self.heard = Us::ZERO;
         self.heard_at = 0;
         // Flushing pauses the track too: the next run starts with the next play.
@@ -201,7 +211,17 @@ impl AudioOutput for JavaAudioOut {
         } else {
             self.heard
         };
-        (self.written - heard).max(Us::ZERO)
+        (self.written() - heard).max(Us::ZERO)
+    }
+    fn written(&self) -> Us {
+        if self.format.is_pcm() && self.format.sample_rate > 0 {
+            let fb = self.format.frame_bytes();
+            if fb > 0 {
+                let frames = self.written_bytes / fb as u64;
+                return Us((frames as u128 * 1_000_000 / self.format.sample_rate as u128) as i64);
+            }
+        }
+        Us(self.written_ns / 1000)
     }
     fn set_volume(&mut self, v: f32) {
         let _ = self.with(|env, o| {

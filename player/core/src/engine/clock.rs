@@ -19,9 +19,8 @@ pub enum Mode {
 
 /// An audio report this far off starts snap confirmation (two agreeing reports snap).
 const SNAP: Us = Us::from_ms(40);
-/// An audio report this far off is an unmistakable jump: snap immediately without waiting.
-const HARD_SNAP: Us = Us::from_ms(150);
-/// Maximum clock nudge from a single unconfirmed outlier in `(SNAP, HARD_SNAP]`.
+/// Maximum clock nudge from a single unconfirmed outlier (`> SNAP`). However large, one report
+/// alone never moves the clock further: a bogus hardware timestamp would jump the picture.
 const OUTLIER_STEP: Us = Us::from_ms(4);
 /// While gliding, the clock moves at most this fraction faster or slower than real time.
 const GLIDE_RATE: i64 = 10; // 1/10: 10 %
@@ -46,7 +45,7 @@ struct State {
     /// gently, never faster than `GLIDE_RATE`, until the two agree, instead of jumping the
     /// picture by the new output's latency.
     glide: bool,
-    /// Sign (`-1` or `+1`) of one unconfirmed outlier in `(SNAP, HARD_SNAP]`: a second
+    /// Sign (`-1` or `+1`) of one unconfirmed outlier (`> SNAP`): a second
     /// consecutive report off by `> SNAP` in the same direction confirms a real jump and snaps,
     /// while a single noisy TV `AudioTimestamp` glitch is damped instead.
     pending_snap: Option<i8>,
@@ -84,6 +83,10 @@ impl Clock {
 
     pub fn running(&self) -> bool {
         self.lock().mode == Mode::Running
+    }
+
+    pub fn gliding(&self) -> bool {
+        self.lock().glide
     }
 
     /// The media time at monotonic `now_ns`.
@@ -137,10 +140,6 @@ impl Clock {
         s.pending_snap = None;
     }
 
-    pub fn gliding(&self) -> bool {
-        self.lock().glide
-    }
-
     /// Starts from where it stands. With `wait_audio`, holds until audio reports in.
     pub fn start(&self, now_ns: i64, wait_audio: bool) {
         let mut s = self.lock();
@@ -157,12 +156,19 @@ impl Clock {
         s.pending_snap = None;
     }
 
-    /// Gives up waiting for audio and runs on system time.
+    /// Gives up waiting for audio and runs on system time. The sound has been playing since
+    /// the clock started (the hardware just never said so), so the clock runs from then, not
+    /// from now: starting from now would leave the picture behind the sound by the whole wait,
+    /// for good. A report that does come late is glided to rather than jumped to.
     pub fn force_run(&self, now_ns: i64) {
         let mut s = self.lock();
         if s.mode == Mode::AwaitingAudio {
+            let elapsed = Us((now_ns - s.started_ns).max(0) / 1000);
             s.mode = Mode::Running;
+            s.media += elapsed;
             s.at_ns = now_ns;
+            s.glide = true;
+            s.pending_snap = None;
         }
     }
 
@@ -170,6 +176,17 @@ impl Clock {
     /// running one on the audio's time. Ignored while stopped, or from before the clock started
     /// (the report is stale). Returns the correction applied, for stats.
     pub fn sync_audio(&self, media: Us, at_ns: i64) -> Option<Us> {
+        self.sync(media, at_ns, false)
+    }
+
+    /// Like `sync_audio`, for the first report after the audio lane moved its anchor over a
+    /// gap (or overlap) in the file: that jump is known to be real, so it is taken at once
+    /// instead of waiting for a second report to confirm it.
+    pub fn sync_audio_gap(&self, media: Us, at_ns: i64) -> Option<Us> {
+        self.sync(media, at_ns, true)
+    }
+
+    fn sync(&self, media: Us, at_ns: i64, gap: bool) -> Option<Us> {
         let mut s = self.lock();
         if at_ns < s.started_ns || at_ns <= s.report_ns {
             return None;
@@ -187,7 +204,8 @@ impl Clock {
                 s.pending_snap = None;
                 Some(Us::ZERO)
             }
-            Mode::Running if s.glide => {
+            // A gap is a jump in the media itself, not the output's latency: never glided.
+            Mode::Running if s.glide && !gap => {
                 let ours = s.media + Us((at_ns - s.at_ns) / 1000);
                 let err = media - ours;
                 let most = Us(((at_ns - s.at_ns) / 1000 / GLIDE_RATE).max(0));
@@ -203,16 +221,18 @@ impl Clock {
             }
             Mode::Running => {
                 // Reports are noisy (a TV without hardware timestamps reports in 10-40 ms
-                // steps, and occasional spikes hit 50-120 ms), so small errors are taken in
-                // eighths. A single medium outlier (`SNAP..=HARD_SNAP`) is damped softly until
-                // a second consecutive report agrees on the direction; a huge jump (`> HARD_SNAP`)
-                // snaps at once.
+                // steps, and occasional spikes hit 50-120 ms; a HAL fresh from a flush can
+                // report a position from hours before), so small errors are taken in eighths.
+                // An outlier (`> SNAP`), however large, is damped softly until a second
+                // consecutive report agrees on the direction. A gap the lane applied is real
+                // and snaps at once.
                 let ours = s.media + Us((at_ns - s.at_ns) / 1000);
                 let err = media - ours;
                 let abs = err.0.abs();
                 let dir = if err.0 >= 0 { 1i8 } else { -1i8 };
-                s.media = if abs > HARD_SNAP.0 {
+                s.media = if gap && abs > SNAP.0 {
                     s.pending_snap = None;
+                    s.glide = false;
                     media
                 } else if abs > SNAP.0 {
                     if s.pending_snap == Some(dir) {
@@ -291,9 +311,11 @@ mod tests {
         let fix = c.sync_audio(Us::from_ms(10_992), 2_000_000_000).unwrap();
         assert_eq!(fix, Us::from_ms(-8));
         assert_eq!(c.now(2_000_000_000), Us::from_ms(10_999));
-        // A jump is followed at once.
+        // A jump is followed once a second report agrees.
         c.sync_audio(Us::from_ms(10_600), 2_100_000_000);
-        assert_eq!(c.now(2_100_000_000), Us::from_ms(10_600));
+        assert_eq!(c.now(2_100_000_000), Us::from_ms(11_095));
+        c.sync_audio(Us::from_ms(10_620), 2_120_000_000);
+        assert_eq!(c.now(2_120_000_000), Us::from_ms(10_620));
         c.stop(3_000_000_000);
         assert_eq!(c.now(9_000_000_000), Us::from_ms(11_500));
         assert_eq!(c.due_ns(Us::ZERO), None);
@@ -390,8 +412,65 @@ mod tests {
         c.sync_audio(Us::from_ms(20_180), 2120 * ms);
         assert_eq!(c.now(2120 * ms), Us::from_ms(20_180));
 
-        // A 200 ms jump (> HARD_SNAP) snaps immediately on the first report.
-        c.sync_audio(Us::from_ms(20_400), 2140 * ms);
-        assert_eq!(c.now(2140 * ms), Us::from_ms(20_400));
+        // Even a huge jump waits for a second report: one bogus HAL position (a stale frame
+        // count from before a flush, hours off) must not move the picture.
+        c.sync_audio(Us::from_ms(20_200 + 3_600_000), 2140 * ms);
+        assert_eq!(c.now(2140 * ms), Us::from_ms(20_200) + OUTLIER_STEP);
+        c.sync_audio(Us::from_ms(20_224), 2160 * ms);
+        assert!((c.now(2160 * ms) - Us::from_ms(20_224)).0.abs() <= 3_000);
+        // Two agreeing reports of a 200 ms jump snap on the second.
+        let at_2200 = c.now(2200 * ms);
+        c.sync_audio(at_2200 + Us::from_ms(200), 2200 * ms);
+        assert_eq!(c.now(2200 * ms), at_2200 + OUTLIER_STEP);
+        c.sync_audio(at_2200 + Us::from_ms(220), 2220 * ms);
+        assert_eq!(c.now(2220 * ms), at_2200 + Us::from_ms(220));
+    }
+
+    #[test]
+    fn a_gap_the_lane_applied_snaps_at_once() {
+        let ms = 1_000_000i64;
+        let c = Clock::default();
+        c.set(Us::from_secs(30), 0);
+        c.start(0, false);
+        // The file skips 300 ms of sound: the lane moved its anchor, and the clock follows on
+        // the first report.
+        c.sync_audio_gap(Us::from_ms(31_300), 1000 * ms);
+        assert_eq!(c.now(1000 * ms), Us::from_ms(31_300));
+        // Small gap-free noise is still smoothed.
+        c.sync_audio_gap(Us::from_ms(31_328), 1020 * ms);
+        assert_eq!(c.now(1020 * ms), Us::from_ms(31_321));
+        // Even while gliding (a sound switch), a gap is a jump in the media: taken at once.
+        c.glide();
+        c.sync_audio_gap(Us::from_ms(31_000), 1040 * ms);
+        assert_eq!(c.now(1040 * ms), Us::from_ms(31_000));
+        assert!(!c.gliding());
+    }
+
+    #[test]
+    fn giving_up_on_audio_keeps_the_time_it_waited() {
+        let ms = 1_000_000i64;
+        let c = Clock::default();
+        c.set(Us::from_secs(100), 0);
+        c.start(1000 * ms, true);
+        // Held while waiting, though the sound is already playing.
+        assert_eq!(c.now(1500 * ms), Us::from_secs(100));
+        // 800 ms on, no word from the hardware: the clock runs from when it started, so the
+        // picture lands where the sound is instead of 800 ms behind it for good.
+        c.force_run(1800 * ms);
+        assert!(c.running());
+        assert_eq!(c.now(1800 * ms), Us::from_ms(100_800));
+        assert_eq!(c.now(2000 * ms), Us::from_ms(101_000));
+        assert_eq!(c.due_ns(Us::from_ms(101_000)), Some(2000 * ms));
+        // A late hardware report (the output's latency puts it 100 ms behind) is glided to,
+        // never jumped to: at most 10 % of the time since `force_run` (not the 800 ms wait
+        // before it). 100 ms after force_run, the glide step is at most 10 ms.
+        assert!(c.gliding());
+        c.sync_audio(Us::from_ms(100_900 - 100), 1900 * ms);
+        assert_eq!(c.now(1900 * ms), Us::from_ms(100_890));
+        assert!(c.gliding());
+        // Forcing a clock that is already running changes nothing.
+        let before = c.now(2200 * ms);
+        c.force_run(2200 * ms);
+        assert_eq!(c.now(2200 * ms), before);
     }
 }

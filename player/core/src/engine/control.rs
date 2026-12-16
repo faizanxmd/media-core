@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 /// Without word from the audio hardware this long after starting, run on system time.
 const AUDIO_START_GRACE: Duration = Duration::from_millis(800);
 /// Below this much loaded ahead while playing, stop and rebuffer.
-const UNDERRUN: Us = Us::from_ms(150);
+const UNDERRUN: Us = Us::from_ms(500);
 /// With the network failing and nothing left to play, give up after this long.
 const GIVE_UP: Duration = Duration::from_secs(20);
 /// With the file gone, a seek that can't be served from what is loaded fails after this.
@@ -46,6 +46,19 @@ fn rebuffer_need(streak: u32, resume_after: Us, buffer_ahead: Us) -> Us {
         _ => Us::from_secs(12),
     };
     more.min(Us(buffer_ahead.0 / 2)).max(resume_after)
+}
+
+/// How much is loaded ahead of `pos`: the lesser of video and active audio, so either lane
+/// running low triggers rebuffering before hardware runs dry.
+fn ahead_us(pos: Us, video: Option<Option<Us>>, audio_active: bool, audio_last: Option<Us>) -> Us {
+    let v = video.map(|l| l.map_or(Us::ZERO, |t| t - pos));
+    let a = audio_active.then(|| audio_last.map_or(Us::ZERO, |t| t - pos));
+    match (v, a) {
+        (Some(v), Some(a)) => v.min(a),
+        (Some(v), None) => v,
+        (None, Some(a)) => a,
+        (None, None) => audio_last.map_or(Us::ZERO, |t| t - pos),
+    }
 }
 
 struct Ctl {
@@ -73,6 +86,9 @@ struct Ctl {
     /// No sound here (a track that ends before the picture, or starts after it): the clock
     /// runs without waiting for the speakers.
     audio_absent: bool,
+    /// A seamless audio switch cleared the audio queue while the picture plays on: don't let
+    /// the momentarily empty audio queue trigger rebuffering until the new track arrives.
+    audio_switching: bool,
     loader_ended: bool,
     video_ended: bool,
     audio_ended: bool,
@@ -471,6 +487,7 @@ fn open_with(core: &Arc<Core>, source: Source, demux: Box<dyn Demuxer>) -> Resul
         video_ready: None,
         audio_ready: false,
         audio_absent: false,
+        audio_switching: false,
         loader_ended: false,
         video_ended: false,
         audio_ended: false,
@@ -923,6 +940,7 @@ impl Ctl {
         self.video_ready = None;
         self.audio_ready = !self.has_audio();
         self.audio_absent = false;
+        self.audio_switching = false;
         self.video_ended = false;
         self.audio_ended = false;
         self.started_at = None;
@@ -975,6 +993,7 @@ impl Ctl {
         self.video_ready = None;
         self.audio_ready = !self.has_audio();
         self.audio_absent = false;
+        self.audio_switching = false;
         self.loader_ended = false;
         self.video_ended = false;
         self.audio_ended = false;
@@ -1006,18 +1025,34 @@ impl Ctl {
     }
 
     fn ahead(&self) -> Us {
-        let last = if self.has_video() {
-            self.core.video.last()
-        } else {
-            self.core.audio.last()
-        };
-        last.map_or(Us::ZERO, |l| l - self.position())
+        let audio_active = self.has_audio()
+            && !self.audio_absent
+            && !self.audio_ended
+            && !self.loader_ended
+            && !self.audio_switching;
+        ahead_us(
+            self.position(),
+            self.has_video().then(|| self.core.video.last()),
+            audio_active,
+            self.core.audio.last(),
+        )
     }
 
     fn tick(&mut self) {
         // While scrubbing nothing runs dry or ends: the app is choosing where to be.
         if self.phase == Phase::Failed {
             return;
+        }
+        if self.audio_switching
+            && (self.loader_ended
+                || self.audio_ended
+                || self
+                    .core
+                    .audio
+                    .last()
+                    .is_some_and(|l| l - self.position() >= UNDERRUN))
+        {
+            self.audio_switching = false;
         }
         if self.scrubbing {
             if self.scrub_in_flight && self.scrub_at.elapsed() >= Duration::from_millis(250) {
@@ -1211,6 +1246,7 @@ impl Ctl {
             // was read; the lane joins it to the clock to the sample.
             self.core.audio.switch(id);
             self.audio_ended = false;
+            self.audio_switching = true;
             self.core.audio_switch.fetch_add(1, Ordering::AcqRel);
             self.loader.reread(at, self.roles);
             self.core.stats().seamless_audio_switches += 1;
@@ -1354,5 +1390,25 @@ mod tests {
             Us::from_secs(5)
         );
         assert_eq!(rebuffer_need(3, resume, Us::from_secs(2)), resume);
+    }
+
+    #[test]
+    fn ahead_tracks_the_shorter_of_video_and_active_audio() {
+        let pos = s(10.0);
+        // Active audio running lower than video is reported so rebuffering starts in time.
+        assert_eq!(
+            ahead_us(pos, Some(Some(s(15.0))), true, Some(s(10.3))),
+            Us::from_ms(300)
+        );
+        assert!(ahead_us(pos, Some(Some(s(15.0))), true, Some(s(10.3))) < UNDERRUN);
+        // Active audio empty yields 0 even when video is well buffered.
+        assert_eq!(ahead_us(pos, Some(Some(s(15.0))), true, None), Us::ZERO);
+        // Inactive audio (absent, ended, loader ended, or switching) falls back to video.
+        assert_eq!(
+            ahead_us(pos, Some(Some(s(15.0))), false, Some(s(10.1))),
+            Us::from_secs(5)
+        );
+        // Audio-only film still reports remaining audio after loader_ended.
+        assert_eq!(ahead_us(pos, None, false, Some(s(12.0))), Us::from_secs(2));
     }
 }

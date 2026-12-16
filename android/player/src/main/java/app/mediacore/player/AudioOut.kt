@@ -23,7 +23,7 @@ class AudioOut private constructor(
     private val ts = AudioTimestamp()
     /** Frames counted by the track before our last flush; positions are relative to it. */
     private var base = 0L
-    /** The head right after our last flush: a count below it was reset to 0 since. */
+    /** The head right after our last flush: a count far below it was reset to 0 since. */
     private var flushHead = 0L
     /** When we last flushed: a timestamp from before it describes the old stream. */
     private var flushedAt = 0L
@@ -31,6 +31,8 @@ class AudioOut private constructor(
     private var playingSince = 0L
     private var lastFrames = 0L
     private var lastAt = 0L
+    /** Estimated output latency (µs), subtracted when falling back to playbackHeadPosition. */
+    private val latencyUs: Long = if (pcm) estimateLatencyUs(track, rate) else 0L
     @Volatile private var at = 0L
 
     fun buffer(): ByteBuffer = buf
@@ -63,6 +65,8 @@ class AudioOut private constructor(
         base = if (after == 0L) 0L else maxOf(before, after)
         flushHead = after
         flushedAt = System.nanoTime()
+        playingSince = 0L
+        lastFrames = 0L
         lastAt = 0L
     }
 
@@ -71,41 +75,53 @@ class AudioOut private constructor(
      * that report (System.nanoTime) is then read with [playedAtNs].
      */
     fun playedUs(): Long {
-        val frames: Long
+        val oneSec = rate.toLong()
         // Some TVs keep returning the timestamp from before a flush until the new sound is
         // playing; taken as is, it would make the clock jump by everything played before.
         // One from before a pause is stale the same way: it would make the sound heard look
         // short by the whole pause. (The 32-bit head wraps after 24 h at 48 kHz: never within
         // one session.)
         if (track.getTimestamp(ts) && ts.nanoTime > flushedAt && ts.nanoTime > playingSince) {
-            // Some TVs reset the count late, when playing starts again after the flush: the
-            // count from before it is then no longer there to subtract.
-            if (base > 0L && ts.framePosition < flushHead) base = 0L
-            frames = ts.framePosition - base
+            // Some TVs reset the count late, when playing starts again after the flush: only
+            // treat it as a reset when the head was well past 1 s at flush and is now back
+            // under 1 s (a timestamp merely trailing flushHead by HAL latency is not a reset).
+            if (base > 0L && flushHead > oneSec && ts.framePosition < oneSec) base = 0L
+            val frames = ts.framePosition - base
+            if (frames < 0) return -1
             at = ts.nanoTime
             lastFrames = frames
             lastAt = at
-        } else if (lastAt > playingSince) {
-            // A report missed while playing: the last one still holds (the engine carries it
-            // forward). The head position instead runs ahead by the output's latency, and
-            // switching to it would jolt the clock.
-            frames = lastFrames
-            at = lastAt
-        } else if (lastAt > 0L || !pcm) {
-            // Just resumed, no fresh report yet: the engine carries the last one on from the
-            // moment playing resumed. (Compressed, the head counts bytes, not frames: only
-            // timestamps tell the time.)
-            return -1
-        } else {
-            // Before the first hardware timestamp: the head position, which runs slightly ahead.
-            val head = track.playbackHeadPosition.toLong() and 0xFFFFFFFFL
-            if (base > 0L && head < flushHead) base = 0L
-            frames = head - base
-            at = System.nanoTime()
-            if (frames <= 0) return -1
+            return frames * 1_000_000L / rate
         }
-        if (frames < 0) return -1
-        return frames * 1_000_000L / rate
+        if (lastAt > playingSince) {
+            // A report missed while playing: the last real timestamp still holds (the engine
+            // carries it forward). The head position runs ahead by the output's latency, and
+            // switching to it would jolt the clock.
+            at = lastAt
+            return lastFrames * 1_000_000L / rate
+        }
+        if (lastAt > 0L || !pcm) {
+            // Just resumed after a pause on a track that previously delivered hardware
+            // timestamps: wait for a fresh one rather than falling back to the head estimate.
+            // (Compressed, the head counts bytes, not frames: only timestamps tell the time.)
+            return -1
+        }
+        // PCM before any real hardware timestamp has arrived: wait for HEAD_FALLBACK_NS so
+        // working outputs start cleanly on their first real AudioTimestamp (never 50-200 ms
+        // ahead), then fall back to latency-compensated playbackHeadPosition for HALs that
+        // never report AudioTimestamp.
+        val now = System.nanoTime()
+        if (playingSince == 0L || now - playingSince < HEAD_FALLBACK_NS) {
+            return -1
+        }
+        val head = track.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+        if (base > 0L && flushHead > oneSec && head < oneSec) base = 0L
+        val frames = head - base
+        if (frames <= 0) return -1
+        val us = frames * 1_000_000L / rate - latencyUs
+        if (us <= 0) return -1
+        at = now
+        return us
     }
 
     fun playedAtNs(): Long = at
@@ -120,6 +136,36 @@ class AudioOut private constructor(
     }
 
     companion object {
+        /**
+         * Grace period after [play] to wait for a real hardware [AudioTimestamp] before falling
+         * back to latency-compensated [AudioTrack.getPlaybackHeadPosition]. Long enough for
+         * normal HALs to report first, short enough to beat the engine's 800 ms start grace.
+         */
+        private const val HEAD_FALLBACK_NS = 400_000_000L
+        private const val DEFAULT_PCM_LATENCY_US = 80_000L
+
+        private val getLatencyMethod = runCatching {
+            AudioTrack::class.java.getMethod("getLatency")
+        }.getOrNull()
+
+        /**
+         * Estimated PCM output latency (µs) behind [AudioTrack.getPlaybackHeadPosition], used only
+         * when [AudioTrack.getTimestamp] never reports. AudioTrack.getLatency() (hidden, read by
+         * reflection) includes the track's own buffer, already drained past the head, so that
+         * part is subtracted.
+         */
+        private fun estimateLatencyUs(track: AudioTrack, rate: Int): Long {
+            val rawMs = runCatching {
+                (getLatencyMethod?.invoke(track) as? Int)?.toLong()
+            }.getOrNull()
+            if (rawMs != null && rawMs in 1L..5_000L && rate > 0) {
+                val bufUs = track.bufferSizeInFrames.toLong() * 1_000_000L / rate
+                val halUs = rawMs * 1_000L - bufUs
+                if (halUs in 1L..1_000_000L) return halUs
+            }
+            return DEFAULT_PCM_LATENCY_US
+        }
+
         private val attrs: AudioAttributes = AudioAttributes.Builder()
             .setUsage(AudioAttributes.USAGE_MEDIA)
             .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)

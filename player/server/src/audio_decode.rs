@@ -169,7 +169,7 @@ impl PcmDecoder {
         let src = t.audio.clone().unwrap_or_default();
         let params = pcm_params_max(&src, max_channels);
         let filter = format!(
-            "aresample=async=1:first_pts=0,aformat=sample_fmts=s16:sample_rates={}:channel_layouts={}",
+            "aresample=async=1:min_hard_comp=0.01:first_pts=0,aformat=sample_fmts=s16:sample_rates={}:channel_layouts={}",
             params.sample_rate,
             layout(params.channels)
         );
