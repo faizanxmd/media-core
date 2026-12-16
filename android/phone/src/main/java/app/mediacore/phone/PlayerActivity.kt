@@ -132,16 +132,21 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
     private fun committedPlaying(): Boolean = if (st.mode == Mode.Scrub) scrubResume else player.playWhenReady
 
     private fun refresh() {
-        st.pos = player.currentPosition
-        st.buffered = player.bufferedPosition
-        st.dur = player.duration.takeIf { it != C.TIME_UNSET && it > 0 } ?: 0
+        val rawPos = player.currentPosition
+        val dur = player.duration.takeIf { it != C.TIME_UNSET && it > 0 } ?: 0
+        if (dur != st.dur) st.dur = dur
         st.playing = player.isPlaying
         st.buffering = player.playbackState == Player.STATE_BUFFERING
         st.hasNext = player.hasNextMediaItem()
-        maybeWarmNext(st.pos, st.dur)
+        maybeWarmNext(rawPos, dur)
         val o = offer()
         if (o?.kind == "next" && st.offer?.kind != "next") nextLeftMs = 10_000
         st.offer = o
+        // Only push playhead updates into Compose when controls or an offer are visible (zero idle recompositions)
+        if (st.mode != Mode.Hidden || st.pos == 0L || st.offer != null || st.skipped != 0) {
+            st.pos = rawPos
+            st.buffered = player.bufferedPosition
+        }
         val now = System.currentTimeMillis()
         if (o?.kind == "next" && player.isPlaying && st.sheet == null) {
             nextLeftMs -= (now - lastTick).coerceIn(0, 1000)

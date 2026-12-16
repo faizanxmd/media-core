@@ -480,7 +480,8 @@ private fun PictureDetails(title: Item, it: Item, spec: ArtSpec, onClose: () -> 
             info?.mbps?.takeIf { m -> m > 0 }?.let { m -> Figure("Bitrate", "%.1f".format(m), "Mb/s") }
             val w = raw?.optInt("w") ?: 0
             val h = raw?.optInt("h") ?: 0
-            if (w > 0 && h > 0) Figure("Aspect ratio", "%.2f".format(w.toFloat() / h), ": 1")
+            val ar = raw?.optDouble("ar", 0.0)?.takeIf { r -> r > 0.0 } ?: (if (w > 0 && h > 0) w.toDouble() / h else null)
+            ar?.let { r -> Figure("Aspect ratio", "%.2f".format(r), ": 1") }
         }
         Row(Modifier.offset(LEFT.px, 470.px), horizontalArrangement = Arrangement.spacedBy(80.px)) {
             Column(Modifier.width(400.px)) {
@@ -563,11 +564,30 @@ private fun dynamicRange(hdr: String?): String = when {
 /** One sound track as the sheet shows it. */
 class SoundTrack(val name: String, val lang: String?, val lossless: Boolean, val extra: String?, val channels: Int)
 
+private val LANG_NAMES = mapOf(
+    "en" to "English", "hi" to "Hindi", "fr" to "French", "es" to "Spanish",
+    "ja" to "Japanese", "de" to "German", "it" to "Italian", "ko" to "Korean",
+    "zh" to "Chinese", "ar" to "Arabic", "ru" to "Russian", "pt" to "Portuguese",
+)
+
+private fun langName(code: String): String = LANG_NAMES[code.lowercase()] ?: code
+
+private val PAREN_LANG = Regex("""\s*\(([^()]+)\)$""")
+
 /** "DD+ Atmos 5.1 · Hindi" as the server writes a track, read the way a person says it. */
 fun soundTrack(s: String): SoundTrack {
     val parts = s.split(" · ")
-    val fmt = parts[0]
-    val lang = parts.getOrNull(1)?.ifEmpty { null }
+    val fmt: String
+    val rawLang: String?
+    if (parts.size > 1) {
+        fmt = parts[0].trim()
+        rawLang = parts[1].trim().ifEmpty { null }
+    } else {
+        val m = PAREN_LANG.find(s)
+        fmt = if (m != null) s.removeRange(m.range).trim() else s.trim()
+        rawLang = m?.groupValues?.get(1)?.trim()?.ifEmpty { null }
+    }
+    val lang = rawLang?.let(::langName)
     val atmos = fmt.contains("Atmos")
     val layout = Regex("(\\d\\.\\d|stereo|mono)$").find(fmt)?.value
     val codec = fmt.removeSuffix(layout ?: "").replace("Atmos", "").trim()
@@ -576,7 +596,7 @@ fun soundTrack(s: String): SoundTrack {
         codec == "DD" -> "Dolby Digital"
         else -> codec
     }
-    val lossless = listOf("TrueHD", "DTS-HD MA", "FLAC", "PCM", "LPCM", "ALAC").any { codec.startsWith(it) }
+    val lossless = listOf("TrueHD", "DTS-HD MA", "DTS:X", "FLAC", "PCM", "LPCM", "ALAC").any { codec.startsWith(it) }
     val ch = when (layout) { "7.1" -> 8; "5.1" -> 6; "stereo" -> 2; "mono" -> 1; null -> 0; else -> layout.substringBefore('.').toIntOrNull()?.plus(1) ?: 0 }
     return SoundTrack(listOfNotNull(name.ifEmpty { null }, layout).joinToString(" "), lang, lossless, if (atmos) "Atmos" else null, ch)
 }
@@ -588,9 +608,10 @@ private fun soundTracks(tracks: List<String>) = tracks.map(::soundTrack)
 private fun subtitleCounts(labels: List<String>): List<Pair<String, Int>> {
     val out = LinkedHashMap<String, Int>()
     labels.filter { it.isNotBlank() }.forEach { l ->
-        val lang = l.substringBefore(" (").substringBefore(" | ").trim()
+        val raw = l.substringBefore(" (").substringBefore(" | ").trim()
         // a track with no language says nothing worth a line
-        if (lang.equals("Unknown", true) || lang.equals("und", true) || lang.equals("Unknown language", true)) return@forEach
+        if (raw.equals("Unknown", true) || raw.equals("und", true) || raw.equals("Unknown language", true)) return@forEach
+        val lang = langName(raw)
         out[lang] = (out[lang] ?: 0) + 1
     }
     return out.toList()

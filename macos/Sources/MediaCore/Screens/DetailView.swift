@@ -303,8 +303,10 @@ struct SpecsSheet: View {
             }
             Grid(alignment: .leading, horizontalSpacing: 18, verticalSpacing: 10) {
                 row("Resolution", i?.res)
+                row("Aspect ratio", aspectRatio)
                 row("Dynamic range", i?.hdr?.isEmpty == false ? i?.hdr : "SDR")
                 row("Video codec", i?.vcodec)
+                row("Bit depth", bitDepth)
                 row("Frame rate", i?.fps.map { String(format: "%.3g fps", $0) })
                 row("Bitrate", i?.mbps.map { String(format: "%.1f Mbit/s", $0) })
                 row("Audio", i?.audio)
@@ -321,6 +323,24 @@ struct SpecsSheet: View {
         .padding(24)
         .frame(width: 520)
         .font(.callout.monospacedDigit())
+    }
+
+    private var aspectRatio: String? {
+        guard let i = item.info else { return nil }
+        let ratio: Double?
+        if let ar = i.ar, ar > 0 {
+            ratio = ar
+        } else if let w = i.w, let h = i.h, w > 0, h > 0 {
+            ratio = Double(w) / Double(h)
+        } else {
+            ratio = nil
+        }
+        return ratio.map { String(format: "%.2f : 1", $0) }
+    }
+
+    private var bitDepth: String? {
+        guard let b = item.info?.vbits, b > 0 else { return nil }
+        return "\(b)-bit"
     }
 
     @ViewBuilder

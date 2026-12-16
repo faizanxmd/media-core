@@ -532,6 +532,8 @@ private fun DetailsPage(it: Item, backdrop: String?, onClose: () -> Unit) {
                     val raw = it.raw.optJSONObject("info")
                     val w = raw?.optInt("w") ?: 0
                     val h = raw?.optInt("h") ?: 0
+                    val ar = raw?.optDouble("ar", 0.0)?.takeIf { r -> r > 0.0 } ?: (if (w > 0 && h > 0) w.toDouble() / h else null)
+                    val vbits = raw?.optInt("vbits", 0) ?: 0
                     Row(Modifier.fillMaxWidth().padding(top = 24.dp)) {
                         i?.res?.ifEmpty { null }?.let { r -> KeyFigure(r, qualityName(r)) }
                         i?.mbps?.takeIf { m -> m > 0 }?.let { m -> KeyFigure("%.1f".format(m), "Mb/s") }
@@ -541,8 +543,9 @@ private fun DetailsPage(it: Item, backdrop: String?, onClose: () -> Unit) {
                         "Picture",
                         listOfNotNull(
                             ("Resolution" to "$w × $h").takeIf { w > 0 && h > 0 },
-                            i?.vcodec?.ifEmpty { null }?.let { v -> "Video" to codecName(v) },
-                            i?.hdr?.ifEmpty { null }?.let { d -> "HDR" to d },
+                            ar?.let { r -> "Aspect ratio" to "%.2f : 1".format(r) },
+                            i?.vcodec?.ifEmpty { null }?.let { v -> "Video" to codecName(v, vbits) },
+                            ("Dynamic range" to (i?.hdr?.ifEmpty { null } ?: "SDR")).takeIf { w > 0 || !i?.vcodec.isNullOrEmpty() || !i?.hdr.isNullOrEmpty() },
                         ),
                     )
                     // English first, the way you'd want to read it
@@ -552,7 +555,11 @@ private fun DetailsPage(it: Item, backdrop: String?, onClose: () -> Unit) {
                     // however many a file carries, only English matters here
                     val sidecars = it.raw.optJSONArray("subs").objects().map { s -> s.optString("label") }
                     val subs = (i?.subs.orEmpty() + sidecars).filter { s -> s.isNotEmpty() }
-                    val subtitles = if (subs.isEmpty()) emptyList() else listOf("Subtitles" to if (subs.any { s -> s.contains("english", ignoreCase = true) }) "English" else "No English")
+                    val hasEnglish = subs.any { s ->
+                        val base = s.substringBefore(" (").substringBefore(" | ").trim()
+                        base.equals("en", ignoreCase = true) || base.equals("eng", ignoreCase = true) || s.contains("english", ignoreCase = true)
+                    }
+                    val subtitles = if (subs.isEmpty()) emptyList() else listOf("Subtitles" to if (hasEnglish) "English" else "No English")
                     SpecGroup("Languages", tracks + subtitles)
                     SpecGroup(
                         "File",
@@ -592,11 +599,30 @@ private fun SpecGroup(heading: String, rows: List<Pair<String, String>>) {
 
 private fun gb(bytes: Long): String = if (bytes >= 1e9) "%.1f GB".format(bytes / 1e9) else "%d MB".format((bytes / 1e6).toInt())
 
+private val LANG_NAMES = mapOf(
+    "en" to "English", "hi" to "Hindi", "fr" to "French", "es" to "Spanish",
+    "ja" to "Japanese", "de" to "German", "it" to "Italian", "ko" to "Korean",
+    "zh" to "Chinese", "ar" to "Arabic", "ru" to "Russian", "pt" to "Portuguese",
+)
+
+private val PAREN_LANG = Regex("""\s*\(([^()]+)\)$""")
+
 /** "AAC 5.1 · English" as the server sends it, read the way a person says it: "English, AAC 5.1". */
 private fun audioLine(track: String): String {
     val parts = track.split(" · ")
-    val format = parts[0].replace("DD+", "Dolby Digital+").replace("DD ", "Dolby Digital ").replace("stereo", "Stereo").replace("mono", "Mono")
-    return if (parts.size > 1) "${parts[1]}, $format" else format
+    val rawFmt: String
+    val rawLang: String?
+    if (parts.size > 1) {
+        rawFmt = parts[0].trim()
+        rawLang = parts[1].trim().ifEmpty { null }
+    } else {
+        val m = PAREN_LANG.find(track)
+        rawFmt = if (m != null) track.removeRange(m.range).trim() else track.trim()
+        rawLang = m?.groupValues?.get(1)?.trim()?.ifEmpty { null }
+    }
+    val format = rawFmt.replace("DD+", "Dolby Digital+").replace("DD ", "Dolby Digital ").replace("stereo", "Stereo").replace("mono", "Mono")
+    val lang = rawLang?.let { LANG_NAMES[it.lowercase()] ?: it }
+    return if (lang != null) "$lang, $format" else format
 }
 
 /** "Full HD", "4K Ultra HD": the words for a resolution. */
@@ -608,10 +634,17 @@ private fun qualityName(res: String) = when (res) {
 }
 
 /** "HEVC, 10-bit": the codec without the jargon around it. */
-private fun codecName(v: String) = when {
-    v.contains("Main 10") -> v.substringBefore(" Main") + ", 10-bit"
-    v.contains(" Main") || v.contains(" High") -> v.substringBefore(" ")
-    else -> v
+private fun codecName(v: String, vbits: Int = 0): String {
+    val base = when {
+        v.contains(" Main") -> v.substringBefore(" Main")
+        v.contains(" High") -> v.substringBefore(" High")
+        else -> v
+    }
+    return when {
+        vbits > 8 -> "$base, $vbits-bit"
+        v.contains("Main 10") -> "$base, 10-bit"
+        else -> base
+    }
 }
 
 /** "59m 45s". */

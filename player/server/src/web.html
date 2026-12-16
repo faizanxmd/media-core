@@ -1028,10 +1028,10 @@ function openItem(id) {
 }
 const LANG = { en: 'English', eng: 'English', und: 'Unknown' };
 const MIME = { 'application/x-subrip': 'SRT', 'text/vtt': 'WebVTT', 'text/x-ssa': 'ASS', 'text/x-ass': 'ASS' };
-// Width over height, snapped to the ratios films are actually framed in.
-function aspect(w, h) {
-  if (!w || !h) return '';
-  const r = w / h;
+// Active picture ratio (or coded width over height), snapped to the ratios films are actually framed in.
+function aspect(w, h, ar) {
+  const r = ar > 0 ? ar : (w && h ? w / h : 0);
+  if (!r) return '';
   const near = x => Math.abs(r - x) < 0.025;
   return near(2.35) ? '2.35:1' : r > 2.36 && r < 2.43 ? '2.39:1' : near(1.85) ? '1.85:1'
     : near(16 / 9) ? '16:9' : near(4 / 3) ? '4:3' : r.toFixed(2) + ':1';
@@ -1061,7 +1061,7 @@ function specHtml(it) {
   const row = (k, v) => v ? `<dt>${k}</dt><dd>${v}</dd>` : '';
   const dot = '<span class="sep q"> · </span>';
   const video = i ? [i.vcodec, i.hdr, i.mbps ? `${i.mbps} Mb/s` : ''].filter(Boolean).map(esc).join(dot) : '';
-  const picture = i ? [i.w && i.h ? `${i.w}×${i.h}` : i.res, aspect(i.w, i.h), fpsOf(i.fps)].filter(Boolean).map(esc).join(dot) : '';
+  const picture = i ? [i.w && i.h ? `${i.w}×${i.h}` : i.res, aspect(i.w, i.h, i.ar), fpsOf(i.fps)].filter(Boolean).map(esc).join(dot) : '';
   const audio = (i?.tracks?.length ? i.tracks : i?.audio ? [i.audio] : []).map((t, n) => `<div>${trackLine(t, i.track_titles?.[n])}</div>`).join('');
   // Inside the file: languages, and the format when there's only one kind to name.
   const inner = (i?.subs || []).map(l => LANG[l] || l);

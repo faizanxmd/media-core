@@ -20,10 +20,14 @@ struct Span: Codable, Hashable {
 
 struct MediaInfo: Codable, Hashable {
     var res: String?
+    var w: Int?
+    var h: Int?
+    var ar: Double?
     var hdr: String?
     var mbps: Double?
     var audio: String?
     var vcodec: String?
+    var vbits: Int?
     var tracks: [String]?
     var subs: [String]?
     var dur: Double?
