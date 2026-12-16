@@ -13,7 +13,12 @@ use crate::json::{self, Value};
 use crate::names::{clean, ep_parts, lang_name, season_dir, sort_key, split_title_year};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::UNIX_EPOCH;
+
+/// Serialises reads/writes of `<state>/mediainfo.json` between catalog scans and the
+/// background active-aspect / upgrade worker.
+static MEDIAINFO_LOCK: Mutex<()> = Mutex::new(());
 
 pub const VIDEO_EXT: &[&str] = &["mkv", "mp4", "m4v", "avi", "mov", "ts", "m2ts", "webm"];
 
@@ -315,11 +320,15 @@ impl Saved {
         let media = as_map(read_json(&st.join("mediainfo.json")))
             .into_iter()
             .filter_map(|(k, e)| {
-                if (e.n("v") as i64) != crate::mediainfo::MI_VERSION {
+                let v = e.n("v") as i64;
+                if v != crate::mediainfo::MI_VERSION && v != crate::mediainfo::MI_LEGACY {
                     return None;
                 }
                 let info = e.get("info").filter(|i| matches!(i, Value::Obj(_)))?;
-                let info = as_struct(info, MINFO);
+                let mut info = as_struct(info, MINFO);
+                if (e.n("arv") as i64) != crate::mediainfo::AR_VERSION {
+                    info.remove("ar");
+                }
                 Some((k, (e.n("size") as i64, e.n("mtime") as i64, info)))
             })
             .collect();
@@ -543,7 +552,7 @@ impl Catalog {
 
         // Details, subtitles beside each video, and what TMDB said.
         let mut dirs: HashMap<PathBuf, Vec<(String, bool)>> = HashMap::new();
-        let mut new_media: Vec<(String, i64, i64, Value)> = Vec::new();
+        let mut new_media: Vec<(String, i64, i64, Value, Option<i64>)> = Vec::new();
         for it in c.items.iter_mut() {
             let Some(file) = it.file.clone() else {
                 continue;
@@ -551,7 +560,7 @@ impl Catalog {
             it.info = saved.info(root, &it.rel, it.size, it.added).or_else(|| {
                 let info = crate::mediainfo::probe_file(&file, it.size)?;
                 if let Some(key) = file.to_str() {
-                    new_media.push((key.to_string(), it.size, it.added, info.clone()));
+                    new_media.push((key.to_string(), it.size, it.added, info.clone(), None));
                 }
                 Some(info)
             });
@@ -562,10 +571,13 @@ impl Catalog {
                 it.intro = chapter_intro(chs.arr());
                 it.credits = chapter_credits(chs.arr());
             }
-            // Chapters that name them win; what listening found fills the gaps.
-            if let Some(m) = saved.markers(root, &it.rel, it.size, it.added) {
-                it.intro = it.intro.or(m.intro);
-                it.credits = it.credits.or(m.credits);
+            // Chapters that name them win; what listening found fills the gaps (episodes only:
+            // ignore any stale v1 movie entries in markers.json).
+            if it.kind == Kind::Episode {
+                if let Some(m) = saved.markers(root, &it.rel, it.size, it.added) {
+                    it.intro = it.intro.or(m.intro);
+                    it.credits = it.credits.or(m.credits);
+                }
             }
         }
         if !new_media.is_empty() {
@@ -806,16 +818,30 @@ fn chapter_credits(chs: &[Value]) -> Option<(f64, f64)> {
     })
 }
 
-/// Atomically merges newly probed `MInfo` entries into `<state>/mediainfo.json`.
-fn save_mediainfo_entries(state: &Path, entries: &[(String, i64, i64, Value)]) {
+/// Reads `<state>/mediainfo.json` as a raw key → entry map.
+pub(crate) fn read_mediainfo_map(state: &Path) -> HashMap<String, Value> {
+    let _g = MEDIAINFO_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    as_map(read_json(&state.join("mediainfo.json")))
+}
+
+/// Atomically merges `MInfo` entries into `<state>/mediainfo.json`.
+/// When `arv` is `Some`, records the active-aspect detection version alongside the entry.
+pub(crate) fn save_mediainfo_entries(
+    state: &Path,
+    entries: &[(String, i64, i64, Value, Option<i64>)],
+) {
+    let _g = MEDIAINFO_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let path = state.join("mediainfo.json");
     let mut map = as_map(read_json(&path));
-    for (k, size, mtime, info) in entries {
+    for (k, size, mtime, info, arv) in entries {
         let mut e = Value::obj();
         e.push("size", *size);
         e.push("mtime", *mtime);
         e.push("info", info.clone());
         e.push("v", crate::mediainfo::MI_VERSION);
+        if let Some(v) = arv {
+            e.push("arv", *v);
+        }
         map.insert(k.clone(), e);
     }
     let mut pairs: Vec<(String, Value)> = map.into_iter().collect();

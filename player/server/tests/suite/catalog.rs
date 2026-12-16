@@ -192,8 +192,9 @@ fn reads_what_the_go_engine_saved() {
         .unwrap()
         .as_secs();
     let v = core_engine::mediainfo::MI_VERSION;
+    let arv = core_engine::mediainfo::AR_VERSION;
     let info = format!(
-        r#"{{"{}":{{"size":300,"mtime":{mtime},"v":{v},"info":{{"res":"4K","vbits":10,"ar":2.39,"dur":5400,"chapters":[{{"start":0,"end":90,"title":"Intro"}},{{"start":90,"end":5000}},{{"start":5000,"end":5400,"title":"End Credits"}}]}}}}}}"#,
+        r#"{{"{}":{{"size":300,"mtime":{mtime},"v":{v},"arv":{arv},"info":{{"res":"4K","vbits":10,"ar":2.39,"dur":5400,"chapters":[{{"start":0,"end":90,"title":"Intro"}},{{"start":90,"end":5000}},{{"start":5000,"end":5400,"title":"End Credits"}}]}}}}}}"#,
         film.display()
     );
     touch(&state, "mediainfo.json", info.as_bytes());
@@ -238,11 +239,26 @@ fn reads_what_the_go_engine_saved() {
     assert_eq!(e1.title, "The Start", "TMDB's episode name");
     assert_eq!(e1.meta.as_ref().unwrap().s("still"), "/e1.jpg");
 
-    // An older mediainfo version is ignored so entries re-probe cleanly on upgrade.
+    // Legacy v7 entries remain readable/usable while awaiting background upgrade, and an `ar`
+    // without the current `arv` is withheld until re-checked.
+    let legacy = format!(
+        r#"{{"{}":{{"size":300,"mtime":{mtime},"v":{},"info":{{"res":"4K","ar":2.39,"dur":5400}}}}}}"#,
+        film.display(),
+        core_engine::mediainfo::MI_LEGACY
+    );
+    touch(&state, "mediainfo.json", legacy.as_bytes());
+    let c = Catalog::scan(&lib.root, Some(&state));
+    let f = c
+        .get(&path_id("Movies/A Film (2024)/A Film (2024).mkv"))
+        .unwrap();
+    assert_eq!(f.info.as_ref().unwrap().s("res"), "4K");
+    assert!(f.info.as_ref().unwrap().get("ar").is_none());
+
+    // Entries older than MI_LEGACY are ignored so they re-probe cleanly on upgrade.
     let stale_v = format!(
         r#"{{"{}":{{"size":300,"mtime":{mtime},"v":{},"info":{{"res":"4K","dur":5400}}}}}}"#,
         film.display(),
-        v - 1
+        core_engine::mediainfo::MI_LEGACY - 1
     );
     touch(&state, "mediainfo.json", stale_v.as_bytes());
     let c = Catalog::scan(&lib.root, Some(&state));

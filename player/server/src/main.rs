@@ -148,10 +148,20 @@ fn main() {
             .name("core-engine-thumbs".into())
             .spawn(move || {
                 std::thread::sleep(std::time::Duration::from_secs(15));
-                let busy = || !bg.playing().is_empty();
+                let busy = || !bg.playing().is_empty() || bg.app().http_streams() > 0;
                 loop {
                     if busy() {
                         std::thread::sleep(std::time::Duration::from_secs(20));
+                        continue;
+                    }
+                    let ar_pass = bg.app().detect_aspects(&busy);
+                    if ar_pass.done > 0 {
+                        eprintln!(
+                            "core-engine: updated mediainfo/aspect for {} item(s)",
+                            ar_pass.done
+                        );
+                    }
+                    if busy() {
                         continue;
                     }
                     let n = bg.app().generate_thumbs_unless(&busy);
@@ -175,7 +185,7 @@ fn main() {
                     if busy() {
                         continue;
                     }
-                    if !pass.more {
+                    if !pass.more && !ar_pass.more {
                         bg.app().markers.wait(std::time::Duration::from_secs(600));
                     }
                 }

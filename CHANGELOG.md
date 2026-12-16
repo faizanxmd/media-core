@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- Engine: library scans never hold up playback or startup. Aspect-ratio checks run in the background for movies only and pause while anything plays (HTTP streams too), download progress is saved every 30 s instead of every second, scrub strips resume where they stopped, a TMDB outage is no longer remembered as "no match", and pasted links can't slip options into the link checker.
 - Core Player over core://: faster 4K streaming on Wi-Fi (the flow window no longer gets stuck small), switching the sound twice in a row never drops pictures, more memory goes to the forward buffer on 1.5-2 GB TVs, and Matroska seeks land straight on the keyframe inside a cluster.
 - Core Player: picture and sound stay in step after seeks and starts and over long films: no snap-back just after starting, no lasting offset on outputs that never report their timing, no slow drift on TrueHD or DTS, and far fewer calls to the audio hardware while playing.
 - Core Player on Android TV: frames go out on the display's vsync grid, the TV switches to the film's frame rate (24p, 25p) when its match-frame-rate setting allows, HDR10 mastering data carried only inside the video stream reaches the decoder, and 4K never falls back to a software decoder that can't keep up.

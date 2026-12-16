@@ -96,6 +96,7 @@ pub struct Response {
     pub status: u16,
     pub headers: Vec<(String, String)>,
     pub body: Body,
+    pub(crate) _guard: Option<crate::app::StreamGuard>,
 }
 
 impl Response {
@@ -104,7 +105,13 @@ impl Response {
             status,
             headers: vec![("Content-Type".into(), content_type.into())],
             body: Body::Bytes(body),
+            _guard: None,
         }
+    }
+
+    pub fn with_guard(mut self, guard: crate::app::StreamGuard) -> Response {
+        self._guard = Some(guard);
+        self
     }
 
     pub fn header(mut self, k: &str, v: &str) -> Response {
@@ -273,11 +280,18 @@ pub fn write_response(
     resp: Response,
     keep: bool,
 ) -> std::io::Result<()> {
-    let mut h = format!("HTTP/1.1 {} {}\r\n", resp.status, reason(resp.status));
-    for (k, v) in &resp.headers {
+    let body_len = resp.len();
+    let Response {
+        status,
+        headers,
+        body,
+        _guard,
+    } = resp;
+    let mut h = format!("HTTP/1.1 {} {}\r\n", status, reason(status));
+    for (k, v) in &headers {
         h.push_str(&format!("{k}: {v}\r\n"));
     }
-    h.push_str(&format!("Content-Length: {}\r\n", resp.len()));
+    h.push_str(&format!("Content-Length: {body_len}\r\n"));
     if !keep {
         h.push_str("Connection: close\r\n");
     }
@@ -286,7 +300,7 @@ pub fn write_response(
         w.write_all(h.as_bytes())?;
         return w.flush();
     }
-    match resp.body {
+    match body {
         Body::Bytes(b) => {
             write_pair(w, h.as_bytes(), &b)?;
         }
@@ -453,6 +467,7 @@ pub fn serve_file(req: &Request, path: &std::path::Path, content_type: &str) -> 
             start: 0,
             len: size,
         },
+        _guard: None,
     };
     let Some(spec) = req.header("range").and_then(|r| r.strip_prefix("bytes=")) else {
         return whole(file);
@@ -483,6 +498,7 @@ pub fn serve_file(req: &Request, path: &std::path::Path, content_type: &str) -> 
                 start: s,
                 len: e - s + 1,
             },
+            _guard: None,
         },
         None => {
             Response::text(416, "invalid range").header("Content-Range", &format!("bytes */{size}"))

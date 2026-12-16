@@ -539,7 +539,8 @@ pub fn duration_of(file: &Path) -> Option<f64> {
 }
 
 /// Black pictures and silence in `file` from `from` s on (seconds into the file).
-/// Uses keyframe-only video decoding (`-skip_frame:v nokey`) so 4K/1080p episodes stay fast.
+/// Runs accurate low-resolution tail analysis (never `-skip_frame:v nokey` + `fps=`
+/// duplication, which inflates a single dark keyframe into a multi-second black span).
 pub fn cues(file: &Path, from: f64) -> Option<(Vec<Span>, Vec<Span>)> {
     match cues_unless(file, from, &|| false) {
         Step::Ok(v) => Some(v),
@@ -549,26 +550,18 @@ pub fn cues(file: &Path, from: f64) -> Option<(Vec<Span>, Vec<Span>)> {
 
 fn cues_unless(file: &Path, from: f64, busy: &dyn Fn() -> bool) -> Step<(Vec<Span>, Vec<Span>)> {
     let mut cmd = polite_ffmpeg();
-    cmd.args([
-        "-loglevel",
-        "info",
-        "-ss",
-        &format!("{from:.3}"),
-        "-skip_frame:v",
-        "nokey",
-        "-i",
-    ])
-    .arg(file)
-    .args(["-map", "0:V:0?", "-map", "0:a:0?", "-sn", "-dn"])
-    .args([
-        "-vf",
-        "fps=4,scale=160:-2,blackdetect=d=0.4:pic_th=0.90:pix_th=0.10",
-        "-af",
-        "silencedetect=n=-45dB:d=0.8",
-        "-f",
-        "null",
-        "-",
-    ]);
+    cmd.args(["-loglevel", "info", "-ss", &format!("{from:.3}"), "-i"])
+        .arg(file)
+        .args(["-map", "0:V:0?", "-map", "0:a:0?", "-sn", "-dn"])
+        .args([
+            "-vf",
+            "scale=160:-2:flags=fast_bilinear,blackdetect=d=0.4:pic_th=0.90:pix_th=0.10",
+            "-af",
+            "silencedetect=n=-45dB:d=0.8",
+            "-f",
+            "null",
+            "-",
+        ]);
     let out = match run_preemptible(&mut cmd, false, true, busy) {
         Ok(RunOutcome::Done(out)) => out,
         Ok(RunOutcome::Preempted) => return Step::Preempted,
@@ -627,6 +620,20 @@ fn key_of(it: &Item) -> Option<String> {
     Some(it.file.as_ref()?.to_str()?.to_string())
 }
 
+/// Drops any cached entry that does not belong to an episode in `cat` (such as stale v1
+/// movie markers). Returns `true` if at least one entry was removed.
+pub fn prune_non_episodes(entries: &mut HashMap<String, Entry>, cat: &Catalog) -> bool {
+    let valid: std::collections::HashSet<String> = cat
+        .items()
+        .iter()
+        .filter(|it| it.kind == Kind::Episode)
+        .filter_map(key_of)
+        .collect();
+    let before = entries.len();
+    entries.retain(|k, _| valid.contains(k));
+    entries.len() < before
+}
+
 impl Markers {
     pub fn new(state: Option<&Path>) -> Markers {
         Markers {
@@ -680,6 +687,7 @@ impl Markers {
         let started = Instant::now();
         let fp_ok = chromaprint_available();
         let mut entries = load(&state);
+        let mut dirty = prune_non_episodes(&mut entries, cat);
 
         let groups: Vec<Vec<&Item>> = cat
             .items()
@@ -795,10 +803,14 @@ impl Markers {
                 pass.done += 1;
             }
             let _ = save(&state, &entries);
+            dirty = false;
             if preempted {
                 pass.more = true;
                 break;
             }
+        }
+        if dirty && !busy() {
+            let _ = save(&state, &entries);
         }
         pass
     }
@@ -1148,6 +1160,139 @@ frame= 10 fps=0.0 q=-0.0 size=N/A time=00:00:01.00
         let raw = std::fs::read_to_string(dir.join("markers.json")).unwrap();
         std::fs::write(dir.join("markers.json"), raw.replace("\"v\":1", "\"v\":0")).unwrap();
         assert!(load(&dir).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prunes_stale_movie_entries_and_keeps_episodes() {
+        let dir = std::env::temp_dir().join(format!("markers-prune-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("lib");
+        let state = dir.join("state");
+        let movie = root.join("Movies/Old Film (2020)/Old Film (2020).mkv");
+        let ep = root.join("TV Shows/Show/Season 01/Show - S01E01.mkv");
+        std::fs::create_dir_all(movie.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(ep.parent().unwrap()).unwrap();
+        std::fs::write(&movie, [0u8; 32]).unwrap();
+        std::fs::write(&ep, [0u8; 32]).unwrap();
+
+        let cat = Catalog::scan(&root, None);
+        let movie_item = cat
+            .get(&crate::catalog::path_id(
+                "Movies/Old Film (2020)/Old Film (2020).mkv",
+            ))
+            .unwrap();
+        let ep_item = cat
+            .get(&crate::catalog::path_id(
+                "TV Shows/Show/Season 01/Show - S01E01.mkv",
+            ))
+            .unwrap();
+        let movie_key = movie.to_str().unwrap().to_string();
+        let ep_key = ep.to_str().unwrap().to_string();
+
+        let mut entries = HashMap::new();
+        entries.insert(
+            movie_key.clone(),
+            Entry {
+                size: movie_item.size,
+                mtime: movie_item.added,
+                peers: 0,
+                intro: None,
+                credits: Some((100.0, 200.0)),
+            },
+        );
+        entries.insert(
+            ep_key.clone(),
+            Entry {
+                size: ep_item.size,
+                mtime: ep_item.added,
+                peers: 0,
+                intro: Some((10.0, 40.0)),
+                credits: Some((1000.0, 1060.0)),
+            },
+        );
+        save(&state, &entries).unwrap();
+
+        // Catalog ignores stale v1 movie markers while still applying episode markers.
+        let cat_with_state = Catalog::scan(&root, Some(&state));
+        assert_eq!(
+            cat_with_state.get(&movie_item.id).unwrap().credits,
+            None,
+            "movie markers must be ignored"
+        );
+        assert_eq!(
+            cat_with_state.get(&ep_item.id).unwrap().credits,
+            Some((1000.0, 1060.0))
+        );
+
+        // Pruning drops the movie key and keeps the episode key.
+        assert!(prune_non_episodes(&mut entries, &cat_with_state));
+        assert!(!entries.contains_key(&movie_key));
+        assert!(entries.contains_key(&ep_key));
+        assert!(!prune_non_episodes(&mut entries, &cat_with_state));
+
+        // Running detect_missing persists the pruned markers.json even when all episodes are fresh.
+        let m = Markers::new(Some(&state));
+        let _ = m.detect_missing(&cat_with_state, &|| false, Duration::from_secs(60));
+        let back = load(&state);
+        assert!(!back.contains_key(&movie_key));
+        assert!(back.contains_key(&ep_key));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn single_dark_keyframe_is_not_inflated_into_black_span() {
+        if !audio_decode::available() {
+            eprintln!("no ffmpeg: skipped");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("markers-black-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("flash.mkv");
+        // 10 fps, 6 s clip with GOP=60 (1 keyframe at t=0): frame 0 is black (0.1 s),
+        // frames 1..59 are gray (5.9 s). With `-skip_frame:v nokey` + `fps=4`, that single
+        // dark keyframe would inflate into a fake 6 s black span; accurate decoding sees 0.1 s
+        // (< d=0.4) and reports NO black spans.
+        let ok = Command::new(audio_decode::ffmpeg())
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=black:s=64x36:r=10:d=0.1",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=gray:s=64x36:r=10:d=5.9",
+                "-filter_complex",
+                "[0:v][1:v]concat=n=2:v=1:a=0[v]",
+                "-map",
+                "[v]",
+                "-c:v",
+                "mpeg4",
+                "-g",
+                "60",
+                "-bf",
+                "0",
+            ])
+            .arg(&file)
+            .stdin(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !ok {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let (black, _silence) = cues(&file, 0.0).expect("cues");
+        assert!(
+            black.is_empty(),
+            "single 0.1s dark keyframe should not inflate into blackdetect span: {black:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

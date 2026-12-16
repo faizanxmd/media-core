@@ -21,16 +21,21 @@ use coreplayer::io::{FileSource, Source};
 use coreplayer::media::Kind;
 use coreplayer::Us;
 use std::collections::HashMap;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::Mutex;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Seconds between consecutive scrub thumbnails (matches `ThumbStore.every = 10`).
 pub const INTERVAL_SECS: i32 = 10;
 const MAGIC: &[u8; 4] = b"MCT1";
 const MAGIC2: &[u8; 4] = b"MCT2";
+const PART_MAGIC: &[u8; 4] = b"MCP2";
+const PART_HEADER_LEN: usize = 24;
+/// Keyframes decoded per seeked ffmpeg batch: small enough to cap RAM and checkpoint
+/// frequently on preemption, large enough to amortise process startup.
+const BATCH_SIZE: usize = 8;
 /// A selected keyframe and ffmpeg's frame must be this close to be the same picture.
 const SAME_FRAME: f64 = 0.005;
 
@@ -68,6 +73,7 @@ impl Thumbs {
         if let Some(dir) = &self.dir {
             let _ = std::fs::remove_file(dir.join(format!("{id}.bin")));
             let _ = std::fs::remove_file(dir.join(format!("{id}.v1")));
+            let _ = std::fs::remove_file(dir.join(format!("{id}.part")));
         }
     }
 
@@ -137,6 +143,7 @@ impl Thumbs {
             // An `MCT1` strip is made again as `MCT2`, once: `<id>.v1` marks a film that
             // can't have one (its keyframes don't line up with what ffmpeg decodes).
             let marker = dir.join(format!("{}.v1", it.id));
+            let part = dir.join(format!("{}.part", it.id));
             let upgrade = !stale && is_mct1(&out_path) && !marker.exists();
             if stale {
                 self.counts
@@ -144,6 +151,7 @@ impl Thumbs {
                     .unwrap_or_else(|p| p.into_inner())
                     .remove(&it.id);
                 let _ = std::fs::remove_file(&marker);
+                let _ = std::fs::remove_file(&part);
             } else if self.count(&it.id) > 0 && !upgrade {
                 continue;
             }
@@ -157,7 +165,7 @@ impl Thumbs {
                 continue;
             }
             let made_now = if upgrade {
-                match generate_mct2_unless(file, busy) {
+                match generate_mct2_unless(file, Some(&part), busy) {
                     GenOutcome::Ok(bin) => {
                         let n = read_count(&bin).unwrap_or(0);
                         match write_atomic_private(&out_path, &bin) {
@@ -172,7 +180,7 @@ impl Thumbs {
                     GenOutcome::Preempted => break,
                 }
             } else {
-                generate_file_unless(file, &out_path, busy)
+                generate_file_unless(file, &out_path, Some(&part), busy)
             };
             match made_now {
                 GenOutcome::Ok(n) if n > 0 => {
@@ -336,16 +344,35 @@ pub fn pick_keyframes(keyframes: &[Us], duration: Option<Us>, interval: Us) -> V
 }
 
 /// The main picture's keyframe times, from the file's index or, without one, from reading
-/// its packets; and the film's length.
-fn keyframes_of(video: &Path) -> Option<(Vec<Us>, Option<Us>)> {
-    let src: Source = std::sync::Arc::new(FileSource::open(video.to_str()?).ok()?);
-    let mut demux = coreplayer::container::open_with_chunk(src, 256 * 1024).ok()?;
+/// its packets; and the film's length. Yields promptly when `busy()` flips true during a
+/// cue-less packet scan.
+fn keyframes_of_unless(video: &Path, busy: &dyn Fn() -> bool) -> GenOutcome<(Vec<Us>, Option<Us>)> {
+    if busy() {
+        return GenOutcome::Preempted;
+    }
+    let Some(path_str) = video.to_str() else {
+        return GenOutcome::Failed;
+    };
+    let Ok(fs) = FileSource::open(path_str) else {
+        return GenOutcome::Failed;
+    };
+    let src: Source = std::sync::Arc::new(fs);
+    let Ok(mut demux) = coreplayer::container::open_with_chunk(src, 256 * 1024) else {
+        return GenOutcome::Failed;
+    };
     let duration = demux.info().duration;
     let mut kfs = demux.keyframes().to_vec();
     if kfs.is_empty() {
-        let v = demux.info().of_kind(Kind::Video).next()?.id;
+        let Some(v) = demux.info().of_kind(Kind::Video).next().map(|t| t.id) else {
+            return GenOutcome::Failed;
+        };
         demux.select(&[v]);
+        let mut seen = 0u64;
         while let Ok(p) = demux.read() {
+            if seen.is_multiple_of(64) && busy() {
+                return GenOutcome::Preempted;
+            }
+            seen += 1;
             if p.track == v && p.key {
                 kfs.push(p.pts);
             }
@@ -353,7 +380,15 @@ fn keyframes_of(video: &Path) -> Option<(Vec<Us>, Option<Us>)> {
     }
     kfs.sort();
     kfs.dedup();
-    Some((kfs, duration))
+    GenOutcome::Ok((kfs, duration))
+}
+
+#[cfg(test)]
+fn keyframes_of(video: &Path) -> Option<(Vec<Us>, Option<Us>)> {
+    match keyframes_of_unless(video, &|| false) {
+        GenOutcome::Ok(v) => Some(v),
+        GenOutcome::Failed | GenOutcome::Preempted => None,
+    }
 }
 
 /// Result of running a preemptible background command.
@@ -464,55 +499,183 @@ enum GenOutcome<T> {
     Preempted,
 }
 
-/// An `MCT2` strip of `video`: the keyframe nearest each 10 s point, decoded by ffmpeg in one
-/// pass. None when the keyframes can't be had or ffmpeg's frames don't line up with them.
+/// An `MCT2` strip of `video`: the keyframe nearest each 10 s point, extracted directly by
+/// container seeking (never decoding unpicked keyframes). None when the keyframes can't be
+/// had or ffmpeg's frames don't line up with them.
 pub fn generate_mct2(video: &Path) -> Option<Vec<u8>> {
-    match generate_mct2_unless(video, &|| false) {
+    match generate_mct2_unless(video, None, &|| false) {
         GenOutcome::Ok(bin) => Some(bin),
         GenOutcome::Failed | GenOutcome::Preempted => None,
     }
 }
 
-fn generate_mct2_unless(video: &Path, busy: &dyn Fn() -> bool) -> GenOutcome<Vec<u8>> {
+fn generate_mct2_unless(
+    video: &Path,
+    checkpoint: Option<&Path>,
+    busy: &dyn Fn() -> bool,
+) -> GenOutcome<Vec<u8>> {
+    generate_mct2_batched(video, checkpoint, BATCH_SIZE, busy)
+}
+
+fn source_stamp(video: &Path) -> Option<(u64, i64, u32)> {
+    let m = std::fs::metadata(video).ok()?;
+    let d = m.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+    Some((m.len(), d.as_secs() as i64, d.subsec_nanos()))
+}
+
+/// Reads valid records from a resumable `.part` checkpoint file if it matches `stamp`.
+/// Returns `(completed_map, valid_byte_len)` so any truncated trailing record is safely discarded.
+fn load_checkpoint(path: &Path, stamp: (u64, i64, u32)) -> (HashMap<i64, Option<Vec<u8>>>, u64) {
+    let mut out = HashMap::new();
+    let Ok(bin) = std::fs::read(path) else {
+        return (out, 0);
+    };
+    if bin.len() < PART_HEADER_LEN || &bin[..4] != PART_MAGIC {
+        return (out, 0);
+    }
+    let len = u64::from_be_bytes(bin[4..12].try_into().unwrap());
+    let secs = i64::from_be_bytes(bin[12..20].try_into().unwrap());
+    let nanos = u32::from_be_bytes(bin[20..24].try_into().unwrap());
+    if (len, secs, nanos) != stamp {
+        return (out, 0);
+    }
+    let mut pos = PART_HEADER_LEN;
+    while pos + 12 <= bin.len() {
+        let pts = i64::from_be_bytes(bin[pos..pos + 8].try_into().unwrap());
+        let flen = u32::from_be_bytes(bin[pos + 8..pos + 12].try_into().unwrap()) as usize;
+        if pos + 12 + flen > bin.len() {
+            break;
+        }
+        let frame = if flen == 0 {
+            None
+        } else {
+            Some(bin[pos + 12..pos + 12 + flen].to_vec())
+        };
+        out.insert(pts, frame);
+        pos += 12 + flen;
+    }
+    (out, pos as u64)
+}
+
+fn open_checkpoint_writer(
+    path: &Path,
+    stamp: (u64, i64, u32),
+    valid_bytes: u64,
+) -> Option<std::fs::File> {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    if valid_bytes >= PART_HEADER_LEN as u64 {
+        let mut f = opts.open(path).ok()?;
+        f.set_len(valid_bytes).ok()?;
+        f.seek(SeekFrom::End(0)).ok()?;
+        Some(f)
+    } else {
+        opts.truncate(true);
+        let mut f = opts.open(path).ok()?;
+        let mut hdr = [0u8; PART_HEADER_LEN];
+        hdr[..4].copy_from_slice(PART_MAGIC);
+        hdr[4..12].copy_from_slice(&stamp.0.to_be_bytes());
+        hdr[12..20].copy_from_slice(&stamp.1.to_be_bytes());
+        hdr[20..24].copy_from_slice(&stamp.2.to_be_bytes());
+        f.write_all(&hdr).ok()?;
+        f.flush().ok()?;
+        Some(f)
+    }
+}
+
+fn append_checkpoint_batch(f: &mut std::fs::File, batch: &[(i64, Option<&[u8]>)]) {
+    let mut buf = Vec::new();
+    for (pts, frame) in batch {
+        buf.extend_from_slice(&pts.to_be_bytes());
+        match frame {
+            Some(bytes) => {
+                buf.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+                buf.extend_from_slice(bytes);
+            }
+            None => buf.extend_from_slice(&0u32.to_be_bytes()),
+        }
+    }
+    let _ = f.write_all(&buf).and_then(|()| f.flush());
+}
+
+/// Extracts ONLY the requested `batch` of keyframes by seeking directly to each keyframe in
+/// a single low-priority `ffmpeg` invocation, yielding immediately if `busy()` becomes true.
+fn extract_mct2_batch(
+    video: &Path,
+    batch: &[Us],
+    duration: Option<Us>,
+    busy: &dyn Fn() -> bool,
+) -> GenOutcome<Vec<(i64, Vec<u8>)>> {
     if busy() {
         return GenOutcome::Preempted;
     }
-    let Some((kfs, duration)) = keyframes_of(video) else {
-        return GenOutcome::Failed;
-    };
-    let picks = pick_keyframes(&kfs, duration, Us::from_secs(INTERVAL_SECS as i64));
-    if picks.is_empty() {
-        return GenOutcome::Failed;
+    if batch.is_empty() {
+        return GenOutcome::Ok(Vec::new());
     }
-    let terms: Vec<String> = picks
-        .iter()
-        .map(|p| format!("lt(abs(t-{:.6}),{SAME_FRAME})", p.secs_f64()))
-        .collect();
-    let vf = format!(
-        "select='{}',showinfo,scale=320:-2,format=yuvj420p",
-        terms.join("+")
-    );
     let mut cmd = polite_ffmpeg();
-    cmd.args(["-loglevel", "info", "-copyts", "-skip_frame", "nokey", "-i"])
-        .arg(video)
-        .args([
-            "-map",
-            "0:V:0",
-            "-an",
-            "-sn",
-            "-dn",
-            "-vf",
-            &vf,
-            "-fps_mode",
-            "passthrough",
-            "-q:v",
-            "8",
-            "-f",
-            "image2pipe",
-            "-vcodec",
-            "mjpeg",
-            "pipe:1",
-        ]);
+    cmd.args(["-loglevel", "info", "-copyts"]);
+    for &p in batch {
+        let seek_t = if p.0 <= 1_000 {
+            0.0
+        } else {
+            let t = p.secs_f64() + 0.002;
+            match duration {
+                Some(d) if d > p => t.min(d.secs_f64()),
+                _ => t,
+            }
+        };
+        cmd.args([
+            "-noaccurate_seek",
+            "-skip_frame:v",
+            "nokey",
+            "-ss",
+            &format!("{seek_t:.3}"),
+            "-t",
+            "12",
+            "-i",
+        ])
+        .arg(video);
+    }
+    let mut fc_parts = Vec::with_capacity(batch.len() + 1);
+    for (i, p) in batch.iter().enumerate() {
+        fc_parts.push(format!(
+            "[{i}:V:0]select='lt(abs(t-{:.6}),{SAME_FRAME})',trim=end_frame=1,showinfo,scale=320:-2,format=yuvj420p[v{i}]",
+            p.secs_f64()
+        ));
+    }
+    let out_map = if batch.len() > 1 {
+        let concat_in: String = (0..batch.len()).map(|i| format!("[v{i}]")).collect();
+        fc_parts.push(format!("{concat_in}concat=n={}:v=1:a=0[out]", batch.len()));
+        "[out]"
+    } else {
+        "[v0]"
+    };
+    cmd.args([
+        "-filter_complex",
+        &fc_parts.join(";"),
+        "-map",
+        out_map,
+        "-an",
+        "-sn",
+        "-dn",
+        "-fps_mode",
+        "passthrough",
+        "-q:v",
+        "8",
+        "-f",
+        "image2pipe",
+        "-vcodec",
+        "mjpeg",
+        "pipe:1",
+    ]);
     let out = match run_preemptible(&mut cmd, true, true, busy) {
         Ok(RunOutcome::Done(out)) => out,
         Ok(RunOutcome::Preempted) => return GenOutcome::Preempted,
@@ -522,11 +685,115 @@ fn generate_mct2_unless(video: &Path, busy: &dyn Fn() -> bool) -> GenOutcome<Vec
         return GenOutcome::Failed;
     }
     let frames = split_jpegs(&out.stdout);
-    let times = shown_times(&String::from_utf8_lossy(&out.stderr));
-    match match_frames(&picks, frames, &times) {
-        Some((frames, pts)) => GenOutcome::Ok(encode_mct2(INTERVAL_SECS, &frames, &pts)),
-        None => GenOutcome::Failed,
+    let mut times = shown_times(&String::from_utf8_lossy(&out.stderr));
+    if frames.len() != times.len() {
+        return GenOutcome::Failed;
     }
+    // `concat` emits frames in ascending input order (which is ascending pick order), whereas
+    // `showinfo` on individual input branches can log in pull order. Sorting `times` aligns
+    // them 1-to-1 with `frames`.
+    times.sort_by(f64::total_cmp);
+    let mut matched = Vec::with_capacity(frames.len());
+    for (f, t) in frames.into_iter().zip(times) {
+        let at = Us::from_secs_f64(t);
+        let i = batch.partition_point(|&p| p < at);
+        let near = [i.checked_sub(1), Some(i)]
+            .into_iter()
+            .flatten()
+            .filter_map(|j| batch.get(j))
+            .min_by_key(|p| (**p - at).abs());
+        if let Some(&p) = near.filter(|p| (**p - at).abs().secs_f64() <= SAME_FRAME) {
+            if matched.last().is_none_or(|(last, _)| *last < p.0) {
+                matched.push((p.0, f));
+            }
+        }
+    }
+    GenOutcome::Ok(matched)
+}
+
+fn generate_mct2_batched(
+    video: &Path,
+    checkpoint: Option<&Path>,
+    batch_size: usize,
+    busy: &dyn Fn() -> bool,
+) -> GenOutcome<Vec<u8>> {
+    if busy() {
+        return GenOutcome::Preempted;
+    }
+    let (kfs, duration) = match keyframes_of_unless(video, busy) {
+        GenOutcome::Ok(v) => v,
+        GenOutcome::Preempted => return GenOutcome::Preempted,
+        GenOutcome::Failed => return GenOutcome::Failed,
+    };
+    let picks = pick_keyframes(&kfs, duration, Us::from_secs(INTERVAL_SECS as i64));
+    if picks.is_empty() {
+        return GenOutcome::Failed;
+    }
+    let stamp = source_stamp(video);
+    let (mut done_map, valid_bytes) = match (checkpoint, stamp) {
+        (Some(cp), Some(st)) => load_checkpoint(cp, st),
+        _ => (HashMap::new(), 0),
+    };
+    let mut writer = match (checkpoint, stamp) {
+        (Some(cp), Some(st)) => open_checkpoint_writer(cp, st, valid_bytes),
+        _ => None,
+    };
+
+    let remaining: Vec<Us> = picks
+        .iter()
+        .copied()
+        .filter(|p| !done_map.contains_key(&p.0))
+        .collect();
+    for chunk in remaining.chunks(batch_size.max(1)) {
+        if busy() {
+            return GenOutcome::Preempted;
+        }
+        let matched = match extract_mct2_batch(video, chunk, duration, busy) {
+            GenOutcome::Ok(m) => m,
+            GenOutcome::Preempted => return GenOutcome::Preempted,
+            GenOutcome::Failed => {
+                drop(writer);
+                if let Some(cp) = checkpoint {
+                    let _ = std::fs::remove_file(cp);
+                }
+                return GenOutcome::Failed;
+            }
+        };
+        let mut by_pts: HashMap<i64, Vec<u8>> = matched.into_iter().collect();
+        let mut to_append: Vec<(i64, Option<Vec<u8>>)> = Vec::with_capacity(chunk.len());
+        for &p in chunk {
+            let frame = by_pts.remove(&p.0);
+            to_append.push((p.0, frame));
+        }
+        if let Some(f) = writer.as_mut() {
+            let refs: Vec<(i64, Option<&[u8]>)> = to_append
+                .iter()
+                .map(|(pts, fr)| (*pts, fr.as_deref()))
+                .collect();
+            append_checkpoint_batch(f, &refs);
+        }
+        for (pts, frame) in to_append {
+            done_map.insert(pts, frame);
+        }
+    }
+
+    drop(writer);
+    if let Some(cp) = checkpoint {
+        let _ = std::fs::remove_file(cp);
+    }
+
+    let mut frames = Vec::with_capacity(picks.len());
+    let mut pts = Vec::with_capacity(picks.len());
+    for &p in &picks {
+        if let Some(Some(frame)) = done_map.remove(&p.0) {
+            frames.push(frame);
+            pts.push(p.0);
+        }
+    }
+    if frames.is_empty() || frames.len() * 2 < picks.len() {
+        return GenOutcome::Failed;
+    }
+    GenOutcome::Ok(encode_mct2(INTERVAL_SECS, &frames, &pts))
 }
 
 /// The `pts_time` of each frame ffmpeg's `showinfo` reports, in order.
@@ -542,6 +809,7 @@ fn shown_times(log: &str) -> Vec<f64> {
 
 /// Pairs each decoded picture with the selected keyframe it is (by time): the strip's
 /// pictures and their exact times. None when they don't line up well enough to trust.
+#[cfg(test)]
 fn match_frames(
     picks: &[Us],
     frames: Vec<Vec<u8>>,
@@ -581,8 +849,13 @@ pub fn generate_file(video: &Path, dest: &Path) -> std::io::Result<usize> {
     generate_mct1(video, dest)
 }
 
-fn generate_file_unless(video: &Path, dest: &Path, busy: &dyn Fn() -> bool) -> GenOutcome<usize> {
-    match generate_mct2_unless(video, busy) {
+fn generate_file_unless(
+    video: &Path,
+    dest: &Path,
+    checkpoint: Option<&Path>,
+    busy: &dyn Fn() -> bool,
+) -> GenOutcome<usize> {
+    match generate_mct2_unless(video, checkpoint, busy) {
         GenOutcome::Ok(bin) => match write_atomic_private(dest, &bin) {
             Ok(()) => return GenOutcome::Ok(read_count(&bin).unwrap_or(0)),
             Err(_) => return GenOutcome::Failed,
@@ -878,5 +1151,68 @@ mod tests {
         // Idle: generates the strip cleanly.
         assert_eq!(thumbs.generate_missing(&cat, &|| false), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mct2_checkpoint_survives_preemption_and_resumes_cleanly() {
+        if !audio_decode::available() {
+            eprintln!("no ffmpeg: skipped");
+            return;
+        }
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = std::env::temp_dir().join(format!("thumbs-ckpt-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let clip = Path::new(env!("CARGO_MANIFEST_DIR")).join("../core/tests/data/clip.mkv");
+        let part = dir.join("clip.part");
+
+        // Preempt after the first batch of 1 frame completes: verify partial progress is persisted.
+        let calls = AtomicUsize::new(0);
+        let busy_after_first = || {
+            // `busy()` is checked at entry, in keyframes_of, at batch start, in run_preemptible
+            // (and once more before batch 2). Flip busy once the .part file holds at least 1 frame.
+            calls.fetch_add(1, Ordering::Relaxed);
+            source_stamp(&clip)
+                .map(|st| !load_checkpoint(&part, st).0.is_empty())
+                .unwrap_or(false)
+        };
+        let first = generate_mct2_batched(&clip, Some(&part), 1, &busy_after_first);
+        assert!(matches!(first, GenOutcome::Preempted));
+        assert!(
+            part.is_file(),
+            "checkpoint file should persist across preemption"
+        );
+        let stamp = source_stamp(&clip).unwrap();
+        let (saved, _) = load_checkpoint(&part, stamp);
+        assert_eq!(saved.len(), 1, "first frame must be saved in checkpoint");
+
+        // Resume when idle: finishes the remaining frames and cleans up the .part file.
+        let resumed = generate_mct2_batched(&clip, Some(&part), 1, &|| false);
+        let bin = match resumed {
+            GenOutcome::Ok(b) => b,
+            _ => panic!("expected Ok on resume"),
+        };
+        assert!(
+            !part.exists(),
+            "checkpoint file must be removed on completion"
+        );
+        let s = decode(&bin).unwrap();
+        let (kfs, dur) = keyframes_of(&clip).unwrap();
+        let want = pick_keyframes(&kfs, dur, Us::from_secs(10));
+        assert_eq!(
+            s.pts_us.unwrap(),
+            want.iter().map(|k| k.0).collect::<Vec<_>>()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn keyframes_of_aborts_promptly_when_busy() {
+        let clip = Path::new(env!("CARGO_MANIFEST_DIR")).join("../core/tests/data/clip.mkv");
+        assert!(matches!(
+            keyframes_of_unless(&clip, &|| true),
+            GenOutcome::Preempted
+        ));
     }
 }

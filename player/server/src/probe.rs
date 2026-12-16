@@ -40,9 +40,16 @@ pub struct Head {
     pub url: String,
 }
 
+fn has_control_char(s: &str) -> bool {
+    s.bytes().any(|b| b < 0x20 || b == 0x7F)
+}
+
 /// Checks `url`: an `http(s)://` link is fetched in part; a magnet only has its name read.
 pub fn probe(url: &str) -> Result<Value, (u16, String)> {
     let url = url.trim();
+    if has_control_char(url) {
+        return Err((400, "Invalid URL".into()));
+    }
     if url.starts_with("magnet:?") {
         return Ok(magnet(url));
     }
@@ -411,6 +418,9 @@ impl ByteSource for CurlSource {
 /// One ranged GET: the final response's headers and at most `len` bytes of body. A server
 /// that ignores the range is cut off after `len` bytes instead of sending the whole file.
 fn fetch(url: &str, from: u64, len: u64) -> CpResult<(Head, Vec<u8>)> {
+    if has_control_char(url) {
+        return Err(CpError::Http("invalid URL".into()));
+    }
     // The URL goes through stdin (`--config -`): never in `ps`, never read as an option.
     let cfg = format!(
         "url = \"{}\"\nrange = \"{}-{}\"\n",
@@ -580,5 +590,20 @@ mod tests {
         assert_eq!(g.s("kind"), "show");
         assert_eq!(g.n("season"), 1.0);
         assert_eq!(g.n("episode"), 2.0);
+    }
+
+    #[test]
+    fn rejects_control_chars_to_prevent_curl_config_injection() {
+        for bad in [
+            "https://example.com/file.mkv\noutput = /tmp/pwn",
+            "https://example.com/file.mkv\r\nurl = file:///etc/passwd",
+            "http://10.0.0.5/file\x00.mkv",
+            "http://10.0.0.5/file\x1f.mkv",
+            "http://10.0.0.5/file\x7f.mkv",
+        ] {
+            let err = probe(bad).unwrap_err();
+            assert_eq!(err.0, 400, "{bad:?}");
+            assert!(fetch(bad, 0, 1024).is_err(), "{bad:?}");
+        }
     }
 }

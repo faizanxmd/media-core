@@ -383,6 +383,18 @@ fn playing_problems_machine_and_release() {
         post_json(a, "/api/library/match", Some(KEY), "{}").status,
         403
     );
+
+    // An HTTP `/api/v1/stream/{id}` response cleans up its active-stream counter when done.
+    let film_id = core_engine::catalog::path_id(film);
+    assert_eq!(s.core.app().http_streams(), 0);
+    let r = get(a, &format!("/api/v1/stream/{film_id}"), Some(KEY));
+    assert_eq!(r.status, 200);
+    assert!(!r.body.is_empty());
+    let wait = Instant::now();
+    while s.core.app().http_streams() > 0 && wait.elapsed() < Duration::from_secs(2) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(s.core.app().http_streams(), 0);
 }
 
 #[test]

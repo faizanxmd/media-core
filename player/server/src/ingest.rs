@@ -13,10 +13,12 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const ARCHIVE_EXT: &[&str] = &["zip", "rar", "7z"];
 const SUB_EXT: &[&str] = &["srt", "vtt", "ass", "ssa"];
+/// Progress-only (bytes/speed) updates are persisted at most this often to avoid 1-Hz fsync storms.
+const PROGRESS_SAVE_EVERY: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug)]
 pub struct Job {
@@ -141,6 +143,7 @@ struct Queue {
     // Commands run without holding the queue lock. A poll must not race
     // submission or placement against a command for the same job.
     busy: HashSet<String>,
+    last_saved: Option<Instant>,
 }
 
 pub struct Ingest {
@@ -149,6 +152,9 @@ pub struct Ingest {
     load_error: Option<String>,
     retry_save: AtomicBool,
     aria: Option<Aria2>,
+    /// Serialises atomic writes to `jobs.json` without holding `queue` across `fsync`.
+    /// Lock ordering: always acquire `save_mu` before `queue`.
+    save_mu: Mutex<()>,
     queue: Mutex<Queue>,
     events: Arc<Events>,
 }
@@ -187,9 +193,11 @@ impl Ingest {
             load_error,
             retry_save: AtomicBool::new(false),
             aria,
+            save_mu: Mutex::new(()),
             queue: Mutex::new(Queue {
                 jobs: loaded,
                 busy: HashSet::new(),
+                last_saved: None,
             }),
             events,
         }
@@ -281,54 +289,64 @@ impl Ingest {
         if let Some(e) = self.load_error() {
             return Err((503, e.into()));
         }
-        let mut g = self.lock();
-        if let Some(job) = g
-            .jobs
-            .iter()
-            .find(|j| j.is_active() && j.url == req.url.trim())
-        {
-            return Ok(job.clone());
-        }
-        let id = format!("j_{}", rand_hex(6));
-        let incoming = self.incoming_dir(&id);
-        std::fs::create_dir_all(&incoming).map_err(|e| (500, e.to_string()))?;
-        // aria2 accepts a caller-chosen 16-digit hexadecimal GID. Record it
-        // before submission so a lost reply or restart needs only tellStatus.
-        let gid = loop {
-            let id = rand_hex(8);
-            if id != "0000000000000000" {
-                break id;
+        let (job, incoming) = {
+            let _save = self.save_mu.lock().unwrap_or_else(|p| p.into_inner());
+            let (job, incoming, bytes) = {
+                let mut g = self.lock();
+                if let Some(job) = g
+                    .jobs
+                    .iter()
+                    .find(|j| j.is_active() && j.url == req.url.trim())
+                {
+                    return Ok(job.clone());
+                }
+                let id = format!("j_{}", rand_hex(6));
+                let incoming = self.incoming_dir(&id);
+                std::fs::create_dir_all(&incoming).map_err(|e| (500, e.to_string()))?;
+                // aria2 accepts a caller-chosen 16-digit hexadecimal GID. Record it
+                // before submission so a lost reply or restart needs only tellStatus.
+                let gid = loop {
+                    let id = rand_hex(8);
+                    if id != "0000000000000000" {
+                        break id;
+                    }
+                };
+                let now = unix_now();
+                let job = Job {
+                    id,
+                    url: req.url.trim().to_string(),
+                    kind,
+                    title,
+                    year,
+                    season: req.season,
+                    episode: req.episode,
+                    gid,
+                    state: "queued".into(),
+                    total_bytes: 0,
+                    done_bytes: 0,
+                    speed_bps: 0,
+                    error: String::new(),
+                    placed: Vec::new(),
+                    created: now,
+                    updated: now,
+                };
+                g.jobs.push(job.clone());
+                // Keep the persisted queued record until the first successful poll.
+                // An ambiguous RPC failure must never trigger a second addUri.
+                g.busy.insert(job.id.clone());
+                let bytes = serialize_jobs(&g.jobs);
+                (job, incoming, bytes)
+            };
+            if let Err(e) = self.write_jobs_bytes(&bytes) {
+                let mut g = self.lock();
+                g.jobs.retain(|j| j.id != job.id);
+                g.busy.remove(&job.id);
+                drop(g);
+                let _ = std::fs::remove_dir(&incoming);
+                return Err(e);
             }
+            (job, incoming)
         };
-        let now = unix_now();
-        let job = Job {
-            id,
-            url: req.url.trim().to_string(),
-            kind,
-            title,
-            year,
-            season: req.season,
-            episode: req.episode,
-            gid,
-            state: "queued".into(),
-            total_bytes: 0,
-            done_bytes: 0,
-            speed_bps: 0,
-            error: String::new(),
-            placed: Vec::new(),
-            created: now,
-            updated: now,
-        };
-        g.jobs.push(job.clone());
-        if let Err(e) = self.save_locked(&g.jobs) {
-            g.jobs.pop();
-            let _ = std::fs::remove_dir(&incoming);
-            return Err(e);
-        }
-        // Keep the persisted queued record until the first successful poll.
-        // An ambiguous RPC failure must never trigger a second addUri.
-        g.busy.insert(job.id.clone());
-        drop(g);
         let result = aria.submit(&job.url, &incoming, None, Some(&job.gid));
         self.lock().busy.remove(&job.id);
         match result {
@@ -375,19 +393,26 @@ impl Ingest {
             "cancel" => aria.remove(&gid).map(|_| "cancelled"),
             _ => unreachable!(),
         };
-        let mut g = self.lock();
-        g.busy.remove(id);
-        let state = result.map_err(|e| (502, e))?;
-        let job = g
-            .jobs
-            .iter_mut()
-            .find(|j| j.id == id)
-            .expect("busy job cannot be cleared");
-        job.state = state.into();
-        job.updated = unix_now();
-        let out = job.clone();
-        self.save_locked(&g.jobs)?;
-        drop(g);
+        let out = {
+            let _save = self.save_mu.lock().unwrap_or_else(|p| p.into_inner());
+            let (out, bytes) = {
+                let mut g = self.lock();
+                g.busy.remove(id);
+                let state = result.map_err(|e| (502, e))?;
+                let job = g
+                    .jobs
+                    .iter_mut()
+                    .find(|j| j.id == id)
+                    .expect("busy job cannot be cleared");
+                job.state = state.into();
+                job.updated = unix_now();
+                let out = job.clone();
+                let bytes = serialize_jobs(&g.jobs);
+                (out, bytes)
+            };
+            self.write_jobs_bytes(&bytes)?;
+            out
+        };
         if act == "cancel" {
             let _ = std::fs::remove_dir_all(self.incoming_dir(&out.id));
             let _ = aria.forget_result(&out.gid);
@@ -400,18 +425,29 @@ impl Ingest {
         if let Some(e) = self.load_error() {
             return Err((503, e.into()));
         }
-        let mut g = self.lock();
-        let keep: Vec<_> = g
-            .jobs
-            .iter()
-            .filter(|j| !j.is_finished())
-            .cloned()
-            .collect();
-        let removed = g.jobs.len() - keep.len();
-        if removed > 0 {
-            self.save_locked(&keep)?;
-            g.jobs = keep;
-        }
+        let _save = self.save_mu.lock().unwrap_or_else(|p| p.into_inner());
+        let (cleared_ids, bytes) = {
+            let g = self.lock();
+            let cleared_ids: HashSet<String> = g
+                .jobs
+                .iter()
+                .filter(|j| j.is_finished())
+                .map(|j| j.id.clone())
+                .collect();
+            if cleared_ids.is_empty() {
+                return Ok(0);
+            }
+            let keep: Vec<_> = g
+                .jobs
+                .iter()
+                .filter(|j| !cleared_ids.contains(&j.id))
+                .cloned()
+                .collect();
+            (cleared_ids, serialize_jobs(&keep))
+        };
+        self.write_jobs_bytes(&bytes)?;
+        let removed = cleared_ids.len();
+        self.lock().jobs.retain(|j| !cleared_ids.contains(&j.id));
         Ok(removed)
     }
 
@@ -425,12 +461,12 @@ impl Ingest {
         let Some(aria) = &self.aria else {
             return false;
         };
+        // Terminal jobs have no more status polls to trigger another save.
+        if self.retry_save.load(Ordering::Relaxed) && self.save_current().is_err() {
+            return false;
+        }
         let snapshot: Vec<_> = {
             let g = self.lock();
-            // Terminal jobs have no more status polls to trigger another save.
-            if self.retry_save.load(Ordering::Relaxed) && self.save_locked(&g.jobs).is_err() {
-                return false;
-            }
             g.jobs
                 .iter()
                 .filter(|j| j.pollable() && !g.busy.contains(&j.id))
@@ -450,7 +486,7 @@ impl Ingest {
                 Err(_) => continue, // A temporary outage cannot prove that a job is gone.
             };
             let mut ready_to_place = None;
-            {
+            let should_save = {
                 let mut g = self.lock();
                 let Some(index) = g.jobs.iter().position(|j| j.id == id) else {
                     continue;
@@ -458,42 +494,62 @@ impl Ingest {
                 if g.busy.contains(&id) {
                     continue;
                 }
-                let job = &mut g.jobs[index];
-                // A command or another poll may have won while tellStatus was in flight.
-                if job.gid != gid || job.state != state {
-                    continue;
-                }
-                job.total_bytes = st.total_bytes;
-                job.done_bytes = st.completed_bytes;
-                job.speed_bps = st.speed_bps;
-                job.updated = unix_now();
-                match st.status.as_str() {
-                    "active" | "waiting" => job.state = "downloading".into(),
-                    "paused" => job.state = "paused".into(),
-                    "error" => {
-                        if job.state != "failed" {
-                            job.error = if st.error_message.is_empty() {
-                                "download failed".into()
-                            } else {
-                                st.error_message.clone()
-                            };
-                            self.events
-                                .add("download", format!("{}: {}", job.title, job.error));
+                let prev_progress;
+                let meaningful;
+                {
+                    let job = &mut g.jobs[index];
+                    // A command or another poll may have won while tellStatus was in flight.
+                    if job.gid != gid || job.state != state {
+                        continue;
+                    }
+                    let prev_state = job.state.clone();
+                    let prev_error = job.error.clone();
+                    prev_progress = (job.total_bytes, job.done_bytes, job.speed_bps);
+                    job.total_bytes = st.total_bytes;
+                    job.done_bytes = st.completed_bytes;
+                    job.speed_bps = st.speed_bps;
+                    job.updated = unix_now();
+                    match st.status.as_str() {
+                        "active" | "waiting" => job.state = "downloading".into(),
+                        "paused" => job.state = "paused".into(),
+                        "error" => {
+                            if job.state != "failed" {
+                                job.error = if st.error_message.is_empty() {
+                                    "download failed".into()
+                                } else {
+                                    st.error_message.clone()
+                                };
+                                self.events
+                                    .add("download", format!("{}: {}", job.title, job.error));
+                            }
+                            job.state = "failed".into();
                         }
-                        job.state = "failed".into();
+                        "removed" => job.state = "cancelled".into(),
+                        "complete" => {
+                            job.state = "placing".into();
+                            ready_to_place = Some(job.clone());
+                        }
+                        _ => {}
                     }
-                    "removed" => job.state = "cancelled".into(),
-                    "complete" => {
-                        job.state = "placing".into();
-                        ready_to_place = Some(job.clone());
-                    }
-                    _ => {}
+                    meaningful = job.state != prev_state
+                        || job.error != prev_error
+                        || ready_to_place.is_some();
                 }
-                if self.save_locked(&g.jobs).is_err() && ready_to_place.is_some() {
-                    // Retry on a future poll, before moving any files.
-                    g.jobs[index].state = state;
-                    continue;
+                let job = &g.jobs[index];
+                let progress_changed =
+                    (job.total_bytes, job.done_bytes, job.speed_bps) != prev_progress;
+                let progress_due = progress_changed
+                    && g.last_saved
+                        .is_none_or(|t| t.elapsed() >= PROGRESS_SAVE_EVERY);
+                meaningful || progress_due
+            };
+            if should_save && self.save_current().is_err() && ready_to_place.is_some() {
+                // Retry on a future poll, before moving any files.
+                let mut g = self.lock();
+                if let Some(j) = g.jobs.iter_mut().find(|j| j.id == id) {
+                    j.state = state;
                 }
+                continue;
             }
 
             if let Some(job) = ready_to_place {
@@ -503,27 +559,32 @@ impl Ingest {
                 if result.is_ok() {
                     refresh();
                 }
-                let mut g = self.lock();
-                if let Some(j) = g.jobs.iter_mut().find(|j| j.id == job.id) {
-                    j.updated = unix_now();
-                    match result {
-                        Ok((placed, as_job)) => {
-                            j.state = "done".into();
-                            j.placed = placed;
-                            j.kind = as_job.kind;
-                            j.title = as_job.title;
-                            j.year = as_job.year;
-                            placed_any = true;
+                let done = {
+                    let mut g = self.lock();
+                    if let Some(j) = g.jobs.iter_mut().find(|j| j.id == job.id) {
+                        j.updated = unix_now();
+                        match result {
+                            Ok((placed, as_job)) => {
+                                j.state = "done".into();
+                                j.placed = placed;
+                                j.kind = as_job.kind;
+                                j.title = as_job.title;
+                                j.year = as_job.year;
+                                placed_any = true;
+                            }
+                            Err(e) => {
+                                self.events.add("download", format!("{}: {e}", j.title));
+                                j.state = "failed".into();
+                                j.error = e;
+                            }
                         }
-                        Err(e) => {
-                            self.events.add("download", format!("{}: {e}", j.title));
-                            j.state = "failed".into();
-                            j.error = e;
-                        }
+                        Some(j.state == "done")
+                    } else {
+                        None
                     }
-                    let done = j.state == "done";
-                    if self.save_locked(&g.jobs).is_ok() && done {
-                        drop(g);
+                };
+                if let Some(done) = done {
+                    if self.save_current().is_ok() && done {
                         let _ = std::fs::remove_dir_all(&incoming);
                         let _ = aria.forget_result(&job.gid);
                     }
@@ -537,24 +598,46 @@ impl Ingest {
         self.root.join(".incoming").join(id)
     }
 
+    #[cfg(test)]
     fn save_locked(&self, jobs: &[Job]) -> Result<(), (u16, String)> {
+        let _save = self.save_mu.lock().unwrap_or_else(|p| p.into_inner());
+        self.write_jobs_bytes(&serialize_jobs(jobs))
+    }
+
+    fn save_current(&self) -> Result<(), (u16, String)> {
+        let _save = self.save_mu.lock().unwrap_or_else(|p| p.into_inner());
+        let bytes = serialize_jobs(&self.lock().jobs);
+        self.write_jobs_bytes(&bytes)
+    }
+
+    fn write_jobs_bytes(&self, bytes: &[u8]) -> Result<(), (u16, String)> {
         if let Some(e) = self.load_error() {
             return Err((503, e.into()));
         }
         let Some(path) = &self.jobs_path else {
             return Ok(());
         };
-        let mut root = Value::obj();
-        root.push("jobs", Value::Arr(jobs.iter().map(Job::to_json).collect()));
-        let result = write_atomic_private(path, root.to_json().as_bytes());
+        let result = write_atomic_private(path, bytes);
         self.retry_save.store(result.is_err(), Ordering::Relaxed);
-        result.map_err(|e| {
-            let msg = format!("Cannot save jobs.json: {e}");
-            eprintln!("core-engine: {msg}");
-            self.events.add("download", &msg);
-            (500, msg)
-        })
+        match result {
+            Ok(()) => {
+                self.lock().last_saved = Some(Instant::now());
+                Ok(())
+            }
+            Err(e) => {
+                let msg = format!("Cannot save jobs.json: {e}");
+                eprintln!("core-engine: {msg}");
+                self.events.add("download", &msg);
+                Err((500, msg))
+            }
+        }
     }
+}
+
+fn serialize_jobs(jobs: &[Job]) -> Vec<u8> {
+    let mut root = Value::obj();
+    root.push("jobs", Value::Arr(jobs.iter().map(Job::to_json).collect()));
+    root.to_json().into_bytes()
 }
 
 /// Unpacks any archive in `incoming` with `7z`, then atomically moves video + sidecar
@@ -1150,3 +1233,122 @@ fn unix_now() -> i64 {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod throttle_tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::AtomicU64;
+
+    #[test]
+    fn poll_throttles_progress_saves_but_persists_transitions_immediately() {
+        let dir = std::env::temp_dir().join(format!("ingest-throttle-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("lib");
+        let state = dir.join("state");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+
+        let status = Arc::new(Mutex::new("active".to_string()));
+        let done_bytes = Arc::new(AtomicU64::new(100));
+        let stop = Arc::new(AtomicBool::new(false));
+        let ln = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = ln.local_addr().unwrap();
+        let st_bg = status.clone();
+        let db_bg = done_bytes.clone();
+        let stop_bg = stop.clone();
+        let srv = std::thread::spawn(move || {
+            ln.set_nonblocking(true).unwrap();
+            while !stop_bg.load(Ordering::Relaxed) {
+                let Ok((mut s, _)) = ln.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let mut clen = 0usize;
+                loop {
+                    let mut l = String::new();
+                    if r.read_line(&mut l).unwrap_or(0) == 0 || l == "\r\n" {
+                        break;
+                    }
+                    if let Some(v) = l.to_ascii_lowercase().strip_prefix("content-length:") {
+                        clen = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body_in = vec![0u8; clen];
+                let _ = std::io::Read::read_exact(&mut r, &mut body_in);
+                let text = String::from_utf8_lossy(&body_in);
+                let resp = if text.contains("aria2.addUri") {
+                    let gid = text
+                        .split("\"gid\":\"")
+                        .nth(1)
+                        .and_then(|x| x.split('"').next())
+                        .unwrap_or("1111111111111111");
+                    format!(r#"{{"jsonrpc":"2.0","id":"1","result":"{gid}"}}"#)
+                } else {
+                    let cur_st = st_bg.lock().unwrap().clone();
+                    let db = db_bg.load(Ordering::Relaxed);
+                    format!(
+                        r#"{{"jsonrpc":"2.0","id":"1","result":{{"status":"{cur_st}","totalLength":"1000","completedLength":"{db}","downloadSpeed":"500"}}}}"#
+                    )
+                };
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",
+                    resp.len()
+                );
+            }
+        });
+
+        let aria = Aria2::new(format!("http://{addr}/jsonrpc"), String::new());
+        let events = Arc::new(Events::load(Some(&state)));
+        let ingest = Ingest::new(root, Some(&state), Some(aria), events);
+        ingest
+            .add_job(NewJob {
+                url: "http://10.0.0.5/Sample.2024.mkv".into(),
+                kind: "movie".into(),
+                title: "Sample".into(),
+                year: 2024,
+                season: 0,
+                episode: 0,
+            })
+            .unwrap();
+
+        let jobs_file = state.join("jobs.json");
+        // First poll transitions queued -> downloading: MUST save immediately!
+        ingest.poll_once();
+        let disk = std::fs::read_to_string(&jobs_file).unwrap();
+        assert!(disk.contains("\"state\":\"downloading\""), "{disk}");
+        assert!(disk.contains("\"done_bytes\":100"), "{disk}");
+
+        // Second poll only changes bytes (100 -> 250): must NOT rewrite jobs.json within 30s!
+        done_bytes.store(250, Ordering::Relaxed);
+        ingest.poll_once();
+        assert_eq!(ingest.list()[0].done_bytes, 250);
+        let disk2 = std::fs::read_to_string(&jobs_file).unwrap();
+        assert!(
+            disk2.contains("\"done_bytes\":100"),
+            "progress-only poll should be throttled: {disk2}"
+        );
+
+        // Once 30s has elapsed, a progress-only poll DOES persist!
+        ingest.lock().last_saved =
+            Some(Instant::now() - PROGRESS_SAVE_EVERY - Duration::from_secs(1));
+        done_bytes.store(400, Ordering::Relaxed);
+        ingest.poll_once();
+        let disk3 = std::fs::read_to_string(&jobs_file).unwrap();
+        assert!(disk3.contains("\"done_bytes\":400"), "{disk3}");
+
+        // State transition downloading -> paused persists immediately even right after a save!
+        *status.lock().unwrap() = "paused".into();
+        ingest.poll_once();
+        let disk4 = std::fs::read_to_string(&jobs_file).unwrap();
+        assert!(disk4.contains("\"state\":\"paused\""), "{disk4}");
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

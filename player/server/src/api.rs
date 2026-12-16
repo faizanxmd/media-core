@@ -1142,12 +1142,17 @@ fn stream(core: &Handle, req: &Request, id: &str) -> Response {
     let name = file.file_name().and_then(|n| n.to_str()).unwrap_or("");
     let ext = crate::catalog::ext(name);
     let mut r = serve_file(req, &file, video_mime(&ext));
-    if r.status < 300 && req.query("dl").is_some_and(|d| !d.is_empty()) {
-        let n = name.replace('"', "");
-        r = r.header(
-            "Content-Disposition",
-            &format!("attachment; filename=\"{n}\""),
-        );
+    if r.status < 300 {
+        if req.method != "HEAD" {
+            r = r.with_guard(app.track_http_stream());
+        }
+        if req.query("dl").is_some_and(|d| !d.is_empty()) {
+            let n = name.replace('"', "");
+            r = r.header(
+                "Content-Disposition",
+                &format!("attachment; filename=\"{n}\""),
+            );
+        }
     }
     r
 }
@@ -1178,6 +1183,7 @@ fn speedtest(req: &Request) -> Response {
             ("Cache-Control".into(), "no-store".into()),
         ],
         body: crate::http::Body::Repeat { chunk, len: n },
+        _guard: None,
     }
 }
 

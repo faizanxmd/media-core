@@ -80,6 +80,9 @@ struct Inner {
 }
 
 pub struct Watch {
+    /// Serialises disk flushes without holding `inner` across `fsync`.
+    /// Lock ordering: always acquire `save_mu` before `inner`.
+    save_mu: Mutex<()>,
     inner: Mutex<Inner>,
     path: Option<PathBuf>,
     /// The file was there but couldn't be read: never overwrite it.
@@ -90,6 +93,7 @@ impl Watch {
     /// Progress kept in memory only (no state folder).
     pub fn memory() -> Watch {
         Watch {
+            save_mu: Mutex::new(()),
             inner: Mutex::new(Inner {
                 m: BTreeMap::new(),
                 sequences: BTreeMap::new(),
@@ -237,6 +241,7 @@ impl Watch {
 
     /// Permanently disables disk writes for a deleted profile so in-flight flushes cannot resurrect its file.
     pub fn invalidate(&self) {
+        let _save = self.save_mu.lock().unwrap_or_else(|p| p.into_inner());
         let mut g = self.lock();
         g.m.clear();
         g.sequences.clear();
@@ -261,34 +266,44 @@ impl Watch {
         self.flush();
     }
 
-    /// Writes the record if anything changed.
+    /// Writes the record if anything changed, releasing `inner` before disk I/O + `fsync`.
     pub fn flush(&self) {
-        let mut g = self.lock();
-        if !g.dirty || self.readonly || g.disabled {
-            return;
-        }
+        let _save = self.save_mu.lock().unwrap_or_else(|p| p.into_inner());
         let Some(path) = &self.path else {
-            g.dirty = false;
+            self.lock().dirty = false;
             return;
         };
-        let mut v = Value::obj();
-        for (id, s) in &g.m {
-            let mut record = s.to_json();
-            if let Some(recent) = g.sequences.get(id) {
-                let mut sequences = Value::obj();
-                for (session, seq) in recent {
-                    sequences.push(session, *seq);
+        let data = {
+            let mut g = self.lock();
+            if !g.dirty || self.readonly || g.disabled {
+                return;
+            }
+            let mut v = Value::obj();
+            for (id, s) in &g.m {
+                let mut record = s.to_json();
+                if let Some(recent) = g.sequences.get(id) {
+                    let mut sequences = Value::obj();
+                    for (session, seq) in recent {
+                        sequences.push(session, *seq);
+                    }
+                    record.push("sequences", sequences);
                 }
-                record.push("sequences", sequences);
+                v.push(id, record);
             }
-            v.push(id, record);
-        }
-        match write_atomic(path, v.to_json().as_bytes()) {
+            g.dirty = false;
+            v.to_json().into_bytes()
+        };
+        match write_atomic(path, &data) {
             Ok(()) => {
-                g.dirty = false;
-                g.written = Instant::now();
+                self.lock().written = Instant::now();
             }
-            Err(e) => eprintln!("core-engine: saving {}: {e}", path.display()),
+            Err(e) => {
+                eprintln!("core-engine: saving {}: {e}", path.display());
+                let mut g = self.lock();
+                if !g.disabled {
+                    g.dirty = true;
+                }
+            }
         }
     }
 
@@ -375,4 +390,33 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
         let _ = std::fs::remove_file(&tmp);
     }
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flush_restores_dirty_flag_on_write_failure() {
+        let dir = std::env::temp_dir().join(format!("watch-dirty-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Put a regular file at `blocker` so `blocker/watch.json` cannot be created.
+        let blocker = dir.join("blocker");
+        std::fs::write(&blocker, b"x").unwrap();
+        let w = Watch::load(&blocker.join("watch.json"));
+        // Note: `load` fails to open under non-dir parent only if read_to_string gives NotFound or ENOTDIR;
+        // construct a writable Watch pointing at an unwritable target directly to test flush failure.
+        let mut w2 = Watch::memory();
+        w2.path = Some(blocker.join("watch.json"));
+        w2.progress("item1", 60_000, 120_000, false, 100.0);
+        assert!(w2.lock().dirty);
+        w2.flush();
+        assert!(
+            w2.lock().dirty,
+            "dirty flag must be restored when write_atomic fails"
+        );
+        drop(w);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

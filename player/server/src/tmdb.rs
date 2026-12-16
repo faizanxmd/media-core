@@ -36,6 +36,15 @@ pub struct Tmdb {
     failures: AtomicUsize,
 }
 
+/// Result of a TMDB title search: distinguishes a genuine empty/unmatched answer from a
+/// transient network/DNS/5xx/timeout failure (`NoAnswer`) so outages never poison `matches.json`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SearchOutcome {
+    Matched(i64),
+    NotFound,
+    NoAnswer,
+}
+
 impl Tmdb {
     pub fn new(state_dir: &Path, key: String) -> Tmdb {
         Tmdb {
@@ -88,18 +97,27 @@ impl Tmdb {
     }
 
     /// Fetches missing or stale metadata for movies, shows and seasons in `catalog`,
-    /// saving updated cache files atomically. Returns the number of titles/seasons fetched.
+    /// saving updated cache files atomically. Never holds `mu` across network calls, and
+    /// never caches transient outages as `0`. Returns the number of titles/seasons fetched.
     pub fn sync_catalog(&self, catalog: &Catalog) -> usize {
         if !self.configured() {
             return 0;
         }
-        let _guard = self.mu.lock().unwrap_or_else(|p| p.into_inner());
-        let _ = std::fs::create_dir_all(self.dir.join("img"));
+        let (mut matches, mut movies, mut shows, mut seasons) = {
+            let _guard = self.mu.lock().unwrap_or_else(|p| p.into_inner());
+            let _ = std::fs::create_dir_all(self.dir.join("img"));
+            (
+                read_map(&self.dir.join("matches.json")),
+                read_map(&self.dir.join("movies.json")),
+                read_map(&self.dir.join("shows.json")),
+                read_map(&self.dir.join("seasons.json")),
+            )
+        };
 
-        let mut matches = read_map(&self.dir.join("matches.json"));
-        let mut movies = read_map(&self.dir.join("movies.json"));
-        let mut shows = read_map(&self.dir.join("shows.json"));
-        let mut seasons = read_map(&self.dir.join("seasons.json"));
+        let mut new_matches: HashMap<String, Value> = HashMap::new();
+        let mut new_movies: HashMap<String, Value> = HashMap::new();
+        let mut new_shows: HashMap<String, Value> = HashMap::new();
+        let mut new_seasons: HashMap<String, Value> = HashMap::new();
 
         let mut updated = 0usize;
         let now = unix_now() as f64;
@@ -112,15 +130,27 @@ impl Tmdb {
             }
             let tid = match matches.get(folder) {
                 Some(m) => m.n("id") as i64,
-                None => {
-                    let found = self.search_movie(&it.title, it.year).unwrap_or(0);
-                    let mut m = Value::obj();
-                    m.push("id", found);
-                    m.push("at", now);
-                    matches.insert(folder.to_string(), m);
-                    updated += 1;
-                    found
-                }
+                None => match self.search_movie(&it.title, it.year) {
+                    SearchOutcome::Matched(found) => {
+                        let mut m = Value::obj();
+                        m.push("id", found);
+                        m.push("at", now);
+                        matches.insert(folder.to_string(), m.clone());
+                        new_matches.insert(folder.to_string(), m);
+                        updated += 1;
+                        found
+                    }
+                    SearchOutcome::NotFound => {
+                        let mut m = Value::obj();
+                        m.push("id", 0i64);
+                        m.push("at", now);
+                        matches.insert(folder.to_string(), m.clone());
+                        new_matches.insert(folder.to_string(), m);
+                        updated += 1;
+                        0
+                    }
+                    SearchOutcome::NoAnswer => 0,
+                },
             };
             if tid > 0 {
                 let key = tid.to_string();
@@ -129,7 +159,8 @@ impl Tmdb {
                     .is_some_and(|v| v.n("v") as i64 >= TMETA_VERSION);
                 if !fresh {
                     if let Some(meta) = self.fetch_movie(tid) {
-                        movies.insert(key, meta);
+                        movies.insert(key.clone(), meta.clone());
+                        new_movies.insert(key, meta);
                         updated += 1;
                     }
                 }
@@ -144,15 +175,27 @@ impl Tmdb {
             }
             let tid = match matches.get(folder) {
                 Some(m) => m.n("id") as i64,
-                None => {
-                    let found = self.search_tv(&show.title, show.year).unwrap_or(0);
-                    let mut m = Value::obj();
-                    m.push("id", found);
-                    m.push("at", now);
-                    matches.insert(folder.to_string(), m);
-                    updated += 1;
-                    found
-                }
+                None => match self.search_tv(&show.title, show.year) {
+                    SearchOutcome::Matched(found) => {
+                        let mut m = Value::obj();
+                        m.push("id", found);
+                        m.push("at", now);
+                        matches.insert(folder.to_string(), m.clone());
+                        new_matches.insert(folder.to_string(), m);
+                        updated += 1;
+                        found
+                    }
+                    SearchOutcome::NotFound => {
+                        let mut m = Value::obj();
+                        m.push("id", 0i64);
+                        m.push("at", now);
+                        matches.insert(folder.to_string(), m.clone());
+                        new_matches.insert(folder.to_string(), m);
+                        updated += 1;
+                        0
+                    }
+                    SearchOutcome::NoAnswer => 0,
+                },
             };
             if tid > 0 {
                 let key = tid.to_string();
@@ -162,7 +205,8 @@ impl Tmdb {
                 });
                 if !fresh {
                     if let Some(meta) = self.fetch_show(tid, now) {
-                        shows.insert(key, meta);
+                        shows.insert(key.clone(), meta.clone());
+                        new_shows.insert(key, meta);
                         updated += 1;
                     }
                 }
@@ -174,7 +218,8 @@ impl Tmdb {
                         .is_none_or(|s| airing && now - s.n("at") > AIRING_RECHECK);
                     if stale {
                         if let Some(sm) = self.fetch_season(tid, sn.season, now) {
-                            seasons.insert(skey, sm);
+                            seasons.insert(skey.clone(), sm.clone());
+                            new_seasons.insert(skey, sm);
                             updated += 1;
                         }
                     }
@@ -183,10 +228,34 @@ impl Tmdb {
         }
 
         if updated > 0 {
-            save_map(&self.dir.join("matches.json"), &matches);
-            save_map(&self.dir.join("movies.json"), &movies);
-            save_map(&self.dir.join("shows.json"), &shows);
-            save_map(&self.dir.join("seasons.json"), &seasons);
+            let _guard = self.mu.lock().unwrap_or_else(|p| p.into_inner());
+            if !new_matches.is_empty() {
+                let path = self.dir.join("matches.json");
+                let mut disk = read_map(&path);
+                for (k, v) in new_matches {
+                    // Never clobber a concurrent `pin()` written while sync was in flight.
+                    disk.entry(k).or_insert(v);
+                }
+                save_map(&path, &disk);
+            }
+            if !new_movies.is_empty() {
+                let path = self.dir.join("movies.json");
+                let mut disk = read_map(&path);
+                disk.extend(new_movies);
+                save_map(&path, &disk);
+            }
+            if !new_shows.is_empty() {
+                let path = self.dir.join("shows.json");
+                let mut disk = read_map(&path);
+                disk.extend(new_shows);
+                save_map(&path, &disk);
+            }
+            if !new_seasons.is_empty() {
+                let path = self.dir.join("seasons.json");
+                let mut disk = read_map(&path);
+                disk.extend(new_seasons);
+                save_map(&path, &disk);
+            }
         }
         updated
     }
@@ -218,40 +287,47 @@ impl Tmdb {
         got
     }
 
-    fn search_movie(&self, title: &str, year: i32) -> Option<i64> {
+    fn search_movie(&self, title: &str, year: i32) -> SearchOutcome {
         self.search_one(Kind::Movie, title, year)
     }
 
-    fn search_tv(&self, title: &str, year: i32) -> Option<i64> {
+    fn search_tv(&self, title: &str, year: i32) -> SearchOutcome {
         self.search_one(Kind::Show, title, year)
     }
 
     /// The one result that really is this title: the name matches (or TMDB gave none to
-    /// judge by) and the year is within one. Anything less stays unmatched, for a person.
-    fn search_one(&self, kind: Kind, title: &str, year: i32) -> Option<i64> {
+    /// judge by) and the year is within one. Distinguishes a genuine miss (`NotFound`) from
+    /// an outage (`NoAnswer`).
+    fn search_one(&self, kind: Kind, title: &str, year: i32) -> SearchOutcome {
         let (path, year_key) = search_path(kind);
         let mut params = vec![("query", title.to_string())];
         if year > 0 {
             params.push((year_key, year.to_string()));
         }
-        let v = self.get_json(path, &params)?;
+        let Some(v) = self.get_json(path, &params) else {
+            return SearchOutcome::NoAnswer;
+        };
         if let Some(id) = pick(
             v.get("results").map(Value::arr).unwrap_or_default(),
             title,
             year,
         ) {
-            return Some(id);
+            return SearchOutcome::Matched(id);
         }
         if year > 0 {
             // Release years differ by country; a wider look still needs the name to match.
-            let v2 = self.get_json(path, &[("query", title.to_string())])?;
-            return pick(
+            let Some(v2) = self.get_json(path, &[("query", title.to_string())]) else {
+                return SearchOutcome::NoAnswer;
+            };
+            if let Some(id) = pick(
                 v2.get("results").map(Value::arr).unwrap_or_default(),
                 title,
                 year,
-            );
+            ) {
+                return SearchOutcome::Matched(id);
+            }
         }
-        None
+        SearchOutcome::NotFound
     }
 
     /// Candidates for a person to choose from: id, title, year, poster and overview.
@@ -291,7 +367,8 @@ impl Tmdb {
     }
 
     /// Sets a film's or show's TMDB title by hand: its details (and the seasons given) are
-    /// fetched now, and the choice is kept through later syncs.
+    /// fetched now (without holding `mu` across the network), and the choice is kept through
+    /// later syncs.
     pub fn pin(&self, folder: &str, kind: Kind, id: i64, seasons: &[i32]) -> Result<(), String> {
         if !self.configured() {
             return Err("TMDB has no key".into());
@@ -299,34 +376,45 @@ impl Tmdb {
         if folder.is_empty() || id <= 0 {
             return Err("nothing to match".into());
         }
-        let _guard = self.mu.lock().unwrap_or_else(|p| p.into_inner());
         let now = unix_now() as f64;
         let no_answer = || "TMDB didn't answer; try again".to_string();
         let key = id.to_string();
-        match kind {
-            Kind::Movie => {
-                let meta = self.fetch_movie(id).ok_or_else(no_answer)?;
-                let path = self.dir.join("movies.json");
-                let mut movies = read_map(&path);
-                movies.insert(key, meta);
-                save_map(&path, &movies);
-            }
+        let (movie_meta, show_meta, season_metas) = match kind {
+            Kind::Movie => (
+                Some(self.fetch_movie(id).ok_or_else(no_answer)?),
+                None,
+                Vec::new(),
+            ),
             Kind::Show => {
                 let meta = self.fetch_show(id, now).ok_or_else(no_answer)?;
-                let path = self.dir.join("shows.json");
-                let mut shows = read_map(&path);
-                shows.insert(key, meta);
-                save_map(&path, &shows);
-                let spath = self.dir.join("seasons.json");
-                let mut all = read_map(&spath);
+                let mut sm_list = Vec::new();
                 for &n in seasons {
                     if let Some(sm) = self.fetch_season(id, n, now) {
-                        all.insert(format!("{id}/{n}"), sm);
+                        sm_list.push((format!("{id}/{n}"), sm));
                     }
                 }
-                save_map(&spath, &all);
+                (None, Some(meta), sm_list)
             }
             _ => return Err("only films and shows are matched".into()),
+        };
+
+        let _guard = self.mu.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(meta) = movie_meta {
+            let path = self.dir.join("movies.json");
+            let mut movies = read_map(&path);
+            movies.insert(key, meta);
+            save_map(&path, &movies);
+        } else if let Some(meta) = show_meta {
+            let path = self.dir.join("shows.json");
+            let mut shows = read_map(&path);
+            shows.insert(key, meta);
+            save_map(&path, &shows);
+            let spath = self.dir.join("seasons.json");
+            let mut all = read_map(&spath);
+            for (k, sm) in season_metas {
+                all.insert(k, sm);
+            }
+            save_map(&spath, &all);
         }
         let mpath = self.dir.join("matches.json");
         let mut matches = read_map(&mpath);
@@ -833,7 +921,17 @@ fn url_encode(s: &str) -> String {
 
 // ---------- lightweight HTTP/HTTPS GET ----------
 
+fn has_control_char(s: &str) -> bool {
+    s.bytes().any(|b| b < 0x20 || b == 0x7F)
+}
+
 pub(crate) fn fetch_bytes(url: &str, bearer: Option<&str>) -> std::io::Result<Vec<u8>> {
+    if has_control_char(url) || bearer.is_some_and(has_control_char) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "control character in URL or header",
+        ));
+    }
     if let Some(rest) = url.strip_prefix("http://") {
         fetch_http(rest, bearer)
     } else if url.starts_with("https://") {
@@ -844,12 +942,21 @@ pub(crate) fn fetch_bytes(url: &str, bearer: Option<&str>) -> std::io::Result<Ve
 }
 
 fn fetch_https_curl(url: &str, bearer: Option<&str>) -> std::io::Result<Vec<u8>> {
+    if has_control_char(url) || bearer.is_some_and(has_control_char) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "control character in URL or header",
+        ));
+    }
     // Pass URL and Authorization via stdin (`--config -`) so the API key never appears in `ps`.
-    let mut cfg = format!("url = \"{}\"\n", url.replace('"', "\\\""));
+    let mut cfg = format!(
+        "url = \"{}\"\n",
+        url.replace('\\', "\\\\").replace('"', "\\\"")
+    );
     if let Some(tok) = bearer {
         cfg.push_str(&format!(
             "header = \"Authorization: Bearer {}\"\n",
-            tok.replace('"', "\\\"")
+            tok.replace('\\', "\\\\").replace('"', "\\\"")
         ));
     }
     let mut child = Command::new("curl")
@@ -971,5 +1078,76 @@ mod tests {
         let mut bare = Value::obj();
         bare.push("id", 7);
         assert_eq!(pick(&[bare], "Anything", 2020), Some(7));
+    }
+
+    #[test]
+    fn rejects_control_characters_in_urls_and_tokens() {
+        for bad in [
+            "https://api.example.com/3/movie/1\noutput = /tmp/x",
+            "https://api.example.com/3/movie/1\r\nHost: evil",
+            "https://api.example.com/3/movie/\x001",
+            "https://api.example.com/3/movie/\x7f1",
+            "http://127.0.0.1:1/a\nb",
+        ] {
+            let err = fetch_bytes(bad, None).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{bad:?}");
+        }
+        let err = fetch_bytes(
+            "https://api.example.com/3/movie/1",
+            Some("tok\nurl = file:///etc/passwd"),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn outage_never_caches_zero_in_matches_json() {
+        let dir = std::env::temp_dir().join(format!("tmdb-outage-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("lib");
+        let state = dir.join("state");
+        let film = root.join("Movies/Skyline (2024)/Skyline (2024).mkv");
+        std::fs::create_dir_all(film.parent().unwrap()).unwrap();
+        std::fs::write(&film, [0u8; 32]).unwrap();
+        let cat = Catalog::scan(&root, Some(&state));
+
+        // Server that answers 503 Service Unavailable (transient outage).
+        let ln = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = ln.local_addr().unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        let srv = std::thread::spawn(move || {
+            ln.set_nonblocking(true).unwrap();
+            while !stop_bg.load(Ordering::Relaxed) {
+                let Ok((mut s, _)) = ln.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                loop {
+                    let mut l = String::new();
+                    if r.read_line(&mut l).unwrap_or(0) == 0 || l == "\r\n" {
+                        break;
+                    }
+                }
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                );
+            }
+        });
+
+        let tmdb = Tmdb::new(&state, "made-up-key".into())
+            .with_bases(format!("http://{addr}/3"), format!("http://{addr}/img"));
+        assert_eq!(tmdb.sync_catalog(&cat), 0);
+        assert!(tmdb.take_failures() >= 1);
+        assert!(
+            tmdb.matches().is_empty(),
+            "outage must NOT write id=0 to matches.json"
+        );
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv.join();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
