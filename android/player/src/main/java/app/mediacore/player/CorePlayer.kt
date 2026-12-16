@@ -519,8 +519,13 @@ class CorePlayer(
                 (session?.handle?.let { it != 0L } == true)
             if (want == sampling) return
             sampling = want
-            if (want) main.postDelayed(periodicSample, VSYNC_SAMPLE_INTERVAL_MS)
-            else main.removeCallbacks(periodicSample)
+            if (want) {
+                // Resuming: the last sample may be long stale, so take one at once.
+                sampleNow()
+                main.postDelayed(periodicSample, VSYNC_SAMPLE_INTERVAL_MS)
+            } else {
+                main.removeCallbacks(periodicSample)
+            }
         }
 
         private fun sampleNow() {

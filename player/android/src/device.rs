@@ -16,6 +16,10 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+/// A Choreographer sample older than this is no longer trusted (Kotlin samples every 2 s
+/// while playing).
+const VSYNC_ANCHOR_MAX_AGE_NS: i64 = 6_000_000_000;
+
 pub struct Device {
     pub caps: Caps,
     pub vm: Arc<JavaVM>,
@@ -152,7 +156,9 @@ impl Platform for Device {
 
     fn vsync_anchor_ns(&self) -> Option<i64> {
         let ns = self.vsync_phase_ns.load(Ordering::Acquire);
-        (ns > 0).then_some(ns)
+        // An old sample (after a long pause) has drifted off the real grid by the refresh
+        // rate's error times the refreshes since: frames go at their due time until a new one.
+        (ns > 0 && self.now_ns().saturating_sub(ns) <= VSYNC_ANCHOR_MAX_AGE_NS).then_some(ns)
     }
 
     fn boost_thread(&self) {
