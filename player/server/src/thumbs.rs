@@ -23,9 +23,9 @@ use coreplayer::Us;
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::sync::Mutex;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 /// Seconds between consecutive scrub thumbnails (matches `ThumbStore.every = 10`).
 pub const INTERVAL_SECS: i32 = 10;
@@ -100,18 +100,22 @@ impl Thumbs {
         n
     }
 
-    /// Generates missing or stale thumbnail strips for items in `cat`, one at a time.
+    /// Generates missing or stale thumbnail strips for items in `cat`, one at a time,
+    /// yielding immediately whenever `busy()` reports active playback.
     /// Returns the number of newly generated strips.
-    pub fn generate_missing(&self, cat: &Catalog) -> usize {
+    pub fn generate_missing(&self, cat: &Catalog, busy: &dyn Fn() -> bool) -> usize {
         let Some(dir) = &self.dir else {
             return 0;
         };
-        if !audio_decode::available() {
+        if !audio_decode::available() || busy() {
             return 0;
         }
         let _guard = self.gen_lock.lock().unwrap_or_else(|p| p.into_inner());
         let mut made = 0usize;
         for it in cat.items() {
+            if busy() {
+                break;
+            }
             let Some(file) = &it.file else {
                 continue;
             };
@@ -153,21 +157,25 @@ impl Thumbs {
                 continue;
             }
             let made_now = if upgrade {
-                match generate_mct2(file) {
-                    Some(bin) => {
+                match generate_mct2_unless(file, busy) {
+                    GenOutcome::Ok(bin) => {
                         let n = read_count(&bin).unwrap_or(0);
-                        write_atomic_private(&out_path, &bin).map(|_| n)
+                        match write_atomic_private(&out_path, &bin) {
+                            Ok(()) => GenOutcome::Ok(n),
+                            Err(_) => GenOutcome::Failed,
+                        }
                     }
-                    None => {
+                    GenOutcome::Failed => {
                         let _ = write_atomic_private(&marker, b"");
                         continue;
                     }
+                    GenOutcome::Preempted => break,
                 }
             } else {
-                generate_file(file, &out_path)
+                generate_file_unless(file, &out_path, busy)
             };
             match made_now {
-                Ok(n) if n > 0 => {
+                GenOutcome::Ok(n) if n > 0 => {
                     self.counts
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
@@ -178,7 +186,8 @@ impl Thumbs {
                         .remove(&it.id);
                     made += 1;
                 }
-                _ => {
+                GenOutcome::Preempted => break,
+                GenOutcome::Ok(_) | GenOutcome::Failed => {
                     self.failed
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
@@ -347,13 +356,133 @@ fn keyframes_of(video: &Path) -> Option<(Vec<Us>, Option<Us>)> {
     Some((kfs, duration))
 }
 
+/// Result of running a preemptible background command.
+#[derive(Debug)]
+pub(crate) enum RunOutcome {
+    /// Process ran to completion (inspect `status.success()`).
+    Done(Output),
+    /// Killed or skipped because `busy()` became `true` (active playback).
+    Preempted,
+}
+
+/// Builds an `ffmpeg` command at the lowest CPU (`nice -n 19`) and idle disk I/O
+/// (`ionice -c 3`) priority, capped to a single decoder thread so background jobs
+/// never compete with live playback.
+pub(crate) fn polite_ffmpeg() -> Command {
+    let nice = Path::new("/usr/bin/nice");
+    let ionice = Path::new("/usr/bin/ionice");
+    let mut c = match (nice.exists(), ionice.exists()) {
+        (true, true) => {
+            let mut c = Command::new(nice);
+            c.args(["-n", "19"])
+                .arg(ionice)
+                .args(["-c", "3"])
+                .arg(audio_decode::ffmpeg());
+            c
+        }
+        (true, false) => {
+            let mut c = Command::new(nice);
+            c.args(["-n", "19"]).arg(audio_decode::ffmpeg());
+            c
+        }
+        (false, true) => {
+            let mut c = Command::new(ionice);
+            c.args(["-c", "3"]).arg(audio_decode::ffmpeg());
+            c
+        }
+        (false, false) => Command::new(audio_decode::ffmpeg()),
+    };
+    c.args(["-hide_banner", "-nostdin", "-threads", "1"])
+        .stdin(Stdio::null());
+    c
+}
+
+/// Spawns `cmd`, drains its requested output pipes on reader threads so pipes never
+/// deadlock, and polls every 250 ms while checking `busy()`. The instant `busy()`
+/// becomes `true`, the child is killed and reaped and `RunOutcome::Preempted` is returned.
+pub(crate) fn run_preemptible(
+    cmd: &mut Command,
+    capture_stdout: bool,
+    capture_stderr: bool,
+    busy: &dyn Fn() -> bool,
+) -> std::io::Result<RunOutcome> {
+    if busy() {
+        return Ok(RunOutcome::Preempted);
+    }
+    cmd.stdout(if capture_stdout {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    })
+    .stderr(if capture_stderr {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    });
+    let mut child = cmd.spawn()?;
+    let out_reader = child.stdout.take().map(|mut r| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = r.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let err_reader = child.stderr.take().map(|mut r| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = r.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let mut preempted = false;
+    let status = loop {
+        if let Some(st) = child.try_wait()? {
+            break st;
+        }
+        if busy() {
+            preempted = true;
+            let _ = child.kill();
+            break child.wait()?;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    };
+    let stdout = out_reader.and_then(|h| h.join().ok()).unwrap_or_default();
+    let stderr = err_reader.and_then(|h| h.join().ok()).unwrap_or_default();
+    if preempted {
+        return Ok(RunOutcome::Preempted);
+    }
+    Ok(RunOutcome::Done(Output {
+        status,
+        stdout,
+        stderr,
+    }))
+}
+
+enum GenOutcome<T> {
+    Ok(T),
+    Failed,
+    Preempted,
+}
+
 /// An `MCT2` strip of `video`: the keyframe nearest each 10 s point, decoded by ffmpeg in one
 /// pass. None when the keyframes can't be had or ffmpeg's frames don't line up with them.
 pub fn generate_mct2(video: &Path) -> Option<Vec<u8>> {
-    let (kfs, duration) = keyframes_of(video)?;
+    match generate_mct2_unless(video, &|| false) {
+        GenOutcome::Ok(bin) => Some(bin),
+        GenOutcome::Failed | GenOutcome::Preempted => None,
+    }
+}
+
+fn generate_mct2_unless(video: &Path, busy: &dyn Fn() -> bool) -> GenOutcome<Vec<u8>> {
+    if busy() {
+        return GenOutcome::Preempted;
+    }
+    let Some((kfs, duration)) = keyframes_of(video) else {
+        return GenOutcome::Failed;
+    };
     let picks = pick_keyframes(&kfs, duration, Us::from_secs(INTERVAL_SECS as i64));
     if picks.is_empty() {
-        return None;
+        return GenOutcome::Failed;
     }
     let terms: Vec<String> = picks
         .iter()
@@ -363,17 +492,8 @@ pub fn generate_mct2(video: &Path) -> Option<Vec<u8>> {
         "select='{}',showinfo,scale=320:-2,format=yuvj420p",
         terms.join("+")
     );
-    let out = Command::new(audio_decode::ffmpeg())
-        .args([
-            "-hide_banner",
-            "-loglevel",
-            "info",
-            "-nostdin",
-            "-copyts",
-            "-skip_frame",
-            "nokey",
-            "-i",
-        ])
+    let mut cmd = polite_ffmpeg();
+    cmd.args(["-loglevel", "info", "-copyts", "-skip_frame", "nokey", "-i"])
         .arg(video)
         .args([
             "-map",
@@ -392,19 +512,21 @@ pub fn generate_mct2(video: &Path) -> Option<Vec<u8>> {
             "-vcodec",
             "mjpeg",
             "pipe:1",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .ok()?;
+        ]);
+    let out = match run_preemptible(&mut cmd, true, true, busy) {
+        Ok(RunOutcome::Done(out)) => out,
+        Ok(RunOutcome::Preempted) => return GenOutcome::Preempted,
+        Err(_) => return GenOutcome::Failed,
+    };
     if !out.status.success() {
-        return None;
+        return GenOutcome::Failed;
     }
     let frames = split_jpegs(&out.stdout);
     let times = shown_times(&String::from_utf8_lossy(&out.stderr));
-    match_frames(&picks, frames, &times)
-        .map(|(frames, pts)| encode_mct2(INTERVAL_SECS, &frames, &pts))
+    match match_frames(&picks, frames, &times) {
+        Some((frames, pts)) => GenOutcome::Ok(encode_mct2(INTERVAL_SECS, &frames, &pts)),
+        None => GenOutcome::Failed,
+    }
 }
 
 /// The `pts_time` of each frame ffmpeg's `showinfo` reports, in order.
@@ -459,19 +581,30 @@ pub fn generate_file(video: &Path, dest: &Path) -> std::io::Result<usize> {
     generate_mct1(video, dest)
 }
 
+fn generate_file_unless(video: &Path, dest: &Path, busy: &dyn Fn() -> bool) -> GenOutcome<usize> {
+    match generate_mct2_unless(video, busy) {
+        GenOutcome::Ok(bin) => match write_atomic_private(dest, &bin) {
+            Ok(()) => return GenOutcome::Ok(read_count(&bin).unwrap_or(0)),
+            Err(_) => return GenOutcome::Failed,
+        },
+        GenOutcome::Preempted => return GenOutcome::Preempted,
+        GenOutcome::Failed => {}
+    }
+    generate_mct1_unless(video, dest, busy)
+}
+
 /// Extracts keyframe-sampled 320px JPEGs every `INTERVAL_SECS` via `ffmpeg` and writes `MCT1`.
 pub fn generate_mct1(video: &Path, dest: &Path) -> std::io::Result<usize> {
+    match generate_mct1_unless(video, dest, &|| false) {
+        GenOutcome::Ok(n) => Ok(n),
+        GenOutcome::Failed | GenOutcome::Preempted => Ok(0),
+    }
+}
+
+fn generate_mct1_unless(video: &Path, dest: &Path, busy: &dyn Fn() -> bool) -> GenOutcome<usize> {
     let vf = format!("fps=1/{INTERVAL_SECS}:eof_action=pass,scale=320:-2,format=yuvj420p");
-    let out = Command::new(audio_decode::ffmpeg())
-        .args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-nostdin",
-            "-skip_frame",
-            "nokey",
-            "-i",
-        ])
+    let mut cmd = polite_ffmpeg();
+    cmd.args(["-loglevel", "error", "-skip_frame", "nokey", "-i"])
         .arg(video)
         .args([
             "-map",
@@ -488,21 +621,24 @@ pub fn generate_mct1(video: &Path, dest: &Path) -> std::io::Result<usize> {
             "-vcodec",
             "mjpeg",
             "pipe:1",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()?;
+        ]);
+    let out = match run_preemptible(&mut cmd, true, false, busy) {
+        Ok(RunOutcome::Done(out)) => out,
+        Ok(RunOutcome::Preempted) => return GenOutcome::Preempted,
+        Err(_) => return GenOutcome::Failed,
+    };
     if !out.status.success() {
-        return Ok(0);
+        return GenOutcome::Failed;
     }
     let frames = split_jpegs(&out.stdout);
     if frames.is_empty() {
-        return Ok(0);
+        return GenOutcome::Failed;
     }
     let bin = encode_mct1(INTERVAL_SECS, &frames);
-    write_atomic_private(dest, &bin)?;
-    Ok(frames.len())
+    if write_atomic_private(dest, &bin).is_err() {
+        return GenOutcome::Failed;
+    }
+    GenOutcome::Ok(frames.len())
 }
 
 /// Splits a concatenated `image2pipe` MJPEG byte stream into individual JPEG images,
@@ -691,5 +827,56 @@ mod tests {
         for f in &s.frames {
             assert!(f.starts_with(&[0xFF, 0xD8]) && f.ends_with(&[0xFF, 0xD9]));
         }
+    }
+
+    #[test]
+    fn run_preemptible_kills_running_child_immediately_when_busy_flips() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use std::time::Instant;
+
+        let busy = Arc::new(AtomicBool::new(false));
+        let busy_flip = busy.clone();
+        let flipper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            busy_flip.store(true, Ordering::SeqCst);
+        });
+        let started = Instant::now();
+        let mut cmd = Command::new("sleep");
+        cmd.arg("30");
+        let outcome = run_preemptible(&mut cmd, true, true, &|| busy.load(Ordering::SeqCst))
+            .expect("spawn sleep");
+        flipper.join().unwrap();
+        assert!(matches!(outcome, RunOutcome::Preempted));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "expected prompt preemption, took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn generate_missing_skips_when_busy_without_marking_failed() {
+        if !audio_decode::available() {
+            eprintln!("no ffmpeg: skipped");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("thumbs-busy-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("lib");
+        let state = dir.join("state");
+        let film = root.join("Movies/Clip (2024)/Clip (2024).mkv");
+        std::fs::create_dir_all(film.parent().unwrap()).unwrap();
+        let clip = Path::new(env!("CARGO_MANIFEST_DIR")).join("../core/tests/data/clip.mkv");
+        std::fs::copy(&clip, &film).unwrap();
+
+        let cat = Catalog::scan(&root, Some(&state));
+        let thumbs = Thumbs::new(Some(&state));
+        // Busy: does nothing and does NOT permanently poison the item in `failed`.
+        assert_eq!(thumbs.generate_missing(&cat, &|| true), 0);
+        assert!(thumbs.failed.lock().unwrap().is_empty());
+        // Idle: generates the strip cleanly.
+        assert_eq!(thumbs.generate_missing(&cat, &|| false), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

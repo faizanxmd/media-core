@@ -191,8 +191,9 @@ fn reads_what_the_go_engine_saved() {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs();
+    let v = core_engine::mediainfo::MI_VERSION;
     let info = format!(
-        r#"{{"{}":{{"size":300,"mtime":{mtime},"v":7,"info":{{"res":"4K","dur":5400,"chapters":[{{"start":0,"end":90,"title":"Intro"}},{{"start":90,"end":5000}},{{"start":5000,"end":5400,"title":"End Credits"}}]}}}}}}"#,
+        r#"{{"{}":{{"size":300,"mtime":{mtime},"v":{v},"info":{{"res":"4K","vbits":10,"ar":2.39,"dur":5400,"chapters":[{{"start":0,"end":90,"title":"Intro"}},{{"start":90,"end":5000}},{{"start":5000,"end":5400,"title":"End Credits"}}]}}}}}}"#,
         film.display()
     );
     touch(&state, "mediainfo.json", info.as_bytes());
@@ -221,6 +222,8 @@ fn reads_what_the_go_engine_saved() {
         .get(&path_id("Movies/A Film (2024)/A Film (2024).mkv"))
         .unwrap();
     assert_eq!(f.info.as_ref().unwrap().s("res"), "4K");
+    assert_eq!(f.info.as_ref().unwrap().n("ar"), 2.39);
+    assert_eq!(f.info.as_ref().unwrap().n("vbits") as i64, 10);
     assert_eq!(f.intro, Some((0.0, 90.0)));
     assert_eq!(f.credits, Some((5000.0, 5400.0)));
     assert_eq!(f.meta.as_ref().unwrap().s("poster"), "/p.jpg");
@@ -235,7 +238,21 @@ fn reads_what_the_go_engine_saved() {
     assert_eq!(e1.title, "The Start", "TMDB's episode name");
     assert_eq!(e1.meta.as_ref().unwrap().s("still"), "/e1.jpg");
 
+    // An older mediainfo version is ignored so entries re-probe cleanly on upgrade.
+    let stale_v = format!(
+        r#"{{"{}":{{"size":300,"mtime":{mtime},"v":{},"info":{{"res":"4K","dur":5400}}}}}}"#,
+        film.display(),
+        v - 1
+    );
+    touch(&state, "mediainfo.json", stale_v.as_bytes());
+    let c = Catalog::scan(&lib.root, Some(&state));
+    let f = c
+        .get(&path_id("Movies/A Film (2024)/A Film (2024).mkv"))
+        .unwrap();
+    assert!(f.info.is_none());
+
     // A changed file isn't described by details saved for the old one.
+    touch(&state, "mediainfo.json", info.as_bytes());
     std::fs::write(&film, [0u8; 301]).unwrap();
     let c = Catalog::scan(&lib.root, Some(&state));
     let f = c

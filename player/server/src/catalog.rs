@@ -242,6 +242,7 @@ const MINFO: &[&str] = &[
     "w",
     "chapters",
     "h",
+    "ar",
     "container",
     "acodec",
     "acodecs",
@@ -314,6 +315,9 @@ impl Saved {
         let media = as_map(read_json(&st.join("mediainfo.json")))
             .into_iter()
             .filter_map(|(k, e)| {
+                if (e.n("v") as i64) != crate::mediainfo::MI_VERSION {
+                    return None;
+                }
                 let info = e.get("info").filter(|i| matches!(i, Value::Obj(_)))?;
                 let info = as_struct(info, MINFO);
                 Some((k, (e.n("size") as i64, e.n("mtime") as i64, info)))

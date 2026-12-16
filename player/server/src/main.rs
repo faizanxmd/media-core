@@ -150,9 +150,16 @@ fn main() {
                 std::thread::sleep(std::time::Duration::from_secs(15));
                 let busy = || !bg.playing().is_empty();
                 loop {
-                    let n = bg.app().generate_thumbs();
+                    if busy() {
+                        std::thread::sleep(std::time::Duration::from_secs(20));
+                        continue;
+                    }
+                    let n = bg.app().generate_thumbs_unless(&busy);
                     if n > 0 {
                         eprintln!("core-engine: generated scrub thumbs for {n} item(s)");
+                    }
+                    if busy() {
+                        continue;
                     }
                     // Intros and credits, a few minutes' work at a time so new films still
                     // get their thumbs soon.
@@ -164,6 +171,9 @@ fn main() {
                             "core-engine: looked for intros and credits in {} file(s)",
                             pass.done
                         );
+                    }
+                    if busy() {
+                        continue;
                     }
                     if !pass.more {
                         bg.app().markers.wait(std::time::Duration::from_secs(600));

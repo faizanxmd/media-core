@@ -15,6 +15,7 @@
 use crate::audio_decode;
 use crate::catalog::{write_atomic_private, Catalog, Item, Kind};
 use crate::json::{self, Value};
+use crate::thumbs::{polite_ffmpeg, run_preemptible, RunOutcome};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -465,19 +466,10 @@ pub fn decode_print(bin: &[u8], size: i64, mtime: i64) -> Option<Print> {
 
 // ---------- Listening (ffmpeg) ----------
 
-/// ffmpeg at the lowest priority there is, so playback never waits on it.
-fn low_ffmpeg() -> Command {
-    let nice = Path::new("/usr/bin/nice");
-    let mut c = if nice.exists() {
-        let mut c = Command::new(nice);
-        c.args(["-n", "19"]).arg(audio_decode::ffmpeg());
-        c
-    } else {
-        Command::new(audio_decode::ffmpeg())
-    };
-    c.args(["-hide_banner", "-nostdin", "-threads", "2"])
-        .stdin(Stdio::null());
-    c
+enum Step<T> {
+    Ok(T),
+    Failed,
+    Preempted,
 }
 
 /// Whether this ffmpeg was built with chromaprint (looked at once).
@@ -495,8 +487,20 @@ pub fn chromaprint_available() -> bool {
 
 /// The raw chromaprint of `secs` of `file`'s first sound from `from` s.
 pub fn fingerprint(file: &Path, from: f64, secs: f64) -> Option<Vec<u32>> {
-    let out = low_ffmpeg()
-        .args(["-loglevel", "error"])
+    match fingerprint_unless(file, from, secs, &|| false) {
+        Step::Ok(v) => Some(v),
+        Step::Failed | Step::Preempted => None,
+    }
+}
+
+fn fingerprint_unless(
+    file: &Path,
+    from: f64,
+    secs: f64,
+    busy: &dyn Fn() -> bool,
+) -> Step<Vec<u32>> {
+    let mut cmd = polite_ffmpeg();
+    cmd.args(["-loglevel", "error"])
         .args([
             "-ss",
             &format!("{from:.3}"),
@@ -506,15 +510,16 @@ pub fn fingerprint(file: &Path, from: f64, secs: f64) -> Option<Vec<u32>> {
         ])
         .arg(file)
         .args(["-map", "0:a:0", "-vn", "-sn", "-dn", "-ac", "1"])
-        .args(["-f", "chromaprint", "-fp_format", "raw", "-"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
+        .args(["-f", "chromaprint", "-fp_format", "raw", "-"]);
+    let out = match run_preemptible(&mut cmd, true, false, busy) {
+        Ok(RunOutcome::Done(out)) => out,
+        Ok(RunOutcome::Preempted) => return Step::Preempted,
+        Err(_) => return Step::Failed,
+    };
     if !out.status.success() || out.stdout.len() < 4 {
-        return None;
+        return Step::Failed;
     }
-    Some(
+    Step::Ok(
         out.stdout
             .as_chunks::<4>()
             .0
@@ -534,30 +539,47 @@ pub fn duration_of(file: &Path) -> Option<f64> {
 }
 
 /// Black pictures and silence in `file` from `from` s on (seconds into the file).
+/// Uses keyframe-only video decoding (`-skip_frame:v nokey`) so 4K/1080p episodes stay fast.
 pub fn cues(file: &Path, from: f64) -> Option<(Vec<Span>, Vec<Span>)> {
-    let out = low_ffmpeg()
-        .args(["-loglevel", "info", "-ss", &format!("{from:.3}"), "-i"])
-        .arg(file)
-        .args(["-map", "0:V:0?", "-map", "0:a:0?", "-sn", "-dn"])
-        .args([
-            "-vf",
-            "fps=4,scale=160:-2,blackdetect=d=0.4:pic_th=0.90:pix_th=0.10",
-            "-af",
-            "silencedetect=n=-45dB:d=0.8",
-            "-f",
-            "null",
-            "-",
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()
-        .ok()?;
+    match cues_unless(file, from, &|| false) {
+        Step::Ok(v) => Some(v),
+        Step::Failed | Step::Preempted => None,
+    }
+}
+
+fn cues_unless(file: &Path, from: f64, busy: &dyn Fn() -> bool) -> Step<(Vec<Span>, Vec<Span>)> {
+    let mut cmd = polite_ffmpeg();
+    cmd.args([
+        "-loglevel",
+        "info",
+        "-ss",
+        &format!("{from:.3}"),
+        "-skip_frame:v",
+        "nokey",
+        "-i",
+    ])
+    .arg(file)
+    .args(["-map", "0:V:0?", "-map", "0:a:0?", "-sn", "-dn"])
+    .args([
+        "-vf",
+        "fps=4,scale=160:-2,blackdetect=d=0.4:pic_th=0.90:pix_th=0.10",
+        "-af",
+        "silencedetect=n=-45dB:d=0.8",
+        "-f",
+        "null",
+        "-",
+    ]);
+    let out = match run_preemptible(&mut cmd, false, true, busy) {
+        Ok(RunOutcome::Done(out)) => out,
+        Ok(RunOutcome::Preempted) => return Step::Preempted,
+        Err(_) => return Step::Failed,
+    };
     if !out.status.success() {
-        return None;
+        return Step::Failed;
     }
     let (black, silence) = parse_cues(&String::from_utf8_lossy(&out.stderr));
     let shift = |v: Vec<Span>| v.into_iter().map(|(a, b)| (a + from, b + from)).collect();
-    Some((shift(black), shift(silence)))
+    Step::Ok((shift(black), shift(silence)))
 }
 
 /// `blackdetect` and `silencedetect` spans from ffmpeg's log.
@@ -642,8 +664,10 @@ impl Markers {
         *g = false;
     }
 
-    /// Looks for intros and credits in files not looked at yet, for up to `budget`, never
-    /// while `busy()` (something is playing). Seasons first, then films.
+    /// Looks for intros and credits in TV episodes not looked at yet, for up to `budget`,
+    /// yielding immediately whenever `busy()` reports active playback. Movies are skipped
+    /// (only TV episodes use Skip Intro / Next Episode) and items whose chapters already
+    /// supply what is needed are never re-scanned.
     pub fn detect_missing(&self, cat: &Catalog, busy: &dyn Fn() -> bool, budget: Duration) -> Pass {
         let mut pass = Pass::default();
         let (Some(state), Some(dir)) = (self.state.clone(), self.dir()) else {
@@ -656,13 +680,8 @@ impl Markers {
         let started = Instant::now();
         let fp_ok = chromaprint_available();
         let mut entries = load(&state);
-        let idle = || {
-            while busy() {
-                std::thread::sleep(Duration::from_secs(20));
-            }
-        };
 
-        let mut groups: Vec<Vec<&Item>> = cat
+        let groups: Vec<Vec<&Item>> = cat
             .items()
             .iter()
             .filter(|s| s.kind == Kind::Season)
@@ -674,22 +693,14 @@ impl Markers {
                     .collect()
             })
             .collect();
-        groups.extend(
-            cat.movies
-                .iter()
-                .map(|&i| cat.item(i))
-                .filter(|m| m.file.is_some())
-                .map(|m| vec![m]),
-        );
         for eps in groups {
-            let peers = if eps[..].first().is_some_and(|e| e.kind == Kind::Episode) {
-                peers_in(eps.len())
-            } else {
-                0
-            };
+            let peers = peers_in(eps.len());
             let todo: Vec<bool> = eps
                 .iter()
                 .map(|e| {
+                    if e.intro.is_some() && e.credits.is_some() {
+                        return false;
+                    }
                     let k = key_of(e).unwrap_or_default();
                     !entries
                         .get(&k)
@@ -699,20 +710,37 @@ impl Markers {
             if !todo.contains(&true) {
                 continue;
             }
-            if started.elapsed() >= budget {
+            if busy() || started.elapsed() >= budget {
                 pass.more = true;
                 break;
             }
-            let prints: Vec<Option<Print>> = if fp_ok && peers > 0 {
-                eps.iter()
-                    .map(|e| {
-                        idle();
-                        print_of(e, &dir)
-                    })
-                    .collect()
-            } else {
-                vec![None; eps.len()]
-            };
+            // Only fingerprint episodes that need detection or sit within NEIGHBOURS of one.
+            let need_fp: Vec<bool> = (0..eps.len())
+                .map(|i| {
+                    fp_ok
+                        && peers > 0
+                        && (0..eps.len()).any(|j| todo[j] && i.abs_diff(j) <= NEIGHBOURS)
+                })
+                .collect();
+            let mut prints: Vec<Option<Print>> = vec![None; eps.len()];
+            let mut preempted = false;
+            for (i, e) in eps.iter().enumerate() {
+                if !need_fp[i] {
+                    continue;
+                }
+                match print_of_unless(e, &dir, busy) {
+                    Step::Ok(p) => prints[i] = Some(p),
+                    Step::Failed => {}
+                    Step::Preempted => {
+                        preempted = true;
+                        break;
+                    }
+                }
+            }
+            if preempted {
+                pass.more = true;
+                break;
+            }
             let refs: Vec<Option<&Print>> = prints.iter().map(Option::as_ref).collect();
             let shared = if peers > 0 {
                 season_markers(&refs)
@@ -723,6 +751,10 @@ impl Markers {
                 if !todo[k] {
                     continue;
                 }
+                if busy() {
+                    preempted = true;
+                    break;
+                }
                 let Some(key) = key_of(e) else { continue };
                 let (intro, mut credits) = shared[k];
                 let old = entries
@@ -731,16 +763,22 @@ impl Markers {
                 if credits.is_none() {
                     credits = old.and_then(|o| o.credits);
                 }
-                if credits.is_none() {
+                if credits.is_none() && e.credits.is_none() {
                     let dur = prints[k].as_ref().map(|p| p.dur).or_else(|| duration(e));
                     if let Some(dur) = dur {
-                        idle();
                         let from = (dur - cue_window(e.kind, dur)).max(0.0);
-                        credits = e
-                            .file
-                            .as_deref()
-                            .and_then(|f| cues(f, from))
-                            .and_then(|(b, s)| credits_from_cues(&b, &s, from, dur));
+                        if let Some(f) = e.file.as_deref() {
+                            match cues_unless(f, from, busy) {
+                                Step::Ok((b, s)) => {
+                                    credits = credits_from_cues(&b, &s, from, dur);
+                                }
+                                Step::Failed => {}
+                                Step::Preempted => {
+                                    preempted = true;
+                                    break;
+                                }
+                            }
+                        }
                     }
                 }
                 let intro = intro.or_else(|| old.and_then(|o| o.intro));
@@ -757,6 +795,10 @@ impl Markers {
                 pass.done += 1;
             }
             let _ = save(&state, &entries);
+            if preempted {
+                pass.more = true;
+                break;
+            }
         }
         pass
     }
@@ -776,20 +818,35 @@ fn duration(it: &Item) -> Option<f64> {
 }
 
 /// An episode's fingerprint, from `<dir>/<id>.fp` or heard now (and kept there).
-fn print_of(it: &Item, dir: &Path) -> Option<Print> {
+fn print_of_unless(it: &Item, dir: &Path, busy: &dyn Fn() -> bool) -> Step<Print> {
     let path = dir.join(format!("{}.fp", it.id));
     if let Some(p) = std::fs::read(&path)
         .ok()
         .and_then(|b| decode_print(&b, it.size, it.added))
     {
-        return Some(p);
+        return Step::Ok(p);
     }
-    let file = it.file.as_deref()?;
-    let dur = duration(it)?;
+    if busy() {
+        return Step::Preempted;
+    }
+    let Some(file) = it.file.as_deref() else {
+        return Step::Failed;
+    };
+    let Some(dur) = duration(it) else {
+        return Step::Failed;
+    };
     // Intros are in the first half and credits in the second, however short the file.
-    let head = fingerprint(file, 0.0, HEAD_SECS.min(dur * 0.5))?;
+    let head = match fingerprint_unless(file, 0.0, HEAD_SECS.min(dur * 0.5), busy) {
+        Step::Ok(v) => v,
+        Step::Failed => return Step::Failed,
+        Step::Preempted => return Step::Preempted,
+    };
     let tail_start = (dur - TAIL_SECS).max(dur * 0.5);
-    let tail = fingerprint(file, tail_start, dur - tail_start).unwrap_or_default();
+    let tail = match fingerprint_unless(file, tail_start, dur - tail_start, busy) {
+        Step::Ok(v) => v,
+        Step::Failed => Vec::new(),
+        Step::Preempted => return Step::Preempted,
+    };
     let p = Print {
         head,
         tail,
@@ -797,7 +854,7 @@ fn print_of(it: &Item, dir: &Path) -> Option<Print> {
         dur,
     };
     let _ = write_atomic_private(&path, &encode_print(it.size, it.added, &p));
-    Some(p)
+    Step::Ok(p)
 }
 
 #[cfg(test)]

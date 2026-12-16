@@ -93,7 +93,7 @@ fn near(got: f64, want: f64, tol: f64) -> bool {
 }
 
 #[test]
-fn episodes_get_their_shared_intro_and_credits_and_films_their_rolling_credits() {
+fn episodes_get_markers_while_films_and_chaptered_episodes_are_skipped() {
     let _one_at_a_time = crate::util::ffmpeg_lock();
     if !core_engine::audio_decode::available() || !markers::chromaprint_available() {
         eprintln!("no ffmpeg with chromaprint: skipped");
@@ -109,14 +109,46 @@ fn episodes_get_their_shared_intro_and_credits_and_films_their_rolling_credits()
         let tunes = [(at, 30.0, 1), (len - 31.0, 25.0, 2)];
         clip(&lib.root.join(rel), len, &tunes, k as u32 + 1, None);
     }
+    // A lone episode with rolling black credits: detected via keyframe-only video cues.
+    let lone = "TV Shows/Mini/Season 01/Mini - S01E01.mkv";
+    clip(&lib.root.join(lone), 80.0, &[], 8, Some(52.0));
+
+    // A film with rolling black credits: movies are NEVER video-scanned by markers.
     let film = "Movies/A Film (2020)/A Film (2020).mkv";
     clip(&lib.root.join(film), 80.0, &[], 9, Some(52.0));
 
+    // A chaptered episode whose mediainfo already carries Intro + End Credits: skipped completely.
+    let chap_rel = "TV Shows/Chaptered/Season 01/Chaptered - S01E01.mkv";
+    let chap_path = lib.root.join(chap_rel);
+    clip(&chap_path, 60.0, &[], 7, Some(40.0));
+    let chap_meta = std::fs::metadata(&chap_path).unwrap();
+    let chap_mtime = chap_meta
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
     let state = lib.dir.join("state");
+    let mi = format!(
+        r#"{{"{}":{{"size":{},"mtime":{chap_mtime},"v":{},"info":{{"dur":60,"chapters":[{{"start":5,"end":35,"title":"Intro"}},{{"start":35,"end":50}},{{"start":50,"end":60,"title":"End Credits"}}]}}}}}}"#,
+        chap_path.display(),
+        chap_meta.len(),
+        core_engine::mediainfo::MI_VERSION
+    );
+    crate::util::touch(&state, "mediainfo.json", mi.as_bytes());
+
     let mut cfg = Config::new(&lib.root);
     cfg.state = Some(state.clone());
     let core = Server::bind("127.0.0.1:0", cfg).unwrap().spawn();
     let app = core.app();
+
+    // Busy: immediately yields with more=true and caches nothing.
+    let busy_pass = app.detect_markers(&|| true, Duration::from_secs(600));
+    assert_eq!(busy_pass.done, 0);
+    assert!(busy_pass.more);
+    assert!(markers::load(&state).is_empty());
+
+    // Idle: processes the 3 season episodes + the 1 lone episode (4 total); skips the movie and chaptered episode.
     let pass = app.detect_markers(&|| false, Duration::from_secs(600));
     assert_eq!(pass.done, 4);
     assert!(!pass.more);
@@ -149,20 +181,32 @@ fn episodes_get_their_shared_intro_and_credits_and_films_their_rolling_credits()
             k + 1
         );
     }
+    let l = cat.get(&path_id(lone)).unwrap();
+    assert_eq!(l.intro, None);
+    let (a, b) = l.credits.expect("lone episode rolling credits");
+    assert!(
+        near(a, 52.0, 2.5) && near(b, 80.0, 0.5),
+        "lone episode credits {a}..{b}"
+    );
+
+    // Movie was never scanned.
     let f = cat.get(&path_id(film)).unwrap();
     assert_eq!(f.intro, None);
-    let (a, b) = f.credits.expect("rolling credits");
-    assert!(
-        near(a, 52.0, 0.5) && near(b, 80.0, 0.5),
-        "film credits {a}..{b}"
-    );
+    assert_eq!(f.credits, None);
+    assert!(!markers::load(&state).contains_key(&lib.root.join(film).to_string_lossy().to_string()));
+
+    // Chaptered episode kept its chapters and was never written to markers.json.
+    let ch = cat.get(&path_id(chap_rel)).unwrap();
+    assert_eq!(ch.intro, Some((5.0, 35.0)));
+    assert_eq!(ch.credits, Some((50.0, 60.0)));
+    assert!(!markers::load(&state).contains_key(&chap_path.to_string_lossy().to_string()));
 
     // Kept: the next pass listens to nothing, and a fresh catalog has the same markers.
     assert!(state.join("markers.json").is_file());
     let again = app.detect_markers(&|| false, Duration::from_secs(600));
     assert_eq!(again.done, 0);
     let fresh = core_engine::catalog::Catalog::scan(&lib.root, Some(&state));
-    assert_eq!(fresh.get(&path_id(film)).unwrap().credits, f.credits);
+    assert_eq!(fresh.get(&path_id(lone)).unwrap().credits, l.credits);
 
     // A new episode: it is listened to, and the others compared with it once more.
     let rel = format!("{season}/Show - S01E04.mkv");
