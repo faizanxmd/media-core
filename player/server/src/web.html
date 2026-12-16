@@ -493,6 +493,13 @@ function addedOn(t) {
   return d.toLocaleDateString(undefined, d.getFullYear() === now.getFullYear() ? { month: 'short', day: 'numeric' } : { month: 'short', year: 'numeric' });
 }
 const pad = n => String(n).padStart(2, '0');
+// Polled panels repaint every few seconds: rewriting the same markup would reset focus,
+// selections, half-confirmed buttons and scroll, so only write when it changed.
+function setHtml(el, html) {
+  if (!el || el._html === html) return false;
+  el.innerHTML = html; el._html = html;
+  return true;
+}
 const img = (p, size = 'w342') => p ? `/api/v1/img/${size}${p.startsWith('/') ? p : '/' + p}` : '';
 const ICON = {
   left: '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 8H3M7 4 3 8l4 4"/></svg>',
@@ -643,24 +650,24 @@ const LIVE = ['downloading', 'queued', 'unpacking', 'placing', 'paused'];
 function paintStripJobs() {
   const live = jobs.filter(j => LIVE.includes(j.state));
   $('sDl').classList.toggle('hide', !live.length);
-  if (!live.length) { $('sDl').innerHTML = ''; return; }
+  if (!live.length) { setHtml($('sDl'), ''); return; }
   const speed = live.reduce((a, j) => a + (j.state === 'downloading' ? j.speed_bps || 0 : 0), 0);
   const tot = live.reduce((a, j) => a + (j.total_bytes || 0), 0), got = live.reduce((a, j) => a + (j.done_bytes || 0), 0);
   const pct = tot ? Math.min(100, got * 100 / tot) : 0;
   const what = live.length === 1 ? `<b>${jobName(live[0])}</b>` : `<b class="num">${live.length}</b>`;
   const verb = live.length === 1 && live[0].state !== 'downloading' ? STATE[live[0].state] : 'Downloading';
-  $('sDl').innerHTML = `<span>${verb} ${what}${tot ? ` · <span class="num">${Math.floor(pct)}%</span>` : ''}${speed ? ` · <span class="num">${bytes(speed)}/s</span>` : ''}</span>`
-    + (tot ? `<span class="hair"><i style="width:${pct.toFixed(1)}%"></i></span>` : '');
+  setHtml($('sDl'), `<span>${verb} ${what}${tot ? ` · <span class="num">${Math.floor(pct)}%</span>` : ''}${speed ? ` · <span class="num">${bytes(speed)}/s</span>` : ''}</span>`
+    + (tot ? `<span class="hair"><i style="width:${pct.toFixed(1)}%"></i></span>` : ''));
 }
 function paintAsks() {
   const s = $('sPair');
   s.classList.toggle('hide', !waiting.length);
-  if (!waiting.length) { s.innerHTML = ''; return; }
+  if (!waiting.length) { setHtml(s, ''); return; }
   const w = waiting[0];
-  s.innerHTML = waiting.length === 1
-    ? `<span class="dot"></span><span><b>${esc(w.name)}</b> wants to pair</span><span><button class="tlink pri" type="button" data-a="player">Allow</button><button class="tlink" type="button" data-a="deny">Deny</button></span>`
+  const html = waiting.length === 1
+    ? `<span class="dot"></span><span><b>${esc(w.name)}</b> wants to pair</span><span><button class="tlink pri" type="button" data-a="player" data-c="${esc(w.code)}">Allow</button><button class="tlink" type="button" data-a="deny" data-c="${esc(w.code)}">Deny</button></span>`
     : `<span class="dot"></span><a href="#devices" style="color:inherit"><b class="num">${waiting.length}</b> devices want to pair</a>`;
-  s.querySelectorAll('button').forEach(b => b.onclick = () => answer(w.code, b.dataset.a, w.name));
+  if (setHtml(s, html)) s.querySelectorAll('button').forEach(b => b.onclick = () => answer(b.dataset.c, b.dataset.a, w.name));
 }
 async function answer(code, act, name) {
   try {
@@ -729,9 +736,16 @@ async function checkLink(url) {
     paintCheck(me);
   }
 }
+// Language codes ("en", "fre", "pt-BR") as names; anything already a name ("English") as is.
 function langs(a) {
-  try { const d = new Intl.DisplayNames(undefined, { type: 'language' }); return a.map(l => l === 'und' ? 'Unknown' : d.of(l) || l); }
-  catch { return a; }
+  let d = null;
+  try { d = new Intl.DisplayNames(undefined, { type: 'language' }); } catch {}
+  return a.map(l => {
+    const s = String(l ?? '').trim();
+    if (!s || s.toLowerCase() === 'und') return 'Unknown';
+    if (!d || !/^[a-z]{2,3}(-[a-z0-9]{2,8})*$/i.test(s)) return s;
+    try { return d.of(s) || s; } catch { return s; }
+  });
 }
 function paintCheck(c) {
   const box = $('check'), p = c.p || {}, g = p.guess || {}, m = p.media || {};
@@ -740,7 +754,7 @@ function paintCheck(c) {
   if (p.size) facts.push(['Size', bytes(p.size)]);
   if (p.size && !p.magnet) facts.push(['Time', `About ${dur(Math.ceil(p.size / SPEED / 60) * 60)} at 10 MB/s`]);
   if (!p.magnet && !c.err) facts.push(['Resumes', p.resumes ? 'Yes, if it stops it carries on' : 'No, if it stops it starts over']);
-  const pic = [m.res, m.hdr, m.vcodec, m.fps ? `${+m.fps.toFixed(3)} fps` : ''].filter(Boolean).join(' · ');
+  const pic = [m.res, m.hdr, m.vcodec, m.vbits > 0 ? `${m.vbits}-bit` : '', m.fps ? `${+m.fps.toFixed(3)} fps` : ''].filter(Boolean).join(' · ');
   if (pic) facts.push(['Picture', pic + (m.mbps ? ` · ${m.mbps} Mb/s` : '')]);
   if (m.tracks?.length) facts.push(['Sound', m.tracks.join(', ')]);
   if (m.subs?.length) facts.push(['Subtitles', langs(m.subs).join(', ') + (m.pgs ? ' (some are pictures)' : '')]);
@@ -758,9 +772,9 @@ function paintCheck(c) {
     <form class="who" id="checkWho" autocomplete="off">
       <select id="ckKind" aria-label="Type"><option value="movie"${show ? '' : ' selected'}>Film</option><option value="show"${show ? ' selected' : ''}>Show</option></select>
       <label class="field t"><input id="ckTitle" value="${esc(g.title || '')}" placeholder="Title" aria-label="Title"></label>
-      <label class="field y"><input id="ckYear" class="num" inputmode="numeric" value="${g.year || ''}" placeholder="Year" aria-label="Year"></label>
-      <label class="field se${show ? '' : ' hide'}"><input id="ckSeason" class="num" inputmode="numeric" value="${g.season || ''}" placeholder="S" aria-label="Season"></label>
-      <label class="field se${show ? '' : ' hide'}"><input id="ckEp" class="num" inputmode="numeric" value="${g.episode || ''}" placeholder="E" aria-label="Episode"></label>
+      <label class="field y"><input id="ckYear" class="num" inputmode="numeric" value="${esc(g.year || '')}" placeholder="Year" aria-label="Year"></label>
+      <label class="field se${show ? '' : ' hide'}"><input id="ckSeason" class="num" inputmode="numeric" value="${esc(g.season || '')}" placeholder="S" aria-label="Season"></label>
+      <label class="field se${show ? '' : ' hide'}"><input id="ckEp" class="num" inputmode="numeric" value="${esc(g.episode || '')}" placeholder="E" aria-label="Episode"></label>
     </form>
     ${warns.map(([k, t]) => `<div class="warn ${k}">${esc(t)}</div>`).join('')}
     ${facts.length ? `<dl class="facts">${facts.map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join('')}</dl>` : ''}
@@ -842,11 +856,11 @@ async function loadJobs() {
     }
   }
 }
-const jobName = j => esc(j.title || 'Download') + (j.year ? ` (${j.year})` : '') + (j.season ? ` · S${pad(j.season)}${j.episode ? 'E' + pad(j.episode) : ''}` : '');
+const jobName = j => esc((j.title || 'Download') + (j.year ? ` (${j.year})` : '') + (j.season ? ` · S${pad(j.season)}${j.episode ? 'E' + pad(j.episode) : ''}` : ''));
 function paintJobs() {
   const live = jobs.filter(j => LIVE.includes(j.state)), old = jobs.filter(j => !LIVE.includes(j.state));
   const act = (j, a, l, c = '') => `<button class="tlink ${c}" type="button" onclick="jobAct(${esc(JSON.stringify(j.id))},'${a}')">${l}</button>`;
-  $('jobs').innerHTML = `<div class="lbl">Active</div>` + (live.length ? `<div class="list">${live.map(j => {
+  let html = `<div class="lbl">Active</div>` + (live.length ? `<div class="list">${live.map(j => {
     const pct = j.total_bytes ? Math.min(100, j.done_bytes * 100 / j.total_bytes) : 0;
     const going = j.state === 'downloading';
     const importing = j.state === 'placing' || j.state === 'unpacking';
@@ -859,10 +873,11 @@ function paintJobs() {
       <div class="act">${j.state === 'paused' ? act(j, 'resume', 'Resume') : !importing ? act(j, 'pause', 'Pause') : ''}${!importing ? act(j, 'cancel', 'Cancel') : ''}</div>
     </div>`;
   }).join('')}</div>` : `<div class="none">None</div>`);
-  if (old.length) $('jobs').innerHTML += `<div class="gap"></div><div class="lbl">Finished<span class="spacer"></span><button class="tlink" type="button" onclick="clearJobs()">Clear</button></div>
+  if (old.length) html += `<div class="gap"></div><div class="lbl">Finished<span class="spacer"></span><button class="tlink" type="button" onclick="clearJobs()">Clear</button></div>
     <div class="list">${old.map(j => `<div class="row done">
       <div class="nm">${jobName(j)}${j.state === 'failed' ? `<small class="red">${esc(j.error || 'Failed')}</small>` : j.state === 'cancelled' ? '<small>Cancelled</small>' : ''}</div>
       <div class="v num">${j.total_bytes ? bytes(j.total_bytes) : ''}</div><div class="v">${j.created ? when(j.created) : ''}</div></div>`).join('')}</div>`;
+  setHtml($('jobs'), html);
 }
 window.jobAct = async (id, a) => { try { await api(`/api/jobs/${encodeURIComponent(id)}/${a}`, 'POST'); await loadJobs(); } catch (err) { fail(err); } };
 window.clearJobs = async () => { try { await api('/api/clear', 'POST'); await loadJobs(); } catch (err) { fail(err); } };
@@ -923,7 +938,7 @@ async function loadLibrary() {
   lib = [...(r.movies || []), ...(r.shows || [])];
   paintFilters();
   paintLibrary();
-  if (openId) openItem(openId);
+  if (openId) openItem(openId, true);
   for (const s of lib.filter(i => i.type === 'show' && !showFmt.has(i.id))) {
     api('/api/v1/item/' + encodeURIComponent(s.id)).then(d => {
       const ep = (d.item || d).seasons?.flatMap(x => x.episodes || []).find(e => e.info);
@@ -945,17 +960,17 @@ function paintLibrary() {
   $('libBody').innerHTML = mode === 'wall'
     ? `<div class="wall">${list.map(it => {
         const f = flagOf(it);
-        return `<button class="card" type="button" data-id="${esc(it.id)}"><div class="p">${art(it)}${f ? `<span class="flag">${f}</span>` : ''}</div>
-          <div class="tt" title="${esc(nameOf(it))}">${esc(nameOf(it))}</div><div class="mt num">${[yearOf(it), bytes(it.size)].filter(Boolean).join(' · ')}</div></button>`;
+        return `<button class="card" type="button" data-id="${esc(it.id)}"><div class="p">${art(it)}${f ? `<span class="flag">${esc(f)}</span>` : ''}</div>
+          <div class="tt" title="${esc(nameOf(it))}">${esc(nameOf(it))}</div><div class="mt num">${esc([yearOf(it), bytes(it.size)].filter(Boolean).join(' · '))}</div></button>`;
       }).join('')}</div>`
     : `<table><thead><tr><th class="c-th"></th>${th('title', 'Title')}${th('year', 'Year', 'c-y')}<th class="c-f">Format</th>${th('size', 'Size', 'c-s')}${th('added', 'Added', 'c-a')}<th class="c-st"></th></tr></thead><tbody>${list.map(it => {
         const f = flagOf(it);
         return `<tr data-id="${esc(it.id)}" tabindex="0"><td class="c-th"><div class="thumb">${art(it, 'w92')}</div></td>
           <td class="t" title="${esc(nameOf(it))}">${esc(nameOf(it))}</td>
-          <td class="y num c-y">${yearOf(it)}</td><td class="f c-f">${esc(fmt(it))}</td>
+          <td class="y num c-y">${esc(yearOf(it))}</td><td class="f c-f">${esc(fmt(it))}</td>
           <td class="c-s"><div class="size"><span class="hair"><i style="width:${((it.size || 0) / max * 100).toFixed(1)}%"></i></span><span class="num">${bytes(it.size)}</span></div></td>
           <td class="a num c-a" title="${it.added ? esc(new Date(it.added * 1000).toLocaleString()) : ''}">${addedOn(it.added)}</td>
-          <td class="c-st">${f ? `<span class="att">${f}</span>` : ''}</td></tr>`;
+          <td class="c-st">${f ? `<span class="att">${esc(f)}</span>` : ''}</td></tr>`;
       }).join('')}</tbody></table>`;
   pics($('libBody'));
 }
@@ -978,22 +993,25 @@ $('libBody').onclick = e => {
 $('libBody').onkeydown = e => { const t = e.target.closest('tr[data-id]'); if (t && e.key === 'Enter') location.hash = 'library/' + encodeURIComponent(t.dataset.id); };
 
 /* ---------- item record ---------- */
-let fixOpen = false;
+let fixOpen = false, recordSnap = '';
 function closeItem() {
-  openId = null; fixOpen = false;
+  openId = null; fixOpen = false; recordSnap = '';
   $('record').classList.add('hide'); $('record').innerHTML = '';
   $('libList').classList.remove('hide');
 }
-function openItem(id) {
+function openItem(id, soft = false) {
   const it = lib.find(i => i.id === id);
   if (openId !== id) fixOpen = false;
   openId = id;
   paintFilters();
   $('libList').classList.add('hide');
   $('record').classList.remove('hide');
-  if (!it) { $('record').innerHTML = lib.length ? `<div class="none">Not found</div>` : `<div class="skel" style="height:312px"></div>`; return; }
+  if (!it) { recordSnap = ''; $('record').innerHTML = lib.length ? `<div class="none">Not found</div>` : `<div class="skel" style="height:312px"></div>`; return; }
   const list = filtered(libFilter, $('libQ').value), idx = list.findIndex(x => x.id === id);
   const prev = idx > 0 ? list[idx - 1] : null, next = idx >= 0 ? list[idx + 1] : null;
+  const snap = JSON.stringify([it, prev?.id, next?.id]);
+  if (soft && snap === recordSnap && $('record').childElementCount) return;
+  recordSnap = snap;
   const nm = needsMatch(it), show = it.type === 'show';
   const meta = (show
     ? [yearOf(it), it.count ? it.count + ' episodes' : '', bytes(it.size)]
@@ -1060,7 +1078,7 @@ function specHtml(it) {
   if (!i && !it.file) return '';
   const row = (k, v) => v ? `<dt>${k}</dt><dd>${v}</dd>` : '';
   const dot = '<span class="sep q"> · </span>';
-  const video = i ? [i.vcodec, i.hdr, i.mbps ? `${i.mbps} Mb/s` : ''].filter(Boolean).map(esc).join(dot) : '';
+  const video = i ? [i.vcodec, i.vbits > 0 ? `${i.vbits}-bit` : '', i.hdr, i.mbps ? `${i.mbps} Mb/s` : ''].filter(Boolean).map(esc).join(dot) : '';
   const picture = i ? [i.w && i.h ? `${i.w}×${i.h}` : i.res, aspect(i.w, i.h, i.ar), fpsOf(i.fps)].filter(Boolean).map(esc).join(dot) : '';
   const audio = (i?.tracks?.length ? i.tracks : i?.audio ? [i.audio] : []).map((t, n) => `<div>${trackLine(t, i.track_titles?.[n])}</div>`).join('');
   // Inside the file: languages, and the format when there's only one kind to name.
@@ -1083,8 +1101,8 @@ function missHtml(it, full) {
   if (!gaps.length) return '';
   const have = new Map((full.seasons || []).map(s => [s.season, (s.episodes || []).length]));
   const n = gaps.reduce((a, g) => a + g.episodes.length, 0);
-  return `<section class="sec"><h3>Missing <span class="num">${n}</span></h3>${gaps.map(g => `<div class="mrow"><span class="k">Season ${g.season}</span>${
-    have.get(g.season) ? `<span class="miss">${g.episodes.map(e => `<span>S${pad(g.season)}E${pad(e)}</span>`).join('')}</span>`
+  return `<section class="sec"><h3>Missing <span class="num">${n}</span></h3>${gaps.map(g => `<div class="mrow"><span class="k">Season ${esc(g.season)}</span>${
+    have.get(g.season) ? `<span class="miss">${g.episodes.map(e => `<span>${esc(`S${pad(g.season)}E${pad(e)}`)}</span>`).join('')}</span>`
       : `<span class="v num">Missing all ${g.episodes.length}</span>`}</div>`).join('')}</section>`;
 }
 // Seasons fold: the first one starts open, the rest closed, and the choice sticks per show.
@@ -1094,9 +1112,9 @@ function epsHtml(full) {
   const open = seasonsOpen.get(full.id);
   return full.seasons.map(s => {
     const n = (s.episodes || []).length, on = open.has(String(s.season));
-    return `<div class="season" role="button" tabindex="0" aria-expanded="${on}" data-season="${esc(String(s.season ?? ''))}"><span class="sh"><i aria-hidden="true">${on ? '▾' : '▸'}</i>Season ${s.season ?? ''}<span class="q">· <span class="num">${n}</span> episode${n === 1 ? '' : 's'}</span></span><span class="spacer"></span>${s.id && s.size ? `<span class="d"><button class="tlink red" type="button" data-del="${esc(s.id)}" data-size="${s.size}" data-what="Season ${s.season}">Delete season · <span class="num">${bytes(s.size)}</span></button></span>` : ''}</div><div class="eps"${on ? '' : ' hidden'}>` + (s.episodes || []).map(e =>
-    `<div class="ep"><span class="c">E${pad(e.episode)}</span><span class="n">${esc(e.meta?.title || e.title || '')}</span><span class="s num">${esc([fmtOf(e.info), e.size ? bytes(e.size) : ''].filter(Boolean).join(' · '))}</span>`
-    + `<span class="d">${e.id && e.size ? `<button class="tlink red" type="button" data-del="${esc(e.id)}" data-size="${e.size}" data-what="S${pad(s.season)}E${pad(e.episode)}" aria-label="Delete S${pad(s.season)}E${pad(e.episode)}">Delete</button>` : ''}</span></div>`).join('') + '</div>';
+    return `<div class="season" role="button" tabindex="0" aria-expanded="${on}" data-season="${esc(String(s.season ?? ''))}"><span class="sh"><i aria-hidden="true">${on ? '▾' : '▸'}</i>Season ${esc(s.season ?? '')}<span class="q">· <span class="num">${n}</span> episode${n === 1 ? '' : 's'}</span></span><span class="spacer"></span>${s.id && s.size ? `<span class="d"><button class="tlink red" type="button" data-del="${esc(s.id)}" data-size="${esc(s.size)}" data-what="${esc(`Season ${s.season}`)}">Delete season · <span class="num">${bytes(s.size)}</span></button></span>` : ''}</div><div class="eps"${on ? '' : ' hidden'}>` + (s.episodes || []).map(e =>
+    `<div class="ep"><span class="c">${esc(`E${pad(e.episode)}`)}</span><span class="n">${esc(e.meta?.title || e.title || '')}</span><span class="s num">${esc([fmtOf(e.info), e.size ? bytes(e.size) : ''].filter(Boolean).join(' · '))}</span>`
+    + `<span class="d">${e.id && e.size ? `<button class="tlink red" type="button" data-del="${esc(e.id)}" data-size="${esc(e.size)}" data-what="${esc(`S${pad(s.season)}E${pad(e.episode)}`)}" aria-label="${esc(`Delete S${pad(s.season)}E${pad(e.episode)}`)}">Delete</button>` : ''}</span></div>`).join('') + '</div>';
   }).join('');
 }
 function wireSeasons(show) {
@@ -1165,7 +1183,7 @@ function paintMatch(it) {
   box.innerHTML = `<section class="sec"><h3>Match on TMDB</h3>
     <form class="mq" id="rFind" autocomplete="off">
       <label class="field">${ICON.search}<input id="rQ" value="${esc(it.title)}" aria-label="Title"></label>
-      <label class="field yr"><input id="rY" class="num" inputmode="numeric" placeholder="Year" value="${yearOf(it)}" aria-label="Year"></label>
+      <label class="field yr"><input id="rY" class="num" inputmode="numeric" placeholder="Year" value="${esc(yearOf(it))}" aria-label="Year"></label>
       <button class="btn" type="submit">Search</button>
     </form>
     <div class="cands" id="rHits"></div><div id="rPick"></div></section>`;
@@ -1177,14 +1195,14 @@ function paintMatch(it) {
       const r = await api(`/api/tmdb/search?kind=${it.type === 'show' ? 'show' : 'movie'}&q=${encodeURIComponent(q)}${y ? '&year=' + encodeURIComponent(y) : ''}`);
       if (openId !== it.id || !$('rHits')) return;
       const res = (r.results || []).slice(0, 8);
-      hits.innerHTML = res.length ? res.map(h => `<button class="cand" type="button" aria-pressed="false" data-t="${h.tmdb}" data-n="${esc(h.title)}${h.year ? ' (' + h.year + ')' : ''}">
+      hits.innerHTML = res.length ? res.map(h => `<button class="cand" type="button" aria-pressed="false" data-t="${esc(h.tmdb)}" data-n="${esc((h.title || '') + (h.year ? ' (' + h.year + ')' : ''))}">
         <span class="cp">${h.poster ? `<img data-src="${esc(img(h.poster, 'w92'))}" alt="">` : ''}</span>
-        <span style="min-width:0;margin:0"><b>${esc(h.title)}</b><span class="num">${h.year || ''}</span></span></button>`).join('')
+        <span style="min-width:0;margin:0"><b>${esc(h.title)}</b><span class="num">${esc(h.year || '')}</span></span></button>`).join('')
         : `<div class="quiet">No results</div>`;
       pics(hits);
       hits.querySelectorAll('.cand').forEach(b => b.onclick = () => {
         hits.querySelectorAll('.cand').forEach(x => x.setAttribute('aria-pressed', x === b));
-        $('rPick').innerHTML = `<div class="matchbar"><button class="btn pri" type="button" id="rUse">Match as ${b.dataset.n}</button></div>`;
+        $('rPick').innerHTML = `<div class="matchbar"><button class="btn pri" type="button" id="rUse">Match as ${esc(b.dataset.n)}</button></div>`;
         $('rUse').onclick = () => pick(it, Number(b.dataset.t));
       });
     } catch (err) { hits.innerHTML = `<div class="quiet" style="color:var(--red)">${esc(err.message)}</div>`; }
@@ -1197,7 +1215,7 @@ async function pick(it, tmdb) {
   try {
     await api('/api/library/match', 'POST', { id: it.id, tmdb });
     toast('Matched');
-    fixOpen = false; showFmt.delete(it.id);
+    fixOpen = false; showFmt.delete(it.id); recordSnap = '';
     await loadLibrary();
   } catch (err) { if ($('rUse')) $('rUse').disabled = false; fail(err); }
 }
@@ -1235,19 +1253,19 @@ async function pollDevices() {
 const KIND = { tv: 'TV', phone: 'Phone', macos: 'Mac', web: 'Browser', cli: 'Command line' };
 async function loadDevices() {
   await pollDevices();
-  $('asks').innerHTML = waiting.map(w => `<div class="pending">
+  setHtml($('asks'), waiting.map(w => `<div class="pending">
     <div class="nm">${esc(w.name)} wants to pair<small class="num">${esc([KIND[w.kind] || w.kind, w.address].filter(Boolean).join(' · '))} · code <span class="code">${esc(w.code)}</span></small></div>
     <div style="display:flex;gap:10px;flex-wrap:wrap">
       <button class="btn" type="button" onclick="answer(${esc(JSON.stringify(w.code))},'deny',${esc(JSON.stringify(w.name))})">Deny</button>
       <button class="btn" type="button" onclick="answer(${esc(JSON.stringify(w.code))},'admin',${esc(JSON.stringify(w.name))})">Allow as admin</button>
       <button class="btn pri" type="button" onclick="answer(${esc(JSON.stringify(w.code))},'player',${esc(JSON.stringify(w.name))})">Allow</button>
-    </div></div>`).join('') + (waiting.length ? '<div class="gap"></div>' : '');
-  $('devs').innerHTML = devices.length ? devices.map(d => `<div class="row dev">
+    </div></div>`).join('') + (waiting.length ? '<div class="gap"></div>' : ''));
+  setHtml($('devs'), devices.length ? devices.map(d => `<div class="row dev">
     <div class="nm">${esc(d.name)}</div>
     <div class="v">${esc(KIND[d.kind] || d.kind || '')}${d.role === 'admin' ? ' · Admin' : ''}</div>
     <div class="v num">${d.seen ? ago(d.seen) : ''}</div>
     <div class="act"><button class="tlink" type="button" onclick="revoke(this,${esc(JSON.stringify(d.id))},${esc(JSON.stringify(d.name))})">Remove</button></div>
-  </div>`).join('') : `<div class="none">None</div>`;
+  </div>`).join('') : `<div class="none">None</div>`);
 }
 window.revoke = async (btn, id, name) => {
   if (btn.dataset.sure !== '1') {
@@ -1270,22 +1288,22 @@ async function loadSystem() {
   if (sys.tmdb_ok === false) warns.push(['', 'TMDB is off', 'No key']);
   if (d.total && d.free < 15 * 1024 ** 3) warns.push([d.free < 5 * 1024 ** 3 ? 'err' : '', `${bytes(d.free)} free`, 'Disk']);
   $('warns').classList.toggle('hide', !warns.length);
-  $('warns').innerHTML = warns.map(([c, t, x]) => `<div class="line"><span class="msg ${c}">${esc(t)}</span><span class="x">${esc(x || '')}</span></div>`).join('');
+  setHtml($('warns'), warns.map(([c, t, x]) => `<div class="line"><span class="msg ${c}">${esc(t)}</span><span class="x">${esc(x || '')}</span></div>`).join(''));
   const memUsed = (mem.total || 0) - (mem.available || 0);
   const bar = (p, low) => `<span class="hair ${low ? 'low' : ''}"><i style="width:${Math.min(100, Math.max(0, p)).toFixed(1)}%"></i></span>`;
-  $('gauges').innerHTML = `
+  setHtml($('gauges'), `
     <div class="gauge"><h4>Disk</h4><div class="big">${bytes(d.free)}<small>free / ${bytes(d.total)}</small></div>${bar(d.total ? (1 - d.free / d.total) * 100 : 0, d.total && d.free / d.total < .08)}</div>
     <div class="gauge"><h4>Memory</h4><div class="big">${bytes(memUsed)}<small>/ ${bytes(mem.total)}</small></div>${bar(mem.total ? memUsed / mem.total * 100 : 0)}</div>
-    <div class="gauge"><h4>CPU</h4><div class="big">${Math.round(m.cpu || 0)}<small>%</small></div>${bar(m.cpu || 0)}</div>`;
+    <div class="gauge"><h4>CPU</h4><div class="big">${Math.round(m.cpu || 0)}<small>%</small></div>${bar(m.cpu || 0)}</div>`);
   const plays = pl.playing || [];
-  $('playing').innerHTML = plays.length ? `<div>${plays.map(p => {
+  setHtml($('playing'), plays.length ? `<div>${plays.map(p => {
     const what = p.show ? `${p.show} · S${pad(p.season)}E${pad(p.episode)}` : p.title;
     return `<div class="line"><span class="w">${esc(p.device)}</span><span class="t">${esc(what)}</span><span class="x num">${p.pos != null ? clock(p.pos) + (p.dur ? ' / ' + clock(p.dur) : '') : ''}</span></div>`;
-  }).join('')}</div>` : `<div class="none">None</div>`;
+  }).join('')}</div>` : `<div class="none">None</div>`);
   const evs = (ev.events || []).slice().sort((a, b) => b.at - a.at);
   $('btnEvClear').classList.toggle('hide', !evs.length);
-  $('events').innerHTML = evs.length ? `<div>${evs.slice(0, 20).map(e => `<div class="line"><span class="w num">${when(e.at)}</span><span class="msg ${/err|fail/i.test(e.kind) ? 'err' : ''}" title="${esc(e.message)}">${esc(e.message)}</span></div>`).join('')}</div>`
-    : `<div class="none">None</div>`;
+  setHtml($('events'), evs.length ? `<div>${evs.slice(0, 20).map(e => `<div class="line"><span class="w num">${when(e.at)}</span><span class="msg ${/err|fail/i.test(e.kind) ? 'err' : ''}" title="${esc(e.message)}">${esc(e.message)}</span></div>`).join('')}</div>`
+    : `<div class="none">None</div>`);
   const up = sys.uptime || 0, u = sys.update || {};
   $('engine').innerHTML = `v${esc(sys.version)} · Up ${up >= 86400 ? Math.floor(up / 86400) + 'd ' + Math.floor(up % 86400 / 3600) + 'h' : dur(up)}`
     + (u.available ? ` · <a href="https://github.com/faizanxmd/media-core/releases/latest" target="_blank" rel="noopener">${esc(u.latest)} available</a>` : '');
