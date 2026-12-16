@@ -81,6 +81,7 @@ pub const CUE_TIME: u32 = 0xB3;
 pub const CUE_TRACK_POSITIONS: u32 = 0xB7;
 pub const CUE_TRACK: u32 = 0xF7;
 pub const CUE_CLUSTER_POSITION: u32 = 0xF1;
+pub const CUE_RELATIVE_POSITION: u32 = 0xF0;
 
 pub const CHAPTERS: u32 = 0x1043A770;
 pub const EDITION_ENTRY: u32 = 0x45B9;

@@ -43,11 +43,16 @@ impl Format for Matroska {
     }
 }
 
-/// One keyframe index entry: a time and the cluster that holds it.
+/// Server-opened demuxers read local files in 256 KiB chunks; keep that size across forks.
+const FORK_CHUNK: usize = 256 * 1024;
+
+/// One keyframe index entry: a time, the cluster that holds it, and optionally the block's
+/// byte offset within the cluster's payload (`CueRelativePosition`, RFC 9559).
 #[derive(Clone, Copy, Debug)]
 struct Cue {
     time: Us,
     cluster: u64,
+    relative: Option<u64>,
 }
 
 pub struct Mkv {
@@ -135,7 +140,7 @@ impl Mkv {
 
     /// A fresh demuxer sharing everything `open` parsed, at the first cluster.
     fn forked(&self) -> Mkv {
-        let mut r = Reader::new(self.r.source().clone());
+        let mut r = Reader::with_chunk(self.r.source().clone(), FORK_CHUNK);
         r.jump(self.first_cluster);
         Mkv {
             r,
@@ -282,21 +287,27 @@ impl Mkv {
             }
             let mut time = 0u64;
             let mut pos = None;
+            let mut relative = None;
             children(r, e, |r, e| {
                 match e.id {
                     CUE_TIME => time = ebml::uint(r, e)?,
                     CUE_TRACK_POSITIONS => {
-                        let (mut track, mut cluster) = (0u64, None);
+                        let (mut track, mut cluster, mut rel) = (0u64, None, None);
                         children(r, e, |r, e| {
                             match e.id {
                                 CUE_TRACK => track = ebml::uint(r, e)?,
                                 CUE_CLUSTER_POSITION => cluster = Some(ebml::uint(r, e)?),
+                                CUE_RELATIVE_POSITION => rel = Some(ebml::uint(r, e)?),
                                 _ => {}
                             }
                             Ok(())
                         })?;
-                        if pos.is_none() && (main.is_none() || main == Some(track)) {
+                        if pos.is_none()
+                            && cluster.is_some()
+                            && (main.is_none() || main == Some(track))
+                        {
                             pos = cluster;
+                            relative = rel;
                         }
                     }
                     _ => {}
@@ -307,6 +318,7 @@ impl Mkv {
                 cues.push(Cue {
                     time: Us::from_ticks(time as i64, scale, 1_000_000_000),
                     cluster: seg.saturating_add(p),
+                    relative,
                 });
             }
             Ok(())
@@ -364,6 +376,69 @@ impl Mkv {
 
     fn ticks(&self, t: i64) -> Us {
         Us::from_ticks(t, self.scale_ns, 1_000_000_000)
+    }
+
+    /// Positions the reader inside a cued cluster at `rel` bytes past its payload start,
+    /// reading the cluster header and timestamp first. Falls back to `cluster_pos` if the
+    /// header or offset is invalid or out of bounds.
+    fn jump_relative(&mut self, cluster_pos: u64, rel: u64) -> Result<()> {
+        self.r.seek(cluster_pos);
+        let cl = match header(&mut self.r) {
+            Ok(e) if e.id == CLUSTER => e,
+            Ok(_) | Err(Error::Malformed(_) | Error::Eof) => {
+                self.r.jump(cluster_pos);
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        };
+        let Some(target) = cl.data.checked_add(rel) else {
+            self.r.jump(cluster_pos);
+            return Ok(());
+        };
+        let end_ok = cl.end().is_none_or(|end| target < end)
+            && self.segment_end.is_none_or(|end| target < end)
+            && self.r.len().is_none_or(|len| target < len);
+        if !end_ok {
+            self.r.jump(cluster_pos);
+            return Ok(());
+        }
+        // Read the cluster's timestamp before jumping into the middle of the cluster.
+        let mut ts = None;
+        let mut ts_end = cl.data;
+        while self.r.pos() < target {
+            let child = match header(&mut self.r) {
+                Ok(e) => e,
+                Err(Error::Malformed(_) | Error::Eof) => break,
+                Err(e) => return Err(e),
+            };
+            if child.id == CLUSTER_TIMESTAMP {
+                match ebml::uint(&mut self.r, &child) {
+                    Ok(v) => {
+                        ts = Some(v as i64);
+                        ts_end = child.end().unwrap_or(self.r.pos());
+                    }
+                    Err(Error::Malformed(_) | Error::Eof) => {}
+                    Err(e) => return Err(e),
+                }
+                break;
+            }
+            if matches!(child.id, SIMPLE_BLOCK | BLOCK_GROUP) || ids::is_top_level(child.id) {
+                break;
+            }
+            match child.end() {
+                Some(next) if next <= target => self.r.seek(next),
+                _ => break,
+            }
+        }
+        if let Some(cluster_ts) = ts.filter(|_| target >= ts_end) {
+            self.in_cluster = true;
+            self.cluster_end = cl.end();
+            self.cluster_ts = cluster_ts;
+            self.r.jump(target);
+        } else {
+            self.r.jump(cluster_pos);
+        }
+        Ok(())
     }
 
     /// Without Cues: bisect the file by cluster timestamps. About 20 small reads.
@@ -446,17 +521,24 @@ impl Demuxer for Mkv {
     fn seek(&mut self, to: Us) -> Result<Us> {
         self.pending.clear();
         self.in_cluster = false;
-        let (pos, time) = if self.cues.is_empty() {
-            self.bisect(to)?
+        self.cluster_end = None;
+        self.cluster_ts = 0;
+        if self.cues.is_empty() {
+            let (pos, time) = self.bisect(to)?;
+            self.r.jump(pos);
+            return Ok(time);
+        }
+        let i = self
+            .cues
+            .partition_point(|c| c.time <= to)
+            .saturating_sub(1);
+        let cue = self.cues[i];
+        if let Some(rel) = cue.relative {
+            self.jump_relative(cue.cluster, rel)?;
         } else {
-            let i = self
-                .cues
-                .partition_point(|c| c.time <= to)
-                .saturating_sub(1);
-            (self.cues[i].cluster, self.cues[i].time)
-        };
-        self.r.jump(pos);
-        Ok(time)
+            self.r.jump(cue.cluster);
+        }
+        Ok(cue.time)
     }
 
     fn select(&mut self, tracks: &[TrackId]) {
@@ -472,5 +554,178 @@ impl Demuxer for Mkv {
 
     fn fork(&self) -> Option<Box<dyn Demuxer>> {
         Some(Box::new(self.forked()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::io::ByteSource;
+
+    struct Mem(Vec<u8>);
+
+    impl ByteSource for Mem {
+        fn len(&self) -> Option<u64> {
+            Some(self.0.len() as u64)
+        }
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+            let o = offset as usize;
+            if o >= self.0.len() {
+                return Ok(0);
+            }
+            let n = buf.len().min(self.0.len() - o);
+            buf[..n].copy_from_slice(&self.0[o..o + n]);
+            Ok(n)
+        }
+    }
+
+    fn id_bytes(id: u32) -> Vec<u8> {
+        let raw = id.to_be_bytes();
+        let first = raw.iter().position(|&b| b != 0).unwrap_or(3);
+        raw[first..].to_vec()
+    }
+
+    fn size_vint(n: u64) -> Vec<u8> {
+        if n < 0x7F {
+            vec![0x80 | n as u8]
+        } else if n < 0x3FFF {
+            vec![0x40 | (n >> 8) as u8, n as u8]
+        } else {
+            let mut b = [0u8; 4];
+            b[0] = 0x10 | ((n >> 24) as u8 & 0x0F);
+            b[1] = (n >> 16) as u8;
+            b[2] = (n >> 8) as u8;
+            b[3] = n as u8;
+            b.to_vec()
+        }
+    }
+
+    fn elem(id: u32, body: &[u8]) -> Vec<u8> {
+        let mut out = id_bytes(id);
+        out.extend_from_slice(&size_vint(body.len() as u64));
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn uint_elem(id: u32, v: u64) -> Vec<u8> {
+        let raw = v.to_be_bytes();
+        let first = raw.iter().position(|&b| b != 0).unwrap_or(7);
+        elem(id, &raw[first..])
+    }
+
+    fn simple_block(track: u8, rel_ts: i16, key: bool, payload: &[u8]) -> Vec<u8> {
+        let mut body = Vec::with_capacity(4 + payload.len());
+        body.push(0x80 | track);
+        body.extend_from_slice(&rel_ts.to_be_bytes());
+        body.push(if key { 0x80 } else { 0x00 });
+        body.extend_from_slice(payload);
+        elem(SIMPLE_BLOCK, &body)
+    }
+
+    fn cue_point(time: u64, track: u64, cluster_pos: u64, relative: Option<u64>) -> Vec<u8> {
+        let mut pos = Vec::new();
+        pos.extend_from_slice(&uint_elem(CUE_TRACK, track));
+        pos.extend_from_slice(&uint_elem(CUE_CLUSTER_POSITION, cluster_pos));
+        if let Some(rel) = relative {
+            pos.extend_from_slice(&uint_elem(CUE_RELATIVE_POSITION, rel));
+        }
+        let mut cp = Vec::new();
+        cp.extend_from_slice(&uint_elem(CUE_TIME, time));
+        cp.extend_from_slice(&elem(CUE_TRACK_POSITIONS, &pos));
+        elem(CUE_POINT, &cp)
+    }
+
+    /// Builds a minimal Matroska file with one multi-keyframe cluster and cues referencing
+    /// both keyframes via `CueRelativePosition`, plus an optional bogus-offset third cue.
+    fn multi_keyframe_mkv(bad_rel: Option<u64>) -> Vec<u8> {
+        let ebml = elem(EBML, &elem(DOC_TYPE, b"matroska"));
+
+        let info = elem(INFO, &uint_elem(TIMESTAMP_SCALE, 1_000_000));
+
+        let mut video = Vec::new();
+        video.extend_from_slice(&uint_elem(PIXEL_WIDTH, 1920));
+        video.extend_from_slice(&uint_elem(PIXEL_HEIGHT, 1080));
+        let mut track_entry = Vec::new();
+        track_entry.extend_from_slice(&uint_elem(TRACK_NUMBER, 1));
+        track_entry.extend_from_slice(&uint_elem(TRACK_TYPE, 1));
+        track_entry.extend_from_slice(&elem(CODEC_ID, b"V_MPEG4/ISO/AVC"));
+        track_entry.extend_from_slice(&elem(VIDEO, &video));
+        let tracks = elem(TRACKS, &elem(TRACK_ENTRY, &track_entry));
+
+        // Build one cluster containing two keyframes separated by a delta frame.
+        let mut cluster_body = Vec::new();
+        cluster_body.extend_from_slice(&uint_elem(CLUSTER_TIMESTAMP, 1_000));
+        let rel_kf1 = cluster_body.len() as u64;
+        cluster_body.extend_from_slice(&simple_block(1, 0, true, &[0x11; 16]));
+        cluster_body.extend_from_slice(&simple_block(1, 500, false, &[0x22; 16]));
+        let rel_kf2 = cluster_body.len() as u64;
+        cluster_body.extend_from_slice(&simple_block(1, 2_000, true, &[0x33; 16]));
+        cluster_body.extend_from_slice(&simple_block(1, 2_500, false, &[0x44; 16]));
+        let cluster = elem(CLUSTER, &cluster_body);
+
+        // Compute the cluster's offset inside Segment by building SeekHead -> Info, Tracks, Cues.
+        // Put Cues before Cluster isn't needed if we know cluster's offset: compute iteratively.
+        let mut cluster_pos = 0u64;
+        let cues = loop {
+            let mut cues_body = Vec::new();
+            cues_body.extend_from_slice(&cue_point(1_000, 1, cluster_pos, Some(rel_kf1)));
+            cues_body.extend_from_slice(&cue_point(3_000, 1, cluster_pos, Some(rel_kf2)));
+            if let Some(rel) = bad_rel {
+                cues_body.extend_from_slice(&cue_point(4_000, 1, cluster_pos, Some(rel)));
+            }
+            let c = elem(CUES, &cues_body);
+            let actual = (info.len() + tracks.len() + c.len()) as u64;
+            if actual == cluster_pos {
+                break c;
+            }
+            cluster_pos = actual;
+        };
+
+        let mut seg_body = Vec::new();
+        seg_body.extend_from_slice(&info);
+        seg_body.extend_from_slice(&tracks);
+        seg_body.extend_from_slice(&cues);
+        seg_body.extend_from_slice(&cluster);
+        let segment = elem(SEGMENT, &seg_body);
+
+        let mut file = Vec::new();
+        file.extend_from_slice(&ebml);
+        file.extend_from_slice(&segment);
+        file
+    }
+
+    #[test]
+    fn seek_honors_cue_relative_position_inside_multi_keyframe_cluster() {
+        let bytes = multi_keyframe_mkv(None);
+        let mut mkv = Mkv::open(Reader::new(Arc::new(Mem(bytes)))).unwrap();
+        assert_eq!(mkv.keyframes(), &[Us::from_secs(1), Us::from_secs(3)]);
+
+        // Seeking to 3.2 s must jump directly to the second keyframe inside the cluster,
+        // skipping the 1.0 s keyframe and 1.5 s delta frame completely.
+        let kf = mkv.seek(Us::from_ms(3_200)).unwrap();
+        assert_eq!(kf, Us::from_secs(3));
+        let p = mkv.read().unwrap();
+        assert_eq!(p.pts, Us::from_secs(3));
+        assert!(p.key);
+        assert_eq!(p.data, vec![0x33; 16]);
+
+        let p2 = mkv.read().unwrap();
+        assert_eq!(p2.pts, Us::from_ms(3_500));
+        assert!(!p2.key);
+        assert_eq!(p2.data, vec![0x44; 16]);
+        assert!(matches!(mkv.read(), Err(Error::Eof)));
+    }
+
+    #[test]
+    fn invalid_cue_relative_position_falls_back_to_cluster_start() {
+        // An out-of-bounds CueRelativePosition must not fail: it falls back to cluster start.
+        let bytes = multi_keyframe_mkv(Some(999_999));
+        let mut mkv = Mkv::open(Reader::new(Arc::new(Mem(bytes)))).unwrap();
+        let kf = mkv.seek(Us::from_secs(4)).unwrap();
+        assert_eq!(kf, Us::from_secs(4));
+        let p = mkv.read().unwrap();
+        assert_eq!(p.pts, Us::from_secs(1));
+        assert!(p.key);
+        assert_eq!(p.data, vec![0x11; 16]);
     }
 }

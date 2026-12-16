@@ -339,7 +339,7 @@ pub(super) fn run(
         let mut attempt = None;
         if let Some(Job::Reread(at)) = job {
             raws = raw_tracks(demux.info());
-            doing = match reread(&core, &mut *demux, &roles, &mut place, at, gen) {
+            doing = match reread(&core, &mut *demux, &roles, &mut place, at, gen, rereading) {
                 Some(after) => {
                     // The old sound won't come again: nothing of it to skip after an error.
                     if let Some(old) = was.audio.filter(|&a| Some(a) != roles.audio) {
@@ -514,7 +514,16 @@ fn reread(
     place: &mut Place,
     at: Us,
     gen: u64,
+    rereading: Option<u64>,
 ) -> Option<u64> {
+    // An earlier switch still catching up: the stream past it is only partly here (the
+    // source holds the rest, kept for the player), and a new re-read would drop that for
+    // good. A seek starts clean instead. (The source refuses too while it keeps any.)
+    if rereading.is_some() {
+        core.log("sound switch: the last one is still catching up; seeking instead");
+        core.send(Msg::RereadFailed { gen });
+        return None;
+    }
     let (Some(after), Some(sound)) = (place.pos, roles.audio) else {
         core.send(Msg::RereadFailed { gen });
         return None;

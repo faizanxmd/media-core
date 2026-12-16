@@ -847,3 +847,100 @@ fn switching_sound_in_a_file_still_seeks() {
     assert!(r.errors().is_empty(), "{:?}", r.errors());
     r.close();
 }
+
+/// A second `reread` while the first still holds kept packets carries them on: the server
+/// won't send them again, so every picture past the first switch still arrives, once, in order.
+#[test]
+fn a_nested_reread_keeps_the_kept_pictures() {
+    let lib = Library::new();
+    lib.add("dual.mkv", FILM);
+    let srv = lib.serve();
+    let film = lib.root.join(FILM);
+    let mut d = CoreStreamDemuxer::open(&srv.url(FILM), HttpOptions::default()).unwrap();
+    d.select(&[0, 1]);
+    d.seek(Us::ZERO).unwrap();
+    let mut after = 0u64;
+    loop {
+        let p = d.read().unwrap();
+        after = after.max(p.pos);
+        if p.track == 0 && p.pts >= Us::from_secs(6) {
+            break;
+        }
+    }
+    // Let the server queue packets past `after` into the client before switching.
+    std::thread::sleep(Duration::from_millis(150));
+    d.select(&[0, 2]);
+    d.reread(Us::from_secs(2), &[2], after).unwrap();
+    assert!(d.has_kept(), "expected kept video packets after reread");
+    let kept = d.kept_bytes();
+    assert!(kept > 0);
+
+    // Straight back to the first sound: nothing kept is let go.
+    d.select(&[0, 1]);
+    let kf = d.reread(Us::from_secs(2), &[1], after).unwrap();
+    assert!(d.kept_bytes() >= kept);
+
+    let got = every_packet(&mut d);
+    assert!(!d.has_kept());
+    assert_eq!(d.kept_bytes(), 0);
+    let want = file_packets(&film, &[0, 1], kf);
+    for track in [0, 1] {
+        let mine: Vec<_> = got.iter().filter(|p| p.track == track).collect();
+        let file: Vec<_> = want
+            .iter()
+            .filter(|p| p.track == track && (track == 1 || p.pos > after))
+            .collect();
+        assert!(!mine.is_empty());
+        assert!(
+            mine == file,
+            "track {track}: got {}, the file {}",
+            mine.len(),
+            file.len()
+        );
+    }
+    let pictures = file_packets(&film, &[0], Us::MIN).len() as u64;
+    let sent = srv.stats().by_track.get(&0).map_or(0, |t| t.0);
+    assert!(sent <= pictures, "{sent} pictures sent of {pictures}");
+}
+
+/// Back-to-back audio switches while a seamless re-read is still catching up fall back
+/// cleanly to a seek instead of losing buffered video packets.
+#[test]
+fn back_to_back_sound_switches_never_lose_pictures() {
+    let lib = Library::new();
+    lib.add("dual.mkv", FILM);
+    let srv = lib.serve();
+    let mut r = start(&srv.url(FILM), lean());
+    r.wait(5.0, "ready", |r| r.phase() == Some(Phase::Ready));
+    assert_eq!(r.opened().audio, Some(1));
+    r.wait(6.0, "2 s in", |r| r.last_heard() > Us::from_secs(2));
+    // Fire back-to-back switches faster than a re-read can catch up.
+    r.p().select_audio(2);
+    std::thread::sleep(Duration::from_millis(15));
+    r.p().select_audio(1);
+    std::thread::sleep(Duration::from_millis(15));
+    r.p().select_audio(2);
+    let at = r.p().snapshot().position;
+    r.wait(8.0, "plays 3 s past rapid switches", |r| {
+        r.last_heard() > at + Us::from_secs(3)
+    });
+    assert_eq!(r.phase(), Some(Phase::Ready));
+    assert!(r.errors().is_empty(), "{:?}", r.errors());
+    let w = r.world.lock().unwrap();
+    // After settling on track 2, video frames advance monotonically with no missing stretch.
+    let shown: Vec<Us> = w
+        .shown
+        .iter()
+        .map(|(pts, _)| *pts)
+        .filter(|&p| p >= at + Us::from_secs(1) && p <= at + Us::from_secs(3))
+        .collect();
+    assert!(shown.len() >= 30, "too few frames shown: {}", shown.len());
+    assert!(
+        shown
+            .windows(2)
+            .all(|p| p[1] > p[0] && p[1] - p[0] < Us::from_ms(100)),
+        "frame gap after rapid audio switches: {shown:?}"
+    );
+    drop(w);
+    r.close();
+}

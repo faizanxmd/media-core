@@ -96,8 +96,6 @@ impl Default for Options {
 }
 
 impl Options {
-    /// Fits every buffer the player holds to a device with `ram` bytes: a tenth of it, at
-    /// least 96 MB, never more than set. A 4 GB TV keeps them; a 1 GB stick gets about 100 MB.
     /// The most the buffers above can hold, together.
     pub fn memory(&self) -> usize {
         self.buffer_bytes
@@ -107,15 +105,102 @@ impl Options {
             + self.http.cache
     }
 
+    /// Over `core://` there is no HTTP byte cache: move its budget into the forward packet
+    /// buffer and drop HTTP read-ahead before creating the queues and loader.
+    pub fn fit_uri(&mut self, uri: &str) {
+        if crate::stream::is_stream(uri) {
+            self.buffer_bytes = self.buffer_bytes.saturating_add(self.http.cache);
+            self.http.cache = 0;
+            self.http.read_ahead = 0;
+        }
+    }
+
+    /// Fits every buffer the player holds to a device with `ram` bytes: a tenth of it, at
+    /// least 96 MB, never more than set. A 4 GB TV keeps them; tighter 1.5–2 GB TVs shrink
+    /// subtitle bitmaps and back-history first so the forward packet buffer stays near 120 MB
+    /// or above instead of shrinking equally with everything else.
     pub fn fit_memory(&mut self, ram: u64) {
         let full = self.memory() as u64;
         let budget = (ram / 10).max(96 << 20).min(full);
-        let scale = |x: usize| (x as u64 * budget / full.max(1)) as usize;
-        self.buffer_bytes = scale(self.buffer_bytes);
-        self.history_bytes = scale(self.history_bytes);
-        self.audio_history_bytes = scale(self.audio_history_bytes);
-        self.subtitle_bitmap_bytes = scale(self.subtitle_bitmap_bytes);
-        self.http.cache = scale(self.http.cache);
+        if budget >= full {
+            self.http.read_ahead = self.http.read_ahead.min(self.http.cache / 2);
+            return;
+        }
+        let mut left = (full - budget) as usize;
+
+        // Trims `fields` (each `(value, floor)`) proportionally to their slack above `floor`,
+        // cutting exact `left.min(total_slack)` bytes.
+        fn trim(fields: &mut [(&mut usize, usize)], left: &mut usize) {
+            if *left == 0 {
+                return;
+            }
+            let slack: usize = fields
+                .iter()
+                .map(|(v, floor)| v.saturating_sub(*floor))
+                .sum();
+            if slack == 0 {
+                return;
+            }
+            if *left >= slack {
+                for (v, floor) in fields.iter_mut() {
+                    let take = v.saturating_sub(*floor);
+                    **v -= take;
+                    *left -= take;
+                }
+                return;
+            }
+            let want = *left;
+            let mut taken = 0usize;
+            for (v, floor) in fields.iter_mut() {
+                let s = v.saturating_sub(*floor);
+                let take = ((s as u128 * want as u128) / slack as u128) as usize;
+                **v -= take;
+                taken += take;
+            }
+            let mut rem = want - taken;
+            for (v, floor) in fields.iter_mut() {
+                if rem == 0 {
+                    break;
+                }
+                let extra = v.saturating_sub(*floor).min(rem);
+                **v -= extra;
+                rem -= extra;
+            }
+            *left = 0;
+        }
+
+        // 1. Shrink secondary pools (subtitle bitmaps, video/audio back-history) down to modest
+        //    floors before touching forward buffering.
+        let min_sub = self.subtitle_bitmap_bytes.min(6 << 20);
+        let min_hist = self.history_bytes.min(8 << 20);
+        let min_ahist = self.audio_history_bytes.min(2 << 20);
+        trim(
+            &mut [
+                (&mut self.subtitle_bitmap_bytes, min_sub),
+                (&mut self.history_bytes, min_hist),
+                (&mut self.audio_history_bytes, min_ahist),
+            ],
+            &mut left,
+        );
+
+        // 2. Next trim HTTP byte cache (down to 16 MiB) before touching `buffer_bytes`.
+        let min_http = self.http.cache.min(16 << 20);
+        trim(&mut [(&mut self.http.cache, min_http)], &mut left);
+
+        // 3. Trim `buffer_bytes` down to a 120 MiB floor (holds on >= 1.5 GB devices).
+        let min_buf = self.buffer_bytes.min(120 << 20);
+        trim(&mut [(&mut self.buffer_bytes, min_buf)], &mut left);
+
+        // 4. Below ~1.5 GB, scale the floored pools proportionally to stay within `budget`.
+        if left > 0 {
+            let cur = self.memory() as u64;
+            let scale = |x: usize| (x as u64 * budget / cur.max(1)) as usize;
+            self.buffer_bytes = scale(self.buffer_bytes);
+            self.history_bytes = scale(self.history_bytes);
+            self.audio_history_bytes = scale(self.audio_history_bytes);
+            self.subtitle_bitmap_bytes = scale(self.subtitle_bitmap_bytes);
+            self.http.cache = scale(self.http.cache);
+        }
         self.http.read_ahead = self.http.read_ahead.min(self.http.cache / 2);
     }
 }
@@ -323,8 +408,12 @@ impl Player {
         listener: Arc<dyn Listener>,
         opts: Options,
     ) -> Player {
+        let uri = match &start {
+            control::Start::Uri(u) => u.as_str(),
+            control::Start::Prepared(pw) => pw.uri(),
+        };
         let (tx, rx) = mpsc::channel();
-        let core = Arc::new(Core::new(platform, listener, opts, tx, halt));
+        let core = Arc::new(Core::new(uri, platform, listener, opts, tx, halt));
         // Until the file is open and the clock set, the position is where it will start.
         *lock(&core.asked) = Some(core.opts.start_at);
         let c = core.clone();
@@ -412,17 +501,94 @@ impl Drop for Player {
 
 #[cfg(test)]
 mod tests {
+    use super::core::Core;
     use super::Options;
+    use crate::io::Halt;
+    use crate::sim::{SimConfig, SimPlatform};
+    use std::sync::{mpsc, Arc};
+
+    const MIB: usize = 1 << 20;
+    const GIB: u64 = 1 << 30;
+
+    fn budget_for(ram: u64) -> usize {
+        let full = Options::default().memory() as u64;
+        (ram / 10).max(96 << 20).min(full) as usize
+    }
 
     #[test]
     fn buffers_fit_the_device() {
         let full = Options::default().memory();
         let mut tv = Options::default();
-        tv.fit_memory(4 << 30);
+        tv.fit_memory(4 * GIB);
         assert_eq!(tv.memory(), full);
         let mut stick = Options::default();
         stick.fit_memory(512 << 20);
         assert!((stick.memory() as i64 - (96 << 20)).abs() < 1 << 20);
         assert!(stick.http.read_ahead <= stick.http.cache / 2);
+    }
+
+    #[test]
+    fn fit_memory_prioritizes_forward_buffer_across_ram_tiers() {
+        let cases = [
+            // (ram, min_http_buf_mib, min_core_buf_mib)
+            (GIB, 75, 85),
+            (1536 << 20, 120, 135),
+            (2 * GIB, 155, 185),
+            (4 * GIB, 160, 200),
+        ];
+        for (ram, min_http_mib, min_core_mib) in cases {
+            let budget = budget_for(ram);
+            let mut http = Options::default();
+            http.fit_memory(ram);
+            assert!(
+                http.memory() <= budget,
+                "ram={ram}: memory {} > budget {budget}",
+                http.memory()
+            );
+            assert!(
+                http.buffer_bytes >= min_http_mib * MIB,
+                "ram={ram}: HTTP buffer_bytes={} MiB < {min_http_mib} MiB",
+                http.buffer_bytes / MIB
+            );
+            assert!(http.http.read_ahead <= http.http.cache / 2);
+
+            let mut stream = http.clone();
+            stream.fit_uri("core://10.0.0.2:9000/Movies/Sample/Sample.mkv");
+            assert_eq!(stream.http.cache, 0);
+            assert_eq!(stream.http.read_ahead, 0);
+            assert_eq!(stream.memory(), http.memory());
+            assert!(stream.memory() <= budget);
+            assert!(
+                stream.buffer_bytes >= min_core_mib * MIB,
+                "ram={ram}: core:// buffer_bytes={} MiB < {min_core_mib} MiB",
+                stream.buffer_bytes / MIB
+            );
+        }
+    }
+
+    #[test]
+    fn core_new_reclaims_http_cache_only_for_core_uris() {
+        let make = |uri: &str, ram: u64| {
+            let mut opts = Options::default();
+            opts.fit_memory(ram);
+            let (tx, _rx) = mpsc::channel();
+            let platform = Arc::new(SimPlatform::new(SimConfig::default()));
+            let listener = Arc::new(|_| {});
+            Core::new(uri, platform, listener, opts, tx, Arc::new(Halt::default()))
+        };
+
+        for ram in [GIB, 1536 << 20, 2 * GIB, 4 * GIB] {
+            let http = make("http://10.0.0.2:8080/Movies/Sample/Sample.mkv", ram);
+            let core = make("core://10.0.0.2:9000/Movies/Sample/Sample.mkv", ram);
+            assert!(http.opts.http.cache > 0);
+            assert_eq!(core.opts.http.cache, 0);
+            assert_eq!(core.opts.http.read_ahead, 0);
+            assert_eq!(
+                core.opts.buffer_bytes,
+                http.opts.buffer_bytes + http.opts.http.cache
+            );
+            assert_eq!(core.opts.memory(), http.opts.memory());
+            assert!(core.opts.memory() <= budget_for(ram));
+        }
     }
 }

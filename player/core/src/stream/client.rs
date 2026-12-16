@@ -67,6 +67,9 @@ struct State {
     /// go to the player once the re-read sound reaches it.
     kept: VecDeque<Packet>,
     kept_upto: u64,
+    /// The bytes in `kept`: they count against the queue's budget, so a re-read can't hold
+    /// more than the queue would.
+    kept_bytes: usize,
     /// The old seek's generation whose packets are kept, and the tracks that are not (the new
     /// sound: it comes again from the re-read).
     keep: Option<(u64, Vec<TrackId>)>,
@@ -112,6 +115,7 @@ impl CoreStreamSource {
                 queued: 0,
                 kept: VecDeque::new(),
                 kept_upto: 0,
+                kept_bytes: 0,
                 keep: None,
                 gen: 0,
                 selected: None,
@@ -206,7 +210,22 @@ impl State {
             return;
         }
         self.kept_upto = self.kept_upto.max(p.pos);
+        self.kept_bytes += p.data.len();
         self.kept.push_back(p);
+    }
+
+    /// Lets go of the kept stream.
+    fn clear_kept(&mut self) {
+        self.kept.clear();
+        self.kept_upto = 0;
+        self.kept_bytes = 0;
+    }
+
+    /// The next kept packet, out of the count.
+    fn pop_kept(&mut self) -> Option<Packet> {
+        let p = self.kept.pop_front()?;
+        self.kept_bytes -= p.data.len();
+        Some(p)
     }
 }
 
@@ -332,6 +351,18 @@ impl CoreStreamDemuxer {
         &self.src
     }
 
+    /// Whether a re-read's kept stream is still waiting to go to the player (another re-read
+    /// now would lose it).
+    pub fn has_kept(&self) -> bool {
+        let st = self.src.lock();
+        !st.kept.is_empty() || st.keep.is_some()
+    }
+
+    /// The bytes held in the kept stream.
+    pub fn kept_bytes(&self) -> usize {
+        self.src.lock().kept_bytes
+    }
+
     /// Opens a connection and the file on it, and starts its reader thread.
     fn connect(&mut self) -> Result<()> {
         if self.src.stopped(&self.src.lock()) {
@@ -418,8 +449,7 @@ impl CoreStreamDemuxer {
             st.eof = false;
             st.queue.clear();
             st.queued = 0;
-            st.kept.clear();
-            st.kept_upto = 0;
+            st.clear_kept();
             st.keep = None;
             st.last_in = Instant::now();
             st.selected = self.selected.clone();
@@ -523,15 +553,16 @@ impl CoreStreamDemuxer {
             let mut st = self.src.lock();
             let old = std::mem::replace(&mut st.gen, gen);
             let held = std::mem::take(&mut st.queue);
-            st.kept.clear();
-            st.kept_upto = 0;
+            let carried = std::mem::take(&mut st.kept);
+            st.clear_kept();
             st.keep = None;
             if let SeekKind::Reread(only, _) = &how {
                 // The stream so far goes on past where the server re-reads to: what is queued,
                 // and what is still on its way of the old seek, is kept (but the new sound,
-                // which comes again).
+                // which comes again). So is what an earlier re-read still keeps: the server
+                // won't send it again, and it comes before the queue.
                 st.keep = Some((old, only.clone()));
-                for p in held {
+                for p in carried.into_iter().chain(held) {
                     st.keep_packet(p);
                 }
             }
@@ -600,7 +631,9 @@ impl CoreStreamDemuxer {
                     None => st.eof || st.failed.is_some(),
                 };
                 if caught_up {
-                    if let Some(p) = st.kept.pop_front() {
+                    if let Some(p) = st.pop_kept() {
+                        // Room in the budget: the reader may be waiting on it.
+                        self.src.cv.notify_all();
                         return Ok(p);
                     }
                 }
@@ -711,11 +744,17 @@ impl Demuxer for CoreStreamDemuxer {
         {
             let mut st = self.src.lock();
             st.selected = self.selected.clone();
+            let kept_before = st.kept.len();
             st.kept.retain(|p| tracks.contains(&p.track));
+            if st.kept.len() != kept_before {
+                st.kept_bytes = st.kept.iter().map(|p| p.data.len()).sum();
+            }
             let before = st.queue.len();
             st.queue.retain(|p| tracks.contains(&p.track));
             if st.queue.len() != before {
                 st.queued = st.queue.iter().map(|p| p.data.len()).sum();
+            }
+            if st.kept.len() != kept_before || st.queue.len() != before {
                 self.src.cv.notify_all();
             }
         }
@@ -737,6 +776,7 @@ impl Demuxer for CoreStreamDemuxer {
 
     /// The server sends `only` from `to` and everything selected past `after`; the queue's
     /// packets (not read yet, so past `after`) go: they come again.
+    /// What an earlier re-read still keeps carries on into this one.
     fn reread(&mut self, to: Us, only: &[TrackId], after: u64) -> Result<Us> {
         if self.conn.is_none() || self.src.lock().dead.is_some() {
             self.drop_conn("broken");
@@ -775,11 +815,17 @@ impl Demuxer for CoreStreamDemuxer {
         // Packets already queued came unchanged: the next seek starts afresh. Before one, the
         // server has sent nothing of the track yet.
         let mut st = self.src.lock();
+        let kept_before = st.kept.len();
         st.kept.retain(|p| p.track != track);
+        if st.kept.len() != kept_before {
+            st.kept_bytes = st.kept.iter().map(|p| p.data.len()).sum();
+        }
         let before = st.queue.len();
         st.queue.retain(|p| p.track != track);
         if st.queue.len() != before {
             st.queued = st.queue.iter().map(|p| p.data.len()).sum();
+        }
+        if st.kept.len() != kept_before || st.queue.len() != before {
             self.src.cv.notify_all();
         }
         Ok(())
@@ -799,7 +845,7 @@ impl Drop for CoreStreamDemuxer {
         st.epoch += 1;
         st.queue.clear();
         st.queued = 0;
-        st.kept.clear();
+        st.clear_kept();
         self.src.cv.notify_all();
     }
 }
@@ -850,8 +896,10 @@ fn read_loop(src: Arc<CoreStreamSource>, epoch: u64, sock: TcpStream) {
                 if gen != st.gen || !st.wants(packet.track) {
                     break; // from before a seek, or a track no longer wanted
                 }
+                // The kept stream shares the budget (a re-read's sound still comes one packet
+                // at a time, so it always gets through to free it).
                 if st.queue.is_empty()
-                    || (st.queued + packet.data.len() <= src.queue_bytes
+                    || (st.queued + st.kept_bytes + packet.data.len() <= src.queue_bytes
                         && st.queue.len() < QUEUE_PACKETS)
                 {
                     st.queued += packet.data.len();
@@ -863,6 +911,8 @@ fn read_loop(src: Arc<CoreStreamSource>, epoch: u64, sock: TcpStream) {
             },
             ServerMsg::SeekOk { gen, keyframe } if gen == st.gen => {
                 st.seek_ok = Some(keyframe);
+                // The server has moved to `gen`: no packets of the old generation follow.
+                st.keep = None;
                 src.cv.notify_all();
             }
             ServerMsg::Eof { gen } if gen == st.gen => {
@@ -871,6 +921,7 @@ fn read_loop(src: Arc<CoreStreamSource>, epoch: u64, sock: TcpStream) {
             }
             ServerMsg::Error { gen, code, message } if gen == st.gen || gen == 0 => {
                 st.failed = Some((code, message));
+                st.keep = None;
                 src.cv.notify_all();
             }
             _ => {}
@@ -957,5 +1008,38 @@ mod tests {
         Transform::AudioPcm.apply_to(&mut local.tracks[1]);
         assert!(changed(&local, &film()).is_some());
         assert_eq!(changed(&manifest, &film()), None);
+    }
+
+    #[test]
+    fn kept_stream_tracks_bytes_and_drops_reread_tracks() {
+        let src = CoreStreamSource::new(None, 256 << 10);
+        let pkt = |track: TrackId, pos: u64, len: usize| Packet {
+            track,
+            pts: Us::ZERO,
+            dts: None,
+            duration: None,
+            key: false,
+            data: vec![0; len],
+            pos,
+        };
+        let mut st = src.lock();
+        st.selected = Some(vec![0, 2]);
+        st.keep = Some((1, vec![2]));
+        // Track 0 (video, selected, not re-read) is kept; track 2 (re-read) and track 1
+        // (no longer selected) are dropped.
+        st.keep_packet(pkt(0, 100, 1_000));
+        st.keep_packet(pkt(2, 150, 500));
+        st.keep_packet(pkt(1, 180, 500));
+        st.keep_packet(pkt(0, 250, 2_500));
+        assert_eq!(st.kept.len(), 2);
+        assert_eq!(st.kept_bytes, 3_500);
+        assert_eq!(st.kept_upto, 250);
+
+        assert_eq!(st.pop_kept().unwrap().pos, 100);
+        assert_eq!(st.kept_bytes, 2_500);
+        st.clear_kept();
+        assert!(st.kept.is_empty());
+        assert_eq!(st.kept_bytes, 0);
+        assert_eq!(st.kept_upto, 0);
     }
 }

@@ -45,6 +45,8 @@ impl Format for Mp4Format {
 const MAX_HEADER_BOX: u64 = 256 << 20;
 /// No real sample comes near this (a 4K I-frame is a few MB).
 const MAX_SAMPLE: u32 = 64 << 20;
+/// Server-opened demuxers read local files in 256 KiB chunks; keep that size across forks.
+const FORK_CHUNK: usize = 256 * 1024;
 
 /// A fragmented file: what reading its fragments needs, and how far it has got.
 struct Fragments {
@@ -563,7 +565,7 @@ impl Demuxer for Mp4 {
         }
         let n = self.defs.len();
         Some(Box::new(Mp4 {
-            r: Reader::new(self.r.source().clone()),
+            r: Reader::with_chunk(self.r.source().clone(), FORK_CHUNK),
             info: self.info.clone(),
             defs: self.defs.clone(),
             samples: self.samples.clone(),

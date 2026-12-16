@@ -170,12 +170,14 @@ impl Core {
     /// `halt` cuts off the film's network requests when the player closes: a new one, or
     /// the one a `Prewarm` opened the film under.
     pub fn new(
+        uri: &str,
         platform: Arc<dyn Platform>,
         listener: Arc<dyn Listener>,
         mut opts: Options,
         tx: Sender<Msg>,
         halt: Arc<Halt>,
     ) -> Core {
+        opts.fit_uri(uri);
         opts.http.halt = Some(halt.clone());
         let video = Queue::new(History {
             time: opts.history,
