@@ -624,7 +624,12 @@ impl P7ToP81 {
             .flatten()
         {
             Some(n) => (n, false),
-            None => (super::nal::split_annexb(data), true),
+            // Read as start codes only when it has them: a damaged length-prefixed unit is
+            // passed on as it came, not rebuilt from start codes found by chance in its data.
+            None if !prefixed || super::nal::starts_with_start_code(data) => {
+                (super::nal::split_annexb(data), true)
+            }
+            None => return,
         };
         let Some(first_mod) = nals
             .iter()
@@ -1283,6 +1288,41 @@ pub(crate) mod tests {
         let mut au = plain.clone();
         P7ToP81::new(4).convert(&mut au);
         assert_eq!(au, plain);
+    }
+
+    #[test]
+    fn start_codes_are_read_only_when_the_packet_has_them() {
+        let slice: &[u8] = &[1 << 1, 1, 0xAF, 0x00, 0x00, 0x03, 0x01];
+        let el: &[u8] = &[NAL_EL << 1, 1, 0x7E, 0x55, 0x66];
+        let rpu = Rpu::default();
+        let (p7, p8) = (rpu.nal(false), rpu.nal(true));
+        // Annex B in Matroska (lengths expected, start codes found): still converted.
+        let mut au = Vec::new();
+        for u in [slice, el, &p7[..]] {
+            au.extend_from_slice(&[0, 0, 0, 1]);
+            au.extend_from_slice(u);
+        }
+        let mut f = P7ToP81::new(4);
+        f.convert(&mut au);
+        let mut want = Vec::new();
+        for u in [slice, &p8[..]] {
+            want.extend_from_slice(&[0, 0, 0, 1]);
+            want.extend_from_slice(u);
+        }
+        assert_eq!(au, want);
+        // A damaged length-prefixed unit holding start-code-like bytes is passed on untouched,
+        // not rebuilt around them.
+        let mut bad = lp(&[slice], 4);
+        bad[3] = 0x7F; // the length now runs past the end
+        bad.extend_from_slice(&[0, 0, 1]);
+        bad.extend_from_slice(el);
+        bad.extend_from_slice(&[0, 0, 1]);
+        bad.extend_from_slice(&p7);
+        let before = bad.clone();
+        let mut f = P7ToP81::new(4);
+        f.convert(&mut bad);
+        assert_eq!(bad, before);
+        assert_eq!((f.converted, f.el_dropped), (0, 0));
     }
 
     #[test]

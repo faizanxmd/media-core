@@ -73,6 +73,8 @@ internal object NativePlayer {
     /** -1 turns subtitles off. */
     external fun selectSubtitle(h: Long, id: Int)
     external fun setVolume(h: Long, v: Float)
+    /** Updates live display vsync period (> 0) and Choreographer phase (> 0; < 0 clears). */
+    external fun nativeSetVsync(handle: Long, periodNs: Long, phaseNs: Long)
     /** Fills [out] (7 longs): phase, playing, position µs, duration µs, buffered µs, shown, dropped. */
     external fun snapshot(h: Long, out: LongArray)
     /** The stats panel's numbers as JSON. */

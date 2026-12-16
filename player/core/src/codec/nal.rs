@@ -126,19 +126,24 @@ pub fn annexb(nals: &[Vec<u8>]) -> Vec<u8> {
 
 /// Rewrites a length-prefixed access unit to start codes. With 4-byte lengths (nearly every
 /// file) this is done in place without moving a byte of picture data.
+///
+/// The lengths are checked before a byte changes. When they don't hold and the packet already
+/// starts with a start code (an Annex B stream muxed into Matroska as it was), it is left as
+/// it is rather than cut apart by lengths it never had.
 pub fn to_annexb(data: &mut Vec<u8>, length_size: usize) -> Result<()> {
-    let bad = || Error::malformed("NAL length runs past the packet");
+    if !lengths_hold(data, length_size) {
+        if starts_with_start_code(data) {
+            return Ok(());
+        }
+        return Err(Error::malformed("NAL length runs past the packet"));
+    }
     if length_size == 4 {
         let mut p = 0;
         while p + 4 <= data.len() {
             let n = u32::from_be_bytes([data[p], data[p + 1], data[p + 2], data[p + 3]]) as usize;
             data[p..p + 4].copy_from_slice(&START);
-            // Checked: a corrupt length near u32::MAX would wrap `p` on 32-bit and loop forever.
-            p = p
-                .checked_add(4)
-                .and_then(|x| x.checked_add(n))
-                .filter(|&e| e <= data.len())
-                .ok_or_else(bad)?;
+            // `lengths_hold` checked every step stays inside the packet.
+            p += 4 + n;
         }
         return Ok(());
     }
@@ -150,13 +155,91 @@ pub fn to_annexb(data: &mut Vec<u8>, length_size: usize) -> Result<()> {
             n = (n << 8) | data[p + i] as usize;
         }
         p += length_size;
-        let nal = data.get(p..p + n).ok_or_else(bad)?;
         out.extend_from_slice(&START);
-        out.extend_from_slice(nal);
+        out.extend_from_slice(&data[p..p + n]);
         p += n;
     }
     *data = out;
     Ok(())
+}
+
+/// True when `length_size`-byte lengths walk the packet without running past its end (a short
+/// tail too small for another length is tolerated, as decoders ignore it).
+fn lengths_hold(data: &[u8], length_size: usize) -> bool {
+    if !(1..=4).contains(&length_size) {
+        return false;
+    }
+    let mut p = 0usize;
+    while p + length_size <= data.len() {
+        let n = data[p..p + length_size]
+            .iter()
+            .fold(0usize, |n, &b| (n << 8) | b as usize);
+        // Checked: a corrupt length near u32::MAX would wrap `p` on 32-bit and loop forever.
+        match p
+            .checked_add(length_size)
+            .and_then(|x| x.checked_add(n))
+            .filter(|&e| e <= data.len())
+        {
+            Some(e) => p = e,
+            None => return false,
+        }
+    }
+    true
+}
+
+/// The packet begins with an Annex B start code (`00 00 01` or `00 00 00 01`).
+pub fn starts_with_start_code(data: &[u8]) -> bool {
+    data.starts_with(&[0, 0, 1]) || data.starts_with(&START)
+}
+
+/// HDR10 static metadata (SEI 137 mastering display, SEI 144 content light level) from the
+/// prefix SEI units of one HEVC access unit, as an IDR carries them in streams whose container
+/// says nothing. `length_size` 1..=4: NAL units with lengths of that size, tried first; else (or
+/// when they don't hold) start codes. Only the units before the first picture slice are read,
+/// so a large keyframe costs no more than its headers.
+pub fn hevc_au_sei_hdr(au: &[u8], length_size: usize) -> Option<HdrStatic> {
+    // A picture slice (VCL, types 0..=31) ends the headers.
+    let is_slice = |h: u8| (h >> 1) & 0x3F <= 31;
+    let mut hdr = HdrStatic::default();
+    let mut found = false;
+    if !au.is_empty() && lengths_hold(au, length_size) {
+        let mut p = 0usize;
+        while p + length_size <= au.len() {
+            let n = au[p..p + length_size]
+                .iter()
+                .fold(0usize, |n, &b| (n << 8) | b as usize);
+            let (s, e) = (p + length_size, p + length_size + n);
+            match (s < e).then(|| au[s]) {
+                Some(h) if is_slice(h) => break,
+                Some(_) => found |= parse_hevc_sei_hdr_into(&au[s..e], &mut hdr),
+                None => {}
+            }
+            p = e;
+        }
+        return found.then_some(hdr);
+    }
+    // Start codes: the header byte is looked at before searching on, so the search never runs
+    // through a slice.
+    let next_start = |from: usize| {
+        (from..au.len().saturating_sub(2)).find(|&j| au[j] == 0 && au[j + 1] == 0 && au[j + 2] == 1)
+    };
+    let mut s = next_start(0)? + 3;
+    while let Some(&h) = au.get(s) {
+        if is_slice(h) {
+            break;
+        }
+        let next = next_start(s);
+        let mut e = next.unwrap_or(au.len());
+        while e > s && au[e - 1] == 0 {
+            e -= 1;
+        }
+        found |= parse_hevc_sei_hdr_into(&au[s..e], &mut hdr);
+        match next {
+            Some(j) => s = j + 3,
+            None => break,
+        }
+    }
+    found.then_some(hdr)
 }
 
 /// The NAL units of a length-prefixed access unit as (header offset, end), or None when the
@@ -1183,6 +1266,111 @@ mod tests {
     fn rejects_lying_lengths() {
         let mut d = vec![0, 0, 0, 9, 1];
         assert!(to_annexb(&mut d, 4).is_err());
+        // Nothing was rewritten on the way to the error.
+        let mut d = vec![0, 0, 0, 2, 0x40, 1, 0, 0, 0, 9, 0x42];
+        let before = d.clone();
+        assert!(to_annexb(&mut d, 4).is_err());
+        assert_eq!(d, before);
+    }
+
+    #[test]
+    fn annexb_packets_in_matroska_pass_as_they_are() {
+        // An Annex B stream muxed as it was: VPS, then a slice, with start codes of both sizes.
+        // Read as 4-byte lengths, `00 00 00 01` says one byte, then `40 01 0c 01` runs far past.
+        let au = vec![
+            0, 0, 0, 1, 0x40, 0x01, 0x0c, 0x01, 0xff, 0, 0, 1, 0x26, 0x01, 0xaf, 0x10,
+        ];
+        let mut d = au.clone();
+        to_annexb(&mut d, 4).unwrap();
+        assert_eq!(d, au);
+        let mut d = au.clone();
+        to_annexb(&mut d, 2).unwrap();
+        assert_eq!(d, au);
+        // A three-byte start code first, too.
+        let au3 = au[1..].to_vec();
+        let mut d = au3.clone();
+        to_annexb(&mut d, 4).unwrap();
+        assert_eq!(d, au3);
+        // Real lengths still win when they hold, even if the first length looks like a start code
+        // (`00 00 01 00` = a 256-byte unit).
+        let mut lp = vec![0, 0, 1, 0];
+        lp.extend(std::iter::repeat_n(0x42u8, 256));
+        let mut d = lp.clone();
+        to_annexb(&mut d, 4).unwrap();
+        assert_eq!(&d[..4], &START);
+        assert_eq!(d.len(), lp.len());
+    }
+
+    fn hdr10_sei() -> Vec<u8> {
+        let mut mdcv = Vec::new();
+        for v in [
+            8_500u16, 39_850, // G (0.17, 0.797)
+            6_550, 2_300, // B (0.131, 0.046)
+            35_400, 14_600, // R (0.708, 0.292)
+            15_635, 16_450, // White
+        ] {
+            mdcv.extend_from_slice(&v.to_be_bytes());
+        }
+        mdcv.extend_from_slice(&40_000_000u32.to_be_bytes()); // 4000 cd/m²
+        mdcv.extend_from_slice(&50u32.to_be_bytes()); // 0.005 cd/m²
+        let mut clli = Vec::new();
+        clli.extend_from_slice(&1_600u16.to_be_bytes());
+        clli.extend_from_slice(&350u16.to_be_bytes());
+        build_sei_nal(&[(137, mdcv), (144, clli)])
+    }
+
+    fn check_hdr10(hdr: HdrStatic) {
+        assert_eq!(hdr.primaries[0], (0.708, 0.292));
+        assert_eq!(hdr.primaries[1], (0.17, 0.797));
+        assert_eq!(hdr.white, (0.3127, 0.329));
+        assert_eq!((hdr.max_luminance, hdr.min_luminance), (4000.0, 0.005));
+        assert_eq!((hdr.max_cll, hdr.max_fall), (1600, 350));
+    }
+
+    #[test]
+    fn idr_prefix_sei_gives_hdr10_metadata() {
+        let aud = vec![35 << 1, 1, 0x50];
+        let vps = vec![32 << 1, 1, 0x0c, 0x01];
+        let sei = hdr10_sei();
+        // IDR_W_RADL slice, then a prefix SEI after it that must not be read (it says 1 nit).
+        let idr = vec![19 << 1, 1, 0xaf, 0x00, 0x00, 0x03, 0x01, 0x10];
+        let mut late = Vec::new();
+        late.extend_from_slice(&1u16.to_be_bytes());
+        late.extend_from_slice(&1u16.to_be_bytes());
+        let late_sei = build_sei_nal(&[(144, late)]);
+        let units = [&aud, &vps, &sei, &idr, &late_sei];
+
+        // Length-prefixed, as Matroska and MP4 hold it.
+        let mut lp = Vec::new();
+        for u in units {
+            lp.extend_from_slice(&(u.len() as u32).to_be_bytes());
+            lp.extend_from_slice(u);
+        }
+        check_hdr10(hevc_au_sei_hdr(&lp, 4).expect("SEI in a length-prefixed IDR"));
+
+        // The same unit after `to_annexb`, as the video lane sees it.
+        let mut ab = lp.clone();
+        to_annexb(&mut ab, 4).unwrap();
+        check_hdr10(hevc_au_sei_hdr(&ab, 4).expect("SEI in an Annex B IDR"));
+        check_hdr10(hevc_au_sei_hdr(&ab, 0).expect("SEI with start codes"));
+
+        // Three-byte start codes.
+        let mut ab3 = Vec::new();
+        for u in units {
+            ab3.extend_from_slice(&[0, 0, 1]);
+            ab3.extend_from_slice(u);
+        }
+        check_hdr10(hevc_au_sei_hdr(&ab3, 0).expect("SEI after 3-byte start codes"));
+
+        // No SEI before the slice: nothing.
+        let mut plain = Vec::new();
+        for u in [&aud, &idr, &late_sei] {
+            plain.extend_from_slice(&START);
+            plain.extend_from_slice(u);
+        }
+        assert_eq!(hevc_au_sei_hdr(&plain, 4), None);
+        assert_eq!(hevc_au_sei_hdr(&[], 4), None);
+        assert_eq!(hevc_au_sei_hdr(&[0, 0, 1], 0), None);
     }
 
     #[test]

@@ -9,9 +9,20 @@ use coreplayer::{Error, Result};
 use std::ffi::{CStr, CString};
 use std::ptr;
 
+#[link(name = "mediandk")]
+extern "C" {
+    // Introduced in NDK API 26 (matching minSdk 26).
+    fn AMediaCodec_setParameters(
+        codec: *mut AMediaCodec,
+        params: *const AMediaFormat,
+    ) -> media_status_t;
+}
+
 pub struct Codec {
     raw: *mut AMediaCodec,
     pub name: String,
+    /// Output format snapshotted once on `INFO_OUTPUT_FORMAT_CHANGED`, deleted on next dequeue/flush/drop.
+    output_format: Option<Format>,
 }
 
 // SAFETY: a MediaCodec may be used from any thread as long as calls are not concurrent; each
@@ -118,6 +129,7 @@ impl Codec {
         let mut codec = Codec {
             raw,
             name: name.to_string(),
+            output_format: None,
         };
         let format = Format::from_spec(&Spec::for_config(cfg));
         // SAFETY: codec and format are valid; window is either null or a live ANativeWindow.
@@ -177,6 +189,8 @@ impl RawCodec for Codec {
     }
 
     fn dequeue(&mut self, timeout_us: i64) -> Result<Output> {
+        // Release any previous format snapshot before polling for the next output.
+        self.output_format = None;
         let mut info = AMediaCodecBufferInfo::default();
         // SAFETY: valid codec and out pointer.
         let idx = unsafe { AMediaCodec_dequeueOutputBuffer(self.raw, &mut info, timeout_us) };
@@ -190,13 +204,23 @@ impl RawCodec for Codec {
                     flags: info.flags,
                 },
             },
-            INFO_OUTPUT_FORMAT_CHANGED => Output::FormatChanged,
+            INFO_OUTPUT_FORMAT_CHANGED => {
+                // Fetch the output format ONCE per format change; `output_int` reads all keys
+                // from this single handle, and it is deleted once on the next dequeue/flush/drop.
+                // SAFETY: valid codec; the returned format (maybe null) is deleted by Format's Drop.
+                self.output_format = Some(Format(unsafe { AMediaCodec_getOutputFormat(self.raw) }));
+                Output::FormatChanged
+            }
             INFO_TRY_AGAIN_LATER | INFO_OUTPUT_BUFFERS_CHANGED => Output::None,
             e => return Err(Error::platform(format!("dequeueOutputBuffer failed ({e})"))),
         })
     }
 
     fn output_int(&self, key: &str) -> Option<i32> {
+        if let Some(f) = &self.output_format {
+            return f.get_int(key);
+        }
+        // Fallback when output_int is queried without a preceding INFO_OUTPUT_FORMAT_CHANGED.
         // SAFETY: valid codec; the returned format (maybe null) is ours to delete (Format's drop).
         Format(unsafe { AMediaCodec_getOutputFormat(self.raw) }).get_int(key)
     }
@@ -231,6 +255,7 @@ impl RawCodec for Codec {
     }
 
     fn flush(&mut self) -> Result<()> {
+        self.output_format = None;
         // SAFETY: valid, started codec.
         let st = unsafe { AMediaCodec_flush(self.raw) };
         if st != AMEDIA_OK {
@@ -240,8 +265,21 @@ impl RawCodec for Codec {
     }
 }
 
+impl crate::decoders::CodecExt for Codec {
+    fn set_hdr_static(&mut self, hdr_info: &[u8]) -> bool {
+        let f = Format::new();
+        if f.0.is_null() {
+            return false;
+        }
+        f.buf("hdr-static-info", hdr_info);
+        // SAFETY: self.raw is a started AMediaCodec and f.0 is a valid AMediaFormat.
+        unsafe { AMediaCodec_setParameters(self.raw, f.0) == AMEDIA_OK }
+    }
+}
+
 impl Drop for Codec {
     fn drop(&mut self) {
+        self.output_format = None;
         // SAFETY: stop then delete, once.
         unsafe {
             AMediaCodec_stop(self.raw);

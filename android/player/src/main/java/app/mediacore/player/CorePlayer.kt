@@ -4,6 +4,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.hardware.display.DisplayManager
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
@@ -11,6 +12,8 @@ import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.view.Choreographer
+import android.view.Display
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
@@ -231,6 +234,7 @@ class CorePlayer(
 
     override fun handleRelease(): ListenableFuture<*> {
         closeSession()
+        vsync.stop()
         applyFrameRate(surface, 0f)
         focus.abandon()
         noisy.listen(false)
@@ -349,7 +353,7 @@ class CorePlayer(
 
     /**
      * Hints the video's source frame rate to SurfaceFlinger (Android 11+) so TVs and high-refresh
-     * screens pace frames cleanly or switch refresh rate seamlessly. Pass 0f to clear the hint.
+     * screens switch to a matching 24p/25p/etc. mode or pace frames cleanly. Pass 0f to clear.
      */
     private fun applyFrameRate(sf: Surface?, fps: Float) {
         if (Build.VERSION.SDK_INT < 30) return
@@ -367,7 +371,7 @@ class CorePlayer(
                 sf.setFrameRate(
                     rate,
                     Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
-                    Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS,
+                    Surface.CHANGE_FRAME_RATE_ALWAYS,
                 )
             } else {
                 sf.setFrameRate(rate, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
@@ -428,6 +432,8 @@ class CorePlayer(
             return
         }
         s.handle = h
+        vsync.start()
+        if (s.videoFps > 0f) applyFrameRate(surface, s.videoFps)
         applyVolume()
         s.pendingSeekUs?.let { NativePlayer.seek(h, it, exactSeeks) }
         s.pendingSeekUs = null
@@ -441,8 +447,111 @@ class CorePlayer(
     /** Plays or holds the engine: playWhenReady, unless audio focus says hold. */
     private fun applyPlay() {
         noisy.listen(playWhenReady && !released)
-        val h = session?.handle?.takeIf { it != 0L } ?: return
-        if (playWhenReady && !focus.suppressed && focus.acquire()) NativePlayer.play(h) else NativePlayer.pause(h)
+        val h = session?.handle?.takeIf { it != 0L }
+        if (h != null) {
+            if (playWhenReady && !focus.suppressed && focus.acquire()) NativePlayer.play(h) else NativePlayer.pause(h)
+        }
+        vsync.updatePlaying()
+    }
+
+    private val vsync = VsyncTracker()
+
+    /**
+     * Tracks live display refresh rate changes (e.g. 60 Hz <-> 24p mode switches) and lightly
+     * samples Choreographer vsync phase timestamps (on open, display change, and every ~2 s while
+     * playing — never per frame) so the engine can snap frame release times to the vsync grid.
+     */
+    private inner class VsyncTracker : DisplayManager.DisplayListener {
+        private val dm: DisplayManager? = app.getSystemService(DisplayManager::class.java)
+        private var listening = false
+        private var sampling = false
+        private var framePending = false
+        private var periodNs = 0L
+
+        private val frameCallback = Choreographer.FrameCallback { frameTimeNanos ->
+            framePending = false
+            if (!listening || released) return@FrameCallback
+            val h = session?.handle?.takeIf { it != 0L } ?: return@FrameCallback
+            val p = periodNs.takeIf { it > 0L } ?: readPeriodNs().also { periodNs = it }
+            NativePlayer.nativeSetVsync(h, p, frameTimeNanos)
+        }
+
+        private val periodicSample: Runnable = object : Runnable {
+            override fun run() {
+                if (!sampling || !listening || released) return
+                sampleNow()
+                main.postDelayed(this, VSYNC_SAMPLE_INTERVAL_MS)
+            }
+        }
+
+        fun start() {
+            if (!listening) {
+                dm?.registerDisplayListener(this, main)
+                listening = true
+            }
+            val p = readPeriodNs()
+            if (p > 0L) {
+                periodNs = p
+                session?.handle?.takeIf { it != 0L }?.let { NativePlayer.nativeSetVsync(it, p, 0L) }
+            }
+            sampleNow()
+            updatePlaying()
+        }
+
+        fun stop() {
+            if (sampling) {
+                sampling = false
+                main.removeCallbacks(periodicSample)
+            }
+            if (framePending) {
+                framePending = false
+                runCatching { Choreographer.getInstance().removeFrameCallback(frameCallback) }
+            }
+            if (listening) {
+                listening = false
+                runCatching { dm?.unregisterDisplayListener(this) }
+            }
+            periodNs = 0L
+        }
+
+        fun updatePlaying() {
+            val want = listening && !released && playWhenReady && !focus.suppressed &&
+                (session?.handle?.let { it != 0L } == true)
+            if (want == sampling) return
+            sampling = want
+            if (want) main.postDelayed(periodicSample, VSYNC_SAMPLE_INTERVAL_MS)
+            else main.removeCallbacks(periodicSample)
+        }
+
+        private fun sampleNow() {
+            if (!listening || framePending || released) return
+            if (session?.handle?.takeIf { it != 0L } == null) return
+            framePending = true
+            runCatching { Choreographer.getInstance().postFrameCallback(frameCallback) }
+                .onFailure { framePending = false }
+        }
+
+        private fun readPeriodNs(): Long {
+            val d = dm?.getDisplay(Display.DEFAULT_DISPLAY)
+            val hz = d?.refreshRate?.takeIf { it.isFinite() && it > 1f } ?: return 0L
+            return (1_000_000_000.0 / hz.toDouble() + 0.5).toLong()
+        }
+
+        override fun onDisplayAdded(displayId: Int) {}
+        override fun onDisplayRemoved(displayId: Int) {}
+
+        override fun onDisplayChanged(displayId: Int) {
+            if (displayId != Display.DEFAULT_DISPLAY || !listening || released) return
+            val p = readPeriodNs()
+            if (p > 0L) {
+                val changed = p != periodNs
+                periodNs = p
+                session?.handle?.takeIf { it != 0L }?.let {
+                    NativePlayer.nativeSetVsync(it, p, if (changed) -1L else 0L)
+                }
+                sampleNow()
+            }
+        }
     }
 
     private val noisy = Noisy()
@@ -536,6 +645,7 @@ class CorePlayer(
 
     private fun closeSession() {
         val s = session ?: return
+        vsync.stop()
         restingUs = positionUs()
         session = null
         val h = synchronized(s) {
@@ -710,6 +820,8 @@ class CorePlayer(
     companion object {
         /** Volume while another app asks us to duck (ExoPlayer's 0.2). */
         private const val DUCKED = 0.2f
+        /** How often Choreographer refreshes vsync phase while playing (avoids per-frame overhead). */
+        private const val VSYNC_SAMPLE_INTERVAL_MS = 2_000L
 
         private const val EV_OPENED = 1
         private const val EV_PHASE = 2

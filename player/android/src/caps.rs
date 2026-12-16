@@ -2,7 +2,7 @@
 
 use coreplayer::codec::DecoderConfig;
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct DecoderInfo {
     pub mime: String,
     pub name: String,
@@ -10,6 +10,21 @@ pub struct DecoderInfo {
     pub max_height: u32,
     /// (profile, highest level) pairs, MediaCodecInfo.CodecProfileLevel constants.
     pub profiles: Vec<(i32, i32)>,
+    /// True when hardware-accelerated (defaults to true when Kotlin didn't specify).
+    pub hw: bool,
+}
+
+impl Default for DecoderInfo {
+    fn default() -> Self {
+        Self {
+            mime: String::new(),
+            name: String::new(),
+            max_width: 0,
+            max_height: 0,
+            profiles: Vec::new(),
+            hw: true,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -26,30 +41,39 @@ pub struct Caps {
 
 impl Caps {
     /// Lines from Kotlin, one per fact:
-    /// `video|mime|name|maxW|maxH|p:l;p:l`, `audio|mime|name`, `pass|encoding|channels`, `vsync|ns`,
-    /// `memory|bytes`, `pcm|channels`.
+    /// `video|mime|name|maxW|maxH|p:l;p:l[|hw]`, `audio|mime|name|0|0|`, `pass|encoding|channels`,
+    /// `vsync|ns`, `memory|bytes`, `pcm|channels`.
     pub fn parse(lines: &[String]) -> Caps {
         let mut c = Caps {
             vsync_ns: 16_683_333,
             ..Default::default()
         };
+        let parse_decoder =
+            |mime: &str, name: &str, w: &str, h: &str, profiles: &str, hw: bool| DecoderInfo {
+                mime: mime.to_string(),
+                name: name.to_string(),
+                max_width: w.parse().unwrap_or(0),
+                max_height: h.parse().unwrap_or(0),
+                profiles: profiles
+                    .split(';')
+                    .filter_map(|pl| {
+                        let (p, l) = pl.split_once(':')?;
+                        Some((p.parse().ok()?, l.parse().ok()?))
+                    })
+                    .collect(),
+                hw,
+            };
         for l in lines {
             let f: Vec<&str> = l.split('|').collect();
             match f.as_slice() {
                 ["video", mime, name, w, h, profiles] | ["audio", mime, name, w, h, profiles] => {
-                    c.decoders.push(DecoderInfo {
-                        mime: mime.to_string(),
-                        name: name.to_string(),
-                        max_width: w.parse().unwrap_or(0),
-                        max_height: h.parse().unwrap_or(0),
-                        profiles: profiles
-                            .split(';')
-                            .filter_map(|pl| {
-                                let (p, l) = pl.split_once(':')?;
-                                Some((p.parse().ok()?, l.parse().ok()?))
-                            })
-                            .collect(),
-                    });
+                    c.decoders
+                        .push(parse_decoder(mime, name, w, h, profiles, true));
+                }
+                ["video", mime, name, w, h, profiles, hw]
+                | ["audio", mime, name, w, h, profiles, hw] => {
+                    c.decoders
+                        .push(parse_decoder(mime, name, w, h, profiles, *hw != "0"));
                 }
                 ["pass", enc, ch] => {
                     if let (Ok(e), Ok(n)) = (enc.parse(), ch.parse()) {
@@ -80,6 +104,10 @@ fn fits(d: &DecoderInfo, cfg: &DecoderConfig) -> bool {
     if let Some(v) = &cfg.video {
         // Width and height may be swapped (portrait video); compare the long and short sides.
         let (long, short) = (v.width.max(v.height), v.width.min(v.height));
+        // Software decoders above 1080p drop frames and starve the CPU; refuse SW fallback for >1080p.
+        if !d.hw && (long > 1920 || short > 1088) {
+            return false;
+        }
         let (dl, ds) = (d.max_width.max(d.max_height), d.max_width.min(d.max_height));
         if dl > 0 && (long > dl || short > ds) {
             return false;
@@ -253,5 +281,59 @@ mod tests {
         // No Dolby Vision at all: the HDR10 base layer.
         let plain = Caps::parse(&["video|video/hevc|c2.hw.hevc|3840|2160|2:183".to_string()]);
         assert_eq!(first_fit(&plain, &p7_track()).mime, "video/hevc");
+    }
+
+    #[test]
+    fn software_decoders_are_rejected_above_1080p_and_legacy_lines_default_hw() {
+        let lines = [
+            "video|video/hevc|c2.hw.hevc|3840|2160|1:183;2:183|1",
+            "video|video/hevc|c2.android.hevc.decoder|3840|2160|1:183;2:183|0",
+            "video|video/av01|c2.android.av1.decoder|3840|2160||0",
+            "video|video/avc|c2.legacy.avc|3840|2160|",
+        ];
+        let c = Caps::parse(&lines.map(String::from));
+        assert!(c.decoders[0].hw);
+        assert!(!c.decoders[1].hw);
+        assert!(!c.decoders[2].hw);
+        assert!(c.decoders[3].hw);
+
+        // 4K and 1440p skip the software HEVC decoder even though it claims 3840x2160.
+        assert_eq!(
+            names(&c, &hevc(3840, 2160, Some(2), "video/hevc")),
+            ["c2.hw.hevc"]
+        );
+        assert_eq!(
+            names(&c, &hevc(2560, 1440, Some(2), "video/hevc")),
+            ["c2.hw.hevc"]
+        );
+        assert_eq!(
+            names(&c, &hevc(2160, 3840, Some(2), "video/hevc")),
+            ["c2.hw.hevc"]
+        );
+        // 4K AV1 with only a software decoder has no candidates (fails cleanly instead of limping).
+        assert!(names(&c, &hevc(3840, 2160, None, "video/av01")).is_empty());
+
+        // 1080p (landscape, 1088 macroblock height, and portrait) still permits software fallback.
+        assert_eq!(
+            names(&c, &hevc(1920, 1080, Some(2), "video/hevc")),
+            ["c2.hw.hevc", "c2.android.hevc.decoder"]
+        );
+        assert_eq!(
+            names(&c, &hevc(1920, 1088, Some(2), "video/hevc")),
+            ["c2.hw.hevc", "c2.android.hevc.decoder"]
+        );
+        assert_eq!(
+            names(&c, &hevc(1080, 1920, Some(2), "video/hevc")),
+            ["c2.hw.hevc", "c2.android.hevc.decoder"]
+        );
+        assert_eq!(
+            names(&c, &hevc(1920, 1080, None, "video/av01")),
+            ["c2.android.av1.decoder"]
+        );
+        // Legacy 6-field line (no hw flag) remains accepted for 4K for backwards compatibility.
+        assert_eq!(
+            names(&c, &hevc(3840, 2160, None, "video/avc")),
+            ["c2.legacy.avc"]
+        );
     }
 }

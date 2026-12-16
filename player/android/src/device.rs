@@ -12,6 +12,7 @@ use coreplayer::platform::{AudioDecoder, AudioFormat, AudioOutput, Platform, Vid
 use coreplayer::Result;
 use jni::objects::GlobalRef;
 use jni::JavaVM;
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -21,6 +22,36 @@ pub struct Device {
     /// None for a prewarm's device: it picks tracks but never opens sound.
     pub bridge: Option<GlobalRef>,
     pub window: Window,
+    /// Live display vsync period in nanoseconds (initialized from `caps.vsync_ns`).
+    pub vsync_ns: AtomicU64,
+    /// Live Choreographer vsync timestamp (`CLOCK_MONOTONIC`), 0 when unset.
+    pub vsync_phase_ns: AtomicI64,
+}
+
+impl Device {
+    pub fn new(caps: Caps, vm: Arc<JavaVM>, bridge: Option<GlobalRef>, window: Window) -> Device {
+        let vsync_ns = AtomicU64::new(caps.vsync_ns);
+        Device {
+            caps,
+            vm,
+            bridge,
+            window,
+            vsync_ns,
+            vsync_phase_ns: AtomicI64::new(0),
+        }
+    }
+
+    /// Updates live vsync period (> 0) and/or Choreographer phase (> 0; < 0 clears to unset).
+    pub fn set_vsync(&self, period_ns: i64, phase_ns: i64) {
+        if period_ns > 0 {
+            self.vsync_ns.store(period_ns as u64, Ordering::Release);
+        }
+        if phase_ns > 0 {
+            self.vsync_phase_ns.store(phase_ns, Ordering::Release);
+        } else if phase_ns < 0 {
+            self.vsync_phase_ns.store(0, Ordering::Release);
+        }
+    }
 }
 
 /// The ANativeWindow for the app's Surface, released once nothing uses it.
@@ -115,8 +146,35 @@ impl Platform for Device {
     }
 
     fn vsync(&self) -> Duration {
-        Duration::from_nanos(self.caps.vsync_ns)
+        let ns = self.vsync_ns.load(Ordering::Acquire);
+        Duration::from_nanos(if ns > 0 { ns } else { self.caps.vsync_ns })
     }
+
+    fn vsync_anchor_ns(&self) -> Option<i64> {
+        let ns = self.vsync_phase_ns.load(Ordering::Acquire);
+        (ns > 0).then_some(ns)
+    }
+
+    fn boost_thread(&self) {
+        #[cfg(target_os = "android")]
+        {
+            // PRIO_PROCESS (0), who = 0 -> current thread on Linux/Android;
+            // -16 matches ANDROID_PRIORITY_AUDIO.
+            const PRIO_PROCESS: std::os::raw::c_int = 0;
+            extern "C" {
+                fn setpriority(
+                    which: std::os::raw::c_int,
+                    who: u32,
+                    prio: std::os::raw::c_int,
+                ) -> std::os::raw::c_int;
+            }
+            // SAFETY: constant syscall arguments; EACCES or similar errors are harmless.
+            unsafe {
+                setpriority(PRIO_PROCESS, 0, -16);
+            }
+        }
+    }
+
     fn log(&self, line: &str) {
         crate::ndk::log(crate::ndk::LOG_INFO, line);
     }

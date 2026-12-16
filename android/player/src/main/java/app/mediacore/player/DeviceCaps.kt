@@ -6,13 +6,14 @@ import android.hardware.display.DisplayManager
 import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioManager
+import android.media.MediaCodecInfo
 import android.media.MediaCodecList
 import android.os.Build
 import android.view.Display
 
 /**
  * What this device can decode and pass through, as the engine reads it (player/android/src/device.rs):
- * `video|mime|name|maxW|maxH|profile:level;…`, `audio|…`, `pass|encoding|channels`, `vsync|ns`,
+ * `video|mime|name|maxW|maxH|profile:level;…|hw`, `audio|…`, `pass|encoding|channels`, `vsync|ns`,
  * `memory|bytes`, `pcm|channels`.
  * Hardware decoders come first; the engine takes the first that fits.
  */
@@ -31,11 +32,12 @@ object DeviceCaps {
             val n = name.lowercase()
             n.startsWith("omx.google.") || n.startsWith("c2.android.") || n.contains("ffmpeg") || n.contains(".sw.")
         }
-        val ordered = decoders.sortedBy {
-            val hw = if (Build.VERSION.SDK_INT >= 29) it.isHardwareAccelerated else !software(it.name)
-            if (hw) 0 else 1
+        val isHardware = { info: MediaCodecInfo ->
+            if (Build.VERSION.SDK_INT >= 29) info.isHardwareAccelerated else !software(info.name)
         }
+        val ordered = decoders.sortedBy { if (isHardware(it)) 0 else 1 }
         for (info in ordered) {
+            val hw = if (isHardware(info)) 1 else 0
             for (type in info.supportedTypes) {
                 val caps = runCatching { info.getCapabilitiesForType(type) }.getOrNull() ?: continue
                 val mime = type.lowercase()
@@ -48,7 +50,8 @@ object DeviceCaps {
                 val w = v?.supportedWidths?.upper ?: 0
                 val h = v?.supportedHeights?.upper ?: 0
                 val profiles = caps.profileLevels.joinToString(";") { "${it.profile}:${it.level}" }
-                out += "$kind|$mime|${info.name}|$w|$h|$profiles"
+                out += if (kind == "video") "$kind|$mime|${info.name}|$w|$h|$profiles|$hw"
+                else "$kind|$mime|${info.name}|$w|$h|$profiles"
             }
         }
         return out.toTypedArray()

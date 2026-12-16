@@ -114,7 +114,7 @@ impl Spec {
 }
 
 /// The 25-byte HDR static info blob MediaFormat takes (CTA-861.3 type 1, little-endian).
-fn hdr_static_info(h: &coreplayer::media::HdrStatic) -> Vec<u8> {
+pub(crate) fn hdr_static_info(h: &coreplayer::media::HdrStatic) -> Vec<u8> {
     let mut v = vec![0u8];
     let chroma = |x: f32| ((x * 50_000.0).round() as u16).to_le_bytes();
     // Order: R, G, B primaries, white point.

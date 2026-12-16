@@ -57,6 +57,13 @@ impl Setup {
     }
 }
 
+/// Optional codec extensions beyond `RawCodec` (such as runtime `setParameters`).
+pub(crate) trait CodecExt {
+    fn set_hdr_static(&mut self, _hdr_info: &[u8]) -> bool {
+        false
+    }
+}
+
 pub struct Video<C> {
     codec: C,
     setup: Setup,
@@ -64,6 +71,8 @@ pub struct Video<C> {
     out: bool,
     /// The end-of-stream buffer carried the last frame: the end is reported on the next call.
     end_next: bool,
+    /// Last logged output picture size (avoids logcat spam when decoders repeat format changes).
+    size: (u32, u32),
 }
 
 impl<C: RawCodec> Video<C> {
@@ -74,6 +83,7 @@ impl<C: RawCodec> Video<C> {
             setup: Setup::new(cfg),
             out: false,
             end_next: false,
+            size: (0, 0),
         }
     }
 
@@ -87,7 +97,7 @@ impl<C: RawCodec> Video<C> {
     }
 }
 
-impl<C: RawCodec> VideoDecoder for Video<C> {
+impl<C: RawCodec + CodecExt> VideoDecoder for Video<C> {
     fn name(&self) -> String {
         self.codec.name()
     }
@@ -145,10 +155,14 @@ impl<C: RawCodec> VideoDecoder for Video<C> {
                     (Some(l), Some(r), Some(t), Some(b)) => (r - l + 1, b - t + 1),
                     _ => (w, h),
                 };
-                log(&format!("video: output {w}x{h}"));
+                let size = (w.max(0) as u32, h.max(0) as u32);
+                if size != self.size {
+                    self.size = size;
+                    log(&format!("video: output {}x{}", size.0, size.1));
+                }
                 Ok(Some(VideoOut::Format {
-                    width: w.max(0) as u32,
-                    height: h.max(0) as u32,
+                    width: size.0,
+                    height: size.1,
                 }))
             }
             Output::None => Ok(None),
@@ -161,6 +175,10 @@ impl<C: RawCodec> VideoDecoder for Video<C> {
         self.out = false;
         self.end_next = false;
         self.setup.flush(&mut self.codec)
+    }
+    fn set_hdr_static(&mut self, hdr: &coreplayer::media::HdrStatic) -> bool {
+        let info = crate::format::hdr_static_info(hdr);
+        self.codec.set_hdr_static(&info)
     }
 }
 
@@ -242,6 +260,44 @@ impl<C: RawCodec> Audio<C> {
 mod tests {
     use super::*;
     use crate::codec::fake::Fake;
+
+    impl CodecExt for Fake {}
+
+    struct RecordingCodec {
+        inner: Fake,
+        hdr: Option<Vec<u8>>,
+    }
+
+    impl RawCodec for RecordingCodec {
+        fn name(&self) -> String {
+            self.inner.name()
+        }
+        fn queue(&mut self, data: &[u8], pts_us: i64, flags: u32) -> Result<bool> {
+            self.inner.queue(data, pts_us, flags)
+        }
+        fn dequeue(&mut self, timeout_us: i64) -> Result<Output> {
+            self.inner.dequeue(timeout_us)
+        }
+        fn output_int(&self, key: &str) -> Option<i32> {
+            self.inner.output_int(key)
+        }
+        fn output_bytes(&self, index: usize, info: &BufferInfo) -> Vec<u8> {
+            self.inner.output_bytes(index, info)
+        }
+        fn release(&mut self, index: usize, render_at_ns: Option<i64>) -> Result<()> {
+            self.inner.release(index, render_at_ns)
+        }
+        fn flush(&mut self) -> Result<()> {
+            self.inner.flush()
+        }
+    }
+
+    impl CodecExt for RecordingCodec {
+        fn set_hdr_static(&mut self, hdr_info: &[u8]) -> bool {
+            self.hdr = Some(hdr_info.to_vec());
+            true
+        }
+    }
 
     fn cfg(csd: bool) -> DecoderConfig {
         DecoderConfig {
@@ -409,5 +465,26 @@ mod tests {
         );
         // The buffer went back: the fake would refuse it a second time.
         assert!(a.codec.release(0, None).is_err());
+    }
+
+    #[test]
+    fn hdr_static_metadata_is_forwarded_as_cta861_bytes() {
+        let mut v = Video::new(
+            RecordingCodec {
+                inner: Fake::new(false),
+                hdr: None,
+            },
+            &cfg(false),
+        );
+        let hdr = coreplayer::media::HdrStatic {
+            primaries: [(0.708, 0.292), (0.17, 0.797), (0.131, 0.046)],
+            white: (0.3127, 0.329),
+            max_luminance: 1000.0,
+            min_luminance: 0.005,
+            max_cll: 1000,
+            max_fall: 400,
+        };
+        assert!(v.set_hdr_static(&hdr));
+        assert_eq!(v.codec.hdr, Some(crate::format::hdr_static_info(&hdr)));
     }
 }

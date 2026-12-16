@@ -35,6 +35,13 @@ pub trait Platform: Send + Sync {
     fn vsync(&self) -> Duration {
         Duration::from_nanos(16_683_333)
     }
+    /// A recent vsync's monotonic time (`now_ns`'s clock), when the device samples it: with
+    /// `vsync` it gives the grid frames are snapped to. `None`: no grid, frames go at their due time.
+    fn vsync_anchor_ns(&self) -> Option<i64> {
+        None
+    }
+    /// Raise the current thread's scheduling priority for real-time audio/video work.
+    fn boost_thread(&self) {}
     /// A line for the device log: what the player is waiting on, for diagnosis.
     fn log(&self, _line: &str) {}
 }
@@ -61,6 +68,11 @@ pub trait VideoDecoder: Send {
     fn release(&mut self, index: usize, at_ns: Option<i64>) -> Result<()>;
     /// Forgets everything queued; the next input must be a keyframe.
     fn flush(&mut self) -> Result<()>;
+    /// HDR10 mastering data found in the stream itself (prefix SEI) after the decoder was made
+    /// without it. True if the decoder took it.
+    fn set_hdr_static(&mut self, _hdr: &crate::media::HdrStatic) -> bool {
+        false
+    }
 }
 
 /// Decoded audio, interleaved.
@@ -116,6 +128,10 @@ pub trait AudioOutput: Send {
     fn played(&mut self) -> Option<(Us, i64)>;
     /// Written but not yet heard.
     fn buffered(&self) -> Us;
+    /// Total media duration written to the output since the last flush.
+    fn written(&self) -> Us {
+        self.buffered()
+    }
     fn set_volume(&mut self, _v: f32) {}
 }
 

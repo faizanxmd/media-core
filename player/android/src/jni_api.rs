@@ -15,6 +15,7 @@ use std::sync::Arc;
 
 struct Handle {
     player: Player,
+    device: Arc<Device>,
 }
 
 /// Events to Kotlin's `Bridge.onEvent` / `Bridge.onCues`, from any player thread.
@@ -205,12 +206,7 @@ fn device(
             ndk::ANativeWindow_fromSurface(env.get_raw().cast(), surface.as_raw().cast())
         })
     };
-    let device = Arc::new(Device {
-        caps,
-        vm: vm.clone(),
-        bridge: Some(bridge.clone()),
-        window,
-    });
+    let device = Arc::new(Device::new(caps, vm.clone(), Some(bridge.clone()), window));
     let listener: Arc<dyn Listener> = Arc::new(Bridge { vm, obj: bridge });
     Some((device, listener))
 }
@@ -235,8 +231,8 @@ pub extern "system" fn Java_app_mediacore_player_NativePlayer_open<'l>(
         let (opts, caps) = options(&mut env, &headers, caps, start_us, &prefs_arr, &sidecar_arr);
         let (device, listener) = device(&mut env, caps, &surface, &bridge)?;
         ndk::log(ndk::LOG_INFO, &format!("open at {}", Us(start_us)));
-        let player = Player::open(&uri, device, listener, opts);
-        Some(Box::into_raw(Box::new(Handle { player })) as jlong)
+        let player = Player::open(&uri, device.clone(), listener, opts);
+        Some(Box::into_raw(Box::new(Handle { player, device })) as jlong)
     }));
     match r {
         Ok(Some(h)) => h,
@@ -271,12 +267,7 @@ pub extern "system" fn Java_app_mediacore_player_NativePlayer_prewarmStart<'l>(
         let (opts, caps) = options(&mut env, &headers, caps, start_us, &prefs_arr, &sidecar_arr);
         let vm = Arc::new(env.get_java_vm().ok()?);
         // Track choice only: no screen, no sound.
-        let device = Arc::new(Device {
-            caps,
-            vm,
-            bridge: None,
-            window: Window(std::ptr::null_mut()),
-        });
+        let device = Arc::new(Device::new(caps, vm, None, Window(std::ptr::null_mut())));
         ndk::log(ndk::LOG_INFO, &format!("prewarm at {}", Us(start_us)));
         let headers = opts.http.headers.clone();
         let prewarm = Prewarm::start(&uri, device, opts);
@@ -330,8 +321,8 @@ pub extern "system" fn Java_app_mediacore_player_NativePlayer_openPrepared<'l>(
         opts.http.headers = warm.headers;
         let (device, listener) = device(&mut env, caps, &surface, &bridge)?;
         ndk::log(ndk::LOG_INFO, &format!("open prepared at {}", Us(start_us)));
-        let player = Player::open_prepared(warm.prewarm, device, listener, opts);
-        Some(Box::into_raw(Box::new(Handle { player })) as jlong)
+        let player = Player::open_prepared(warm.prewarm, device.clone(), listener, opts);
+        Some(Box::into_raw(Box::new(Handle { player, device })) as jlong)
     }));
     match r {
         Ok(Some(h)) => h,
@@ -457,6 +448,21 @@ pub extern "system" fn Java_app_mediacore_player_NativePlayer_setVolume(
     v: jfloat,
 ) {
     with(h, |p| p.set_volume(v));
+}
+
+#[no_mangle]
+pub extern "system" fn Java_app_mediacore_player_NativePlayer_nativeSetVsync(
+    _e: JNIEnv,
+    _c: JClass,
+    h: jlong,
+    period_ns: jlong,
+    phase_ns: jlong,
+) {
+    if let Some(hd) = handle(h) {
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            hd.device.set_vsync(period_ns, phase_ns);
+        }));
+    }
 }
 
 /// Fills `out` with: phase, playing, position µs, duration µs (-1 unknown), buffered µs,

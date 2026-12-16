@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- Core Player on Android TV: frames go out on the display's vsync grid, the TV switches to the film's frame rate (24p, 25p) when its match-frame-rate setting allows, HDR10 mastering data carried only inside the video stream reaches the decoder, and 4K never falls back to a software decoder that can't keep up.
 - Core Player: smoother 4K playback on Android TV — release more output buffers back to the hardware decoder, stop underclocking the decoder with `operating-rate`, smooth out noisy audio-clock jumps and frame release pacing, pass true HDR10 colour metadata from HEVC bitstreams, and hint the film's frame rate to the display on Android 11+.
 - Engine: media details now report true HDR10/HLG (even when Matroska omits its `Colour` header), 10-bit depth, Atmos / DTS-HD MA / DTS:X, full audio and subtitle language names, and active picture aspect ratio for letterboxed UHD Blu-ray remuxes.
 - Apps & web: TV, phone, Mac and the web manager display the active picture aspect ratio, 10-bit depth, DTS:X lossless badges, and accurate English subtitle availability; phone playback skips idle HUD recompositions while hidden.
