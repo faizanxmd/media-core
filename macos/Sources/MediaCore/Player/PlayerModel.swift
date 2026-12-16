@@ -20,7 +20,15 @@ final class PlayerModel: ObservableObject, CoreEngineDelegate {
     @Published var audioID: Int32?
     @Published var textID: Int32?
     @Published var cues: [CuePiece] = []
+    /// The picture's display shape: coded size with its pixel aspect applied (16:9 until the
+    /// engine says).
     @Published var videoSize = CGSize(width: 16, height: 9)
+    /// True once the engine has said the picture's size, so the layer can be shaped to it.
+    @Published var videoSizeKnown = false
+    /// The pixel aspect the engine reported (1: square pixels).
+    @Published var pixelAspect: Double = 1
+    /// Non-square pixels the stream may not flag itself: the layer is stretched to `videoSize`.
+    var anamorphic: Bool { videoSizeKnown && abs(pixelAspect - 1) > 0.01 }
     @Published var error: String?
     @Published var networkTrouble = false
     @Published var volume: Float = 1
@@ -180,11 +188,12 @@ final class PlayerModel: ObservableObject, CoreEngineDelegate {
 
     /// Gets `item` (a full one, from its item page) ready to play: the engine opens and buffers
     /// it, and the player window takes it over without asking the server first.
-    static func prewarm(app: AppModel, item: Item) {
+    /// `owner` is the screen asking: it lets go with `PrewarmStore.release(owner:)` on leaving.
+    static func prewarm(app: AppModel, item: Item, owner: UUID? = nil) {
         let ms = resumeMs(item)
         guard let opts = options(app: app, item: item, startMs: ms) else { return }
         ItemStash.shared.put(item)
-        PrewarmStore.shared.start(key: prewarmKey(item.id, ms), options: opts)
+        PrewarmStore.shared.start(key: prewarmKey(item.id, ms), options: opts, owner: owner)
     }
 
     private func open(prepared: OpenOptions? = nil) {
@@ -299,8 +308,13 @@ final class PlayerModel: ObservableObject, CoreEngineDelegate {
             nowPlaying.update(self)
         case Int(CORE_EVENT_VIDEO_SIZE):
             let w = j["width"] as? Double ?? 16, h = j["height"] as? Double ?? 9
+            // `aspect` is the pixel aspect ratio (1 for square pixels, 4/3 for anamorphic
+            // 1440×1080 HDV, ...): it widens the coded width, it isn't a picture ratio.
             let aspect = j["aspect"] as? Double ?? 0
-            videoSize = CGSize(width: aspect > 0 ? h * aspect : w, height: h)
+            let size = Self.displaySize(width: w, height: h, pixelAspect: aspect)
+            videoSize = size
+            videoSizeKnown = size.width > 0 && size.height > 0
+            pixelAspect = aspect.isFinite && aspect > 0 ? aspect : 1
         case Int(CORE_EVENT_NETWORK):
             networkTrouble = j["trouble"] as? Bool ?? false
         case Int(CORE_EVENT_ERROR):
@@ -314,6 +328,12 @@ final class PlayerModel: ObservableObject, CoreEngineDelegate {
     }
 
     func engineCues(_ c: [CuePiece]) { cues = c }
+
+    /// A coded picture size shown with pixel aspect `par` (0, NaN or negative: square pixels).
+    nonisolated static func displaySize(width w: Double, height h: Double, pixelAspect par: Double) -> CGSize {
+        let par = par.isFinite && par > 0 ? par : 1
+        return CGSize(width: w * par, height: h)
+    }
 
     private func tick() {
         if let s = engine.snapshot() {

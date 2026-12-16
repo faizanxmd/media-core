@@ -10,11 +10,14 @@ use coreplayer::Us;
 use std::collections::VecDeque;
 
 /// The channels to send CoreAudio for `source` channels on a device with `device` channels:
-/// the film's own layout when the device has room for it, else stereo (or mono).
+/// the film's own layout when the device has room for it, 5.1 for 7.1 on a 5.1 system (the
+/// back surrounds fold into the side ones), else stereo (or mono).
 pub fn out_channels(source: u16, device: u16) -> u16 {
     let device = device.max(1);
     if source <= device {
         source.max(1)
+    } else if source >= 8 && device >= 6 {
+        6
     } else {
         device.min(2)
     }
@@ -25,7 +28,9 @@ const MINUS_3DB: f32 = std::f32::consts::FRAC_1_SQRT_2;
 
 /// Mixes one frame of `inp` channels (FL FR FC LFE BL BR SL SR, the order core-engine sends)
 /// into `out`'s channels. More output channels than input: copied, the rest silent (mono goes
-/// to both sides). Fewer: a standard stereo downmix without LFE, scaled so it can't clip.
+/// to both sides). 7.1 into 5.1: the front four copied, each back surround folded into its
+/// side surround at -3 dB. Fewer otherwise: a standard stereo downmix without LFE, scaled so
+/// it can't clip.
 pub fn mix(inp: &[i16], out: &mut [i16], volume: f32) {
     let sample = |v: f32| (v * volume).round().clamp(i16::MIN as f32, i16::MAX as f32) as i16;
     if out.len() >= inp.len() {
@@ -42,6 +47,17 @@ pub fn mix(inp: &[i16], out: &mut [i16], volume: f32) {
         return;
     }
     let ch = |i: usize| inp.get(i).copied().unwrap_or(0) as f32;
+    if inp.len() >= 8 && out.len() >= 6 {
+        for (o, i) in out.iter_mut().zip(&inp[..4]) {
+            *o = sample(*i as f32);
+        }
+        // Ls = BL + SL, Rs = BR + SR, each at -3 dB: one pair alone keeps nearly its level,
+        // both at once sum in power; `sample` clamps the rare in-phase full-scale peak.
+        out[4] = sample(MINUS_3DB * (ch(4) + ch(6)));
+        out[5] = sample(MINUS_3DB * (ch(5) + ch(7)));
+        out[6..].fill(0);
+        return;
+    }
     let (l, r) = match inp.len() {
         // FL FR FC (LFE) BL BR (SL SR)
         n if n >= 3 => {
@@ -168,6 +184,20 @@ impl Ring {
     }
 }
 
+/// Converts a hardware latency expressed in device `frames` at `sample_rate` Hz into
+/// nanoseconds, returning 0 if the rate is invalid or `frames` is 0.
+pub fn frames_to_ns(frames: u64, sample_rate: f64) -> i64 {
+    if frames == 0 || !sample_rate.is_finite() || sample_rate <= 0.0 {
+        return 0;
+    }
+    let ns = (frames as f64 * 1_000_000_000.0 / sample_rate).round();
+    if !ns.is_finite() || ns <= 0.0 {
+        0
+    } else {
+        ns.min(i64::MAX as f64) as i64
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -184,7 +214,12 @@ mod tests {
         assert_eq!(out_channels(2, 2), 2);
         assert_eq!(out_channels(6, 2), 2);
         assert_eq!(out_channels(6, 8), 6);
-        assert_eq!(out_channels(8, 6), 2);
+        // 7.1 on a 5.1 system stays surround; on 7.1 it is untouched.
+        assert_eq!(out_channels(8, 6), 6);
+        assert_eq!(out_channels(8, 7), 6);
+        assert_eq!(out_channels(8, 8), 8);
+        assert_eq!(out_channels(8, 2), 2);
+        assert_eq!(out_channels(7, 6), 2);
         assert_eq!(out_channels(1, 2), 1);
         assert_eq!(out_channels(2, 1), 1);
         assert_eq!(out_channels(2, 0), 1);
@@ -205,6 +240,41 @@ mod tests {
         // Left surround goes left only.
         mix(&[0, 0, 0, 0, 8000, 0], &mut out, 1.0);
         assert!(out[0] > 0 && out[1] == 0);
+    }
+
+    #[test]
+    fn seven_one_folds_into_five_one() {
+        let mut out = [9i16; 6];
+        // FL FR FC LFE BL BR SL SR
+        mix(&[100, 200, 300, 400, 1000, 2000, 0, 0], &mut out, 1.0);
+        let fold = |v: f32| (v * MINUS_3DB).round() as i16;
+        // Fronts and LFE pass through; back surrounds land in the matching side surround.
+        assert_eq!(out, [100, 200, 300, 400, fold(1000.0), fold(2000.0)]);
+        // Side surrounds land there too, and left never leaks right.
+        mix(&[0, 0, 0, 0, 0, 0, 3000, 0], &mut out, 1.0);
+        assert_eq!(out, [0, 0, 0, 0, fold(3000.0), 0]);
+        // Both pairs at full scale clamp instead of wrapping.
+        mix(
+            &[0, 0, 0, 0, i16::MAX, i16::MIN, i16::MAX, i16::MIN],
+            &mut out,
+            1.0,
+        );
+        assert_eq!(&out[4..], &[i16::MAX, i16::MIN]);
+        // Volume applies to the fold as everywhere else.
+        mix(&[0, 0, 0, 0, 1000, 0, 1000, 0], &mut out, 0.5);
+        assert_eq!(out[4], (2000.0 * MINUS_3DB * 0.5f32).round() as i16);
+    }
+
+    #[test]
+    fn seven_one_ring_renders_six_channels() {
+        let mut r = Ring::new(1000, 8, out_channels(8, 6), Us::from_secs(1));
+        r.push(&pcm(&[
+            &[1, 2, 3, 4, 0, 0, 0, 0],
+            &[5, 6, 7, 8, 0, 0, 0, 0],
+        ]));
+        let mut out = [0i16; 12];
+        assert_eq!(r.render(&mut out, 0), 2);
+        assert_eq!(out, [1, 2, 3, 4, 0, 0, 5, 6, 7, 8, 0, 0]);
     }
 
     #[test]
@@ -261,5 +331,19 @@ mod tests {
         assert_eq!(out, [full, full]);
         r.set_volume(f32::NAN);
         assert_eq!(r.volume, 1.0);
+    }
+
+    #[test]
+    fn latency_frames_convert_to_nanoseconds() {
+        // 4800 frames at 48 kHz = 100 ms.
+        assert_eq!(frames_to_ns(4_800, 48_000.0), 100_000_000);
+        // 441 frames at 44.1 kHz = 10 ms.
+        assert_eq!(frames_to_ns(441, 44_100.0), 10_000_000);
+        // Invalid or zero inputs clamp safely to 0.
+        assert_eq!(frames_to_ns(0, 48_000.0), 0);
+        assert_eq!(frames_to_ns(480, 0.0), 0);
+        assert_eq!(frames_to_ns(480, -48_000.0), 0);
+        assert_eq!(frames_to_ns(480, f64::NAN), 0);
+        assert_eq!(frames_to_ns(480, f64::INFINITY), 0);
     }
 }

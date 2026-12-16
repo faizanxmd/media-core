@@ -17,6 +17,7 @@ pub type CFStringRef = *const c_void;
 pub type CFDictionaryRef = *const c_void;
 pub type CFNumberRef = *const c_void;
 pub type CFBooleanRef = *const c_void;
+pub type CFDataRef = *const c_void;
 pub type CFIndex = isize;
 pub type CMFormatDescriptionRef = *const c_void;
 pub type CMBlockBufferRef = *mut c_void;
@@ -42,6 +43,7 @@ extern "C" {
     pub static kCFTypeDictionaryKeyCallBacks: CFDictionaryKeyCallBacks;
     pub static kCFTypeDictionaryValueCallBacks: CFDictionaryValueCallBacks;
     pub static kCFBooleanTrue: CFBooleanRef;
+    pub static kCFBooleanFalse: CFBooleanRef;
     pub fn CFRelease(cf: CFTypeRef);
     pub fn CFRetain(cf: CFTypeRef) -> CFTypeRef;
     pub fn CFDictionaryCreate(
@@ -57,6 +59,7 @@ extern "C" {
         the_type: CFIndex,
         value_ptr: *const c_void,
     ) -> CFNumberRef;
+    pub fn CFDataCreate(allocator: CFAllocatorRef, bytes: *const u8, length: CFIndex) -> CFDataRef;
 }
 
 /// A CoreFoundation object this code owns one reference to, released on drop.
@@ -110,6 +113,11 @@ pub fn number(v: i32) -> Owned {
     })
 }
 
+pub fn data(bytes: &[u8]) -> Owned {
+    // SAFETY: `bytes` is valid for `bytes.len()` bytes; CFDataCreate copies them.
+    Owned(unsafe { CFDataCreate(std::ptr::null(), bytes.as_ptr(), bytes.len() as CFIndex) })
+}
+
 // ---- CoreMedia ----
 
 pub const kCMTimeFlags_Valid: u32 = 1;
@@ -158,6 +166,12 @@ pub struct CMSampleTimingInfo {
 
 #[link(name = "CoreMedia", kind = "framework")]
 extern "C" {
+    pub static kCMFormatDescriptionExtension_ColorPrimaries: CFStringRef;
+    pub static kCMFormatDescriptionExtension_TransferFunction: CFStringRef;
+    pub static kCMFormatDescriptionExtension_YCbCrMatrix: CFStringRef;
+    pub static kCMFormatDescriptionExtension_FullRangeVideo: CFStringRef;
+    pub static kCMFormatDescriptionExtension_MasteringDisplayColorVolume: CFStringRef;
+    pub static kCMFormatDescriptionExtension_ContentLightLevelInfo: CFStringRef;
     pub fn CMVideoFormatDescriptionCreateFromH264ParameterSets(
         allocator: CFAllocatorRef,
         count: usize,
@@ -215,6 +229,16 @@ extern "C" {
     pub static kCVPixelBufferPixelFormatTypeKey: CFStringRef;
     pub static kCVPixelBufferIOSurfacePropertiesKey: CFStringRef;
     pub static kCVPixelBufferMetalCompatibilityKey: CFStringRef;
+    pub static kCVImageBufferColorPrimaries_ITU_R_709_2: CFStringRef;
+    pub static kCVImageBufferColorPrimaries_SMPTE_C: CFStringRef;
+    pub static kCVImageBufferColorPrimaries_P3_D65: CFStringRef;
+    pub static kCVImageBufferColorPrimaries_ITU_R_2020: CFStringRef;
+    pub static kCVImageBufferTransferFunction_ITU_R_709_2: CFStringRef;
+    pub static kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ: CFStringRef;
+    pub static kCVImageBufferTransferFunction_ITU_R_2100_HLG: CFStringRef;
+    pub static kCVImageBufferYCbCrMatrix_ITU_R_709_2: CFStringRef;
+    pub static kCVImageBufferYCbCrMatrix_ITU_R_601_4: CFStringRef;
+    pub static kCVImageBufferYCbCrMatrix_ITU_R_2020: CFStringRef;
     pub fn CVPixelBufferGetWidth(pb: CVImageBufferRef) -> usize;
     pub fn CVPixelBufferGetHeight(pb: CVImageBufferRef) -> usize;
 }
@@ -267,6 +291,10 @@ extern "C" {
     pub fn VTDecompressionSessionFinishDelayedFrames(
         session: VTDecompressionSessionRef,
     ) -> OSStatus;
+    pub fn VTDecompressionSessionCanAcceptFormatDescription(
+        session: VTDecompressionSessionRef,
+        new_format_desc: CMFormatDescriptionRef,
+    ) -> u8;
     pub fn VTDecompressionSessionInvalidate(session: VTDecompressionSessionRef);
 }
 
@@ -404,6 +432,76 @@ extern "C" {
     pub fn AudioUnitUninitialize(unit: AudioUnit) -> OSStatus;
     pub fn AudioOutputUnitStart(unit: AudioUnit) -> OSStatus;
     pub fn AudioOutputUnitStop(unit: AudioUnit) -> OSStatus;
+}
+
+// ---- CoreAudio HAL (default output device latency) ----
+
+pub type AudioObjectID = u32;
+pub type AudioDeviceID = AudioObjectID;
+pub type AudioStreamID = AudioObjectID;
+pub type AudioObjectPropertySelector = u32;
+pub type AudioObjectPropertyScope = u32;
+pub type AudioObjectPropertyElement = u32;
+
+pub const kAudioObjectSystemObject: AudioObjectID = 1;
+pub const kAudioObjectUnknown: AudioObjectID = 0;
+pub const kAudioObjectPropertyScopeGlobal: AudioObjectPropertyScope = u32::from_be_bytes(*b"glob");
+pub const kAudioObjectPropertyScopeOutput: AudioObjectPropertyScope = u32::from_be_bytes(*b"outp");
+pub const kAudioObjectPropertyElementMain: AudioObjectPropertyElement = 0;
+pub const kAudioHardwarePropertyDefaultOutputDevice: AudioObjectPropertySelector =
+    u32::from_be_bytes(*b"dOut");
+pub const kAudioDevicePropertyLatency: AudioObjectPropertySelector = u32::from_be_bytes(*b"ltnc");
+pub const kAudioDevicePropertySafetyOffset: AudioObjectPropertySelector =
+    u32::from_be_bytes(*b"saft");
+pub const kAudioDevicePropertyStreams: AudioObjectPropertySelector = u32::from_be_bytes(*b"stm#");
+pub const kAudioDevicePropertyNominalSampleRate: AudioObjectPropertySelector =
+    u32::from_be_bytes(*b"nsrt");
+pub const kAudioStreamPropertyLatency: AudioObjectPropertySelector = u32::from_be_bytes(*b"ltnc");
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct AudioObjectPropertyAddress {
+    pub selector: AudioObjectPropertySelector,
+    pub scope: AudioObjectPropertyScope,
+    pub element: AudioObjectPropertyElement,
+}
+
+pub type AudioObjectPropertyListenerProc = extern "C" fn(
+    in_object_id: AudioObjectID,
+    in_number_addresses: u32,
+    in_addresses: *const AudioObjectPropertyAddress,
+    in_client_data: *mut c_void,
+) -> OSStatus;
+
+#[link(name = "CoreAudio", kind = "framework")]
+extern "C" {
+    pub fn AudioObjectGetPropertyDataSize(
+        in_object_id: AudioObjectID,
+        in_address: *const AudioObjectPropertyAddress,
+        in_qualifier_data_size: u32,
+        in_qualifier_data: *const c_void,
+        out_data_size: *mut u32,
+    ) -> OSStatus;
+    pub fn AudioObjectGetPropertyData(
+        in_object_id: AudioObjectID,
+        in_address: *const AudioObjectPropertyAddress,
+        in_qualifier_data_size: u32,
+        in_qualifier_data: *const c_void,
+        io_data_size: *mut u32,
+        out_data: *mut c_void,
+    ) -> OSStatus;
+    pub fn AudioObjectAddPropertyListener(
+        in_object_id: AudioObjectID,
+        in_address: *const AudioObjectPropertyAddress,
+        in_listener: AudioObjectPropertyListenerProc,
+        in_client_data: *mut c_void,
+    ) -> OSStatus;
+    pub fn AudioObjectRemovePropertyListener(
+        in_object_id: AudioObjectID,
+        in_address: *const AudioObjectPropertyAddress,
+        in_listener: AudioObjectPropertyListenerProc,
+        in_client_data: *mut c_void,
+    ) -> OSStatus;
 }
 
 // ---- the host clock ----

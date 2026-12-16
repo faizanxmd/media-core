@@ -1,16 +1,17 @@
 //! The engine's `VideoDecoder` on VideoToolbox.
 //!
-//! Pictures are decoded asynchronously in display order (temporal processing on), and come
-//! back on VideoToolbox's thread into a queue the engine takes them from. Each picture is
-//! kept under an index until the engine shows it (`release` with a time: the app gets the
-//! CVPixelBuffer and the host time to show it at) or drops it. A flush bumps a generation, so
-//! pictures still in flight from before it are thrown away when they arrive.
+//! Pictures are decoded asynchronously and come back on VideoToolbox's thread into a queue
+//! the engine takes them from. Each picture is kept under an index until the engine shows it
+//! (`release` with a time: the app gets the CVPixelBuffer and the host time to show it at) or
+//! drops it. A flush bumps a generation, so pictures still in flight from before it are thrown
+//! away when they arrive.
 
 use super::sys::*;
-use crate::annexb::{self, Family};
+use crate::annexb::{self, Family, InFlight};
 use crate::sink::Sink;
 use crate::slots::Slots;
 use coreplayer::codec::DecoderConfig;
+use coreplayer::media::{Color, HdrStatic};
 use coreplayer::platform::{VideoDecoder, VideoOut};
 use coreplayer::{Error, Result, Us};
 use std::collections::VecDeque;
@@ -18,9 +19,6 @@ use std::ffi::c_void;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-/// Decoded pictures (waiting, or held by the engine) before `queue` says "full".
-/// Sized well above the reorder window so B-frame pyramids never starve the decoder.
-const MAX_DECODED: usize = 20;
 /// Pictures buffered in PTS order before releasing the earliest one.
 /// VideoToolbox delivers decoded frames in decode order (I, P, B, B...), not presentation
 /// order; holding 6 frames guarantees monotonic PTS output for H.264/HEVC B-frame pyramids
@@ -32,9 +30,6 @@ const REORDER_DEPTH: usize = 6;
 /// scrub or a short pause), flush whatever is in the reorder buffer. Well above normal
 /// 24 fps frame intervals (41.7 ms) and Wi-Fi jitter so future P-frames never flush early.
 const REORDER_IDLE: Duration = Duration::from_millis(300);
-/// Pictures inside VideoToolbox. Above the deepest reordering HEVC allows (16), so the
-/// decoder never waits for input this holds back.
-const MAX_IN_FLIGHT: usize = 24;
 /// Decode errors in a row before the decoder reports itself broken (the engine replaces it).
 const MAX_ERRORS: u32 = 30;
 
@@ -47,10 +42,7 @@ struct Picture {
 #[derive(Default)]
 struct Queue {
     ready: VecDeque<Picture>,
-    in_flight: usize,
-    total_in_flight: usize,
-    delivered: u64,
-    gen: usize,
+    in_flight: InFlight,
     errors: u32,
 }
 
@@ -65,8 +57,8 @@ impl Shared {
     }
 }
 
-/// VideoToolbox's callback: `refcon` is the decoder's `Shared`, `frame_refcon` the
-/// generation the picture was queued in.
+/// VideoToolbox's callback: `refcon` is the decoder's `Shared`, `frame_refcon` the unique
+/// sequence token assigned in `Queue::in_flight`.
 extern "C" fn on_output(
     refcon: *mut c_void,
     frame_refcon: *mut c_void,
@@ -79,14 +71,11 @@ extern "C" fn on_output(
     // SAFETY: refcon is the Arc<Shared> the decoder holds until its session is invalidated,
     // after which no callback comes.
     let shared = unsafe { &*(refcon as *const Shared) };
+    let token = frame_refcon as usize as u64;
     let mut q = shared.lock();
-    q.total_in_flight = q.total_in_flight.saturating_sub(1);
-    q.delivered = q.delivered.wrapping_add(1);
-    let stale = frame_refcon as usize != q.gen;
-    if !stale {
-        // Only this generation's pictures count: a flush resets the count without waiting
-        // for the old ones, which are dropped here as they land.
-        q.in_flight = q.in_flight.saturating_sub(1);
+    // Only this generation's pending pictures count: a flush advances the generation without
+    // waiting for old ones, which are dropped here as they land.
+    if q.in_flight.complete(token) == Some(true) {
         if status != 0 || image.is_null() {
             if flags & kVTDecodeInfo_FrameDropped == 0 {
                 q.errors += 1;
@@ -104,10 +93,132 @@ extern "C" fn on_output(
     shared.cv.notify_all();
 }
 
+/// Builds the CoreMedia format-description extension dictionary for HEVC colour space,
+/// dynamic range, mastering display colour volume (SMPTE ST 2086), and content light level.
+fn hevc_extensions(params: &[Vec<u8>], base_color: Color, hdr: Option<HdrStatic>) -> Option<Owned> {
+    let mut color = base_color;
+    for nal in params {
+        if let Some(c) = coreplayer::codec::nal::hevc_sps_color(nal) {
+            coreplayer::codec::nal::merge_color(&mut color, c);
+            break;
+        }
+    }
+    let mut owned_data: Vec<Owned> = Vec::new();
+    let mut pairs: Vec<(CFStringRef, CFTypeRef)> = Vec::new();
+    // SAFETY: CoreMedia, CoreVideo and CoreFoundation extern statics are valid CF objects
+    // for the life of the process.
+    unsafe {
+        let primaries = match color.primaries {
+            1 => Some(kCVImageBufferColorPrimaries_ITU_R_709_2),
+            6 => Some(kCVImageBufferColorPrimaries_SMPTE_C),
+            9 => Some(kCVImageBufferColorPrimaries_ITU_R_2020),
+            12 => Some(kCVImageBufferColorPrimaries_P3_D65),
+            _ => None,
+        };
+        if let Some(v) = primaries {
+            pairs.push((kCMFormatDescriptionExtension_ColorPrimaries, v));
+        }
+        let transfer = match color.transfer {
+            1 | 6 | 14 | 15 => Some(kCVImageBufferTransferFunction_ITU_R_709_2),
+            16 => Some(kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ),
+            18 => Some(kCVImageBufferTransferFunction_ITU_R_2100_HLG),
+            _ => None,
+        };
+        if let Some(v) = transfer {
+            pairs.push((kCMFormatDescriptionExtension_TransferFunction, v));
+        }
+        let matrix = match color.matrix {
+            1 => Some(kCVImageBufferYCbCrMatrix_ITU_R_709_2),
+            5 | 6 => Some(kCVImageBufferYCbCrMatrix_ITU_R_601_4),
+            9 => Some(kCVImageBufferYCbCrMatrix_ITU_R_2020),
+            _ => None,
+        };
+        if let Some(v) = matrix {
+            pairs.push((kCMFormatDescriptionExtension_YCbCrMatrix, v));
+        }
+        match color.range {
+            1 => pairs.push((
+                kCMFormatDescriptionExtension_FullRangeVideo,
+                kCFBooleanFalse,
+            )),
+            2 => pairs.push((kCMFormatDescriptionExtension_FullRangeVideo, kCFBooleanTrue)),
+            _ => {}
+        }
+        if let Some(h) = hdr {
+            if let Some(mdcv) = annexb::hdr10_mastering_display(&h) {
+                let d = data(&mdcv);
+                if !d.ptr().is_null() {
+                    pairs.push((
+                        kCMFormatDescriptionExtension_MasteringDisplayColorVolume,
+                        d.ptr(),
+                    ));
+                    owned_data.push(d);
+                }
+            }
+            if let Some(clli) = annexb::hdr10_content_light_level(&h) {
+                let d = data(&clli);
+                if !d.ptr().is_null() {
+                    pairs.push((kCMFormatDescriptionExtension_ContentLightLevelInfo, d.ptr()));
+                    owned_data.push(d);
+                }
+            }
+        }
+    }
+    if pairs.is_empty() {
+        return None;
+    }
+    let ext = dict(&pairs);
+    drop(owned_data);
+    (!ext.ptr().is_null()).then_some(ext)
+}
+
+fn make_format_description(
+    family: Family,
+    params: &[Vec<u8>],
+    color: Color,
+    hdr: Option<HdrStatic>,
+) -> Result<Owned> {
+    let ptrs: Vec<*const u8> = params.iter().map(|p| p.as_ptr()).collect();
+    let sizes: Vec<usize> = params.iter().map(Vec::len).collect();
+    let ext = (family == Family::Hevc)
+        .then(|| hevc_extensions(params, color, hdr))
+        .flatten();
+    let mut format: CMFormatDescriptionRef = std::ptr::null();
+    // SAFETY: arrays of `params.len()` parameter sets and optional `ext` dictionary, each valid
+    // for the duration of the call.
+    let st = unsafe {
+        match family {
+            Family::H264 => CMVideoFormatDescriptionCreateFromH264ParameterSets(
+                std::ptr::null(),
+                params.len(),
+                ptrs.as_ptr(),
+                sizes.as_ptr(),
+                4,
+                &mut format,
+            ),
+            Family::Hevc => CMVideoFormatDescriptionCreateFromHEVCParameterSets(
+                std::ptr::null(),
+                params.len(),
+                ptrs.as_ptr(),
+                sizes.as_ptr(),
+                4,
+                ext.as_ref().map_or(std::ptr::null(), Owned::ptr),
+                &mut format,
+            ),
+        }
+    };
+    if st != 0 || format.is_null() {
+        return Err(Error::platform(format!(
+            "VideoToolbox: format description failed ({st})"
+        )));
+    }
+    Ok(Owned(format))
+}
+
 /// A VideoToolbox session and the format description it was made for.
 struct Session {
     session: VTDecompressionSessionRef,
-    _format: Owned,
+    format: Owned,
 }
 
 // SAFETY: a VTDecompressionSession may be used from any thread, one call at a time; the
@@ -115,43 +226,7 @@ struct Session {
 unsafe impl Send for Session {}
 
 impl Session {
-    fn open(
-        family: Family,
-        params: &[Vec<u8>],
-        ten_bit: bool,
-        shared: &Arc<Shared>,
-    ) -> Result<Session> {
-        let ptrs: Vec<*const u8> = params.iter().map(|p| p.as_ptr()).collect();
-        let sizes: Vec<usize> = params.iter().map(Vec::len).collect();
-        let mut format: CMFormatDescriptionRef = std::ptr::null();
-        // SAFETY: arrays of `params.len()` parameter sets, each valid for the call.
-        let st = unsafe {
-            match family {
-                Family::H264 => CMVideoFormatDescriptionCreateFromH264ParameterSets(
-                    std::ptr::null(),
-                    params.len(),
-                    ptrs.as_ptr(),
-                    sizes.as_ptr(),
-                    4,
-                    &mut format,
-                ),
-                Family::Hevc => CMVideoFormatDescriptionCreateFromHEVCParameterSets(
-                    std::ptr::null(),
-                    params.len(),
-                    ptrs.as_ptr(),
-                    sizes.as_ptr(),
-                    4,
-                    std::ptr::null(),
-                    &mut format,
-                ),
-            }
-        };
-        if st != 0 || format.is_null() {
-            return Err(Error::platform(format!(
-                "VideoToolbox: format description failed ({st})"
-            )));
-        }
-        let format = Owned(format);
+    fn open_with_format(format: Owned, ten_bit: bool, shared: &Arc<Shared>) -> Result<Session> {
         let pixel_format = number(if ten_bit {
             kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
         } else {
@@ -195,14 +270,20 @@ impl Session {
                 "VideoToolbox: no decoder session ({st})"
             )));
         }
-        Ok(Session {
-            session,
-            _format: format,
-        })
+        Ok(Session { session, format })
     }
 
     fn format(&self) -> CMFormatDescriptionRef {
-        self._format.ptr()
+        self.format.ptr()
+    }
+
+    fn can_accept(&self, format: CMFormatDescriptionRef) -> bool {
+        // SAFETY: live session and valid format description.
+        unsafe { VTDecompressionSessionCanAcceptFormatDescription(self.session, format) != 0 }
+    }
+
+    fn set_format(&mut self, format: Owned) {
+        self.format = format;
     }
 
     /// Waits for every picture in flight (delayed ones included) to come out.
@@ -226,13 +307,18 @@ impl Drop for Session {
 pub struct VtDecoder {
     family: Family,
     ten_bit: bool,
+    color: Color,
+    hdr: Option<HdrStatic>,
     label: String,
     shared: Arc<Shared>,
     session: Option<Session>,
     params: Option<Vec<Vec<u8>>>,
+    /// Incompatible mid-GOP parameter sets deferred until the next IRAP/IDR keyframe.
+    pending_params: Option<Vec<Vec<u8>>>,
     sink: Arc<Sink>,
     shown: Slots<Picture>,
     size: Option<(u32, u32)>,
+    max_frames: usize,
     ended: bool,
     end_sent: bool,
     last_queue: Instant,
@@ -250,30 +336,40 @@ impl VtDecoder {
     pub fn open(cfg: &DecoderConfig, sink: Arc<Sink>) -> Result<VtDecoder> {
         let family = Family::of(cfg.mime)
             .ok_or_else(|| Error::unsupported(format!("VideoToolbox: {}", cfg.mime)))?;
-        // HEVC Main 10, HDR10 and Dolby Vision carry 10-bit pictures.
-        let ten_bit = family == Family::Hevc
-            && (cfg.mime == "video/dolby-vision" || matches!(cfg.profile, Some(0x02 | 0x1000)));
         let csd: Vec<u8> = cfg.csd.concat();
         let params = annexb::param_sets(family, &csd);
+        let ten_bit = annexb::hevc_ten_bit(cfg, params.as_deref());
+        let color = cfg.video.as_ref().map_or_default(|v| v.color);
+        let hdr = cfg.video.as_ref().and_then(|v| v.hdr);
+        let max_frames = cfg.video.as_ref().map_or(annexb::MAX_FRAMES_HD, |v| {
+            annexb::frame_cap(v.width, v.height)
+        });
         let shared = Arc::new(Shared {
             q: Mutex::new(Queue::default()),
             cv: Condvar::new(),
         });
         let session = match &params {
-            Some(p) => Some(Session::open(family, p, ten_bit, &shared)?),
+            Some(p) => {
+                let format = make_format_description(family, p, color, hdr)?;
+                Some(Session::open_with_format(format, ten_bit, &shared)?)
+            }
             // No setup bytes: the session is made from the first picture that carries them.
             None => None,
         };
         Ok(VtDecoder {
             family,
             ten_bit,
+            color,
+            hdr,
             label: cfg.label.clone(),
             shared,
             session,
             params,
+            pending_params: None,
             sink,
             shown: Slots::default(),
             size: None,
+            max_frames,
             ended: false,
             end_sent: false,
             last_queue: Instant::now(),
@@ -284,19 +380,60 @@ impl VtDecoder {
         })
     }
 
-    /// A new session for new parameter sets (a resolution change, or the first ones).
+    /// A new session for `params` (a resolution change, session loss, or the first ones).
     fn reopen(&mut self, params: Vec<Vec<u8>>) -> Result<()> {
+        let format = make_format_description(self.family, &params, self.color, self.hdr)?;
+        self.reopen_with_format(params, format)
+    }
+
+    fn reopen_with_format(&mut self, params: Vec<Vec<u8>>, format: Owned) -> Result<()> {
         if let Some(s) = self.session.take() {
             s.drain();
         }
-        self.session = Some(Session::open(
-            self.family,
-            &params,
+        self.session = Some(Session::open_with_format(
+            format,
             self.ten_bit,
             &self.shared,
         )?);
         self.params = Some(params);
         Ok(())
+    }
+
+    /// Applies updated parameter sets without disturbing a live session whenever VideoToolbox
+    /// can accept the new format description, and defers incompatible rebuilds until an IRAP/IDR.
+    fn apply_params(&mut self, merged: Vec<Vec<u8>>, is_irap: bool) -> Result<()> {
+        let new_ten_bit = self.ten_bit
+            || (self.family == Family::Hevc
+                && annexb::hevc_bit_depth(&merged).is_some_and(|b| b > 8));
+        let format = match make_format_description(self.family, &merged, self.color, self.hdr) {
+            Ok(f) => f,
+            Err(e) => {
+                if self.session.is_none() {
+                    return Err(e);
+                }
+                coreplayer_log(&format!(
+                    "VideoToolbox: ignoring bad in-band parameter sets: {e}"
+                ));
+                return Ok(());
+            }
+        };
+        if let Some(s) = &mut self.session {
+            if new_ten_bit == self.ten_bit && s.can_accept(format.ptr()) {
+                s.set_format(format);
+                self.params = Some(merged);
+                self.pending_params = None;
+                return Ok(());
+            }
+            if !is_irap {
+                // Mid-GOP incompatible change: wait for the next IRAP/IDR instead of tearing
+                // down the reference-picture buffer mid-GOP.
+                self.pending_params = Some(merged);
+                return Ok(());
+            }
+        }
+        self.ten_bit = new_ten_bit;
+        self.pending_params = None;
+        self.reopen_with_format(merged, format)
     }
 
     fn decode(&mut self, pts: Us) -> Result<OSStatus> {
@@ -361,12 +498,7 @@ impl VtDecoder {
             return Err(Error::platform(format!("CoreMedia: no sample ({st})")));
         }
         let sample = Owned(sample as CFTypeRef);
-        let (gen, delivered_before) = {
-            let mut q = self.shared.lock();
-            q.in_flight += 1;
-            q.total_in_flight += 1;
-            (q.gen, q.delivered)
-        };
+        let token = self.shared.lock().in_flight.submit();
         let mut info = 0u32;
         // SAFETY: a live session and sample; the callback may run before this returns.
         let st = unsafe {
@@ -374,17 +506,14 @@ impl VtDecoder {
                 s.session,
                 sample.ptr() as CMSampleBufferRef,
                 kVTDecodeFrame_EnableAsynchronousDecompression,
-                gen as *mut c_void,
+                token as usize as *mut c_void,
                 &mut info,
             )
         };
         if st != 0 {
-            // Refused outright: only undo our counts if `on_output` did not already run synchronously.
-            let mut q = self.shared.lock();
-            if q.delivered == delivered_before {
-                q.in_flight = q.in_flight.saturating_sub(1);
-                q.total_in_flight = q.total_in_flight.saturating_sub(1);
-            }
+            // Refused outright: undo only if `on_output` did not already run synchronously for
+            // this token.
+            self.shared.lock().in_flight.cancel(token);
         }
         Ok(st)
     }
@@ -411,21 +540,27 @@ impl VideoDecoder for VtDecoder {
                     q.errors, self.label
                 )));
             }
-            if q.ready.len() + self.shown.len() >= MAX_DECODED || q.total_in_flight >= MAX_IN_FLIGHT
-            {
+            if q.ready.len() + self.shown.len() + q.in_flight.total() >= self.max_frames {
                 return Ok(false);
             }
         }
         let mut buf = std::mem::take(&mut self.buf);
         let delta_sets = annexb::to_length_prefixed(self.family, data, &mut buf);
         self.buf = buf;
-        if let Some(delta) = delta_sets {
-            if let Some(merged) =
-                annexb::merge_param_sets(self.family, self.params.as_deref(), &delta)
-            {
-                if self.params.as_ref() != Some(&merged) {
-                    self.reopen(merged)?;
-                }
+        let is_irap = annexb::length_prefixed_has_irap(self.family, &self.buf);
+        let candidate = if let Some(delta) = delta_sets {
+            let base = self.pending_params.as_deref().or(self.params.as_deref());
+            annexb::merge_param_sets(self.family, base, &delta)
+        } else if is_irap {
+            self.pending_params.take()
+        } else {
+            None
+        };
+        if let Some(merged) = candidate {
+            if self.session.is_none() || self.params.as_ref() != Some(&merged) {
+                self.apply_params(merged, is_irap)?;
+            } else {
+                self.pending_params = None;
             }
         }
         if self.buf.is_empty() || self.session.is_none() {
@@ -479,13 +614,14 @@ impl VideoDecoder for VtDecoder {
             let Some(front) = q.ready.front() else {
                 return false;
             };
+            let current_in_flight = q.in_flight.current();
             lead == Some(front.pts)
                 || q.ready.len() >= REORDER_DEPTH
-                || (ended && q.in_flight == 0)
-                || (q.in_flight == 0 && last_queue.elapsed() >= REORDER_IDLE)
+                || (ended && current_in_flight == 0)
+                || (current_in_flight == 0 && last_queue.elapsed() >= REORDER_IDLE)
         };
         if !can_pop(&q, self.ended, self.last_queue)
-            && !(self.ended && q.in_flight == 0)
+            && !(self.ended && q.in_flight.current() == 0)
             && !wait.is_zero()
         {
             q = self
@@ -514,6 +650,7 @@ impl VideoDecoder for VtDecoder {
             };
             if self.size != Some(size) {
                 self.size = Some(size);
+                self.max_frames = annexb::frame_cap(size.0, size.1);
                 return Ok(Some(VideoOut::Format {
                     width: size.0,
                     height: size.1,
@@ -527,7 +664,7 @@ impl VideoDecoder for VtDecoder {
             let index = self.shown.put(pic);
             return Ok(Some(VideoOut::Frame { index, pts }));
         }
-        if self.ended && q.in_flight == 0 && !self.end_sent {
+        if self.ended && q.in_flight.current() == 0 && !self.end_sent {
             self.end_sent = true;
             return Ok(Some(VideoOut::End));
         }
@@ -547,11 +684,11 @@ impl VideoDecoder for VtDecoder {
         // (`on_output`), so a seek doesn't wait for VideoToolbox to finish decoding them.
         {
             let mut q = self.shared.lock();
-            q.gen += 1;
+            q.in_flight.flush();
             q.ready.clear();
-            q.in_flight = 0;
             q.errors = 0;
         }
+        self.pending_params = None;
         self.fresh = true;
         self.lead = None;
         self.last_emitted_pts = None;

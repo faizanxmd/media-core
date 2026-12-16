@@ -320,29 +320,57 @@ final class CoreEngine {
 }
 
 /// One film made ready before Play (a title page is open), handed to the player that opens
-/// the same item and start, or let go.
+/// the same item and start, or let go. Only one is kept: a stale one, or one for anything but
+/// what is opened, is cancelled rather than left holding a connection and buffers.
 @MainActor
 final class PrewarmStore {
     static let shared = PrewarmStore()
+    /// How long a prewarm stays good: its resume point and signed URL age.
+    static let maxAge: TimeInterval = 120
     private var warm: (key: String, handle: OpaquePointer, options: OpenOptions, at: Date)?
+    /// The screens that want the current prewarm; when the last lets go, it is cancelled.
+    private var owners: Set<UUID> = []
 
-    func start(key: String, options: OpenOptions) {
-        if warm?.key == key { return }
+    private func fresh(_ at: Date) -> Bool { Date().timeIntervalSince(at) < Self.maxAge }
+
+    /// Warms `key` for `owner` (a screen). The same key, still fresh, is shared rather than
+    /// started again; anything else warm is cancelled first.
+    func start(key: String, options: OpenOptions, owner: UUID? = nil) {
+        if let w = warm, w.key == key, fresh(w.at) {
+            if let owner { owners.insert(owner) }
+            return
+        }
         cancel()
         guard let h = options.withPointer({ core_prewarm_start($0) }) else { return }
         warm = (key, h, options, Date())
+        if let owner { owners.insert(owner) }
     }
 
-    /// The prewarm for `key`, if it is fresh; the caller hands it to `openPrepared`.
+    /// The prewarm for `key`, if it is fresh; the caller hands it to `openPrepared`. Whatever
+    /// else is warm (another item or start, or too old) is cancelled, since the player is now
+    /// opening something it can't use.
     func take(key: String) -> OpaquePointer? {
-        guard let w = warm, w.key == key, Date().timeIntervalSince(w.at) < 120 else { return nil }
+        guard let w = warm else { return nil }
+        guard w.key == key, fresh(w.at) else {
+            cancel()
+            return nil
+        }
         warm = nil
+        owners.removeAll()
         return w.handle
+    }
+
+    /// `owner` (a screen leaving) no longer wants the prewarm: it is cancelled once no screen
+    /// does, so leaving one page never cancels what the next page just started or shares.
+    func release(owner: UUID) {
+        guard owners.remove(owner) != nil, owners.isEmpty else { return }
+        cancel()
     }
 
     func cancel() {
         if let w = warm { core_prewarm_cancel(w.handle) }
         warm = nil
+        owners.removeAll()
     }
 }
 

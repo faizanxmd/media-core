@@ -10,6 +10,10 @@ struct DetailView: View {
     @State private var failed: String?
     @State private var season: String?
     @State private var showSpecs = false
+    /// Whether the page is on screen: a load that finishes after leaving starts no warm-up.
+    @State private var visible = true
+    /// This page's claim on its prewarm, let go when it leaves.
+    @State private var warmOwner = UUID()
 
     private var item: Item? { page?.item }
     /// What Play starts: the film, or the show's episode in progress or next.
@@ -53,7 +57,11 @@ struct DetailView: View {
                 throw error
             }
         }
-        .onDisappear { PrewarmStore.shared.cancel() }
+        .onAppear { visible = true }
+        .onDisappear {
+            visible = false
+            PrewarmStore.shared.release(owner: warmOwner)
+        }
     }
 
     private func specsItem(_ i: Item) -> Item { i.info != nil ? i : (playTarget ?? i) }
@@ -65,8 +73,8 @@ struct DetailView: View {
     }
 
     private func prewarm() {
-        guard let t = playTarget else { return }
-        PlayerModel.prewarm(app: app, item: t)
+        guard visible, let t = playTarget else { return }
+        PlayerModel.prewarm(app: app, item: t, owner: warmOwner)
     }
 
     private func play(_ t: Item, fromStart: Bool = false) {
@@ -307,7 +315,7 @@ struct SpecsSheet: View {
                 row("Dynamic range", i?.hdr?.isEmpty == false ? i?.hdr : "SDR")
                 row("Video codec", i?.vcodec)
                 row("Bit depth", bitDepth)
-                row("Frame rate", i?.fps.map { String(format: "%.3g fps", $0) })
+                row("Frame rate", i?.fps.map(Self.fps))
                 row("Bitrate", i?.mbps.map { String(format: "%.1f Mbit/s", $0) })
                 row("Audio", i?.audio)
                 row("Duration", i?.dur.map { Format.clock(ms: Int64($0 * 1000)) })
@@ -323,6 +331,16 @@ struct SpecsSheet: View {
         .padding(24)
         .frame(width: 520)
         .font(.callout.monospacedDigit())
+    }
+
+    /// A frame rate as films are labelled: 23.976, 29.97, 24, 25 and 59.94 fps (up to three
+    /// decimals, trailing zeros dropped), not rounded to two significant digits.
+    static func fps(_ f: Double) -> String {
+        guard f.isFinite, f > 0 else { return "" }
+        var s = String(format: "%.3f", f)
+        while s.hasSuffix("0") { s.removeLast() }
+        if s.hasSuffix(".") { s.removeLast() }
+        return "\(s) fps"
     }
 
     private var aspectRatio: String? {

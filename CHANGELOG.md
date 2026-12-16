@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- Mac: subtitles are sized and placed correctly, sound stays in step on AirPods and HDMI (output latency is counted), anamorphic video shows at its true width, frame rates read 23.976 rather than 24.0, and leaving a page no longer cancels the next page's warm-up.
 - TV and phone: no background Home refresh while a film plays, system media controls stop updating every 3 s, the sound list leads with the track that will play, look-alike subtitle tracks are told apart, signed-out or missing videos say so instead of retrying as Wi-Fi trouble, failed watch-progress reports are kept and sent later, phone downloads are removed off the main thread, and the phone uses HDR mode only for HDR titles.
 - Web manager: fix an injection hole in item flags and job names, and stop the downloads and pairing panels from repainting under your clicks every 2 s.
 - Engine: library scans never hold up playback or startup. Aspect-ratio checks run in the background for movies only and pause while anything plays (HTTP streams too), download progress is saved every 30 s instead of every second, scrub strips resume where they stopped, a TMDB outage is no longer remembered as "no match", and pasted links can't slip options into the link checker.

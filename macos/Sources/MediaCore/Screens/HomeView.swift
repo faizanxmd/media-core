@@ -6,6 +6,10 @@ struct HomeView: View {
     @Environment(\.openWindow) private var openWindow
     @State private var feed: HomeFeed?
     @State private var failed: String?
+    /// Whether Home is on screen: a hero warm-up that finishes after leaving is not started.
+    @State private var visible = true
+    /// Home's claim on the hero's prewarm, let go when Home leaves.
+    @State private var warmOwner = UUID()
 
     var body: some View {
         Group {
@@ -42,8 +46,15 @@ struct HomeView: View {
             await warmHero()
         }
         .onAppear {
+            visible = true
             // Back from a film's page (which let the warm-up go): warm the hero again.
-            if let id = feed.flatMap(heroItem)?.id, let i = ItemStash.shared.get(id) { PlayerModel.prewarm(app: app, item: i) }
+            if let id = feed.flatMap(heroItem)?.id, let i = ItemStash.shared.get(id) {
+                PlayerModel.prewarm(app: app, item: i, owner: warmOwner)
+            }
+        }
+        .onDisappear {
+            visible = false
+            PrewarmStore.shared.release(owner: warmOwner)
         }
     }
 
@@ -51,7 +62,9 @@ struct HomeView: View {
     private func warmHero() async {
         guard let api = app.api, let hero = feed.flatMap(heroItem), hero.isPlayable,
               let page = try? await api.item(hero.id) else { return }
-        PlayerModel.prewarm(app: app, item: page.item)
+        // Left Home while asking: starting now would cancel the next screen's own warm-up.
+        guard visible, !Task.isCancelled else { return }
+        PlayerModel.prewarm(app: app, item: page.item, owner: warmOwner)
     }
 
     private func heroItem(_ f: HomeFeed) -> Item? {

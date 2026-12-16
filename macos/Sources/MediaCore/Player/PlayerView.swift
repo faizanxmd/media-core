@@ -25,7 +25,10 @@ private struct PlayerHost: View {
             let video = fit(model.videoSize, in: geo.size)
             ZStack {
                 Color.black
-                VideoSurface(layer: model.engine.displayLayer)
+                // Anamorphic (non-square pixels): shaped to the display aspect, so the picture is
+                // widened even when the stream itself doesn't flag its pixel aspect. Square
+                // pixels keep the layer's own aspect fit, which honours any ratio in the stream.
+                VideoSurface(layer: model.engine.displayLayer, video: model.anamorphic ? video : nil)
                 // Dedicated click/double-click target on the video surface only (below HUD & Overlays),
                 // so clicking HUD chrome never toggles play/pause and dragging Timeline never drags the window.
                 Color.clear
@@ -100,18 +103,29 @@ private struct PlayerHost: View {
     }
 }
 
-/// The AVSampleBufferDisplayLayer the engine's pictures go to, filling the view.
+/// The AVSampleBufferDisplayLayer the engine's pictures go to. With the picture's rect
+/// (`video`, its display aspect already fitted to the view) the layer fills exactly that rect,
+/// stretched to it, which is how a non-square pixel aspect is shown; otherwise it fills the
+/// view keeping the decoded picture's own shape.
 struct VideoSurface: NSViewRepresentable {
     let layer: AVSampleBufferDisplayLayer
+    var video: CGRect? = nil
 
     final class Host: NSView {
         var video: AVSampleBufferDisplayLayer?
+        var target: CGRect?
         override var isFlipped: Bool { true }
         override func layout() {
             super.layout()
             CATransaction.begin()
             CATransaction.setDisableActions(true)
-            video?.frame = bounds
+            if let t = target, t.width > 0, t.height > 0 {
+                video?.videoGravity = .resize
+                video?.frame = t
+            } else {
+                video?.videoGravity = .resizeAspect
+                video?.frame = bounds
+            }
             CATransaction.commit()
         }
     }
@@ -123,10 +137,12 @@ struct VideoSurface: NSViewRepresentable {
         layer.frame = v.bounds
         v.layer?.addSublayer(layer)
         v.video = layer
+        v.target = video
         return v
     }
 
     func updateNSView(_ v: Host, context: Context) {
+        v.target = video
         v.needsLayout = true
     }
 }
