@@ -29,6 +29,28 @@ object Offline {
     }
 
     private fun metaFile(id: String) = File(dir, "$id.json")
+
+    /** Guards every write and delete of a download's files: [state] runs from several screens and threads at once. */
+    private val metaLock = Any()
+
+    /**
+     * Replaces [id]'s meta whole: written beside it, then renamed over it, so a reader sees the old or the new, never
+     * half. [onlyIfPresent]: a download removed meanwhile stays removed.
+     */
+    private fun writeMeta(id: String, text: String, onlyIfPresent: Boolean = false): Boolean {
+        synchronized(metaLock) {
+            val meta = metaFile(id)
+            if (onlyIfPresent && !meta.exists()) return false
+            val tmp = File(dir, "$id.json.tmp")
+            tmp.writeText(text)
+            if (!tmp.renameTo(meta)) {
+                meta.writeText(text)
+                tmp.delete()
+            }
+            return true
+        }
+    }
+
     private fun videoFile(id: String) = File(dir, "$id.video")
     private fun subFile(id: String, n: Int) = File(dir, "$id.sub$n")
 
@@ -54,7 +76,7 @@ object Offline {
                 val expected = if (total > 0) total else if (got > 0) got else j.optLong("size")
                 if (!usableVideo(videoFile(id), expected)) return null
                 j.put("_done", true).put("_bytes", videoFile(id).length())
-                metaFile(id).writeText(j.toString())
+                if (!writeMeta(id, j.toString(), onlyIfPresent = true)) return null
                 return State(true, 1f)
             }
             if (status == DownloadManager.STATUS_FAILED) return null
@@ -90,13 +112,16 @@ object Offline {
         videoFile(item.id).delete()
         val dl = dm.enqueue(req)
         raw.put("_dl", dl).put("_at", System.currentTimeMillis())
-        metaFile(item.id).writeText(raw.toString())
+        writeMeta(item.id, raw.toString())
     }
 
+    /** Deletes a download and its files. Touches the disk: call it off the UI thread. */
     fun remove(id: String) {
-        val j = runCatching { JSONObject(metaFile(id).readText()) }.getOrNull()
-        j?.optLong("_dl", -1)?.takeIf { it >= 0 }?.let { runCatching { dm.remove(it) } }
-        dir.listFiles { f -> f.name.startsWith("$id.") }?.forEach { it.delete() }
+        synchronized(metaLock) {
+            val j = runCatching { JSONObject(metaFile(id).readText()) }.getOrNull()
+            j?.optLong("_dl", -1)?.takeIf { it >= 0 }?.let { runCatching { dm.remove(it) } }
+            dir.listFiles { f -> f.name.startsWith("$id.") }?.forEach { it.delete() }
+        }
     }
 
     /** Everything downloaded or downloading, newest first. */
@@ -106,8 +131,10 @@ object Offline {
             .sortedByDescending { it.optLong("_at") }
             .map(Item::parse)
 
+    private val progressPrefs by lazy { ctx.getSharedPreferences("offline-progress", Context.MODE_PRIVATE) }
+
     private val positions by lazy {
-        val prefs = ctx.getSharedPreferences("offline-progress", Context.MODE_PRIVATE)
+        val prefs = progressPrefs
         ProgressStore(
             read = { prefs.getString(it, null) },
             write = { key, raw -> prefs.edit().putString(key, raw).apply() },
@@ -115,10 +142,52 @@ object Offline {
         )
     }
 
+    /**
+     * Sends a position. A downloaded title's is kept first (it may be watched with no connection); a streamed one's is
+     * kept only when sending fails (Wi-Fi drop, timeout, the final one as the player closes), and goes on the next
+     * [sync]. The server orders a player's reports (session, seq), so a late replay never undoes a newer one.
+     */
     fun report(owner: Viewer, body: JSONObject, local: Boolean) {
         val pending = if (local) positions.save(owner, body) else null
-        Api.progress(owner, body) { response ->
+        Api.progress(owner, body, failed = { if (pending == null) saveIfNewer(owner, body) }) { response ->
             if (pending != null) positions.acknowledge(pending, response)
+            else clearSuperseded(owner, body)
+        }
+    }
+
+    /** Keeps a failed streaming report only when no newer report from the same session is already queued. */
+    private fun saveIfNewer(owner: Viewer, body: JSONObject) {
+        synchronized(positions) {
+            val id = body.optString("id")
+            val key = owner.prefix + id
+            val existing = progressPrefs.getString(key, null)?.let { runCatching { JSONObject(it) }.getOrNull() }
+            if (existing != null && !existing.optBoolean("sent")) {
+                val session = body.optString("session")
+                if (session.isNotEmpty() && existing.optString("session") == session && existing.optLong("seq") >= body.optLong("seq")) return
+            }
+            positions.save(owner, body)
+        }
+    }
+
+    /** A newer report from the same streaming session got through: drop any older failed one queued earlier. */
+    private fun clearSuperseded(owner: Viewer, body: JSONObject) {
+        synchronized(positions) {
+            val id = body.optString("id")
+            val key = owner.prefix + id
+            val existing = progressPrefs.getString(key, null)?.let { runCatching { JSONObject(it) }.getOrNull() } ?: return
+            if (existing.optBoolean("sent")) return
+            val session = body.optString("session")
+            if (session.isNotEmpty() && existing.optString("session") == session && existing.optLong("seq") <= body.optLong("seq")) {
+                progressPrefs.edit().remove(key).apply()
+            }
+        }
+    }
+
+    /** A streamed title's replayed position, now on the server: nothing left to keep for it. */
+    private fun forgetSent(key: String) {
+        synchronized(positions) {
+            val raw = progressPrefs.getString(key, null) ?: return
+            if (runCatching { JSONObject(raw).optBoolean("sent") }.getOrDefault(false)) progressPrefs.edit().remove(key).apply()
         }
     }
 
@@ -129,6 +198,7 @@ object Offline {
             try {
                 val state = Api.post("/api/v1/progress", JSONObject(upload.raw), owner)
                 positions.acknowledge(upload, state)
+                if (!metaFile(upload.id).exists()) forgetSent(upload.owner.prefix + upload.id)
             } catch (_: Api.ServerError) {
                 // Unknown title or deleted profile. Never redirect this record to Default.
             } catch (_: java.io.IOException) {

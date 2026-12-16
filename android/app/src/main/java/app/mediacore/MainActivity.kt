@@ -66,6 +66,8 @@ class Nav {
     /** Into the player: the screen goes black first, and comes back from black. */
     val black = Animatable(0f)
     var inPlayer = false
+    /** The app's own screens are showing (false once MainActivity stops, e.g. under the player): no background polling then. */
+    val visible = kotlinx.coroutines.flow.MutableStateFlow(true)
     /** For work that outlives a screen (the fade into the player); it has Compose's frame clock for animations. */
     val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + AndroidUiDispatcher.Main)
     var titleFocus: String? = null
@@ -122,6 +124,17 @@ class MainActivity : ComponentActivity() {
     override fun onPause() {
         super.onPause()
         ui.removeCallbacks(keepUp)
+    }
+
+    override fun onStart() {
+        super.onStart()
+        nav.visible.value = true
+    }
+
+    // under the player (or in the background): Home's download polling stops, so nothing fetches or writes during playback
+    override fun onStop() {
+        nav.visible.value = false
+        super.onStop()
     }
 
     private var started = false

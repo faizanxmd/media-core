@@ -670,6 +670,8 @@ private fun BoxScope.ScrubPreview(st: PlayerState, bar: androidx.compose.runtime
         // read the state inside derivedStateOf: a captured posMs would pin the strip to its first frame
         val step by remember(st, stepMs) { derivedStateOf { (st.scrub ?: st.pos) / stepMs } }
         LaunchedEffect(step) { store.prefetch(step * stepMs) }
+        // the time OK lands on: the center picture's own keyframe (MCT2), as landHold picks it; else the held time
+        val landsAt = st.scrub?.let { store.landing(step * stepMs)?.coerceIn(0, maxOf(0, st.dur - 1000)) } ?: posMs
         val stripW = STRIP_FRAMES * STRIP_W + (STRIP_FRAMES - 1) * STRIP_GAP // a little wider than the screen
         Column(
             Modifier.align(Alignment.BottomCenter)
@@ -679,7 +681,7 @@ private fun BoxScope.ScrubPreview(st: PlayerState, bar: androidx.compose.runtime
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             Text(
-                clock(posMs),
+                clock(landsAt),
                 style = ts(34, 40, 700, tabular = true).copy(shadow = ChromeShadow),
                 maxLines = 1,
                 modifier = Modifier.padding(bottom = 12.px),

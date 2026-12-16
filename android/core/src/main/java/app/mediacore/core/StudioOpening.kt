@@ -1,6 +1,7 @@
 package app.mediacore.core
 
 import android.animation.ValueAnimator
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Paint
 import android.graphics.Path
@@ -16,6 +17,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -26,6 +28,8 @@ import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalContext
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.min
@@ -69,20 +73,35 @@ private fun ease(t: Float, start: Float, end: Float): Float {
 private fun OpeningFilm(done: () -> Unit) {
     val resources = LocalContext.current.resources
     val accent = remember { Brand.accent }
-    val word = remember { BitmapFactory.decodeResource(resources, accent.logo).apply { prepareToDraw() } }
-    val lens = remember { BitmapFactory.decodeResource(resources, accent.lens).apply { prepareToDraw() } }
+    // the wordmark and lens are a few MB each: decoded off the UI thread, so the first frame isn't held up.
+    // Until then the screen is the plain dark fill; empty means they couldn't be read, and the film is skipped.
+    val art by produceState<List<Bitmap>?>(null, accent) {
+        value = withContext(Dispatchers.Default) {
+            runCatching {
+                listOf(accent.logo, accent.lens).map { id -> BitmapFactory.decodeResource(resources, id).apply { prepareToDraw() } }
+            }.getOrNull() ?: emptyList()
+        }
+    }
     val paint = remember { Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG) }
     val path = remember { Path() }
     val rect = remember { RectF() }
     val clock = remember { Animatable(0f) }
-    LaunchedEffect(Unit) {
-        clock.animateTo(Studio.END.toFloat(), tween(Studio.END, easing = LinearEasing))
+    LaunchedEffect(art) {
+        val pics = art ?: return@LaunchedEffect // still decoding: the clock waits, so no part of the film is lost
+        if (pics.size == 2) clock.animateTo(Studio.END.toFloat(), tween(Studio.END, easing = LinearEasing))
         done()
     }
     // Its own layer: each frame re-records only this canvas, never the live screen underneath.
     // The clock is read in the draw phase, so frames skip composition and layout.
     Canvas(Modifier.fillMaxSize().graphicsLayer().pointerInput(Unit) { detectTapGestures { done() } }) {
         if (size.minDimension <= 0f) return@Canvas
+        val pics = art
+        if (pics == null || pics.size < 2) {
+            drawContext.canvas.nativeCanvas.drawColor(0xff0c0d10.toInt())
+            return@Canvas
+        }
+        val word = pics[0]
+        val lens = pics[1]
         val t = clock.value
         val push = ease(t, Studio.PUSH_IN, Studio.PUSH_OUT)
         val through = ease(t, Studio.THROUGH_IN, Studio.END.toFloat())

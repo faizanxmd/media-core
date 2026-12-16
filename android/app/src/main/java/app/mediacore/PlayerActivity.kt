@@ -97,6 +97,8 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
     private var mediaSession: MediaSession? = null // Google Assistant, HDMI-CEC and phone remote transport controls
     private var lastSessionState = -1
     private var lastSessionPos = -1L
+    private var lastSessionAt = 0L // when [lastSessionPos] was published (elapsedRealtime)
+    private var lastSessionSpeed = 0f
     private var lastSessionDur = -1L
     private var lastSessionHasNext = false
 
@@ -407,6 +409,8 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         if (ms == null || ms == lastLiveMs) return
         // When scrub thumbnails are ready, keep the picture still under the Netflix-style strip.
         if (st.thumbs?.ready == true) return
+        // a held D-pad moves the target many times a second: one keyframe fetch per half second of movement at most
+        if (lastLiveMs >= 0L && abs(ms - lastLiveMs) < 500L) return
         lastLiveMs = ms
         scrubbedLive = true
         player.scrubTo(ms)
@@ -791,6 +795,19 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
                 }
             }
         }
+        // two rows still alike ("English", "English"): number them, so each one can be told apart and picked
+        val dupes = text.groupingBy { it.title to it.detail }.eachCount().filterValues { it > 1 }.keys
+        if (dupes.isNotEmpty()) {
+            val seen = mutableMapOf<Pair<String, String>, Int>()
+            for (k in text.indices) {
+                val o = text[k]
+                val key = o.title to o.detail
+                if (key !in dupes) continue
+                val n = (seen[key] ?: 0) + 1
+                seen[key] = n
+                text[k] = TrackOption(o.title, listOf(o.detail, "Track $n").filter { it.isNotEmpty() }.joinToString(" · "), o.selected, o.image, o.pick)
+            }
+        }
         if (text.isNotEmpty()) text.add(0, TrackOption("Off", "", !anyText) { pickText(null, 0) })
         st.audio = audio
         st.text = text
@@ -915,14 +932,24 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         return listOfNotNull(commentary, listOf(codec, ch).filter { it.isNotEmpty() }.joinToString(" ").ifEmpty { null }).joinToString(" · ")
     }
 
-    /** "SDH", "Forced": only what tells two subtitle tracks apart. */
+    /**
+     * "SDH", "Forced": what tells two subtitle tracks apart. A track title saying something else ("Signs & Songs",
+     * "Latin American") is kept too, minus the language it repeats, so two English tracks never read the same.
+     */
     private fun textDetail(f: Format): String {
-        val label = Api.cleanTrackLabel(f.label)
-        return listOfNotNull(
+        val label = Api.cleanTrackLabel(f.label?.substringBefore('|'))
+        val tags = listOfNotNull(
             "Forced".takeIf { f.selectionFlags and C.SELECTION_FLAG_FORCED != 0 || label.contains("forced", ignoreCase = true) },
             "SDH".takeIf { f.roleFlags and C.ROLE_FLAG_DESCRIBES_MUSIC_AND_SOUND != 0 || Regex("""(?i)\b(sdh|cc|hi)\b""").containsMatchIn(label) },
             "Commentary".takeIf { label.contains("commentary", ignoreCase = true) },
-        ).joinToString(" · ")
+        )
+        if (tags.isNotEmpty()) return tags.joinToString(" · ")
+        // no language: the row's name is already the title (langName), repeating it says nothing
+        if (f.language.isNullOrEmpty() || f.language == "und") return ""
+        val lang = langName(f.language, null)
+        val rest = label.replace(Regex("(?i)^" + Regex.escape(lang) + """\b[\s\-–—:·(\[]*"""), "")
+            .trim(' ', '(', ')', '[', ']', '-', '–', '—', ':', '·')
+        return rest.takeIf { it.isNotEmpty() && !it.equals(lang, true) && !it.equals(f.language.orEmpty(), true) }.orEmpty()
     }
 
     // ---------- media items ----------
@@ -1009,10 +1036,17 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
             else -> PlaybackState.STATE_PAUSED
         }
         val hasNext = player.hasNextMediaItem()
-        val posJumped = lastSessionPos < 0L || abs(posMs - lastSessionPos) > 2500L
-        if (state == lastSessionState && hasNext == lastSessionHasNext && !posJumped) return
+        val speed = if (state == PlaybackState.STATE_PLAYING) 1f else 0f
+        // the session extrapolates from the last published position at its speed: republish only when the
+        // real position strays from that (a seek, a stall), not every few seconds of ordinary playback
+        val now = android.os.SystemClock.elapsedRealtime()
+        val expected = lastSessionPos + ((now - lastSessionAt) * lastSessionSpeed.toDouble()).toLong()
+        val posJumped = lastSessionPos < 0L || abs(posMs - expected) > 2500L
+        if (state == lastSessionState && speed == lastSessionSpeed && hasNext == lastSessionHasNext && !posJumped) return
         lastSessionState = state
         lastSessionPos = posMs
+        lastSessionAt = now
+        lastSessionSpeed = speed
         lastSessionHasNext = hasNext
         var actions = PlaybackState.ACTION_PLAY or
             PlaybackState.ACTION_PAUSE or
@@ -1023,11 +1057,10 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
             PlaybackState.ACTION_SKIP_TO_PREVIOUS or
             PlaybackState.ACTION_STOP
         if (hasNext) actions = actions or PlaybackState.ACTION_SKIP_TO_NEXT
-        val speed = if (state == PlaybackState.STATE_PLAYING) 1f else 0f
         s.setPlaybackState(
             PlaybackState.Builder()
                 .setActions(actions)
-                .setState(state, posMs.coerceAtLeast(0L), speed)
+                .setState(state, posMs.coerceAtLeast(0L), speed, now)
                 .build(),
         )
     }
@@ -1050,6 +1083,7 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
                 autoRetries = 0
                 cleanSince = 0L
                 pendingSeekTo = null
+                lastSessionPos = -1L
                 ui.removeCallbacks(retryRun)
                 st.firstFrame = false
                 cancelSkip()
@@ -1095,7 +1129,20 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         }
 
         override fun onPlayerError(error: PlaybackException) {
-            val network = error.errorCode in PlaybackException.ERROR_CODE_IO_UNSPECIFIED..PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE
+            // the server answered, just not with the file (signed out, removed, no access): retrying can't help.
+            // Core Player reports HTTP and core:// refusals as connection errors; its message carries either the HTTP
+            // status ("Core Player: server: 404: the file is gone") or core:// reason ("server: not allowed", "server: no such file").
+            val msg = error.message.orEmpty()
+            val httpCode = Regex("server: (\\d{3})\\b").find(msg)?.groupValues?.get(1)?.toIntOrNull()
+            val authRefused = error.errorCode == PlaybackException.ERROR_CODE_IO_NO_PERMISSION ||
+                httpCode == 401 || httpCode == 403 ||
+                msg.contains("server: not allowed", ignoreCase = true)
+            val missing = error.errorCode == PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND ||
+                httpCode == 404 || httpCode == 410 ||
+                msg.contains("server: no such file", ignoreCase = true)
+            val refused = authRefused || missing
+            val network = !refused &&
+                error.errorCode in PlaybackException.ERROR_CODE_IO_UNSPECIFIED..PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE
             if (network && autoRetries < 2 && !released) {
                 autoRetries++
                 st.buffering = true
@@ -1114,6 +1161,8 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
             val hint = when {
                 decoder -> "This TV can't decode this video."
                 format -> "This file looks damaged or isn't in a format the player reads."
+                authRefused -> "${Api.name} refused this video. Try signing in again."
+                missing -> "${Api.name} couldn't find this video. It may have been moved or removed."
                 network -> "Lost the connection to ${Api.name}. Check that you're on the home Wi-Fi."
                 else -> "Something went wrong while playing."
             }

@@ -212,7 +212,7 @@ fun TitleScreen(nav: Nav, id: String) {
             if (done) "Remove from this phone?" else "Stop this download?",
             if (done) "${it.showTitle} will stream from ${Api.name} again." else "What's downloaded so far is thrown away.",
             if (done) "Remove" else "Stop download",
-            onConfirm = { Offline.remove(it.id); offlineBump++ },
+            onConfirm = { val gone = it.id; scope.launch { withContext(Dispatchers.IO) { Offline.remove(gone) }; offlineBump++ } },
             onDismiss = { dropping = null },
         )
     }

@@ -450,9 +450,7 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        // HDR window mode: on an HDR phone screen, HDR10 and Dolby Vision get the panel's full
-        // HDR brightness instead of being squeezed into the SDR range (no effect on SDR screens).
-        window.colorMode = ActivityInfo.COLOR_MODE_HDR
+        // the window's colour mode follows the title (applyColorMode), once the queue is known
         WindowCompat.setDecorFitsSystemWindows(window, false)
         hideSystemBars()
 
@@ -506,11 +504,27 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         outState.putBoolean("playing", resumePlaying)
     }
 
+    /**
+     * HDR window mode only for an HDR title (HDR10, HLG, Dolby Vision) on a screen that shows HDR: there it gets the
+     * panel's full HDR brightness instead of being squeezed into the SDR range. An SDR title keeps the ordinary mode,
+     * which spares the panel's HDR brightness and battery.
+     */
+    private fun applyColorMode(j: JSONObject?) {
+        val hdr = j?.optJSONObject("info")?.optString("hdr").orEmpty()
+        val wanted = if (hdr.isNotEmpty() && !hdr.equals("SDR", ignoreCase = true) && resources.configuration.isScreenHdr) {
+            ActivityInfo.COLOR_MODE_HDR
+        } else {
+            ActivityInfo.COLOR_MODE_DEFAULT
+        }
+        if (window.colorMode != wanted) window.colorMode = wanted
+    }
+
     private fun initializePlayer(index: Int, startPos: Long, items: List<MediaItem>) {
         st.thumbs = ThumbStore(this, scope)
         player = newPlayer()
         buildViews()
         currentId = queue[index].optString("id")
+        applyColorMode(queue[index])
         showTitle(queue[index])
         loadThumbs(queue[index])
         buildEpisodes()
@@ -680,6 +694,7 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
             current?.let { showTitle(it); loadThumbs(it) }
             buildEpisodes()
             if (changed) {
+                applyColorMode(current)
                 st.firstFrame = false
                 st.resolution = null
                 scrubbedLive = false

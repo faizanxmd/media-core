@@ -490,7 +490,11 @@ private fun PictureDetails(title: Item, it: Item, spec: ArtSpec, onClose: () -> 
                 raw?.optInt("vbits")?.takeIf { b -> b > 0 }?.let { b -> Spec("Bit depth", "$b-bit") }
                 info?.fps?.takeIf { f -> f > 0 }?.let { f -> Spec("Frame rate", "%.3f".format(f).trimEnd('0').trimEnd('.') + " fps") }
             }
-            val tracks = soundTracks(info?.tracks.orEmpty().ifEmpty { listOfNotNull(info?.audio?.ifEmpty { null }) })
+            val all = soundTracks(info?.tracks.orEmpty().ifEmpty { listOfNotNull(info?.audio?.ifEmpty { null }) })
+            // the track the player will start on: the language kept for this film or show (English unless picked),
+            // as PlayerActivity asks for it; the file's own first when none matches. It leads, marked "default".
+            val plays = remember(it.id, all.size) { playsFirst(ctx, it, all) }
+            val tracks = if (plays > 0) listOf(all[plays]) + all.filterIndexed { i, _ -> i != plays } else all
             if (tracks.isNotEmpty()) Column(Modifier.width(380.px)) {
                 Text("SOUND", style = CapsLabel)
                 tracks.take(5).forEachIndexed { i, t ->
@@ -603,6 +607,22 @@ fun soundTrack(s: String): SoundTrack {
 
 /** Every track, the file's own first (its default), as the sheet lists them. */
 private fun soundTracks(tracks: List<String>) = tracks.map(::soundTrack)
+
+/**
+ * Which of [tracks] the player starts on for [item]: the first in the audio language kept for its film or show
+ * (PlayerActivity's "languages" prefs, English when nothing was picked), else the file's own first (0).
+ */
+private fun playsFirst(ctx: android.content.Context, item: Item, tracks: List<SoundTrack>): Int {
+    if (tracks.size < 2) return 0
+    val key = item.showId.ifEmpty { item.id }
+    val code = ctx.getSharedPreferences("languages", android.content.Context.MODE_PRIVATE).getString("a:$key", null) ?: "en"
+    val names = setOfNotNull(
+        langName(code).lowercase(),
+        code.lowercase(),
+        runCatching { java.util.Locale.forLanguageTag(code).getDisplayLanguage(java.util.Locale.ENGLISH) }.getOrNull()?.lowercase()?.ifEmpty { null },
+    )
+    return tracks.indexOfFirst { t -> t.lang?.lowercase()?.let { it in names } == true }.coerceAtLeast(0)
+}
 
 /** "English" ×2: subtitles by language, in the file's order; a forced track counts with its language. */
 private fun subtitleCounts(labels: List<String>): List<Pair<String, Int>> {

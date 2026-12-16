@@ -587,21 +587,37 @@ object Api {
         withTimeoutOrNull(1500) { while (sending.get() > 0) kotlinx.coroutines.delay(25) }
     }
 
-    internal fun progress(owner: Viewer, body: JSONObject, accepted: (JSONObject) -> Unit) {
+    /**
+     * Sends a position, fire-and-forget. [failed] runs (on OkHttp's thread) when it didn't get through for a reason
+     * that may pass: no server yet, the network, a timeout, or the server busy or erroring (5xx, 408, 429). A refusal
+     * that will never change (unknown title, deleted profile) is not a failure to retry.
+     */
+    internal fun progress(owner: Viewer, body: JSONObject, failed: () -> Unit = {}, accepted: (JSONObject) -> Unit) {
         val address = base
-        if (address.isEmpty()) return // no server yet: offline positions are kept and sent later (Offline.sync)
+        if (address.isEmpty()) { // no server yet: the position is kept and sent later (Offline.sync)
+            failed()
+            return
+        }
         // fire-and-forget on OkHttp's own threads; works even while the activity is finishing
         sending.incrementAndGet()
         http.newCall(
             Request.Builder().url("$address/api/v1/progress").tag(Viewer::class.java, owner)
                 .post(body.toString().toRequestBody("application/json".toMediaType())).build()
         ).enqueue(object : okhttp3.Callback {
-            override fun onFailure(call: okhttp3.Call, e: IOException) { sending.decrementAndGet() }
+            override fun onFailure(call: okhttp3.Call, e: IOException) {
+                try {
+                    runCatching { failed() }
+                } finally {
+                    sending.decrementAndGet()
+                }
+            }
             override fun onResponse(call: okhttp3.Call, response: okhttp3.Response) {
                 try {
                     response.use { r ->
                         if (r.isSuccessful) {
                             runCatching { JSONObject(r.body?.string().orEmpty()) }.getOrNull()?.let(accepted)
+                        } else if (r.code >= 500 || r.code == 408 || r.code == 429) {
+                            runCatching { failed() }
                         }
                     }
                 } finally {

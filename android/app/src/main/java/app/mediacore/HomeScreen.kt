@@ -102,8 +102,8 @@ suspend fun Nav.restoreHome(cache: java.io.File) {
 
 /**
  * Keeps [Nav.home] current for every screen, not just Home: the last answer from disk first (off the UI thread),
- * then the server's, again on each [Nav.refresh], and every 5 s while something downloads (a download's page and the
- * offline screen depend on it too).
+ * then the server's, again on each [Nav.refresh], and every 5 s while something downloads and our screens show (a
+ * download's page and the offline screen depend on it too; never under the player).
  */
 @Composable
 fun HomeData(nav: Nav) {
@@ -119,10 +119,19 @@ fun HomeData(nav: Nav) {
         }
     }
     val downloading = nav.home?.downloads?.isNotEmpty() == true
+    // only while our screens show: under the player this was an HTTP fetch, a JSON parse and a disk write every 5 s
+    // (driven by StateFlow so onStop cancels the loop immediately even while Compose's frame clock is paused)
     LaunchedEffect(downloading) {
-        while (downloading) {
-            delay(5000)
-            runCatching { nav.loadHome(cache) }
+        if (!downloading) return@LaunchedEffect
+        var job: kotlinx.coroutines.Job? = null
+        nav.visible.collect { showing ->
+            job?.cancel()
+            job = if (showing) launch {
+                while (true) {
+                    delay(5000)
+                    runCatching { nav.loadHome(cache) }
+                }
+            } else null
         }
     }
 }

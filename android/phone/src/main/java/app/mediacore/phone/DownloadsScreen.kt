@@ -189,7 +189,7 @@ fun DownloadsScreen(nav: Nav) {
             if (done) "Remove from this phone?" else "Stop this download?",
             if (done) "${it.showTitle} will stream from ${Api.name} again." else "What's downloaded so far is thrown away.",
             if (done) "Remove" else "Stop download",
-            onConfirm = { Offline.remove(it.id); localBump++ }, onDismiss = { removing = null },
+            onConfirm = { val gone = it.id; scope.launch { withContext(Dispatchers.IO) { Offline.remove(gone) }; localBump++ } }, onDismiss = { removing = null },
         )
     }
     if (admin && nav.adding != null) androidx.compose.runtime.key(nav.adding) { AddSheet(nav) { nav.downloadsTab = 0; poke++ } }

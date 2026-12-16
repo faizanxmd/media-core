@@ -396,6 +396,8 @@ private fun BoxScope.ScrubPreview(st: PlayerState) {
     val stepMs = store?.stepMs?.coerceAtLeast(1000L) ?: 10_000L
     val step by remember(stepMs) { derivedStateOf { (st.scrub ?: st.pos) / stepMs } }
     val frac = if (st.dur > 0) ((st.scrub ?: st.pos).toFloat() / st.dur.toFloat()).coerceIn(0f, 1f) else 0f
+    // the time a release lands on: the picture's own keyframe (MCT2), as scrubEnd picks it; else the dragged time
+    val landsAt = st.scrub?.let { store?.landing(step * stepMs)?.coerceIn(0, maxOf(0, st.dur - 1000)) } ?: st.scrub ?: st.pos
 
     BoxWithConstraints(
         Modifier
@@ -423,7 +425,7 @@ private fun BoxScope.ScrubPreview(st: PlayerState) {
                 }
             }
             Text(
-                clock(st.scrub ?: st.pos),
+                clock(landsAt),
                 style = Type.Label.figures(),
                 color = Ink,
                 modifier = Modifier
