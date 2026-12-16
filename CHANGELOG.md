@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- Core Player: smoother 4K playback on Android TV — release more output buffers back to the hardware decoder, stop underclocking the decoder with `operating-rate`, smooth out noisy audio-clock jumps and frame release pacing, pass true HDR10 colour metadata from HEVC bitstreams, and hint the film's frame rate to the display on Android 11+.
 - Skip Intro and Next Episode now work on episodes and films without chapter markers: the server listens for each season's shared title and end music in the background, or spots rolling credits, and remembers what it found.
 - Core Player: after a network drop, sound the server decodes for the TV (TrueHD, DTS and the like) picks up where it stopped, without lost or repeated sound or repeated pictures.
 - Core Player: a reconnect that finds a different file on the server (tracks swapped or re-encoded) stops with an error instead of playing the wrong tracks.

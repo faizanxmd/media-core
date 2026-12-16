@@ -71,8 +71,9 @@ impl Spec {
             f.int("max-height", v.height.max(1080) as i32);
             if let Some(fps) = v.fps {
                 f.float("frame-rate", fps as f32);
-                // How fast it will be asked to decode (ExoPlayer sets this too).
-                f.float("operating-rate", fps as f32);
+                // Do not pin "operating-rate" to the nominal frame rate: Android TV vendor VPUs
+                // drive DVFS from it, so 23.976 fps underclocks the decoder to minimum frequency
+                // and leaves no headroom during 4K high-motion bitrate spikes.
             }
             if v.color.transfer != 0 {
                 // From the primaries, as ExoPlayer does; the matrix when they're unset.
@@ -170,7 +171,8 @@ mod tests {
         assert_eq!(f.get_int("width"), Some(720));
         assert_eq!(f.get_int("max-width"), Some(1920));
         assert_eq!(f.get_int("max-height"), Some(1080));
-        assert_eq!(f.get("operating-rate"), Some(&Value::Float(25.0)));
+        assert_eq!(f.get("frame-rate"), Some(&Value::Float(25.0)));
+        assert_eq!(f.get("operating-rate"), None);
         assert_eq!(f.get_int("color-transfer"), None);
     }
 

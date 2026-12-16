@@ -325,6 +325,7 @@ pub(super) fn track_infos(info: &MediaInfo, p: &dyn Platform, prefs: &Prefs) -> 
                 channels: t.audio.as_ref().map_or(0, |a| a.channels),
                 width: t.video.as_ref().map_or(0, |v| v.width),
                 height: t.video.as_ref().map_or(0, |v| v.height),
+                fps: t.video.as_ref().and_then(|v| v.fps),
                 default: t.default,
                 forced: t.forced,
                 hearing_impaired: t.hearing_impaired,

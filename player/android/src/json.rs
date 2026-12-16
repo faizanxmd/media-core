@@ -36,6 +36,13 @@ fn opt<T: std::fmt::Display>(v: Option<T>) -> String {
     v.map_or("null".into(), |x| x.to_string())
 }
 
+fn opt_f64(v: Option<f64>) -> String {
+    match v {
+        Some(f) if f.is_finite() && f > 0.0 => f.to_string(),
+        _ => "null".into(),
+    }
+}
+
 fn kind(k: Kind) -> &'static str {
     match k {
         Kind::Video => "video",
@@ -46,7 +53,7 @@ fn kind(k: Kind) -> &'static str {
 
 fn track(t: &TrackInfo) -> String {
     format!(
-        "{{\"id\":{},\"kind\":\"{}\",\"lang\":{},\"name\":{},\"codec\":{},\"mime\":{},\"channels\":{},\"width\":{},\"height\":{},\"default\":{},\"forced\":{},\"sdh\":{},\"commentary\":{},\"playable\":{}}}",
+        "{{\"id\":{},\"kind\":\"{}\",\"lang\":{},\"name\":{},\"codec\":{},\"mime\":{},\"channels\":{},\"width\":{},\"height\":{},\"fps\":{},\"default\":{},\"forced\":{},\"sdh\":{},\"commentary\":{},\"playable\":{}}}",
         t.id,
         kind(t.kind),
         esc(&t.language),
@@ -56,6 +63,7 @@ fn track(t: &TrackInfo) -> String {
         t.channels,
         t.width,
         t.height,
+        opt_f64(t.fps),
         t.default,
         t.forced,
         t.hearing_impaired,
@@ -183,5 +191,55 @@ mod tests {
     #[test]
     fn escapes() {
         assert_eq!(esc("a\"b\\c\nd"), "\"a\\\"b\\\\c\\nd\"");
+    }
+
+    #[test]
+    fn opened_includes_video_fps_and_null_otherwise() {
+        let o = Opened {
+            video: Some(0),
+            tracks: vec![
+                TrackInfo {
+                    id: 0,
+                    kind: Kind::Video,
+                    language: String::new(),
+                    name: String::new(),
+                    codec: "HEVC Main 10".into(),
+                    mime: "video/hevc",
+                    channels: 0,
+                    width: 3840,
+                    height: 2160,
+                    fps: Some(23.976),
+                    default: true,
+                    forced: false,
+                    hearing_impaired: false,
+                    commentary: false,
+                    playable: true,
+                },
+                TrackInfo {
+                    id: 1,
+                    kind: Kind::Audio,
+                    language: "en".into(),
+                    name: String::new(),
+                    codec: "DD+ 5.1".into(),
+                    mime: "audio/eac3",
+                    channels: 6,
+                    width: 0,
+                    height: 0,
+                    fps: None,
+                    default: true,
+                    forced: false,
+                    hearing_impaired: false,
+                    commentary: false,
+                    playable: true,
+                },
+            ],
+            ..Default::default()
+        };
+        let (k, j) = event(&Event::Opened(o)).unwrap();
+        assert_eq!(k, 1);
+        assert!(j.contains("\"width\":3840,\"height\":2160,\"fps\":23.976,"));
+        assert!(j.contains("\"width\":0,\"height\":0,\"fps\":null,"));
+        assert_eq!(opt_f64(Some(f64::NAN)), "null");
+        assert_eq!(opt_f64(Some(0.0)), "null");
     }
 }

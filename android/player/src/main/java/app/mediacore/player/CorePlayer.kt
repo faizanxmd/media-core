@@ -8,6 +8,7 @@ import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.net.Uri
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.view.Surface
@@ -68,6 +69,7 @@ class CorePlayer(
 
     private var holder: SurfaceHolder? = null
     private var surface: Surface? = null
+    private var appliedFrameRate = 0f
 
     private var session: Session? = null
     /** Where the current item stands while no session can say (before it opens, after it closes). */
@@ -229,12 +231,14 @@ class CorePlayer(
 
     override fun handleRelease(): ListenableFuture<*> {
         closeSession()
+        applyFrameRate(surface, 0f)
         focus.abandon()
         noisy.listen(false)
         released = true
         holder?.removeCallback(surfaceCallback)
         holder = null
         surface = null
+        appliedFrameRate = 0f
         opener.shutdown()
         return done()
     }
@@ -335,9 +339,40 @@ class CorePlayer(
     /** A new surface needs a new decoder, so the session reopens on it where it was. */
     private fun setSurface(s: Surface?) {
         if (s === surface) return
+        val old = surface
         closeSession()
+        applyFrameRate(old, 0f)
         surface = s
+        appliedFrameRate = 0f
         openSession()
+    }
+
+    /**
+     * Hints the video's source frame rate to SurfaceFlinger (Android 11+) so TVs and high-refresh
+     * screens pace frames cleanly or switch refresh rate seamlessly. Pass 0f to clear the hint.
+     */
+    private fun applyFrameRate(sf: Surface?, fps: Float) {
+        if (Build.VERSION.SDK_INT < 30) return
+        val rate = if (fps.isFinite() && fps > 0f) fps else 0f
+        if (sf == null || !sf.isValid) {
+            appliedFrameRate = 0f
+            return
+        }
+        if (rate == appliedFrameRate) return
+        appliedFrameRate = rate
+        runCatching {
+            if (rate == 0f) {
+                sf.setFrameRate(0f, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT)
+            } else if (Build.VERSION.SDK_INT >= 31) {
+                sf.setFrameRate(
+                    rate,
+                    Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
+                    Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS,
+                )
+            } else {
+                sf.setFrameRate(rate, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
+            }
+        }
     }
 
     // ---------- sessions ----------
@@ -511,6 +546,7 @@ class CorePlayer(
         networkTrouble = false
         // Returns once the decoders have let go of the surface (quick: it never waits on the network).
         if (h != 0L) NativePlayer.close(h)
+        applyFrameRate(surface, 0f)
         cues = CueGroup.EMPTY_TIME_ZERO
     }
 
@@ -570,6 +606,8 @@ class CorePlayer(
                 s.video = j.idOr("video")
                 s.audio = j.idOr("audio")
                 s.text = j.idOr("text")
+                s.videoFps = videoFpsFrom(j, s.video)
+                applyFrameRate(surface, s.videoFps)
                 applySelection(s.openedWith)
             }
             EV_PHASE -> {
@@ -602,6 +640,19 @@ class CorePlayer(
 
     private fun JSONObject.idOr(key: String): Int = if (isNull(key)) -1 else optInt(key, -1)
 
+    private fun videoFpsFrom(opened: JSONObject, videoId: Int): Float {
+        if (videoId < 0) return 0f
+        val arr = opened.optJSONArray("tracks") ?: return 0f
+        for (i in 0 until arr.length()) {
+            val t = arr.optJSONObject(i) ?: continue
+            if (t.optInt("id", -1) == videoId && !t.isNull("fps")) {
+                val fps = t.optDouble("fps", 0.0).toFloat()
+                return if (fps.isFinite() && fps > 0f) fps else 0f
+            }
+        }
+        return 0f
+    }
+
     private fun errorCode(kind: String): Int = when (kind) {
         "io", "http" -> PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED
         "malformed" -> PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED
@@ -624,6 +675,7 @@ class CorePlayer(
         var durationUs = C.TIME_UNSET
         var tracks: CoreTracks? = null
         var video = -1
+        var videoFps = 0f
         var audio = -1
         var text = -1
         var pendingSeekUs: Long? = null

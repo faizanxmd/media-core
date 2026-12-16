@@ -154,6 +154,8 @@ pub struct TrackInfo {
     pub channels: u16,
     pub width: u32,
     pub height: u32,
+    /// Frame rate for video tracks, when known.
+    pub fps: Option<f64>,
     pub default: bool,
     pub forced: bool,
     pub hearing_impaired: bool,

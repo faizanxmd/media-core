@@ -23,10 +23,47 @@ use std::time::{Duration, Instant};
 const DROP_LATE: Us = Us::from_ms(45);
 /// Never drop more than this many in a row: a late picture beats a frozen one.
 const MAX_DROPS_IN_ROW: u32 = 6;
-/// Decoded frames waiting to be shown; more would starve the decoder of output buffers.
-const MAX_HELD: usize = 6;
+/// Decoded frames waiting to be shown; kept small (1 ready to release + 1 queued next) so
+/// Android TV 4K 10-bit hardware decoders keep their output buffer pool during high-motion scenes.
+const MAX_HELD: usize = 2;
 /// Input waiting and nothing out of the decoder for this long: stalled.
 const STALL: Duration = Duration::from_millis(2500);
+/// Normal playback PTS step range for release-time cadence stabilization (1 ms ..= 120 ms).
+const PACE_MIN_US: i64 = 1_000;
+const PACE_MAX_US: i64 = 120_000;
+
+/// Stabilizes scheduled display times against small audio-clock wobble so 23.976 fps frames
+/// do not bounce across 60 Hz vsync edges. When the PTS step from the previous shown frame is
+/// normal playback and `due` stays within half a vsync of `prev_at + dt`, blend gently toward
+/// `due`; larger shifts (clock snap, resume from pause, post-drop jump) follow `due` directly.
+fn pace_release_ns(
+    last_release: &mut Option<(Us, i64)>,
+    pts: Us,
+    due: i64,
+    now: i64,
+    vsync: i64,
+) -> i64 {
+    let target = match *last_release {
+        Some((prev_pts, prev_at)) => {
+            let dt_us = (pts - prev_pts).0;
+            if (PACE_MIN_US..=PACE_MAX_US).contains(&dt_us) {
+                let pred = prev_at.saturating_add(dt_us * 1000);
+                let diff = due.saturating_sub(pred);
+                if diff.abs() <= vsync / 2 {
+                    pred + diff / 4
+                } else {
+                    due
+                }
+            } else {
+                due
+            }
+        }
+        None => due,
+    };
+    let at = target.max(now);
+    *last_release = Some((pts, at));
+    at
+}
 
 struct Lane {
     core: Arc<Core>,
@@ -51,6 +88,8 @@ struct Lane {
     lateness_n: u32,
     /// The picture size last told to the app.
     size: (u32, u32),
+    /// Last clock-paced frame's `(pts, release_at_ns)` for vsync cadence stabilization.
+    last_release: Option<(Us, i64)>,
     /// When failed decoders were replaced, recently.
     replaced: Vec<Instant>,
 }
@@ -77,6 +116,7 @@ pub(super) fn run(core: Arc<Core>, setup: VideoSetup, aspect: f32, _hw: HwToken)
         lateness_sum: 0.0,
         lateness_n: 0,
         size: (0, 0),
+        last_release: None,
         replaced: Vec::new(),
     };
     while !lane.core.stopping() {
@@ -150,6 +190,7 @@ impl Lane {
         // The old one goes first: a TV may have only one hardware decoder for 4K.
         self.held.clear();
         self.pending = None;
+        self.last_release = None;
         self.s.decoder = Box::new(Gone);
         self.s.decoder = self
             .core
@@ -173,6 +214,7 @@ impl Lane {
         self.decoder_ended = false;
         self.end_sent = false;
         self.drops_in_row = 0;
+        self.last_release = None;
         self.last_out_ns = self.core.now_ns();
         self.stall_sent = false;
         // A decoder that froze again after a flush gets replaced instead.
@@ -375,7 +417,8 @@ impl Lane {
                 continue;
             }
             self.drops_in_row = 0;
-            self.s.decoder.release(index, Some(due.max(now)))?;
+            let at = pace_release_ns(&mut self.last_release, pts, due, now, vsync);
+            self.s.decoder.release(index, Some(at))?;
             self.lateness_sum += late.0 as f64 / 1000.0;
             self.lateness_n += 1;
             let mut st = self.core.stats();
@@ -408,5 +451,77 @@ impl Lane {
             self.core.stats().video_stalls += 1;
             self.core.send(Msg::VideoStall { gen: self.gen });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pacer_smooths_small_clock_wobble() {
+        let vsync = 16_666_667i64; // 60 Hz
+        let frame_us = 41_708i64; // 23.976 fps
+        let frame_ns = frame_us * 1000;
+        let base_ns = 1_000_000_000i64;
+        let mut last = None;
+
+        // First frame establishes the anchor at its due time.
+        let mut prev_at = pace_release_ns(&mut last, Us::ZERO, base_ns, base_ns - 2 * vsync, vsync);
+        assert_eq!(prev_at, base_ns);
+
+        // Alternate ±3 ms audio-clock wobble on every frame: release intervals stay tightly paced
+        // instead of swinging ±6 ms across 60 Hz vsync boundaries.
+        let mut max_step_err = 0i64;
+        for i in 1..=20i64 {
+            let pts = Us(i * frame_us);
+            let wobble = if i % 2 == 0 { -3_000_000 } else { 3_000_000 };
+            let true_due = base_ns + i * frame_ns;
+            let due = true_due + wobble;
+            let now = due - 2 * vsync;
+            let at = pace_release_ns(&mut last, pts, due, now, vsync);
+            max_step_err = max_step_err.max((at - prev_at - frame_ns).abs());
+            prev_at = at;
+        }
+        assert!(
+            max_step_err < 1_500_000,
+            "step jitter should stay well below raw ±3 ms wobble, got {max_step_err} ns"
+        );
+    }
+
+    #[test]
+    fn pacer_follows_real_shifts_abnormal_steps_and_never_schedules_in_past() {
+        let vsync = 16_666_667i64;
+        let frame_us = 41_708i64;
+        let frame_ns = frame_us * 1000;
+        let base_ns = 1_000_000_000i64;
+        let mut last = None;
+
+        let at0 = pace_release_ns(&mut last, Us::ZERO, base_ns, base_ns - 2 * vsync, vsync);
+        assert_eq!(at0, base_ns);
+
+        // Shift larger than vsync / 2 (20 ms, e.g. clock snap or resume): follows `due` directly.
+        let jumped_due = base_ns + frame_ns + 20_000_000;
+        let at1 = pace_release_ns(
+            &mut last,
+            Us(frame_us),
+            jumped_due,
+            jumped_due - 2 * vsync,
+            vsync,
+        );
+        assert_eq!(at1, jumped_due);
+
+        // Abnormal PTS jump (> 120 ms, e.g. after dropping several frames): follows `due` directly.
+        let far_pts = Us(frame_us + 200_000);
+        let far_due = jumped_due + 200_000_000 + 2_000_000;
+        let at2 = pace_release_ns(&mut last, far_pts, far_due, far_due - 2 * vsync, vsync);
+        assert_eq!(at2, far_due);
+
+        // Late frame (`due < now`): clamped to `now`.
+        let late_pts = Us(far_pts.0 + frame_us);
+        let late_due = at2 + frame_ns;
+        let late_now = late_due + 10_000_000;
+        let at3 = pace_release_ns(&mut last, late_pts, late_due, late_now, vsync);
+        assert_eq!(at3, late_now);
     }
 }

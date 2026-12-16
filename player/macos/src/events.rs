@@ -37,6 +37,13 @@ fn opt<T: std::fmt::Display>(v: Option<T>) -> String {
     v.map_or("null".into(), |x| x.to_string())
 }
 
+fn opt_f64(v: Option<f64>) -> String {
+    match v {
+        Some(f) if f.is_finite() && f > 0.0 => f.to_string(),
+        _ => "null".into(),
+    }
+}
+
 fn kind(k: Kind) -> &'static str {
     match k {
         Kind::Video => "video",
@@ -47,7 +54,7 @@ fn kind(k: Kind) -> &'static str {
 
 fn track(t: &TrackInfo) -> String {
     format!(
-        "{{\"id\":{},\"kind\":\"{}\",\"lang\":{},\"name\":{},\"codec\":{},\"mime\":{},\"channels\":{},\"width\":{},\"height\":{},\"default\":{},\"forced\":{},\"sdh\":{},\"commentary\":{},\"playable\":{}}}",
+        "{{\"id\":{},\"kind\":\"{}\",\"lang\":{},\"name\":{},\"codec\":{},\"mime\":{},\"channels\":{},\"width\":{},\"height\":{},\"fps\":{},\"default\":{},\"forced\":{},\"sdh\":{},\"commentary\":{},\"playable\":{}}}",
         t.id,
         kind(t.kind),
         esc(&t.language),
@@ -57,6 +64,7 @@ fn track(t: &TrackInfo) -> String {
         t.channels,
         t.width,
         t.height,
+        opt_f64(t.fps),
         t.default,
         t.forced,
         t.hearing_impaired,
@@ -238,6 +246,7 @@ mod tests {
                 channels: 8,
                 width: 0,
                 height: 0,
+                fps: None,
                 default: true,
                 forced: false,
                 hearing_impaired: false,

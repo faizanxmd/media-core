@@ -17,8 +17,12 @@ pub enum Mode {
     Running,
 }
 
-/// An audio report this far off is a jump to follow at once, not noise to smooth.
+/// An audio report this far off starts snap confirmation (two agreeing reports snap).
 const SNAP: Us = Us::from_ms(40);
+/// An audio report this far off is an unmistakable jump: snap immediately without waiting.
+const HARD_SNAP: Us = Us::from_ms(150);
+/// Maximum clock nudge from a single unconfirmed outlier in `(SNAP, HARD_SNAP]`.
+const OUTLIER_STEP: Us = Us::from_ms(4);
 /// While gliding, the clock moves at most this fraction faster or slower than real time.
 const GLIDE_RATE: i64 = 10; // 1/10: 10 %
 /// Gliding ends once the clock is this close to the sound.
@@ -42,6 +46,10 @@ struct State {
     /// gently, never faster than `GLIDE_RATE`, until the two agree, instead of jumping the
     /// picture by the new output's latency.
     glide: bool,
+    /// Sign (`-1` or `+1`) of one unconfirmed outlier in `(SNAP, HARD_SNAP]`: a second
+    /// consecutive report off by `> SNAP` in the same direction confirms a real jump and snaps,
+    /// while a single noisy TV `AudioTimestamp` glitch is damped instead.
+    pending_snap: Option<i8>,
 }
 
 pub struct Clock {
@@ -59,6 +67,7 @@ impl Default for Clock {
                 started_ns: 0,
                 report_ns: i64::MIN,
                 glide: false,
+                pending_snap: None,
             }),
         }
     }
@@ -102,6 +111,7 @@ impl Clock {
         s.at_ns = now_ns;
         s.from_audio = false;
         s.glide = false;
+        s.pending_snap = None;
     }
 
     /// Jumps to `media` and stops there (a seek).
@@ -115,13 +125,16 @@ impl Clock {
             started_ns: now_ns,
             report_ns: i64::MIN,
             glide: false,
+            pending_snap: None,
         };
     }
 
     /// New sound is joining the running clock (or will when it starts): the next reports pull
     /// the clock over at most `GLIDE_RATE`, so the picture never jumps or stalls for it.
     pub fn glide(&self) {
-        self.lock().glide = true;
+        let mut s = self.lock();
+        s.glide = true;
+        s.pending_snap = None;
     }
 
     pub fn gliding(&self) -> bool {
@@ -141,6 +154,7 @@ impl Clock {
         };
         s.at_ns = now_ns;
         s.started_ns = now_ns;
+        s.pending_snap = None;
     }
 
     /// Gives up waiting for audio and runs on system time.
@@ -170,6 +184,7 @@ impl Clock {
                 s.media = media;
                 s.at_ns = at_ns;
                 s.from_audio = true;
+                s.pending_snap = None;
                 Some(Us::ZERO)
             }
             Mode::Running if s.glide => {
@@ -180,6 +195,7 @@ impl Clock {
                 s.media = ours + step;
                 s.at_ns = at_ns;
                 s.from_audio = true;
+                s.pending_snap = None;
                 if (err - step).0.abs() <= GLIDE_DONE.0 {
                     s.glide = false;
                 }
@@ -187,13 +203,27 @@ impl Clock {
             }
             Mode::Running => {
                 // Reports are noisy (a TV without hardware timestamps reports in 10-40 ms
-                // steps), so a small error is taken in eighths: the clock glides onto the
-                // audio and frame times never wobble. A big one is a real jump: snap.
+                // steps, and occasional spikes hit 50-120 ms), so small errors are taken in
+                // eighths. A single medium outlier (`SNAP..=HARD_SNAP`) is damped softly until
+                // a second consecutive report agrees on the direction; a huge jump (`> HARD_SNAP`)
+                // snaps at once.
                 let ours = s.media + Us((at_ns - s.at_ns) / 1000);
                 let err = media - ours;
-                s.media = if err.0.abs() > SNAP.0 {
+                let abs = err.0.abs();
+                let dir = if err.0 >= 0 { 1i8 } else { -1i8 };
+                s.media = if abs > HARD_SNAP.0 {
+                    s.pending_snap = None;
                     media
+                } else if abs > SNAP.0 {
+                    if s.pending_snap == Some(dir) {
+                        s.pending_snap = None;
+                        media
+                    } else {
+                        s.pending_snap = Some(dir);
+                        ours + Us((err.0 / 8).clamp(-OUTLIER_STEP.0, OUTLIER_STEP.0))
+                    }
                 } else {
+                    s.pending_snap = None;
                     ours + Us(err.0 / 8)
                 };
                 s.at_ns = at_ns;
@@ -327,5 +357,41 @@ mod tests {
         }
         // Snapping would jump 15 ms between frames; smoothed, the clock barely moves.
         assert!(wobble < 3_000, "wobble {wobble} us");
+    }
+
+    #[test]
+    fn single_spike_is_damped_while_confirmed_or_large_jumps_snap() {
+        let ms = 1_000_000i64;
+        let c = Clock::default();
+        c.set(Us::from_secs(10), 0);
+        c.start(0, false);
+
+        // A single +60 ms AudioTimestamp glitch is damped softly instead of hard-snapping.
+        c.sync_audio(Us::from_ms(11_060), 1000 * ms);
+        assert_eq!(c.now(1000 * ms), Us::from_ms(11_004));
+
+        // Returning to normal clears the pending outlier state.
+        c.sync_audio(Us::from_ms(11_020), 1020 * ms);
+        assert!((c.now(1020 * ms) - Us::from_ms(11_024)).0.abs() <= 1_000);
+
+        // Opposite-direction spikes (+60 ms then -60 ms) do not confirm a snap either.
+        let before = c.now(1100 * ms);
+        c.sync_audio(before + Us::from_ms(60), 1100 * ms);
+        assert_eq!(c.now(1100 * ms), before + OUTLIER_STEP);
+        let at_1120 = c.now(1120 * ms);
+        c.sync_audio(at_1120 - Us::from_ms(60), 1120 * ms);
+        assert_eq!(c.now(1120 * ms), at_1120 - OUTLIER_STEP);
+
+        // Two consecutive +60 ms jumps in the same direction snap cleanly on the second report.
+        c.set(Us::from_secs(20), 2000 * ms);
+        c.start(2000 * ms, false);
+        c.sync_audio(Us::from_ms(20_160), 2100 * ms);
+        assert_eq!(c.now(2100 * ms), Us::from_ms(20_104));
+        c.sync_audio(Us::from_ms(20_180), 2120 * ms);
+        assert_eq!(c.now(2120 * ms), Us::from_ms(20_180));
+
+        // A 200 ms jump (> HARD_SNAP) snaps immediately on the first report.
+        c.sync_audio(Us::from_ms(20_400), 2140 * ms);
+        assert_eq!(c.now(2140 * ms), Us::from_ms(20_400));
     }
 }
