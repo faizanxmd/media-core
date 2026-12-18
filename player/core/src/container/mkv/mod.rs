@@ -15,7 +15,7 @@ use self::ids::*;
 use self::tracks::Extra;
 use super::{Demuxer, Format};
 use crate::error::{Error, Result};
-use crate::io::Reader;
+use crate::io::{Reader, Source};
 use crate::media::{Chapter, Kind, MediaInfo, Packet, TrackId};
 use crate::time::Us;
 use std::collections::VecDeque;
@@ -139,8 +139,8 @@ impl Mkv {
     }
 
     /// A fresh demuxer sharing everything `open` parsed, at the first cluster.
-    fn forked(&self) -> Mkv {
-        let mut r = Reader::with_chunk(self.r.source().clone(), FORK_CHUNK);
+    fn forked(&self, src: Source) -> Mkv {
+        let mut r = Reader::with_chunk(src, FORK_CHUNK);
         r.jump(self.first_cluster);
         Mkv {
             r,
@@ -553,7 +553,11 @@ impl Demuxer for Mkv {
     }
 
     fn fork(&self) -> Option<Box<dyn Demuxer>> {
-        Some(Box::new(self.forked()))
+        Some(Box::new(self.forked(self.r.source().clone())))
+    }
+
+    fn fork_onto(&self, src: Source) -> Option<Box<dyn Demuxer>> {
+        Some(Box::new(self.forked(src)))
     }
 }
 

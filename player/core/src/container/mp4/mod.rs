@@ -17,7 +17,7 @@ use self::samples::{Defaults, Sample};
 use self::tracks::{Shape, TrackDef};
 use super::{Demuxer, Format};
 use crate::error::{Error, Result};
-use crate::io::Reader;
+use crate::io::{Reader, Source};
 use crate::media::{Codec, Kind, MediaInfo, Packet, TrackId};
 use crate::time::Us;
 use std::collections::HashMap;
@@ -560,12 +560,16 @@ impl Demuxer for Mp4 {
     }
 
     fn fork(&self) -> Option<Box<dyn Demuxer>> {
+        self.fork_onto(self.r.source().clone())
+    }
+
+    fn fork_onto(&self, src: Source) -> Option<Box<dyn Demuxer>> {
         if self.frags.is_some() {
             return None; // learnt fragment by fragment: a fork would have to learn it again
         }
         let n = self.defs.len();
         Some(Box::new(Mp4 {
-            r: Reader::with_chunk(self.r.source().clone(), FORK_CHUNK),
+            r: Reader::with_chunk(src, FORK_CHUNK),
             info: self.info.clone(),
             defs: self.defs.clone(),
             samples: self.samples.clone(),

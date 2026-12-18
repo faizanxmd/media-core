@@ -1092,7 +1092,7 @@ fn item(core: &Handle, req: &Request, id: &str) -> Response {
     let Some(i) = c.index(id) else {
         if let Some(tb_client) = app.torbox.as_ref() {
             if let Some(tb) = tb_client.library_item(id) {
-                tb_client.prewarm(tb.torrent_id, tb.file_id);
+                core.prewarm(&crate::torbox::stream_key(tb.torrent_id, tb.file_id));
                 let enriched = tb_client.enrich_for(&tb);
                 return json(
                     200,

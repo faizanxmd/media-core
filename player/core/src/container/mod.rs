@@ -98,6 +98,12 @@ pub trait Demuxer: Send {
     fn fork(&self) -> Option<Box<dyn Demuxer>> {
         None
     }
+
+    /// `fork`, reading `src` instead: the same file opened again (a stream over the network
+    /// whose first connection has closed). `src` must be the very same bytes.
+    fn fork_onto(&self, _src: Source) -> Option<Box<dyn Demuxer>> {
+        None
+    }
 }
 
 pub trait Format: Sync {

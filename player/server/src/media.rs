@@ -2,7 +2,7 @@
 //! packets into one stream. And the cache that keeps films warm between connections.
 
 use coreplayer::container::{self, Demuxer};
-use coreplayer::io::{FileSource, Source};
+use coreplayer::io::{ByteSource, FileSource, Source};
 use coreplayer::media::{normalise_language, Kind, MediaInfo, Packet, Track, TrackId};
 use coreplayer::{Error, Result, Us};
 use std::path::{Path, PathBuf};
@@ -101,6 +101,26 @@ impl Media {
             main,
             main_sel: main_ids.clone(),
             main_ids,
+            main_on: true,
+            main_next: None,
+            main_done: false,
+            sides: Vec::new(),
+            last_pos: 0,
+            fresh: true,
+        })
+    }
+
+    /// A copy of this film reading `src`, the same file opened again, sharing everything
+    /// parsed: for films from elsewhere, which have no sidecars. None when it can't fork.
+    pub fn fork_onto(&self, src: Source) -> Option<Media> {
+        if !self.sides.is_empty() {
+            return None;
+        }
+        Some(Media {
+            manifest: self.manifest.clone(),
+            main: self.main.fork_onto(src)?,
+            main_ids: self.main_ids.clone(),
+            main_sel: self.main_ids.clone(),
             main_on: true,
             main_next: None,
             main_done: false,
@@ -565,5 +585,136 @@ impl Cache {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+}
+
+/// Stands in for the file under a parsed film no one streams from: holds no connection and
+/// no memory, and every read fails.
+struct Detached;
+
+impl ByteSource for Detached {
+    fn len(&self) -> Option<u64> {
+        None
+    }
+    fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> Result<usize> {
+        Err(Error::Cancelled)
+    }
+}
+
+/// Films from elsewhere (TorBox), each parsed once: every later open forks the parsed film
+/// onto its own new connection to the file, so neither Play after a page's warm-up nor a
+/// reconnect reads the header and index over the internet again. Keyed by the film's id.
+pub struct Remote {
+    /// Each film as parsed, by id, with when it was last used; and the clock for that.
+    seeds: Mutex<(Vec<Seed>, u64)>,
+    cap: usize,
+}
+
+struct Seed {
+    key: String,
+    media: Media,
+    used: u64,
+}
+
+impl Remote {
+    pub fn new(cap: usize) -> Remote {
+        Remote {
+            seeds: Mutex::new((Vec::new(), 0)),
+            cap: cap.max(1),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, (Vec<Seed>, u64)> {
+        self.seeds.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The film `key` names, reading `src`: forked from the film as parsed before, else
+    /// parsed now (and kept for next time).
+    pub fn take(&self, key: &str, src: Source) -> Result<(Media, Warmth)> {
+        {
+            let mut g = self.lock();
+            let (seeds, clock) = &mut *g;
+            *clock += 1;
+            if let Some(e) = seeds.iter_mut().find(|e| e.key == key) {
+                e.used = *clock;
+                if let Some(m) = e.media.fork_onto(src.clone()) {
+                    return Ok((m, Warmth::Forked));
+                }
+            }
+        }
+        let media = Media::open_source(src)?;
+        if let Some(seed) = media.fork_onto(Arc::new(Detached)) {
+            let mut g = self.lock();
+            let (seeds, clock) = &mut *g;
+            *clock += 1;
+            seeds.retain(|e| e.key != key);
+            if seeds.len() >= self.cap {
+                if let Some(i) = seeds
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, e)| e.used)
+                    .map(|(i, _)| i)
+                {
+                    seeds.swap_remove(i);
+                }
+            }
+            seeds.push(Seed {
+                key: key.to_string(),
+                media: seed,
+                used: *clock,
+            });
+        }
+        Ok((media, Warmth::Cold))
+    }
+
+    pub fn has(&self, key: &str) -> bool {
+        self.lock().0.iter().any(|e| e.key == key)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn clip(name: &str) -> Source {
+        let p = format!("{}/../core/tests/data/{name}", env!("CARGO_MANIFEST_DIR"));
+        Arc::new(FileSource::open(&p).unwrap())
+    }
+
+    fn packets(m: &mut Media, n: usize) -> Vec<(TrackId, Us, usize)> {
+        (0..n)
+            .map_while(|_| m.read().ok())
+            .map(|p| (p.track, p.pts, p.data.len()))
+            .collect()
+    }
+
+    #[test]
+    fn a_remote_film_is_parsed_once_and_forked_onto_each_new_connection() {
+        for name in ["clip.mkv", "clip.mp4"] {
+            let remote = Remote::new(4);
+            let (mut first, w) = remote.take("torbox/1/1", clip(name)).unwrap();
+            assert_eq!(w, Warmth::Cold, "{name}");
+            // The first connection is gone: the next open forks onto its own.
+            let (mut again, w) = remote.take("torbox/1/1", clip(name)).unwrap();
+            assert_eq!(w, Warmth::Forked, "{name}");
+            assert!(Arc::ptr_eq(&first.manifest, &again.manifest));
+            assert_eq!(packets(&mut first, 200), packets(&mut again, 200), "{name}");
+            // And it seeks like the film opened afresh.
+            let to = Us::from_secs(1);
+            first.seek(to).unwrap();
+            again.seek(to).unwrap();
+            assert_eq!(packets(&mut first, 50), packets(&mut again, 50), "{name}");
+        }
+    }
+
+    #[test]
+    fn remote_films_past_the_cap_drop_the_least_recently_used() {
+        let remote = Remote::new(2);
+        for key in ["a", "b"] {
+            remote.take(key, clip("clip.mkv")).unwrap();
+        }
+        remote.take("a", clip("clip.mkv")).unwrap();
+        remote.take("c", clip("clip.mkv")).unwrap();
+        assert!(remote.has("a") && remote.has("c") && !remote.has("b"));
     }
 }

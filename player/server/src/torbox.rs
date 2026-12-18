@@ -1,7 +1,8 @@
-//! TorBox cloud-torrent client and ranged HTTPS `ByteSource` for streaming via `core://`.
+//! TorBox cloud-torrent client: the account's files, links to stream them, and release search.
 //!
-//! Uses `curl` with `--config -` on stdin so API keys and signed CDN URLs never appear in
-//! process listings, matching `probe.rs` and `tmdb.rs` with zero extra crate dependencies.
+//! API calls go through `curl` with `--config -` on stdin so API keys never appear in process
+//! listings, matching `probe.rs` and `tmdb.rs`. Playing a file is Core Player's own network
+//! reader (`coreplayer::io::HttpSource`) on the link TorBox hands out, renewed when it expires.
 
 use crate::catalog::{ext, write_atomic_private, VIDEO_EXT};
 use crate::json::{self, Value};
@@ -9,14 +10,13 @@ use crate::names::guess_release;
 use crate::tmdb::Tmdb;
 use crate::watch::Watch;
 use coreplayer::error::{Error as CpError, Result as CpResult};
-use coreplayer::io::{BlockCache, ByteSource, SourceStats};
+use coreplayer::io::{HttpOptions, HttpSource, Renew};
 use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
-use std::thread::JoinHandle;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const DEFAULT_BASE: &str = "https://api.torbox.app";
@@ -26,13 +26,12 @@ const DEEPSEEK_MODEL: &str = "deepseek-flash";
 const DEFAULT_PICK_PREF: &str = "4K IMAX / HDR / DV WEB-DL with great bitrate, not overkill (~12-38 GB preferred over 70-95 GB Remux), instant cached on TorBox";
 const API_TIMEOUT_SECS: &str = "25";
 const DEEPSEEK_TIMEOUT_SECS: &str = "120";
-const STREAM_BLOCK: usize = 256 * 1024; // 256 KiB blocks (matches coreplayer demuxer chunk)
-const STREAM_CACHE_BYTES: usize = 48 * 1024 * 1024; // 48 MiB bounded BlockCache per stream
-const STREAM_READ_AHEAD: u64 = 20 * 1024 * 1024; // 20 MiB forward read-ahead
-const MAX_HEADER_BYTES: usize = 64 * 1024;
-const HEADER_SEED_MAX_TITLES: usize = 8;
-const HEADER_SEED_MAX_BLOCKS: usize = 32; // up to 8 MiB of header/Cues blocks per title
-const MAX_CONCURRENT_PREWARMS: usize = 2;
+/// One stream's blocks: the size the engine's demuxers read in.
+const STREAM_BLOCK: usize = 256 << 10;
+/// Bytes one stream keeps in memory: read-ahead plus what was just played.
+const STREAM_CACHE_BYTES: usize = 48 << 20;
+/// How far one stream reads ahead once playing is under way.
+const STREAM_READ_AHEAD: usize = 20 << 20;
 const DL_URL_TTL: Duration = Duration::from_secs(20 * 60);
 const LIST_CACHE_TTL: Duration = Duration::from_secs(30);
 const MIN_LIBRARY_VIDEO_BYTES: u64 = 50 * 1024 * 1024; // skip tiny sample clips (< 50 MiB)
@@ -388,13 +387,6 @@ impl LibraryItem {
     }
 }
 
-#[derive(Clone)]
-struct HeaderSeed {
-    used_at: Instant,
-    len: Option<u64>,
-    blocks: HashMap<u64, Arc<[u8]>>,
-}
-
 pub struct TorBox {
     base: String,
     api_key: String,
@@ -402,9 +394,6 @@ pub struct TorBox {
     dl_cache: Mutex<HashMap<(u64, u64), (String, Instant)>>,
     list_cache: Mutex<Option<(Vec<Torrent>, Instant)>>,
     list_refreshing: AtomicBool,
-    seeds: Mutex<HashMap<(u64, u64), HeaderSeed>>,
-    warming: Mutex<HashSet<(u64, u64)>>,
-    warm_active: AtomicUsize,
     tmdb: Mutex<Option<Arc<Tmdb>>>,
     enrich_cache: Mutex<HashMap<String, EnrichedMeta>>,
     meta_inflight: Mutex<HashSet<String>>,
@@ -424,9 +413,6 @@ impl TorBox {
             dl_cache: Mutex::new(HashMap::new()),
             list_cache: Mutex::new(None),
             list_refreshing: AtomicBool::new(false),
-            seeds: Mutex::new(HashMap::new()),
-            warming: Mutex::new(HashSet::new()),
-            warm_active: AtomicUsize::new(0),
             tmdb: Mutex::new(None),
             enrich_cache: Mutex::new(HashMap::new()),
             meta_inflight: Mutex::new(HashSet::new()),
@@ -1148,7 +1134,7 @@ OUTPUT RULES:\n\
         {
             return Err("TorBox returned an invalid download URL".into());
         }
-        let link = resolve_final_url(&raw_link).unwrap_or(raw_link);
+        let link = raw_link;
         self.dl_cache
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -1156,120 +1142,29 @@ OUTPUT RULES:\n\
         Ok(link)
     }
 
-    /// Opens a persistent streaming `HttpsByteSource` for `(torrent_id, file_id)`, pre-seeded
-    /// with any cached header/index blocks and wired with an automatic URL re-resolver on expiry.
+    /// Opens `(torrent_id, file_id)` for streaming: Core Player's network reader on the link
+    /// TorBox gives, which asks for a new one when it expires.
     pub fn open_stream_source(
         self: &Arc<TorBox>,
         torrent_id: u64,
         file_id: u64,
-    ) -> CpResult<Arc<HttpsByteSource>> {
-        let url = self
+    ) -> CpResult<Arc<HttpSource>> {
+        let link = self
             .request_dl_resolved(torrent_id, file_id, false)
             .map_err(CpError::Refused)?;
-        let (seed_len, seed_blocks) = {
-            let mut seeds = self.seeds.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(s) = seeds.get_mut(&(torrent_id, file_id)) {
-                s.used_at = Instant::now();
-                (s.len, s.blocks.clone())
-            } else {
-                (None, HashMap::new())
-            }
-        };
-        let known_len = seed_len.or_else(|| self.cached_file_size(torrent_id, file_id));
-        let tb_refresh = Arc::clone(self);
-        let re_resolve: ReResolver =
-            Arc::new(move || tb_refresh.request_dl_resolved(torrent_id, file_id, true));
-        let tb_seed = Arc::clone(self);
-        let on_seed: SeedRecorder = Arc::new(move |len, idx, data| {
-            tb_seed.record_seed_block(torrent_id, file_id, len, idx, data);
-        });
-        HttpsByteSource::new_streaming(url, known_len, seed_blocks, Some(re_resolve), Some(on_seed))
-    }
-
-    /// Pre-resolves the CDN URL and parses container headers/Cues in the background when a user
-    /// opens a TorBox item's detail page so pressing Play starts almost instantaneously.
-    pub fn prewarm(self: &Arc<TorBox>, torrent_id: u64, file_id: u64) {
-        {
-            let seeds = self.seeds.lock().unwrap_or_else(|p| p.into_inner());
-            if seeds.contains_key(&(torrent_id, file_id)) {
-                return;
-            }
-        }
-        {
-            let mut w = self.warming.lock().unwrap_or_else(|p| p.into_inner());
-            if w.contains(&(torrent_id, file_id)) {
-                return;
-            }
-            if self.warm_active.load(Ordering::Acquire) >= MAX_CONCURRENT_PREWARMS {
-                return;
-            }
-            w.insert((torrent_id, file_id));
-            self.warm_active.fetch_add(1, Ordering::AcqRel);
-        }
         let tb = Arc::clone(self);
-        let spawned = std::thread::Builder::new()
-            .name("torbox-prewarm".into())
-            .spawn(move || {
-                struct Done(Arc<TorBox>, u64, u64);
-                impl Drop for Done {
-                    fn drop(&mut self) {
-                        self.0
-                            .warming
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .remove(&(self.1, self.2));
-                        self.0.warm_active.fetch_sub(1, Ordering::AcqRel);
-                    }
-                }
-                let _done = Done(Arc::clone(&tb), torrent_id, file_id);
-                if let Ok(src) = tb.open_stream_source(torrent_id, file_id) {
-                    let s: coreplayer::io::Source = src.clone();
-                    let _ = coreplayer::container::open_with_chunk(s, STREAM_BLOCK);
-                    src.cancel();
-                }
-            });
-        if spawned.is_err() {
-            self.warming
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .remove(&(torrent_id, file_id));
-            self.warm_active.fetch_sub(1, Ordering::AcqRel);
-        }
-    }
-
-    fn record_seed_block(
-        &self,
-        torrent_id: u64,
-        file_id: u64,
-        len: Option<u64>,
-        idx: u64,
-        data: Arc<[u8]>,
-    ) {
-        let mut seeds = self.seeds.lock().unwrap_or_else(|p| p.into_inner());
-        let entry = seeds
-            .entry((torrent_id, file_id))
-            .or_insert_with(|| HeaderSeed {
-                used_at: Instant::now(),
-                len,
-                blocks: HashMap::new(),
-            });
-        entry.used_at = Instant::now();
-        if entry.len.is_none() {
-            entry.len = len;
-        }
-        if entry.blocks.len() < HEADER_SEED_MAX_BLOCKS {
-            entry.blocks.entry(idx).or_insert(data);
-        }
-        while seeds.len() > HEADER_SEED_MAX_TITLES {
-            if let Some((&oldest, _)) = seeds.iter().min_by_key(|(_, s)| s.used_at) {
-                if oldest == (torrent_id, file_id) {
-                    break;
-                }
-                seeds.remove(&oldest);
-            } else {
-                break;
-            }
-        }
+        let renew = Renew(Arc::new(move || {
+            tb.request_dl_resolved(torrent_id, file_id, true)
+                .map_err(CpError::Refused)
+        }));
+        let opts = HttpOptions {
+            block: STREAM_BLOCK,
+            cache: STREAM_CACHE_BYTES,
+            read_ahead: STREAM_READ_AHEAD,
+            renew: Some(renew),
+            ..HttpOptions::default()
+        };
+        HttpSource::open(&link, opts).map(Arc::new)
     }
 
     fn invalidate_list(&self) {
@@ -1497,6 +1392,11 @@ OUTPUT RULES:\n\
     }
 }
 
+/// The id the engine knows a TorBox file by: `torbox/<torrent_id>/<file_id>`.
+pub fn stream_key(torrent_id: u64, file_id: u64) -> String {
+    format!("torbox/{torrent_id}/{file_id}")
+}
+
 /// Parses `torbox/<torrent_id>/<file_id>` or `tb_<torrent_id>_<file_id>` (with optional
 /// leading slash) into `(torrent_id, file_id)`.
 pub fn parse_stream_path(path: &str) -> Option<(u64, u64)> {
@@ -1516,717 +1416,6 @@ pub fn parse_stream_path(path: &str) -> Option<(u64, u64)> {
         return Some((tid.parse().ok()?, fid.parse().ok()?));
     }
     None
-}
-
-type ReResolver = Arc<dyn Fn() -> Result<String, String> + Send + Sync>;
-type SeedRecorder = Arc<dyn Fn(Option<u64>, u64, Arc<[u8]>) + Send + Sync>;
-
-/// A persistent streaming HTTPS `ByteSource` backed by a long-lived `curl` stdout pipe pouring
-/// 256 KiB blocks into a 48 MiB `BlockCache`, with instant `kill()` on seek/interrupt/cancel,
-/// far-range direct reads for MKV Cues / MP4 `moov`, and automatic TorBox URL refresh on expiry.
-pub struct HttpsByteSource {
-    state: Arc<StreamState>,
-    pump: Mutex<Option<JoinHandle<()>>>,
-}
-
-struct StreamState {
-    mu: Mutex<StreamInner>,
-    cv: Condvar,
-    pump_child: Mutex<Option<Child>>,
-    direct_children: Mutex<HashMap<u64, Child>>,
-    next_direct_id: AtomicU64,
-    re_resolve: Option<ReResolver>,
-    on_seed: Option<SeedRecorder>,
-    bytes_in: AtomicU64,
-}
-
-struct StreamInner {
-    url: String,
-    len: Option<u64>,
-    cache: BlockCache,
-    reader_off: u64,
-    pump_target: u64,
-    pump_pos: u64,
-    pump_gen: u64,
-    interrupt_gen: u64,
-    cancelled: bool,
-    last_err: Option<String>,
-    in_flight_direct: HashSet<u64>,
-    last_direct_idx: Option<u64>,
-}
-
-impl StreamState {
-    fn kill_pump_child(&self) {
-        if let Some(c) = self
-            .pump_child
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .as_mut()
-        {
-            let _ = c.kill();
-        }
-    }
-
-    fn kill_direct_children(&self) {
-        let mut map = self
-            .direct_children
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        for c in map.values_mut() {
-            let _ = c.kill();
-        }
-    }
-
-    fn maybe_refresh_url(&self, status: u16, failed_url: &str) -> bool {
-        if !matches!(status, 401 | 403 | 410) {
-            return false;
-        }
-        let Some(ref resolver) = self.re_resolve else {
-            return false;
-        };
-        let Ok(fresh) = resolver() else {
-            return false;
-        };
-        if !(fresh.starts_with("https://") || fresh.starts_with("http://"))
-            || has_control_char(&fresh)
-        {
-            return false;
-        }
-        let mut g = self.mu.lock().unwrap_or_else(|p| p.into_inner());
-        if g.url == failed_url {
-            g.url = fresh;
-        }
-        true
-    }
-}
-
-impl HttpsByteSource {
-    pub fn new(url: String, known_len: Option<u64>) -> CpResult<Arc<HttpsByteSource>> {
-        HttpsByteSource::new_streaming(url, known_len, HashMap::new(), None, None)
-    }
-
-    fn new_streaming(
-        url: String,
-        known_len: Option<u64>,
-        seed_blocks: HashMap<u64, Arc<[u8]>>,
-        re_resolve: Option<ReResolver>,
-        on_seed: Option<SeedRecorder>,
-    ) -> CpResult<Arc<HttpsByteSource>> {
-        if !(url.starts_with("https://") || url.starts_with("http://")) || has_control_char(&url) {
-            return Err(CpError::Http("invalid remote stream URL".into()));
-        }
-        let mut cache = BlockCache::new(STREAM_BLOCK, STREAM_CACHE_BYTES);
-        for (idx, data) in seed_blocks {
-            cache.put(idx, data, idx);
-        }
-        let state = Arc::new(StreamState {
-            mu: Mutex::new(StreamInner {
-                url,
-                len: known_len.filter(|&n| n > 0),
-                cache,
-                reader_off: 0,
-                pump_target: 0,
-                pump_pos: 0,
-                pump_gen: 0,
-                interrupt_gen: 0,
-                cancelled: false,
-                last_err: None,
-                in_flight_direct: HashSet::new(),
-                last_direct_idx: None,
-            }),
-            cv: Condvar::new(),
-            pump_child: Mutex::new(None),
-            direct_children: Mutex::new(HashMap::new()),
-            next_direct_id: AtomicU64::new(1),
-            re_resolve,
-            on_seed,
-            bytes_in: AtomicU64::new(0),
-        });
-        let st_pump = Arc::clone(&state);
-        let handle = std::thread::Builder::new()
-            .name("torbox-stream-pump".into())
-            .spawn(move || pump_loop(st_pump))
-            .map_err(CpError::Io)?;
-        Ok(Arc::new(HttpsByteSource {
-            state,
-            pump: Mutex::new(Some(handle)),
-        }))
-    }
-
-    fn direct_fetch_block(&self, idx: u64, my_int: u64) -> CpResult<()> {
-        {
-            let mut g = self.state.mu.lock().unwrap_or_else(|p| p.into_inner());
-            while !g.cache.has(idx) {
-                if g.cancelled || g.interrupt_gen != my_int {
-                    return Err(CpError::Cancelled);
-                }
-                if g.in_flight_direct.insert(idx) {
-                    break;
-                }
-                g = self.state.cv.wait(g).unwrap_or_else(|p| p.into_inner());
-            }
-            if g.cache.has(idx) {
-                return Ok(());
-            }
-        }
-        struct ClearFlight<'a>(&'a StreamState, u64);
-        impl Drop for ClearFlight<'_> {
-            fn drop(&mut self) {
-                let mut g = self.0.mu.lock().unwrap_or_else(|p| p.into_inner());
-                g.in_flight_direct.remove(&self.1);
-                self.0.cv.notify_all();
-            }
-        }
-        let _clear = ClearFlight(&self.state, idx);
-
-        let from = idx * STREAM_BLOCK as u64;
-        let known = self.state.mu.lock().unwrap_or_else(|p| p.into_inner()).len;
-        if let Some(total) = known {
-            if from >= total {
-                return Ok(());
-            }
-        }
-        let mut want = STREAM_BLOCK as u64;
-        if let Some(total) = known {
-            want = want.min(total - from);
-        }
-        let to = from.saturating_add(want - 1);
-
-        let mut last_err = None;
-        for attempt in 0..2 {
-            let url = self
-                .state
-                .mu
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .url
-                .clone();
-            match self.run_direct_curl(&url, from, to, want as usize, my_int) {
-                Ok((total_hdr, data)) => {
-                    self.state
-                        .bytes_in
-                        .fetch_add(data.len() as u64, Ordering::Relaxed);
-                    let arc: Arc<[u8]> = Arc::from(data);
-                    let final_len = {
-                        let mut g = self.state.mu.lock().unwrap_or_else(|p| p.into_inner());
-                        if let Some(t) = total_hdr {
-                            if g.len.is_none() {
-                                g.len = Some(t);
-                            }
-                        }
-                        let keep = g.cache.index(g.reader_off);
-                        g.cache.put(idx, arc.clone(), keep);
-                        g.len
-                    };
-                    if let Some(ref rec) = self.state.on_seed {
-                        rec(final_len, idx, arc);
-                    }
-                    self.state.cv.notify_all();
-                    return Ok(());
-                }
-                Err(DirectErr::Cancelled) => return Err(CpError::Cancelled),
-                Err(DirectErr::Status(code)) => {
-                    if attempt == 0 && self.state.maybe_refresh_url(code, &url) {
-                        continue;
-                    }
-                    last_err = Some(CpError::Http(format!("remote stream HTTP {code}")));
-                    break;
-                }
-                Err(DirectErr::Other(e)) => {
-                    last_err = Some(e);
-                    if attempt == 0 {
-                        std::thread::sleep(Duration::from_millis(150));
-                        continue;
-                    }
-                    break;
-                }
-            }
-        }
-        Err(last_err.unwrap_or_else(|| CpError::Http("remote range fetch failed".into())))
-    }
-
-    fn run_direct_curl(
-        &self,
-        url: &str,
-        from: u64,
-        to: u64,
-        max_bytes: usize,
-        my_int: u64,
-    ) -> Result<(Option<u64>, Vec<u8>), DirectErr> {
-        let mut child = spawn_curl_stream(url, from, Some(to), "25")
-            .map_err(|e| DirectErr::Other(CpError::Io(e)))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| DirectErr::Other(CpError::Http("curl stdout missing".into())))?;
-        let cid = self.state.next_direct_id.fetch_add(1, Ordering::Relaxed);
-        self.state
-            .direct_children
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(cid, child);
-
-        struct Reap<'a>(&'a StreamState, u64);
-        impl Drop for Reap<'_> {
-            fn drop(&mut self) {
-                if let Some(mut c) = self
-                    .0
-                    .direct_children
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .remove(&self.1)
-                {
-                    let _ = c.kill();
-                    let _ = c.wait();
-                }
-            }
-        }
-        let _reap = Reap(&self.state, cid);
-
-        let mut br = BufReader::with_capacity(16 * 1024, stdout);
-        let (status, total) = match read_http_headers(&mut br) {
-            Ok(v) => v,
-            Err(e) => {
-                let g = self.state.mu.lock().unwrap_or_else(|p| p.into_inner());
-                if g.cancelled || g.interrupt_gen != my_int {
-                    return Err(DirectErr::Cancelled);
-                }
-                return Err(DirectErr::Other(e));
-            }
-        };
-        if status != 206 && !(from == 0 && status == 200) {
-            return Err(DirectErr::Status(status));
-        }
-        let mut data = Vec::with_capacity(max_bytes.min(STREAM_BLOCK));
-        let mut chunk = [0u8; 16 * 1024];
-        while data.len() < max_bytes {
-            let need = (max_bytes - data.len()).min(chunk.len());
-            match br.read(&mut chunk[..need]) {
-                Ok(0) => break,
-                Ok(n) => data.extend_from_slice(&chunk[..n]),
-                Err(e) => {
-                    let g = self.state.mu.lock().unwrap_or_else(|p| p.into_inner());
-                    if g.cancelled || g.interrupt_gen != my_int {
-                        return Err(DirectErr::Cancelled);
-                    }
-                    return Err(DirectErr::Other(CpError::Io(e)));
-                }
-            }
-        }
-        let g = self.state.mu.lock().unwrap_or_else(|p| p.into_inner());
-        if g.cancelled || g.interrupt_gen != my_int {
-            return Err(DirectErr::Cancelled);
-        }
-        Ok((total, data))
-    }
-}
-
-enum DirectErr {
-    Cancelled,
-    Status(u16),
-    Other(CpError),
-}
-
-impl Drop for HttpsByteSource {
-    fn drop(&mut self) {
-        self.cancel();
-        if let Some(h) = self.pump.lock().unwrap_or_else(|p| p.into_inner()).take() {
-            let _ = h.join();
-        }
-    }
-}
-
-impl ByteSource for HttpsByteSource {
-    fn len(&self) -> Option<u64> {
-        let cur = self.state.mu.lock().unwrap_or_else(|p| p.into_inner()).len;
-        if cur.is_some() {
-            return cur;
-        }
-        let my_int = self
-            .state
-            .mu
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .interrupt_gen;
-        let _ = self.direct_fetch_block(0, my_int);
-        self.state.mu.lock().unwrap_or_else(|p| p.into_inner()).len
-    }
-
-    fn will_read(&self, offset: u64) {
-        let aligned = (offset / STREAM_BLOCK as u64) * STREAM_BLOCK as u64;
-        let mut should_kill = false;
-        {
-            let mut g = self.state.mu.lock().unwrap_or_else(|p| p.into_inner());
-            if g.cancelled {
-                return;
-            }
-            g.reader_off = offset;
-            g.last_err = None;
-            let idx = g.cache.index(offset);
-            let near_ahead =
-                aligned >= g.pump_pos && aligned <= g.pump_pos.saturating_add(2 * 1024 * 1024);
-            if !g.cache.has(idx) && !near_ahead {
-                g.pump_target = aligned;
-                g.pump_pos = aligned;
-                g.pump_gen = g.pump_gen.wrapping_add(1);
-                should_kill = true;
-            }
-        }
-        if should_kill {
-            self.state.kill_pump_child();
-        }
-        self.state.cv.notify_all();
-    }
-
-    fn read_at(&self, offset: u64, buf: &mut [u8]) -> CpResult<usize> {
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        let mut kill_pump = false;
-        let (my_int, far_idx) = {
-            let mut g = self.state.mu.lock().unwrap_or_else(|p| p.into_inner());
-            if g.cancelled {
-                return Err(CpError::Cancelled);
-            }
-            if let Some(total) = g.len {
-                if offset >= total {
-                    return Ok(0);
-                }
-            }
-            let n = g.cache.read(offset, buf);
-            if n > 0 {
-                let end = offset.saturating_add(n as u64);
-                if end > g.reader_off && end <= g.reader_off.saturating_add(4 * 1024 * 1024) {
-                    g.reader_off = end;
-                    self.state.cv.notify_all();
-                }
-                return Ok(n);
-            }
-            let idx = g.cache.index(offset);
-            let near_pump =
-                offset >= g.pump_pos && offset < g.pump_pos.saturating_add(4 * 1024 * 1024);
-            let near_reader =
-                offset >= g.reader_off && offset < g.reader_off.saturating_add(4 * 1024 * 1024);
-            if near_pump {
-                if offset > g.reader_off {
-                    g.reader_off = offset;
-                }
-                g.last_err = None;
-                self.state.cv.notify_all();
-                (g.interrupt_gen, None)
-            } else if near_reader
-                || g.last_direct_idx
-                    .is_some_and(|prev| idx > prev && idx <= prev + 2)
-            {
-                // Sequential reader moved (or two adjacent far reads proved sequential playback):
-                // reposition the persistent pump here instead of doing per-block curl spawns.
-                let aligned = (offset / STREAM_BLOCK as u64) * STREAM_BLOCK as u64;
-                g.reader_off = offset;
-                g.pump_target = aligned;
-                g.pump_pos = aligned;
-                g.pump_gen = g.pump_gen.wrapping_add(1);
-                g.last_direct_idx = None;
-                g.last_err = None;
-                kill_pump = true;
-                (g.interrupt_gen, None)
-            } else {
-                g.last_direct_idx = Some(idx);
-                (g.interrupt_gen, Some(idx))
-            }
-        };
-        if kill_pump {
-            self.state.kill_pump_child();
-            self.state.cv.notify_all();
-        }
-
-        if let Some(idx) = far_idx {
-            self.direct_fetch_block(idx, my_int)?;
-            let mut g = self.state.mu.lock().unwrap_or_else(|p| p.into_inner());
-            if g.cancelled || g.interrupt_gen != my_int {
-                return Err(CpError::Cancelled);
-            }
-            return Ok(g.cache.read(offset, buf));
-        }
-
-        let mut g = self.state.mu.lock().unwrap_or_else(|p| p.into_inner());
-        loop {
-            if g.cancelled || g.interrupt_gen != my_int {
-                return Err(CpError::Cancelled);
-            }
-            if let Some(total) = g.len {
-                if offset >= total {
-                    return Ok(0);
-                }
-            }
-            let n = g.cache.read(offset, buf);
-            if n > 0 {
-                let end = offset.saturating_add(n as u64);
-                if end > g.reader_off {
-                    g.reader_off = end;
-                    self.state.cv.notify_all();
-                }
-                return Ok(n);
-            }
-            if let Some(ref e) = g.last_err {
-                return Err(CpError::Http(e.clone()));
-            }
-            g = self.state.cv.wait(g).unwrap_or_else(|p| p.into_inner());
-        }
-    }
-
-    fn interrupt(&self) {
-        {
-            let mut g = self.state.mu.lock().unwrap_or_else(|p| p.into_inner());
-            g.interrupt_gen = g.interrupt_gen.wrapping_add(1);
-        }
-        // Only abort far-range direct reads; let `will_read` decide whether the sequential pump
-        // actually needs to move (so seeks inside RAM cache or near pump stay zero-reconnect!).
-        self.state.kill_direct_children();
-        self.state.cv.notify_all();
-    }
-
-    fn cancel(&self) {
-        {
-            let mut g = self.state.mu.lock().unwrap_or_else(|p| p.into_inner());
-            g.cancelled = true;
-            g.interrupt_gen = g.interrupt_gen.wrapping_add(1);
-        }
-        self.state.kill_pump_child();
-        self.state.kill_direct_children();
-        self.state.cv.notify_all();
-    }
-
-    fn stats(&self) -> SourceStats {
-        let cached = self
-            .state
-            .mu
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .cache
-            .used() as u64;
-        SourceStats {
-            bytes_in: self.state.bytes_in.load(Ordering::Relaxed),
-            cached,
-            ..SourceStats::default()
-        }
-    }
-}
-
-/// Long-lived sequential streaming pump: holds one continuous `curl` connection open from
-/// `pump_pos` and pours 256 KiB blocks into `BlockCache`, pausing when `STREAM_READ_AHEAD` ahead.
-fn pump_loop(st: Arc<StreamState>) {
-    let mut consecutive_fails = 0u32;
-    loop {
-        let (start, gen, url) = {
-            let mut g = st.mu.lock().unwrap_or_else(|p| p.into_inner());
-            loop {
-                if g.cancelled {
-                    return;
-                }
-                // Advance past blocks already cached (e.g. from pre-seeded header blocks).
-                let limit = g.reader_off.saturating_add(STREAM_READ_AHEAD);
-                while g.pump_pos < limit
-                    && g.len.is_none_or(|l| g.pump_pos < l)
-                    && g.cache.has(g.cache.index(g.pump_pos))
-                {
-                    g.pump_pos = g.pump_pos.saturating_add(STREAM_BLOCK as u64);
-                }
-                let at_eof = g.len.is_some_and(|l| g.pump_pos >= l);
-                let ahead_enough = g.pump_pos >= limit;
-                if !at_eof && !ahead_enough {
-                    break (g.pump_pos, g.pump_gen, g.url.clone());
-                }
-                g = st.cv.wait(g).unwrap_or_else(|p| p.into_inner());
-            }
-        };
-
-        let mut child = match spawn_curl_stream(&url, start, None, "0") {
-            Ok(c) => c,
-            Err(e) => {
-                consecutive_fails += 1;
-                if consecutive_fails >= 3 {
-                    let mut g = st.mu.lock().unwrap_or_else(|p| p.into_inner());
-                    g.last_err = Some(e.to_string());
-                    st.cv.notify_all();
-                    std::thread::sleep(Duration::from_millis(500));
-                } else {
-                    std::thread::sleep(Duration::from_millis(200 * u64::from(consecutive_fails)));
-                }
-                continue;
-            }
-        };
-        let Some(stdout) = child.stdout.take() else {
-            let _ = child.kill();
-            let _ = child.wait();
-            continue;
-        };
-        *st.pump_child.lock().unwrap_or_else(|p| p.into_inner()) = Some(child);
-
-        let mut br = BufReader::with_capacity(64 * 1024, stdout);
-        let hdr = read_http_headers(&mut br);
-        let mut stream_err: Option<String> = None;
-        let mut status_code = 0u16;
-
-        match hdr {
-            Ok((status, total)) => {
-                status_code = status;
-                if status != 206 && !(start == 0 && status == 200) {
-                    stream_err = Some(format!("remote stream HTTP {status}"));
-                } else {
-                    consecutive_fails = 0;
-                    if let Some(t) = total {
-                        let mut g = st.mu.lock().unwrap_or_else(|p| p.into_inner());
-                        if g.len.is_none() {
-                            g.len = Some(t);
-                        }
-                    }
-                    let mut pos = start;
-                    let mut block_buf = Vec::with_capacity(STREAM_BLOCK);
-                    let mut tmp = [0u8; 32 * 1024];
-                    loop {
-                        // Stay on the SAME TCP+TLS connection while ahead: pause cleanly on cv
-                        // until reader advances, only closing if paused/idle for > 8 seconds.
-                        let should_break = {
-                            let mut g = st.mu.lock().unwrap_or_else(|p| p.into_inner());
-                            let mut idle_break = false;
-                            while !g.cancelled
-                                && g.pump_gen == gen
-                                && pos >= g.reader_off.saturating_add(STREAM_READ_AHEAD)
-                            {
-                                let (ng, timed) = st
-                                    .cv
-                                    .wait_timeout(g, Duration::from_secs(8))
-                                    .unwrap_or_else(|p| p.into_inner());
-                                g = ng;
-                                if timed.timed_out()
-                                    && pos >= g.reader_off.saturating_add(STREAM_READ_AHEAD)
-                                {
-                                    idle_break = true;
-                                    break;
-                                }
-                            }
-                            g.cancelled || g.pump_gen != gen || idle_break
-                        };
-                        if should_break {
-                            break;
-                        }
-                        let need = (STREAM_BLOCK - block_buf.len()).min(tmp.len());
-                        match br.read(&mut tmp[..need]) {
-                            Ok(0) => {
-                                if !block_buf.is_empty() {
-                                    let idx = pos / STREAM_BLOCK as u64;
-                                    let arc: Arc<[u8]> = Arc::from(std::mem::take(&mut block_buf));
-                                    let n = arc.len() as u64;
-                                    st.bytes_in.fetch_add(n, Ordering::Relaxed);
-                                    let final_len = {
-                                        let mut g = st.mu.lock().unwrap_or_else(|p| p.into_inner());
-                                        if g.pump_gen == gen && !g.cancelled {
-                                            let keep = g.cache.index(g.reader_off);
-                                            g.cache.put(idx, arc.clone(), keep);
-                                            pos = pos.saturating_add(n);
-                                            g.pump_pos = pos;
-                                            if g.len.is_none() {
-                                                g.len = Some(pos);
-                                            }
-                                            g.len
-                                        } else {
-                                            None
-                                        }
-                                    };
-                                    if idx < 8 {
-                                        if let Some(ref rec) = st.on_seed {
-                                            rec(final_len, idx, arc);
-                                        }
-                                    }
-                                    st.cv.notify_all();
-                                }
-                                break;
-                            }
-                            Ok(n) => {
-                                block_buf.extend_from_slice(&tmp[..n]);
-                                if block_buf.len() == STREAM_BLOCK {
-                                    let idx = pos / STREAM_BLOCK as u64;
-                                    let arc: Arc<[u8]> = Arc::from(std::mem::replace(
-                                        &mut block_buf,
-                                        Vec::with_capacity(STREAM_BLOCK),
-                                    ));
-                                    st.bytes_in
-                                        .fetch_add(STREAM_BLOCK as u64, Ordering::Relaxed);
-                                    let final_len = {
-                                        let mut g = st.mu.lock().unwrap_or_else(|p| p.into_inner());
-                                        if g.pump_gen != gen || g.cancelled {
-                                            break;
-                                        }
-                                        let keep = g.cache.index(g.reader_off);
-                                        g.cache.put(idx, arc.clone(), keep);
-                                        pos = pos.saturating_add(STREAM_BLOCK as u64);
-                                        g.pump_pos = pos;
-                                        g.len
-                                    };
-                                    if idx < 8 {
-                                        if let Some(ref rec) = st.on_seed {
-                                            rec(final_len, idx, arc);
-                                        }
-                                    }
-                                    st.cv.notify_all();
-                                }
-                            }
-                            Err(e) => {
-                                stream_err = Some(e.to_string());
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-            Err(e) => {
-                stream_err = Some(e.to_string());
-            }
-        }
-
-        // Always kill and reap the curl process before looping or sleeping.
-        drop(br);
-        if let Some(mut c) = st
-            .pump_child
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .take()
-        {
-            let _ = c.kill();
-            let _ = c.wait();
-        }
-
-        let (cancelled, jumped) = {
-            let g = st.mu.lock().unwrap_or_else(|p| p.into_inner());
-            (g.cancelled, g.pump_gen != gen)
-        };
-        if cancelled {
-            return;
-        }
-        if jumped {
-            consecutive_fails = 0;
-            continue;
-        }
-        if let Some(err) = stream_err {
-            if st.maybe_refresh_url(status_code, &url) {
-                consecutive_fails = 0;
-                continue;
-            }
-            consecutive_fails += 1;
-            if consecutive_fails >= 3 {
-                // One last attempt to refresh an expired TorBox CDN link on repeated failure.
-                if consecutive_fails == 3 && st.maybe_refresh_url(403, &url) {
-                    continue;
-                }
-                let mut g = st.mu.lock().unwrap_or_else(|p| p.into_inner());
-                g.last_err = Some(err);
-                st.cv.notify_all();
-                let _ = st.cv.wait_timeout(g, Duration::from_secs(1));
-            } else {
-                std::thread::sleep(Duration::from_millis(200 * u64::from(consecutive_fails)));
-            }
-        }
-    }
 }
 
 fn parse_torrent(v: &Value) -> Option<Torrent> {
@@ -2396,145 +1585,6 @@ fn curl_request_timeout(
         });
     }
     Ok(out.stdout)
-}
-
-/// Resolves any redirect chain once so subsequent seeks hit the final CDN URL directly.
-fn resolve_final_url(url: &str) -> Option<String> {
-    if has_control_char(url) {
-        return None;
-    }
-    let cfg = format!("url = \"{}\"\n", escape_curl(url));
-    let mut child = Command::new("curl")
-        .args([
-            "-sSLI",
-            "-o",
-            "/dev/null",
-            "-w",
-            "%{url_effective}",
-            "--connect-timeout",
-            "8",
-            "--max-time",
-            "12",
-            "--config",
-            "-",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(cfg.as_bytes());
-    }
-    let out = child.wait_with_output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let eff = String::from_utf8(out.stdout).ok()?.trim().to_string();
-    if (eff.starts_with("https://") || eff.starts_with("http://")) && !has_control_char(&eff) {
-        Some(eff)
-    } else {
-        None
-    }
-}
-
-/// Spawns a streaming `curl` child for a byte range (`from..=to` or open-ended `from..`).
-fn spawn_curl_stream(
-    url: &str,
-    from: u64,
-    to: Option<u64>,
-    max_time: &str,
-) -> std::io::Result<Child> {
-    let range = match to {
-        Some(end) => format!("{from}-{end}"),
-        None => format!("{from}-"),
-    };
-    let cfg = format!("url = \"{}\"\nrange = \"{range}\"\n", escape_curl(url));
-    let mut args = vec![
-        "-sSL",
-        "-D",
-        "-",
-        "--connect-timeout",
-        "10",
-        "--speed-limit",
-        "1024",
-        "--speed-time",
-        "25",
-    ];
-    if max_time != "0" {
-        args.push("--max-time");
-        args.push(max_time);
-    }
-    args.push("--config");
-    args.push("-");
-    let mut child = Command::new("curl")
-        .args(&args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(cfg.as_bytes());
-    }
-    Ok(child)
-}
-
-/// Incrementally reads HTTP response headers from `curl -D -` (following any 3xx redirect
-/// blocks) without touching the body bytes, capping header size to prevent memory abuse.
-fn read_http_headers<R: BufRead>(r: &mut R) -> CpResult<(u16, Option<u64>)> {
-    let mut total_read = 0usize;
-    loop {
-        let mut status = 0u16;
-        let mut total = None;
-        let mut content_len = None;
-        let mut line = String::new();
-        let mut first = true;
-        loop {
-            line.clear();
-            let n = r.read_line(&mut line).map_err(CpError::Io)?;
-            if n == 0 {
-                return Err(CpError::Http("truncated HTTP response headers".into()));
-            }
-            total_read += n;
-            if total_read > MAX_HEADER_BYTES {
-                return Err(CpError::Http("HTTP response headers too large".into()));
-            }
-            let trimmed = line.trim_end_matches(['\r', '\n']);
-            if trimmed.is_empty() {
-                if first {
-                    continue;
-                }
-                break;
-            }
-            if first {
-                first = false;
-                status = trimmed
-                    .split_whitespace()
-                    .nth(1)
-                    .and_then(|s| s.parse::<u16>().ok())
-                    .ok_or_else(|| CpError::Http("bad HTTP status line".into()))?;
-            } else if let Some((k, v)) = trimmed.split_once(':') {
-                if k.eq_ignore_ascii_case("content-range") {
-                    if let Some((_, sz)) = v.trim().rsplit_once('/') {
-                        if let Ok(num) = sz.trim().parse::<u64>() {
-                            total = Some(num);
-                        }
-                    }
-                } else if k.eq_ignore_ascii_case("content-length") {
-                    if let Ok(num) = v.trim().parse::<u64>() {
-                        content_len = Some(num);
-                    }
-                }
-            }
-        }
-        if (300..400).contains(&status) {
-            continue;
-        }
-        if total.is_none() && status == 200 {
-            total = content_len;
-        }
-        return Ok((status, total));
-    }
 }
 
 /// Parses Torrentio JSON streams into clean, video-only `Release` records.
@@ -3111,54 +2161,6 @@ mod tests {
         let u2 = tb.request_dl(10, 2).unwrap();
         assert_eq!(u1, "https://cdn.example.invalid/movie.mkv");
         assert_eq!(u1, u2);
-    }
-
-    #[test]
-    fn https_byte_source_reads_ranges_and_eof() {
-        let data: Vec<u8> = (0..1024u32).map(|i| (i % 251) as u8).collect();
-        let data_srv = data.clone();
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        std::thread::spawn(move || {
-            for stream in listener.incoming().take(4).flatten() {
-                let mut s = stream;
-                let mut req = [0u8; 2048];
-                let n = s.read(&mut req).unwrap_or(0);
-                let text = String::from_utf8_lossy(&req[..n]);
-                let mut from = 0usize;
-                let mut to = data_srv.len() - 1;
-                for line in text.lines() {
-                    if let Some(r) = line
-                        .strip_prefix("Range: bytes=")
-                        .or_else(|| line.strip_prefix("range: bytes="))
-                    {
-                        if let Some((a, b)) = r.trim().split_once('-') {
-                            from = a.parse().unwrap_or(0);
-                            to = b
-                                .parse()
-                                .unwrap_or(data_srv.len() - 1)
-                                .min(data_srv.len() - 1);
-                        }
-                    }
-                }
-                let slice = &data_srv[from..=to];
-                let hdr = format!(
-                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {from}-{to}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    data_srv.len(),
-                    slice.len()
-                );
-                let _ = s.write_all(hdr.as_bytes());
-                let _ = s.write_all(slice);
-            }
-        });
-        let src = HttpsByteSource::new(format!("http://{addr}/film.mkv"), None).unwrap();
-        assert_eq!(src.len(), Some(1024));
-        let mut buf = [0u8; 64];
-        let n = src.read_at(100, &mut buf).unwrap();
-        assert_eq!(n, 64);
-        assert_eq!(&buf[..], &data[100..164]);
-        let eof = src.read_at(1024, &mut buf).unwrap();
-        assert_eq!(eof, 0);
     }
 
     #[test]

@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- Engine: TorBox films stream through Core Player's own network reader instead of curl, and each film is parsed once, so Play after opening its page, or a reconnect, skips re-reading its header and index over the internet.
 - Core Player network reader: HTTPS (in the engine's build), finished connections reused for the next short read, a small read-ahead after a seek that grows as playing goes on (scrubbing no longer pulls 20 MB per stop), and expired links renewed without stopping.
 - Engine (early): TorBox cloud files show up in the Library next to local ones, with posters, real media details and Local/TorBox filters, and play over core:// straight from TorBox. A Discover tab and "Check better editions" compare releases with DeepSeek.
 - Core Player over HTTP: a seek always moves the download to the new spot, so playback after a Matroska seek no longer crawls at a few Mbps.

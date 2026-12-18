@@ -65,10 +65,11 @@ use audio_decode::{PcmDecoder, Wake};
 use auth::{home_addr, Auth};
 use coreplayer::codec::dovi::P7ToP81;
 use coreplayer::codec::{nal, RefCheck, Transform};
+use coreplayer::io::{ByteSource, Source};
 use coreplayer::media::{Packet, Track, TrackId};
 use coreplayer::stream::proto::{self, ClientMsg, ErrCode, ServerMsg};
 use coreplayer::{Error, Result, Us};
-use media::{Cache, Media, Warmth};
+use media::{Cache, Media, Remote, Warmth};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
@@ -190,6 +191,8 @@ struct Shared {
     root: PathBuf,
     app: Arc<App>,
     cache: Cache,
+    /// TorBox films as parsed, to fork for each open.
+    remote: Remote,
     /// Films being parsed ahead right now.
     warming: Mutex<HashSet<PathBuf>>,
     window: flow::Window,
@@ -296,6 +299,7 @@ impl Server {
                 root,
                 app,
                 cache: Cache::new(cfg.cache_films, cfg.idle_per_film),
+                remote: Remote::new(cfg.cache_films),
                 warming: Mutex::default(),
                 window: cfg.window.sane(),
                 stats: Mutex::default(),
@@ -409,6 +413,9 @@ impl Handle {
 
     /// `warm` on a thread of its own, once at a time per film; returns at once.
     pub fn prewarm(&self, what: &str) {
+        if let Some((tid, fid)) = torbox::parse_stream_path(what) {
+            return self.prewarm_remote(tid, fid);
+        }
         let Ok(film) = self.shared.film(what) else {
             return;
         };
@@ -431,6 +438,47 @@ impl Handle {
             });
         if spawned.is_err() {
             self.shared.warming().remove(&film);
+        }
+    }
+
+    /// A TorBox film parsed ahead, over a connection of its own closed once done: two at
+    /// most at a time, each costing a header and an index read over the internet.
+    fn prewarm_remote(&self, tid: u64, fid: u64) {
+        let Some(tb) = self.shared.app.torbox.clone() else {
+            return;
+        };
+        let key = torbox::stream_key(tid, fid);
+        let mark = PathBuf::from(&key);
+        {
+            let mut w = self.shared.warming();
+            let remote_now = w.iter().filter(|p| p.starts_with("torbox")).count();
+            if self.shared.remote.has(&key) || remote_now >= 2 || !w.insert(mark.clone()) {
+                return;
+            }
+        }
+        let shared = self.shared.clone();
+        let spawned = std::thread::Builder::new()
+            .name("core-engine-warm".into())
+            .spawn({
+                let mark = mark.clone();
+                move || {
+                    match tb.open_stream_source(tid, fid) {
+                        Ok(src) => {
+                            if let Err(e) = shared.remote.take(&key, src.clone()) {
+                                if shared.log {
+                                    eprintln!("core-engine: warming {key}: {e}");
+                                }
+                            }
+                            src.cancel();
+                        }
+                        Err(e) if shared.log => eprintln!("core-engine: warming {key}: {e}"),
+                        Err(_) => {}
+                    }
+                    shared.warming().remove(&mark);
+                }
+            });
+        if spawned.is_err() {
+            self.shared.warming().remove(&mark);
         }
     }
 
@@ -784,17 +832,23 @@ fn serve(shared: &Arc<Shared>, conn_id: u64, sock: &TcpStream) -> Result<()> {
         let Some(tb) = shared.app.torbox.as_ref() else {
             return refuse(&mut w, Error::Refused("TorBox is not configured".into()));
         };
-        let src = match tb.open_stream_source(tid, fid) {
+        let src: Source = match tb.open_stream_source(tid, fid) {
             Ok(s) => s,
             Err(e) => return refuse(&mut w, e),
         };
-        match Media::open_source(src.clone()) {
-            Ok(m) => {
-                shared.stats().opens_cold += 1;
+        match shared
+            .remote
+            .take(&torbox::stream_key(tid, fid), src.clone())
+        {
+            Ok((m, warmth)) => {
+                match warmth {
+                    Warmth::Forked => shared.stats().opens_forked += 1,
+                    _ => shared.stats().opens_cold += 1,
+                }
                 (m, Some(src))
             }
             Err(e) => {
-                coreplayer::io::ByteSource::cancel(src.as_ref());
+                src.cancel();
                 return refuse(&mut w, e);
             }
         }
@@ -845,8 +899,8 @@ fn serve(shared: &Arc<Shared>, conn_id: u64, sock: &TcpStream) -> Result<()> {
     let res = send(shared, &mut w, &mut media, &inbox);
     // Any sound decoders went with `send`: their children are reaped by now.
     // The request reader ends with the socket.
-    if let Some(ref src) = remote_src {
-        coreplayer::io::ByteSource::cancel(src.as_ref());
+    if let Some(src) = &remote_src {
+        src.cancel();
     }
     let _ = sock.shutdown(Shutdown::Both);
     let _ = reader.join();
@@ -859,11 +913,7 @@ fn serve(shared: &Arc<Shared>, conn_id: u64, sock: &TcpStream) -> Result<()> {
 }
 
 /// Reads the player's requests until it closes or the connection breaks.
-fn requests(
-    mut r: BufReader<TcpStream>,
-    inbox: &Inbox,
-    remote: Option<Arc<torbox::HttpsByteSource>>,
-) {
+fn requests(mut r: BufReader<TcpStream>, inbox: &Inbox, remote: Option<Source>) {
     loop {
         let msg = proto::read_client(&mut r);
         let mut interrupt_remote = false;
