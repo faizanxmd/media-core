@@ -14,4 +14,4 @@ name = "core-engine"
 path = "src/main.rs"
 
 [dependencies]
-coreplayer = { path = "../core" }
+coreplayer = { path = "../core", features = ["tls"] }

@@ -360,3 +360,113 @@ fn a_far_read_near_the_end_leaves_the_read_ahead_where_playing_is() {
     let got = src.stats().bytes_in;
     assert!(got < 1 << 20, "pump ran off: {got} bytes in");
 }
+
+/// Small blocks under a large read-ahead, so its growth shows.
+fn ramp_opts() -> io::HttpOptions {
+    io::HttpOptions {
+        cache: 8 << 20,
+        read_ahead: 2 << 20,
+        block: 16 << 10,
+        read_timeout: Duration::from_secs(5),
+        ..io::HttpOptions::default()
+    }
+}
+
+#[test]
+fn after_a_seek_the_read_ahead_starts_small_and_grows_with_reading() {
+    let data = Arc::new(pattern(16 << 20));
+    let src = io::open(&serve(data.clone(), Mood::Good).url, ramp_opts()).unwrap();
+    let mut buf = vec![0u8; 16 << 10];
+    src.read_at(0, &mut buf).unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    // A scrub: the picture at 8 MB, nothing read after it.
+    let before = src.stats().bytes_in;
+    src.will_read(8 << 20);
+    let n = src.read_at(8 << 20, &mut buf).unwrap();
+    assert_eq!(&buf[..n], &data[8 << 20..(8 << 20) + n]);
+    std::thread::sleep(Duration::from_millis(300));
+    let scrub = src.stats().bytes_in - before;
+    assert!(
+        scrub <= 6 * (16 << 10),
+        "a lone picture pulled in {scrub} bytes"
+    );
+    // Playing on from there: the read-ahead grows towards its full 2 MB.
+    let mut at = 8 << 20;
+    while at < (9 << 20) {
+        let n = src.read_at(at as u64, &mut buf).unwrap();
+        assert_eq!(&buf[..n], &data[at..at + n]);
+        at += n;
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    let played = src.stats().bytes_in - before;
+    assert!(
+        played >= (2 << 20) - (64 << 10),
+        "read 1 MB on, but only {played} bytes came"
+    );
+    assert!(
+        played <= (3 << 20) + (64 << 10),
+        "ran past the read-ahead: {played}"
+    );
+}
+
+#[test]
+fn short_reads_share_one_connection() {
+    let data = Arc::new(pattern(8 << 20));
+    let server = serve(data.clone(), Mood::KeepAlive);
+    let src = io::open(&server.url, small_cache()).unwrap();
+    let mut buf = vec![0u8; 1000];
+    src.read_at(0, &mut buf).unwrap();
+    // Far, one-off reads (an index, a header): each a short request of its own.
+    for off in [7usize << 20, 5 << 20, 6 << 20, 3 << 20] {
+        let n = src.read_at(off as u64, &mut buf).unwrap();
+        assert_eq!(&buf[..n], &data[off..off + n]);
+    }
+    let asked = server.asked.lock().unwrap().len();
+    let conns = *server.connections.lock().unwrap();
+    // The pump's own connection, and one more for every far read after the first.
+    assert!(asked >= 5, "{asked} requests");
+    assert_eq!(conns, 2, "{asked} requests over {conns} connections");
+}
+
+#[test]
+fn an_expired_link_is_renewed_and_reading_goes_on() {
+    let data = Arc::new(pattern(4 << 20));
+    // The first link plays its opening response, then is refused for good.
+    let old = serve(data.clone(), Mood::GoneAfter(1));
+    let new = serve(data.clone(), Mood::Good);
+    let renewals = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (count, fresh) = (renewals.clone(), new.url.clone());
+    let opts = io::HttpOptions {
+        renew: Some(io::Renew(Arc::new(move || {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(fresh.clone())
+        }))),
+        ..small_cache()
+    };
+    let src = io::open(&old.url, opts).unwrap();
+    let mut buf = vec![0u8; 1000];
+    // A far read refused by the old link goes to the new one; so does the pump, moved there.
+    for off in [3usize << 20, 2 << 20] {
+        src.will_read(off as u64);
+        let n = src.read_at(off as u64, &mut buf).unwrap();
+        assert_eq!(&buf[..n], &data[off..off + n]);
+    }
+    assert_eq!(renewals.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(!new.asked.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_renewed_link_to_another_file_is_not_taken() {
+    let data = Arc::new(pattern(2 << 20));
+    let old = serve(data.clone(), Mood::GoneAfter(1));
+    let other = serve(Arc::new(pattern(3 << 20)), Mood::Good);
+    let fresh = other.url.clone();
+    let opts = io::HttpOptions {
+        renew: Some(io::Renew(Arc::new(move || Ok(fresh.clone())))),
+        ..small_cache()
+    };
+    let src = io::open(&old.url, opts).unwrap();
+    let mut buf = vec![0u8; 1000];
+    src.will_read(1 << 20);
+    assert!(src.read_at(1 << 20, &mut buf).is_err());
+}

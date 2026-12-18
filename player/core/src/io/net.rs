@@ -6,6 +6,14 @@
 //! at the end of the file) are fetched directly as one short range, without moving the pump.
 //! A seek moves the pump (`will_read`). When the network drops, the pump reconnects where it was
 //! with a short backoff; readers simply wait, so a blip never reaches the screen.
+//!
+//! After the pump moves, it starts with a small read-ahead that grows by what the reader
+//! actually reads, up to `read_ahead`: a scrub that wants one picture fetches little more than
+//! that picture, and playing that goes on gets the full read-ahead within seconds. Linux
+//! treats a local file's read-ahead the same way.
+//!
+//! A link that stops working for good (403, 404, 410: a signed CDN link that expired) is asked
+//! for again through `HttpOptions::renew`, when there is one, and reading carries on.
 
 use super::cache::BlockCache;
 use super::http::{abort, Reply, Request, Response, Url};
@@ -52,6 +60,19 @@ impl Retry {
     }
 }
 
+/// Gets a fresh link to the same file when the one in use is refused (it expired).
+#[derive(Clone)]
+pub struct Renew(pub Arc<dyn Fn() -> Result<String> + Send + Sync>);
+
+impl std::fmt::Debug for Renew {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Renew")
+    }
+}
+
+/// A link is asked for again at most this often: a file that is really gone fails soon.
+const RENEW_EVERY: Duration = Duration::from_secs(10);
+
 #[derive(Clone, Debug)]
 pub struct HttpOptions {
     /// Sent with every request (the device key: `Authorization: Bearer …`).
@@ -67,6 +88,8 @@ pub struct HttpOptions {
     pub read_timeout: Duration,
     /// Stops every source opened with these options at once (the player closing).
     pub halt: Option<Arc<Halt>>,
+    /// Asked for a new link when the server refuses the one in use.
+    pub renew: Option<Renew>,
 }
 
 impl Default for HttpOptions {
@@ -79,6 +102,7 @@ impl Default for HttpOptions {
             connect_timeout: Duration::from_secs(4),
             read_timeout: Duration::from_secs(20),
             halt: None,
+            renew: None,
         }
     }
 }
@@ -182,7 +206,6 @@ pub struct HttpSource {
 }
 
 struct Inner {
-    url: Url,
     opts: HttpOptions,
     len: u64,
     state: Mutex<State>,
@@ -193,6 +216,10 @@ struct Inner {
 }
 
 struct State {
+    /// Where the file is (a renewed link replaces it).
+    url: Url,
+    /// When the link was last asked for again.
+    renewed_at: Option<Instant>,
     cache: BlockCache,
     /// Where the pump writes next.
     pump_at: u64,
@@ -205,6 +232,8 @@ struct State {
     partial: Option<(u64, Vec<u8>)>,
     /// The furthest point the reader has asked for.
     read_pos: u64,
+    /// Where the pump last moved to: the read-ahead grows with what is read past it.
+    run_from: u64,
     /// Last block fetched directly; a read of the next one means a new sequential run.
     last_direct: Option<u64>,
     /// Sockets of direct fetches under way, to abort them on interrupt or cancel.
@@ -254,7 +283,14 @@ impl HttpSource {
                 connect_timeout: opts.connect_timeout,
                 read_timeout: opts.read_timeout,
             }
-            .exchange(|sock| watched = opts.halt.as_ref().map(|h| h.watch_opening(sock)));
+            .exchange(|sock| {
+                // A second socket for the same attempt (an idle one that had closed) replaces
+                // the first.
+                if let (Some(h), Some(id)) = (&opts.halt, watched.take()) {
+                    h.unwatch_opening(id);
+                }
+                watched = opts.halt.as_ref().map(|h| h.watch_opening(sock));
+            });
             if let (Some(h), Some(id)) = (&opts.halt, watched) {
                 h.unwatch_opening(id);
             }
@@ -292,12 +328,15 @@ impl HttpSource {
         }
         let inner = Arc::new(Inner {
             state: Mutex::new(State {
+                url,
+                renewed_at: None,
                 cache: BlockCache::new(opts.block, opts.cache),
                 pump_at: 0,
                 gen: 0,
                 pump_sock: first.aborter().ok(),
                 partial: None,
                 read_pos: 0,
+                run_from: 0,
                 last_direct: None,
                 direct: HashMap::new(),
                 next_direct: 0,
@@ -310,7 +349,6 @@ impl HttpSource {
                 rate_bytes: 0,
                 speed: 0,
             }),
-            url,
             opts,
             len,
             data: Condvar::new(),
@@ -398,6 +436,14 @@ impl Inner {
         self.wake.notify_all();
     }
 
+    /// How far the pump may run ahead of the reader now: a little after it moved, more the
+    /// further the reader has read on since.
+    fn ahead(&self, s: &State) -> u64 {
+        let most = self.opts.read_ahead as u64;
+        let start = (self.block() * 4).min(most);
+        (start + s.read_pos.saturating_sub(s.run_from)).min(most)
+    }
+
     /// How far past the pump a read may be and still be worth waiting for: what the link
     /// brings in `secs` (at least two blocks), within `most`; `most` while the speed is
     /// still unknown.
@@ -440,6 +486,7 @@ impl Inner {
         // Moved at once, not when the pump wakes: a read that follows straight away must see
         // the pump coming, or it fetches the block itself as well.
         s.pump_at = at;
+        s.run_from = offset;
         s.partial = None;
         if let Some(sock) = s.pump_sock.take() {
             abort(&sock);
@@ -539,6 +586,67 @@ impl Inner {
         self.opts.read_timeout.min(PUMP_SILENCE)
     }
 
+    /// After `failed` was refused: asks for a new link to the file, checks it is the same
+    /// file (the same size), and uses it from now on. True when there is a new link to try
+    /// (another thread may have just got one).
+    fn renew(&self, failed: &Url) -> bool {
+        let Some(renew) = self.opts.renew.clone() else {
+            return false;
+        };
+        {
+            let mut s = self.lock();
+            if s.url != *failed {
+                return true;
+            }
+            if s.cancelled || s.renewed_at.is_some_and(|t| t.elapsed() < RENEW_EVERY) {
+                return false;
+            }
+            s.renewed_at = Some(Instant::now());
+        }
+        let fresh = (renew.0)().and_then(|link| self.locate(&link));
+        let mut s = self.lock();
+        match fresh {
+            Ok(url) => {
+                s.url = url;
+                s.refused = None;
+                s.stats.reconnects += 1;
+                true
+            }
+            Err(e) => {
+                s.error = Some(format!("renewing the link: {e}"));
+                false
+            }
+        }
+    }
+
+    /// Where `link` ends up after redirects, when it serves this same file.
+    fn locate(&self, link: &str) -> Result<Url> {
+        let mut url = Url::parse(link)?;
+        for _ in 0..5 {
+            let reply = Request {
+                url: &url,
+                headers: &self.opts.headers,
+                from: 0,
+                to: Some(0),
+                connect_timeout: self.opts.connect_timeout,
+                read_timeout: self.opts.read_timeout,
+            }
+            .exchange(|_| {})?;
+            match reply {
+                Reply::Body(mut r) => {
+                    if r.total != Some(self.len) {
+                        return Err(Error::Refused("the new link is to another file".into()));
+                    }
+                    let mut b = [0u8; 1];
+                    let _ = r.read_into(&mut b);
+                    return Ok(url);
+                }
+                Reply::Moved(to) => url = url.join(&to)?,
+            }
+        }
+        Err(Error::Http("too many redirects".into()))
+    }
+
     /// Fetches one block by itself. A connection that drops part-way is resumed from the byte it
     /// stopped at; only attempts that bring nothing count towards giving up. An interrupt (or
     /// cancel) after `interrupts` aborts it at once, mid-request too.
@@ -558,8 +666,9 @@ impl Inner {
             if got == v.len() {
                 break Ok(());
             }
+            let url = self.lock().url.clone();
             let res = Request {
-                url: &self.url,
+                url: &url,
                 headers: &self.opts.headers,
                 from: from + got as u64,
                 to: Some(to),
@@ -592,13 +701,16 @@ impl Inner {
                 }
                 Err(e) => Some(e),
             };
+            // Refused for good: perhaps only the link expired.
+            let renewed =
+                got < v.len() && matches!(failed, Some(Error::Refused(_))) && self.renew(&url);
             let mut s = self.lock();
             if gone(&s) {
                 break Err(Error::Cancelled);
             }
             match failed {
                 None => {}
-                Some(_) if got == v.len() => {}
+                Some(_) if got == v.len() || renewed => {}
                 Some(e) => match retry.after(&e) {
                     Some(wait) => {
                         // Waiting where an interrupt or cancel reaches it.
@@ -640,7 +752,7 @@ impl Inner {
                         first = None;
                         failures = 0;
                     }
-                    let ahead_ok = s.pump_at < s.read_pos + self.opts.read_ahead as u64;
+                    let ahead_ok = s.pump_at < s.read_pos + self.ahead(&s);
                     if s.pump_at < self.len && ahead_ok {
                         break;
                     }
@@ -652,10 +764,11 @@ impl Inner {
                 }
                 (s.gen, s.pump_at)
             };
+            let url = self.lock().url.clone();
             let resp = match first.take() {
                 Some(r) => Ok(r),
                 None => Request {
-                    url: &self.url,
+                    url: &url,
                     headers: &self.opts.headers,
                     from,
                     to: None,
@@ -683,6 +796,11 @@ impl Inner {
             match result {
                 Ok(()) => failures = 0,
                 Err(Error::Refused(m)) => {
+                    drop(s);
+                    if self.renew(&url) {
+                        continue;
+                    }
+                    s = self.lock();
                     s.refused = Some(m);
                     self.data.notify_all();
                     return;
@@ -806,7 +924,7 @@ impl Inner {
             self.data.notify_all();
             // Far enough ahead: hold the connection open, idle, until the reader catches up.
             let since = Instant::now();
-            while s.pump_at >= s.read_pos + self.opts.read_ahead as u64 {
+            while s.pump_at >= s.read_pos + self.ahead(&s) {
                 if s.gen != gen || s.cancelled {
                     return Ok(());
                 }

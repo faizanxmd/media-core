@@ -287,6 +287,9 @@ pub enum Mood {
     Late(u64),
     /// Ignores the range: 200 and the whole file from the start.
     WholeFile,
+    /// Serves every range in full and keeps the connection for the next request, unless the
+    /// client asks to close it.
+    KeepAlive,
 }
 
 impl Mood {
@@ -354,7 +357,11 @@ pub fn serve(body: Arc<dyn Body>, mood: Mood) -> Server {
             let b = body.clone();
             let mood = f.lock().unwrap().map_or(mood.pick(i), |m| m.pick(0));
             let (f, log) = (f.clone(), log.clone());
-            std::thread::spawn(move || answer(s, &*b, mood, &f, &log));
+            std::thread::spawn(move || {
+                let keep = matches!(mood, Mood::KeepAlive);
+                while answer(&s, &*b, mood, &f, &log) && keep {}
+                let _ = s.shutdown(std::net::Shutdown::Both);
+            });
         }
     });
     Server {
@@ -365,28 +372,31 @@ pub fn serve(body: Arc<dyn Body>, mood: Mood) -> Server {
     }
 }
 
+/// Answers one request; true when it was served in full and the client may send another.
 fn answer(
-    s: TcpStream,
+    s: &TcpStream,
     body: &dyn Body,
     mood: Mood,
     fault: &Mutex<Option<Mood>>,
     log: &Mutex<Vec<Asked>>,
-) {
+) -> bool {
     let _ = s.set_nodelay(true);
     let len = body.len();
-    let mut r = BufReader::new(&s);
+    let mut r = BufReader::new(s);
     let mut range = None;
     let mut key = false;
+    let mut close = false;
     loop {
         let mut line = String::new();
         if r.read_line(&mut line).unwrap_or(0) == 0 {
-            return;
+            return false;
         }
         let l = line.trim_end().to_ascii_lowercase();
         if l.is_empty() {
             break;
         }
         key |= l.starts_with("authorization:");
+        close |= l == "connection: close";
         if let Some(v) = l.strip_prefix("range: bytes=") {
             let (a, b) = v.split_once('-').unwrap();
             let a: u64 = a.parse().unwrap();
@@ -398,20 +408,20 @@ fn answer(
         from: range.map_or(0, |r: (u64, u64)| r.0),
         key,
     });
-    let mut w = &s;
+    let mut w = s;
     match mood {
         Mood::Silent => {
             std::thread::sleep(Duration::from_secs(30));
-            return;
+            return false;
         }
-        Mood::Hangs => return,
+        Mood::Hangs => return false,
         Mood::GoneAfter(_) => {
             let _ = w.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
-            return;
+            return false;
         }
         Mood::Busy => {
             let _ = w.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n");
-            return;
+            return false;
         }
         Mood::Late(ms) => std::thread::sleep(Duration::from_millis(ms)),
         _ => {}
@@ -422,7 +432,7 @@ fn answer(
     };
     if a >= len {
         let _ = w.write_all(b"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\n\r\n");
-        return;
+        return false;
     }
     let head = if range.is_some() && !matches!(mood, Mood::WholeFile) {
         format!(
@@ -433,7 +443,7 @@ fn answer(
         format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\nAccept-Ranges: bytes\r\n\r\n")
     };
     if w.write_all(head.as_bytes()).is_err() {
-        return;
+        return false;
     }
     let total = b - a + 1;
     let cut = match mood {
@@ -461,14 +471,14 @@ fn answer(
         let n = (cut - sent).min(chunk as u64) as usize;
         body.fill(a + sent, &mut buf[..n]);
         if w.write_all(&buf[..n]).is_err() {
-            return;
+            return false;
         }
         sent += n as u64;
         if let Mood::Trickles(rate) = mood {
             std::thread::sleep(Duration::from_micros(n as u64 * 1_000_000 / rate as u64));
         }
     }
-    let _ = s.shutdown(std::net::Shutdown::Both);
+    sent == total && !close
 }
 
 /// Bytes whose value says where they are, so a wrong offset can't go unnoticed.

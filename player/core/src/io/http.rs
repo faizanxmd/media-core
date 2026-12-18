@@ -1,14 +1,22 @@
 //! A minimal HTTP/1.1 client: one GET with a byte range, its status and headers, and a body
 //! to read. That is all a media player needs from the engine, and doing it ourselves means
 //! no hidden buffering between the socket and the cache.
+//!
+//! With the `tls` feature (the engine's own build) it also speaks HTTPS, through rustls on
+//! the same blocking socket: shutting that socket down still stops a read on another thread.
+//! A short request (a block, an index) that was read to its end leaves its connection idle
+//! for the next request to the same server, which then skips the TCP and TLS handshakes.
 
 use crate::error::{Error, Result};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Url {
+    /// `https`.
+    pub tls: bool,
     pub host: String,
     pub port: u16,
     /// Path and query, starting with '/'.
@@ -17,15 +25,19 @@ pub struct Url {
 
 impl Url {
     pub fn parse(s: &str) -> Result<Url> {
-        let rest = if let Some(r) = s.strip_prefix("http://") {
-            r
-        } else if s.starts_with("https://") {
-            return Err(Error::unsupported(
-                "https (use the platform source for TLS)",
-            ));
+        let (tls, rest) = if let Some(r) = s.strip_prefix("http://") {
+            (false, r)
+        } else if let Some(r) = s.strip_prefix("https://") {
+            if !cfg!(feature = "tls") {
+                return Err(Error::unsupported(
+                    "https (use the platform source for TLS)",
+                ));
+            }
+            (true, r)
         } else {
             return Err(Error::unsupported(format!("not an http url: {s}")));
         };
+        let default_port = if tls { 443 } else { 80 };
         let (hostport, path) = match rest.find('/') {
             Some(i) => (&rest[..i], &rest[i..]),
             None => (rest, "/"),
@@ -42,7 +54,7 @@ impl Url {
             (
                 h[..end].to_string(),
                 port.map_err(|_| Error::malformed("bad port"))?
-                    .unwrap_or(80),
+                    .unwrap_or(default_port),
             )
         } else {
             match hostport.rsplit_once(':') {
@@ -50,13 +62,14 @@ impl Url {
                     h.to_string(),
                     p.parse().map_err(|_| Error::malformed("bad port"))?,
                 ),
-                None => (hostport.to_string(), 80),
+                None => (hostport.to_string(), default_port),
             }
         };
         if host.is_empty() {
             return Err(Error::malformed("empty host"));
         }
         Ok(Url {
+            tls,
             host,
             port,
             path: path.to_string(),
@@ -69,7 +82,7 @@ impl Url {
         } else {
             self.host.clone()
         };
-        if self.port == 80 {
+        if self.port == if self.tls { 443 } else { 80 } {
             h
         } else {
             format!("{h}:{}", self.port)
@@ -87,8 +100,11 @@ pub struct Response {
     pub total: Option<u64>,
     /// The server sends parts of the file (a 206, or `Accept-Ranges: bytes`).
     pub ranges: bool,
-    body: BufReader<TcpStream>,
+    /// Taken back into the pool when the body was read to its end (see `Drop`).
+    body: Option<BufReader<Conn>>,
     left: u64,
+    /// Where the connection goes back to, when the server lets it stay open.
+    reuse: Option<PoolKey>,
 }
 
 impl Response {
@@ -99,7 +115,8 @@ impl Response {
         }
         // Clamped in u64 first: on 32-bit ARM `as usize` would wrap a big remainder.
         let want = self.left.min(buf.len() as u64) as usize;
-        let n = self.body.read(&mut buf[..want])?;
+        let body = self.body.as_mut().ok_or(Error::Cancelled)?;
+        let n = body.read(&mut buf[..want])?;
         if n == 0 {
             return Err(Error::Io(std::io::Error::new(
                 std::io::ErrorKind::ConnectionAborted,
@@ -130,8 +147,185 @@ impl Response {
 
     /// A handle that can abort this response from another thread.
     pub fn aborter(&self) -> Result<TcpStream> {
-        Ok(self.body.get_ref().try_clone()?)
+        let body = self.body.as_ref().ok_or(Error::Cancelled)?;
+        Ok(body.get_ref().tcp().try_clone()?)
     }
+}
+
+impl Drop for Response {
+    fn drop(&mut self) {
+        // Read to its end with nothing left over: the next request may use it.
+        if let (0, Some(key), Some(body)) = (self.left, self.reuse.take(), self.body.take()) {
+            if body.buffer().is_empty() {
+                pool_put(key, body);
+            }
+        }
+    }
+}
+
+/// The socket a response comes over: plain, or TLS on top of it.
+enum Conn {
+    Plain(TcpStream),
+    #[cfg(feature = "tls")]
+    Tls(Box<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>),
+}
+
+impl Conn {
+    /// The TCP socket underneath: to abort from elsewhere, or set timeouts on.
+    fn tcp(&self) -> &TcpStream {
+        match self {
+            Conn::Plain(s) => s,
+            #[cfg(feature = "tls")]
+            Conn::Tls(t) => &t.sock,
+        }
+    }
+}
+
+impl Read for Conn {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Conn::Plain(s) => s.read(buf),
+            #[cfg(feature = "tls")]
+            Conn::Tls(t) => t.read(buf),
+        }
+    }
+}
+
+impl Write for Conn {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Conn::Plain(s) => s.write(buf),
+            #[cfg(feature = "tls")]
+            Conn::Tls(t) => t.write(buf),
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Conn::Plain(s) => s.flush(),
+            #[cfg(feature = "tls")]
+            Conn::Tls(t) => t.flush(),
+        }
+    }
+}
+
+/// One TLS setup for the whole process: the root certificates, and the session tickets that
+/// let a reconnect to the same server skip most of the handshake.
+#[cfg(feature = "tls")]
+fn tls_config() -> std::sync::Arc<rustls::ClientConfig> {
+    use std::sync::{Arc, OnceLock};
+    static CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+    CONFIG
+        .get_or_init(|| {
+            let roots = rustls::RootCertStore {
+                roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+            };
+            // ring, not aws-lc-rs: pure Rust plus a little C, nothing to install to build it.
+            // rustls nudges towards aws-lc-rs for post-quantum key exchange, which a
+            // film's bytes don't need.
+            #[allow(deprecated)]
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let config = rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .expect("ring supports the default TLS versions")
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            Arc::new(config)
+        })
+        .clone()
+}
+
+/// Opens a connection to `url`'s server: every address the name has, in order (an IPv6 one
+/// that doesn't answer falls to IPv4), then TLS for https. `connected` sees the TCP socket as
+/// soon as there is one, so a handshake that hangs can be cut off too.
+fn connect(url: &Url, timeout: Duration, connected: &mut dyn FnMut(&TcpStream)) -> Result<Conn> {
+    let mut sock = Err(Error::Http(format!("no address for {}", url.host)));
+    for addr in (url.host.as_str(), url.port).to_socket_addrs()? {
+        sock = TcpStream::connect_timeout(&addr, timeout).map_err(Error::from);
+        if sock.is_ok() {
+            break;
+        }
+    }
+    let sock = sock?;
+    connected(&sock);
+    sock.set_nodelay(true)?;
+    if !url.tls {
+        return Ok(Conn::Plain(sock));
+    }
+    #[cfg(feature = "tls")]
+    {
+        let name = rustls::pki_types::ServerName::try_from(url.host.clone())
+            .map_err(|_| Error::malformed(format!("bad host name {}", url.host)))?;
+        let conn = rustls::ClientConnection::new(tls_config(), name)
+            .map_err(|e| Error::Http(format!("tls: {e}")))?;
+        // The handshake runs on the first write, under the socket's timeouts.
+        Ok(Conn::Tls(Box::new(rustls::StreamOwned::new(conn, sock))))
+    }
+    #[cfg(not(feature = "tls"))]
+    Err(Error::unsupported("https"))
+}
+
+/// Which server an idle connection talks to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PoolKey {
+    tls: bool,
+    host: String,
+    port: u16,
+}
+
+impl PoolKey {
+    fn of(url: &Url) -> PoolKey {
+        PoolKey {
+            tls: url.tls,
+            host: url.host.to_ascii_lowercase(),
+            port: url.port,
+        }
+    }
+}
+
+/// Idle connections kept at most: a few per film being played is plenty.
+const POOL_MAX: usize = 8;
+/// An idle connection older than this is dropped: servers close theirs after about as long.
+const POOL_IDLE: Duration = Duration::from_secs(20);
+
+static POOL: Mutex<Vec<(PoolKey, BufReader<Conn>, Instant)>> = Mutex::new(Vec::new());
+
+fn pool() -> std::sync::MutexGuard<'static, Vec<(PoolKey, BufReader<Conn>, Instant)>> {
+    POOL.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+fn pool_put(key: PoolKey, body: BufReader<Conn>) {
+    let mut p = pool();
+    p.retain(|(_, _, at)| at.elapsed() < POOL_IDLE);
+    if p.len() >= POOL_MAX {
+        p.remove(0);
+    }
+    p.push((key, body, Instant::now()));
+}
+
+/// The newest idle connection to `key`'s server that is still open.
+fn pool_take(key: &PoolKey) -> Option<BufReader<Conn>> {
+    loop {
+        let (body, at) = {
+            let mut p = pool();
+            let i = p.iter().rposition(|(k, _, _)| k == key)?;
+            let (_, body, at) = p.remove(i);
+            (body, at)
+        };
+        if at.elapsed() < POOL_IDLE && still_open(body.get_ref().tcp()) {
+            return Some(body);
+        }
+    }
+}
+
+/// An idle connection has nothing to read: anything there (the end, or a TLS goodbye)
+/// means the server is done with it.
+fn still_open(sock: &TcpStream) -> bool {
+    if sock.set_nonblocking(true).is_err() {
+        return false;
+    }
+    let idle =
+        matches!(sock.peek(&mut [0u8; 1]), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock);
+    sock.set_nonblocking(false).is_ok() && idle
 }
 
 impl Url {
@@ -143,7 +337,8 @@ impl Url {
             return Url::parse(location);
         }
         if let Some(rest) = location.strip_prefix("//") {
-            return Url::parse(&format!("http://{rest}"));
+            let scheme = if self.tls { "https" } else { "http" };
+            return Url::parse(&format!("{scheme}://{rest}"));
         }
         let path = if location.starts_with('/') {
             location.to_string()
@@ -164,7 +359,9 @@ impl Url {
 
     /// The same server: what is sent to one (the device key) may go to the other.
     pub fn same_server(&self, other: &Url) -> bool {
-        self.host.eq_ignore_ascii_case(&other.host) && self.port == other.port
+        self.tls == other.tls
+            && self.host.eq_ignore_ascii_case(&other.host)
+            && self.port == other.port
     }
 }
 
@@ -221,25 +418,38 @@ pub enum Reply {
 impl Request<'_> {
     /// Sends the request; a redirect is an error here (only opening follows them).
     /// `connected` sees the socket as soon as there is one, to abort it from elsewhere.
-    pub fn send(&self, connected: impl FnOnce(&TcpStream)) -> Result<Response> {
+    pub fn send(&self, connected: impl FnMut(&TcpStream)) -> Result<Response> {
         match self.exchange(connected)? {
             Reply::Body(r) => Ok(r),
             Reply::Moved(to) => Err(Error::Http(format!("moved to {to}"))),
         }
     }
 
-    pub fn exchange(&self, connected: impl FnOnce(&TcpStream)) -> Result<Reply> {
-        // Every address the name has, in order (an IPv6 one that doesn't answer falls to IPv4).
-        let mut sock = Err(Error::Http(format!("no address for {}", self.url.host)));
-        for addr in (self.url.host.as_str(), self.url.port).to_socket_addrs()? {
-            sock = TcpStream::connect_timeout(&addr, self.connect_timeout).map_err(Error::from);
-            if sock.is_ok() {
-                break;
+    /// Sends the request on an idle connection to the server when there is one, else on a
+    /// new one. An idle connection the server closed meanwhile fails before any answer; the
+    /// request then goes again on a new connection.
+    pub fn exchange(&self, mut connected: impl FnMut(&TcpStream)) -> Result<Reply> {
+        let key = PoolKey::of(self.url);
+        if let Some(body) = pool_take(&key) {
+            connected(body.get_ref().tcp());
+            match self.exchange_on(body, &key) {
+                // Gone before answering: the server had closed it. A timeout is a slow server.
+                Err(Error::Io(e))
+                    if !matches!(
+                        e.kind(),
+                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                    ) => {}
+                Err(Error::Http(m))
+                    if m.starts_with("bad status line") || m == "headers ended early" => {}
+                done => return done,
             }
         }
-        let sock = sock?;
-        connected(&sock);
-        sock.set_nodelay(true)?;
+        let conn = connect(self.url, self.connect_timeout, &mut connected)?;
+        self.exchange_on(BufReader::with_capacity(256 * 1024, conn), &key)
+    }
+
+    fn exchange_on(&self, mut body: BufReader<Conn>, key: &PoolKey) -> Result<Reply> {
+        let sock = body.get_ref().tcp();
         sock.set_read_timeout(Some(self.read_timeout))?;
         sock.set_write_timeout(Some(self.connect_timeout))?;
 
@@ -247,8 +457,15 @@ impl Request<'_> {
             Some(to) => format!("bytes={}-{}", self.from, to),
             None => format!("bytes={}-", self.from),
         };
+        // A request for the rest of the file is cut off when the reader moves: its connection
+        // can't be used again, so the server needn't keep it.
+        let connection = if self.to.is_some() {
+            "keep-alive"
+        } else {
+            "close"
+        };
         let mut head = format!(
-            "GET {} HTTP/1.1\r\nHost: {}\r\nRange: {}\r\nAccept-Encoding: identity\r\nUser-Agent: CorePlayer/0.1\r\nConnection: close\r\n",
+            "GET {} HTTP/1.1\r\nHost: {}\r\nRange: {}\r\nAccept-Encoding: identity\r\nUser-Agent: CorePlayer/0.1\r\nConnection: {connection}\r\n",
             self.url.path,
             self.url.host_header(),
             range
@@ -260,9 +477,12 @@ impl Request<'_> {
             head.push_str("\r\n");
         }
         head.push_str("\r\n");
-        (&sock).write_all(head.as_bytes())?;
+        {
+            let conn = body.get_mut();
+            conn.write_all(head.as_bytes())?;
+            conn.flush()?;
+        }
 
-        let mut body = BufReader::with_capacity(256 * 1024, sock);
         let mut line = String::new();
         body.read_line(&mut line)?;
         let status: u16 = line
@@ -270,6 +490,8 @@ impl Request<'_> {
             .nth(1)
             .and_then(|s| s.parse().ok())
             .ok_or_else(|| Error::Http(format!("bad status line {line:?}")))?;
+        // HTTP/1.1 keeps the connection open unless the server says otherwise.
+        let mut keep = line.starts_with("HTTP/1.1") && self.to.is_some();
 
         let mut length = None;
         let mut content_range = None;
@@ -295,6 +517,7 @@ impl Request<'_> {
                 "transfer-encoding" => chunked = v.to_ascii_lowercase().contains("chunked"),
                 "location" => location = Some(v.to_string()),
                 "accept-ranges" => accepts_ranges = v.eq_ignore_ascii_case("bytes"),
+                "connection" => keep &= !v.to_ascii_lowercase().contains("close"),
                 _ => {}
             }
         }
@@ -346,8 +569,9 @@ impl Request<'_> {
             length,
             total,
             ranges: status == 206 || accepts_ranges,
-            body,
+            body: Some(body),
             left: length,
+            reuse: keep.then(|| key.clone()),
         }))
     }
 }
@@ -384,7 +608,19 @@ mod tests {
         assert_eq!((u.port, u.path.as_str()), (80, "/"));
         let u = Url::parse("http://[fd00::1]:81/x").unwrap();
         assert_eq!((u.host.as_str(), u.port), ("fd00::1", 81));
-        assert!(Url::parse("https://x").is_err());
+        let u = Url::parse("https://cdn.example.com/f?t=1");
+        if cfg!(feature = "tls") {
+            let u = u.unwrap();
+            assert!(u.tls);
+            assert_eq!(
+                (u.port, u.host_header()),
+                (443, "cdn.example.com".to_string())
+            );
+            let moved = u.join("//other.example.com/g").unwrap();
+            assert!(moved.tls && !u.same_server(&moved));
+        } else {
+            assert!(u.is_err());
+        }
     }
 
     #[test]
