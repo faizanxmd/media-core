@@ -14,6 +14,9 @@ pub struct Reader {
     /// Valid bytes in `buf`.
     buf_len: usize,
     chunk: usize,
+    /// The source was told reading goes on in order from around here (`jump`), and no
+    /// one-off `seek` has moved away since.
+    in_run: bool,
 }
 
 impl Reader {
@@ -30,6 +33,7 @@ impl Reader {
             buf_at: 0,
             buf_len: 0,
             chunk,
+            in_run: false,
         }
     }
 
@@ -49,20 +53,28 @@ impl Reader {
     /// read-ahead stays where it is.
     pub fn seek(&mut self, pos: u64) {
         self.pos = pos;
+        self.in_run = false;
     }
 
     /// Moves the cursor to where reading will now continue in order (a seek in the film),
     /// so the source can start streaming from there.
+    ///
+    /// A jump inside what is buffered, in a run the source already knows about (an MP4's next
+    /// sample), tells it nothing new. After a one-off `seek` it always tells: the bytes
+    /// buffered then (a cluster header read to find the place) say nothing about where the
+    /// source's stream is.
     pub fn jump(&mut self, pos: u64) {
-        if !(self.buf_at..=self.buf_at + self.buf_len as u64).contains(&pos) {
+        let buffered = (self.buf_at..=self.buf_at + self.buf_len as u64).contains(&pos);
+        if !(self.in_run && buffered) {
             self.src.will_read(pos);
         }
+        self.in_run = true;
         self.pos = pos;
     }
 
+    /// Passes over `n` bytes: still reading on in order.
     pub fn skip(&mut self, n: u64) {
-        let to = self.pos + n;
-        self.seek(to);
+        self.pos += n;
     }
 
     fn buffered(&self) -> &[u8] {
