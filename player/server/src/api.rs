@@ -60,6 +60,14 @@ pub const ROUTES: &[(&str, &str)] = &[
     ("POST", "/api/jobs"),
     ("POST", "/api/jobs/{id}/{action}"),
     ("POST", "/api/clear"),
+    ("GET", "/api/torbox"),
+    ("GET", "/api/torbox/discover"),
+    ("POST", "/api/torbox/curate"),
+    ("POST", "/api/torbox/pick"),
+    ("POST", "/api/torbox/grab"),
+    ("POST", "/api/torbox/add"),
+    ("POST", "/api/torbox/download"),
+    ("POST", "/api/torbox/delete"),
     ("GET", "/api/library"),
     ("POST", "/api/library/delete"),
     ("POST", "/api/library/rescan"),
@@ -414,6 +422,62 @@ pub fn handle(core: &Handle, local: SocketAddr, req: &Request) -> Response {
                 ]),
             )
         }
+        ["api", "torbox"] => {
+            only!("GET");
+            if !who.as_ref().is_some_and(Who::is_admin) {
+                return err(403, "admin");
+            }
+            torbox_list(core)
+        }
+        ["api", "torbox", "discover"] => {
+            only!("GET");
+            if !who.as_ref().is_some_and(Who::is_admin) {
+                return err(403, "admin");
+            }
+            torbox_discover(core, req)
+        }
+        ["api", "torbox", "curate"] => {
+            only!("POST");
+            if !who.as_ref().is_some_and(Who::is_admin) {
+                return err(403, "admin");
+            }
+            torbox_curate(core, req)
+        }
+        ["api", "torbox", "pick"] => {
+            only!("POST");
+            if !who.as_ref().is_some_and(Who::is_admin) {
+                return err(403, "admin");
+            }
+            torbox_pick(core, req)
+        }
+        ["api", "torbox", "grab"] => {
+            only!("POST");
+            if !who.as_ref().is_some_and(Who::is_admin) {
+                return err(403, "admin");
+            }
+            torbox_grab(core, req)
+        }
+        ["api", "torbox", "add"] => {
+            only!("POST");
+            if !who.as_ref().is_some_and(Who::is_admin) {
+                return err(403, "admin");
+            }
+            torbox_add(core, req)
+        }
+        ["api", "torbox", "download"] => {
+            only!("POST");
+            if !who.as_ref().is_some_and(Who::is_admin) {
+                return err(403, "admin");
+            }
+            torbox_download(core, req)
+        }
+        ["api", "torbox", "delete"] => {
+            only!("POST");
+            if !who.as_ref().is_some_and(Who::is_admin) {
+                return err(403, "admin");
+            }
+            torbox_delete(core, req)
+        }
         ["api", "library"] => {
             only!("GET");
             if !who.as_ref().is_some_and(Who::is_admin) {
@@ -606,16 +670,20 @@ pub fn handle(core: &Handle, local: SocketAddr, req: &Request) -> Response {
         ["api", "v1", "home"] => {
             only!("GET");
             let w = watch_for(app, req);
-            home(&app.catalog(), &w, &app.thumbs)
+            home(&app.catalog(), &w, &app.thumbs, app.torbox.as_ref())
         }
         ["api", "v1", "movies"] => {
             only!("GET");
             let c = app.catalog();
             let w = watch_for(app, req);
-            json(
-                200,
-                &map(vec![("items", list(&c, &w, &app.thumbs, &c.movies))]),
-            )
+            let mut items = list_vec(&c, &w, &app.thumbs, &c.movies);
+            if let Some(tb) = app.torbox.as_ref() {
+                for t in tb.library_items() {
+                    let enriched = tb.enrich_for(&t);
+                    items.push(t.to_api_json(&w, false, &enriched, true));
+                }
+            }
+            json(200, &map(vec![("items", Value::Arr(items))]))
         }
         ["api", "v1", "shows"] => {
             only!("GET");
@@ -630,8 +698,23 @@ pub fn handle(core: &Handle, local: SocketAddr, req: &Request) -> Response {
             only!("GET");
             let c = app.catalog();
             let w = watch_for(app, req);
-            let hits = search(&c, req.query("q").unwrap_or(""));
-            json(200, &map(vec![("items", list(&c, &w, &app.thumbs, &hits))]))
+            let q = req.query("q").unwrap_or("");
+            let hits = search(&c, q);
+            let mut items = list_vec(&c, &w, &app.thumbs, &hits);
+            let nq = norm_title(q);
+            if !nq.is_empty() {
+                if let Some(tb) = app.torbox.as_ref() {
+                    for t in tb.library_items() {
+                        let enriched = tb.enrich_for(&t);
+                        let hay =
+                            format!("{} {}", t.title, enriched.title.as_deref().unwrap_or(""));
+                        if norm_title(&hay).contains(&nq) {
+                            items.push(t.to_api_json(&w, false, &enriched, true));
+                        }
+                    }
+                }
+            }
+            json(200, &map(vec![("items", Value::Arr(items))]))
         }
         ["api", "v1", "item", id] => {
             only!("GET");
@@ -809,6 +892,7 @@ fn item_json(c: &Catalog, w: &Watch, thumbs: &Thumbs, i: usize, shape: Shape) ->
     let mut v = Value::obj();
     v.push("id", it.id.as_str());
     v.push("type", it.kind.name());
+    v.push("source", "local");
     v.push("title", it.title.as_str());
     if it.year != 0 {
         v.push("year", it.year);
@@ -907,20 +991,27 @@ fn item_json(c: &Catalog, w: &Watch, thumbs: &Thumbs, i: usize, shape: Shape) ->
 }
 
 /// Poster rows and grids: no chapters, no cast.
-fn list(c: &Catalog, w: &Watch, thumbs: &Thumbs, xs: &[usize]) -> Value {
+fn list_vec(c: &Catalog, w: &Watch, thumbs: &Thumbs, xs: &[usize]) -> Vec<Value> {
     let shape = Shape {
         slim: true,
         no_chapters: true,
         ..Shape::default()
     };
-    Value::Arr(
-        xs.iter()
-            .map(|&i| item_json(c, w, thumbs, i, shape))
-            .collect(),
-    )
+    xs.iter()
+        .map(|&i| item_json(c, w, thumbs, i, shape))
+        .collect()
 }
 
-fn home(c: &Catalog, w: &Watch, thumbs: &Thumbs) -> Response {
+fn list(c: &Catalog, w: &Watch, thumbs: &Thumbs, xs: &[usize]) -> Value {
+    Value::Arr(list_vec(c, w, thumbs, xs))
+}
+
+fn home(
+    c: &Catalog,
+    w: &Watch,
+    thumbs: &Thumbs,
+    torbox: Option<&std::sync::Arc<crate::torbox::TorBox>>,
+) -> Response {
     let cont: Vec<Value> = w
         .continue_row(c)
         .into_iter()
@@ -940,16 +1031,27 @@ fn home(c: &Catalog, w: &Watch, thumbs: &Thumbs) -> Response {
         slim: true,
         ..Shape::default()
     };
-    let recent: Vec<Value> = recent
+    let mut recent: Vec<Value> = recent
         .iter()
         .map(|&i| item_json(c, w, thumbs, i, slim))
         .collect();
+    let mut movies = list_vec(c, w, thumbs, &c.movies);
+    if let Some(tb) = torbox {
+        for t in tb.library_items() {
+            let enriched = tb.enrich_for(&t);
+            let j = t.to_api_json(w, false, &enriched, true);
+            if recent.len() < 24 {
+                recent.push(j.clone());
+            }
+            movies.push(j);
+        }
+    }
     json(
         200,
         &map(vec![
             ("continue", cont.into()),
             ("recent", recent.into()),
-            ("movies", list(c, w, thumbs, &c.movies)),
+            ("movies", Value::Arr(movies)),
             ("shows", list(c, w, thumbs, &c.shows)),
             // Nothing downloads here; Go writes its empty list as null.
             ("downloading", Value::Null),
@@ -988,6 +1090,16 @@ fn item(core: &Handle, req: &Request, id: &str) -> Response {
     let c = app.catalog();
     let w = watch_for(app, req);
     let Some(i) = c.index(id) else {
+        if let Some(tb_client) = app.torbox.as_ref() {
+            if let Some(tb) = tb_client.library_item(id) {
+                tb_client.prewarm(tb.torrent_id, tb.file_id);
+                let enriched = tb_client.enrich_for(&tb);
+                return json(
+                    200,
+                    &map(vec![("item", tb.to_api_json(&w, false, &enriched, false))]),
+                );
+            }
+        }
         return err(404, "not in the library (rescanned?)");
     };
     let it = c.item(i);
@@ -1348,6 +1460,297 @@ fn jobs_add(core: &Handle, req: &Request) -> Response {
     }
 }
 
+fn torbox_list(core: &Handle) -> Response {
+    let Some(tb) = core.app().torbox.as_ref() else {
+        return json(
+            200,
+            &map(vec![
+                ("configured", false.into()),
+                ("deepseek", false.into()),
+                ("torrents", Value::Arr(Vec::new())),
+            ]),
+        );
+    };
+    match tb.my_list() {
+        Ok(list) => json(
+            200,
+            &map(vec![
+                ("configured", true.into()),
+                ("deepseek", tb.has_deepseek().into()),
+                (
+                    "torrents",
+                    Value::Arr(list.iter().map(|t| t.to_json()).collect()),
+                ),
+            ]),
+        ),
+        Err(e) => err(502, &e),
+    }
+}
+
+fn torbox_add(core: &Handle, req: &Request) -> Response {
+    let Some(tb) = core.app().torbox.as_ref() else {
+        return err(503, "TorBox is not configured (set TORBOX_KEY)");
+    };
+    let b = match read_json_body(req) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    match tb.create_torrent(b.s("magnet")) {
+        Ok(created) => json(
+            200,
+            &map(vec![("ok", true.into()), ("torrent", created.to_json())]),
+        ),
+        Err(e) => err(400, &e),
+    }
+}
+
+fn torbox_download(core: &Handle, req: &Request) -> Response {
+    let Some(tb) = core.app().torbox.as_ref() else {
+        return err(503, "TorBox is not configured (set TORBOX_KEY)");
+    };
+    let b = match read_json_body(req) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let tid = b.n("torrent_id") as u64;
+    let fid = b.n("file_id") as u64;
+    if tid == 0 {
+        return err(400, "torrent_id is required");
+    }
+    let url = match tb.request_dl(tid, fid) {
+        Ok(u) => u,
+        Err(e) => return err(502, &e),
+    };
+    let new_job = crate::ingest::NewJob {
+        url,
+        kind: b.s("kind").to_string(),
+        title: b.s("title").to_string(),
+        year: b.n("year") as i32,
+        season: b.n("season") as i32,
+        episode: b.n("episode") as i32,
+    };
+    match core.app().ingest.add_job(new_job) {
+        Ok(job) => json(200, &map(vec![("ok", true.into()), ("job", job.to_json())])),
+        Err((s, m)) => err(s, &m),
+    }
+}
+
+fn torbox_delete(core: &Handle, req: &Request) -> Response {
+    let Some(tb) = core.app().torbox.as_ref() else {
+        return err(503, "TorBox is not configured (set TORBOX_KEY)");
+    };
+    let b = match read_json_body(req) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let tid = b.n("torrent_id") as u64;
+    if tid == 0 {
+        return err(400, "torrent_id is required");
+    }
+    match tb.delete_torrent(tid) {
+        Ok(()) => json(200, &map(vec![("ok", true.into())])),
+        Err(e) => err(502, &e),
+    }
+}
+
+fn torbox_discover(core: &Handle, req: &Request) -> Response {
+    let app = core.app();
+    let Some(tb) = app.torbox.as_ref() else {
+        return err(503, "TorBox is not configured (set TORBOX_KEY)");
+    };
+    let kind_str = req.query("kind").unwrap_or("movie");
+    let is_show = kind_str == "show";
+    let season = req
+        .query("season")
+        .and_then(|s| s.parse::<i32>().ok())
+        .unwrap_or(1);
+    let episode = req
+        .query("episode")
+        .and_then(|s| s.parse::<i32>().ok())
+        .unwrap_or(1);
+    let imdb_id = if let Some(im) = req.query("imdb").filter(|s| !s.trim().is_empty()) {
+        im.trim().to_string()
+    } else if let Some(tid) = req.query("tmdb").and_then(|s| s.parse::<i64>().ok()) {
+        let Some(tmdb) = app.tmdb.as_ref() else {
+            return err(503, "TMDB is not configured");
+        };
+        let k = if is_show { Kind::Show } else { Kind::Movie };
+        match tmdb.imdb_id(k, tid) {
+            Some(id) => id,
+            None => return err(404, "No IMDb ID found for this title on TMDB"),
+        }
+    } else {
+        return err(400, "Pass tmdb or imdb query parameter");
+    };
+    match tb.discover(is_show, &imdb_id, season, episode) {
+        Ok(list) => json(
+            200,
+            &map(vec![
+                ("imdb", imdb_id.into()),
+                (
+                    "releases",
+                    Value::Arr(list.iter().map(|r| r.to_json()).collect()),
+                ),
+            ]),
+        ),
+        Err(e) => err(502, &e),
+    }
+}
+
+fn torbox_grab(core: &Handle, req: &Request) -> Response {
+    let app = core.app();
+    let Some(tb) = app.torbox.as_ref() else {
+        return err(503, "TorBox is not configured (set TORBOX_KEY)");
+    };
+    let b = match read_json_body(req) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let hash = b.s("hash");
+    let filename = b.s("filename");
+    let mode = b.s("mode");
+    let grabbed = match tb.grab_hash(hash, filename) {
+        Ok(g) => g,
+        Err(e) => return err(502, &e),
+    };
+    if !grabbed.ready {
+        return json(
+            200,
+            &map(vec![
+                ("ok", true.into()),
+                ("ready", false.into()),
+                ("torrent_id", (grabbed.torrent_id as i64).into()),
+            ]),
+        );
+    }
+    let core_path = format!("torbox/{}/{}", grabbed.torrent_id, grabbed.file_id);
+    let item_id = format!("tb_{}_{}", grabbed.torrent_id, grabbed.file_id);
+    let tmdb_id = b.n("tmdb") as i64;
+    tb.ensure_enriched(
+        &item_id,
+        grabbed.torrent_id,
+        grabbed.file_id,
+        if b.s("title").is_empty() {
+            &grabbed.file_name
+        } else {
+            b.s("title")
+        },
+        &grabbed.file_name,
+        b.n("year") as i32,
+        (tmdb_id > 0).then_some(tmdb_id),
+    );
+    if mode == "stream" {
+        return json(
+            200,
+            &map(vec![
+                ("ok", true.into()),
+                ("ready", true.into()),
+                ("torrent_id", (grabbed.torrent_id as i64).into()),
+                ("file_id", (grabbed.file_id as i64).into()),
+                ("file_name", grabbed.file_name.into()),
+                ("core_path", core_path.into()),
+            ]),
+        );
+    }
+    let Some(url) = grabbed.download_url else {
+        return err(502, "TorBox did not return a download link");
+    };
+    let new_job = crate::ingest::NewJob {
+        url,
+        kind: b.s("kind").to_string(),
+        title: if b.s("title").is_empty() {
+            grabbed.file_name.clone()
+        } else {
+            b.s("title").to_string()
+        },
+        year: b.n("year") as i32,
+        season: b.n("season") as i32,
+        episode: b.n("episode") as i32,
+    };
+    match app.ingest.add_job(new_job) {
+        Ok(job) => json(
+            200,
+            &map(vec![
+                ("ok", true.into()),
+                ("ready", true.into()),
+                ("torrent_id", (grabbed.torrent_id as i64).into()),
+                ("file_id", (grabbed.file_id as i64).into()),
+                ("core_path", core_path.into()),
+                ("job", job.to_json()),
+            ]),
+        ),
+        Err((s, m)) => err(s, &m),
+    }
+}
+
+fn torbox_curate(core: &Handle, req: &Request) -> Response {
+    let Some(tb) = core.app().torbox.as_ref() else {
+        return err(503, "TorBox is not configured");
+    };
+    let b = match read_json_body(req) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let title = b.s("title");
+    let year = b.n("year") as i32;
+    let note = b.s("note");
+    let releases = parse_releases_from_json(&b);
+    match tb.curate_releases(title, year, note, &releases) {
+        Ok(res) => json(200, &res.to_json()),
+        Err(e) => err(502, &e),
+    }
+}
+
+fn parse_releases_from_json(b: &Value) -> Vec<crate::torbox::Release> {
+    b.get("releases")
+        .map(Value::arr)
+        .unwrap_or(&[])
+        .iter()
+        .filter_map(|r| {
+            let hash = r.s("hash").trim().to_ascii_lowercase();
+            if hash.is_empty() {
+                return None;
+            }
+            Some(crate::torbox::Release {
+                hash,
+                title: r.s("title").to_string(),
+                filename: r.s("filename").to_string(),
+                resolution: r.s("resolution").to_string(),
+                hdr: r.s("hdr").to_string(),
+                size_text: r.s("size_text").to_string(),
+                size_bytes: r.n("size_bytes").max(0.0) as u64,
+                seeders: r.n("seeders").max(0.0) as u32,
+                source: r.s("source").to_string(),
+                cached: r.get("cached").and_then(Value::bool).unwrap_or(false),
+            })
+        })
+        .collect()
+}
+
+fn torbox_pick(core: &Handle, req: &Request) -> Response {
+    let Some(tb) = core.app().torbox.as_ref() else {
+        return err(503, "TorBox is not configured");
+    };
+    let b = match read_json_body(req) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let title = b.s("title");
+    let year = b.n("year") as i32;
+    let pref = b.s("preference");
+    let releases = parse_releases_from_json(&b);
+    match tb.smart_pick(title, year, pref, &releases) {
+        Ok(picks) => json(
+            200,
+            &map(vec![(
+                "picks",
+                Value::Arr(picks.iter().map(|p| p.to_json()).collect()),
+            )]),
+        ),
+        Err(e) => err(502, &e),
+    }
+}
+
 /// The library for the admin page: each film and show as the apps see it, plus whether
 /// TMDB matched it (`match`: `ok`, `none` when nothing fitted, `pending` before the first
 /// lookup, `off` without a TMDB key), whether that was set by hand, a film's file name
@@ -1402,11 +1805,15 @@ fn admin_library(core: &Handle, req: &Request) -> Value {
         }
         v
     };
+    let mut movies: Vec<Value> = c.movies.iter().map(|&i| one(i)).collect();
+    if let Some(tb) = app.torbox.as_ref() {
+        for t in tb.library_items() {
+            let enriched = tb.enrich_for(&t);
+            movies.push(t.to_api_json(&w, true, &enriched, true));
+        }
+    }
     map(vec![
-        (
-            "movies",
-            Value::Arr(c.movies.iter().map(|&i| one(i)).collect()),
-        ),
+        ("movies", Value::Arr(movies)),
         (
             "shows",
             Value::Arr(c.shows.iter().map(|&i| one(i)).collect()),

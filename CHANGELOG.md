@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- Engine (early): TorBox cloud files show up in the Library next to local ones, with posters, real media details and Local/TorBox filters, and play over core:// straight from TorBox. A Discover tab and "Check better editions" compare releases with DeepSeek.
 - Core Player over HTTP: a seek always moves the download to the new spot, so playback after a Matroska seek no longer crawls at a few Mbps.
 - Mac: subtitles are sized and placed correctly, sound stays in step on AirPods and HDMI (output latency is counted), anamorphic video shows at its true width, frame rates read 23.976 rather than 24.0, and leaving a page no longer cancels the next page's warm-up.
 - TV and phone: no background Home refresh while a film plays, system media controls stop updating every 3 s, the sound list leads with the track that will play, look-alike subtitle tracks are told apart, signed-out or missing videos say so instead of retrying as Wi-Fi trouble, failed watch-progress reports are kept and sent later, phone downloads are removed off the main thread, and the phone uses HDR mode only for HDR titles.

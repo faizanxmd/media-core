@@ -28,6 +28,8 @@ const USAGE: &str = "usage: core-engine --root <library> [--state <dir>] [--devi
   --name             the name the apps list
   --token            a key of its own (or CORE_ENGINE_TOKEN)
   --tmdb-key         TMDB API key or v4 token (or TMDB_KEY, or <state>/tmdb.key)
+  --torbox-key       TorBox API key (or TORBOX_KEY, or <state>/torbox.key)
+  --deepseek-key     DeepSeek API key (or DEEPSEEK_KEY, or <state>/deepseek.key)
   --aria2-url        aria2c JSON-RPC endpoint (or ARIA2_URL, e.g. http://127.0.0.1:6800/jsonrpc)
   --aria2-secret     aria2c RPC secret (or ARIA2_SECRET)
   --setup-code       generate and print a one-time setup code if unclaimed
@@ -51,6 +53,8 @@ fn main() {
     let mut name = None;
     let mut token = std::env::var("CORE_ENGINE_TOKEN").ok();
     let mut tmdb_key = std::env::var("TMDB_KEY").ok();
+    let mut torbox_key = std::env::var("TORBOX_KEY").ok();
+    let mut deepseek_key = std::env::var("DEEPSEEK_KEY").ok();
     let mut aria2_url = std::env::var("ARIA2_URL").ok();
     let mut aria2_secret = std::env::var("ARIA2_SECRET").ok();
     let mut setup_code = false;
@@ -71,6 +75,8 @@ fn main() {
             "--name" => name = Some(value()),
             "--token" => token = Some(value()),
             "--tmdb-key" => tmdb_key = Some(value()),
+            "--torbox-key" => torbox_key = Some(value()),
+            "--deepseek-key" => deepseek_key = Some(value()),
             "--aria2-url" => aria2_url = Some(value()),
             "--aria2-secret" => aria2_secret = Some(value()),
             "--setup-code" => setup_code = true,
@@ -96,6 +102,8 @@ fn main() {
     let mut cfg = Config::new(root);
     cfg.token = token;
     cfg.tmdb_key = tmdb_key;
+    cfg.torbox_key = torbox_key;
+    cfg.deepseek_key = deepseek_key;
     cfg.aria2_url = aria2_url;
     cfg.aria2_secret = aria2_secret;
     cfg.state = cfg_state;

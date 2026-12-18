@@ -13,6 +13,7 @@ use crate::profiles::Profiles;
 use crate::system::{Cpu, Updates};
 use crate::thumbs::Thumbs;
 use crate::tmdb::Tmdb;
+use crate::torbox::TorBox;
 use crate::watch::Watch;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -108,7 +109,8 @@ pub struct App {
     pub name: String,
     pub auth: Auth,
     pub pairing: Pairing,
-    pub tmdb: Option<Tmdb>,
+    pub tmdb: Option<Arc<Tmdb>>,
+    pub torbox: Option<Arc<TorBox>>,
     pub ingest: Ingest,
     pub watch: Arc<Watch>,
     pub profiles: Profiles,
@@ -137,8 +139,9 @@ impl App {
         state: Option<PathBuf>,
         auth: Auth,
         name: String,
-        tmdb: Option<Tmdb>,
+        tmdb: Option<Arc<Tmdb>>,
         aria: Option<Aria2>,
+        torbox: Option<Arc<TorBox>>,
     ) -> App {
         let sig = signature(root, state.as_deref());
         let catalog = Catalog::scan(root, state.as_deref());
@@ -159,6 +162,7 @@ impl App {
             auth,
             pairing: Pairing::new(setup_path),
             tmdb,
+            torbox,
             ingest,
             watch,
             profiles,
@@ -333,6 +337,7 @@ mod tests {
             "Test".into(),
             None,
             None,
+            None,
         );
         assert_eq!(app.catalog().movies.len(), 1);
 
@@ -383,6 +388,7 @@ mod tests {
             None,
             Auth::new(None, None, true),
             "Test".into(),
+            None,
             None,
             None,
         );

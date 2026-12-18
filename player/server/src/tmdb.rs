@@ -366,6 +366,66 @@ impl Tmdb {
         Some(out)
     }
 
+    /// Looks up the IMDb id (`tt...`) for a TMDB movie or TV show.
+    pub fn imdb_id(&self, kind: Kind, tmdb_id: i64) -> Option<String> {
+        if !self.configured() || tmdb_id <= 0 {
+            return None;
+        }
+        let seg = match kind {
+            Kind::Movie => "movie",
+            Kind::Show | Kind::Season | Kind::Episode => "tv",
+        };
+        let path = format!("/{seg}/{tmdb_id}/external_ids");
+        let v = self.get_json(&path, &[])?;
+        let id = v.s("imdb_id").trim();
+        if id.starts_with("tt") && id[2..].bytes().all(|b| b.is_ascii_digit()) {
+            Some(id.to_string())
+        } else {
+            None
+        }
+    }
+
+    /// Fetches TMDB movie metadata (poster, backdrop, overview, rating, cast, etc.) for a
+    /// remote/TorBox movie by explicit `tmdb_id` or `(title, year)`, reusing the local `movies.json`
+    /// cache when available.
+    pub fn movie_meta_for(&self, title: &str, year: i32, tmdb_id: Option<i64>) -> Option<Value> {
+        if !self.configured() {
+            return None;
+        }
+        let id = match tmdb_id.filter(|&i| i > 0) {
+            Some(id) => id,
+            None => match self.search_movie(title, year) {
+                SearchOutcome::Matched(id) => id,
+                SearchOutcome::NotFound if title.contains(" Vol ") => {
+                    match self.search_movie(&title.replace(" Vol ", " Vol. "), year) {
+                        SearchOutcome::Matched(id) => id,
+                        _ => return None,
+                    }
+                }
+                _ => return None,
+            },
+        };
+        let key = id.to_string();
+        let path = self.dir.join("movies.json");
+        {
+            let _g = self.mu.lock().unwrap_or_else(|p| p.into_inner());
+            let saved = read_map(&path);
+            if let Some(m) = saved.get(&key) {
+                if m.n("v") as i64 >= TMETA_VERSION {
+                    return Some(crate::catalog::tmeta(m));
+                }
+            }
+        }
+        let m = self.fetch_movie(id)?;
+        {
+            let _g = self.mu.lock().unwrap_or_else(|p| p.into_inner());
+            let mut saved = read_map(&path);
+            saved.insert(key, m.clone());
+            save_map(&path, &saved);
+        }
+        Some(crate::catalog::tmeta(&m))
+    }
+
     /// Sets a film's or show's TMDB title by hand: its details (and the seasons given) are
     /// fetched now (without holding `mu` across the network), and the choice is kept through
     /// later syncs.

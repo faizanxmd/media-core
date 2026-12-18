@@ -55,6 +55,7 @@ pub mod profiles;
 pub mod system;
 pub mod thumbs;
 pub mod tmdb;
+pub mod torbox;
 pub mod watch;
 
 pub use app::App;
@@ -111,6 +112,10 @@ pub struct Config {
     /// Optional TMDB base URL overrides (for offline tests).
     pub tmdb_api_base: Option<String>,
     pub tmdb_img_base: Option<String>,
+    /// Optional TorBox API key. Falls back to `<state>/torbox.key`.
+    pub torbox_key: Option<String>,
+    /// Optional DeepSeek API key for Smart Release Picks. Falls back to `<state>/deepseek.key`.
+    pub deepseek_key: Option<String>,
     /// Optional `aria2c` JSON-RPC endpoint and secret (e.g. `http://127.0.0.1:6800/jsonrpc`).
     pub aria2_url: Option<String>,
     pub aria2_secret: Option<String>,
@@ -136,6 +141,8 @@ impl Config {
             tmdb_key: None,
             tmdb_api_base: None,
             tmdb_img_base: None,
+            torbox_key: None,
+            deepseek_key: None,
             aria2_url: None,
             aria2_secret: None,
             releases_url: None,
@@ -259,7 +266,7 @@ impl Server {
             if let (Some(api), Some(img)) = (cfg.tmdb_api_base, cfg.tmdb_img_base) {
                 t = t.with_bases(api, img);
             }
-            Some(t)
+            Some(Arc::new(t))
         });
         let aria = cfg
             .aria2_url
@@ -270,7 +277,14 @@ impl Server {
                     .as_ref()
                     .and_then(|s| aria2::Aria2::from_conf(&s.join("aria2.conf")))
             });
-        let mut app = App::new(&cfg.root, cfg.state, auth, cfg.name, tmdb, aria);
+        let torbox = torbox::TorBox::load(cfg.torbox_key, cfg.state.as_deref());
+        if let Some(ref tb) = torbox {
+            if let Some(ref t) = tmdb {
+                tb.attach_tmdb(Arc::clone(t));
+            }
+            tb.attach_deepseek(cfg.deepseek_key, cfg.state.as_deref());
+        }
+        let mut app = App::new(&cfg.root, cfg.state, auth, cfg.name, tmdb, aria, torbox);
         if let Some(u) = cfg.releases_url.filter(|u| !u.trim().is_empty()) {
             app.updates = Arc::new(system::Updates::new(u));
         }
@@ -766,22 +780,43 @@ fn serve(shared: &Arc<Shared>, conn_id: u64, sock: &TcpStream) -> Result<()> {
             entry.device = Some(d.id);
         }
     }
-    let film = match shared.film(&path) {
-        Ok(f) => f,
-        Err(e) => return refuse(&mut w, e),
+    let (mut media, remote_src) = if let Some((tid, fid)) = torbox::parse_stream_path(&path) {
+        let Some(tb) = shared.app.torbox.as_ref() else {
+            return refuse(&mut w, Error::Refused("TorBox is not configured".into()));
+        };
+        let src = match tb.open_stream_source(tid, fid) {
+            Ok(s) => s,
+            Err(e) => return refuse(&mut w, e),
+        };
+        match Media::open_source(src.clone()) {
+            Ok(m) => {
+                shared.stats().opens_cold += 1;
+                (m, Some(src))
+            }
+            Err(e) => {
+                coreplayer::io::ByteSource::cancel(src.as_ref());
+                return refuse(&mut w, e);
+            }
+        }
+    } else {
+        let film = match shared.film(&path) {
+            Ok(f) => f,
+            Err(e) => return refuse(&mut w, e),
+        };
+        if let Some(entry) = shared.conns().get_mut(&conn_id) {
+            entry.film = Some(film.clone());
+        }
+        let (media, warmth) = match shared.cache.take(&film) {
+            Ok(m) => m,
+            Err(e) => return refuse(&mut w, e),
+        };
+        match warmth {
+            Warmth::Hot => shared.stats().opens_hot += 1,
+            Warmth::Forked => shared.stats().opens_forked += 1,
+            Warmth::Cold => shared.stats().opens_cold += 1,
+        }
+        (media, None)
     };
-    if let Some(entry) = shared.conns().get_mut(&conn_id) {
-        entry.film = Some(film.clone());
-    }
-    let (mut media, warmth) = match shared.cache.take(&film) {
-        Ok(m) => m,
-        Err(e) => return refuse(&mut w, e),
-    };
-    match warmth {
-        Warmth::Hot => shared.stats().opens_hot += 1,
-        Warmth::Forked => shared.stats().opens_forked += 1,
-        Warmth::Cold => shared.stats().opens_cold += 1,
-    }
     let manifest = media.manifest.clone();
     let n = proto::write_server(
         &mut w,
@@ -801,61 +836,90 @@ fn serve(shared: &Arc<Shared>, conn_id: u64, sock: &TcpStream) -> Result<()> {
     });
     let reader = {
         let inbox = inbox.clone();
+        let remote_for_req = remote_src.clone();
         std::thread::Builder::new()
             .name("core-engine-requests".into())
-            .spawn(move || requests(r, &inbox))
+            .spawn(move || requests(r, &inbox, remote_for_req))
             .map_err(Error::Io)?
     };
     let res = send(shared, &mut w, &mut media, &inbox);
     // Any sound decoders went with `send`: their children are reaped by now.
     // The request reader ends with the socket.
+    if let Some(ref src) = remote_src {
+        coreplayer::io::ByteSource::cancel(src.as_ref());
+    }
     let _ = sock.shutdown(Shutdown::Both);
     let _ = reader.join();
     // `send` fails only on the socket (the player left mid-write); the film itself is fine.
     // A film that can't go back to its start is dropped by `give_back`.
-    shared.cache.give_back(media);
+    if remote_src.is_none() {
+        shared.cache.give_back(media);
+    }
     res
 }
 
 /// Reads the player's requests until it closes or the connection breaks.
-fn requests(mut r: BufReader<TcpStream>, inbox: &Inbox) {
+fn requests(
+    mut r: BufReader<TcpStream>,
+    inbox: &Inbox,
+    remote: Option<Arc<torbox::HttpsByteSource>>,
+) {
     loop {
         let msg = proto::read_client(&mut r);
-        let mut q = inbox.lock();
-        match msg {
-            Ok(ClientMsg::Seek { gen, to }) => {
-                q.seek = Some((gen, to, Ask::Seek));
-                q.reread = None;
-            }
-            Ok(ClientMsg::Scrub { gen, to }) => {
-                q.seek = Some((gen, to, Ask::Scrub));
-                q.reread = None;
-            }
-            Ok(ClientMsg::SeekExact { gen, to }) => {
-                q.seek = Some((gen, to, Ask::Exact));
-                q.reread = None;
-            }
-            Ok(ClientMsg::Reread {
-                gen,
-                to,
-                only,
-                after,
-            }) => {
-                q.seek = Some((gen, to, Ask::Seek));
-                q.reread = Some(Reread { only, after });
-            }
-            Ok(ClientMsg::Select { tracks }) => q.select = Some(tracks),
-            Ok(ClientMsg::Transform { track, kind }) => q.transforms.push((track, kind)),
-            Ok(ClientMsg::Ack { received }) => {
-                let newer = q.ack.is_none_or(|(r, _)| received > r);
-                if newer {
-                    q.ack = Some((received, Instant::now()));
+        let mut interrupt_remote = false;
+        let mut cancel_remote = false;
+        {
+            let mut q = inbox.lock();
+            match msg {
+                Ok(ClientMsg::Seek { gen, to }) => {
+                    q.seek = Some((gen, to, Ask::Seek));
+                    q.reread = None;
+                    interrupt_remote = true;
+                }
+                Ok(ClientMsg::Scrub { gen, to }) => {
+                    q.seek = Some((gen, to, Ask::Scrub));
+                    q.reread = None;
+                    interrupt_remote = true;
+                }
+                Ok(ClientMsg::SeekExact { gen, to }) => {
+                    q.seek = Some((gen, to, Ask::Exact));
+                    q.reread = None;
+                    interrupt_remote = true;
+                }
+                Ok(ClientMsg::Reread {
+                    gen,
+                    to,
+                    only,
+                    after,
+                }) => {
+                    q.seek = Some((gen, to, Ask::Seek));
+                    q.reread = Some(Reread { only, after });
+                    interrupt_remote = true;
+                }
+                Ok(ClientMsg::Select { tracks }) => q.select = Some(tracks),
+                Ok(ClientMsg::Transform { track, kind }) => q.transforms.push((track, kind)),
+                Ok(ClientMsg::Ack { received }) => {
+                    let newer = q.ack.is_none_or(|(r, _)| received > r);
+                    if newer {
+                        q.ack = Some((received, Instant::now()));
+                    }
+                }
+                Ok(ClientMsg::Open { .. }) | Ok(ClientMsg::Close) | Err(_) => {
+                    q.closed = true;
+                    cancel_remote = true;
                 }
             }
-            Ok(ClientMsg::Open { .. }) | Ok(ClientMsg::Close) | Err(_) => {
-                q.closed = true;
-                inbox.cv.notify_all();
-                return;
+        }
+        if cancel_remote {
+            if let Some(ref src) = remote {
+                coreplayer::io::ByteSource::cancel(src.as_ref());
+            }
+            inbox.cv.notify_all();
+            return;
+        }
+        if interrupt_remote {
+            if let Some(ref src) = remote {
+                coreplayer::io::ByteSource::interrupt(src.as_ref());
             }
         }
         inbox.cv.notify_all();
@@ -1040,6 +1104,15 @@ fn send(
                         local.bytes_out += n;
                         streaming = true;
                     }
+                    Err(Error::Cancelled) => {
+                        let q = inbox.lock();
+                        if q.seek.is_some() || q.closed {
+                            continue;
+                        }
+                        drop(q);
+                        error(w, gen, &Error::Cancelled, &mut local, &mut flow)?;
+                        streaming = false;
+                    }
                     Err(e) => {
                         error(w, gen, &e, &mut local, &mut flow)?;
                         streaming = false;
@@ -1092,6 +1165,15 @@ fn send(
                     let n = proto::write_server(w, &ServerMsg::Eof { gen })? as u64;
                     flow.sent_bytes(n, Instant::now());
                     local.bytes_out += n;
+                    streaming = false;
+                }
+                Err(Error::Cancelled) => {
+                    let q = inbox.lock();
+                    if q.seek.is_some() || q.closed {
+                        continue;
+                    }
+                    drop(q);
+                    error(w, gen, &Error::Cancelled, &mut local, &mut flow)?;
                     streaming = false;
                 }
                 Err(e) => {

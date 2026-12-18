@@ -89,6 +89,27 @@ fn open_file(p: &Path) -> Result<Box<dyn Demuxer>> {
 }
 
 impl Media {
+    /// Opens an already-constructed `Source` (e.g. a ranged HTTPS stream from TorBox) with
+    /// no local sidecars and builds its manifest.
+    pub fn open_source(src: Source) -> Result<Media> {
+        let main = container::open_with_chunk(src, 256 * 1024)?;
+        let info = main.info().clone();
+        let keyframes = main.keyframes().to_vec();
+        let main_ids: Vec<TrackId> = info.tracks.iter().map(|t| t.id).collect();
+        Ok(Media {
+            manifest: Arc::new(Manifest { info, keyframes }),
+            main,
+            main_sel: main_ids.clone(),
+            main_ids,
+            main_on: true,
+            main_next: None,
+            main_done: false,
+            sides: Vec::new(),
+            last_pos: 0,
+            fresh: true,
+        })
+    }
+
     /// Opens `film` and the sidecars given (from `sidecars`), and builds the manifest.
     pub fn open(film: &Path, side_paths: &[PathBuf]) -> Result<Media> {
         let main = open_file(film)?;

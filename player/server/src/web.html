@@ -343,6 +343,7 @@ td.y,td.f{color:var(--ink2)}
       <nav class="nav" aria-label="Sections">
         <a href="#library" data-tab="library">Library</a>
         <div class="filters" id="filters" role="group" aria-label="Show"></div>
+        <a href="#discover" data-tab="discover">Discover</a>
         <a href="#downloads" data-tab="downloads">Downloads</a>
         <a href="#devices" data-tab="devices">Devices</a>
         <a href="#system" data-tab="system">System</a>
@@ -363,6 +364,11 @@ td.y,td.f{color:var(--ink2)}
           <div id="libBody"></div>
         </div>
         <div id="record" class="hide"></div>
+      </section>
+
+      <section id="tab-discover" class="pane" hidden>
+        <div class="head"><h1>Discover</h1><span class="spacer"></span><span class="quiet">TorBox · clean video releases</span></div>
+        <div id="torbox"></div>
       </section>
 
       <section id="tab-downloads" class="pane" hidden>
@@ -438,7 +444,7 @@ td.y,td.f{color:var(--ink2)}
 <script>
 'use strict';
 const $ = id => document.getElementById(id);
-const TABS = ['library', 'downloads', 'devices', 'system'];
+const TABS = ['library', 'discover', 'downloads', 'devices', 'system'];
 const SORTS = {
   title: (a, b) => nameOf(a).localeCompare(nameOf(b)),
   year: (a, b) => (Number(yearOf(a)) || 0) - (Number(yearOf(b)) || 0),
@@ -630,7 +636,8 @@ window.addEventListener('hashchange', route);
 async function load(t) {
   try {
     if (t === 'library') { if (!lib.length) await loadLibrary(); else paintLibrary(); }
-    if (t === 'downloads') await loadJobs();
+    if (t === 'discover') { await loadTorbox(); }
+    if (t === 'downloads') { await loadJobs(); }
     if (t === 'devices') await loadDevices();
     if (t === 'system') await loadSystem();
   } catch (err) { fail(err); }
@@ -882,6 +889,301 @@ function paintJobs() {
 window.jobAct = async (id, a) => { try { await api(`/api/jobs/${encodeURIComponent(id)}/${a}`, 'POST'); await loadJobs(); } catch (err) { fail(err); } };
 window.clearJobs = async () => { try { await api('/api/clear', 'POST'); await loadJobs(); } catch (err) { fail(err); } };
 
+let torboxData = null;
+let tbKind = 'movie', tbQuery = '', tbSeason = 1, tbEpisode = 1;
+let tbMatches = [], tbSelected = null, tbReleases = [], tbFilter = 'cached', tbLimit = 12, tbBusy = '';
+let tbCurated = null, tbPickBusy = false, tbPickErr = '', tbShowAll = false, tbNoteOpen = false, tbNote = '';
+const tbOpen = new Set();
+async function loadTorbox() {
+  torboxData = await api('/api/torbox');
+  if (tab === 'discover') paintTorbox();
+}
+function filterReleases(list) {
+  return list.filter(r => {
+    if (tbFilter === 'cached') return !!r.cached;
+    if (tbFilter === '4k') return r.resolution === '4K';
+    if (tbFilter === '1080p') return r.resolution === '1080p';
+    if (tbFilter === '720p') return r.resolution === '720p';
+    if (tbFilter === 'hdr') return !!(r.hdr && r.hdr.length);
+    return true;
+  });
+}
+function summarizeTracks(m) {
+  if (!m) return '—';
+  const tr = m.tracks || [];
+  if (!tr.length) return m.audio || '—';
+  const eng = tr.find(t => /english/i.test(t));
+  const first = tr[0];
+  if (eng && eng !== first) return `${eng} (track ${tr.indexOf(eng) + 1} of ${tr.length})`;
+  return tr.length > 1 ? `${first} (+${tr.length - 1})` : first;
+}
+function summarizeSubs(m) {
+  if (!m) return '—';
+  const s = m.subs || [];
+  if (!s.length) return 'None';
+  const eng = s.find(x => /english/i.test(x));
+  if (eng) return s.length > 1 ? `English (+${s.length - 1})` : 'English';
+  return s.slice(0, 2).join(', ');
+}
+function paintCuratedChart() {
+  if (tbPickBusy) {
+    return `<div class="none" style="margin-bottom:14px">Probing top cached files (~1.4 MB headers + active frame check) &amp; running DeepSeek Flash analysis…</div>`;
+  }
+  if (tbPickErr) {
+    return `<div class="none" style="margin-bottom:14px">${esc(tbPickErr)}</div>`;
+  }
+  if (!tbCurated || !tbCurated.picks?.length) return '';
+  const mb = tbCurated.mastering || {};
+  const masteringHtml = (mb.imax_status || mb.best_official_master || mb.fake_warning)
+    ? `<div style="border:1px solid var(--line);border-radius:10px;padding:12px 14px;margin-bottom:14px;font-size:13px">
+        <div class="lbl" style="margin:0 0 8px 0">🎬 Official Mastering &amp; IMAX Brief</div>
+        ${mb.imax_status ? `<div style="margin-bottom:5px"><b>IMAX / Aspect Ratio:</b> ${esc(mb.imax_status)}</div>` : ''}
+        ${mb.best_official_master ? `<div style="margin-bottom:5px"><b>Best Official Master:</b> ${esc(mb.best_official_master)}</div>` : ''}
+        ${mb.fake_warning ? `<div style="color:#e5a93c"><b>Watch out:</b> ${esc(mb.fake_warning)}</div>` : ''}
+      </div>` : '';
+  const rows = tbCurated.picks.map(p => {
+    const r = p.release;
+    const m = p.media;
+    const pic = m
+      ? [m.res || r.resolution, m.vcodec ? `${m.vcodec}` : '', m.hdr].filter(Boolean).join(' · ')
+      : [r.resolution || 'Video', r.hdr].filter(Boolean).join(' · ');
+    const frame = m?.active_frame || (m?.w && m?.h ? `${m.w}×${m.h}` : '—');
+    const rate = m?.mbps ? `${Number(m.mbps).toFixed(1)} Mb/s` : '';
+    const sizeLine = [rate, r.size_text].filter(Boolean).join(' · ');
+    const pros = (p.pros || []).map(x => `<span style="margin-right:10px">✓ ${esc(x)}</span>`).join('');
+    const caveat = p.caveat ? `<div style="color:#e5a93c;margin-top:3px">⚠ ${esc(p.caveat)}</div>` : '';
+    const verified = p.probed ? 'Verified' : 'Metadata';
+    return `<tr>
+      <td><b>#${p.rank} ${esc(p.badge)}</b><div class="num quiet">${p.score}/100 · ${r.cached ? '⚡ Instant' : 'Cloud'} · ${verified}</div></td>
+      <td><div>${esc(pic)}</div><div class="quiet" style="font-size:12px">${esc(frame)}</div></td>
+      <td class="num">${esc(sizeLine)}</td>
+      <td>${esc(summarizeTracks(m))}</td>
+      <td>${esc(summarizeSubs(m))}</td>
+      <td style="white-space:nowrap;text-align:right">
+        <button class="btn sm pri" type="button" onclick="tbGrab(${esc(JSON.stringify(r.hash))},${esc(JSON.stringify(r.filename || r.title))},'stream')">Add to Library</button>
+        <button class="tlink" type="button" style="margin-left:8px" onclick="tbGrab(${esc(JSON.stringify(r.hash))},${esc(JSON.stringify(r.filename || r.title))},'download')">Download</button>
+      </td>
+    </tr>
+    <tr>
+      <td colspan="6" style="padding-top:2px;padding-bottom:14px;border-top:0">
+        <div style="font-size:13px">${esc(p.verdict)}</div>
+        ${pros ? `<div class="quiet" style="font-size:12px;margin-top:3px">${pros}</div>` : ''}
+        ${caveat}
+      </td>
+    </tr>`;
+  }).join('');
+  return `${masteringHtml}<div class="lbl">✨ DeepSeek Verified Comparison<span class="spacer"></span><span class="quiet num">${tbCurated.probed_count ? `${tbCurated.probed_count} files probed` : 'Metadata analysis'}</span></div>
+    ${tbCurated.summary ? `<p class="about" style="margin:0 0 12px 0">${esc(tbCurated.summary)}</p>` : ''}
+    <table style="margin-bottom:12px"><thead><tr><th>Pick</th><th>Picture &amp; Frame</th><th>Bitrate &amp; Size</th><th>Audio</th><th>Subs</th><th></th></tr></thead><tbody>${rows}</tbody></table>`;
+}
+function paintTorbox() {
+  const el = $('torbox');
+  if (!el || !torboxData) return;
+  if (!torboxData.configured) {
+    setHtml(el, `<div class="none">Not configured · set TORBOX_KEY in engine.env</div>`);
+    return;
+  }
+  const pills = [['cached', '⚡ Instant'], ['all', 'All'], ['4k', '4K'], ['1080p', '1080p'], ['720p', '720p'], ['hdr', 'HDR / DV']];
+  let html = `<form class="bar2" id="tbFindForm" autocomplete="off" style="gap:8px;flex-wrap:wrap;margin-bottom:14px">
+      <div class="seg2" role="group" aria-label="Type">
+        <button type="button" class="${tbKind === 'movie' ? 'on' : ''}" onclick="tbSetKind('movie')">Movie</button>
+        <button type="button" class="${tbKind === 'show' ? 'on' : ''}" onclick="tbSetKind('show')">Show</button>
+      </div>
+      <label class="field search" style="flex:1;min-width:220px"><input id="tbQ" type="search" value="${esc(tbQuery)}" placeholder="Search a movie or show (e.g. Doctor Strange, Interstellar)…" aria-label="Search movie or show"></label>
+      ${tbKind === 'show' ? `<label class="field" style="width:68px"><input id="tbS" type="number" min="1" value="${tbSeason}" title="Season" aria-label="Season"></label><label class="field" style="width:68px"><input id="tbE" type="number" min="1" value="${tbEpisode}" title="Episode" aria-label="Episode"></label>` : ''}
+      <button class="btn pri sm" type="submit">Search</button>
+    </form>`;
+  if (tbBusy) {
+    html += `<div class="none">${esc(tbBusy)}</div>`;
+  } else if (tbMatches.length && !tbSelected) {
+    html += `<div class="list" style="margin-bottom:14px">${tbMatches.slice(0, 8).map((m, i) => `<div class="row done">
+      <div class="nm">${esc(m.title)}${m.year ? ` <span class="quiet">(${m.year})</span>` : ''}${m.overview ? `<small style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(m.overview)}</small>` : ''}</div>
+      <div class="act"><button class="btn sm pri" type="button" onclick="tbPick(${i})">Analyze &amp; Pick</button></div>
+    </div>`).join('')}</div>`;
+  } else if (tbSelected) {
+    const shown = filterReleases(tbReleases);
+    const cachedCount = tbReleases.filter(r => r.cached).length;
+    html += `<div class="bar2" style="gap:8px;flex-wrap:wrap;margin-bottom:12px">
+      <b>${esc(tbSelected.title)}${tbSelected.year ? ` (${tbSelected.year})` : ''}${tbKind === 'show' ? ` · S${pad(tbSeason)}E${pad(tbEpisode)}` : ''}</b>
+      <span class="quiet num">${cachedCount} ⚡ instant · ${tbReleases.length} total</span>
+      <span class="spacer"></span>
+      <button class="tlink" type="button" onclick="tbBack()">← Back</button>
+    </div>`;
+    if (torboxData.deepseek) {
+      html += paintCuratedChart();
+      html += `<div class="bar2" style="gap:12px;margin-bottom:10px">
+        <button class="tlink" type="button" onclick="tbToggleNote()">${tbNoteOpen ? 'Hide custom request ▴' : 'Custom request (e.g. Hindi audio, Remux, <10 GB) ▾'}</button>
+        <button class="tlink" type="button" onclick="tbToggleAll()">${tbShowAll ? 'Hide all formats ▴' : `Browse all formats (${tbReleases.length}) ▾`}</button>
+      </div>`;
+      if (tbNoteOpen) {
+        html += `<form class="bar2" id="tbNoteForm" autocomplete="off" style="gap:8px;flex-wrap:wrap;margin-bottom:12px">
+          <label class="field" style="flex:1;min-width:220px"><input id="tbNoteInp" type="text" value="${esc(tbNote)}" placeholder="Optional override (e.g. Hindi audio, under 10 GB, or full Blu-Ray Remux)…" aria-label="Custom curation request"></label>
+          <button class="btn sm" type="submit" ${tbPickBusy ? 'disabled' : ''}>Re-analyze</button>
+        </form>`;
+      }
+    }
+    const listOpen = !torboxData.deepseek || tbShowAll || (!tbPickBusy && !tbCurated?.picks?.length);
+    if (listOpen) {
+      html += `<div class="bar2" style="gap:6px;flex-wrap:wrap;margin-bottom:10px">${pills.map(([k, lbl]) => `<button class="btn sm ${tbFilter === k ? 'pri' : ''}" type="button" onclick="tbSetFilter('${k}')">${lbl}</button>`).join('')}</div>`;
+      if (!shown.length) {
+        html += `<div class="none">No releases match this filter</div>`;
+      } else {
+        html += `<div class="list" style="margin-bottom:10px">${shown.slice(0, tbLimit).map(r => {
+          const headline = [r.resolution || 'Video', r.hdr, r.size_text, r.cached ? '⚡ Instant' : 'Cloud'].filter(Boolean).join(' · ');
+          const sub = [r.filename || r.title, r.seeders ? `${r.seeders} seeds` : '', r.source].filter(Boolean).join(' · ');
+          return `<div class="row done">
+            <div class="nm" style="min-width:0">${esc(headline)}<small style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(sub)}</small></div>
+            <div class="act">
+              <button class="btn sm pri" type="button" onclick="tbGrab(${esc(JSON.stringify(r.hash))},${esc(JSON.stringify(r.filename || r.title))},'stream')">Add to Library</button>
+              <button class="tlink" type="button" onclick="tbGrab(${esc(JSON.stringify(r.hash))},${esc(JSON.stringify(r.filename || r.title))},'download')">Download</button>
+            </div>
+          </div>`;
+        }).join('')}</div>`;
+        if (shown.length > tbLimit) {
+          html += `<div style="margin-bottom:14px"><button class="tlink" type="button" onclick="tbMore()">Show more (${shown.length - tbLimit} remaining)</button></div>`;
+        }
+      }
+    }
+  }
+
+  const list = torboxData.torrents || [];
+  html += `<div class="gap"></div><div class="lbl">TorBox Cloud (${list.length})<span class="spacer"></span><button class="tlink" type="button" onclick="refreshTorbox()">Refresh</button></div>`;
+  if (!list.length) {
+    html += `<div class="none">No torrents in your TorBox cloud</div>`;
+  } else {
+    html += `<div class="list">${list.map(t => {
+      const pct = Math.round((t.progress || 0) * 100);
+      const st = t.ready ? (t.cached ? '⚡ Ready' : 'Ready') : `${t.state || 'Downloading'} · ${pct}%`;
+      const vids = (t.files || []).filter(f => f.is_video);
+      const files = vids.length ? vids : (t.files || []);
+      const expanded = tbOpen.has(t.id);
+      const fileRows = expanded && t.ready ? files.slice(0, 25).map(f => `<div class="row done" style="padding-left:20px">
+        <div class="nm" style="min-width:0"><span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;display:block">${esc(f.short_name || f.name)}</span><small class="num">${f.size ? bytes(f.size) : ''}</small></div>
+        <div class="act"><button class="btn sm" type="button" onclick="tbDownload(${t.id},${f.id},${esc(JSON.stringify(f.short_name || t.name))})">Download</button></div>
+      </div>`).join('') : '';
+      return `<div class="row done">
+        <div class="nm" style="min-width:0"><span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;display:block">${esc(t.name || ('Torrent #' + t.id))}</span><small class="num">${esc(st)}${t.size ? ' · ' + bytes(t.size) : ''} · ${files.length} file${files.length === 1 ? '' : 's'}</small></div>
+        <div class="act">
+          ${t.ready && files.length === 1 ? `<button class="btn sm" type="button" onclick="tbDownload(${t.id},${files[0].id},${esc(JSON.stringify(files[0].short_name || t.name))})">Download</button>` : t.ready && files.length > 1 ? `<button class="tlink" type="button" onclick="tbToggle(${t.id})">${expanded ? 'Hide files' : 'Files ▾'}</button>` : ''}
+          <button class="tlink red" type="button" onclick="tbDelete(${t.id})">Delete</button>
+        </div>
+      </div>${fileRows}`;
+    }).join('')}</div>`;
+  }
+  setHtml(el, html);
+  const ff = $('tbFindForm');
+  if (ff) ff.onsubmit = async ev => {
+    ev.preventDefault();
+    tbQuery = ($('tbQ')?.value || '').trim();
+    if (tbKind === 'show') {
+      tbSeason = Math.max(1, parseInt($('tbS')?.value || '1', 10) || 1);
+      tbEpisode = Math.max(1, parseInt($('tbE')?.value || '1', 10) || 1);
+    }
+    if (!tbQuery) return;
+    tbSelected = null; tbReleases = []; tbCurated = null; tbPickErr = ''; tbShowAll = false; tbNote = ''; tbNoteOpen = false; tbBusy = 'Searching TMDB…'; paintTorbox();
+    try {
+      const r = await api(`/api/tmdb/search?kind=${tbKind}&q=${encodeURIComponent(tbQuery)}`);
+      tbMatches = r.results || [];
+      tbBusy = tbMatches.length ? '' : 'No titles found on TMDB';
+      paintTorbox();
+    } catch (err) { tbBusy = ''; paintTorbox(); fail(err); }
+  };
+  const nf = $('tbNoteForm');
+  if (nf) nf.onsubmit = async ev => {
+    ev.preventDefault();
+    tbNote = ($('tbNoteInp')?.value || '').trim();
+    await runDeepSeekCurate();
+  };
+}
+async function runDeepSeekCurate() {
+  if (!torboxData?.deepseek || !tbSelected || !tbReleases.length) return;
+  tbPickBusy = true; tbPickErr = ''; paintTorbox();
+  try {
+    tbCurated = await api('/api/torbox/curate', 'POST', {
+      title: tbSelected.title,
+      year: tbSelected.year || 0,
+      note: tbNote,
+      releases: tbReleases.slice(0, 40),
+    });
+    if (!tbCurated?.picks?.length) tbPickErr = 'No curated picks returned — browse all formats below.';
+  } catch (err) {
+    tbPickErr = err.message || 'DeepSeek analysis failed';
+  } finally {
+    tbPickBusy = false;
+    paintTorbox();
+  }
+}
+window.tbSetKind = k => { tbKind = k; tbSelected = null; tbMatches = []; tbReleases = []; tbCurated = null; paintTorbox(); };
+window.tbSetFilter = f => { tbFilter = f; tbLimit = 12; paintTorbox(); };
+window.tbMore = () => { tbLimit += 20; paintTorbox(); };
+window.tbBack = () => { tbSelected = null; tbReleases = []; tbCurated = null; tbShowAll = false; tbNoteOpen = false; paintTorbox(); };
+window.tbToggle = id => { if (tbOpen.has(id)) tbOpen.delete(id); else tbOpen.add(id); paintTorbox(); };
+window.tbToggleAll = () => { tbShowAll = !tbShowAll; paintTorbox(); };
+window.tbToggleNote = () => { tbNoteOpen = !tbNoteOpen; paintTorbox(); };
+window.tbCheckEditions = async it => {
+  tbKind = 'movie';
+  tbQuery = nameOf(it);
+  tbMatches = [{ tmdb: it.meta.tmdb, title: nameOf(it), year: yearOf(it) || 0 }];
+  location.hash = 'discover';
+  if (!torboxData) await loadTorbox().catch(() => {});
+  await tbPick(0);
+};
+window.tbPick = async idx => {
+  const m = tbMatches[idx];
+  if (!m) return;
+  tbSelected = m; tbFilter = 'cached'; tbLimit = 12; tbCurated = null; tbPickErr = ''; tbShowAll = false; tbNote = ''; tbNoteOpen = false;
+  tbBusy = `Finding cached releases for ${m.title}…`; paintTorbox();
+  try {
+    const qs = `kind=${tbKind}&tmdb=${m.tmdb}` + (tbKind === 'show' ? `&season=${tbSeason}&episode=${tbEpisode}` : '');
+    const r = await api(`/api/torbox/discover?${qs}`);
+    tbReleases = r.releases || [];
+    if (!tbReleases.some(x => x.cached)) tbFilter = 'all';
+    tbBusy = '';
+    paintTorbox();
+    if (torboxData?.deepseek && tbReleases.length) runDeepSeekCurate();
+  } catch (err) { tbSelected = null; tbBusy = ''; paintTorbox(); fail(err); }
+};
+window.tbGrab = async (hash, filename, mode) => {
+  try {
+    const payload = {
+      hash, filename, mode,
+      kind: tbKind,
+      tmdb: tbSelected?.tmdb || 0,
+      title: tbSelected?.title || filename,
+      year: tbSelected?.year || 0,
+      season: tbKind === 'show' ? tbSeason : 0,
+      episode: tbKind === 'show' ? tbEpisode : 0,
+    };
+    const r = await api('/api/torbox/grab', 'POST', payload);
+    if (!r.ready) {
+      toast('Added to TorBox Cloud (downloading on TorBox servers)');
+      await loadTorbox();
+      return;
+    }
+    if (mode === 'stream') {
+      toast(`Added ${tbSelected?.title || filename} to Library (TorBox)`, { go: () => { location.hash = 'library'; } });
+      await loadLibrary().catch(() => {});
+      await loadTorbox();
+      return;
+    }
+    toast(`Downloading ${tbSelected?.title || filename} to Local Library`, { go: () => { location.hash = 'downloads'; } });
+    await loadJobs();
+    await loadTorbox();
+  } catch (err) { fail(err); }
+};
+window.refreshTorbox = async () => { try { await loadTorbox(); } catch (err) { fail(err); } };
+window.tbDownload = async (torrent_id, file_id, name) => {
+  try {
+    await api('/api/torbox/download', 'POST', { torrent_id, file_id, title: name });
+    toast('Queued download into Library', { go: () => { location.hash = 'downloads'; } });
+    await loadJobs();
+  } catch (err) { fail(err); }
+};
+window.tbDelete = async torrent_id => {
+  try { await api('/api/torbox/delete', 'POST', { torrent_id }); toast('Deleted from TorBox'); await loadTorbox(); }
+  catch (err) { fail(err); }
+};
+
 /* ---------- library ---------- */
 const needsMatch = it => it.match === 'none' || it.match === 'pending';
 const nameOf = it => it.meta?.title || it.title || 'Untitled';
@@ -895,12 +1197,18 @@ function fmtOf(info) {
 }
 const fmt = it => it.type === 'show' ? showFmt.get(it.id) || '' : fmtOf(it.info);
 const flagOf = it => needsMatch(it) ? 'Needs match' : it.missing_count ? `${it.missing_count} missing` : '';
-const FILTERS = [['all', 'All'], ['movie', 'Films'], ['show', 'Shows'], ['match', 'Needs a match'], ['missing', 'Missing episodes'], ['big', 'Biggest files']];
+const isTorbox = it => it.source === 'torbox';
+const srcBadge = it => isTorbox(it)
+  ? '<span class="att" style="color:var(--accent);border-color:color-mix(in srgb,var(--accent) 45%,transparent)">TorBox</span>'
+  : '<span class="quiet" style="font-size:11px;padding:1px 6px;border:1px solid var(--line);border-radius:999px">Local</span>';
+const FILTERS = [['all', 'All'], ['movie', 'Films'], ['show', 'Shows'], ['local', 'Local'], ['torbox', 'TorBox'], ['match', 'Needs a match'], ['missing', 'Missing episodes'], ['big', 'Biggest files']];
 function filtered(f, q = '') {
   q = q.trim().toLowerCase();
   let list = lib.filter(it => {
     if (f === 'movie' && it.type !== 'movie') return false;
     if (f === 'show' && it.type !== 'show') return false;
+    if (f === 'local' && isTorbox(it)) return false;
+    if (f === 'torbox' && !isTorbox(it)) return false;
     if (f === 'match' && !needsMatch(it)) return false;
     if (f === 'missing' && !it.missing_count) return false;
     if (q && !(nameOf(it) + ' ' + it.title + ' ' + yearOf(it)).toLowerCase().includes(q)) return false;
@@ -925,7 +1233,7 @@ $('filters').onclick = e => {
   if (libFilter === 'big' || libFilter === 'missing') sortBy = null;
   if (location.hash !== '#library') location.hash = 'library'; else { paintFilters(); paintLibrary(); }
 };
-document.querySelectorAll('.seg2 button').forEach(b => b.onclick = () => {
+document.querySelectorAll('#tab-library .seg2 button').forEach(b => b.onclick = () => {
   mode = b.dataset.mode;
   try { localStorage.setItem('mc_mode', mode); } catch {}
   paintLibrary();
@@ -939,6 +1247,10 @@ async function loadLibrary() {
   paintFilters();
   paintLibrary();
   if (openId) openItem(openId, true);
+  if (lib.some(i => isTorbox(i) && i.match === 'pending')) {
+    clearTimeout(window._tbRefreshT);
+    window._tbRefreshT = setTimeout(() => { if (tab === 'library') loadLibrary().catch(() => {}); }, 2500);
+  }
   for (const s of lib.filter(i => i.type === 'show' && !showFmt.has(i.id))) {
     api('/api/v1/item/' + encodeURIComponent(s.id)).then(d => {
       const ep = (d.item || d).seasons?.flatMap(x => x.episodes || []).find(e => e.info);
@@ -948,9 +1260,9 @@ async function loadLibrary() {
   }
 }
 function paintLibrary() {
-  document.querySelectorAll('.seg2 button').forEach(b => b.setAttribute('aria-pressed', b.dataset.mode === mode));
+  document.querySelectorAll('#tab-library .seg2 button').forEach(b => b.setAttribute('aria-pressed', b.dataset.mode === mode));
   const list = filtered(libFilter, $('libQ').value);
-  const total = lib.reduce((a, i) => a + (i.size || 0), 0);
+  const total = lib.filter(i => !isTorbox(i)).reduce((a, i) => a + (i.size || 0), 0);
   $('libSize').textContent = lib.length ? bytes(total) : '';
   if (!list.length) {
     $('libBody').innerHTML = `<div class="none">${lib.length ? 'None' : 'Empty'}</div>`;
@@ -959,18 +1271,18 @@ function paintLibrary() {
   const max = Math.max(...list.map(i => i.size || 0), 1);
   $('libBody').innerHTML = mode === 'wall'
     ? `<div class="wall">${list.map(it => {
-        const f = flagOf(it);
+        const f = isTorbox(it) ? 'TorBox' : flagOf(it);
         return `<button class="card" type="button" data-id="${esc(it.id)}"><div class="p">${art(it)}${f ? `<span class="flag">${esc(f)}</span>` : ''}</div>
-          <div class="tt" title="${esc(nameOf(it))}">${esc(nameOf(it))}</div><div class="mt num">${esc([yearOf(it), bytes(it.size)].filter(Boolean).join(' · '))}</div></button>`;
+          <div class="tt" title="${esc(nameOf(it))}">${esc(nameOf(it))}</div><div class="mt num">${esc([isTorbox(it) ? 'TorBox' : 'Local', yearOf(it), bytes(it.size)].filter(Boolean).join(' · '))}</div></button>`;
       }).join('')}</div>`
-    : `<table><thead><tr><th class="c-th"></th>${th('title', 'Title')}${th('year', 'Year', 'c-y')}<th class="c-f">Format</th>${th('size', 'Size', 'c-s')}${th('added', 'Added', 'c-a')}<th class="c-st"></th></tr></thead><tbody>${list.map(it => {
+    : `<table><thead><tr><th class="c-th"></th>${th('title', 'Title')}${th('year', 'Year', 'c-y')}<th class="c-f">Format</th>${th('size', 'Size', 'c-s')}${th('added', 'Added', 'c-a')}<th class="c-st">Source</th></tr></thead><tbody>${list.map(it => {
         const f = flagOf(it);
         return `<tr data-id="${esc(it.id)}" tabindex="0"><td class="c-th"><div class="thumb">${art(it, 'w92')}</div></td>
           <td class="t" title="${esc(nameOf(it))}">${esc(nameOf(it))}</td>
           <td class="y num c-y">${esc(yearOf(it))}</td><td class="f c-f">${esc(fmt(it))}</td>
           <td class="c-s"><div class="size"><span class="hair"><i style="width:${((it.size || 0) / max * 100).toFixed(1)}%"></i></span><span class="num">${bytes(it.size)}</span></div></td>
-          <td class="a num c-a" title="${it.added ? esc(new Date(it.added * 1000).toLocaleString()) : ''}">${addedOn(it.added)}</td>
-          <td class="c-st">${f ? `<span class="att">${esc(f)}</span>` : ''}</td></tr>`;
+          <td class="a num c-a" title="${it.added ? esc(new Date(it.added * 1000).toLocaleString()) : ''}">${isTorbox(it) ? 'Cloud' : addedOn(it.added)}</td>
+          <td class="c-st">${srcBadge(it)}${f ? ` <span class="att">${esc(f)}</span>` : ''}</td></tr>`;
       }).join('')}</tbody></table>`;
   pics($('libBody'));
 }
@@ -1031,7 +1343,9 @@ function openItem(id, soft = false) {
       </div></div>`;
   pics($('record'));
   paintActs(it);
-  if (nm || fixOpen) paintMatch(it);
+  if (nm && !isTorbox(it)) paintMatch(it);
+  else if (fixOpen && !isTorbox(it)) paintMatch(it);
+  if (isTorbox(it) && it.match === 'pending') setTimeout(() => { if (openId === id) loadLibrary().catch(() => {}); }, 1500);
   if (!show && it.info) api('/api/v1/item/' + encodeURIComponent(id)).then(d => {
     const full = d.item || d;
     if (openId === id && $('rSpec') && full.info?.chapters?.length) $('rSpec').innerHTML = specHtml({ ...it, info: { ...it.info, chapters: full.info.chapters } });
@@ -1159,8 +1473,39 @@ function wireDeletes(show, full) {
 }
 function paintActs(it) {
   const a = $('rActs');
+  const betterBtn = it.type === 'movie' && it.meta?.tmdb
+    ? `<button class="btn" type="button" id="rBetter">✨ Check better editions</button>` : '';
+  if (isTorbox(it)) {
+    a.innerHTML = `<button class="btn pri" type="button" id="rTbDl">Download to Local</button>${betterBtn}<button class="btn del" type="button" id="rDel">Remove from TorBox</button>`;
+    if ($('rBetter')) $('rBetter').onclick = () => tbCheckEditions(it);
+    $('rTbDl').onclick = async () => {
+      $('rTbDl').disabled = true;
+      try {
+        await api('/api/torbox/download', 'POST', { torrent_id: it.torrent_id, file_id: it.file_id, kind: 'movie', title: nameOf(it), year: yearOf(it) || 0 });
+        toast(`Downloading ${nameOf(it)} to Local Library`, { go: () => { location.hash = 'downloads'; } });
+        await loadJobs();
+      } catch (err) { fail(err); }
+      finally { if ($('rTbDl')) $('rTbDl').disabled = false; }
+    };
+    $('rDel').onclick = () => {
+      a.innerHTML = `<button class="btn del solid" type="button" id="rYes">Remove from TorBox Cloud</button><button class="btn" type="button" id="rKeep">Keep</button>`;
+      $('rYes').focus();
+      $('rKeep').onclick = () => paintActs(it);
+      $('rYes').onclick = async () => {
+        $('rYes').disabled = true;
+        try {
+          await api('/api/torbox/delete', 'POST', { torrent_id: it.torrent_id });
+          toast(`Removed ${nameOf(it)} from TorBox`);
+          lib = lib.filter(i => i.torrent_id !== it.torrent_id);
+          location.hash = 'library';
+        } catch (err) { $('rYes').disabled = false; fail(err); }
+      };
+    };
+    return;
+  }
   const fix = !needsMatch(it) && it.match !== 'off' && !fixOpen ? `<button class="btn" type="button" id="rFix">Fix match</button>` : '';
-  a.innerHTML = `${fix}<button class="btn del" type="button" id="rDel">Delete <span class="num">· ${bytes(it.size)}</span></button>`;
+  a.innerHTML = `${betterBtn}${fix}<button class="btn del" type="button" id="rDel">Delete <span class="num">· ${bytes(it.size)}</span></button>`;
+  if ($('rBetter')) $('rBetter').onclick = () => tbCheckEditions(it);
   if ($('rFix')) $('rFix').onclick = () => { fixOpen = true; paintActs(it); paintMatch(it); };
   $('rDel').onclick = () => {
     a.innerHTML = `<button class="btn del solid" type="button" id="rYes">Delete <span class="num">${bytes(it.size)}</span> from disk</button><button class="btn" type="button" id="rKeep">Keep</button>`;
@@ -1231,7 +1576,7 @@ document.addEventListener('keydown', e => {
     requestAnimationFrame(() => $('libQ').focus());
     return;
   }
-  if (/^[1-4]$/.test(e.key)) { location.hash = TABS[e.key - 1]; return; }
+  if (/^[1-5]$/.test(e.key)) { location.hash = TABS[e.key - 1]; return; }
   if (tab !== 'library') return;
   if (e.key === 'Escape') {
     if (openId) location.hash = 'library';
