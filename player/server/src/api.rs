@@ -775,7 +775,17 @@ pub fn handle(core: &Handle, local: SocketAddr, req: &Request) -> Response {
                 Some(Who::Device(d)) => Some(d.id.clone()),
                 _ => None,
             };
-            stream(core, req, id, device)
+            let mut r = stream(core, req, id, device.clone());
+            // Playback (not a download, not HEAD) shows in diagnostics as one record a film.
+            let download = req.query("dl").is_some_and(|d| !d.is_empty());
+            if r.status < 300 && req.method == "GET" && !download {
+                let bytes = r.len();
+                let cloud = app.catalog().get(id).is_none();
+                let g = app.diag.http_request(device, &req.path, bytes, cloud);
+                let prev = r._guard.take();
+                r = r.with_guard((prev, g));
+            }
+            r
         }
         ["api", "v1", "img", size, file] => {
             only!("GET");

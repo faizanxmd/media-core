@@ -58,6 +58,37 @@ struct EngineRec {
     closed: Option<(Instant, String)>,
     /// The counter's last value, kept once the session is gone.
     media_final: u64,
+    /// HTTP only: range requests folded into this record, how many are being answered
+    /// now, and the bytes they asked for (what was sent may be less: a player may hang up).
+    requests: u64,
+    active: u64,
+    bytes_asked: u64,
+}
+
+/// HTTP requests of one device for one path this close together are one record.
+const HTTP_FOLD: Duration = Duration::from_secs(30);
+/// HTTP records count from here, apart from `core://` connection ids.
+const HTTP_IDS: u64 = 1 << 48;
+
+/// One HTTP stream request being answered; dropping it (the response written or the player
+/// gone) closes its share of the record.
+pub struct HttpGuard {
+    diag: std::sync::Weak<Diag>,
+    conn: u64,
+}
+
+impl Drop for HttpGuard {
+    fn drop(&mut self) {
+        if let Some(d) = self.diag.upgrade() {
+            d.with(self.conn, |e| {
+                e.active = e.active.saturating_sub(1);
+                if e.active == 0 {
+                    e.closed = Some((Instant::now(), "ok".into()));
+                    e.media_final = e.bytes_asked;
+                }
+            });
+        }
+    }
 }
 
 struct Attempt {
@@ -80,6 +111,7 @@ struct Attempt {
 struct Inner {
     engine: VecDeque<EngineRec>,
     attempts: VecDeque<Attempt>,
+    next_http: u64,
 }
 
 #[derive(Default)]
@@ -147,15 +179,7 @@ impl Diag {
     /// A `core://` OPEN arrived for `path`.
     pub fn engine_open(&self, conn: u64, device: Option<String>, path: &str) {
         let mut g = self.lock();
-        if g.engine.len() >= MAX_ENGINE {
-            // The oldest closed one goes; with every one still open, the oldest.
-            let i = g
-                .engine
-                .iter()
-                .position(|e| e.closed.is_some())
-                .unwrap_or(0);
-            g.engine.remove(i);
-        }
+        Self::make_room(&mut g);
         g.engine.push_back(EngineRec {
             conn,
             device,
@@ -166,7 +190,81 @@ impl Diag {
             scrubs: 0,
             closed: None,
             media_final: 0,
+            requests: 0,
+            active: 0,
+            bytes_asked: 0,
         });
+    }
+
+    fn make_room(g: &mut Inner) {
+        if g.engine.len() >= MAX_ENGINE {
+            // The oldest closed one goes; with every one still open, the oldest.
+            let i = g
+                .engine
+                .iter()
+                .position(|e| e.closed.is_some())
+                .unwrap_or(0);
+            g.engine.remove(i);
+        }
+    }
+
+    /// An HTTP stream request (`/api/v1/stream/…`) is being answered with `bytes`. A
+    /// player's range requests for one film fold into one record while they keep coming.
+    pub fn http_request(
+        self: &Arc<Self>,
+        device: Option<String>,
+        path: &str,
+        bytes: u64,
+        cloud: bool,
+    ) -> HttpGuard {
+        let path = norm_path(path);
+        let now = Instant::now();
+        let mut g = self.lock();
+        let fold = g.engine.iter_mut().rev().find(|e| {
+            e.conn >= HTTP_IDS
+                && e.device == device
+                && e.path == path
+                && e.closed
+                    .as_ref()
+                    .is_none_or(|(at, _)| now.duration_since(*at) < HTTP_FOLD)
+        });
+        let conn = match fold {
+            Some(e) => {
+                e.requests += 1;
+                e.active += 1;
+                e.bytes_asked += bytes;
+                e.closed = None;
+                e.conn
+            }
+            None => {
+                Self::make_room(&mut g);
+                g.next_http += 1;
+                let conn = HTTP_IDS + g.next_http;
+                g.engine.push_back(EngineRec {
+                    conn,
+                    device,
+                    path,
+                    opened: now,
+                    start: Some(Start {
+                        kind: "http",
+                        cached: cloud.then_some(true),
+                        ..Default::default()
+                    }),
+                    seeks: 0,
+                    scrubs: 0,
+                    closed: None,
+                    media_final: 0,
+                    requests: 1,
+                    active: 1,
+                    bytes_asked: bytes,
+                });
+                conn
+            }
+        };
+        HttpGuard {
+            diag: Arc::downgrade(self),
+            conn,
+        }
     }
 
     /// Who it turned out to be, once the key was checked.
@@ -384,13 +482,21 @@ pub fn summary(v: &Value) -> String {
                 line += &format!(" cause={} error=\"{}\"", c.s("cause"), c.s("error"));
             }
             for e in a.get("engine").map(Value::arr).unwrap_or_default() {
-                line += &format!(
-                    " | engine {} {} open={}ms sent={}",
-                    e.s("kind"),
-                    e.s("warmth"),
-                    e.n("open_ms"),
-                    mb(e.n("media_bytes_sent"))
-                );
+                line += &if e.s("kind") == "http" {
+                    format!(
+                        " | engine http requests={} asked={}",
+                        e.n("requests"),
+                        mb(e.n("bytes_asked"))
+                    )
+                } else {
+                    format!(
+                        " | engine {} {} open={}ms sent={}",
+                        e.s("kind"),
+                        e.s("warmth"),
+                        e.n("open_ms"),
+                        mb(e.n("media_bytes_sent"))
+                    )
+                };
                 if !e.s("end").is_empty() && e.s("end") != "ok" {
                     line += &format!(" end=\"{}\"", e.s("end"));
                 }
@@ -622,11 +728,16 @@ fn engine_json(e: &EngineRec, now: Instant) -> Value {
             if let Some(ms) = s.source_ms {
                 o.push("source_ms", ms as i64);
             }
-            let sent = match (&e.closed, &s.media_bytes) {
-                (None, Some(m)) => m.load(Ordering::Relaxed),
-                _ => e.media_final,
-            };
-            o.push("media_bytes_sent", sent as i64);
+            if s.kind == "http" {
+                o.push("requests", e.requests as i64);
+                o.push("bytes_asked", e.bytes_asked as i64);
+            } else {
+                let sent = match (&e.closed, &s.media_bytes) {
+                    (None, Some(m)) => m.load(Ordering::Relaxed),
+                    _ => e.media_final,
+                };
+                o.push("media_bytes_sent", sent as i64);
+            }
         }
         None => o.push("kind", "not_started"),
     }

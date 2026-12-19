@@ -15,7 +15,8 @@ blamed on Wi-Fi), and bytes the engine sent are never read as "watched".
 - [x] Engine connection records and `/api/v1/diag` + `/api/v2/diag`, matched by device, path, time
 - [x] Android TV and phone, Mac send reports (web is admin-only: no playback to cover)
 - [x] Web manager System list and `core-engine diag`
-- [ ] HTTP (`/api/v1/stream`) sessions in the engine records
+- [x] HTTP (`/api/v1/stream`) sessions in the engine records (range requests folded per device and film)
+- [x] One owner per engine record; device-less records with several candidates marked ambiguous
 - [ ] Decoder and audio-output errors as their own event kinds (today: `error` with cause `device`)
 
 ## 2. Local telemetry

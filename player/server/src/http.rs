@@ -140,7 +140,12 @@ impl Response {
         .header("X-Content-Type-Options", "nosniff")
     }
 
-    fn len(&self) -> u64 {
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The body's length in bytes.
+    pub fn len(&self) -> u64 {
         match &self.body {
             Body::Bytes(b) => b.len() as u64,
             Body::File { len, .. } | Body::Repeat { len, .. } | Body::Source { len, .. } => *len,

@@ -1673,6 +1673,7 @@ function paintAttempts(dg) {
       c.seeks ? `${c.seeks} seek${c.seeks > 1 ? 's' : ''}` : '',
       c.position_ms != null ? `at ${clock(c.position_ms)}` : '',
       e.media_bytes_sent ? `${bytes(e.media_bytes_sent)} sent` : '',
+      e.kind === 'http' ? `HTTP, ${e.requests} requests` : '',
       e.warmth ? e.warmth + (e.cached ? ', cached' : '') : '',
     ].filter(Boolean).join(' · ');
     const why = bad ? ` — ${esc(c.cause || 'unknown')}${c.error ? ': ' + esc(c.error) : ''}` : '';

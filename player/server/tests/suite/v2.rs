@@ -401,6 +401,21 @@ fn every_stream_holds_the_playback_gate() {
         Some(format!("bytes 1000-200999/{CLOUD_SIZE}").as_str())
     );
     assert!(r.body == s.padded.bytes(1000, 200_999));
+    // The HTTP plays are in diagnostics as one record: requests folded, downloads left out.
+    let d = get(s.api(), "/api/v2/diag", Some(ADMIN)).json();
+    let http: Vec<Value> = d
+        .get("engine_only")
+        .unwrap()
+        .arr()
+        .iter()
+        .filter(|e| e.s("kind") == "http")
+        .cloned()
+        .collect();
+    assert_eq!(http.len(), 1, "{}", d.to_json());
+    assert_eq!(http[0].s("device"), "d_tv");
+    assert_eq!(http[0].n("requests"), 2.0, "{}", d.to_json());
+    assert!(http[0].n("bytes_asked") >= 200_000.0);
+    assert_eq!(http[0].s("path"), format!("api/v1/stream/{cloud}"));
     drop(s.lib);
 }
 
