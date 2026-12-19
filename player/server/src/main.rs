@@ -36,8 +36,9 @@ const USAGE: &str = "usage: core-engine --root <library> [--state <dir>] [--devi
   --open             this computer may come in without a key
   --tailnet-admin    Tailscale devices may use the management site (never the video)
   -V, --version      print version and exit
-core-engine diag [--http addr:port] [--json]
-                     recent playback attempts, a line each (CORE_ENGINE_TOKEN for a key)
+core-engine diag [--http addr:port] [--json | --scenario <attempt>]
+                     recent playback attempts, a line each (CORE_ENGINE_TOKEN for a key);
+                     --scenario: one attempt as a replay for player/core/tests/data/scenarios
 
 Cloud cache (environment): MEDIA_CORE_CACHE=0 turns it off (TorBox streams straight from
 TorBox); MEDIA_CORE_CACHE_DIR (default <state>/v2/cache), MEDIA_CORE_CACHE_MAX_GB (40),
@@ -55,10 +56,12 @@ fn usage() -> ! {
 fn diag(mut args: impl Iterator<Item = String>) -> ! {
     let mut addr = "127.0.0.1:8790".to_string();
     let mut raw = false;
+    let mut scenario = None;
     while let Some(a) = args.next() {
         match a.as_str() {
             "--http" => addr = args.next().unwrap_or_else(|| usage()),
             "--json" => raw = true,
+            "--scenario" => scenario = Some(args.next().unwrap_or_else(|| usage())),
             _ => usage(),
         }
     }
@@ -66,6 +69,16 @@ fn diag(mut args: impl Iterator<Item = String>) -> ! {
         .ok()
         .filter(|t| !t.is_empty());
     match core_engine::diag::fetch_local(&addr, token.as_deref()) {
+        Ok(v) if scenario.is_some() => {
+            let id = scenario.unwrap_or_default();
+            match core_engine::diag::scenario(&v, &id) {
+                Some(s) => print!("{s}"),
+                None => {
+                    eprintln!("core-engine diag: no attempt {id} (see core-engine diag)");
+                    exit(1)
+                }
+            }
+        }
         Ok(v) if raw => println!("{}", v.to_json()),
         Ok(v) => print!("{}", core_engine::diag::summary(&v)),
         Err(e) => {

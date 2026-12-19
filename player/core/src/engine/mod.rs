@@ -451,7 +451,7 @@ impl Player {
     /// exactly to the target, never short of it or back where it began. Served from the
     /// buffer when it holds the target.
     pub fn skip(&self, delta: Us) {
-        self.core.diag.command(diag::Command::Skip, None);
+        self.core.diag.command(diag::Command::Skip, Some(delta.0));
         self.core.send(Msg::Skip(delta));
     }
     /// Shows the keyframe at or before `to` as a preview, while the app drags through the

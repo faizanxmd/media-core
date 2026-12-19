@@ -477,3 +477,38 @@ fn diagnostics_record_a_start_a_seek_and_a_failed_open() {
     assert!(j.contains("\"cause\":\"connection\""), "{j}");
     assert!(j.contains("\"first_frame_ms\":null"), "{j}");
 }
+
+/// Every scenario in `tests/data/scenarios` (from `core-engine diag --scenario`) replays on
+/// the test clip without the player failing, and it plays on afterwards.
+#[test]
+fn reported_scenarios_replay_without_failing() {
+    use coreplayer::engine::diag::{parse_scenario, replay_step};
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/scenarios");
+    let mut files: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|x| x == "txt"))
+        .collect();
+    files.sort();
+    assert!(!files.is_empty());
+    for f in files {
+        let steps = parse_scenario(&std::fs::read_to_string(&f).unwrap())
+            .unwrap_or_else(|e| panic!("{}: {e}", f.display()));
+        let r = start(MKV, Options::default());
+        let t0 = Instant::now();
+        for s in &steps {
+            let due = t0 + Duration::from_millis(s.at_ms);
+            if let Some(wait) = due.checked_duration_since(Instant::now()) {
+                std::thread::sleep(wait);
+            }
+            replay_step(r.p(), s, 20_000);
+        }
+        r.wait(5.0, "ready after the scenario", |r| {
+            r.phase() == Some(Phase::Ready) && r.p().snapshot().playing
+        });
+        let from = r.p().snapshot().position;
+        r.wait(5.0, "playing on", |r| r.p().snapshot().position > from);
+        let j = r.p().diagnostics();
+        assert!(!j.contains("\"outcome\":\"failed"), "{}: {j}", f.display());
+    }
+}

@@ -1,0 +1,13 @@
+# Seeks and skips in quick succession while paused, then a scrub and play: the kind of
+# sequence a remote's held button makes. Written by hand in the format
+# `core-engine diag --scenario <attempt>` prints.
+200 pause
+250 seek 600000
+280 seek 1200000
+300 skip -10000
+320 skip 30000
+340 seek 5000
+600 scrub 9000
+650 scrub 15000
+700 commit_scrub 15000
+750 play

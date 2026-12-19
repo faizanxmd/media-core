@@ -29,8 +29,8 @@ blamed on Wi-Fi), and bytes the engine sent are never read as "watched".
 
 ## 3. Reproduce and measure
 
-- [ ] Failure report → simulator scenario
-- [ ] Release metrics: startup, rebuffering, seek, cache, reliability
+- [x] Failure report → simulator scenario (commands and timing; network conditions are comments only)
+- [x] Release metrics: startup, seek, engine open, rebuffer ratio, failures; version regressions
 - [ ] Fast targeted check script and small agent evals
 
 ## 4. Data-informed playback

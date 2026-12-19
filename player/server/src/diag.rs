@@ -415,6 +415,57 @@ pub fn summary(v: &Value) -> String {
     out
 }
 
+/// Attempt `id`'s app events (from `/api/v2/diag`) as a scenario Core Player's tests replay
+/// (`coreplayer::engine::diag::parse_scenario`): its commands as steps, everything else (the
+/// outcome, stalls, network trouble, errors) as comments. None: no such attempt.
+pub fn scenario(v: &Value, id: &str) -> Option<String> {
+    const COMMANDS: &[&str] = &[
+        "play",
+        "pause",
+        "seek",
+        "skip",
+        "scrub",
+        "commit_scrub",
+        "audio",
+        "subtitle",
+    ];
+    let a = ["live", "recent"]
+        .iter()
+        .flat_map(|k| v.get(k).map(Value::arr).unwrap_or_default())
+        .find(|a| a.s("attempt") == id)?;
+    let c = a.get("client").cloned().unwrap_or_else(Value::obj);
+    let mut out = format!(
+        "# attempt {id}: {} {}, {}",
+        a.s("platform"),
+        a.s("app_version"),
+        c.s("outcome")
+    );
+    if !c.s("cause").is_empty() {
+        out += &format!(" ({}: {})", c.s("cause"), c.s("error"));
+    }
+    out.push('\n');
+    for e in c.get("events").map(Value::arr).unwrap_or_default() {
+        let f = e.arr();
+        let (Some(ms), Some(kind)) = (
+            f.first().and_then(Value::num),
+            f.get(1).and_then(Value::str),
+        ) else {
+            continue;
+        };
+        let detail = f.get(2).and_then(Value::str).unwrap_or("");
+        if COMMANDS.contains(&kind) {
+            let arg = detail
+                .split_once('=')
+                .map(|(_, n)| format!(" {n}"))
+                .unwrap_or_default();
+            out += &format!("{} {kind}{arg}\n", ms as u64);
+        } else {
+            out += &format!("# {} {kind} {detail}\n", ms as u64);
+        }
+    }
+    Some(out)
+}
+
 /// Asks the engine on this computer (`addr`, its HTTP API) for `/api/v2/diag`.
 pub fn fetch_local(addr: &str, token: Option<&str>) -> Result<Value, String> {
     use std::io::{Read, Write};
@@ -654,6 +705,26 @@ mod tests {
             "{s}"
         );
         assert!(summary(&Diag::default().to_json()).starts_with("no playback"));
+    }
+
+    #[test]
+    fn a_report_becomes_a_scenario() {
+        let d = Diag::default();
+        let b = parse(
+            r#"{"attempt":"abcdef0123456789","platform":"tv","app_version":"2",
+            "report":{"outcome":"failed","cause":"connection","error":"io: reset",
+            "events":[[0,"phase","opening"],[1200,"seek","to_ms=600000"],[1300,"skip","by_ms=-10000"],
+            [1500,"stall",""],[1600,"pause",""]]}}"#,
+        )
+        .unwrap();
+        d.report(None, &b).unwrap();
+        let s = scenario(&d.to_json(), "abcdef0123456789").unwrap();
+        assert_eq!(
+            s,
+            "# attempt abcdef0123456789: tv 2, failed (connection: io: reset)\n\
+             # 0 phase opening\n1200 seek 600000\n1300 skip -10000\n# 1500 stall \n1600 pause\n"
+        );
+        assert!(scenario(&d.to_json(), "nope").is_none());
     }
 
     #[test]

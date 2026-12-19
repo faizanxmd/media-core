@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- `core-engine diag --scenario <attempt>` turns a reported playback attempt into a replay script; files dropped in `player/core/tests/data/scenarios` are replayed by the player's tests on the test clip.
 - Web manager: playback health also shows seek time and the share of playing time spent stalled per app version, and flags a newer version that starts slower or fails more than the one before (only with at least 20 plays on each side).
 - Engine: local telemetry in `<state>/v2/telemetry.db`, never sent anywhere. Playback health (outcome, start time, stalls by app version, platform and source; no titles or devices) is kept 90 days and can be turned off. Viewing history (watched stretches, pauses, seeks, rewinds, resumes, abandons, completions and a per-film heatmap) is off until turned on for a profile. Both can be deleted at once from System, and deleting a profile deletes its history.
 - Web manager: System shows recent playback attempts (outcome, start time, stalls, seeks, playhead, what the engine sent, and the reason when one failed). `core-engine diag` prints the same on the server, a line each.

@@ -36,7 +36,21 @@ pub enum Command {
 }
 
 impl Command {
-    fn name(self) -> &'static str {
+    pub fn from_name(s: &str) -> Option<Command> {
+        Some(match s {
+            "play" => Command::Play,
+            "pause" => Command::Pause,
+            "seek" => Command::Seek,
+            "skip" => Command::Skip,
+            "scrub" => Command::Scrub,
+            "commit_scrub" => Command::CommitScrub,
+            "audio" => Command::Audio,
+            "subtitle" => Command::Subtitle,
+            _ => return None,
+        })
+    }
+
+    pub fn name(self) -> &'static str {
         match self {
             Command::Play => "play",
             Command::Pause => "pause",
@@ -316,8 +330,9 @@ impl Log {
         if c == Command::Scrub && st.events.back().is_some_and(|e| e.kind == "scrub") {
             return;
         }
+        let key = if c == Command::Skip { "by_ms" } else { "to_ms" };
         let detail = at_us
-            .map(|t| format!("to_ms={}", t / 1000))
+            .map(|t| format!("{key}={}", t / 1000))
             .unwrap_or_default();
         Self::push(&mut st, ms, c.name(), detail);
     }
@@ -406,6 +421,59 @@ impl Log {
         }
         o.push_str("]}");
         o
+    }
+}
+
+/// One step of a replayable scenario: what the app asked for, and when.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Step {
+    pub at_ms: u64,
+    pub command: Command,
+    /// A seek's or scrub's target, or a skip's distance, in ms.
+    pub arg_ms: Option<i64>,
+}
+
+/// Reads a scenario: a line a step, `<ms> <command> [<target or distance ms>]`, `#` comments.
+/// `core-engine diag --scenario <attempt>` writes them from an app's report.
+pub fn parse_scenario(text: &str) -> Result<Vec<Step>, String> {
+    let mut steps = Vec::new();
+    for (n, line) in text.lines().enumerate() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let bad = || format!("line {}: {line:?}", n + 1);
+        let mut w = line.split_whitespace();
+        let at_ms = w.next().and_then(|t| t.parse().ok()).ok_or_else(bad)?;
+        let command = w.next().and_then(Command::from_name).ok_or_else(bad)?;
+        let arg_ms = match w.next() {
+            Some(a) => Some(a.parse().map_err(|_| bad())?),
+            None => None,
+        };
+        steps.push(Step {
+            at_ms,
+            command,
+            arg_ms,
+        });
+    }
+    steps.sort_by_key(|s| s.at_ms);
+    Ok(steps)
+}
+
+/// Does `step` on `p`. Targets wrap into `clip_ms`, so a report from a two-hour film replays
+/// on a short test clip (the timings and order are what is reproduced, not the film).
+pub fn replay_step(p: &super::Player, step: &Step, clip_ms: i64) {
+    use crate::Us;
+    let at = |ms: i64| Us::from_ms(ms.rem_euclid(clip_ms.max(1)));
+    match (step.command, step.arg_ms) {
+        (Command::Play, _) => p.play(),
+        (Command::Pause, _) => p.pause(),
+        (Command::Seek, Some(t)) => p.seek(at(t), super::SeekMode::Keyframe),
+        (Command::Skip, Some(d)) => p.skip(Us::from_ms(d)),
+        (Command::Scrub, Some(t)) => p.scrub(at(t)),
+        (Command::CommitScrub, Some(t)) => p.commit_scrub(at(t), super::SeekMode::Keyframe),
+        // Track switches name tracks of the original film: replayed as no change.
+        _ => {}
     }
 }
 
@@ -532,6 +600,27 @@ mod tests {
         assert!(!j.contains("token"), "{j}");
         assert!(!j.to_lowercase().contains("wi-fi") && !j.contains("wifi"));
         assert_eq!(cause("something new"), "unknown");
+    }
+
+    #[test]
+    fn scenarios_parse_in_time_order_and_reject_junk() {
+        let s = parse_scenario(
+            "# from a report\n900 seek 60000\n100 pause\n\n500 skip -10000 # back\n",
+        )
+        .unwrap();
+        assert_eq!(
+            s.iter()
+                .map(|s| (s.at_ms, s.command, s.arg_ms))
+                .collect::<Vec<_>>(),
+            [
+                (100, Command::Pause, None),
+                (500, Command::Skip, Some(-10_000)),
+                (900, Command::Seek, Some(60_000))
+            ]
+        );
+        assert!(parse_scenario("10 dance").is_err());
+        assert!(parse_scenario("x seek 1").is_err());
+        assert!(parse_scenario("1 seek soon").is_err());
     }
 
     #[test]
