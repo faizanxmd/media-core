@@ -648,6 +648,46 @@ fn audit_cache_throughput() {
 }
 
 #[test]
+fn audit_first_refresh_outage() {
+    let s = setup(true, |_| {});
+    let cloud = cloud_film(&s);
+    let title = cloud.s("title_id");
+    s.core.shutdown();
+    let core = s.lib.serve_with(|cfg| {
+        cfg.state = Some(s.state.clone());
+        cfg.torbox_key = Some("made-up-test-key".into());
+        let unused = TcpListener::bind("127.0.0.1:0").unwrap();
+        cfg.torbox_api_base = Some(format!("http://{}", unused.local_addr().unwrap()));
+    });
+    let db = &core.app().library;
+    assert!(db.is_available(title).unwrap());
+    let report = core.app().sync_torbox_library();
+    assert!(
+        db.is_available(title).unwrap(),
+        "outage committed as an empty library: {report:?}"
+    );
+}
+
+#[test]
+fn playback_defers_automatic_cloud_probes() {
+    let s = setup(true, |_| {});
+    let app = s.core.app();
+    let playing = app.activity.register(
+        core_engine::activity::StreamKind::LocalCore,
+        LOCAL,
+        "test",
+        None,
+    );
+    let _ = cloud_film(&s);
+    assert!(s._cdn.asked.lock().unwrap().is_empty());
+    drop(playing);
+    app.sync_torbox_library().unwrap();
+    wait_until("idle cloud probe", 5, || {
+        !s._cdn.asked.lock().unwrap().is_empty()
+    });
+}
+
+#[test]
 fn stale_cache_snapshot_is_not_shown_as_available() {
     let s = setup(false, |_| {});
     let item = cloud_film(&s);

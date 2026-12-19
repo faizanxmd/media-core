@@ -389,7 +389,13 @@ impl LibraryItem {
     }
 }
 
+struct BackgroundReads {
+    gate: crate::activity::ActivityGate,
+    cache: Option<Arc<CacheManager>>,
+}
+
 pub struct TorBox {
+    background: std::sync::OnceLock<BackgroundReads>,
     base: String,
     api_key: String,
     enrich_path: Option<PathBuf>,
@@ -403,12 +409,27 @@ pub struct TorBox {
 }
 
 impl TorBox {
+    pub(crate) fn attach_playback(
+        &self,
+        gate: crate::activity::ActivityGate,
+        cache: Option<Arc<CacheManager>>,
+    ) {
+        let _ = self.background.set(BackgroundReads { gate, cache });
+    }
+
+    fn busy(&self) -> bool {
+        self.background
+            .get()
+            .is_some_and(|b| b.gate.should_yield_background())
+    }
+
     pub fn new(api_key: String) -> TorBox {
         TorBox::with_base(DEFAULT_BASE.to_string(), api_key)
     }
 
     pub fn with_base(base: String, api_key: String) -> TorBox {
         TorBox {
+            background: Default::default(),
             base: base.trim_end_matches('/').to_string(),
             api_key,
             enrich_path: None,
@@ -459,7 +480,15 @@ impl TorBox {
             .get(&it.id)
             .cloned()
             .unwrap_or_default();
-        if cur.tmdb.is_none() || cur.media.is_none() {
+        if !self.busy()
+            && (cur.media.is_none()
+                || (cur.tmdb.is_none()
+                    && self
+                        .tmdb
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .is_some()))
+        {
             self.ensure_enriched(
                 &it.id,
                 it.torrent_id,
@@ -477,9 +506,9 @@ impl TorBox {
     /// 1. Uses DeepSeek Flash to translate/clean foreign or messy filenames (e.g. Russian scene
     ///    names) into clean English title + year when needed.
     /// 2. Fetches full TMDB movie metadata (poster, backdrop, overview, rating, cast, etc.).
-    /// 3. Probes the real ~1.4 MB MKV/MP4 header via `probe.rs` for real bitrate, codec, HDR/DV,
+    /// 3. Probes the real ~1.4 MB MKV/MP4 header via the shared reader for real bitrate, codec, HDR/DV,
     ///    all audio tracks & languages, and subtitles.
-    /// 4. Persists the result to `<state>/torbox-enrich.json`.
+    /// 4. Persists the result to `<state>/v2/torbox-enrich.json`.
     #[allow(clippy::too_many_arguments)]
     pub fn ensure_enriched(
         self: &Arc<TorBox>,
@@ -493,7 +522,9 @@ impl TorBox {
     ) {
         {
             let mut inf = self.meta_inflight.lock().unwrap_or_else(|p| p.into_inner());
-            if !inf.insert(id.to_string()) {
+            // Bound speculative reads. A later sync retries skipped items.
+            if (tmdb_id.is_none() && (inf.len() >= 2 || self.busy())) || !inf.insert(id.to_string())
+            {
                 return;
             }
         }
@@ -564,15 +595,30 @@ impl TorBox {
                     }
                 }
 
-                // 2. Real MKV/MP4 header probe (~1.4 MB, ~0.6s) for full local-grade Media specs.
-                if cur.media.is_none() && torrent_id > 0 {
-                    if let Ok(url) = tb.request_dl_resolved(torrent_id, file_id, false) {
-                        if let Ok(probed) = crate::probe::probe(&url) {
-                            if let Some(media) = probed.get("media").cloned() {
+                if cur.media.is_none() && torrent_id > 0 && !tb.busy() {
+                    let cache = tb.background.get().and_then(|b| b.cache.as_ref());
+                    if let Ok((src, ..)) = tb.open_cached_or_direct_source(
+                        cache,
+                        torrent_id,
+                        file_id,
+                        ReadTier::ProbeOrThumb,
+                    ) {
+                        if !tb.busy() {
+                            if let Ok(d) = coreplayer::container::open_with_chunk(
+                                src.clone(),
+                                crate::thumbs_v2::OPEN_CHUNK,
+                            ) {
+                                let mut media = crate::mediainfo::from_media_info(
+                                    d.info(),
+                                    Path::new(&file_s),
+                                    src.len().unwrap_or_default() as i64,
+                                );
+                                media.remove("chapters");
                                 cur.media = Some(media);
                                 changed = true;
                             }
                         }
+                        src.cancel();
                     }
                 }
 
@@ -962,7 +1008,7 @@ OUTPUT RULES:\n\
     }
 
     /// Loads a TorBox API key from an explicit value (`--torbox-key` / `TORBOX_KEY`) or
-    /// `<state>/torbox.key`, and restores persisted enrichment from `<state>/torbox-enrich.json`.
+    /// `<state>/torbox.key`, and restores persisted enrichment from `<state>/v2/torbox-enrich.json`.
     pub fn load(explicit: Option<String>, state: Option<&Path>) -> Option<Arc<TorBox>> {
         let key = explicit
             .map(|s| s.trim().to_string())
@@ -979,8 +1025,10 @@ OUTPUT RULES:\n\
         }
         let mut tb = TorBox::new(key);
         if let Some(st) = state {
-            let path = st.join("torbox-enrich.json");
-            if let Ok(text) = std::fs::read_to_string(&path) {
+            let path = st.join("v2/torbox-enrich.json");
+            if let Ok(text) = std::fs::read_to_string(&path)
+                .or_else(|_| std::fs::read_to_string(st.join("torbox-enrich.json")))
+            {
                 if let Ok(val) = json::parse(&text) {
                     let mut cache = tb.enrich_cache.lock().unwrap_or_else(|p| p.into_inner());
                     for (k, v) in val.members() {
@@ -1105,12 +1153,28 @@ OUTPUT RULES:\n\
         let url = format!("{}/v1/api/torrents/mylist?bypass_cache=true", self.base);
         let body = curl_request(&url, "GET", Some(&self.api_key), None, None)?;
         let root = parse_api_json(&body)?;
-        let items = root.get("data").map(Value::arr).unwrap_or(&[]);
+        let Some(Value::Arr(items)) = root.get("data") else {
+            return Err("missing torrent list".into());
+        };
         let mut out = Vec::with_capacity(items.len());
         for item in items {
-            if let Some(t) = parse_torrent(item) {
-                out.push(t);
+            let torrent = parse_torrent(item).ok_or("invalid torrent in listing")?;
+            // Pending downloads can lack a manifest. A ready torrent without
+            // one cannot establish which previously known files disappeared.
+            if torrent.ready
+                && (torrent.hash.trim().is_empty()
+                    || torrent.files.is_empty()
+                    || item.get("files").is_some_and(|files| {
+                        files.arr().iter().any(|f| {
+                            f.get("id").and_then(Value::num).is_none()
+                                || (f.s("name").is_empty() && f.s("short_name").is_empty())
+                                || f.get("size").and_then(Value::num).is_none()
+                        })
+                    }))
+            {
+                return Err("incomplete file listing for ready torrent".into());
             }
+            out.push(torrent);
         }
         out.sort_by_key(|a| std::cmp::Reverse(a.id));
         *self.list_cache.lock().unwrap_or_else(|p| p.into_inner()) =
@@ -1121,6 +1185,11 @@ OUTPUT RULES:\n\
     /// Stale-while-revalidate list cache: returns immediately if a snapshot exists, and kicks a
     /// single background refresh when older than `LIST_CACHE_TTL` so Library API calls never stall.
     pub fn list_cached(self: &Arc<TorBox>) -> Vec<Torrent> {
+        self.try_list_cached().unwrap_or_default()
+    }
+
+    /// Only a successful snapshot may mark missing cloud files unavailable.
+    pub(crate) fn try_list_cached(self: &Arc<TorBox>) -> Result<Vec<Torrent>, String> {
         let (cached, stale) = {
             let guard = self.list_cache.lock().unwrap_or_else(|p| p.into_inner());
             match guard.as_ref() {
@@ -1147,9 +1216,9 @@ OUTPUT RULES:\n\
                     self.list_refreshing.store(false, Ordering::Release);
                 }
             }
-            return list;
+            return Ok(list);
         }
-        self.my_list().unwrap_or_default()
+        self.my_list()
     }
 
     /// Playable video files from ready TorBox cloud torrents, formatted for the unified Library.
@@ -2254,6 +2323,18 @@ mod tests {
         assert_eq!(list[0].files[0].id, 2);
         assert!(list[0].files[0].is_video);
         assert!(!list[0].files[1].is_video);
+    }
+
+    #[test]
+    fn incomplete_ready_torrent_does_not_replace_the_snapshot() {
+        let body = r#"{"success":true,"data":[{"id":1,"hash":"abc","progress":1,"files":null}]}"#;
+        let base = spawn_once(format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ));
+        let tb = TorBox::with_base(base, "test-key".into());
+        assert!(tb.my_list().is_err());
+        assert!(tb.list_cache.lock().unwrap().is_none());
     }
 
     #[test]

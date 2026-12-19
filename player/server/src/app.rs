@@ -369,11 +369,14 @@ impl App {
     /// `torbox:<infohash>:<file id>:<size>` files with TMDB's match where it is known.
     pub fn sync_torbox_library(&self) -> Option<crate::library::SyncReport> {
         let tb = self.torbox.as_ref()?;
-        let torrents = tb.list_cached();
+        let torrents = tb.try_list_cached().ok()?;
         let hints = tb.title_hints();
-        *self.torbox_synced.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
         match self.library.sync_torbox_torrents(&torrents, &hints) {
-            Ok(r) => Some(r),
+            Ok(r) => {
+                *self.torbox_synced.lock().unwrap_or_else(|p| p.into_inner()) =
+                    Some(Instant::now());
+                Some(r)
+            }
             Err(e) => {
                 self.events.add(
                     "torbox",
@@ -556,7 +559,7 @@ impl App {
             return 0;
         };
         let cat = self.catalog();
-        let n = tmdb.sync_catalog(&cat);
+        let n = tmdb.sync_catalog_unless(&cat, &self.activity.yield_check());
         if n > 0 {
             self.refresh(true);
         }

@@ -317,6 +317,9 @@ impl Server {
             app.updates = Arc::new(system::Updates::new(u));
         }
         app.tailnet_admin = cfg.tailnet_admin;
+        if let Some(tb) = &app.torbox {
+            tb.attach_playback(app.activity.clone(), app.cache.clone());
+        }
         let app = Arc::new(app);
         Ok(Server {
             listener,

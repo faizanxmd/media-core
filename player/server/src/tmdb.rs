@@ -100,6 +100,10 @@ impl Tmdb {
     /// saving updated cache files atomically. Never holds `mu` across network calls, and
     /// never caches transient outages as `0`. Returns the number of titles/seasons fetched.
     pub fn sync_catalog(&self, catalog: &Catalog) -> usize {
+        self.sync_catalog_unless(catalog, &|| false)
+    }
+
+    pub(crate) fn sync_catalog_unless(&self, catalog: &Catalog, busy: &dyn Fn() -> bool) -> usize {
         if !self.configured() {
             return 0;
         }
@@ -123,6 +127,9 @@ impl Tmdb {
         let now = unix_now() as f64;
 
         for &mi in &catalog.movies {
+            if busy() {
+                break;
+            }
             let it = catalog.item(mi);
             let folder = it.folder();
             if folder.is_empty() {
@@ -168,6 +175,9 @@ impl Tmdb {
         }
 
         for &si in &catalog.shows {
+            if busy() {
+                break;
+            }
             let show = catalog.item(si);
             let folder = show.folder();
             if folder.is_empty() {
@@ -211,6 +221,9 @@ impl Tmdb {
                     }
                 }
                 for &sni in &show.seasons {
+                    if busy() {
+                        break;
+                    }
                     let sn = catalog.item(sni);
                     let skey = format!("{tid}/{}", sn.season);
                     let stale = seasons
