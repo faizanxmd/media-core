@@ -20,6 +20,8 @@ mod markers;
 mod navigation;
 #[path = "suite/prewarm.rs"]
 mod prewarm;
+#[path = "suite/recovery.rs"]
+mod recovery;
 #[path = "suite/scrub.rs"]
 mod scrub;
 #[path = "suite/stream.rs"]

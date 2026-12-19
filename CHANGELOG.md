@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- Server: `python3 scripts/backup.py` saves a daily V2 library snapshot with profiles, settings and paired devices.
 - Engine: If a TorBox stream goes silent during cached playback, retry from the first missing byte in smaller ranges so playback can start without reopening the film.
 - Engine: a next-episode prefetch rule runs in shadow mode. Near the end of an episode it notes that it would fetch the next one, and playback health scores that against what viewers did (how often right, how many binges it caught, how far ahead). Counts only, no titles; nothing is fetched. System shows it, with the read-ahead trial, under "On trial, not acting".
 - Viewing history (opt-in per profile) also keeps sound and subtitle choices (whether the viewer picked them or the player did), title pages opened, and searches made and whether they found anything; never what was typed, and nothing from the web manager. System › Viewing history › Show lists them, and Delete clears them with the rest.
