@@ -32,6 +32,7 @@ pub const VERSION: &str = match option_env!("CORE_ENGINE_VERSION") {
     None => env!("CARGO_PKG_VERSION"),
 };
 
+pub mod activity;
 pub mod api;
 pub mod app;
 pub mod aria2;
@@ -54,6 +55,7 @@ pub mod probe;
 pub mod profiles;
 pub mod system;
 pub mod thumbs;
+pub mod thumbs_v2;
 pub mod tmdb;
 pub mod torbox;
 pub mod watch;
