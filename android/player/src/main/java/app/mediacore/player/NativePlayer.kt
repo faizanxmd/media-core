@@ -79,6 +79,8 @@ internal object NativePlayer {
     external fun snapshot(h: Long, out: LongArray)
     /** The stats panel's numbers as JSON. */
     external fun stats(h: Long): String
+    /** This attempt's diagnostics as JSON; [markClosed] just before [close], for the last report. */
+    external fun diagnostics(h: Long, markClosed: Boolean): String
     external fun close(h: Long)
 }
 

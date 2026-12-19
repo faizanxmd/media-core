@@ -317,6 +317,13 @@ final class CoreEngine {
         defer { core_string_free(p) }
         return String(cString: p)
     }
+
+    /// This attempt's diagnostics JSON, for `/api/v1/diag`.
+    func diagnostics(closing: Bool = false) -> String? {
+        guard let p = core_player_diagnostics(handle, closing) else { return nil }
+        defer { core_string_free(p) }
+        return String(cString: p)
+    }
 }
 
 /// One film made ready before Play (a title page is open), handed to the player that opens

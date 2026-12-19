@@ -445,3 +445,35 @@ fn a_skip_lands_on_a_keyframe_near_its_target() {
     assert!(r.errors().is_empty(), "{:?}", r.errors());
     r.close();
 }
+
+#[test]
+fn diagnostics_record_a_start_a_seek_and_a_failed_open() {
+    let r = start(MKV, Options::default());
+    r.wait(5.0, "the first picture", |r| r.first_frame());
+    r.wait(5.0, "ready", |r| r.phase() == Some(Phase::Ready));
+    r.p().seek(Us::from_secs(10), SeekMode::Keyframe);
+    r.wait(5.0, "the seek's picture", |r| {
+        r.p().diagnostics().contains("\"seek_frame\"")
+    });
+    let j = r.p().diagnostics();
+    for want in [
+        "\"outcome\":\"playing\"",
+        "\"first_frame\"",
+        "\"first_audio\"",
+        "\"seeks\":1",
+        "\"seek\",\"to_ms=10000\"",
+    ] {
+        assert!(j.contains(want), "{want} missing from {j}");
+    }
+    assert!(j.contains(&format!("\"attempt\":\"{}\"", r.p().attempt_id())));
+    r.p().mark_closed();
+    assert!(r.p().diagnostics().contains("\"outcome\":\"closed\""));
+
+    // A file that isn't there: a failed start, with its reason.
+    let bad = start("/nonexistent/film.mkv", Options::default());
+    bad.wait(5.0, "failure", |r| r.phase() == Some(Phase::Failed));
+    let j = bad.p().diagnostics();
+    assert!(j.contains("\"outcome\":\"failed_start\""), "{j}");
+    assert!(j.contains("\"cause\":\"connection\""), "{j}");
+    assert!(j.contains("\"first_frame_ms\":null"), "{j}");
+}

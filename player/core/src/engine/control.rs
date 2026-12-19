@@ -593,6 +593,7 @@ impl Ctl {
             }
             Msg::AudioReady { gen } if gen == self.gen => {
                 self.audio_ready = true;
+                self.core.diag.audio_ready();
                 let ms = self.seek_at.elapsed().as_millis();
                 self.core.log(&format!("sound ready after {ms} ms"));
             }

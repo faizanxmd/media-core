@@ -338,6 +338,21 @@ pub extern "C" fn core_player_stats(p: *const CorePlayer) -> *mut c_char {
         .map_or(std::ptr::null_mut(), CString::into_raw)
 }
 
+/// This attempt's diagnostics as JSON; free with `core_string_free`. `mark_closed`: the app
+/// is about to close the player, so the report says how the attempt ended.
+#[no_mangle]
+pub extern "C" fn core_player_diagnostics(p: *const CorePlayer, mark_closed: bool) -> *mut c_char {
+    let mut json = None;
+    with(p, |pl| {
+        if mark_closed {
+            pl.mark_closed();
+        }
+        json = Some(pl.diagnostics());
+    });
+    json.and_then(|j| CString::new(j).ok())
+        .map_or(std::ptr::null_mut(), CString::into_raw)
+}
+
 /// # Safety
 /// `o` as in the header.
 #[no_mangle]

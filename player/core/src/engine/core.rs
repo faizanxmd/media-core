@@ -164,6 +164,8 @@ pub(super) struct Core {
     pub asked: Mutex<Option<Us>>,
     pub cues: Mutex<Store>,
     pub source: Mutex<Option<Source>>,
+    /// This attempt's diagnostics: every event passes through it.
+    pub diag: super::diag::Log,
 }
 
 impl Core {
@@ -228,6 +230,7 @@ impl Core {
             asked: Mutex::new(None),
             cues: Mutex::new(Store::new(bitmaps)),
             source: Mutex::new(None),
+            diag: super::diag::Log::new(),
         }
     }
 
@@ -240,6 +243,7 @@ impl Core {
     }
 
     pub fn emit(&self, e: Event) {
+        self.diag.event(&e);
         self.listener.event(e);
     }
 

@@ -26,6 +26,7 @@ mod audio;
 mod clock;
 mod control;
 mod core;
+pub mod diag;
 mod loader;
 mod prewarm;
 mod queue;
@@ -433,12 +434,15 @@ impl Player {
     }
 
     pub fn play(&self) {
+        self.core.diag.command(diag::Command::Play, None);
         self.core.send(Msg::Play(true));
     }
     pub fn pause(&self) {
+        self.core.diag.command(diag::Command::Pause, None);
         self.core.send(Msg::Play(false));
     }
     pub fn seek(&self, to: Us, mode: SeekMode) {
+        self.core.diag.command(diag::Command::Seek, Some(to.0));
         *lock(&self.core.asked) = Some(to);
         self.core.send(Msg::Seek(to, mode));
     }
@@ -447,6 +451,7 @@ impl Player {
     /// exactly to the target, never short of it or back where it began. Served from the
     /// buffer when it holds the target.
     pub fn skip(&self, delta: Us) {
+        self.core.diag.command(diag::Command::Skip, None);
         self.core.send(Msg::Skip(delta));
     }
     /// Shows the keyframe at or before `to` as a preview, while the app drags through the
@@ -454,19 +459,25 @@ impl Player {
     /// drag moves; a step not yet shown is passed over for a newer one. End the drag with
     /// `commit_scrub` (or `seek`).
     pub fn scrub(&self, to: Us) {
+        self.core.diag.command(diag::Command::Scrub, Some(to.0));
         *lock(&self.core.asked) = Some(to);
         self.core.send(Msg::Scrub(to));
     }
     /// Ends a drag at `to`: playing (or paused, as the app had it) from there, with sound,
     /// subtitles and the picture in step.
     pub fn commit_scrub(&self, to: Us, mode: SeekMode) {
+        self.core
+            .diag
+            .command(diag::Command::CommitScrub, Some(to.0));
         *lock(&self.core.asked) = Some(to);
         self.core.send(Msg::CommitScrub(to, mode));
     }
     pub fn select_audio(&self, id: TrackId) {
+        self.core.diag.command(diag::Command::Audio, None);
         self.core.send(Msg::Audio(id));
     }
     pub fn select_subtitle(&self, id: Option<TrackId>) {
+        self.core.diag.command(diag::Command::Subtitle, None);
         self.core.send(Msg::Subtitle(id));
     }
     pub fn set_volume(&self, v: f32) {
@@ -480,6 +491,20 @@ impl Player {
     pub fn cues(&self) -> Vec<Cue> {
         self.core.cues_now()
     }
+    /// This attempt's id, shared by every report about it.
+    pub fn attempt_id(&self) -> &str {
+        self.core.diag.id()
+    }
+    /// This attempt's diagnostics as compact JSON (`diag`): for the app to send to its
+    /// server now and then, and once more as it closes.
+    pub fn diagnostics(&self) -> String {
+        self.core.diag.to_json(&self.core.snapshot())
+    }
+    /// Marks the attempt closed by the app ahead of `drop`, so a last `diagnostics()` says how
+    /// it ended.
+    pub fn mark_closed(&self) {
+        self.core.diag.closed();
+    }
 }
 
 /// The longest closing waits for the decoders to let go of the app's surface.
@@ -489,6 +514,7 @@ impl Drop for Player {
     /// Returns as soon as no decoder is left; it never waits on the network. A thread still
     /// inside a network read finishes on its own when the read gives up (it was cancelled).
     fn drop(&mut self) {
+        self.core.diag.closed();
         self.core.shutdown();
         self.core.close_hw(CLOSE_WAIT);
         for t in self.threads.drain(..) {

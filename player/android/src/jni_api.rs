@@ -513,6 +513,29 @@ pub extern "system" fn Java_app_mediacore_player_NativePlayer_stats(
         .unwrap_or(std::ptr::null_mut())
 }
 
+/// This attempt's diagnostics as JSON (`coreplayer::engine::diag`); `markClosed` first for
+/// the last report before `close`.
+#[no_mangle]
+pub extern "system" fn Java_app_mediacore_player_NativePlayer_diagnostics(
+    env: JNIEnv,
+    _c: JClass,
+    h: jlong,
+    mark_closed: jboolean,
+) -> jstring {
+    let s = handle(h).and_then(|hd| {
+        catch_unwind(AssertUnwindSafe(|| {
+            if mark_closed != 0 {
+                hd.player.mark_closed();
+            }
+            hd.player.diagnostics()
+        }))
+        .ok()
+    });
+    env.new_string(s.unwrap_or_else(|| "{}".into()))
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
 #[no_mangle]
 pub extern "system" fn Java_app_mediacore_player_NativePlayer_close(
     _e: JNIEnv,

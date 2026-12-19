@@ -152,6 +152,9 @@ void core_player_set_volume(CorePlayer *player, float volume);
 bool core_player_snapshot(const CorePlayer *player, CoreSnapshot *out);
 /* The stats panel's numbers as JSON; free with `core_string_free`. NULL with no film open. */
 char *core_player_stats(const CorePlayer *player);
+/* This playback attempt's diagnostics as JSON; free with `core_string_free`. NULL with no
+ * film open. `mark_closed`: the app is about to stop, so the report says how it ended. */
+char *core_player_diagnostics(const CorePlayer *player, bool mark_closed);
 
 /* Starts making a film ready to play (a title page is open): connects, opens it, picks tracks
  * and loads from `start_us`, with no picture or sound. Hand it to `core_player_open_prepared`

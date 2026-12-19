@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- Core Player: each playback attempt keeps a small diagnostics record (first picture and sound, seeks, stalls, errors and how it ended, failed starts included) that the apps can send to the engine. Failures are named by what the error says; unknown ones stay unknown.
 - Engine: `GET /api/v2/cache` shows each core:// session's `media_bytes`, the media payload sent so far (seeks included, protocol framing left out).
 - Engine: V2 stores progress in `<state>/v2/library.db`. Progress saves report storage failures so clients can retry, and deleting a profile clears its v2 history while preserving legacy watch files.
 - Engine: Home, search and playback now select editions consistently across local and TorBox files, including mixed seasons.
