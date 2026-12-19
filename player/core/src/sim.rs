@@ -264,14 +264,8 @@ impl Platform for SimPlatform {
             pcm,
             cfg: self.cfg.clone(),
             world: self.world.clone(),
-            written: Us::ZERO,
-            played_before: Us::ZERO,
-            playing_since: None,
-            writes: Vec::new(),
-            last_report: None,
-            paused: false,
-            repeat_until: 0,
             dead,
+            ..Default::default()
         }))
     }
 }
@@ -281,7 +275,7 @@ struct SimVideo {
     cfg: SimConfig,
     world: Arc<Mutex<World>>,
     _live: Live,
-    inputs: VecDeque<Us>,
+    inputs: VecDeque<(Us, i64)>,
     busy_until: i64,
     /// Decoded, waiting in the reorder window (pts → ready time).
     decoded: BTreeMap<Us, ()>,
@@ -313,8 +307,16 @@ impl SimVideo {
             return;
         }
         let step = self.cfg.decode.as_nanos() as i64;
-        while let Some(&pts) = self.inputs.front() {
-            let start = self.busy_until.max(now - step);
+        while let Some(&(pts, queued)) = self.inputs.front() {
+            // The reorder queue and unreleased output buffers share a finite
+            // surface pool. A full pool stalls decoding until a surface returns.
+            if self.decoded.len() + self.out.len() >= self.cfg.reorder + SIM_OUTPUT_SLOTS {
+                self.busy_until = self.busy_until.max(now);
+                break;
+            }
+            // Decoding continues between polls, starting no earlier than the
+            // input arrived or the previous picture finished.
+            let start = self.busy_until.max(queued);
             if start + step > now {
                 break;
             }
@@ -352,10 +354,7 @@ impl VideoDecoder for SimVideo {
             ));
         }
         self.need_key = false;
-        if self.inputs.is_empty() {
-            self.busy_until = self.busy_until.max(mono_ns());
-        }
-        self.inputs.push_back(pts);
+        self.inputs.push_back((pts, mono_ns()));
         Ok(true)
     }
     fn queue_end(&mut self) -> Result<bool> {
@@ -377,7 +376,8 @@ impl VideoDecoder for SimVideo {
                 }));
             }
             let flushing = self.end_in && self.inputs.is_empty();
-            if self.out.len() < SIM_OUTPUT_SLOTS
+            if !self.frozen
+                && self.out.len() < SIM_OUTPUT_SLOTS
                 && (self.decoded.len() > self.cfg.reorder || (flushing && !self.decoded.is_empty()))
             {
                 let (&pts, _) = self.decoded.iter().next().unwrap();
@@ -521,6 +521,7 @@ impl AudioDecoder for SimAudioDecoder {
 /// Buffer the simulated audio hardware holds.
 const SIM_AUDIO_BUFFER: Us = Us::from_ms(400);
 
+#[derive(Default)]
 struct SimAudioOut {
     pcm: bool,
     cfg: SimConfig,
@@ -539,6 +540,17 @@ struct SimAudioOut {
 }
 
 impl SimAudioOut {
+    fn enqueue(&mut self, now: i64, pts: Us, part: Us) {
+        // Once the buffer drains the hardware stops advancing. Time spent
+        // waiting for a reconnect cannot consume samples written afterwards.
+        if self.playing_since.is_some() && self.played_now(now) == self.written {
+            self.played_before = self.written;
+            self.playing_since = Some(now);
+        }
+        self.writes.push((self.written, pts));
+        self.written += part;
+    }
+
     fn played_now(&self, now: i64) -> Us {
         let running = match self.playing_since {
             Some(t) => Us((now - t) / 1000),
@@ -579,8 +591,7 @@ impl AudioOutput for SimAudioOut {
             data.len()
         };
         let part = Us(dur.0 * n as i64 / data.len().max(1) as i64);
-        self.writes.push((self.written, pts));
-        self.written += part;
+        self.enqueue(now, pts, part);
         Ok(n)
     }
     fn play(&mut self) {
@@ -651,4 +662,19 @@ impl AudioOutput for SimAudioOut {
         let heard = self.last_report.map_or(Us::ZERO, |r| r.0);
         (self.written - heard).max(Us::ZERO)
     }
+}
+
+#[test]
+fn audio_refill_after_an_underrun_plays_in_real_time() {
+    let mut out = SimAudioOut {
+        playing_since: Some(0),
+        ..Default::default()
+    };
+    let packet = Us::from_ms(100);
+    out.enqueue(0, Us::ZERO, packet);
+    out.enqueue(1_000_000_000, packet, packet);
+    assert_eq!(out.played_now(1_000_000_000), packet);
+    assert_eq!(out.played_now(1_025_000_000), Us::from_ms(125));
+    out.enqueue(1_050_000_000, Us::from_ms(200), packet);
+    assert_eq!(out.played_now(1_125_000_000), Us::from_ms(225));
 }
