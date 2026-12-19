@@ -1,0 +1,1082 @@
+//! Local telemetry: playback health over weeks, and (only for profiles that opt in) how films
+//! are watched. Everything stays in `<state>/v2/telemetry.db`; nothing is sent anywhere.
+//!
+//! - **Playback health** (on unless turned off): one row per finished attempt from the apps'
+//!   diagnostics: day, platform, app version, source (local, cloud, HTTP), outcome, cause and
+//!   timings. No title, path or device id.
+//! - **Viewing** (off unless a profile opts in): watched intervals and pause, seek, rewind,
+//!   resume, abandonment and completion, worked out from the progress reports the apps send
+//!   anyway, keyed by profile and item id, dated by day only.
+//!
+//! Writes go through a bounded queue to one background thread: a full queue drops the row
+//! (and counts it), so a slow disk never holds up a progress report or playback. Old rows go
+//! after `keep_*_days`; deleting is immediate.
+
+use crate::json::{self, Value};
+use rusqlite::{params, Connection};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+/// Rows waiting for the writer before new ones are dropped.
+const QUEUE: usize = 1024;
+/// Progress tracks kept at once (one per playing session).
+const MAX_TRACKS: usize = 64;
+/// A session not heard from in this long has stopped.
+const IDLE: Duration = Duration::from_secs(15 * 60);
+/// How often old rows are pruned.
+const PRUNE_EVERY: Duration = Duration::from_secs(6 * 3600);
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Settings {
+    pub diagnostics: bool,
+    pub viewing_profiles: Vec<String>,
+    pub keep_diagnostics_days: u32,
+    pub keep_viewing_days: u32,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            diagnostics: true,
+            viewing_profiles: Vec::new(),
+            keep_diagnostics_days: 90,
+            keep_viewing_days: 365,
+        }
+    }
+}
+
+impl Settings {
+    fn to_json(&self) -> Value {
+        let mut v = Value::obj();
+        v.push("diagnostics", self.diagnostics);
+        v.push(
+            "viewing_profiles",
+            self.viewing_profiles
+                .iter()
+                .map(|p| Value::from(p.as_str()))
+                .collect::<Vec<_>>(),
+        );
+        v.push("keep_diagnostics_days", self.keep_diagnostics_days as i64);
+        v.push("keep_viewing_days", self.keep_viewing_days as i64);
+        v
+    }
+
+    fn from_json(v: &Value) -> Settings {
+        let d = Settings::default();
+        let days = |k: &str, def: u32| {
+            v.get(k)
+                .and_then(Value::num)
+                .map_or(def, |n| n.clamp(1.0, 3650.0) as u32)
+        };
+        Settings {
+            diagnostics: v.get("diagnostics").and_then(Value::bool).unwrap_or(true),
+            viewing_profiles: v
+                .get("viewing_profiles")
+                .map(Value::arr)
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|p| p.str().map(str::to_string))
+                .collect(),
+            keep_diagnostics_days: days("keep_diagnostics_days", d.keep_diagnostics_days),
+            keep_viewing_days: days("keep_viewing_days", d.keep_viewing_days),
+        }
+    }
+}
+
+/// One finished playback attempt, as playback health keeps it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AttemptRow {
+    pub platform: String,
+    pub app_version: String,
+    pub source: String,
+    pub outcome: String,
+    pub cause: String,
+    pub startup_ms: Option<i64>,
+    pub stalls: i64,
+    pub stall_ms: i64,
+    pub seeks: i64,
+    pub errors: i64,
+    pub reconnects: i64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ViewEvent {
+    pub kind: &'static str,
+    pub pos_ms: i64,
+    pub to_ms: i64,
+}
+
+enum Job {
+    Attempt(i64, AttemptRow),
+    Interval {
+        day: i64,
+        profile: String,
+        title: String,
+        start_ms: i64,
+        end_ms: i64,
+        dur_ms: i64,
+    },
+    Event {
+        day: i64,
+        profile: String,
+        title: String,
+        ev: ViewEvent,
+    },
+    Delete {
+        diagnostics: bool,
+        viewing: bool,
+        profile: Option<String>,
+    },
+    Prune(Settings),
+    Sync(SyncSender<()>),
+}
+
+/// Where one playing session stands, to tell watching from seeking.
+#[derive(Clone, Debug)]
+struct Track {
+    profile: String,
+    title: String,
+    at: Instant,
+    pos: i64,
+    dur: i64,
+    /// Where the current watched interval began.
+    start: i64,
+    paused: bool,
+}
+
+/// Works out watched intervals and viewing events from successive progress reports. Pure:
+/// the caller says what time it is.
+#[derive(Default)]
+pub struct Viewing {
+    tracks: HashMap<String, Track>,
+    /// Where each (profile, title) last stopped, to see a resume.
+    stopped: HashMap<(String, String), i64>,
+}
+
+/// What a progress report added: intervals `(start, end, dur)` and events.
+#[derive(Debug, Default, PartialEq)]
+pub struct Observed {
+    pub intervals: Vec<(String, String, i64, i64, i64)>,
+    pub events: Vec<(String, String, ViewEvent)>,
+}
+
+impl Viewing {
+    fn close(&mut self, t: &Track, out: &mut Observed, end: i64) {
+        if end - t.start >= 1000 {
+            out.intervals
+                .push((t.profile.clone(), t.title.clone(), t.start, end, t.dur));
+        }
+    }
+
+    fn stop(&mut self, t: Track, out: &mut Observed) {
+        self.close(&t, out, t.pos);
+        if t.dur > 0 && t.pos < t.dur * 9 / 10 {
+            out.events.push((
+                t.profile.clone(),
+                t.title.clone(),
+                ViewEvent {
+                    kind: "abandon",
+                    pos_ms: t.pos,
+                    to_ms: t.pos,
+                },
+            ));
+        }
+        if self.stopped.len() >= 256 {
+            self.stopped.clear();
+        }
+        self.stopped.insert((t.profile, t.title), t.pos);
+    }
+
+    /// Sessions quiet for longer than `IDLE` stop here.
+    pub fn sweep(&mut self, now: Instant) -> Observed {
+        let mut out = Observed::default();
+        let idle: Vec<String> = self
+            .tracks
+            .iter()
+            .filter(|(_, t)| now.duration_since(t.at) > IDLE)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in idle {
+            if let Some(t) = self.tracks.remove(&k) {
+                self.stop(t, &mut out);
+            }
+        }
+        out
+    }
+
+    /// One progress report: `session` (the app's playback session, or empty for old apps).
+    #[allow(clippy::too_many_arguments)]
+    pub fn report(
+        &mut self,
+        now: Instant,
+        profile: &str,
+        session: &str,
+        title: &str,
+        pos: i64,
+        dur: i64,
+        ended: bool,
+    ) -> Observed {
+        let mut out = self.sweep(now);
+        let key = format!("{profile}\u{0}{session}\u{0}{title}");
+        let ev = |kind, pos_ms, to_ms| {
+            (
+                profile.to_string(),
+                title.to_string(),
+                ViewEvent {
+                    kind,
+                    pos_ms,
+                    to_ms,
+                },
+            )
+        };
+        let Some(mut t) = self.tracks.remove(&key) else {
+            let resumed = self
+                .stopped
+                .remove(&(profile.to_string(), title.to_string()))
+                .is_some_and(|p| (p - pos).abs() <= 15_000 && pos > 0);
+            if resumed {
+                out.events.push(ev("resume", pos, pos));
+            }
+            if ended {
+                out.events.push(ev("complete", pos, pos));
+                return out;
+            }
+            if self.tracks.len() >= MAX_TRACKS {
+                // The quietest goes, stopped where it was.
+                if let Some(k) = self
+                    .tracks
+                    .iter()
+                    .min_by_key(|(_, t)| t.at)
+                    .map(|(k, _)| k.clone())
+                {
+                    let old = self.tracks.remove(&k).unwrap();
+                    self.stop(old, &mut out);
+                }
+            }
+            self.tracks.insert(
+                key,
+                Track {
+                    profile: profile.to_string(),
+                    title: title.to_string(),
+                    at: now,
+                    pos,
+                    dur,
+                    start: pos,
+                    paused: false,
+                },
+            );
+            return out;
+        };
+        let dt = now.duration_since(t.at).as_millis() as i64;
+        let dp = pos - t.pos;
+        let tol = (dt / 4).max(3000);
+        if dur > 0 {
+            t.dur = dur;
+        }
+        if ended {
+            if (0..=dt + tol).contains(&dp) {
+                self.close(&t, &mut out, pos);
+            } else {
+                // A jump to the end: what came before it was watched, not the jump.
+                self.close(&t, &mut out, t.pos);
+                let kind = if dp < 0 { "rewind" } else { "seek_forward" };
+                out.events.push(ev(kind, t.pos, pos));
+            }
+            out.events.push(ev("complete", pos, pos));
+            self.stopped
+                .remove(&(profile.to_string(), title.to_string()));
+            return out;
+        }
+        if dp.abs() < 1000 {
+            if dt >= 5000 && !t.paused {
+                t.paused = true;
+                out.events.push(ev("pause", pos, pos));
+            }
+        } else if dp < 0 {
+            self.close(&t, &mut out, t.pos);
+            out.events.push(ev("rewind", t.pos, pos));
+            t.start = pos;
+            t.paused = false;
+        } else if dp > dt + tol {
+            self.close(&t, &mut out, t.pos);
+            out.events.push(ev("seek_forward", t.pos, pos));
+            t.start = pos;
+            t.paused = false;
+        } else {
+            t.paused = false;
+        }
+        t.at = now;
+        t.pos = pos;
+        self.tracks.insert(key, t);
+        out
+    }
+}
+
+pub struct Telemetry {
+    path: Option<PathBuf>,
+    settings_path: Option<PathBuf>,
+    settings: Mutex<Settings>,
+    tx: Option<SyncSender<Job>>,
+    viewing: Mutex<Viewing>,
+    dropped: Arc<AtomicU64>,
+}
+
+impl Default for Telemetry {
+    /// Off: no state folder, nothing kept.
+    fn default() -> Self {
+        Telemetry {
+            path: None,
+            settings_path: None,
+            settings: Mutex::default(),
+            tx: None,
+            viewing: Mutex::default(),
+            dropped: Arc::default(),
+        }
+    }
+}
+
+fn day_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64 / 86_400)
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS attempts(day INTEGER NOT NULL, platform TEXT, app_version TEXT,
+  source TEXT, outcome TEXT, cause TEXT, startup_ms INTEGER, stalls INTEGER, stall_ms INTEGER,
+  seeks INTEGER, errors INTEGER, reconnects INTEGER);
+CREATE TABLE IF NOT EXISTS intervals(day INTEGER NOT NULL, profile TEXT NOT NULL,
+  title TEXT NOT NULL, start_ms INTEGER, end_ms INTEGER, dur_ms INTEGER);
+CREATE TABLE IF NOT EXISTS view_events(day INTEGER NOT NULL, profile TEXT NOT NULL,
+  title TEXT NOT NULL, kind TEXT, pos_ms INTEGER, to_ms INTEGER);
+CREATE INDEX IF NOT EXISTS intervals_pt ON intervals(profile, title);
+CREATE INDEX IF NOT EXISTS events_pt ON view_events(profile, title);
+";
+
+impl Telemetry {
+    /// Telemetry kept under `v2_dir`; off (`default`) if the database can't be made.
+    pub fn open(v2_dir: &Path) -> Telemetry {
+        let path = v2_dir.join("telemetry.db");
+        let settings_path = v2_dir.join("telemetry.json");
+        let settings = std::fs::read_to_string(&settings_path)
+            .ok()
+            .and_then(|s| json::parse(&s).ok())
+            .map(|v| Settings::from_json(&v))
+            .unwrap_or_default();
+        let conn = match Connection::open(&path).and_then(|c| {
+            c.execute_batch(SCHEMA)?;
+            let _: String = c.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?;
+            Ok(c)
+        }) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("core-engine: telemetry off: {e}");
+                return Telemetry::default();
+            }
+        };
+        let (tx, rx) = sync_channel(QUEUE);
+        let first = settings.clone();
+        let spawned = std::thread::Builder::new()
+            .name("core-engine-telemetry".into())
+            .spawn(move || writer(conn, rx, first));
+        if spawned.is_err() {
+            return Telemetry::default();
+        }
+        Telemetry {
+            path: Some(path),
+            settings_path: Some(settings_path),
+            settings: Mutex::new(settings),
+            tx: Some(tx),
+            viewing: Mutex::default(),
+            dropped: Arc::default(),
+        }
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.tx.is_some()
+    }
+
+    pub fn settings(&self) -> Settings {
+        lock(&self.settings).clone()
+    }
+
+    fn send(&self, job: Job) {
+        if let Some(tx) = &self.tx {
+            match tx.try_send(job) {
+                Ok(()) => {}
+                Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
+                    self.dropped.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
+    /// Waits (a little) for what was queued to be written: for deletes and tests.
+    pub fn flush(&self) {
+        if let Some(tx) = &self.tx {
+            let (done, wait) = sync_channel(1);
+            if tx.send(Job::Sync(done)).is_ok() {
+                let _ = wait.recv_timeout(Duration::from_secs(5));
+            }
+        }
+    }
+
+    /// A finished attempt, for playback health.
+    pub fn attempt(&self, row: AttemptRow) {
+        if lock(&self.settings).diagnostics {
+            self.send(Job::Attempt(day_now(), row));
+        }
+    }
+
+    /// A progress report: kept only for profiles that opted in to viewing history.
+    pub fn progress(
+        &self,
+        profile: &str,
+        session: &str,
+        title: &str,
+        pos_ms: i64,
+        dur_ms: i64,
+        ended: bool,
+    ) {
+        self.progress_at(
+            Instant::now(),
+            profile,
+            session,
+            title,
+            pos_ms,
+            dur_ms,
+            ended,
+        );
+    }
+
+    /// `progress`, saying what time it is.
+    #[allow(clippy::too_many_arguments)]
+    pub fn progress_at(
+        &self,
+        now: Instant,
+        profile: &str,
+        session: &str,
+        title: &str,
+        pos_ms: i64,
+        dur_ms: i64,
+        ended: bool,
+    ) {
+        if !self.enabled()
+            || !lock(&self.settings)
+                .viewing_profiles
+                .iter()
+                .any(|p| p == profile)
+        {
+            return;
+        }
+        let seen = lock(&self.viewing).report(now, profile, session, title, pos_ms, dur_ms, ended);
+        self.write_observed(seen);
+    }
+
+    fn write_observed(&self, seen: Observed) {
+        let day = day_now();
+        for (profile, title, start_ms, end_ms, dur_ms) in seen.intervals {
+            self.send(Job::Interval {
+                day,
+                profile,
+                title,
+                start_ms,
+                end_ms,
+                dur_ms,
+            });
+        }
+        for (profile, title, ev) in seen.events {
+            self.send(Job::Event {
+                day,
+                profile,
+                title,
+                ev,
+            });
+        }
+    }
+
+    /// Changes settings from an admin's request; answers the new settings.
+    pub fn update(&self, b: &Value) -> Result<Settings, String> {
+        let mut s = lock(&self.settings).clone();
+        if let Some(d) = b.get("diagnostics").and_then(Value::bool) {
+            s.diagnostics = d;
+        }
+        if let (p, Some(on)) = (b.s("profile"), b.get("viewing").and_then(Value::bool)) {
+            if p.is_empty() {
+                return Err("profile is needed with viewing".into());
+            }
+            s.viewing_profiles.retain(|x| x != p);
+            if on {
+                s.viewing_profiles.push(p.to_string());
+            }
+        }
+        for (k, slot) in [
+            ("keep_diagnostics_days", &mut s.keep_diagnostics_days),
+            ("keep_viewing_days", &mut s.keep_viewing_days),
+        ] {
+            if let Some(n) = b.get(k).and_then(Value::num) {
+                if !(1.0..=3650.0).contains(&n) {
+                    return Err(format!("{k} must be 1-3650"));
+                }
+                *slot = n as u32;
+            }
+        }
+        if let Some(path) = &self.settings_path {
+            let tmp = path.with_extension("json.tmp");
+            std::fs::write(&tmp, s.to_json().to_json())
+                .and_then(|_| std::fs::rename(&tmp, path))
+                .map_err(|e| format!("couldn't save telemetry settings: {e}"))?;
+        }
+        *lock(&self.settings) = s.clone();
+        self.send(Job::Prune(s.clone()));
+        Ok(s)
+    }
+
+    /// Deletes kept rows now: playback health, viewing (one profile's, or all), or both.
+    pub fn delete(&self, diagnostics: bool, viewing: bool, profile: Option<&str>) {
+        if viewing {
+            let mut v = lock(&self.viewing);
+            match profile {
+                Some(p) => {
+                    v.tracks.retain(|_, t| t.profile != p);
+                    v.stopped.retain(|(pp, _), _| pp != p);
+                }
+                None => *v = Viewing::default(),
+            }
+        }
+        self.send(Job::Delete {
+            diagnostics,
+            viewing,
+            profile: profile.map(str::to_string),
+        });
+        self.flush();
+    }
+
+    fn read(&self) -> Option<Connection> {
+        let c = Connection::open_with_flags(
+            self.path.as_ref()?,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .ok()?;
+        let _ = c.busy_timeout(Duration::from_secs(2));
+        Some(c)
+    }
+
+    /// Playback health by app version, platform and source: attempts, how they ended, and
+    /// startup (median and 90th percentile, ms) and stalls.
+    pub fn health(&self) -> Value {
+        let mut v = Value::obj();
+        v.push("enabled", self.enabled());
+        v.push("settings", self.settings().to_json());
+        v.push("dropped", self.dropped.load(Ordering::Relaxed) as i64);
+        let mut groups: Vec<Value> = Vec::new();
+        if let Some(c) = self.read() {
+            type Row = (String, String, String, String, Option<i64>, i64, i64);
+            let rows: Vec<Row> = c
+                .prepare(
+                    "SELECT app_version, platform, source, outcome, startup_ms, stalls, stall_ms
+                     FROM attempts",
+                )
+                .and_then(|mut st| {
+                    st.query_map([], |r| {
+                        Ok((
+                            r.get::<_, Option<String>>(0)?.unwrap_or_default(),
+                            r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                            r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                            r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                            r.get(4)?,
+                            r.get::<_, Option<i64>>(5)?.unwrap_or(0),
+                            r.get::<_, Option<i64>>(6)?.unwrap_or(0),
+                        ))
+                    })?
+                    .collect()
+                })
+                .unwrap_or_default();
+            let mut by: std::collections::BTreeMap<(String, String, String), Vec<&Row>> =
+                Default::default();
+            for r in &rows {
+                by.entry((r.0.clone(), r.1.clone(), r.2.clone()))
+                    .or_default()
+                    .push(r);
+            }
+            for ((ver, plat, src), rs) in by {
+                let mut g = Value::obj();
+                g.push("app_version", ver.as_str());
+                g.push("platform", plat.as_str());
+                g.push("source", src.as_str());
+                g.push("attempts", rs.len() as i64);
+                let mut outcomes = Value::obj();
+                let mut names: Vec<&str> = rs.iter().map(|r| r.3.as_str()).collect();
+                names.sort_unstable();
+                names.dedup();
+                for o in names {
+                    outcomes.push(o, rs.iter().filter(|r| r.3 == o).count() as i64);
+                }
+                g.push("outcomes", outcomes);
+                let mut starts: Vec<i64> = rs.iter().filter_map(|r| r.4).collect();
+                starts.sort_unstable();
+                if !starts.is_empty() {
+                    g.push("startup_p50_ms", pct(&starts, 50));
+                    g.push("startup_p90_ms", pct(&starts, 90));
+                }
+                g.push("stalls", rs.iter().map(|r| r.5).sum::<i64>());
+                g.push("stall_ms", rs.iter().map(|r| r.6).sum::<i64>());
+                groups.push(g);
+            }
+        }
+        v.push("groups", groups);
+        v
+    }
+
+    /// One profile's viewing: per title, time watched and what happened; with `title`, also
+    /// a 50-step heatmap of how often each part was watched. Only opted-in profiles have any.
+    pub fn viewing(&self, profile: &str, title: Option<&str>) -> Value {
+        let mut v = Value::obj();
+        v.push("profile", profile);
+        v.push(
+            "collecting",
+            self.settings()
+                .viewing_profiles
+                .iter()
+                .any(|p| p == profile),
+        );
+        let Some(c) = self.read() else {
+            v.push("titles", Vec::<Value>::new());
+            return v;
+        };
+        let titles: Vec<(String, i64, i64)> = c
+            .prepare(
+                "SELECT title, SUM(end_ms - start_ms), MAX(dur_ms) FROM intervals
+                 WHERE profile = ?1 GROUP BY title ORDER BY MAX(day) DESC LIMIT 200",
+            )
+            .and_then(|mut st| {
+                st.query_map([profile], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                    .collect()
+            })
+            .unwrap_or_default();
+        let counts: HashMap<(String, String), i64> = c
+            .prepare(
+                "SELECT title, kind, COUNT(*) FROM view_events WHERE profile = ?1
+                 GROUP BY title, kind",
+            )
+            .and_then(|mut st| {
+                st.query_map([profile], |r| Ok(((r.get(0)?, r.get(1)?), r.get(2)?)))?
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut seen = HashSet::new();
+        let mut list = Vec::new();
+        let mut row = |t: &str, watched: i64, dur: i64| {
+            let mut o = Value::obj();
+            o.push("title", t);
+            o.push("watched_ms", watched);
+            o.push("duration_ms", dur);
+            for k in [
+                "pause",
+                "seek_forward",
+                "rewind",
+                "resume",
+                "abandon",
+                "complete",
+            ] {
+                o.push(
+                    k,
+                    counts
+                        .get(&(t.to_string(), k.to_string()))
+                        .copied()
+                        .unwrap_or(0),
+                );
+            }
+            list.push(o);
+        };
+        for (t, w, d) in &titles {
+            seen.insert(t.clone());
+            row(t, *w, *d);
+        }
+        // Titles with events but no interval yet (completed straight away, say).
+        let extra: HashSet<&String> = counts.keys().map(|(t, _)| t).collect();
+        for t in extra {
+            if !seen.contains(t) {
+                row(t, 0, 0);
+            }
+        }
+        v.push("titles", list);
+        if let Some(t) = title {
+            v.push("heatmap", heatmap(&c, profile, t));
+        }
+        v
+    }
+}
+
+/// How many times each fiftieth of the film was watched (whole passes, by overlap).
+fn heatmap(c: &Connection, profile: &str, title: &str) -> Value {
+    const STEPS: usize = 50;
+    let spans: Vec<(i64, i64, i64)> = c
+        .prepare("SELECT start_ms, end_ms, dur_ms FROM intervals WHERE profile = ?1 AND title = ?2")
+        .and_then(|mut st| {
+            st.query_map(params![profile, title], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?
+            .collect()
+        })
+        .unwrap_or_default();
+    let dur = spans.iter().map(|s| s.2.max(s.1)).max().unwrap_or(0);
+    if dur <= 0 {
+        return Value::Arr(Vec::new());
+    }
+    let step = dur as f64 / STEPS as f64;
+    let mut cells = vec![0f64; STEPS];
+    for (a, b, _) in spans {
+        for (i, cell) in cells.iter_mut().enumerate() {
+            let lo = i as f64 * step;
+            let hi = lo + step;
+            let overlap = (b as f64).min(hi) - (a as f64).max(lo);
+            if overlap > 0.0 {
+                *cell += overlap / step;
+            }
+        }
+    }
+    Value::Arr(
+        cells
+            .into_iter()
+            .map(|c| Value::Num((c * 100.0).round() / 100.0))
+            .collect(),
+    )
+}
+
+fn pct(sorted: &[i64], p: usize) -> i64 {
+    let i = ((sorted.len() - 1) * p + 50) / 100;
+    sorted[i.min(sorted.len() - 1)]
+}
+
+fn writer(conn: Connection, rx: Receiver<Job>, mut settings: Settings) {
+    let mut pruned = Instant::now() - PRUNE_EVERY;
+    loop {
+        if pruned.elapsed() >= PRUNE_EVERY {
+            prune(&conn, &settings);
+            pruned = Instant::now();
+        }
+        let first = match rx.recv_timeout(Duration::from_secs(60)) {
+            Ok(j) => j,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => return,
+        };
+        // Whatever else is waiting goes in the same transaction.
+        let mut jobs = vec![first];
+        while jobs.len() < 256 {
+            match rx.try_recv() {
+                Ok(j) => jobs.push(j),
+                Err(_) => break,
+            }
+        }
+        let mut syncs = Vec::new();
+        let tx = conn.unchecked_transaction();
+        for j in jobs {
+            let r = match j {
+                Job::Attempt(day, a) => conn.execute(
+                    "INSERT INTO attempts VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+                    params![
+                        day,
+                        a.platform,
+                        a.app_version,
+                        a.source,
+                        a.outcome,
+                        a.cause,
+                        a.startup_ms,
+                        a.stalls,
+                        a.stall_ms,
+                        a.seeks,
+                        a.errors,
+                        a.reconnects
+                    ],
+                ),
+                Job::Interval {
+                    day,
+                    profile,
+                    title,
+                    start_ms,
+                    end_ms,
+                    dur_ms,
+                } => conn.execute(
+                    "INSERT INTO intervals VALUES (?1,?2,?3,?4,?5,?6)",
+                    params![day, profile, title, start_ms, end_ms, dur_ms],
+                ),
+                Job::Event {
+                    day,
+                    profile,
+                    title,
+                    ev,
+                } => conn.execute(
+                    "INSERT INTO view_events VALUES (?1,?2,?3,?4,?5,?6)",
+                    params![day, profile, title, ev.kind, ev.pos_ms, ev.to_ms],
+                ),
+                Job::Delete {
+                    diagnostics,
+                    viewing,
+                    profile,
+                } => {
+                    let mut r = Ok(0);
+                    if diagnostics {
+                        r = conn.execute("DELETE FROM attempts", []);
+                    }
+                    if viewing {
+                        r = r.and_then(|_| match &profile {
+                            Some(p) => conn
+                                .execute("DELETE FROM intervals WHERE profile = ?1", [p])
+                                .and_then(|_| {
+                                    conn.execute("DELETE FROM view_events WHERE profile = ?1", [p])
+                                }),
+                            None => conn
+                                .execute("DELETE FROM intervals", [])
+                                .and_then(|_| conn.execute("DELETE FROM view_events", [])),
+                        });
+                    }
+                    r
+                }
+                Job::Prune(s) => {
+                    settings = s;
+                    prune(&conn, &settings);
+                    Ok(0)
+                }
+                Job::Sync(done) => {
+                    syncs.push(done);
+                    Ok(0)
+                }
+            };
+            if let Err(e) = r {
+                eprintln!("core-engine: telemetry write: {e}");
+            }
+        }
+        if let Ok(tx) = tx {
+            let _ = tx.commit();
+        }
+        for s in syncs {
+            let _ = s.try_send(());
+        }
+    }
+}
+
+fn prune(conn: &Connection, s: &Settings) {
+    let today = day_now();
+    let d = today - i64::from(s.keep_diagnostics_days);
+    let v = today - i64::from(s.keep_viewing_days);
+    let _ = conn.execute("DELETE FROM attempts WHERE day < ?1", [d]);
+    let _ = conn.execute("DELETE FROM intervals WHERE day < ?1", [v]);
+    let _ = conn.execute("DELETE FROM view_events WHERE day < ?1", [v]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kinds(o: &Observed) -> Vec<&'static str> {
+        o.events.iter().map(|e| e.2.kind).collect()
+    }
+
+    #[test]
+    fn progress_reports_become_intervals_and_events() {
+        let mut v = Viewing::default();
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut r = |s, pos, ended| v.report(at(s), "p1", "s1", "film", pos, 6_000_000, ended);
+        assert_eq!(r(0, 0, false), Observed::default());
+        // Ten seconds of watching, then a paused stretch.
+        assert!(r(10, 10_000, false).events.is_empty());
+        assert_eq!(kinds(&r(30, 10_000, false)), ["pause"]);
+        assert!(r(40, 20_000, false).events.is_empty());
+        // A jump ahead closes the interval [0, 20 s].
+        let o = r(42, 600_000, false);
+        assert_eq!(kinds(&o), ["seek_forward"]);
+        assert_eq!(o.intervals[0].2..o.intervals[0].3, 0..20_000);
+        // Back a little: a rewind.
+        let o = r(52, 590_000, false);
+        assert_eq!(kinds(&o), ["rewind"]);
+        // Nothing was watched between the jump and the rewind: no interval.
+        assert!(o.intervals.is_empty());
+        let o = r(62, 600_000, true);
+        assert_eq!(kinds(&o), ["complete"]);
+        assert_eq!(o.intervals[0].2..o.intervals[0].3, 590_000..600_000);
+    }
+
+    #[test]
+    fn a_quiet_session_is_abandoned_and_picking_it_up_is_a_resume() {
+        let mut v = Viewing::default();
+        let t0 = Instant::now();
+        v.report(t0, "p1", "a", "film", 100_000, 6_000_000, false);
+        v.report(
+            t0 + Duration::from_secs(10),
+            "p1",
+            "a",
+            "film",
+            110_000,
+            6_000_000,
+            false,
+        );
+        let o = v.sweep(t0 + IDLE + Duration::from_secs(11));
+        assert_eq!(kinds(&o), ["abandon"]);
+        assert_eq!(o.intervals.len(), 1);
+        let o = v.report(t0 + IDLE * 2, "p1", "b", "film", 107_000, 6_000_000, false);
+        assert_eq!(kinds(&o), ["resume"]);
+        // Another profile's stop is not this profile's resume.
+        let o = v.report(t0 + IDLE * 2, "p2", "c", "film", 110_000, 6_000_000, false);
+        assert!(o.events.is_empty());
+    }
+
+    #[test]
+    fn tracks_stay_bounded() {
+        let mut v = Viewing::default();
+        let t0 = Instant::now();
+        for i in 0..(MAX_TRACKS as u64 + 5) {
+            v.report(
+                t0 + Duration::from_millis(i),
+                "p",
+                &format!("s{i}"),
+                "f",
+                5_000,
+                0,
+                false,
+            );
+        }
+        assert_eq!(v.tracks.len(), MAX_TRACKS);
+    }
+
+    fn dir() -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "core-engine-telemetry-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn viewing_is_kept_only_for_opted_in_profiles_and_deletes_at_once() {
+        let d = dir();
+        let t = Telemetry::open(&d);
+        assert!(t.enabled());
+        t.progress("p1", "s", "film", 0, 600_000, false);
+        t.progress("p1", "s", "film", 60_000, 600_000, true);
+        t.flush();
+        assert!(t
+            .viewing("p1", None)
+            .get("titles")
+            .unwrap()
+            .arr()
+            .is_empty());
+
+        let on = json::parse(r#"{"profile":"p1","viewing":true}"#).unwrap();
+        assert_eq!(t.update(&on).unwrap().viewing_profiles, ["p1"]);
+        let t0 = Instant::now();
+        for i in 0..=60 {
+            let s = t0 + Duration::from_secs(i * 10);
+            t.progress_at(s, "p1", "s2", "film", i as i64 * 10_000, 600_000, i == 60);
+        }
+        // Straight to the end: a seek and a completion, not ten minutes watched.
+        t.progress_at(t0, "p1", "s9", "other", 0, 600_000, false);
+        t.progress_at(
+            t0 + Duration::from_secs(1),
+            "p1",
+            "s9",
+            "other",
+            600_000,
+            600_000,
+            true,
+        );
+        t.progress("p2", "s3", "film", 0, 600_000, false);
+        t.flush();
+        let v = t.viewing("p1", Some("film"));
+        let titles = v.get("titles").unwrap().arr();
+        let other = titles.iter().find(|r| r.s("title") == "other").unwrap();
+        assert_eq!(
+            (
+                other.n("watched_ms"),
+                other.n("seek_forward"),
+                other.n("complete")
+            ),
+            (0.0, 1.0, 1.0)
+        );
+        let row = titles.iter().find(|r| r.s("title") == "film").unwrap();
+        assert_eq!((row.n("watched_ms"), row.n("complete")), (600_000.0, 1.0));
+        let heat = v.get("heatmap").unwrap().arr();
+        assert_eq!(heat.len(), 50);
+        assert!(heat.iter().all(|c| c.num() == Some(1.0)), "{heat:?}");
+        assert!(t
+            .viewing("p2", None)
+            .get("titles")
+            .unwrap()
+            .arr()
+            .is_empty());
+
+        // Settings survive a restart.
+        drop(t);
+        let t = Telemetry::open(&d);
+        assert_eq!(t.settings().viewing_profiles, ["p1"]);
+        t.delete(false, true, Some("p1"));
+        assert!(t
+            .viewing("p1", None)
+            .get("titles")
+            .unwrap()
+            .arr()
+            .is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn health_groups_attempts_and_can_be_turned_off() {
+        let d = dir();
+        let t = Telemetry::open(&d);
+        for (ms, outcome) in [(800, "closed"), (1200, "ended"), (3000, "closed")] {
+            t.attempt(AttemptRow {
+                platform: "tv".into(),
+                app_version: "1.0".into(),
+                source: "local_core".into(),
+                outcome: outcome.into(),
+                startup_ms: Some(ms),
+                ..Default::default()
+            });
+        }
+        t.attempt(AttemptRow {
+            platform: "tv".into(),
+            app_version: "1.0".into(),
+            source: "local_core".into(),
+            outcome: "failed_start".into(),
+            cause: "unknown".into(),
+            ..Default::default()
+        });
+        t.flush();
+        let h = t.health();
+        let g = &h.get("groups").unwrap().arr()[0];
+        assert_eq!(g.n("attempts"), 4.0);
+        assert_eq!(g.get("outcomes").unwrap().n("failed_start"), 1.0);
+        assert_eq!(
+            (g.n("startup_p50_ms"), g.n("startup_p90_ms")),
+            (1200.0, 3000.0)
+        );
+
+        let off = json::parse(r#"{"diagnostics":false}"#).unwrap();
+        t.update(&off).unwrap();
+        t.attempt(AttemptRow::default());
+        t.flush();
+        assert_eq!(
+            t.health().get("groups").unwrap().arr()[0].n("attempts"),
+            4.0
+        );
+        t.delete(true, false, None);
+        assert!(t.health().get("groups").unwrap().arr().is_empty());
+        let bad = json::parse(r#"{"keep_viewing_days":0}"#).unwrap();
+        assert!(t.update(&bad).is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}

@@ -1089,3 +1089,97 @@ fn a_players_report_joins_the_engines_record_in_diagnostics() {
     });
     drop(s.lib);
 }
+
+#[test]
+fn telemetry_is_admin_only_opt_in_for_viewing_and_deletes_at_once() {
+    let s = setup(true, |_| {});
+    let a = s.api();
+    let id = cloud_film(&s).s("id").to_string();
+    let profile = s.core.app().profile_id(None).unwrap();
+    for path in ["/api/v2/telemetry", "/api/v2/telemetry/viewing?profile=x"] {
+        assert_eq!(get(a, path, Some(KEY)).status, 403, "{path}");
+    }
+    let h = get(a, "/api/v2/telemetry", Some(ADMIN)).json();
+    assert_eq!(h.get("enabled").unwrap().bool(), Some(true));
+    assert_eq!(
+        h.get("settings")
+            .unwrap()
+            .get("diagnostics")
+            .unwrap()
+            .bool(),
+        Some(true)
+    );
+    assert!(h
+        .get("settings")
+        .unwrap()
+        .get("viewing_profiles")
+        .unwrap()
+        .arr()
+        .is_empty());
+
+    let finish = |session: &str| {
+        let body = format!(
+            r#"{{"id":"{id}","pos":6000000,"dur":6000000,"ended":true,"session":"{session}","seq":1}}"#
+        );
+        assert_eq!(
+            post_json(a, "/api/v1/progress", Some(KEY), &body).status,
+            200
+        );
+        s.core.app().telemetry.flush();
+    };
+    let viewing = || {
+        get(
+            a,
+            &format!("/api/v2/telemetry/viewing?profile={profile}"),
+            Some(ADMIN),
+        )
+        .json()
+    };
+    // Not opted in: nothing kept.
+    finish("s1");
+    assert!(viewing().get("titles").unwrap().arr().is_empty());
+    let on = format!(r#"{{"profile":"{profile}","viewing":true}}"#);
+    let r = post_json(a, "/api/v2/telemetry/settings", Some(ADMIN), &on);
+    assert_eq!(r.status, 200, "{}", r.text());
+    let r = post_json(
+        a,
+        "/api/v2/telemetry/settings",
+        Some(ADMIN),
+        r#"{"profile":"nobody","viewing":true}"#,
+    );
+    assert_eq!(r.status, 404);
+    finish("s2");
+    let v = viewing();
+    assert_eq!(v.get("collecting").unwrap().bool(), Some(true));
+    let t = &v.get("titles").unwrap().arr()[0];
+    assert_eq!((t.s("title"), t.n("complete")), (id.as_str(), 1.0));
+
+    // A finished attempt's diagnostics land in playback health, without a path.
+    let rep = r#"{"attempt":"abcdef0123456789","platform":"tv","app_version":"9.9","report":{"outcome":"failed_start","cause":"unknown","path":"x"}}"#;
+    assert_eq!(post_json(a, "/api/v1/diag", Some(KEY), rep).status, 200);
+    s.core.app().telemetry.flush();
+    let h = get(a, "/api/v2/telemetry", Some(ADMIN));
+    assert!(!h.text().contains("\"x\""), "{}", h.text());
+    let hj = h.json();
+    let g = &hj.get("groups").unwrap().arr()[0];
+    assert_eq!((g.s("platform"), g.s("source")), ("tv", "unknown"));
+    assert_eq!(g.get("outcomes").unwrap().n("failed_start"), 1.0);
+
+    let del = format!(r#"{{"what":"viewing","profile":"{profile}"}}"#);
+    assert_eq!(
+        post_json(a, "/api/v2/telemetry/delete", Some(ADMIN), &del).status,
+        200
+    );
+    assert!(viewing().get("titles").unwrap().arr().is_empty());
+    assert_eq!(
+        post_json(
+            a,
+            "/api/v2/telemetry/delete",
+            Some(ADMIN),
+            r#"{"what":"everything"}"#
+        )
+        .status,
+        400
+    );
+    drop(s.lib);
+}

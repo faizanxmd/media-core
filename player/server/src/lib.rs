@@ -56,6 +56,7 @@ pub mod pair;
 pub mod probe;
 pub mod profiles;
 pub mod system;
+pub mod telemetry;
 pub mod thumbs;
 pub mod thumbs_v2;
 pub mod tmdb;

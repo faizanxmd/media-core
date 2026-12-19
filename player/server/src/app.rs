@@ -224,6 +224,8 @@ pub struct App {
     pub activity: ActivityGate,
     /// Playback diagnostics, in memory only (`/api/v2/diag`).
     pub diag: Arc<crate::diag::Diag>,
+    /// Playback health and opt-in viewing history, in `<state>/v2/telemetry.db`.
+    pub telemetry: Arc<crate::telemetry::Telemetry>,
     /// The disk cache cloud files are read through; `None` with `MEDIA_CORE_CACHE=0`.
     pub cache: Option<Arc<CacheManager>>,
     cat: Arc<CatalogState>,
@@ -268,6 +270,13 @@ impl App {
         let setup_path = state.as_ref().map(|s| s.join("setup.code"));
         let events = Arc::new(Events::load(state.as_deref()));
         let library = Arc::new(open_library(state.as_deref(), &events));
+        // Beside the library (whose opening made the folder); off without a state folder.
+        let telemetry = Arc::new(
+            state
+                .as_deref()
+                .map(|s| crate::telemetry::Telemetry::open(&s.join("v2")))
+                .unwrap_or_default(),
+        );
         sync_local(&library, &catalog, &events);
         profiles.attach_library(library.clone());
         for (profile, w) in profiles.v1_watches() {
@@ -300,6 +309,7 @@ impl App {
             library: library.clone(),
             activity: ActivityGate::new(),
             diag: Arc::default(),
+            telemetry,
             cache: None,
             cat: Arc::new(CatalogState {
                 root: root.to_path_buf(),

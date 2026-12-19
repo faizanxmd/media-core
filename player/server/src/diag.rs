@@ -69,6 +69,8 @@ struct Attempt {
     reports: u32,
     /// The latest report, trimmed to the fields below.
     report: Value,
+    /// Handed to playback health already (it finished).
+    recorded: bool,
 }
 
 #[derive(Default)]
@@ -206,8 +208,13 @@ impl Diag {
         });
     }
 
-    /// An app's report of one attempt (`POST /api/v1/diag`). `device` is who sent it.
-    pub fn report(&self, device: Option<String>, body: &Value) -> Result<(), String> {
+    /// An app's report of one attempt (`POST /api/v1/diag`). `device` is who sent it. The
+    /// first report saying the attempt finished also comes back as a playback health row.
+    pub fn report(
+        &self,
+        device: Option<String>,
+        body: &Value,
+    ) -> Result<Option<crate::telemetry::AttemptRow>, String> {
         let id = body.s("attempt");
         if !valid_id(id) {
             return Err("attempt must be 8-64 letters, digits, - or _".into());
@@ -253,11 +260,12 @@ impl Diag {
         let began = now.checked_sub(age).unwrap_or(now);
         let mut g = self.lock();
         let same = |a: &Attempt| a.id == id && a.device == device;
-        if let Some(a) = g.attempts.iter_mut().find(|a| same(a)) {
+        if let Some(i) = g.attempts.iter().position(same) {
+            let a = &mut g.attempts[i];
             a.heard = now;
             a.reports += 1;
             a.report = kept;
-            return Ok(());
+            return Ok(finished(&mut g, i));
         }
         if g.attempts.len() >= MAX_ATTEMPTS {
             g.attempts.pop_front();
@@ -275,8 +283,10 @@ impl Diag {
             heard: now,
             reports: 1,
             report: kept,
+            recorded: false,
         });
-        Ok(())
+        let i = g.attempts.len() - 1;
+        Ok(finished(&mut g, i))
     }
 
     /// Live and recent attempts, newest first, each with the engine connections it used;
@@ -302,8 +312,7 @@ impl Diag {
             o.push("client", a.report.clone());
             let mut engine = Vec::new();
             for (i, e) in g.engine.iter().enumerate() {
-                let near = e.opened + MATCH_SLACK >= a.began && e.opened <= a.heard;
-                if !a.path.is_empty() && e.path == a.path && e.device == a.device && near {
+                if matches(a, e) {
                     claimed[i] = true;
                     engine.push(engine_json(e, now));
                 }
@@ -431,6 +440,51 @@ pub fn fetch_local(addr: &str, token: Option<&str>) -> Result<Value, String> {
     crate::json::parse(body.trim()).map_err(|e| e.to_string())
 }
 
+fn matches(a: &Attempt, e: &EngineRec) -> bool {
+    let near = e.opened + MATCH_SLACK >= a.began && e.opened <= a.heard;
+    !a.path.is_empty() && e.path == a.path && e.device == a.device && near
+}
+
+/// The health row for attempt `i` if it has just finished: no title, path or device.
+fn finished(g: &mut Inner, i: usize) -> Option<crate::telemetry::AttemptRow> {
+    let a = &g.attempts[i];
+    let outcome = a.report.s("outcome");
+    if a.recorded || matches!(outcome, "" | "starting" | "playing") {
+        return None;
+    }
+    let source = g
+        .engine
+        .iter()
+        .rev()
+        .find(|e| matches(a, e))
+        .map(|e| e.start.as_ref().map_or("not_started", |s| s.kind))
+        .unwrap_or(if a.path.starts_with("api/v1/stream/") {
+            "http"
+        } else {
+            "unknown"
+        });
+    let r = &a.report;
+    let n = |k: &str| r.get(k).and_then(Value::num).map_or(0, |n| n as i64);
+    let row = crate::telemetry::AttemptRow {
+        platform: a.platform.clone(),
+        app_version: a.app_version.clone(),
+        source: source.to_string(),
+        outcome: outcome.to_string(),
+        cause: r.s("cause").to_string(),
+        startup_ms: r
+            .get("first_frame_ms")
+            .and_then(Value::num)
+            .map(|n| n as i64),
+        stalls: n("stalls"),
+        stall_ms: n("stall_ms"),
+        seeks: n("seeks"),
+        errors: n("errors"),
+        reconnects: n("reconnects"),
+    };
+    g.attempts[i].recorded = true;
+    Some(row)
+}
+
 fn engine_json(e: &EngineRec, now: Instant) -> Value {
     let mut o = Value::obj();
     o.push("conn", e.conn as i64);
@@ -537,12 +591,25 @@ mod tests {
         // Closing keeps the final count; a finished attempt moves to recent.
         d.engine_closed(7, Ok(()));
         counter.store(9_999, Ordering::Relaxed);
-        d.report(tv, &body("abcdef0123456789", "item-42", "closed"))
-            .unwrap();
+        let row = d
+            .report(tv.clone(), &body("abcdef0123456789", "item-42", "closed"))
+            .unwrap()
+            .expect("a finished attempt becomes a health row");
+        assert_eq!(
+            (
+                row.source.as_str(),
+                row.outcome.as_str(),
+                row.platform.as_str()
+            ),
+            ("local_core", "closed", "tv")
+        );
+        // Only once.
+        let again = d.report(tv, &body("abcdef0123456789", "item-42", "closed"));
+        assert_eq!(again, Ok(None));
         let v = d.to_json();
         assert!(v.get("live").unwrap().arr().is_empty());
         let r = &v.get("recent").unwrap().arr()[0];
-        assert_eq!(r.n("reports"), 2.0);
+        assert_eq!(r.n("reports"), 3.0);
         let eng = &r.get("engine").unwrap().arr()[0];
         assert_eq!((eng.n("media_bytes_sent"), eng.s("end")), (5000.0, "ok"));
     }

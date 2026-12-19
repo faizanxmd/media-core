@@ -81,6 +81,10 @@ pub const ROUTES: &[(&str, &str)] = &[
     ("GET", "/api/v2/title/{id}"),
     ("GET", "/api/v2/cache"),
     ("GET", "/api/v2/diag"),
+    ("GET", "/api/v2/telemetry"),
+    ("POST", "/api/v2/telemetry/settings"),
+    ("POST", "/api/v2/telemetry/delete"),
+    ("GET", "/api/v2/telemetry/viewing"),
     ("POST", "/api/v2/editions/merge"),
     ("POST", "/api/v2/editions/split"),
     ("POST", "/api/v2/editions/default"),
@@ -666,7 +670,13 @@ pub fn handle(core: &Handle, local: SocketAddr, req: &Request) -> Response {
                 return err(403, "admin");
             }
             match app.profiles.delete(id) {
-                Ok(()) => json(200, &map(vec![("ok", true.into())])),
+                Ok(()) => {
+                    // Its viewing history goes with it, and it stops being collected.
+                    app.telemetry.delete(false, true, Some(id));
+                    let stop = map(vec![("profile", (*id).into()), ("viewing", false.into())]);
+                    let _ = app.telemetry.update(&stop);
+                    json(200, &map(vec![("ok", true.into())]))
+                }
                 Err((s, e)) => err(s, &e),
             }
         }
@@ -714,7 +724,12 @@ pub fn handle(core: &Handle, local: SocketAddr, req: &Request) -> Response {
                 _ => None,
             };
             match app.diag.report(device, &b) {
-                Ok(()) => json(200, &map(vec![("ok", true.into())])),
+                Ok(done) => {
+                    if let Some(row) = done {
+                        app.telemetry.attempt(row);
+                    }
+                    json(200, &map(vec![("ok", true.into())]))
+                }
                 Err(m) => err(400, &m),
             }
         }
@@ -820,6 +835,60 @@ pub fn handle(core: &Handle, local: SocketAddr, req: &Request) -> Response {
                 return err(403, "admin");
             }
             json(200, &app.diag.to_json())
+        }
+        ["api", "v2", "telemetry"] => {
+            only!("GET");
+            if !who.as_ref().is_some_and(Who::is_admin) {
+                return err(403, "admin");
+            }
+            json(200, &app.telemetry.health())
+        }
+        ["api", "v2", "telemetry", "settings"] => {
+            only!("POST");
+            if !who.as_ref().is_some_and(Who::is_admin) {
+                return err(403, "admin");
+            }
+            let b = match body(req) {
+                Ok(b) => b,
+                Err(r) => return r,
+            };
+            let p = b.s("profile");
+            if !p.is_empty() && app.profile_id(Some(p)).as_deref() != Some(p) {
+                return err(404, "no such profile");
+            }
+            match app.telemetry.update(&b) {
+                Ok(_) => json(200, &app.telemetry.health()),
+                Err(m) => err(400, &m),
+            }
+        }
+        ["api", "v2", "telemetry", "delete"] => {
+            only!("POST");
+            if !who.as_ref().is_some_and(Who::is_admin) {
+                return err(403, "admin");
+            }
+            let b = match body(req) {
+                Ok(b) => b,
+                Err(r) => return r,
+            };
+            let (diagnostics, viewing) = match b.s("what") {
+                "diagnostics" => (true, false),
+                "viewing" => (false, true),
+                "all" => (true, true),
+                _ => return err(400, "what must be diagnostics, viewing or all"),
+            };
+            let profile = Some(b.s("profile")).filter(|p| !p.is_empty());
+            app.telemetry.delete(diagnostics, viewing, profile);
+            json(200, &map(vec![("ok", true.into())]))
+        }
+        ["api", "v2", "telemetry", "viewing"] => {
+            only!("GET");
+            if !who.as_ref().is_some_and(Who::is_admin) {
+                return err(403, "admin");
+            }
+            let Some(p) = req.query("profile").filter(|p| !p.is_empty()) else {
+                return err(400, "profile is needed");
+            };
+            json(200, &app.telemetry.viewing(p, req.query("title")))
         }
         ["api", "v2", "editions", "merge"] => {
             only!("POST");
@@ -1423,7 +1492,18 @@ fn progress(core: &Handle, req: &Request) -> Response {
         res = retry;
     }
     match res {
-        Ok(s) => json(200, &s.to_wstate().to_json()),
+        Ok(s) => {
+            // Viewing history, for profiles that opted in (a cheap check otherwise).
+            app.telemetry.progress(
+                &profile,
+                order.map_or("", |(s, _)| s),
+                id,
+                report.pos_ms,
+                report.dur_ms,
+                ended,
+            );
+            json(200, &s.to_wstate().to_json())
+        }
         Err(library::Error::NotFound(_) | library::Error::Invalid(_)) => err(404, "unknown item"),
         Err(e) => err(500, &e.to_string()),
     }

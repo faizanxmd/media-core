@@ -20,10 +20,11 @@ blamed on Wi-Fi), and bytes the engine sent are never read as "watched".
 
 ## 2. Local telemetry
 
-- [ ] Background, bounded writer to `<state>/v2/telemetry.db`; settings, retention, delete
-- [ ] Diagnostics aggregates by version, device kind and source (default on, opt-out)
-- [ ] Viewing intervals from progress reports, opt-in per profile: pause, seek, rewind,
-      abandonment, resume, completion; per-title heatmaps
+- [x] Background, bounded writer to `<state>/v2/telemetry.db`; settings, retention, delete
+- [x] Playback health by app version, platform and source (default on, opt-out)
+- [x] Viewing intervals from progress reports, opt-in per profile: pause, seek, rewind,
+      abandonment, resume, completion; per-title heatmaps (`/api/v2/telemetry/viewing`)
+- [ ] Viewing view in the web manager (API only today)
 - [ ] Track and edition choices, browsing (opt-in)
 
 ## 3. Reproduce and measure

@@ -397,6 +397,8 @@ td.y,td.f{color:var(--ink2)}
           <div><div class="lbl">Recent problems<span class="spacer"></span><button class="tlink hide" id="btnEvClear" type="button">Clear</button></div><div id="events"></div></div>
         </div>
         <div class="lbl">Playback attempts</div><div id="attempts"></div>
+        <div class="lbl">Playback health<span class="spacer"></span><label class="tlink"><input type="checkbox" id="tmDiag"> Keep</label><button class="tlink" id="tmDiagDel" type="button">Delete</button></div><div id="health"></div>
+        <div class="lbl">Viewing history <small>(per profile, off unless turned on; stays on this server)</small></div><div id="viewing"></div>
         <div class="engine">
           <span class="num" id="engine"></span><span class="spacer"></span>
           <button class="btn sm" id="btnRescan" type="button">Rescan</button>
@@ -1627,6 +1629,7 @@ window.revoke = async (btn, id, name) => {
 async function loadSystem() {
   const [, pl, ev, tl, dg] = await Promise.all([loadStrip(), api('/api/playing'), api('/api/events'), api('/api/tools').catch(() => null), api('/api/v2/diag').catch(() => null)]);
   paintAttempts(dg);
+  paintTelemetry().catch(() => {});
   const m = sys.machine || {}, d = m.disk || {}, mem = m.memory || {};
   // Silent while healthy: a row only for a missing tool, TMDB without a key, or a full disk.
   const warns = [];
@@ -1676,6 +1679,36 @@ function paintAttempts(dg) {
     return `<div class="line"><span class="w">${esc(name(a.device))}</span><span class="msg ${bad ? 'err' : ''}" title="${esc(a.path)}">${esc(OUTCOME[c.outcome] || c.outcome || '?')}${why}</span><span class="x num">${esc(bits)}</span></div>`;
   }).join('')}</div>` : `<div class="none">None yet</div>`);
 }
+/* Local telemetry: health by version, platform and source; viewing history per profile (opt-in). */
+async function paintTelemetry() {
+  const [h, pr] = await Promise.all([api('/api/v2/telemetry'), api('/api/v1/profiles')]);
+  if (!h.enabled) { setHtml($('health'), `<div class="none">Off (no state folder)</div>`); setHtml($('viewing'), ''); return; }
+  $('tmDiag').checked = !!h.settings.diagnostics;
+  const groups = h.groups || [];
+  setHtml($('health'), groups.length ? `<div>${groups.map(g => {
+    const o = g.outcomes || {}, bad = (o.failed_start || 0) + (o.failed || 0);
+    const bits = [`${g.attempts} plays`, bad ? `${bad} failed` : '', g.startup_p50_ms != null ? `start ${(g.startup_p50_ms / 1000).toFixed(1)}s (90%: ${(g.startup_p90_ms / 1000).toFixed(1)}s)` : '', g.stalls ? `${g.stalls} stalls` : ''].filter(Boolean).join(' · ');
+    return `<div class="line"><span class="w">${esc(g.platform || '?')} ${esc(g.app_version || '')}</span><span class="t">${esc(g.source)}</span><span class="x num">${esc(bits)}</span></div>`;
+  }).join('')}</div>` : `<div class="none">Nothing yet</div>`);
+  const on = new Set(h.settings.viewing_profiles || []);
+  setHtml($('viewing'), `<div>${(pr.profiles || []).map(p => `<div class="line"><span class="w">${esc(p.name)}</span>
+    <label class="t"><input type="checkbox" data-vp="${esc(p.id)}" ${on.has(p.id) ? 'checked' : ''}> Keep</label>
+    <span class="x"><button class="tlink" data-vd="${esc(p.id)}" type="button">Delete</button></span></div>`).join('')}</div>`);
+  document.querySelectorAll('[data-vp]').forEach(b => b.onchange = async () => {
+    try { await api('/api/v2/telemetry/settings', 'POST', { profile: b.dataset.vp, viewing: b.checked }); } catch (err) { fail(err); }
+  });
+  document.querySelectorAll('[data-vd]').forEach(b => b.onclick = async () => {
+    if (!confirm('Delete this profile\'s viewing history?')) return;
+    try { await api('/api/v2/telemetry/delete', 'POST', { what: 'viewing', profile: b.dataset.vd }); toast('Deleted'); } catch (err) { fail(err); }
+  });
+}
+$('tmDiag').onchange = async () => {
+  try { await api('/api/v2/telemetry/settings', 'POST', { diagnostics: $('tmDiag').checked }); } catch (err) { fail(err); }
+};
+$('tmDiagDel').onclick = async () => {
+  if (!confirm('Delete playback health history?')) return;
+  try { await api('/api/v2/telemetry/delete', 'POST', { what: 'diagnostics' }); toast('Deleted'); paintTelemetry(); } catch (err) { fail(err); }
+};
 $('btnEvClear').onclick = async () => { try { await api('/api/events/clear', 'POST'); loadSystem(); } catch (err) { fail(err); } };
 $('btnSync').onclick = async () => {
   const b = $('btnSync'); b.disabled = true;
