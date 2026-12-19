@@ -85,6 +85,7 @@ pub const ROUTES: &[(&str, &str)] = &[
     ("POST", "/api/v2/telemetry/settings"),
     ("POST", "/api/v2/telemetry/delete"),
     ("GET", "/api/v2/telemetry/viewing"),
+    ("GET", "/api/v2/telemetry/attempts"),
     ("POST", "/api/v2/editions/merge"),
     ("POST", "/api/v2/editions/split"),
     ("POST", "/api/v2/editions/default"),
@@ -139,6 +140,16 @@ fn json(status: u16, v: &Value) -> Response {
     let mut body = v.to_json().into_bytes();
     body.push(b'\n');
     Response::new(status, "application/json", body).header("Cache-Control", "no-store")
+}
+
+/// Hands attempts that went quiet without a final report to playback health; true if any.
+fn record_unfinished(app: &crate::app::App) -> bool {
+    let rows = app.diag.sweep_unfinished();
+    let any = !rows.is_empty();
+    for row in rows {
+        app.telemetry.attempt(row);
+    }
+    any
 }
 
 /// A JSON object from pairs, keys sorted (as Go writes a map).
@@ -671,11 +682,22 @@ pub fn handle(core: &Handle, local: SocketAddr, req: &Request) -> Response {
             }
             match app.profiles.delete(id) {
                 Ok(()) => {
-                    // Its viewing history goes with it, and it stops being collected.
-                    app.telemetry.delete(false, true, Some(id));
+                    // Its viewing history stops being collected, then goes with it. The
+                    // profile is gone either way; a failure here says so, and the admin
+                    // telemetry delete endpoint can retry with the same id.
                     let stop = map(vec![("profile", (*id).into()), ("viewing", false.into())]);
-                    let _ = app.telemetry.update(&stop);
-                    json(200, &map(vec![("ok", true.into())]))
+                    let done = app
+                        .telemetry
+                        .update(&stop)
+                        .map(drop)
+                        .and_then(|()| app.telemetry.delete(false, true, Some(id)));
+                    match done {
+                        Ok(()) => json(200, &map(vec![("ok", true.into())])),
+                        Err(e) => err(
+                            500,
+                            &format!("profile deleted, but not its viewing history: {e}"),
+                        ),
+                    }
                 }
                 Err((s, e)) => err(s, &e),
             }
@@ -755,6 +777,7 @@ pub fn handle(core: &Handle, local: SocketAddr, req: &Request) -> Response {
                     if let Some(row) = done.health {
                         app.telemetry.attempt(row);
                     }
+                    record_unfinished(app);
                     // Track choices: kept only for a profile with viewing history on.
                     if let Some(p) = app.profile_id(selected_profile(req)) {
                         for (kind, what, picked) in done.choices {
@@ -877,6 +900,7 @@ pub fn handle(core: &Handle, local: SocketAddr, req: &Request) -> Response {
             if !who.as_ref().is_some_and(Who::is_admin) {
                 return err(403, "admin");
             }
+            record_unfinished(app);
             json(200, &app.diag.to_json())
         }
         ["api", "v2", "telemetry"] => {
@@ -884,7 +908,28 @@ pub fn handle(core: &Handle, local: SocketAddr, req: &Request) -> Response {
             if !who.as_ref().is_some_and(Who::is_admin) {
                 return err(403, "admin");
             }
+            if record_unfinished(app) {
+                app.telemetry.flush();
+            }
             json(200, &app.telemetry.health())
+        }
+        ["api", "v2", "telemetry", "attempts"] => {
+            only!("GET");
+            if !who.as_ref().is_some_and(Who::is_admin) {
+                return err(403, "admin");
+            }
+            if record_unfinished(app) {
+                app.telemetry.flush();
+            }
+            let num = |k: &str, def: u32| {
+                req.query(k)
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .unwrap_or(def)
+            };
+            json(
+                200,
+                &app.telemetry.attempts(num("days", 30), num("limit", 500)),
+            )
         }
         ["api", "v2", "telemetry", "settings"] => {
             only!("POST");
@@ -920,8 +965,10 @@ pub fn handle(core: &Handle, local: SocketAddr, req: &Request) -> Response {
                 _ => return err(400, "what must be diagnostics, viewing or all"),
             };
             let profile = Some(b.s("profile")).filter(|p| !p.is_empty());
-            app.telemetry.delete(diagnostics, viewing, profile);
-            json(200, &map(vec![("ok", true.into())]))
+            match app.telemetry.delete(diagnostics, viewing, profile) {
+                Ok(()) => json(200, &map(vec![("ok", true.into())])),
+                Err(e) => err(500, &e),
+            }
         }
         ["api", "v2", "telemetry", "viewing"] => {
             only!("GET");

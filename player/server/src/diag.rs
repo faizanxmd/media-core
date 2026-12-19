@@ -28,6 +28,10 @@ const MATCH_SLACK: Duration = Duration::from_secs(150);
 /// A connection may open a little after an attempt's latest report (a reconnect between
 /// reports is caught by the next one; a finished attempt's window closes here).
 const REPORT_GRACE: Duration = Duration::from_secs(5);
+/// A starting or playing attempt not heard from in this long, with none of its engine
+/// connections still open, is kept as `unfinished`. The apps report every 30 s while a
+/// session lives, paused or not, so this is twenty missed reports.
+pub const UNFINISHED_AFTER: Duration = Duration::from_secs(10 * 60);
 
 /// How a connection began on the engine.
 #[derive(Clone, Debug, Default)]
@@ -103,10 +107,19 @@ struct Attempt {
     reports: u32,
     /// The latest report, trimmed to the fields below.
     report: Value,
-    /// Handed to playback health already (it finished).
-    recorded: bool,
+    /// What playback health has of it so far.
+    recorded: Recorded,
     /// Track choices up to this time (ms into the attempt) have been handed on.
     choices_upto: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Recorded {
+    No,
+    /// Kept as `unfinished`: a later final report replaces that row.
+    Unfinished,
+    /// Its final report is kept.
+    Final,
 }
 
 /// What one app report adds beyond the live view.
@@ -377,6 +390,11 @@ impl Diag {
             a.heard = now;
             a.reports += 1;
             a.report = kept;
+            // Heard from again after it was kept as unfinished: still going, or about to say
+            // how it ended; either way its row is replaced, never added to.
+            if a.recorded == Recorded::Unfinished {
+                a.recorded = Recorded::No;
+            }
             return Ok(reported(&mut g, i));
         }
         if g.attempts.len() >= MAX_ATTEMPTS {
@@ -395,11 +413,48 @@ impl Diag {
             heard: now,
             reports: 1,
             report: kept,
-            recorded: false,
+            recorded: Recorded::No,
             choices_upto: -1.0,
         });
         let i = g.attempts.len() - 1;
         Ok(reported(&mut g, i))
+    }
+
+    /// Attempts that stopped reporting while starting or playing, with none of their engine
+    /// connections still open, as `unfinished` health rows: once each, until heard from again.
+    /// Not a crash: the app may have been closed, lost the network or the TV turned off.
+    pub fn sweep_unfinished(&self) -> Vec<crate::telemetry::AttemptRow> {
+        self.sweep_unfinished_at(Instant::now())
+    }
+
+    /// `sweep_unfinished`, saying what time it is.
+    pub fn sweep_unfinished_at(&self, now: Instant) -> Vec<crate::telemetry::AttemptRow> {
+        let mut g = self.lock();
+        let quiet: Vec<usize> = (0..g.attempts.len())
+            .filter(|&i| {
+                let a = &g.attempts[i];
+                a.recorded == Recorded::No
+                    && running(a.report.s("outcome"))
+                    && now.saturating_duration_since(a.heard) >= UNFINISHED_AFTER
+            })
+            .collect();
+        if quiet.is_empty() {
+            return Vec::new();
+        }
+        let owner = assign(&g);
+        let mut rows = Vec::new();
+        for i in quiet {
+            let busy = g.engine.iter().enumerate().any(|(ei, e)| {
+                owner[ei] == Owner::Attempt(i) && (e.closed.is_none() || e.active > 0)
+            });
+            if busy {
+                continue;
+            }
+            let last = g.attempts[i].report.s("outcome").to_string();
+            rows.push(health_row(&g, &owner, i, "unfinished", &last, false));
+            g.attempts[i].recorded = Recorded::Unfinished;
+        }
+        rows
     }
 
     /// Live and recent attempts, newest first, each with the engine connections it used;
@@ -430,9 +485,7 @@ impl Diag {
                 }
             }
             o.push("engine", engine);
-            let outcome = a.report.s("outcome");
-            let running = matches!(outcome, "starting" | "playing");
-            if running && now.duration_since(a.heard) < LIVE_FOR {
+            if running(a.report.s("outcome")) && now.duration_since(a.heard) < LIVE_FOR {
                 live.push(o);
             } else {
                 recent.push(o);
@@ -458,6 +511,10 @@ impl Diag {
         v.push("engine_only", unclaimed);
         v
     }
+}
+
+fn running(outcome: &str) -> bool {
+    matches!(outcome, "starting" | "playing")
 }
 
 /// `/api/v2/diag` as a few plain lines, newest first: for `core-engine diag` and agents.
@@ -706,10 +763,27 @@ fn reported(g: &mut Inner, i: usize) -> Reported {
 fn finished(g: &mut Inner, i: usize) -> Option<crate::telemetry::AttemptRow> {
     let a = &g.attempts[i];
     let outcome = a.report.s("outcome");
-    if a.recorded || matches!(outcome, "" | "starting" | "playing") {
+    if a.recorded == Recorded::Final || outcome.is_empty() || running(outcome) {
         return None;
     }
     let owner = assign(g);
+    let (outcome, cause) = (outcome.to_string(), a.report.s("cause").to_string());
+    let row = health_row(g, &owner, i, &outcome, &cause, true);
+    g.attempts[i].recorded = Recorded::Final;
+    Some(row)
+}
+
+/// Attempt `i`'s health row from its latest report and the engine connection it used.
+/// Figures the report didn't carry stay unknown.
+fn health_row(
+    g: &Inner,
+    owner: &[Owner],
+    i: usize,
+    outcome: &str,
+    cause: &str,
+    final_report: bool,
+) -> crate::telemetry::AttemptRow {
+    let a = &g.attempts[i];
     let engine = g
         .engine
         .iter()
@@ -724,33 +798,37 @@ fn finished(g: &mut Inner, i: usize) -> Option<crate::telemetry::AttemptRow> {
         None => "unknown",
     };
     let r = &a.report;
-    let n = |k: &str| r.get(k).and_then(Value::num).map_or(0, |n| n as i64);
-    let row = crate::telemetry::AttemptRow {
+    let num = |k: &str| r.get(k).and_then(Value::num).map(|n| n as i64);
+    let n = |k: &str| num(k).unwrap_or(0);
+    crate::telemetry::AttemptRow {
+        attempt: a.id.clone(),
+        final_report,
+        engine_version: crate::VERSION.to_string(),
+        engine_build: crate::telemetry::engine_build().to_string(),
         platform: a.platform.clone(),
         app_version: a.app_version.clone(),
         source: source.to_string(),
         outcome: outcome.to_string(),
-        cause: r.s("cause").to_string(),
-        startup_ms: r
-            .get("first_frame_ms")
-            .and_then(Value::num)
-            .map(|n| n as i64),
+        cause: cause.to_string(),
+        startup_ms: num("first_frame_ms"),
         stalls: n("stalls"),
         stall_ms: n("stall_ms"),
         seeks: n("seeks"),
         errors: n("errors"),
         reconnects: n("reconnects"),
         seek_ms: (n("seeks") > 0 && n("last_seek_ms") > 0).then(|| n("last_seek_ms")),
-        played_ms: r
-            .get("first_frame_ms")
-            .and_then(Value::num)
-            .map(|f| (n("age_ms") - f as i64).max(0)),
+        played_ms: num("first_frame_ms").map(|f| (n("age_ms") - f).max(0)),
         open_ms: started.map(|s| s.open_ms as i64),
         warmth: started.map_or("", |s| s.warmth).to_string(),
         shadow_read_ahead: r.s("shadow_read_ahead").to_string(),
-    };
-    g.attempts[i].recorded = true;
-    Some(row)
+        network_rate: num("network_rate"),
+        network_trouble: num("network_trouble"),
+        buffer_ahead_ms: num("buffer_ahead_ms"),
+        frames_shown: num("frames_shown"),
+        frames_dropped: num("frames_dropped"),
+        video_decoder: r.s("video_decoder").to_string(),
+        audio_path: r.s("audio_path").to_string(),
+    }
 }
 
 fn engine_json(e: &EngineRec, now: Instant) -> Value {
@@ -1067,5 +1145,51 @@ mod tests {
     fn paths_compare_without_slashes_or_queries() {
         assert_eq!(norm_path("/Movies/A.mkv?token=x"), "Movies/A.mkv");
         assert_eq!(norm_path("id#frag"), "id");
+    }
+
+    #[test]
+    fn a_quiet_attempt_is_kept_once_as_unfinished_unless_its_connection_is_open() {
+        let d = Diag::default();
+        let tv = Some("tv".to_string());
+        let playing = parse(
+            r#"{"attempt":"attempt-quiet-1","platform":"tv","app_version":"1","path":"film",
+            "report":{"outcome":"playing","age_ms":60000,"first_frame_ms":900,
+            "network_rate":2500000,"buffer_ahead_ms":30000,"video_decoder":"c2.hw.hevc"}}"#,
+        )
+        .unwrap();
+        d.engine_open(1, tv.clone(), "film");
+        assert_eq!(d.report(tv.clone(), &playing).unwrap().health, None);
+        let later = Instant::now() + UNFINISHED_AFTER + Duration::from_secs(1);
+        // Still streaming from the engine: active playback, not lost.
+        assert!(d.sweep_unfinished_at(later).is_empty());
+        assert!(d.sweep_unfinished_at(Instant::now()).is_empty());
+        d.engine_closed(1, Ok(()));
+        let rows = d.sweep_unfinished_at(later);
+        assert_eq!(rows.len(), 1);
+        let r = &rows[0];
+        assert_eq!(
+            (r.outcome.as_str(), r.cause.as_str(), r.final_report),
+            ("unfinished", "playing", false)
+        );
+        assert_eq!(
+            (r.network_rate, r.buffer_ahead_ms, r.frames_dropped),
+            (Some(2_500_000), Some(30_000), None)
+        );
+        assert_eq!(r.video_decoder, "c2.hw.hevc");
+        assert_eq!(r.engine_version, crate::VERSION);
+        assert!(d.sweep_unfinished_at(later).is_empty(), "once only");
+        // The final report comes after all: the same attempt, now final.
+        let closed = parse(
+            r#"{"attempt":"attempt-quiet-1","platform":"tv","path":"film",
+            "report":{"outcome":"closed","age_ms":70000,"first_frame_ms":900}}"#,
+        )
+        .unwrap();
+        let fin = d.report(tv.clone(), &closed).unwrap().health.unwrap();
+        assert_eq!(
+            (fin.attempt.as_str(), fin.final_report),
+            ("attempt-quiet-1", true)
+        );
+        assert!(d.report(tv, &closed).unwrap().health.is_none());
+        assert!(d.sweep_unfinished_at(later).is_empty());
     }
 }

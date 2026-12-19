@@ -2,15 +2,19 @@
 //! are watched. Everything stays in `<state>/v2/telemetry.db`; nothing is sent anywhere.
 //!
 //! - **Playback health** (on unless turned off): one row per finished attempt from the apps'
-//!   diagnostics: day, platform, app version, source (local, cloud, HTTP), outcome, cause and
-//!   timings. No title, path or device id.
+//!   diagnostics: day, platform, app and engine version, source (local, cloud, HTTP), outcome,
+//!   cause, timings and the player's last network, buffer, frame and decoder figures (unknown
+//!   stays empty, never 0). An attempt that stopped reporting without a final report is kept as
+//!   `unfinished`; a late final report replaces that row rather than adding one. No title, path
+//!   or device id.
 //! - **Viewing** (off unless a profile opts in): watched intervals and pause, seek, rewind,
 //!   resume, abandonment and completion, worked out from the progress reports the apps send
 //!   anyway, keyed by profile and item id, dated by day only.
 //!
 //! Writes go through a bounded queue to one background thread: a full queue drops the row
-//! (and counts it), so a slow disk never holds up a progress report or playback. Old rows go
-//! after `keep_*_days`; deleting is immediate.
+//! (and counts it), so a slow disk never holds up a progress report or playback. Rows the
+//! database refused are counted too, with the last error. Old rows go after `keep_*_days`;
+//! deleting waits for the database and says whether it worked.
 
 use crate::json::{self, Value};
 use rusqlite::{params, Connection};
@@ -90,6 +94,14 @@ impl Settings {
 /// One finished playback attempt, as playback health keeps it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AttemptRow {
+    /// The app's attempt id: one row each, so a late final report replaces an `unfinished` one.
+    pub attempt: String,
+    /// False: the app stopped reporting before it said how the attempt ended (`unfinished`).
+    pub final_report: bool,
+    /// This engine's release version, and its build stamp (`engine_build`) to tell local
+    /// builds of one version apart.
+    pub engine_version: String,
+    pub engine_build: String,
     pub platform: String,
     pub app_version: String,
     pub source: String,
@@ -110,6 +122,29 @@ pub struct AttemptRow {
     pub warmth: String,
     /// What the shadow read-ahead rule would have done (`coreplayer::engine::diag`).
     pub shadow_read_ahead: String,
+    /// The player's figures at its last report; none when it didn't send them.
+    /// Network rate in bytes a second, and how often the network was in trouble.
+    pub network_rate: Option<i64>,
+    pub network_trouble: Option<i64>,
+    pub buffer_ahead_ms: Option<i64>,
+    pub frames_shown: Option<i64>,
+    pub frames_dropped: Option<i64>,
+    pub video_decoder: String,
+    pub audio_path: String,
+}
+
+/// A stamp of the running engine binary (its modified time, unix seconds): `crate::VERSION`
+/// is the release's, and local builds of one version share it.
+pub fn engine_build() -> &'static str {
+    static STAMP: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    STAMP.get_or_init(|| {
+        std::env::current_exe()
+            .and_then(std::fs::metadata)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(String::new(), |d| d.as_secs().to_string())
+    })
 }
 
 struct HealthRow {
@@ -125,12 +160,18 @@ struct HealthRow {
     played_ms: Option<i64>,
     open_ms: Option<i64>,
     shadow: String,
+    engine_version: String,
+    network_rate: Option<i64>,
+    buffer_ahead_ms: Option<i64>,
+    frames_shown: Option<i64>,
+    frames_dropped: Option<i64>,
 }
 
 fn health_rows(c: &Connection) -> Vec<HealthRow> {
     c.prepare(
         "SELECT app_version, platform, source, outcome, startup_ms, stalls, stall_ms, seek_ms,
-         played_ms, open_ms, day, shadow_read_ahead FROM attempts",
+         played_ms, open_ms, day, shadow_read_ahead, engine_version, network_rate,
+         buffer_ahead_ms, frames_shown, frames_dropped FROM attempts",
     )
     .and_then(|mut st| {
         st.query_map([], |r| {
@@ -148,6 +189,11 @@ fn health_rows(c: &Connection) -> Vec<HealthRow> {
                 open_ms: r.get(9)?,
                 day: r.get(10)?,
                 shadow: s(11)?,
+                engine_version: s(12)?,
+                network_rate: r.get(13)?,
+                buffer_ahead_ms: r.get(14)?,
+                frames_shown: r.get(15)?,
+                frames_dropped: r.get(16)?,
             })
         })?
         .collect()
@@ -166,6 +212,11 @@ struct GroupStats {
     stalls: i64,
     stall_ms: i64,
     played_ms: i64,
+    rates: Vec<i64>,
+    buffers: Vec<i64>,
+    /// Frames shown and dropped, over attempts that reported both.
+    frames: (i64, i64),
+    engines: Vec<(String, usize)>,
 }
 
 impl GroupStats {
@@ -190,6 +241,19 @@ impl GroupStats {
             stalls: rs.iter().map(|r| r.stalls).sum(),
             stall_ms: rs.iter().map(|r| r.stall_ms).sum(),
             played_ms: rs.iter().filter_map(|r| r.played_ms).sum(),
+            rates: sorted(&|r| r.network_rate),
+            buffers: sorted(&|r| r.buffer_ahead_ms),
+            frames: rs
+                .iter()
+                .filter_map(|r| Some((r.frames_shown?, r.frames_dropped?)))
+                .fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1)),
+            engines: {
+                let mut e: std::collections::BTreeMap<&str, usize> = Default::default();
+                for r in rs {
+                    *e.entry(r.engine_version.as_str()).or_default() += 1;
+                }
+                e.into_iter().map(|(k, n)| (k.to_string(), n)).collect()
+            },
         }
     }
 
@@ -220,6 +284,7 @@ impl GroupStats {
             ("startup", &self.starts),
             ("seek", &self.seeks),
             ("engine_open", &self.opens),
+            ("buffer_ahead", &self.buffers),
         ] {
             if !v.is_empty() {
                 g.push(&format!("{name}_p50_ms"), pct(v, 50));
@@ -232,6 +297,21 @@ impl GroupStats {
             let r = self.stall_ms as f64 / (self.played_ms + self.stall_ms) as f64;
             g.push("rebuffer_ratio", (r * 10_000.0).round() / 10_000.0);
         }
+        if !self.rates.is_empty() {
+            g.push("network_rate_p10", pct(&self.rates, 10));
+            g.push("network_rate_p50", pct(&self.rates, 50));
+        }
+        let (shown, dropped) = self.frames;
+        if shown + dropped > 0 {
+            let r = dropped as f64 / (shown + dropped) as f64;
+            g.push("dropped_frame_ratio", (r * 10_000.0).round() / 10_000.0);
+        }
+        // Rows from before the engine version was kept show as "unknown".
+        let mut e = Value::obj();
+        for (v, n) in &self.engines {
+            e.push(if v.is_empty() { "unknown" } else { v }, *n as i64);
+        }
+        g.push("engine_versions", e);
         g
     }
 }
@@ -307,7 +387,7 @@ pub const ALERT_MIN: usize = 10;
 /// Problems worth a line at the top of System: many recent plays on one platform failing to
 /// start (a fifth or more of at least `ALERT_MIN` in two days), a version flagged worse, or
 /// telemetry rows dropped. Each says what it saw, not why.
-fn alerts(rows: &[HealthRow], regs: &Value, dropped: u64, today: i64) -> Value {
+fn alerts(rows: &[HealthRow], regs: &Value, dropped: u64, failed: u64, today: i64) -> Value {
     let mut out = Vec::new();
     let mut by: std::collections::BTreeMap<&str, (usize, usize)> = Default::default();
     for r in rows.iter().filter(|r| r.day >= today - 1) {
@@ -338,6 +418,12 @@ fn alerts(rows: &[HealthRow], regs: &Value, dropped: u64, today: i64) -> Value {
         out.push(alert(
             "",
             format!("{dropped} telemetry rows dropped (the disk was slow)"),
+        ));
+    }
+    if failed > 0 {
+        out.push(alert(
+            "err",
+            format!("{failed} telemetry rows not saved (the database refused them)"),
         ));
     }
     Value::Arr(out)
@@ -423,7 +509,7 @@ pub struct ViewEvent {
 }
 
 enum Job {
-    Attempt(i64, AttemptRow),
+    Attempt(i64, Box<AttemptRow>),
     Interval {
         day: i64,
         profile: String,
@@ -458,6 +544,7 @@ enum Job {
         diagnostics: bool,
         viewing: bool,
         profile: Option<String>,
+        done: SyncSender<Result<(), String>>,
     },
     Prune(Settings),
     Sync(SyncSender<()>),
@@ -652,6 +739,24 @@ pub struct Telemetry {
     viewing: Mutex<Viewing>,
     prefetch: Mutex<crate::shadow::Prefetch>,
     dropped: Arc<AtomicU64>,
+    writes: Arc<WriteErrors>,
+}
+
+/// Rows the database refused (a failed insert, or a batch whose commit failed), and why.
+#[derive(Default)]
+struct WriteErrors {
+    rows: AtomicU64,
+    last: Mutex<String>,
+}
+
+impl WriteErrors {
+    fn note(&self, rows: u64, e: &dyn std::fmt::Display) {
+        if rows > 0 {
+            self.rows.fetch_add(rows, Ordering::Relaxed);
+        }
+        *lock(&self.last) = e.to_string();
+        eprintln!("core-engine: telemetry write: {e}");
+    }
 }
 
 impl Default for Telemetry {
@@ -665,6 +770,7 @@ impl Default for Telemetry {
             viewing: Mutex::default(),
             prefetch: Mutex::default(),
             dropped: Arc::default(),
+            writes: Arc::default(),
         }
     }
 }
@@ -693,12 +799,109 @@ CREATE TABLE IF NOT EXISTS prefs(day INTEGER NOT NULL, profile TEXT NOT NULL,
 CREATE TABLE IF NOT EXISTS shadow_prefetch(day INTEGER NOT NULL, event TEXT NOT NULL,
   lead_ms INTEGER);
 CREATE INDEX IF NOT EXISTS prefs_p ON prefs(profile, kind);
+CREATE INDEX IF NOT EXISTS attempts_day ON attempts(day);
 CREATE INDEX IF NOT EXISTS intervals_pt ON intervals(profile, title);
 CREATE INDEX IF NOT EXISTS events_pt ON view_events(profile, title);
 ";
 
+/// Columns added to `attempts` after the first release: added in place, so older databases
+/// keep their rows (with these empty).
+const ATTEMPT_COLUMNS: &[(&str, &str)] = &[
+    ("attempt", "TEXT"),
+    ("final_report", "INTEGER"),
+    ("engine_version", "TEXT"),
+    ("engine_build", "TEXT"),
+    ("network_rate", "INTEGER"),
+    ("network_trouble", "INTEGER"),
+    ("buffer_ahead_ms", "INTEGER"),
+    ("frames_shown", "INTEGER"),
+    ("frames_dropped", "INTEGER"),
+    ("video_decoder", "TEXT"),
+    ("audio_path", "TEXT"),
+];
+
+fn migrate(c: &Connection) -> rusqlite::Result<()> {
+    let have: HashSet<String> = c
+        .prepare("SELECT name FROM pragma_table_info('attempts')")?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (col, ty) in ATTEMPT_COLUMNS {
+        if !have.contains(*col) {
+            c.execute_batch(&format!("ALTER TABLE attempts ADD COLUMN {col} {ty}"))?;
+        }
+    }
+    // Rows from before attempts had ids keep NULL, which never conflicts.
+    c.execute_batch("CREATE UNIQUE INDEX IF NOT EXISTS attempts_id ON attempts(attempt)")
+}
+
+/// Every `attempts` column a row sets, in `AttemptRow` order.
+const ATTEMPT_INSERT: &str = "INSERT INTO attempts(day, attempt, final_report, engine_version,
+  engine_build, platform, app_version, source, outcome, cause, startup_ms, stalls, stall_ms,
+  seeks, errors, reconnects, seek_ms, played_ms, open_ms, warmth, shadow_read_ahead,
+  network_rate, network_trouble, buffer_ahead_ms, frames_shown, frames_dropped, video_decoder,
+  audio_path)
+ VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,
+  ?25,?26,?27,?28)
+ ON CONFLICT(attempt) DO UPDATE SET final_report = excluded.final_report,
+  engine_version = excluded.engine_version, engine_build = excluded.engine_build,
+  platform = excluded.platform, app_version = excluded.app_version, source = excluded.source,
+  outcome = excluded.outcome, cause = excluded.cause, startup_ms = excluded.startup_ms,
+  stalls = excluded.stalls, stall_ms = excluded.stall_ms, seeks = excluded.seeks,
+  errors = excluded.errors, reconnects = excluded.reconnects, seek_ms = excluded.seek_ms,
+  played_ms = excluded.played_ms, open_ms = excluded.open_ms, warmth = excluded.warmth,
+  shadow_read_ahead = excluded.shadow_read_ahead, network_rate = excluded.network_rate,
+  network_trouble = excluded.network_trouble, buffer_ahead_ms = excluded.buffer_ahead_ms,
+  frames_shown = excluded.frames_shown, frames_dropped = excluded.frames_dropped,
+  video_decoder = excluded.video_decoder, audio_path = excluded.audio_path
+ WHERE attempts.final_report IS NOT 1 OR excluded.final_report = 1";
+
+fn opt(s: &str) -> Option<&str> {
+    (!s.is_empty()).then_some(s)
+}
+
+fn insert_attempt(c: &Connection, day: i64, a: &AttemptRow) -> rusqlite::Result<usize> {
+    c.execute(
+        ATTEMPT_INSERT,
+        params![
+            day,
+            opt(&a.attempt),
+            a.final_report,
+            opt(&a.engine_version),
+            opt(&a.engine_build),
+            a.platform,
+            a.app_version,
+            a.source,
+            a.outcome,
+            a.cause,
+            a.startup_ms,
+            a.stalls,
+            a.stall_ms,
+            a.seeks,
+            a.errors,
+            a.reconnects,
+            a.seek_ms,
+            a.played_ms,
+            a.open_ms,
+            a.warmth,
+            a.shadow_read_ahead,
+            a.network_rate,
+            a.network_trouble,
+            a.buffer_ahead_ms,
+            a.frames_shown,
+            a.frames_dropped,
+            opt(&a.video_decoder),
+            opt(&a.audio_path),
+        ],
+    )
+}
+
+/// How long a deletion waits for room in the queue, and then for the database.
+const DELETE_QUEUE_WAIT: Duration = Duration::from_secs(5);
+const DELETE_WAIT: Duration = Duration::from_secs(30);
+
 impl Telemetry {
-    /// Telemetry kept under `v2_dir`; off (`default`) if the database can't be made.
+    /// Keep the path even if startup fails so deletion can distinguish an unavailable
+    /// database from a server with no persistent state.
     pub fn open(v2_dir: &Path) -> Telemetry {
         let path = v2_dir.join("telemetry.db");
         let settings_path = v2_dir.join("telemetry.json");
@@ -708,23 +911,33 @@ impl Telemetry {
             .map(|v| Settings::from_json(&v))
             .unwrap_or_default();
         let conn = match Connection::open(&path).and_then(|c| {
+            c.busy_timeout(Duration::from_secs(5))?;
             c.execute_batch(SCHEMA)?;
+            migrate(&c)?;
             let _: String = c.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?;
             Ok(c)
         }) {
             Ok(c) => c,
             Err(e) => {
                 eprintln!("core-engine: telemetry off: {e}");
-                return Telemetry::default();
+                return Telemetry {
+                    path: Some(path),
+                    ..Default::default()
+                };
             }
         };
         let (tx, rx) = sync_channel(QUEUE);
         let first = settings.clone();
+        let writes = Arc::<WriteErrors>::default();
+        let w = writes.clone();
         let spawned = std::thread::Builder::new()
             .name("core-engine-telemetry".into())
-            .spawn(move || writer(conn, rx, first));
+            .spawn(move || writer(conn, rx, first, &w));
         if spawned.is_err() {
-            return Telemetry::default();
+            return Telemetry {
+                path: Some(path),
+                ..Default::default()
+            };
         }
         Telemetry {
             path: Some(path),
@@ -734,6 +947,7 @@ impl Telemetry {
             viewing: Mutex::default(),
             prefetch: Mutex::default(),
             dropped: Arc::default(),
+            writes,
         }
     }
 
@@ -756,7 +970,29 @@ impl Telemetry {
         }
     }
 
-    /// Waits (a little) for what was queued to be written: for deletes and tests.
+    /// Queues `job` even when the queue is full, waiting up to `DELETE_QUEUE_WAIT`: for an
+    /// admin's request, never for playback.
+    fn send_waiting(&self, mut job: Job) -> Result<(), String> {
+        let Some(tx) = &self.tx else {
+            return Ok(());
+        };
+        let until = Instant::now() + DELETE_QUEUE_WAIT;
+        loop {
+            match tx.try_send(job) {
+                Ok(()) => return Ok(()),
+                Err(TrySendError::Disconnected(_)) => {
+                    return Err("the telemetry writer has stopped".into())
+                }
+                Err(TrySendError::Full(j)) if Instant::now() < until => {
+                    job = j;
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(TrySendError::Full(_)) => return Err("the telemetry queue is full".into()),
+            }
+        }
+    }
+
+    /// Waits (a little) for what was queued to be written: for tests.
     pub fn flush(&self) {
         if let Some(tx) = &self.tx {
             let (done, wait) = sync_channel(1);
@@ -769,7 +1005,7 @@ impl Telemetry {
     /// A finished attempt, for playback health.
     pub fn attempt(&self, row: AttemptRow) {
         if lock(&self.settings).diagnostics {
-            self.send(Job::Attempt(day_now(), row));
+            self.send(Job::Attempt(day_now(), Box::new(row)));
         }
     }
 
@@ -974,12 +1210,21 @@ impl Telemetry {
                 .map_err(|e| format!("couldn't save telemetry settings: {e}"))?;
         }
         *lock(&self.settings) = s.clone();
-        self.send(Job::Prune(s.clone()));
+        // The writer prunes by these settings later too, so this one must not be dropped.
+        if let Err(e) = self.send_waiting(Job::Prune(s.clone())) {
+            eprintln!("core-engine: telemetry settings: {e}");
+        }
         Ok(s)
     }
 
-    /// Deletes kept rows now: playback health, viewing (one profile's, or all), or both.
-    pub fn delete(&self, diagnostics: bool, viewing: bool, profile: Option<&str>) {
+    /// Deletes kept rows now: playback health, viewing (one profile's, or all), or both. Rows
+    /// queued before it are deleted too. Err: the database didn't confirm the deletion.
+    pub fn delete(
+        &self,
+        diagnostics: bool,
+        viewing: bool,
+        profile: Option<&str>,
+    ) -> Result<(), String> {
         if viewing {
             let mut v = lock(&self.viewing);
             match profile {
@@ -991,15 +1236,28 @@ impl Telemetry {
             }
             lock(&self.prefetch).forget(profile);
         }
-        self.send(Job::Delete {
+        if self.tx.is_none() {
+            return if self.path.is_some() {
+                Err("telemetry database unavailable".into())
+            } else {
+                Ok(())
+            };
+        }
+        let (done, wait) = sync_channel(1);
+        self.send_waiting(Job::Delete {
             diagnostics,
             viewing,
             profile: profile.map(str::to_string),
-        });
-        self.flush();
+            done,
+        })?;
+        match wait.recv_timeout(DELETE_WAIT) {
+            Ok(r) => r.map_err(|e| format!("couldn't delete telemetry: {e}")),
+            Err(_) => Err("couldn't delete telemetry: the database didn't answer".into()),
+        }
     }
 
     fn read(&self) -> Option<Connection> {
+        self.tx.as_ref()?;
         let c = Connection::open_with_flags(
             self.path.as_ref()?,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -1017,6 +1275,12 @@ impl Telemetry {
         v.push("enabled", self.enabled());
         v.push("settings", self.settings().to_json());
         v.push("dropped", self.dropped.load(Ordering::Relaxed) as i64);
+        let failed = self.writes.rows.load(Ordering::Relaxed);
+        v.push("write_failures", failed as i64);
+        let last = lock(&self.writes.last).clone();
+        if !last.is_empty() {
+            v.push("last_write_error", last);
+        }
         let rows = self.read().map(|c| health_rows(&c)).unwrap_or_default();
         let mut by: std::collections::BTreeMap<(String, String, String), Vec<&HealthRow>> =
             Default::default();
@@ -1040,10 +1304,15 @@ impl Telemetry {
                 &rows,
                 &regs,
                 self.dropped.load(Ordering::Relaxed),
+                failed,
                 day_now(),
             ),
         );
         v.push("regressions", regs);
+        v.push(
+            "unfinished",
+            rows.iter().filter(|r| r.outcome == "unfinished").count() as i64,
+        );
         v.push("shadow_read_ahead", shadow_table(&rows));
         let missed = lock(&self.prefetch).sweep(Instant::now());
         self.write_prefetch(missed);
@@ -1053,6 +1322,45 @@ impl Telemetry {
                 .map(|c| prefetch_table(&c))
                 .unwrap_or_else(Value::obj),
         );
+        v
+    }
+
+    /// Playback health rows as kept, newest first: the last `days` days, at most `limit`
+    /// rows (1-2000). Unknown figures are left out of a row rather than shown as 0.
+    pub fn attempts(&self, days: u32, limit: u32) -> Value {
+        let mut v = Value::obj();
+        let Some(c) = self.read() else {
+            v.push("attempts", Vec::<Value>::new());
+            return v;
+        };
+        let since = day_now() - i64::from(days.clamp(1, 3650)) + 1;
+        let rows: Vec<Value> = c
+            .prepare(
+                "SELECT * FROM attempts WHERE day >= ?1 ORDER BY day DESC, rowid DESC LIMIT ?2",
+            )
+            .and_then(|mut st| {
+                let names: Vec<String> = st.column_names().iter().map(|s| s.to_string()).collect();
+                st.query_map(params![since, limit.clamp(1, 2000)], |r| {
+                    let mut o = Value::obj();
+                    for (i, k) in names.iter().enumerate() {
+                        match r.get_ref(i)? {
+                            rusqlite::types::ValueRef::Integer(n) if k == "final_report" => {
+                                o.push(k, n != 0)
+                            }
+                            rusqlite::types::ValueRef::Integer(n) => o.push(k, n),
+                            rusqlite::types::ValueRef::Real(n) => o.push(k, n),
+                            rusqlite::types::ValueRef::Text(t) if !t.is_empty() => {
+                                o.push(k, String::from_utf8_lossy(t).into_owned())
+                            }
+                            _ => {}
+                        }
+                    }
+                    Ok(o)
+                })?
+                .collect()
+            })
+            .unwrap_or_default();
+        v.push("attempts", rows);
         v
     }
 
@@ -1242,7 +1550,7 @@ fn pct(sorted: &[i64], p: usize) -> i64 {
     sorted[i.min(sorted.len() - 1)]
 }
 
-fn writer(conn: Connection, rx: Receiver<Job>, mut settings: Settings) {
+fn writer(conn: Connection, rx: Receiver<Job>, mut settings: Settings, errs: &WriteErrors) {
     let mut pruned = Instant::now() - PRUNE_EVERY;
     loop {
         if pruned.elapsed() >= PRUNE_EVERY {
@@ -1263,32 +1571,10 @@ fn writer(conn: Connection, rx: Receiver<Job>, mut settings: Settings) {
             }
         }
         let mut syncs = Vec::new();
-        let tx = conn.unchecked_transaction();
+        let mut batch = Batch::begin(&conn);
         for j in jobs {
             let r = match j {
-                Job::Attempt(day, a) => conn.execute(
-                    "INSERT INTO attempts VALUES
-                     (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
-                    params![
-                        day,
-                        a.platform,
-                        a.app_version,
-                        a.source,
-                        a.outcome,
-                        a.cause,
-                        a.startup_ms,
-                        a.stalls,
-                        a.stall_ms,
-                        a.seeks,
-                        a.errors,
-                        a.reconnects,
-                        a.seek_ms,
-                        a.played_ms,
-                        a.open_ms,
-                        a.warmth,
-                        a.shadow_read_ahead
-                    ],
-                ),
+                Job::Attempt(day, a) => insert_attempt(&conn, day, &a),
                 Job::Interval {
                     day,
                     profile,
@@ -1332,45 +1618,89 @@ fn writer(conn: Connection, rx: Receiver<Job>, mut settings: Settings) {
                     diagnostics,
                     viewing,
                     profile,
+                    done,
                 } => {
-                    let mut r = Ok(0);
-                    if diagnostics {
-                        r = conn
-                            .execute("DELETE FROM attempts", [])
-                            .and_then(|_| conn.execute("DELETE FROM shadow_prefetch", []));
+                    // What came before is saved first, so the deletion covers it, and the
+                    // deletion is its own transaction, so its answer is the truth.
+                    batch.commit(errs);
+                    let r = delete(&conn, diagnostics, viewing, profile.as_deref());
+                    if let Err(e) = &r {
+                        errs.note(0, e);
                     }
-                    if viewing {
-                        for t in VIEWING_TABLES {
-                            r = r.and_then(|_| match &profile {
-                                Some(p) => conn
-                                    .execute(&format!("DELETE FROM {t} WHERE profile = ?1"), [p]),
-                                None => conn.execute(&format!("DELETE FROM {t}"), []),
-                            });
-                        }
-                    }
-                    r
+                    let _ = done.try_send(r.map_err(|e| e.to_string()));
+                    batch = Batch::begin(&conn);
+                    continue;
                 }
                 Job::Prune(s) => {
                     settings = s;
                     prune(&conn, &settings);
-                    Ok(0)
+                    continue;
                 }
                 Job::Sync(done) => {
                     syncs.push(done);
-                    Ok(0)
+                    continue;
                 }
             };
-            if let Err(e) = r {
-                eprintln!("core-engine: telemetry write: {e}");
+            match r {
+                Ok(_) => batch.rows += 1,
+                Err(e) => errs.note(1, &e),
             }
         }
-        if let Ok(tx) = tx {
-            let _ = tx.commit();
-        }
+        batch.commit(errs);
         for s in syncs {
             let _ = s.try_send(());
         }
     }
+}
+
+/// Rows written in one transaction (or, if it couldn't begin, one by one).
+struct Batch<'c> {
+    conn: &'c Connection,
+    open: bool,
+    rows: u64,
+}
+
+impl<'c> Batch<'c> {
+    fn begin(conn: &'c Connection) -> Batch<'c> {
+        Batch {
+            conn,
+            open: conn.execute_batch("BEGIN").is_ok(),
+            rows: 0,
+        }
+    }
+
+    /// Commits; a failed commit loses the batch's rows, and says so.
+    fn commit(&mut self, errs: &WriteErrors) {
+        if std::mem::take(&mut self.open) {
+            if let Err(e) = self.conn.execute_batch("COMMIT") {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                errs.note(self.rows, &e);
+            }
+        }
+        self.rows = 0;
+    }
+}
+
+fn delete(
+    conn: &Connection,
+    diagnostics: bool,
+    viewing: bool,
+    profile: Option<&str>,
+) -> rusqlite::Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    if diagnostics {
+        tx.execute("DELETE FROM attempts", [])?;
+        tx.execute("DELETE FROM shadow_prefetch", [])?;
+    }
+    if viewing {
+        for t in VIEWING_TABLES {
+            match profile {
+                Some(p) => tx.execute(&format!("DELETE FROM {t} WHERE profile = ?1"), [p])?,
+                None => tx.execute(&format!("DELETE FROM {t}"), [])?,
+            };
+        }
+    }
+    tx.commit()
 }
 
 /// Everything kept about what a profile watched, chose and browsed.
@@ -1537,7 +1867,16 @@ mod tests {
         drop(t);
         let t = Telemetry::open(&d);
         assert_eq!(t.settings().viewing_profiles, ["p1"]);
-        t.delete(false, true, Some("p1"));
+        t.update(&json::parse(r#"{"profile":"p2","viewing":true}"#).unwrap())
+            .unwrap();
+        t.browse("p2", "page", "film", true);
+        t.delete(false, true, Some("p1")).unwrap();
+        drop(t);
+        let t = Telemetry::open(&d);
+        assert_eq!(
+            t.viewing("p2", None).get("browsing").unwrap().n("pages"),
+            1.0
+        );
         assert!(t
             .viewing("p1", None)
             .get("titles")
@@ -1593,7 +1932,7 @@ mod tests {
         let db = std::fs::read(d.join("telemetry.db")).unwrap();
         assert!(!db.windows(6).any(|w| w == b"secret"));
 
-        t.delete(false, true, Some("p1"));
+        t.delete(false, true, Some("p1")).unwrap();
         let v = t.viewing("p1", None);
         assert!(v.get("choices").unwrap().arr().is_empty());
         assert_eq!(v.get("browsing").unwrap().n("pages"), 0.0);
@@ -1644,7 +1983,7 @@ mod tests {
         assert_eq!(p.n("lead_ms_p50"), 180_000.0);
         let db = std::fs::read(d.join("telemetry.db")).unwrap();
         assert!(!db.windows(6).any(|w| w == b"show-e"));
-        t.delete(true, false, None);
+        t.delete(true, false, None).unwrap();
         assert_eq!(
             t.health().get("shadow_prefetch").unwrap().n("predicted"),
             0.0
@@ -1757,19 +2096,32 @@ mod tests {
             played_ms: None,
             open_ms: None,
             shadow: String::new(),
+            engine_version: String::new(),
+            network_rate: None,
+            buffer_ahead_ms: None,
+            frames_shown: None,
+            frames_dropped: None,
         };
         let today = 20_000;
         let mut rows: Vec<HealthRow> = (0..8).map(|_| row(today, "closed")).collect();
         rows.extend((0..2).map(|_| row(today, "failed_start")));
-        let a = alerts(&rows, &Value::Arr(vec![]), 0, today);
+        let a = alerts(&rows, &Value::Arr(vec![]), 0, 0, today);
         assert_eq!(a.arr().len(), 1, "{}", a.to_json());
         assert!(a.arr()[0].s("message").starts_with("2 of 10 plays on tv"));
         // Old failures and too few plays say nothing.
         let old: Vec<HealthRow> = (0..10).map(|_| row(today - 5, "failed_start")).collect();
-        assert!(alerts(&old, &Value::Arr(vec![]), 0, today).arr().is_empty());
+        assert!(alerts(&old, &Value::Arr(vec![]), 0, 0, today)
+            .arr()
+            .is_empty());
         let few: Vec<HealthRow> = (0..5).map(|_| row(today, "failed_start")).collect();
-        assert!(alerts(&few, &Value::Arr(vec![]), 0, today).arr().is_empty());
-        assert_eq!(alerts(&[], &Value::Arr(vec![]), 3, today).arr().len(), 1);
+        assert!(alerts(&few, &Value::Arr(vec![]), 0, 0, today)
+            .arr()
+            .is_empty());
+        assert_eq!(alerts(&[], &Value::Arr(vec![]), 3, 0, today).arr().len(), 1);
+        assert_eq!(
+            alerts(&[], &Value::Arr(vec![]), 0, 2, today).arr()[0].s("level"),
+            "err"
+        );
     }
 
     #[test]
@@ -1812,10 +2164,148 @@ mod tests {
             t.health().get("groups").unwrap().arr()[0].n("attempts"),
             4.0
         );
-        t.delete(true, false, None);
+        t.delete(true, false, None).unwrap();
         assert!(t.health().get("groups").unwrap().arr().is_empty());
         let bad = json::parse(r#"{"keep_viewing_days":0}"#).unwrap();
         assert!(t.update(&bad).is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn an_older_database_keeps_its_rows_and_gains_the_new_columns() {
+        let d = dir();
+        {
+            let c = Connection::open(d.join("telemetry.db")).unwrap();
+            c.execute_batch(&format!(
+                "CREATE TABLE attempts(day INTEGER NOT NULL, platform TEXT, app_version TEXT,
+                 source TEXT, outcome TEXT, cause TEXT, startup_ms INTEGER, stalls INTEGER,
+                 stall_ms INTEGER, seeks INTEGER, errors INTEGER, reconnects INTEGER,
+                 seek_ms INTEGER, played_ms INTEGER, open_ms INTEGER, warmth TEXT,
+                 shadow_read_ahead TEXT);
+                 INSERT INTO attempts(day, platform, app_version, source, outcome)
+                 VALUES ({}, 'tv', '1.0', 'local_core', 'closed');",
+                day_now()
+            ))
+            .unwrap();
+        }
+        let t = Telemetry::open(&d);
+        assert!(t.enabled());
+        t.attempt(AttemptRow {
+            attempt: "attempt-new-1".into(),
+            final_report: true,
+            engine_version: "2.0".into(),
+            platform: "tv".into(),
+            app_version: "1.0".into(),
+            source: "local_core".into(),
+            outcome: "closed".into(),
+            network_rate: Some(4_000_000),
+            ..Default::default()
+        });
+        t.flush();
+        let rows = t.attempts(30, 10);
+        let rows = rows.get("attempts").unwrap().arr();
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        let old = rows.iter().find(|r| r.get("attempt").is_none()).unwrap();
+        // What the old row never had stays unknown, not 0.
+        assert!(old.get("network_rate").is_none() && old.get("engine_version").is_none());
+        let h = t.health();
+        let g = &h.get("groups").unwrap().arr()[0];
+        let e = g.get("engine_versions").unwrap();
+        assert_eq!((e.n("unknown"), e.n("2.0")), (1.0, 1.0), "{}", g.to_json());
+        assert_eq!(g.n("network_rate_p50"), 4_000_000.0);
+        drop(t);
+        // Opening it again changes nothing.
+        let t = Telemetry::open(&d);
+        assert_eq!(t.attempts(30, 10).get("attempts").unwrap().arr().len(), 2);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_late_final_report_replaces_an_unfinished_row_and_never_the_reverse() {
+        let d = dir();
+        let t = Telemetry::open(&d);
+        let row = |id: &str, outcome: &str, fin: bool| AttemptRow {
+            attempt: id.into(),
+            final_report: fin,
+            platform: "tv".into(),
+            outcome: outcome.into(),
+            frames_shown: Some(990),
+            frames_dropped: Some(10),
+            ..Default::default()
+        };
+        t.attempt(row("attempt-a-0001", "unfinished", false));
+        t.attempt(row("attempt-a-0001", "closed", true));
+        t.attempt(row("attempt-b-0002", "ended", true));
+        t.attempt(row("attempt-b-0002", "unfinished", false));
+        t.flush();
+        let v = t.attempts(30, 10);
+        let rows = v.get("attempts").unwrap().arr();
+        assert_eq!(rows.len(), 2, "{}", v.to_json());
+        for (id, outcome) in [("attempt-a-0001", "closed"), ("attempt-b-0002", "ended")] {
+            let r = rows.iter().find(|r| r.s("attempt") == id).unwrap();
+            assert_eq!(r.s("outcome"), outcome);
+            assert_eq!(r.get("final_report").unwrap().bool(), Some(true));
+        }
+        let h = t.health();
+        let g = &h.get("groups").unwrap().arr()[0];
+        assert_eq!(g.n("dropped_frame_ratio"), 0.01);
+        assert!(g.get("outcomes").unwrap().get("unfinished").is_none());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn delete_waits_for_a_full_queue_and_the_writer_result() {
+        let (tx, rx) = sync_channel(1);
+        let t = Telemetry {
+            tx: Some(tx),
+            ..Default::default()
+        };
+        t.send(Job::Prune(Settings::default()));
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            assert!(matches!(rx.recv(), Ok(Job::Prune(_))));
+            let Ok(Job::Delete { done, .. }) = rx.recv() else {
+                panic!("missing delete")
+            };
+            done.send(Err("refused".into())).unwrap();
+        });
+        assert!(t.delete(true, false, None).unwrap_err().contains("refused"));
+        writer.join().unwrap();
+    }
+
+    #[test]
+    fn refused_writes_are_counted_and_a_failed_delete_says_so() {
+        let d = dir();
+        let t = Telemetry::open(&d);
+        let other = Connection::open(d.join("telemetry.db")).unwrap();
+        other
+            .execute_batch("DROP TABLE attempts; DROP TABLE prefs;")
+            .unwrap();
+        t.attempt(AttemptRow {
+            outcome: "closed".into(),
+            ..Default::default()
+        });
+        t.flush();
+        let h = t.health();
+        assert_eq!(h.n("write_failures"), 1.0, "{}", h.to_json());
+        assert!(
+            h.s("last_write_error").contains("attempts"),
+            "{}",
+            h.to_json()
+        );
+        assert!(h
+            .get("alerts")
+            .unwrap()
+            .arr()
+            .iter()
+            .any(|a| a.s("message").contains("not saved")));
+        let e = t.delete(false, true, Some("p1")).unwrap_err();
+        assert!(e.contains("prefs"), "{e}");
+        // An inaccessible database may still contain rows from an earlier run.
+        let unavailable = Telemetry::open(&d.join("telemetry.db"));
+        assert!(unavailable.delete(true, true, None).is_err());
+        // With nothing kept there is nothing to delete.
+        assert_eq!(Telemetry::default().delete(true, true, None), Ok(()));
         let _ = std::fs::remove_dir_all(&d);
     }
 }

@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- Engine: playback health keeps each attempt's engine version and build, network rate and trouble, buffer ahead, frames shown and dropped, and the decoder and sound path, leaving unknown figures empty. An attempt that stops reporting is kept as `unfinished`, never as a crash, and a late final report replaces it. `GET /api/v2/telemetry/attempts?days=30` lists the rows. Telemetry deletes now say when they fail, and playback health counts rows the database refused.
 - Linux installer: keep the existing user service and configuration during upgrades. Run `sh install.sh --rollback` to restore the previous binary.
 - Server: `python3 scripts/backup.py` saves a daily V2 library snapshot with profiles, settings and paired devices.
 - Engine: If a TorBox stream goes silent during cached playback, retry from the first missing byte in smaller ranges so playback can start without reopening the film.

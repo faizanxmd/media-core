@@ -1234,3 +1234,77 @@ fn telemetry_is_admin_only_opt_in_for_viewing_and_deletes_at_once() {
     );
     drop(s.lib);
 }
+
+#[test]
+fn an_attempt_that_went_quiet_is_kept_once_and_its_late_final_report_replaces_it() {
+    let s = setup(true, |_| {});
+    let a = s.api();
+    let rep = |outcome: &str| {
+        format!(
+            r#"{{"attempt":"attempt-late-0001","platform":"tv","app_version":"3.1","path":"x",
+            "report":{{"outcome":"{outcome}","age_ms":120000,"first_frame_ms":800,"stalls":1,
+            "network_rate":3000000,"network_trouble":2,"buffer_ahead_ms":15000,
+            "audio_path":"passthrough eac3"}}}}"#
+        )
+    };
+    assert_eq!(
+        post_json(a, "/api/v1/diag", Some(KEY), &rep("playing")).status,
+        200
+    );
+    // Twenty missed reports later, with no engine connection open: unfinished, once.
+    let app = s.core.app();
+    let later = Instant::now() + core_engine::diag::UNFINISHED_AFTER + Duration::from_secs(1);
+    let rows = app.diag.sweep_unfinished_at(later);
+    assert_eq!(rows.len(), 1);
+    for r in rows {
+        app.telemetry.attempt(r);
+    }
+    assert!(app.diag.sweep_unfinished_at(later).is_empty());
+    app.telemetry.flush();
+    let h = get(a, "/api/v2/telemetry", Some(ADMIN)).json();
+    assert_eq!(h.n("unfinished"), 1.0, "{}", h.to_json());
+    assert_eq!(h.n("write_failures"), 0.0);
+
+    // The final report arrives late: one row, now final, never two.
+    assert_eq!(
+        post_json(a, "/api/v1/diag", Some(KEY), &rep("closed")).status,
+        200
+    );
+    app.telemetry.flush();
+    assert_eq!(get(a, "/api/v2/telemetry/attempts", Some(KEY)).status, 403);
+    let v = get(a, "/api/v2/telemetry/attempts?days=7", Some(ADMIN)).json();
+    let rows = v.get("attempts").unwrap().arr();
+    assert_eq!(rows.len(), 1, "{}", v.to_json());
+    let r = &rows[0];
+    assert_eq!(
+        (r.s("outcome"), r.s("attempt")),
+        ("closed", "attempt-late-0001")
+    );
+    assert_eq!(r.get("final_report").unwrap().bool(), Some(true));
+    assert_eq!(r.s("engine_version"), core_engine::VERSION);
+    assert_eq!(
+        (
+            r.n("network_rate"),
+            r.n("network_trouble"),
+            r.n("buffer_ahead_ms")
+        ),
+        (3_000_000.0, 2.0, 15_000.0)
+    );
+    assert_eq!(r.s("audio_path"), "passthrough eac3");
+    // Not reported: left out, not 0.
+    assert!(r.get("frames_dropped").is_none() && r.get("video_decoder").is_none());
+    assert!(r.get("path").is_none() && !v.to_json().contains("\"x\""));
+    let h = get(a, "/api/v2/telemetry", Some(ADMIN)).json();
+    assert_eq!(h.n("unfinished"), 0.0);
+
+    let r = post_json(
+        a,
+        "/api/v2/telemetry/delete",
+        Some(ADMIN),
+        r#"{"what":"diagnostics"}"#,
+    );
+    assert_eq!(r.status, 200, "{}", r.text());
+    let v = get(a, "/api/v2/telemetry/attempts", Some(ADMIN)).json();
+    assert!(v.get("attempts").unwrap().arr().is_empty());
+    drop(s.lib);
+}
