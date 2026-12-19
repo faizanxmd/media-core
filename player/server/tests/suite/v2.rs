@@ -1169,6 +1169,40 @@ fn telemetry_is_admin_only_opt_in_for_viewing_and_deletes_at_once() {
     let t = &v.get("titles").unwrap().arr()[0];
     assert_eq!((t.s("title"), t.n("complete")), (id.as_str(), 1.0));
 
+    // Browsing and track choices, now opted in: what was searched for is never kept, and
+    // a browser's look-ups (the web manager's) don't count.
+    assert_eq!(get(a, &format!("/api/v1/item/{id}"), Some(KEY)).status, 200);
+    let item = format!("/api/v1/item/{id}");
+    let bearer = format!("Bearer {KEY}");
+    let browser = [
+        ("Authorization", bearer.as_str()),
+        ("Sec-Fetch-Site", "same-origin"),
+    ];
+    assert_eq!(request(a, "GET", &item, &browser, b"").status, 200);
+    assert_eq!(get(a, "/api/v1/search?q=zzqx", Some(KEY)).status, 200);
+    let pick = format!(
+        r#"{{"attempt":"0011223344556677","platform":"tv","path":"/api/v1/stream/{id}","report":{{"outcome":"playing","events":[[5,"choice_audio","eng|aac|auto"],[900,"choice_subtitle","off|picked"]]}}}}"#
+    );
+    assert_eq!(post_json(a, "/api/v1/diag", Some(KEY), &pick).status, 200);
+    s.core.app().telemetry.flush();
+    let v = viewing();
+    assert!(!v.to_json().contains("zzqx"));
+    let b = v.get("browsing").unwrap();
+    assert_eq!(
+        (
+            b.n("pages"),
+            b.n("searches"),
+            b.n("empty_searches"),
+            b.n("opened_not_played")
+        ),
+        (1.0, 1.0, 1.0, 0.0)
+    );
+    let ch = v.get("choices").unwrap().arr();
+    assert_eq!(ch.len(), 2, "{ch:?}");
+    assert!(ch
+        .iter()
+        .any(|c| c.s("value") == "off" && c.n("picked") == 1.0));
+
     // A finished attempt's diagnostics land in playback health, without a path.
     let rep = r#"{"attempt":"abcdef0123456789","platform":"tv","app_version":"9.9","report":{"outcome":"failed_start","cause":"unknown","path":"x"}}"#;
     assert_eq!(post_json(a, "/api/v1/diag", Some(KEY), rep).status, 200);
@@ -1186,6 +1220,8 @@ fn telemetry_is_admin_only_opt_in_for_viewing_and_deletes_at_once() {
         200
     );
     assert!(viewing().get("titles").unwrap().arr().is_empty());
+    assert!(viewing().get("choices").unwrap().arr().is_empty());
+    assert_eq!(viewing().get("browsing").unwrap().n("pages"), 0.0);
     assert_eq!(
         post_json(
             a,

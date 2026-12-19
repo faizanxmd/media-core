@@ -398,7 +398,7 @@ td.y,td.f{color:var(--ink2)}
         </div>
         <div class="lbl">Playback attempts</div><div id="attempts"></div>
         <div class="lbl">Playback health<span class="spacer"></span><label class="tlink"><input type="checkbox" id="tmDiag"> Keep</label><button class="tlink" id="tmDiagDel" type="button">Delete</button></div><div id="health"></div>
-        <div class="lbl">Viewing history <small>(per profile, off unless turned on; stays on this server)</small></div><div id="viewing"></div><div id="viewDetail"></div>
+        <div class="lbl">Viewing history <small>(per profile, off unless turned on: what was watched, sound and subtitle choices, pages opened and searches made, never what was typed; stays on this server)</small></div><div id="viewing"></div><div id="viewDetail"></div>
         <div class="engine">
           <span class="num" id="engine"></span><span class="spacer"></span>
           <button class="btn sm" id="btnRescan" type="button">Rescan</button>
@@ -1726,6 +1726,15 @@ async function showViewing(profile, pname, title) {
   html += rows.length ? rows.map((t, i) => `<div class="line"><span class="w"><button class="tlink" data-vt="${esc(t.title)}" type="button">${esc(names[i])}</button></span>
     <span class="x num">${esc([`${mins(t.watched_ms)} min watched`, t.complete ? `${t.complete} finished` : '', t.abandon ? `${t.abandon} left` : '', t.rewind ? `${t.rewind} rewinds` : '', t.seek_forward ? `${t.seek_forward} skips` : ''].filter(Boolean).join(' · '))}</span></div>`).join('')
     : `<div class="none">Nothing kept for this profile</div>`;
+  const ch = v.choices || [], br = v.browsing || {};
+  if (ch.length) {
+    const what = c => c.value === 'off' ? 'Off' : c.value.split('|').filter(x => x && x !== 'und').join(' ');
+    html += `<div class="lbl">Sound and subtitles</div>` + ch.slice(0, 8).map(c => `<div class="line"><span class="w">${esc(c.kind === 'audio' ? 'Sound' : 'Subtitles')}: ${esc(what(c))}</span>
+      <span class="x num">${esc([c.picked ? `picked ${c.picked}×` : '', c.auto ? `by default ${c.auto}×` : ''].filter(Boolean).join(' · '))}</span></div>`).join('');
+  }
+  if (br.pages || br.searches) {
+    html += `<div class="lbl">Browsing</div><div class="line"><span class="w num">${esc([`${br.pages || 0} pages opened`, br.opened_not_played ? `${br.opened_not_played} not played` : '', `${br.searches || 0} searches`, br.empty_searches ? `${br.empty_searches} found nothing` : ''].filter(Boolean).join(' · '))}</span></div>`;
+  }
   const heat = v.heatmap || [];
   if (title && heat.length) {
     const top = Math.max(1, ...heat);

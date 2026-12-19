@@ -696,11 +696,38 @@ pub fn handle(core: &Handle, local: SocketAddr, req: &Request) -> Response {
             only!("GET");
             app.catalog(); // schedule a refresh when the folder changed
             app.sync_torbox_if_due();
-            listing(app, req, parts[2]).unwrap_or_else(|e| library_err(&e))
+            let r = listing(app, req, parts[2]).unwrap_or_else(|e| library_err(&e));
+            // A search happened, and whether it found anything: never what was typed.
+            if parts[2] == "search" && r.status == 200 && from_viewer_app(req, who.as_ref()) {
+                if let Some(p) = app.profile_id(selected_profile(req)) {
+                    let found = match &r.body {
+                        crate::http::Body::Bytes(b) => std::str::from_utf8(b)
+                            .ok()
+                            .and_then(|s| json::parse(s.trim()).ok())
+                            .is_some_and(|v| {
+                                !v.get("items")
+                                    .map(Value::arr)
+                                    .unwrap_or_default()
+                                    .is_empty()
+                            }),
+                        _ => false,
+                    };
+                    app.telemetry.browse(&p, "search", "", found);
+                }
+            }
+            r
         }
         ["api", "v1", "item", id] => {
             only!("GET");
-            item(core, req, id)
+            let r = item(core, req, id);
+            // A viewer opening a title's page (devices only: the manager's own look-ups
+            // aren't browsing). Kept only with viewing history on.
+            if r.status == 200 && from_viewer_app(req, who.as_ref()) {
+                if let Some(p) = app.profile_id(selected_profile(req)) {
+                    app.telemetry.browse(&p, "page", id, true);
+                }
+            }
+            r
         }
         ["api", "v1", "progress"] => {
             only!("POST");
@@ -725,8 +752,14 @@ pub fn handle(core: &Handle, local: SocketAddr, req: &Request) -> Response {
             };
             match app.diag.report(device, &b) {
                 Ok(done) => {
-                    if let Some(row) = done {
+                    if let Some(row) = done.health {
                         app.telemetry.attempt(row);
+                    }
+                    // Track choices: kept only for a profile with viewing history on.
+                    if let Some(p) = app.profile_id(selected_profile(req)) {
+                        for (kind, what, picked) in done.choices {
+                            app.telemetry.choice(&p, &done.title, &kind, &what, picked);
+                        }
                     }
                     json(200, &map(vec![("ok", true.into())]))
                 }
@@ -1127,6 +1160,15 @@ struct Shape {
     slim: bool,
     /// No chapters (poster rows and grids).
     no_chapters: bool,
+}
+
+/// A request from a viewer's app, not the web manager: a device key, with no manager
+/// session cookie and none of the headers a browser adds to its own fetches.
+fn from_viewer_app(req: &Request, who: Option<&Who>) -> bool {
+    matches!(who, Some(Who::Device(_)))
+        && crate::auth::session_cookie(req.header("cookie").unwrap_or("")).is_none()
+        && req.header("sec-fetch-site").is_none()
+        && req.header("sec-fetch-mode").is_none()
 }
 
 fn selected_profile(req: &Request) -> Option<&str> {

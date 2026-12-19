@@ -105,6 +105,20 @@ struct Attempt {
     report: Value,
     /// Handed to playback health already (it finished).
     recorded: bool,
+    /// Track choices up to this time (ms into the attempt) have been handed on.
+    choices_upto: f64,
+}
+
+/// What one app report adds beyond the live view.
+#[derive(Debug, Default, PartialEq)]
+pub struct Reported {
+    /// The attempt just finished: its playback health row.
+    pub health: Option<crate::telemetry::AttemptRow>,
+    /// The item played (the path, less `/api/v1/stream/` for HTTP).
+    pub title: String,
+    /// Sound and subtitle choices not handed on before: (`audio`|`subtitle`, what, picked
+    /// by the viewer).
+    pub choices: Vec<(String, String, bool)>,
 }
 
 #[derive(Default)]
@@ -312,11 +326,7 @@ impl Diag {
 
     /// An app's report of one attempt (`POST /api/v1/diag`). `device` is who sent it. The
     /// first report saying the attempt finished also comes back as a playback health row.
-    pub fn report(
-        &self,
-        device: Option<String>,
-        body: &Value,
-    ) -> Result<Option<crate::telemetry::AttemptRow>, String> {
+    pub fn report(&self, device: Option<String>, body: &Value) -> Result<Reported, String> {
         let id = body.s("attempt");
         if !valid_id(id) {
             return Err("attempt must be 8-64 letters, digits, - or _".into());
@@ -367,7 +377,7 @@ impl Diag {
             a.heard = now;
             a.reports += 1;
             a.report = kept;
-            return Ok(finished(&mut g, i));
+            return Ok(reported(&mut g, i));
         }
         if g.attempts.len() >= MAX_ATTEMPTS {
             g.attempts.pop_front();
@@ -386,9 +396,10 @@ impl Diag {
             reports: 1,
             report: kept,
             recorded: false,
+            choices_upto: -1.0,
         });
         let i = g.attempts.len() - 1;
-        Ok(finished(&mut g, i))
+        Ok(reported(&mut g, i))
     }
 
     /// Live and recent attempts, newest first, each with the engine connections it used;
@@ -654,6 +665,43 @@ fn assign(g: &Inner) -> Vec<Owner> {
         .collect()
 }
 
+fn reported(g: &mut Inner, i: usize) -> Reported {
+    let health = finished(g, i);
+    let a = &mut g.attempts[i];
+    let title = a
+        .path
+        .strip_prefix("api/v1/stream/")
+        .unwrap_or(&a.path)
+        .to_string();
+    let mut choices = Vec::new();
+    let mut upto = a.choices_upto;
+    for e in a.report.get("events").map(Value::arr).unwrap_or_default() {
+        let f = e.arr();
+        let (Some(ms), Some(kind)) = (
+            f.first().and_then(Value::num),
+            f.get(1).and_then(Value::str),
+        ) else {
+            continue;
+        };
+        let Some(which) = kind.strip_prefix("choice_") else {
+            continue;
+        };
+        if ms <= a.choices_upto {
+            continue;
+        }
+        upto = upto.max(ms);
+        let detail = f.get(2).and_then(Value::str).unwrap_or("");
+        let (what, how) = detail.rsplit_once('|').unwrap_or((detail, "auto"));
+        choices.push((which.to_string(), what.to_string(), how == "picked"));
+    }
+    a.choices_upto = upto;
+    Reported {
+        health,
+        title,
+        choices,
+    }
+}
+
 /// The health row for attempt `i` if it has just finished: no title, path or device.
 fn finished(g: &mut Inner, i: usize) -> Option<crate::telemetry::AttemptRow> {
     let a = &g.attempts[i];
@@ -772,6 +820,47 @@ mod tests {
     }
 
     #[test]
+    fn track_choices_are_handed_on_once_each() {
+        let d = Diag::default();
+        let with = |events: &str| {
+            parse(&format!(
+                r#"{{"attempt":"0123456789abcdef","platform":"tv","path":"/api/v1/stream/film-7",
+                "report":{{"outcome":"playing","age_ms":1000,"events":[{events}]}}}}"#
+            ))
+            .unwrap()
+        };
+        let first = d
+            .report(
+                None,
+                &with(r#"[10,"choice_audio","eng|aac|auto"],[20,"first_frame",""]"#),
+            )
+            .unwrap();
+        assert_eq!(first.title, "film-7");
+        assert_eq!(first.choices, [("audio".into(), "eng|aac".into(), false)]);
+        let next = d
+            .report(
+                None,
+                &with(
+                    r#"[10,"choice_audio","eng|aac|auto"],[500,"choice_subtitle","off|picked"],
+                    [600,"choice_audio","fre|ac3|picked"]"#,
+                ),
+            )
+            .unwrap();
+        assert_eq!(
+            next.choices,
+            [
+                ("subtitle".into(), "off".into(), true),
+                ("audio".into(), "fre|ac3".into(), true)
+            ]
+        );
+        assert!(d
+            .report(None, &with(r#"[600,"choice_audio","fre|ac3|picked"]"#))
+            .unwrap()
+            .choices
+            .is_empty());
+    }
+
+    #[test]
     fn a_report_joins_its_engine_connection_and_keeps_only_known_fields() {
         let d = Diag::default();
         let tv = Some("tv-1".to_string());
@@ -819,6 +908,7 @@ mod tests {
         let row = d
             .report(tv.clone(), &body("abcdef0123456789", "item-42", "closed"))
             .unwrap()
+            .health
             .expect("a finished attempt becomes a health row");
         assert_eq!(
             (
@@ -830,7 +920,7 @@ mod tests {
         );
         // Only once.
         let again = d.report(tv, &body("abcdef0123456789", "item-42", "closed"));
-        assert_eq!(again, Ok(None));
+        assert_eq!(again.unwrap().health, None);
         let v = d.to_json();
         assert!(v.get("live").unwrap().arr().is_empty());
         let r = &v.get("recent").unwrap().arr()[0];

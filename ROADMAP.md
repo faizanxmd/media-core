@@ -26,7 +26,7 @@ blamed on Wi-Fi), and bytes the engine sent are never read as "watched".
 - [x] Viewing intervals from progress reports, opt-in per profile: pause, seek, rewind,
       abandonment, resume, completion; per-title heatmaps (`/api/v2/telemetry/viewing`)
 - [x] Viewing view in the web manager (titles by time watched, heatmap); JS syntax-checked, not driven in a browser
-- [ ] Track and edition choices, browsing (opt-in)
+- [x] Track choices and browsing (opt-in; search text never kept; web manager excluded). Edition choices: not yet (no edition picker in the apps).
 
 ## 3. Reproduce and measure
 

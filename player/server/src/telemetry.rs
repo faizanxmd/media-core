@@ -391,6 +391,16 @@ enum Job {
         title: String,
         ev: ViewEvent,
     },
+    /// A preference or browsing row: kind `audio`|`subtitle` (a track choice, `flag` =
+    /// picked by the viewer) or `page`|`search` (`flag` = found something).
+    Pref {
+        day: i64,
+        profile: String,
+        kind: &'static str,
+        title: String,
+        value: String,
+        flag: bool,
+    },
     Delete {
         diagnostics: bool,
         viewing: bool,
@@ -623,6 +633,9 @@ CREATE TABLE IF NOT EXISTS intervals(day INTEGER NOT NULL, profile TEXT NOT NULL
   title TEXT NOT NULL, start_ms INTEGER, end_ms INTEGER, dur_ms INTEGER);
 CREATE TABLE IF NOT EXISTS view_events(day INTEGER NOT NULL, profile TEXT NOT NULL,
   title TEXT NOT NULL, kind TEXT, pos_ms INTEGER, to_ms INTEGER);
+CREATE TABLE IF NOT EXISTS prefs(day INTEGER NOT NULL, profile TEXT NOT NULL,
+  kind TEXT NOT NULL, title TEXT NOT NULL, value TEXT NOT NULL, flag INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS prefs_p ON prefs(profile, kind);
 CREATE INDEX IF NOT EXISTS intervals_pt ON intervals(profile, title);
 CREATE INDEX IF NOT EXISTS events_pt ON view_events(profile, title);
 ";
@@ -745,6 +758,58 @@ impl Telemetry {
         }
         let seen = lock(&self.viewing).report(now, profile, session, title, pos_ms, dur_ms, ended);
         self.write_observed(seen);
+    }
+
+    fn collecting(&self, profile: &str) -> bool {
+        self.enabled()
+            && lock(&self.settings)
+                .viewing_profiles
+                .iter()
+                .any(|p| p == profile)
+    }
+
+    /// A sound or subtitle choice (`kind` `audio`|`subtitle`; `what` like `eng|aac` or
+    /// `off`), and whether the viewer picked it rather than the player. Kept only for
+    /// profiles with viewing history on.
+    pub fn choice(&self, profile: &str, title: &str, kind: &str, what: &str, picked: bool) {
+        let kind = match kind {
+            "audio" => "audio",
+            "subtitle" => "subtitle",
+            _ => return,
+        };
+        if !self.collecting(profile) {
+            return;
+        }
+        self.send(Job::Pref {
+            day: day_now(),
+            profile: profile.to_string(),
+            kind,
+            title: title.chars().take(512).collect(),
+            value: what.chars().take(64).collect(),
+            flag: picked,
+        });
+    }
+
+    /// Browsing: a title's page opened (`page`, with its id), or a search made (`search`,
+    /// with no title: what was typed is never kept), and whether it found anything. Kept
+    /// only for profiles with viewing history on.
+    pub fn browse(&self, profile: &str, kind: &str, title: &str, found: bool) {
+        let (kind, title) = match kind {
+            "page" => ("page", title.chars().take(512).collect()),
+            "search" => ("search", String::new()),
+            _ => return,
+        };
+        if !self.collecting(profile) {
+            return;
+        }
+        self.send(Job::Pref {
+            day: day_now(),
+            profile: profile.to_string(),
+            kind,
+            title,
+            value: String::new(),
+            flag: found,
+        });
     }
 
     fn write_observed(&self, seen: Observed) {
@@ -948,11 +1013,76 @@ impl Telemetry {
             }
         }
         v.push("titles", list);
+        v.push("choices", choices(&c, profile));
+        v.push("browsing", browsing(&c, profile));
         if let Some(t) = title {
             v.push("heatmap", heatmap(&c, profile, t));
         }
         v
     }
+}
+
+/// Sound and subtitle choices: per kind and value, how often the viewer picked it and how
+/// often the player did.
+fn choices(c: &Connection, profile: &str) -> Value {
+    let rows: Vec<(String, String, i64, i64)> = c
+        .prepare(
+            "SELECT kind, value, SUM(flag), SUM(1 - flag) FROM prefs
+             WHERE profile = ?1 AND kind IN ('audio', 'subtitle')
+             GROUP BY kind, value ORDER BY COUNT(*) DESC LIMIT 50",
+        )
+        .and_then(|mut st| {
+            st.query_map([profile], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?
+            .collect()
+        })
+        .unwrap_or_default();
+    Value::Arr(
+        rows.into_iter()
+            .map(|(k, val, picked, auto)| {
+                let mut o = Value::obj();
+                o.push("kind", k);
+                o.push("value", val);
+                o.push("picked", picked);
+                o.push("auto", auto);
+                o
+            })
+            .collect(),
+    )
+}
+
+/// Browsing counts: pages opened, searches made, searches that found nothing, and titles
+/// whose page was opened but that were never played.
+fn browsing(c: &Connection, profile: &str) -> Value {
+    let one = |sql: &str| -> i64 {
+        c.query_row(sql, [profile], |r| r.get::<_, Option<i64>>(0))
+            .ok()
+            .flatten()
+            .unwrap_or(0)
+    };
+    let mut o = Value::obj();
+    o.push(
+        "pages",
+        one("SELECT COUNT(*) FROM prefs WHERE profile = ?1 AND kind = 'page'"),
+    );
+    o.push(
+        "searches",
+        one("SELECT COUNT(*) FROM prefs WHERE profile = ?1 AND kind = 'search'"),
+    );
+    o.push(
+        "empty_searches",
+        one("SELECT COUNT(*) FROM prefs WHERE profile = ?1 AND kind = 'search' AND flag = 0"),
+    );
+    o.push(
+        "opened_not_played",
+        one(
+            "SELECT COUNT(DISTINCT title) FROM prefs WHERE profile = ?1 AND kind = 'page'
+             AND title NOT IN (SELECT title FROM intervals WHERE profile = ?1)
+             AND title NOT IN (SELECT title FROM view_events WHERE profile = ?1)",
+        ),
+    );
+    o
 }
 
 /// How many times each fiftieth of the film was watched (whole passes, by overlap).
@@ -1063,6 +1193,17 @@ fn writer(conn: Connection, rx: Receiver<Job>, mut settings: Settings) {
                     "INSERT INTO view_events VALUES (?1,?2,?3,?4,?5,?6)",
                     params![day, profile, title, ev.kind, ev.pos_ms, ev.to_ms],
                 ),
+                Job::Pref {
+                    day,
+                    profile,
+                    kind,
+                    title,
+                    value,
+                    flag,
+                } => conn.execute(
+                    "INSERT INTO prefs VALUES (?1,?2,?3,?4,?5,?6)",
+                    params![day, profile, kind, title, value, flag],
+                ),
                 Job::Delete {
                     diagnostics,
                     viewing,
@@ -1073,16 +1214,13 @@ fn writer(conn: Connection, rx: Receiver<Job>, mut settings: Settings) {
                         r = conn.execute("DELETE FROM attempts", []);
                     }
                     if viewing {
-                        r = r.and_then(|_| match &profile {
-                            Some(p) => conn
-                                .execute("DELETE FROM intervals WHERE profile = ?1", [p])
-                                .and_then(|_| {
-                                    conn.execute("DELETE FROM view_events WHERE profile = ?1", [p])
-                                }),
-                            None => conn
-                                .execute("DELETE FROM intervals", [])
-                                .and_then(|_| conn.execute("DELETE FROM view_events", [])),
-                        });
+                        for t in VIEWING_TABLES {
+                            r = r.and_then(|_| match &profile {
+                                Some(p) => conn
+                                    .execute(&format!("DELETE FROM {t} WHERE profile = ?1"), [p]),
+                                None => conn.execute(&format!("DELETE FROM {t}"), []),
+                            });
+                        }
                     }
                     r
                 }
@@ -1109,13 +1247,17 @@ fn writer(conn: Connection, rx: Receiver<Job>, mut settings: Settings) {
     }
 }
 
+/// Everything kept about what a profile watched, chose and browsed.
+const VIEWING_TABLES: [&str; 3] = ["intervals", "view_events", "prefs"];
+
 fn prune(conn: &Connection, s: &Settings) {
     let today = day_now();
     let d = today - i64::from(s.keep_diagnostics_days);
     let v = today - i64::from(s.keep_viewing_days);
     let _ = conn.execute("DELETE FROM attempts WHERE day < ?1", [d]);
-    let _ = conn.execute("DELETE FROM intervals WHERE day < ?1", [v]);
-    let _ = conn.execute("DELETE FROM view_events WHERE day < ?1", [v]);
+    for t in VIEWING_TABLES {
+        let _ = conn.execute(&format!("DELETE FROM {t} WHERE day < ?1"), [v]);
+    }
 }
 
 #[cfg(test)]
@@ -1275,6 +1417,59 @@ mod tests {
             .unwrap()
             .arr()
             .is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn choices_and_browsing_are_opt_in_never_keep_search_text_and_delete() {
+        let d = dir();
+        let t = Telemetry::open(&d);
+        t.choice("p1", "film", "audio", "eng|aac", true);
+        t.browse("p1", "search", "secret words", false);
+        t.flush();
+        let v = t.viewing("p1", None);
+        assert!(v.get("choices").unwrap().arr().is_empty());
+        assert_eq!(v.get("browsing").unwrap().n("searches"), 0.0);
+
+        let on = json::parse(r#"{"profile":"p1","viewing":true}"#).unwrap();
+        t.update(&on).unwrap();
+        t.choice("p1", "film", "audio", "eng|aac", true);
+        t.choice("p1", "film2", "audio", "eng|aac", false);
+        t.choice("p1", "film", "subtitle", "off", true);
+        t.choice("p1", "film", "video", "x", true);
+        t.browse("p1", "search", "secret words", false);
+        t.browse("p1", "search", "", true);
+        t.browse("p1", "page", "film", true);
+        t.browse("p1", "page", "never-played", true);
+        t.progress("p1", "s", "film", 0, 600_000, false);
+        t.progress("p1", "s", "film", 10_000, 600_000, false);
+        t.choice("p2", "film", "audio", "eng|aac", true);
+        t.flush();
+        let v = t.viewing("p1", None);
+        let ch = v.get("choices").unwrap().arr();
+        let eng = ch.iter().find(|c| c.s("value") == "eng|aac").unwrap();
+        assert_eq!(
+            (eng.s("kind"), eng.n("picked"), eng.n("auto")),
+            ("audio", 1.0, 1.0)
+        );
+        assert_eq!(ch.len(), 2, "{ch:?}");
+        let b = v.get("browsing").unwrap();
+        assert_eq!(
+            (
+                b.n("pages"),
+                b.n("searches"),
+                b.n("empty_searches"),
+                b.n("opened_not_played")
+            ),
+            (2.0, 2.0, 1.0, 1.0)
+        );
+        let db = std::fs::read(d.join("telemetry.db")).unwrap();
+        assert!(!db.windows(6).any(|w| w == b"secret"));
+
+        t.delete(false, true, Some("p1"));
+        let v = t.viewing("p1", None);
+        assert!(v.get("choices").unwrap().arr().is_empty());
+        assert_eq!(v.get("browsing").unwrap().n("pages"), 0.0);
         let _ = std::fs::remove_dir_all(&d);
     }
 
