@@ -526,3 +526,33 @@ fn a_failing_video_decoder_is_named_in_diagnostics() {
     assert!(j.contains("\"cause\":\"video_decoder\""), "{j}");
     assert!(j.contains("\"outcome\":\"failed"), "{j}");
 }
+
+#[test]
+fn diagnostics_record_track_choices_by_language() {
+    let r = start(DUAL, Options::default());
+    r.wait(5.0, "ready", |r| r.phase() == Some(Phase::Ready));
+    let opened = r
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .find_map(|e| match e {
+            Event::Opened(o) => Some(o.clone()),
+            _ => None,
+        })
+        .unwrap();
+    let j = r.p().diagnostics();
+    assert!(j.contains("\"choice_audio\""), "{j}");
+    assert!(j.contains("|auto\""), "{j}");
+    let other = opened
+        .tracks
+        .iter()
+        .find(|t| t.kind == coreplayer::media::Kind::Audio && Some(t.id) != opened.audio)
+        .unwrap();
+    r.p().select_audio(other.id);
+    r.wait(5.0, "the picked sound", |r| {
+        r.p().diagnostics().contains("|picked\"")
+    });
+    let j = r.p().diagnostics();
+    assert!(j.contains(&format!("\"{}|", other.language)), "{j}");
+}

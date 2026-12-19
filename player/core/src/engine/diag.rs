@@ -116,6 +116,22 @@ pub fn cause(kind: &str) -> &'static str {
     }
 }
 
+/// A track as choices name it: language (`und` unknown), codec label, `forced` for forced
+/// subtitles. `|` separates the parts, so it is kept out of them.
+fn describe(t: &super::TrackInfo) -> String {
+    let clean = |s: &str| s.replace('|', "/").chars().take(32).collect::<String>();
+    let lang = if t.language.is_empty() {
+        "und".to_string()
+    } else {
+        clean(&t.language)
+    };
+    let mut s = format!("{lang}|{}", clean(&t.codec));
+    if t.forced {
+        s.push_str("|forced");
+    }
+    s
+}
+
 /// Which part of the device failed, for a `platform` error: what the failing lane said
 /// (`Log::fault`), else what the message names, else just `device`.
 pub fn device_cause(hint: Option<&'static str>, message: &str) -> &'static str {
@@ -155,6 +171,12 @@ struct State {
     errors: u32,
     /// The last error's kind, text and cause.
     last_error: Option<(&'static str, String, &'static str)>,
+    /// The film's sound and subtitle tracks, described by language and codec (track ids mean
+    /// nothing across files), for the choices recorded.
+    tracks: std::collections::HashMap<u32, String>,
+    /// The app asked for another sound or subtitle track, not yet in effect.
+    asked_audio: bool,
+    asked_subtitle: bool,
     /// The part of the device the next `platform` error comes from (`Log::fault`).
     fault: Option<&'static str>,
     network_trouble: u32,
@@ -250,6 +272,20 @@ impl Log {
             Event::Opened(o) => {
                 let d = o.duration.map_or(-1, |d| d.0 / 1000);
                 Self::push(&mut st, ms, "opened", format!("duration_ms={d}"));
+                st.tracks = o
+                    .tracks
+                    .iter()
+                    .filter(|t| {
+                        matches!(
+                            t.kind,
+                            crate::media::Kind::Audio | crate::media::Kind::Subtitle
+                        )
+                    })
+                    .map(|t| (t.id, describe(t)))
+                    .collect();
+                // What the player chose by itself, from the app's language preferences.
+                Self::choice(&mut st, ms, "choice_audio", o.audio, false);
+                Self::choice(&mut st, ms, "choice_subtitle", o.subtitle, false);
             }
             Event::Phase(p) => self.phase(&mut st, ms, *p),
             Event::FirstFrame => {
@@ -292,6 +328,12 @@ impl Log {
                 let a = audio.map_or(-1, |t| t as i64);
                 let s = subtitle.map_or(-1, |t| t as i64);
                 Self::push(&mut st, ms, "tracks", format!("audio={a} subtitle={s}"));
+                if std::mem::take(&mut st.asked_audio) {
+                    Self::choice(&mut st, ms, "choice_audio", *audio, true);
+                }
+                if std::mem::take(&mut st.asked_subtitle) {
+                    Self::choice(&mut st, ms, "choice_subtitle", *subtitle, true);
+                }
             }
             Event::Cues(_) | Event::VideoSize { .. } => {}
         }
@@ -343,6 +385,21 @@ impl Log {
         self.lock().fault = None;
     }
 
+    /// A track choice: `<language>|<codec>[|forced]` or `off`, then `|picked` when the viewer
+    /// chose it (else the player did, from preferences).
+    fn choice(st: &mut State, ms: u64, kind: &'static str, track: Option<u32>, picked: bool) {
+        let what = match track {
+            Some(id) => st
+                .tracks
+                .get(&id)
+                .cloned()
+                .unwrap_or_else(|| "und|?".into()),
+            None => "off".into(),
+        };
+        let how = if picked { "picked" } else { "auto" };
+        Self::push(st, ms, kind, format!("{what}|{how}"));
+    }
+
     /// Sound is ready to play (the first time, or after a seek).
     pub fn audio_ready(&self) {
         let ms = self.ms();
@@ -364,6 +421,11 @@ impl Log {
             if let Some(since) = st.stall_since.take() {
                 st.stall_ms += ms.saturating_sub(since);
             }
+        }
+        match c {
+            Command::Audio => st.asked_audio = true,
+            Command::Subtitle => st.asked_subtitle = true,
+            _ => {}
         }
         // Scrub steps come many a second: only the first of a drag is kept.
         if c == Command::Scrub && st.events.back().is_some_and(|e| e.kind == "scrub") {
