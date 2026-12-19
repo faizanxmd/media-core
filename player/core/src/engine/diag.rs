@@ -406,6 +406,11 @@ impl Log {
             ",\"network_bytes\":{},\"network_rate\":{},\"reconnects\":{},\"frames_shown\":{},\"frames_dropped\":{},\"prewarmed\":{}",
             s.network_bytes, s.network_rate, s.reconnects, s.frames_shown, s.frames_dropped, s.prewarmed
         );
+        let _ = write!(
+            o,
+            ",\"shadow_read_ahead\":\"{}\"",
+            shadow_read_ahead(s.network_rate, s.network_bytes, snap.position.0 / 1000)
+        );
         o.push_str(",\"video_decoder\":");
         quote(&mut o, &s.video_decoder);
         o.push_str(",\"audio_path\":");
@@ -474,6 +479,27 @@ pub fn replay_step(p: &super::Player, step: &Step, clip_ms: i64) {
         (Command::CommitScrub, Some(t)) => p.commit_scrub(at(t), super::SeekMode::Keyframe),
         // Track switches name tracks of the original film: replayed as no change.
         _ => {}
+    }
+}
+
+/// Shadow mode: what an adaptive read-ahead would choose, recorded and never acted on.
+/// `raise` when the source delivers less than 1.3 times what the film uses (a dip would
+/// drain the buffer), `keep` with three times or more, else `hold`; `unknown` before there
+/// is enough to tell (10 s played). The film's rate is estimated as bytes read per second of
+/// playhead, which overstates it while the buffer fills: an unvalidated rule, kept beside
+/// the stalls it should predict so it can be judged before it is ever used.
+pub fn shadow_read_ahead(network_rate: u64, network_bytes: u64, position_ms: i64) -> &'static str {
+    if position_ms < 10_000 || network_rate == 0 || network_bytes == 0 {
+        return "unknown";
+    }
+    let media_rate = network_bytes as f64 * 1000.0 / position_ms as f64;
+    let headroom = network_rate as f64 / media_rate;
+    if headroom < 1.3 {
+        "raise"
+    } else if headroom >= 3.0 {
+        "keep"
+    } else {
+        "hold"
     }
 }
 
@@ -621,6 +647,16 @@ mod tests {
         assert!(parse_scenario("10 dance").is_err());
         assert!(parse_scenario("x seek 1").is_err());
         assert!(parse_scenario("1 seek soon").is_err());
+    }
+
+    #[test]
+    fn the_shadow_read_ahead_rule() {
+        // 10 MB/s film (100 MB over 10 s of playhead).
+        assert_eq!(shadow_read_ahead(12_000_000, 100_000_000, 10_000), "raise");
+        assert_eq!(shadow_read_ahead(20_000_000, 100_000_000, 10_000), "hold");
+        assert_eq!(shadow_read_ahead(30_000_000, 100_000_000, 10_000), "keep");
+        assert_eq!(shadow_read_ahead(30_000_000, 100_000_000, 5_000), "unknown");
+        assert_eq!(shadow_read_ahead(0, 100_000_000, 60_000), "unknown");
     }
 
     #[test]

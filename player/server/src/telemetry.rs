@@ -108,6 +108,8 @@ pub struct AttemptRow {
     /// The engine's OPEN to manifest, and whether the film was parsed already.
     pub open_ms: Option<i64>,
     pub warmth: String,
+    /// What the shadow read-ahead rule would have done (`coreplayer::engine::diag`).
+    pub shadow_read_ahead: String,
 }
 
 struct HealthRow {
@@ -122,12 +124,13 @@ struct HealthRow {
     seek_ms: Option<i64>,
     played_ms: Option<i64>,
     open_ms: Option<i64>,
+    shadow: String,
 }
 
 fn health_rows(c: &Connection) -> Vec<HealthRow> {
     c.prepare(
         "SELECT app_version, platform, source, outcome, startup_ms, stalls, stall_ms, seek_ms,
-         played_ms, open_ms, day FROM attempts",
+         played_ms, open_ms, day, shadow_read_ahead FROM attempts",
     )
     .and_then(|mut st| {
         st.query_map([], |r| {
@@ -144,6 +147,7 @@ fn health_rows(c: &Connection) -> Vec<HealthRow> {
                 played_ms: r.get(8)?,
                 open_ms: r.get(9)?,
                 day: r.get(10)?,
+                shadow: s(11)?,
             })
         })?
         .collect()
@@ -230,6 +234,24 @@ impl GroupStats {
         }
         g
     }
+}
+
+/// The shadow read-ahead rule against what happened: for each decision it would have made,
+/// how many attempts there were and how many stalled. A useful rule shows far more stalls
+/// under `raise` than under `keep`; until the numbers say so it stays in shadow.
+fn shadow_table(rows: &[HealthRow]) -> Value {
+    let mut out = Value::obj();
+    for d in ["raise", "hold", "keep", "unknown"] {
+        let rs: Vec<&HealthRow> = rows.iter().filter(|r| r.shadow == d).collect();
+        if rs.is_empty() {
+            continue;
+        }
+        let mut o = Value::obj();
+        o.push("attempts", rs.len() as i64);
+        o.push("stalled", rs.iter().filter(|r| r.stalls > 0).count() as i64);
+        out.push(d, o);
+    }
+    out
 }
 
 /// Fewest recent attempts on a platform before its failure share can raise an alert.
@@ -596,7 +618,7 @@ const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS attempts(day INTEGER NOT NULL, platform TEXT, app_version TEXT,
   source TEXT, outcome TEXT, cause TEXT, startup_ms INTEGER, stalls INTEGER, stall_ms INTEGER,
   seeks INTEGER, errors INTEGER, reconnects INTEGER, seek_ms INTEGER, played_ms INTEGER,
-  open_ms INTEGER, warmth TEXT);
+  open_ms INTEGER, warmth TEXT, shadow_read_ahead TEXT);
 CREATE TABLE IF NOT EXISTS intervals(day INTEGER NOT NULL, profile TEXT NOT NULL,
   title TEXT NOT NULL, start_ms INTEGER, end_ms INTEGER, dur_ms INTEGER);
 CREATE TABLE IF NOT EXISTS view_events(day INTEGER NOT NULL, profile TEXT NOT NULL,
@@ -849,6 +871,7 @@ impl Telemetry {
             ),
         );
         v.push("regressions", regs);
+        v.push("shadow_read_ahead", shadow_table(&rows));
         v
     }
 
@@ -999,7 +1022,7 @@ fn writer(conn: Connection, rx: Receiver<Job>, mut settings: Settings) {
             let r = match j {
                 Job::Attempt(day, a) => conn.execute(
                     "INSERT INTO attempts VALUES
-                     (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
+                     (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
                     params![
                         day,
                         a.platform,
@@ -1016,7 +1039,8 @@ fn writer(conn: Connection, rx: Receiver<Job>, mut settings: Settings) {
                         a.seek_ms,
                         a.played_ms,
                         a.open_ms,
-                        a.warmth
+                        a.warmth,
+                        a.shadow_read_ahead
                     ],
                 ),
                 Job::Interval {
@@ -1324,6 +1348,27 @@ mod tests {
     }
 
     #[test]
+    fn the_shadow_rule_is_tabled_against_real_stalls() {
+        let d = dir();
+        let t = Telemetry::open(&d);
+        for (shadow, stalls) in [("raise", 2), ("raise", 0), ("keep", 0)] {
+            t.attempt(AttemptRow {
+                outcome: "closed".into(),
+                shadow_read_ahead: shadow.into(),
+                stalls,
+                ..Default::default()
+            });
+        }
+        t.flush();
+        let s = t.health().get("shadow_read_ahead").cloned().unwrap();
+        let raise = s.get("raise").unwrap();
+        assert_eq!((raise.n("attempts"), raise.n("stalled")), (2.0, 1.0));
+        assert_eq!(s.get("keep").unwrap().n("stalled"), 0.0);
+        assert!(s.get("hold").is_none());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn alerts_need_enough_recent_failures() {
         let row = |day, outcome: &str| HealthRow {
             day,
@@ -1337,6 +1382,7 @@ mod tests {
             seek_ms: None,
             played_ms: None,
             open_ms: None,
+            shadow: String::new(),
         };
         let today = 20_000;
         let mut rows: Vec<HealthRow> = (0..8).map(|_| row(today, "closed")).collect();

@@ -115,6 +115,7 @@ const STRINGS: &[(&str, usize)] = &[
     ("error", 200),
     ("video_decoder", 80),
     ("audio_path", 80),
+    ("shadow_read_ahead", 10),
 ];
 const BOOLS: &[&str] = &["playing", "prewarmed"];
 
@@ -534,6 +535,7 @@ fn finished(g: &mut Inner, i: usize) -> Option<crate::telemetry::AttemptRow> {
             .map(|f| (n("age_ms") - f as i64).max(0)),
         open_ms: started.map(|s| s.open_ms as i64),
         warmth: started.map_or("", |s| s.warmth).to_string(),
+        shadow_read_ahead: r.s("shadow_read_ahead").to_string(),
     };
     g.attempts[i].recorded = true;
     Some(row)
