@@ -254,6 +254,53 @@ fn shadow_table(rows: &[HealthRow]) -> Value {
     out
 }
 
+/// The next-episode prefetch rule against what viewers did: how often a prediction was
+/// followed by the episode (precision), how many continuations it saw coming (recall), and
+/// how long before the episode began it would have started fetching.
+fn prefetch_table(c: &Connection) -> Value {
+    let count = |e: &str| -> i64 {
+        c.query_row(
+            "SELECT COUNT(*) FROM shadow_prefetch WHERE event = ?1",
+            [e],
+            |r| r.get(0),
+        )
+        .unwrap_or(0)
+    };
+    let (predicted, hit, miss, continued) = (
+        count("predicted"),
+        count("hit"),
+        count("miss"),
+        count("continued"),
+    );
+    let mut o = Value::obj();
+    o.push("predicted", predicted);
+    o.push("hit", hit);
+    o.push("miss", miss);
+    o.push("continued", continued);
+    if hit + miss > 0 {
+        o.push(
+            "precision",
+            (hit as f64 / (hit + miss) as f64 * 100.0).round() / 100.0,
+        );
+    }
+    if continued > 0 {
+        o.push(
+            "recall",
+            (hit as f64 / continued as f64 * 100.0).round() / 100.0,
+        );
+    }
+    let mut leads: Vec<i64> = c
+        .prepare("SELECT lead_ms FROM shadow_prefetch WHERE event = 'hit'")
+        .and_then(|mut st| st.query_map([], |r| r.get(0))?.collect())
+        .unwrap_or_default();
+    if !leads.is_empty() {
+        leads.sort_unstable();
+        o.push("lead_ms_p50", pct(&leads, 50));
+        o.push("lead_ms_p10", pct(&leads, 10));
+    }
+    o
+}
+
 /// Fewest recent attempts on a platform before its failure share can raise an alert.
 pub const ALERT_MIN: usize = 10;
 
@@ -400,6 +447,12 @@ enum Job {
         title: String,
         value: String,
         flag: bool,
+    },
+    /// What the next-episode prefetch rule (shadow mode) saw: no titles or profiles.
+    Shadow {
+        day: i64,
+        event: &'static str,
+        lead_ms: i64,
     },
     Delete {
         diagnostics: bool,
@@ -597,6 +650,7 @@ pub struct Telemetry {
     settings: Mutex<Settings>,
     tx: Option<SyncSender<Job>>,
     viewing: Mutex<Viewing>,
+    prefetch: Mutex<crate::shadow::Prefetch>,
     dropped: Arc<AtomicU64>,
 }
 
@@ -609,6 +663,7 @@ impl Default for Telemetry {
             settings: Mutex::default(),
             tx: None,
             viewing: Mutex::default(),
+            prefetch: Mutex::default(),
             dropped: Arc::default(),
         }
     }
@@ -635,6 +690,8 @@ CREATE TABLE IF NOT EXISTS view_events(day INTEGER NOT NULL, profile TEXT NOT NU
   title TEXT NOT NULL, kind TEXT, pos_ms INTEGER, to_ms INTEGER);
 CREATE TABLE IF NOT EXISTS prefs(day INTEGER NOT NULL, profile TEXT NOT NULL,
   kind TEXT NOT NULL, title TEXT NOT NULL, value TEXT NOT NULL, flag INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS shadow_prefetch(day INTEGER NOT NULL, event TEXT NOT NULL,
+  lead_ms INTEGER);
 CREATE INDEX IF NOT EXISTS prefs_p ON prefs(profile, kind);
 CREATE INDEX IF NOT EXISTS intervals_pt ON intervals(profile, title);
 CREATE INDEX IF NOT EXISTS events_pt ON view_events(profile, title);
@@ -675,6 +732,7 @@ impl Telemetry {
             settings: Mutex::new(settings),
             tx: Some(tx),
             viewing: Mutex::default(),
+            prefetch: Mutex::default(),
             dropped: Arc::default(),
         }
     }
@@ -812,6 +870,55 @@ impl Telemetry {
         });
     }
 
+    /// Feeds the next-episode prefetch rule (shadow mode: it never fetches anything). Kept
+    /// with playback health, as counts without titles. `next_of` names the episode after
+    /// `id`, asked once per episode.
+    pub fn prefetch(
+        &self,
+        profile: &str,
+        id: &str,
+        pos_ms: i64,
+        dur_ms: i64,
+        next_of: impl FnOnce() -> Option<String>,
+    ) {
+        self.prefetch_at(Instant::now(), profile, id, pos_ms, dur_ms, next_of);
+    }
+
+    /// `prefetch`, saying what time it is.
+    pub fn prefetch_at(
+        &self,
+        now: Instant,
+        profile: &str,
+        id: &str,
+        pos_ms: i64,
+        dur_ms: i64,
+        next_of: impl FnOnce() -> Option<String>,
+    ) {
+        if !self.enabled() || !lock(&self.settings).diagnostics {
+            return;
+        }
+        let ev = lock(&self.prefetch).report(now, profile, id, pos_ms, dur_ms, next_of);
+        self.write_prefetch(ev);
+    }
+
+    fn write_prefetch(&self, ev: Vec<crate::shadow::PrefetchEvent>) {
+        use crate::shadow::PrefetchEvent as E;
+        let day = day_now();
+        for e in ev {
+            let (event, lead_ms) = match e {
+                E::Predicted => ("predicted", 0),
+                E::Hit { lead } => ("hit", lead.as_millis() as i64),
+                E::Miss => ("miss", 0),
+                E::Continued => ("continued", 0),
+            };
+            self.send(Job::Shadow {
+                day,
+                event,
+                lead_ms,
+            });
+        }
+    }
+
     fn write_observed(&self, seen: Observed) {
         let day = day_now();
         for (profile, title, start_ms, end_ms, dur_ms) in seen.intervals {
@@ -882,6 +989,7 @@ impl Telemetry {
                 }
                 None => *v = Viewing::default(),
             }
+            lock(&self.prefetch).forget(profile);
         }
         self.send(Job::Delete {
             diagnostics,
@@ -937,6 +1045,14 @@ impl Telemetry {
         );
         v.push("regressions", regs);
         v.push("shadow_read_ahead", shadow_table(&rows));
+        let missed = lock(&self.prefetch).sweep(Instant::now());
+        self.write_prefetch(missed);
+        v.push(
+            "shadow_prefetch",
+            self.read()
+                .map(|c| prefetch_table(&c))
+                .unwrap_or_else(Value::obj),
+        );
         v
     }
 
@@ -1204,6 +1320,14 @@ fn writer(conn: Connection, rx: Receiver<Job>, mut settings: Settings) {
                     "INSERT INTO prefs VALUES (?1,?2,?3,?4,?5,?6)",
                     params![day, profile, kind, title, value, flag],
                 ),
+                Job::Shadow {
+                    day,
+                    event,
+                    lead_ms,
+                } => conn.execute(
+                    "INSERT INTO shadow_prefetch VALUES (?1,?2,?3)",
+                    params![day, event, lead_ms],
+                ),
                 Job::Delete {
                     diagnostics,
                     viewing,
@@ -1211,7 +1335,9 @@ fn writer(conn: Connection, rx: Receiver<Job>, mut settings: Settings) {
                 } => {
                     let mut r = Ok(0);
                     if diagnostics {
-                        r = conn.execute("DELETE FROM attempts", []);
+                        r = conn
+                            .execute("DELETE FROM attempts", [])
+                            .and_then(|_| conn.execute("DELETE FROM shadow_prefetch", []));
                     }
                     if viewing {
                         for t in VIEWING_TABLES {
@@ -1255,6 +1381,7 @@ fn prune(conn: &Connection, s: &Settings) {
     let d = today - i64::from(s.keep_diagnostics_days);
     let v = today - i64::from(s.keep_viewing_days);
     let _ = conn.execute("DELETE FROM attempts WHERE day < ?1", [d]);
+    let _ = conn.execute("DELETE FROM shadow_prefetch WHERE day < ?1", [d]);
     for t in VIEWING_TABLES {
         let _ = conn.execute(&format!("DELETE FROM {t} WHERE day < ?1"), [v]);
     }
@@ -1470,6 +1597,58 @@ mod tests {
         let v = t.viewing("p1", None);
         assert!(v.get("choices").unwrap().arr().is_empty());
         assert_eq!(v.get("browsing").unwrap().n("pages"), 0.0);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_prefetch_rule_is_scored_against_a_synthetic_binge_without_titles() {
+        let d = dir();
+        let t = Telemetry::open(&d);
+        let t0 = Instant::now();
+        let next = |id: &str| -> Option<String> {
+            let n: u32 = id.strip_prefix("show-e")?.parse().ok()?;
+            (n < 4).then(|| format!("show-e{}", n + 1))
+        };
+        // Four episodes back to back, then one started cold: three hits, one miss
+        // (episode four, the last, has no next), three continuations.
+        for ep in 1..=4u64 {
+            let id = format!("show-e{ep}");
+            let base = t0 + Duration::from_secs((ep - 1) * 1600);
+            for (s, pos) in [(0, 0), (1300, 1_300_000), (1420, 1_420_000)] {
+                t.prefetch_at(
+                    base + Duration::from_secs(s),
+                    "p1",
+                    &id,
+                    pos,
+                    1_500_000,
+                    || next(&id),
+                );
+            }
+        }
+        t.prefetch_at(t0, "p2", "show-e1", 1_450_000, 1_500_000, || {
+            next("show-e1")
+        });
+        let later = t0 + crate::shadow::WINDOW * 2;
+        let missed = lock(&t.prefetch).sweep(later);
+        t.write_prefetch(missed);
+        t.flush();
+        let h = t.health();
+        let p = h.get("shadow_prefetch").unwrap();
+        assert_eq!(
+            (p.n("predicted"), p.n("hit"), p.n("miss"), p.n("continued")),
+            (4.0, 3.0, 1.0, 3.0),
+            "{}",
+            p.to_json()
+        );
+        assert_eq!((p.n("precision"), p.n("recall")), (0.75, 1.0));
+        assert_eq!(p.n("lead_ms_p50"), 180_000.0);
+        let db = std::fs::read(d.join("telemetry.db")).unwrap();
+        assert!(!db.windows(6).any(|w| w == b"show-e"));
+        t.delete(true, false, None);
+        assert_eq!(
+            t.health().get("shadow_prefetch").unwrap().n("predicted"),
+            0.0
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 

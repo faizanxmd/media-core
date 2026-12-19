@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- Engine: a next-episode prefetch rule runs in shadow mode. Near the end of an episode it notes that it would fetch the next one, and playback health scores that against what viewers did (how often right, how many binges it caught, how far ahead). Counts only, no titles; nothing is fetched. System shows it, with the read-ahead trial, under "On trial, not acting".
 - Viewing history (opt-in per profile) also keeps sound and subtitle choices (whether the viewer picked them or the player did), title pages opened, and searches made and whether they found anything; never what was typed, and nothing from the web manager. System › Viewing history › Show lists them, and Delete clears them with the rest.
 - Web manager: System › Viewing history › Show lists a profile's titles by time watched (finished, left, rewinds, skips) and draws a heatmap of how often each part of a picked title was watched. Only profiles that turned history on have any.
 - Core Player diagnostics tell a failing video decoder, audio decoder and audio output apart (`video_decoder`, `audio_decoder`, `audio_output`) instead of a general `device`.

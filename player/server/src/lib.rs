@@ -55,6 +55,7 @@ pub mod names;
 pub mod pair;
 pub mod probe;
 pub mod profiles;
+pub mod shadow;
 pub mod system;
 pub mod telemetry;
 pub mod thumbs;

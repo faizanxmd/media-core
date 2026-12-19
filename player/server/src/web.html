@@ -1681,6 +1681,16 @@ function paintAttempts(dg) {
   }).join('')}</div>` : `<div class="none">None yet</div>`);
 }
 /* Local telemetry: health by version, platform and source; viewing history per profile (opt-in). */
+/* Rules on trial: what they would have done, scored against what happened. They don't act. */
+function shadowLine(h) {
+  const p = h.shadow_prefetch || {}, ra = h.shadow_read_ahead || {};
+  const pct = x => `${Math.round(x * 100)}%`;
+  const bits = [];
+  if (p.predicted) bits.push(`next-episode prefetch: ${p.predicted} predicted` + (p.precision != null ? `, ${pct(p.precision)} right` : '') + (p.recall != null ? `, caught ${pct(p.recall)} of ${p.continued} binges` : '') + (p.lead_ms_p50 != null ? `, ${Math.round(p.lead_ms_p50 / 1000)}s ahead` : ''));
+  const ras = Object.entries(ra).map(([k, v]) => `${k} ${v.attempts} (${v.stalled} stalled)`);
+  if (ras.length) bits.push(`read-ahead: ${ras.join(', ')}`);
+  return bits.length ? `<div class="line"><span class="w">On trial, not acting</span><span class="x">${esc(bits.join(' · '))}</span></div>` : '';
+}
 async function paintTelemetry() {
   const [h, pr] = await Promise.all([api('/api/v2/telemetry'), api('/api/v1/profiles')]);
   if (!h.enabled) { setHtml($('health'), `<div class="none">Off (no state folder)</div>`); setHtml($('viewing'), ''); return; }
@@ -1691,7 +1701,7 @@ async function paintTelemetry() {
     const o = g.outcomes || {}, bad = (o.failed_start || 0) + (o.failed || 0);
     const bits = [`${g.attempts} plays`, bad ? `${bad} failed` : '', g.startup_p50_ms != null ? `start ${(g.startup_p50_ms / 1000).toFixed(1)}s (90%: ${(g.startup_p90_ms / 1000).toFixed(1)}s)` : '', g.seek_p50_ms != null ? `seek ${(g.seek_p50_ms / 1000).toFixed(1)}s` : '', g.rebuffer_ratio ? `${(g.rebuffer_ratio * 100).toFixed(1)}% stalled` : ''].filter(Boolean).join(' · ');
     return `<div class="line"><span class="w">${esc(g.platform || '?')} ${esc(g.app_version || '')}</span><span class="t">${esc(g.source)}</span><span class="x num">${esc(bits)}</span></div>`;
-  }).join('')}${(h.regressions || []).filter(r => r.verdict === 'worse').map(r => `<div class="line"><span class="w">${esc(r.platform)} ${esc(r.version)}</span><span class="msg err">Worse than ${esc(r.against)}</span><span class="x">${esc((r.findings || []).join(' · '))}</span></div>`).join('')}</div>` : `<div class="none">Nothing yet</div>`);
+  }).join('')}${(h.regressions || []).filter(r => r.verdict === 'worse').map(r => `<div class="line"><span class="w">${esc(r.platform)} ${esc(r.version)}</span><span class="msg err">Worse than ${esc(r.against)}</span><span class="x">${esc((r.findings || []).join(' · '))}</span></div>`).join('')}${shadowLine(h)}</div>` : `<div class="none">Nothing yet</div>`);
   const on = new Set(h.settings.viewing_profiles || []);
   setHtml($('viewing'), `<div>${(pr.profiles || []).map(p => `<div class="line"><span class="w">${esc(p.name)}</span>
     <label class="t"><input type="checkbox" data-vp="${esc(p.id)}" ${on.has(p.id) ? 'checked' : ''}> Keep</label>

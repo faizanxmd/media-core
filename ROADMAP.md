@@ -40,7 +40,8 @@ blamed on Wi-Fi), and bytes the engine sent are never read as "watched".
 Shadow mode first wherever real data is missing; nothing switched on from a guess.
 
 - [x] Adaptive read-ahead in shadow mode (`shadow_read_ahead` in reports and health); **unvalidated**, not acting
-- [ ] Next-episode prefetch, backward buffer
+- [x] Next-episode prefetch in shadow mode (`shadow_prefetch` in health: precision, recall, lead); **unvalidated**, not acting
+- [ ] Backward buffer
 - [ ] Source ranking, per-device compatibility, smarter eviction
 - [x] Proactive health alerts (failed-start share, worse versions, dropped telemetry)
 - [ ] Continue Watching, recommendations, storage planning

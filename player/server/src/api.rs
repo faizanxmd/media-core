@@ -1554,6 +1554,16 @@ fn progress(core: &Handle, req: &Request) -> Response {
                 report.dur_ms,
                 ended,
             );
+            // The next-episode prefetch rule, in shadow mode: scored, never acted on.
+            app.telemetry
+                .prefetch(&profile, id, report.pos_ms, report.dur_ms, || {
+                    let t = lib.resolve_v1_id(id).ok().flatten()?.title;
+                    if t.kind != TitleKind::Episode {
+                        return None;
+                    }
+                    let n = lib.episode_after(&t.id).ok().flatten()?;
+                    lib.v1_id_of(Some(&profile), &n.id).ok()
+                });
             json(200, &s.to_wstate().to_json())
         }
         Err(library::Error::NotFound(_) | library::Error::Invalid(_)) => err(404, "unknown item"),
