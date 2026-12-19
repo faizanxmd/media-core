@@ -24,5 +24,7 @@ mod scrub;
 mod stream;
 #[path = "suite/transform.rs"]
 mod transform;
+#[path = "suite/v2.rs"]
+mod v2;
 #[path = "suite/watch.rs"]
 mod watch;

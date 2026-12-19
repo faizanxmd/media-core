@@ -23,6 +23,7 @@
 //! `v1_adapter` projects all of it back into the `/api/v1` item shapes the apps already read,
 //! keeping v1 ids (`path_id(rel)` for library files) through `v1_aliases`.
 
+mod bridge;
 mod import;
 mod model;
 mod schema;
@@ -30,6 +31,7 @@ mod store;
 mod v1_adapter;
 mod watch;
 
+pub use bridge::{CloudFile, ThumbJob};
 pub use import::{LocalEntry, SyncReport, TitleHint};
 pub use model::{
     Edition, MediaFile, MergeSuggestion, StorageChoice, StorageKind, StorageLocation, Title,

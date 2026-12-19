@@ -1,0 +1,575 @@
+//! The v2 library wired into the server: watch progress for TorBox files lands in
+//! `<state>/v2/library.db` (and never in `watch.json`), every stream holds the playback gate,
+//! the `/api/v2` surface, and `MEDIA_CORE_CACHE=0` still playing. TorBox and its CDN are
+//! stand-ins on loopback; nothing leaves the machine.
+
+use crate::common;
+use crate::util;
+
+use core_engine::catalog::path_id;
+use core_engine::json::Value;
+use core_engine::{CacheSettings, Config, Handle};
+use coreplayer::container::Demuxer;
+use coreplayer::io::HttpOptions;
+use coreplayer::stream::CoreStreamDemuxer;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use util::*;
+
+const KEY: &str = "mc_made-up-v2-key-0001";
+const ADMIN: &str = "mc_made-up-v2-admin-0002";
+/// What the CDN says the file is: the test clip, then zeros (TorBox skips videos under
+/// 50 MiB as samples).
+const CLOUD_SIZE: u64 = 64 << 20;
+const HASH_A: &str = "0123456789abcdef0123456789abcdef01234567";
+const HASH_B: &str = "89abcdef0123456789abcdef0123456789abcdef";
+/// A library film the second TorBox torrent is another copy of.
+const LOCAL: &str = "Movies/A Film (2024)/A Film (2024).mkv";
+
+/// The test clip padded with zeros to `CLOUD_SIZE`.
+struct Padded(Vec<u8>);
+
+impl common::Body for Padded {
+    fn len(&self) -> u64 {
+        CLOUD_SIZE
+    }
+    fn fill(&self, offset: u64, buf: &mut [u8]) {
+        for (i, b) in buf.iter_mut().enumerate() {
+            *b = self.0.get(offset as usize + i).copied().unwrap_or(0);
+        }
+    }
+}
+
+impl Padded {
+    fn bytes(&self, from: u64, to: u64) -> Vec<u8> {
+        let mut out = vec![0u8; (to - from + 1) as usize];
+        common::Body::fill(self, from, &mut out);
+        out
+    }
+}
+
+/// TorBox's API as far as these tests go: two ready torrents, each one video, and links to
+/// the CDN stand-in.
+struct TorBoxMock {
+    addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+}
+
+impl TorBoxMock {
+    fn start(cdn: String) -> TorBoxMock {
+        let ln = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = ln.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        std::thread::spawn(move || {
+            ln.set_nonblocking(true).unwrap();
+            while !stop_bg.load(Ordering::Relaxed) {
+                let Ok((mut s, _)) = ln.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let mut line = String::new();
+                if r.read_line(&mut line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let path = line.split_whitespace().nth(1).unwrap_or("/").to_string();
+                loop {
+                    let mut l = String::new();
+                    if r.read_line(&mut l).unwrap_or(0) == 0 || l == "\r\n" {
+                        break;
+                    }
+                }
+                let body = answer(&path, &cdn);
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        TorBoxMock { addr, stop }
+    }
+}
+
+impl Drop for TorBoxMock {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+fn answer(path: &str, cdn: &str) -> String {
+    let torrent = |id: u64, hash: &str, name: &str| {
+        format!(
+            r#"{{"id":{id},"name":"{name}","hash":"{hash}","size":{CLOUD_SIZE},"progress":1,"download_state":"cached","cached":true,"download_finished":true,"download_present":true,"files":[{{"id":3,"name":"{name}/{name}.mkv","short_name":"{name}.mkv","size":{CLOUD_SIZE}}}]}}"#
+        )
+    };
+    let a = torrent(7, HASH_A, "Made.Up.Film.2021.2160p.WEB-DL");
+    let b = torrent(8, HASH_B, "A.Film.2024.1080p.WEB-DL");
+    if path.starts_with("/v1/api/torrents/requestdl") {
+        return format!(r#"{{"success":true,"data":"{cdn}"}}"#);
+    }
+    if path.starts_with("/v1/api/torrents/mylist?id=7") {
+        return format!(r#"{{"success":true,"data":{a}}}"#);
+    }
+    if path.starts_with("/v1/api/torrents/mylist?id=8") {
+        return format!(r#"{{"success":true,"data":{b}}}"#);
+    }
+    if path.starts_with("/v1/api/torrents/mylist") {
+        return format!(r#"{{"success":true,"data":[{a},{b}]}}"#);
+    }
+    r#"{"success":false,"detail":"not here"}"#.to_string()
+}
+
+struct Setup {
+    lib: Library,
+    core: Handle,
+    http: core_engine::http::HttpHandle,
+    state: PathBuf,
+    padded: Arc<Padded>,
+    _cdn: common::Server,
+    _torbox: TorBoxMock,
+}
+
+impl Setup {
+    fn api(&self) -> SocketAddr {
+        self.http.addr()
+    }
+}
+
+fn setup(cache: bool, before: impl FnOnce(&std::path::Path)) -> Setup {
+    let padded = Arc::new(Padded(std::fs::read(data("clip.mkv")).unwrap()));
+    let cdn = common::serve(padded.clone(), common::Mood::KeepAlive);
+    let tb = TorBoxMock::start(cdn.url.clone());
+    let lib = Library::new();
+    lib.add("clip.mkv", LOCAL);
+    let state = lib.dir.join("state");
+    let (tv, admin) = (
+        core_engine::auth::hash_token(KEY),
+        core_engine::auth::hash_token(ADMIN),
+    );
+    touch(
+        &state,
+        "devices.json",
+        format!(
+            r#"{{"v":1,"devices":[{{"id":"d_tv","name":"Living room TV","kind":"tv","role":"player","hash":"{tv}","created":1,"seen":1}},{{"id":"d_admin","name":"Laptop","kind":"web","role":"admin","hash":"{admin}","created":1,"seen":1}}]}}"#
+        )
+        .as_bytes(),
+    );
+    before(&state);
+    let t = tb.addr;
+    let st = state.clone();
+    let core = lib.serve_with(move |c: &mut Config| {
+        c.state = Some(st);
+        c.torbox_key = Some("made-up-torbox-key".into());
+        c.torbox_api_base = Some(format!("http://{t}"));
+        c.cache = CacheSettings {
+            enabled: cache,
+            ..CacheSettings::default()
+        };
+    });
+    let http = serve_http(&core);
+    Setup {
+        lib,
+        core,
+        http,
+        state,
+        padded,
+        _cdn: cdn,
+        _torbox: tb,
+    }
+}
+
+fn opts(key: &str) -> HttpOptions {
+    HttpOptions {
+        headers: vec![("Authorization".into(), format!("Bearer {key}"))],
+        ..HttpOptions::default()
+    }
+}
+
+/// The cloud-only film's v1 item, from the film grid.
+fn cloud_film(s: &Setup) -> Value {
+    let movies = get(s.api(), "/api/v1/movies", Some(KEY)).json();
+    movies
+        .get("items")
+        .unwrap()
+        .arr()
+        .iter()
+        .find(|v| v.s("source") == "torbox")
+        .cloned()
+        .unwrap_or_else(|| panic!("no TorBox film: {}", movies.to_json()))
+}
+
+fn wait_until(what: &str, secs: u64, f: impl Fn() -> bool) {
+    let t = Instant::now();
+    while !f() {
+        assert!(t.elapsed() < Duration::from_secs(secs), "{what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn torbox_progress_lands_in_the_v2_library_and_never_in_watch_json() {
+    let film = path_id(LOCAL);
+    // A v1 install's progress: brought in at start, and the file left exactly as it was.
+    let v1 =
+        format!(r#"{{"{film}":{{"pos":300000,"dur":6000000,"watched":false,"at":1700000000}}}}"#);
+    let s = setup(true, |state| touch(state, "watch.json", v1.as_bytes()));
+    let a = s.api();
+
+    // The cloud-only film is listed with a lasting v2 id; the copy of the library film isn't
+    // listed twice.
+    let item = cloud_film(&s);
+    let id = item.s("id").to_string();
+    assert!(id.starts_with("cloud_"), "{}", item.to_json());
+    assert_eq!(item.s("title"), "Made Up Film");
+    let movies = get(a, "/api/v1/movies", Some(KEY)).json();
+    let titles: Vec<&str> = movies
+        .get("items")
+        .unwrap()
+        .arr()
+        .iter()
+        .map(|v| v.s("title"))
+        .collect();
+    assert_eq!(
+        titles.iter().filter(|t| **t == "A Film").count(),
+        1,
+        "{titles:?}"
+    );
+
+    // v1 progress came in.
+    let page = get(a, &format!("/api/v1/item/{film}"), Some(KEY)).json();
+    assert_eq!(
+        page.get("item").unwrap().get("watch").unwrap().n("pos"),
+        300000.0
+    );
+
+    // TorBox progress: no longer a 404, and it shows up in Continue Watching.
+    let body = format!(r#"{{"id":"{id}","pos":600000,"dur":6000000}}"#);
+    let r = post_json(a, "/api/v1/progress", Some(KEY), &body);
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(r.json().n("pos"), 600000.0);
+    let home = get(a, "/api/v1/home", Some(KEY)).json();
+    let cont = home.get("continue").unwrap().arr();
+    assert_eq!(cont[0].s("id"), id, "{}", home.to_json());
+    assert_eq!(cont[0].get("watch").unwrap().n("pos"), 600000.0);
+    assert!(cont.iter().any(|v| v.s("id") == film));
+    // Its page carries the progress too.
+    let page = get(a, &format!("/api/v1/item/{id}"), Some(KEY)).json();
+    assert_eq!(
+        page.get("item").unwrap().get("watch").unwrap().n("pos"),
+        600000.0
+    );
+    // The old per-upload id still works for reports.
+    let r = post_json(
+        a,
+        "/api/v1/progress",
+        Some(KEY),
+        r#"{"id":"tb_7_3","pos":900000,"dur":6000000}"#,
+    );
+    assert_eq!(r.status, 200, "{}", r.text());
+    // Library films too, and marking by hand.
+    let r = post_json(
+        a,
+        "/api/v1/progress",
+        Some(KEY),
+        &format!(r#"{{"id":"{film}","pos":0,"dur":6000000,"ended":true}}"#),
+    );
+    assert_eq!(r.json().get("watched").unwrap().bool(), Some(true));
+    let r = post_json(
+        a,
+        "/api/v1/watched",
+        Some(KEY),
+        &format!(r#"{{"id":"{id}","watched":true}}"#),
+    );
+    assert_eq!(r.status, 200, "{}", r.text());
+    let w = r.json();
+    let w = w.get("item").unwrap().get("watch").unwrap();
+    assert_eq!(w.get("watched").unwrap().bool(), Some(true));
+
+    s.core.shutdown();
+    // All of it is in the v2 library...
+    let db = core_engine::library::Library::open(&s.state.join("v2")).unwrap();
+    let states = db.v1_watch_states("default").unwrap();
+    let of = |v1: &str| states.iter().find(|(i, _)| i == v1).map(|(_, s)| *s);
+    assert_eq!(of(&id).map(|s| s.watched), Some(true));
+    assert_eq!(of("tb_7_3").map(|s| s.watched), Some(true));
+    assert_eq!(of(&film).map(|s| s.watched), Some(true));
+    // ...and the v1 file is just as it was.
+    assert_eq!(
+        std::fs::read_to_string(s.state.join("watch.json")).unwrap(),
+        v1
+    );
+    assert!(!s.state.join("thumbs").read_dir().unwrap().any(|_| true));
+    drop(s.lib);
+}
+
+#[test]
+fn every_stream_holds_the_playback_gate() {
+    let s = setup(true, |_| {});
+    let app = s.core.app().clone();
+    let cloud = cloud_film(&s).s("id").to_string();
+    assert!(!app.activity.should_yield_background());
+
+    // A library film over core://.
+    let mut d = CoreStreamDemuxer::open(&s.core.url(LOCAL), opts(KEY)).unwrap();
+    let _ = d.read().unwrap();
+    assert!(app.activity.is_playing() && app.activity.should_yield_background());
+    assert!(!app.activity.is_cloud_playing());
+    let p = s.core.playing();
+    assert_eq!((p.len(), p[0].rel.as_str(), p[0].cloud), (1, LOCAL, false));
+    assert_eq!(p[0].device.as_deref(), Some("d_tv"));
+    drop(d);
+    wait_until("the library stream let go", 5, || {
+        !app.activity.is_playing()
+    });
+
+    // A TorBox film over core://, by its v2 id, through the cache.
+    let mut d = CoreStreamDemuxer::open(&s.core.url(&cloud), opts(KEY)).unwrap();
+    for _ in 0..8 {
+        d.read().unwrap();
+    }
+    assert!(app.activity.is_cloud_playing() && app.activity.should_yield_background());
+    let p = s.core.playing();
+    assert_eq!((p.len(), p[0].cloud), (1, true), "{p:?}");
+    assert_eq!(p[0].label, "Made Up Film");
+    let sys = get(s.api(), "/api/system", Some(ADMIN)).json();
+    assert_eq!(sys.n("playing"), 1.0);
+    let playing = get(s.api(), "/api/playing", Some(ADMIN)).json();
+    let row = &playing.get("playing").unwrap().arr()[0];
+    assert_eq!(
+        (row.s("title"), row.s("source")),
+        ("Made Up Film", "torbox")
+    );
+    let status = get(s.api(), "/api/v2/cache", Some(ADMIN)).json();
+    let sess = status.get("sessions").unwrap().arr();
+    assert_eq!(sess[0].s("kind"), "cloud_core");
+    drop(d);
+    wait_until("the cloud stream let go", 5, || !app.activity.is_playing());
+    // What it read is on disk, under the v2 state folder.
+    let cache_dir = s.state.join("v2/cache");
+    assert!(cache_dir.read_dir().unwrap().any(|_| true));
+
+    // A TorBox film over HTTP: registered while the body is being sent.
+    let mut sock = TcpStream::connect(s.api()).unwrap();
+    write!(
+        sock,
+        "GET /api/v1/stream/{cloud} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {KEY}\r\nConnection: close\r\n\r\n",
+        s.api()
+    )
+    .unwrap();
+    let mut head = [0u8; 512];
+    let n = sock.read(&mut head).unwrap();
+    assert!(String::from_utf8_lossy(&head[..n]).starts_with("HTTP/1.1 200"));
+    wait_until("the HTTP stream registered", 5, || {
+        app.activity.is_playing()
+    });
+    let sess = app.activity.active_sessions();
+    assert_eq!(
+        (sess[0].kind, sess[0].cloud),
+        (core_engine::activity::StreamKind::HttpStream, true)
+    );
+    assert!(app.activity.should_yield_background());
+    drop(sock);
+    wait_until("the HTTP stream let go", 10, || !app.activity.is_playing());
+
+    // Byte ranges of the cloud file come back exact, through the cache.
+    let r = request(
+        s.api(),
+        "GET",
+        &format!("/api/v1/stream/{cloud}"),
+        &[
+            ("Authorization", &format!("Bearer {KEY}")),
+            ("Range", "bytes=1000-200999"),
+        ],
+        b"",
+    );
+    assert_eq!(r.status, 206);
+    assert_eq!(
+        r.header("content-range"),
+        Some(format!("bytes 1000-200999/{CLOUD_SIZE}").as_str())
+    );
+    assert!(r.body == s.padded.bytes(1000, 200_999));
+    drop(s.lib);
+}
+
+#[test]
+fn v2_title_cache_and_edition_merge() {
+    let s = setup(true, |_| {});
+    let a = s.api();
+    let _ = cloud_film(&s); // the TorBox account is in the library
+
+    // The v2 surface is the management site's: player keys don't get in.
+    for path in ["/api/v2/library", "/api/v2/cache", "/api/v2/title/x"] {
+        assert_eq!(get(a, path, Some(KEY)).status, 403, "{path}");
+    }
+    let lib = get(a, "/api/v2/library", Some(ADMIN)).json();
+    let film = lib
+        .get("titles")
+        .unwrap()
+        .arr()
+        .iter()
+        .find(|t| t.s("title") == "A Film")
+        .cloned()
+        .unwrap_or_else(|| panic!("{}", lib.to_json()));
+    // The library copy and the TorBox copy: one title, two editions, never merged on a guess.
+    assert_eq!(film.n("editions"), 2.0, "{}", film.to_json());
+    let tid = film.s("id").to_string();
+    let t = get(a, &format!("/api/v2/title/{tid}"), Some(ADMIN)).json();
+    let t = t.get("title").unwrap();
+    let eds = t.get("editions").unwrap().arr();
+    assert_eq!(eds.len(), 2);
+    let best = |e: &Value| e.get("files").unwrap().arr()[0].s("best").to_string();
+    let keep = eds.iter().find(|e| best(e) == "local_permanent").unwrap();
+    let absorb = eds.iter().find(|e| best(e) == "torbox_remote").unwrap();
+    assert_eq!(
+        get(a, "/api/v2/title/t0000000000000000", Some(ADMIN)).status,
+        404
+    );
+
+    // Merging needs an admin.
+    let body = format!(
+        r#"{{"keep_edition_id":"{}","absorb_edition_id":"{}"}}"#,
+        keep.s("id"),
+        absorb.s("id")
+    );
+    assert_eq!(
+        post_json(a, "/api/v2/editions/merge", Some(KEY), &body).status,
+        403
+    );
+    let r = post_json(a, "/api/v2/editions/merge", Some(ADMIN), &body);
+    assert_eq!(r.status, 200, "{}", r.text());
+    let merged = r.json();
+    let eds = merged.get("title").unwrap().get("editions").unwrap().arr();
+    assert_eq!(eds.len(), 1);
+    assert_eq!(eds[0].get("files").unwrap().arr().len(), 2);
+    assert_eq!(
+        post_json(a, "/api/v2/editions/merge", Some(ADMIN), "{}").status,
+        400
+    );
+
+    // And split back out, then made the default.
+    let tb_file = eds[0]
+        .get("files")
+        .unwrap()
+        .arr()
+        .iter()
+        .find(|f| f.s("best") == "torbox_remote")
+        .unwrap()
+        .s("id")
+        .to_string();
+    let r = post_json(
+        a,
+        "/api/v2/editions/split",
+        Some(ADMIN),
+        &format!(r#"{{"file_id":"{tb_file}","label":"WEB-DL"}}"#),
+    );
+    assert_eq!(r.status, 200, "{}", r.text());
+    let split = r.json();
+    let eds = split.get("title").unwrap().get("editions").unwrap().arr();
+    assert_eq!(eds.len(), 2);
+    let web = eds.iter().find(|e| e.s("label") == "WEB-DL").unwrap();
+    let r = post_json(
+        a,
+        "/api/v2/editions/default",
+        Some(ADMIN),
+        &format!(r#"{{"title_id":"{tid}","edition_id":"{}"}}"#, web.s("id")),
+    );
+    assert_eq!(r.status, 200, "{}", r.text());
+
+    // The cache: on, under the v2 folder, nothing playing.
+    let c = get(a, "/api/v2/cache", Some(ADMIN)).json();
+    assert_eq!(c.get("enabled").unwrap().bool(), Some(true));
+    assert_eq!(c.n("max_bytes"), (40u64 << 30) as f64);
+    assert_eq!(c.n("min_free_bytes"), (20u64 << 30) as f64);
+    assert!(c.get("disk_ok").is_some() && c.get("punch_hole_supported").is_some());
+    assert_eq!(c.get("playing").unwrap().bool(), Some(false));
+    assert!(c.get("sessions").unwrap().arr().is_empty());
+    drop(s.lib);
+}
+
+#[test]
+fn cache_switched_off_still_plays_straight_from_torbox() {
+    let s = setup(false, |_| {});
+    assert!(s.core.app().cache.is_none());
+    let c = get(s.api(), "/api/v2/cache", Some(ADMIN)).json();
+    assert_eq!(c.get("enabled").unwrap().bool(), Some(false));
+    let cloud = cloud_film(&s).s("id").to_string();
+
+    // core:// plays.
+    let mut d = CoreStreamDemuxer::open(&s.core.url(&cloud), opts(KEY)).unwrap();
+    for _ in 0..8 {
+        d.read().unwrap();
+    }
+    assert!(s.core.app().activity.is_cloud_playing());
+    drop(d);
+    // HTTP ranges come back exact.
+    let r = request(
+        s.api(),
+        "GET",
+        &format!("/api/v1/stream/{cloud}"),
+        &[
+            ("Authorization", &format!("Bearer {KEY}")),
+            ("Range", "bytes=0-65535"),
+        ],
+        b"",
+    );
+    assert_eq!(r.status, 206);
+    assert!(r.body == s.padded.bytes(0, 65_535));
+    // Nothing was cached anywhere.
+    assert!(!s.state.join("v2/cache").exists());
+    drop(s.lib);
+}
+
+/// The background pass makes v2 strips (`<state>/v2/thumbs/<file id>.bin`) for library files
+/// and, through the cache, for indexed cloud files; the apps get them as before, and the
+/// pass stands aside while anything plays.
+#[test]
+fn v2_scrub_strips_for_library_and_cloud_files() {
+    let _one_at_a_time = util::ffmpeg_lock();
+    if std::process::Command::new("ffmpeg")
+        .arg("-version")
+        .output()
+        .is_err()
+    {
+        eprintln!("no ffmpeg: skipped");
+        return;
+    }
+    let s = setup(true, |_| {});
+    let a = s.api();
+    let app = s.core.app().clone();
+    let cloud = cloud_film(&s).s("id").to_string();
+
+    // Something plays: nothing is made.
+    let playing = app.activity.register(
+        core_engine::activity::StreamKind::HttpStream,
+        "x",
+        "x",
+        None,
+    );
+    assert_eq!(app.generate_thumbs_v2(&app.activity.yield_check()), 0);
+    drop(playing);
+
+    // The library film and both TorBox films (one is a copy of the library film).
+    assert_eq!(app.generate_thumbs_v2(&app.activity.yield_check()), 3);
+    let strips = s.state.join("v2/thumbs");
+    assert_eq!(strips.read_dir().unwrap().count(), 3);
+    for id in [path_id(LOCAL), cloud.clone()] {
+        let v2 = get(a, &format!("/api/v1/thumbs/{id}?v=2"), Some(KEY));
+        assert_eq!((v2.status, &v2.body[..4]), (200, &b"MCT2"[..]), "{id}");
+        let v1 = get(a, &format!("/api/v1/thumbs/{id}"), Some(KEY));
+        assert_eq!(&v1.body[..4], b"MCT1");
+        let page = get(a, &format!("/api/v1/item/{id}"), Some(KEY)).json();
+        assert_eq!(page.get("item").unwrap().n("thumbs"), 3.0, "{id}");
+    }
+    // Done once: the next pass has nothing to do.
+    assert_eq!(app.generate_thumbs_v2(&|| false), 0);
+    // v1's strip folder is untouched.
+    assert!(!s.state.join("thumbs").read_dir().unwrap().any(|_| true));
+    drop(s.lib);
+}

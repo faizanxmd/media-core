@@ -1,11 +1,19 @@
 //! What the `core://` server and the apps' API share: the library's catalog, watch progress,
 //! who may come in, and the server's name.
+//!
+//! v2 state lives only under `<state>/v2/`: the library database (`library.db`, which holds
+//! every profile's watch progress), scrub strips (`thumbs/`) and the cloud cache (`cache/`,
+//! unless `MEDIA_CORE_CACHE_DIR` says elsewhere). The v1 files (`watch.json`,
+//! `watch-<id>.json`, `thumbs/`) are read once at start to bring their progress in and are
+//! never written again, so going back to a v1 build finds them as they were.
 
+use crate::activity::{ActivityGate, PlaybackGuard, StreamKind};
 use crate::aria2::Aria2;
 use crate::auth::Auth;
 use crate::catalog::{signature, Catalog};
 use crate::events::Events;
 use crate::ingest::Ingest;
+use crate::library::Library;
 use crate::markers::{Markers, Pass};
 use crate::mediainfo::AspectPass;
 use crate::pair::Pairing;
@@ -14,23 +22,89 @@ use crate::system::{Cpu, Updates};
 use crate::thumbs::Thumbs;
 use crate::tmdb::Tmdb;
 use crate::torbox::TorBox;
-use crate::watch::Watch;
+use crate::watch::{WState, Watch};
+use coreplayer::io::{CacheConfig, CacheManager, FileSource, ReadTier, Source};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 /// How often a request may look for changes in the library (a handful of folder stats).
 const LOOK_EVERY: Duration = Duration::from_secs(10);
+/// How often the TorBox account is brought into the v2 library (as its listing is cached).
+const TORBOX_SYNC_EVERY: Duration = Duration::from_secs(30);
+const GIB: u64 = 1 << 30;
 
-/// RAII guard for an active HTTP `/api/v1/stream` video response so background workers
-/// (aspect detection, scrub thumbs, intro/credits markers) yield while video is streaming
-/// over HTTP as well as `core://`.
-pub struct StreamGuard(Arc<AtomicUsize>);
+/// The cloud cache's settings: on unless `MEDIA_CORE_CACHE` is `0`, `false` or `off`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CacheSettings {
+    pub enabled: bool,
+    /// `MEDIA_CORE_CACHE_DIR`; default `<state>/v2/cache` (none without a state folder).
+    pub dir: Option<PathBuf>,
+    /// `MEDIA_CORE_CACHE_MAX_GB` (GiB), default 40.
+    pub max_bytes: u64,
+    /// `MEDIA_CORE_CACHE_MIN_FREE_GB` (GiB), default 20.
+    pub min_free_bytes: u64,
+}
 
-impl Drop for StreamGuard {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+impl Default for CacheSettings {
+    fn default() -> CacheSettings {
+        CacheSettings {
+            enabled: true,
+            dir: None,
+            max_bytes: 40 * GIB,
+            min_free_bytes: 20 * GIB,
+        }
+    }
+}
+
+impl CacheSettings {
+    /// From the environment (`MEDIA_CORE_CACHE`, `_DIR`, `_MAX_GB`, `_MIN_FREE_GB`).
+    pub fn from_env() -> CacheSettings {
+        CacheSettings::from_lookup(|k| std::env::var(k).ok())
+    }
+
+    /// From any lookup of those names (tests pass their own).
+    pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> CacheSettings {
+        let mut s = CacheSettings::default();
+        if let Some(v) = get("MEDIA_CORE_CACHE") {
+            let v = v.trim().to_ascii_lowercase();
+            if matches!(v.as_str(), "0" | "false" | "off" | "no") {
+                s.enabled = false;
+            }
+        }
+        if let Some(d) = get("MEDIA_CORE_CACHE_DIR").filter(|d| !d.trim().is_empty()) {
+            s.dir = Some(PathBuf::from(d.trim()));
+        }
+        let gib = |k: &str| {
+            get(k)
+                .and_then(|v| v.trim().parse::<f64>().ok())
+                .filter(|g| g.is_finite() && *g >= 0.0)
+                .map(|g| (g * GIB as f64) as u64)
+        };
+        if let Some(b) = gib("MEDIA_CORE_CACHE_MAX_GB") {
+            s.max_bytes = b;
+        }
+        if let Some(b) = gib("MEDIA_CORE_CACHE_MIN_FREE_GB") {
+            s.min_free_bytes = b;
+        }
+        s
+    }
+
+    /// The cache manager these settings ask for: none when off, or with nowhere to put it.
+    pub fn manager(&self, state: Option<&Path>) -> Option<Arc<CacheManager>> {
+        if !self.enabled {
+            return None;
+        }
+        let dir = self
+            .dir
+            .clone()
+            .or_else(|| state.map(|s| s.join("v2").join("cache")))?;
+        let mut cfg = CacheConfig::new(dir);
+        cfg.max_bytes = self.max_bytes;
+        cfg.min_free_bytes = self.min_free_bytes;
+        Some(Arc::new(CacheManager::new(cfg)))
     }
 }
 
@@ -45,6 +119,9 @@ struct CatalogState {
     scan_mu: Mutex<()>,
     /// Prevents spawning duplicate background refresh threads when `catalog()` sees a stale stamp.
     refreshing: AtomicBool,
+    /// The v2 library, brought up to date after every scan.
+    library: Arc<Library>,
+    events: Arc<Events>,
 }
 
 impl CatalogState {
@@ -59,7 +136,8 @@ impl CatalogState {
             l.0 = sig;
         }
         let fresh = Arc::new(Catalog::scan(&self.root, self.state.as_deref()));
-        *self.catalog.write().unwrap_or_else(|p| p.into_inner()) = fresh;
+        *self.catalog.write().unwrap_or_else(|p| p.into_inner()) = fresh.clone();
+        sync_local(&self.library, &fresh, &self.events);
     }
 
     fn refresh_sync(&self, always: bool) {
@@ -102,6 +180,16 @@ impl CatalogState {
     }
 }
 
+/// Brings the library folder's catalog into the v2 library.
+fn sync_local(library: &Library, catalog: &Catalog, events: &Events) {
+    if let Err(e) = library.sync_local_catalog(catalog) {
+        events.add(
+            "library",
+            format!("Couldn't update the library database: {e}"),
+        );
+    }
+}
+
 pub struct App {
     /// The library, as given (state files name paths under it this way).
     pub root: PathBuf,
@@ -127,9 +215,20 @@ pub struct App {
     pub started: Instant,
     /// Tailscale devices may use the management site and API (never the video).
     pub tailnet_admin: bool,
+    /// The v2 library (`<state>/v2/library.db`): every title, file and storage location,
+    /// and every profile's watch progress.
+    pub library: Arc<Library>,
+    /// Every stream (local and cloud `core://`, HTTP) registers here; background work
+    /// stands aside while anything plays.
+    pub activity: ActivityGate,
+    /// The disk cache cloud files are read through; `None` with `MEDIA_CORE_CACHE=0`.
+    pub cache: Option<Arc<CacheManager>>,
     cat: Arc<CatalogState>,
-    http_streams: Arc<AtomicUsize>,
     aspect_lock: Mutex<()>,
+    thumbs_v2_lock: Mutex<()>,
+    /// Files whose v2 strip can't (or needn't) be made, so a pass doesn't try them again.
+    thumbs_v2_skip: Mutex<HashSet<String>>,
+    torbox_synced: Mutex<Option<Instant>>,
 }
 
 impl App {
@@ -145,6 +244,7 @@ impl App {
     ) -> App {
         let sig = signature(root, state.as_deref());
         let catalog = Catalog::scan(root, state.as_deref());
+        // Read once, to bring v1 progress into the library; never written by v2.
         let watch = Arc::new(match &state {
             Some(s) => Watch::load(&s.join("watch.json")),
             None => Watch::memory(),
@@ -154,6 +254,17 @@ impl App {
         let markers = Markers::new(state.as_deref());
         let setup_path = state.as_ref().map(|s| s.join("setup.code"));
         let events = Arc::new(Events::load(state.as_deref()));
+        let library = Arc::new(open_library(state.as_deref(), &events));
+        sync_local(&library, &catalog, &events);
+        profiles.attach_library(library.clone());
+        for (profile, w) in profiles.v1_watches() {
+            if let Err(e) = library.import_v1_watch(&profile, &w.entries()) {
+                events.add(
+                    "library",
+                    format!("Couldn't bring v1 watch progress in for profile {profile}: {e}"),
+                );
+            }
+        }
         let ingest = Ingest::new(root.to_path_buf(), state.as_deref(), aria, events.clone());
         App {
             root: root.to_path_buf(),
@@ -168,11 +279,14 @@ impl App {
             profiles,
             thumbs,
             markers,
-            events,
+            events: events.clone(),
             cpu: Cpu::default(),
             updates: Arc::new(Updates::new("")),
             started: Instant::now(),
             tailnet_admin: false,
+            library: library.clone(),
+            activity: ActivityGate::new(),
+            cache: None,
             cat: Arc::new(CatalogState {
                 root: root.to_path_buf(),
                 state,
@@ -180,10 +294,217 @@ impl App {
                 looked: Mutex::new((sig, Instant::now())),
                 scan_mu: Mutex::new(()),
                 refreshing: AtomicBool::new(false),
+                library,
+                events: events.clone(),
             }),
-            http_streams: Arc::new(AtomicUsize::new(0)),
             aspect_lock: Mutex::new(()),
+            thumbs_v2_lock: Mutex::new(()),
+            thumbs_v2_skip: Mutex::new(HashSet::new()),
+            torbox_synced: Mutex::new(None),
         }
+    }
+
+    /// Background work keeps waiting `cooldown` after the last stream ends (2 s in
+    /// production; none by default, for tests).
+    pub fn with_activity_cooldown(mut self, cooldown: Duration) -> App {
+        self.activity = ActivityGate::with_cooldown(cooldown);
+        self
+    }
+
+    /// Reads cloud files through `cache` (`None`: straight from TorBox).
+    pub fn with_cache(mut self, cache: Option<Arc<CacheManager>>) -> App {
+        self.cache = cache;
+        self
+    }
+
+    /// `<state>/v2`, where all v2 state lives.
+    pub fn v2_dir(&self) -> Option<PathBuf> {
+        self.state.as_ref().map(|s| s.join("v2"))
+    }
+
+    /// Brings the library folder's current catalog into the v2 library now.
+    pub fn sync_library(&self) {
+        let cat = self
+            .cat
+            .catalog
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        sync_local(&self.library, &cat, &self.events);
+    }
+
+    /// Brings the TorBox account's videos into the v2 library, as
+    /// `torbox:<infohash>:<file id>:<size>` files with TMDB's match where it is known.
+    pub fn sync_torbox_library(&self) -> Option<crate::library::SyncReport> {
+        let tb = self.torbox.as_ref()?;
+        let torrents = tb.list_cached();
+        let hints = tb.title_hints();
+        *self.torbox_synced.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
+        match self.library.sync_torbox_torrents(&torrents, &hints) {
+            Ok(r) => Some(r),
+            Err(e) => {
+                self.events.add(
+                    "torbox",
+                    format!("Couldn't bring TorBox files into the library: {e}"),
+                );
+                None
+            }
+        }
+    }
+
+    /// `sync_torbox_library` unless it ran in the last half minute.
+    pub fn sync_torbox_if_due(&self) {
+        if self.torbox.is_none() {
+            return;
+        }
+        let due = self
+            .torbox_synced
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_none_or(|t| t.elapsed() >= TORBOX_SYNC_EVERY);
+        if due {
+            self.sync_torbox_library();
+        }
+    }
+
+    /// The profile a request names (none: the default), if it still exists.
+    pub fn profile_id(&self, asked: Option<&str>) -> Option<String> {
+        self.profiles.resolve_id(asked)
+    }
+
+    /// A profile's v2 progress as a v1 `Watch` keyed by v1 id (read only): what the v1
+    /// listing code reads. An unknown profile reads as the default one.
+    pub fn watch_view(&self, profile: Option<&str>) -> Arc<Watch> {
+        self.profiles.watch_for(profile)
+    }
+
+    /// The most recent progress any profile has for a v1 id (admin Now Playing).
+    pub fn latest_watch(&self, v1_id: &str) -> Option<WState> {
+        self.profiles
+            .list()
+            .iter()
+            .filter_map(|p| {
+                self.library
+                    .v1_watch_states(&p.id)
+                    .ok()?
+                    .into_iter()
+                    .find(|(id, _)| id == v1_id)
+                    .map(|(_, s)| s)
+            })
+            .max_by(|a, b| a.at.total_cmp(&b.at))
+    }
+
+    /// The v2 scrub strip for a v1 id, when one has been made.
+    pub fn thumb_strip_v2(&self, v1_id: &str) -> Option<PathBuf> {
+        let v2 = self.v2_dir()?;
+        let file = self.library.resolve_v1_id(v1_id).ok()??.file?;
+        let p = crate::thumbs_v2::strip_path(&v2, &file.id);
+        p.is_file().then_some(p)
+    }
+
+    /// Makes missing v2 scrub strips (`<state>/v2/thumbs/<file id>.bin`), one file at a
+    /// time, stopping the moment `busy()` says something plays. Library files are read from
+    /// disk; cloud files only through the cache, and only when their container has a keyframe
+    /// index (never a whole film over the internet to find keyframes). A library file that
+    /// already has a v1 strip is served from that one. Returns the strips made.
+    pub fn generate_thumbs_v2(&self, busy: &dyn Fn() -> bool) -> usize {
+        let Some(v2) = self.v2_dir() else {
+            return 0;
+        };
+        let _g = self
+            .thumbs_v2_lock
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let skip_len = self.skipped_thumbs().len();
+        let jobs = match self.library.files_needing_thumbs(skip_len + 32) {
+            Ok(j) => j,
+            Err(_) => return 0,
+        };
+        let mut made = 0;
+        for job in jobs {
+            if busy() {
+                break;
+            }
+            if self.skipped_thumbs().contains(&job.file_id) {
+                continue;
+            }
+            let path = crate::thumbs_v2::strip_path(&v2, &job.file_id);
+            if let Some(h) = crate::thumbs_v2::read_mct2_header(&path) {
+                let _ = self.library.set_thumb_count(&job.file_id, h.frames as i64);
+                continue;
+            }
+            if job.local_path.is_some() && job.v1_ids.iter().any(|id| self.thumbs.count(id) > 0) {
+                self.skip_thumbs(&job.file_id);
+                continue;
+            }
+            // The cached file stays open while its strip is made.
+            let mut _held = None;
+            let src: Source = if let Some(p) = &job.local_path {
+                match FileSource::open(p) {
+                    Ok(f) => Arc::new(f),
+                    Err(_) => {
+                        self.skip_thumbs(&job.file_id);
+                        continue;
+                    }
+                }
+            } else {
+                match self.cloud_thumb_source(job.torbox) {
+                    Some((src, cf)) => {
+                        _held = Some(cf);
+                        src
+                    }
+                    None => {
+                        self.skip_thumbs(&job.file_id);
+                        continue;
+                    }
+                }
+            };
+            let opts = crate::thumbs_v2::Options::default();
+            match crate::thumbs_v2::generate(src, &job.file_id, &v2, &opts, busy) {
+                crate::thumbs_v2::GenOutcome::Done { frames } => {
+                    let _ = self.library.set_thumb_count(&job.file_id, frames as i64);
+                    made += 1;
+                }
+                crate::thumbs_v2::GenOutcome::Yielded { .. } => break,
+                crate::thumbs_v2::GenOutcome::Failed(_) => self.skip_thumbs(&job.file_id),
+            }
+        }
+        made
+    }
+
+    /// A TorBox file opened through the cache for thumbnails, if it has a keyframe index.
+    fn cloud_thumb_source(
+        &self,
+        torbox: Option<(u64, u64)>,
+    ) -> Option<(Source, Arc<coreplayer::io::CachedFile>)> {
+        let (tid, fid) = torbox?;
+        let (tb, cache) = (self.torbox.as_ref()?, self.cache.as_ref()?);
+        let (hash, size, _) = tb.file_identity(tid, fid)?;
+        if hash.is_empty() || size == 0 {
+            return None;
+        }
+        let (src, cf, _) = tb
+            .open_cached_or_direct_source(Some(cache), tid, fid, ReadTier::ProbeOrThumb)
+            .ok()?;
+        let cf = cf?;
+        let indexed =
+            coreplayer::container::open_with_chunk(src.clone(), crate::thumbs_v2::OPEN_CHUNK)
+                .is_ok_and(|d| !d.keyframes().is_empty());
+        if !indexed {
+            src.cancel();
+            return None;
+        }
+        Some((src, cf))
+    }
+
+    fn skipped_thumbs(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
+        self.thumbs_v2_skip
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn skip_thumbs(&self, file_id: &str) {
+        self.skipped_thumbs().insert(file_id.to_string());
     }
 
     /// Polls `aria2` once; if any download finished placing into the library, refreshes
@@ -246,15 +567,20 @@ impl App {
         self.cat.refresh_sync(always);
     }
 
-    /// Marks an active HTTP `/api/v1/stream` video response until the returned guard drops.
-    pub fn track_http_stream(&self) -> StreamGuard {
-        self.http_streams.fetch_add(1, Ordering::AcqRel);
-        StreamGuard(self.http_streams.clone())
+    /// Registers an HTTP `/api/v1/stream` response of an unnamed file until the guard drops
+    /// (`activity.register_with` names the file).
+    pub fn track_http_stream(&self) -> PlaybackGuard {
+        self.activity
+            .register(StreamKind::HttpStream, "", "HTTP stream", None)
     }
 
     /// Active HTTP video stream responses right now.
     pub fn http_streams(&self) -> usize {
-        self.http_streams.load(Ordering::Acquire)
+        self.activity
+            .all_sessions()
+            .iter()
+            .filter(|s| s.kind == StreamKind::HttpStream)
+            .count()
     }
 
     /// Upgrades legacy mediainfo entries and computes active aspect ratios for movies
@@ -267,9 +593,10 @@ impl App {
         crate::mediainfo::fill_missing(state, &self.catalog(), busy, &|| self.refresh(true))
     }
 
-    /// Watch progress store for the requested profile id (defaulting to the primary profile).
+    /// Watch progress for the requested profile id (defaulting to the primary profile), read
+    /// from the v2 library (`watch_view`).
     pub fn watch_for(&self, profile: Option<&str>) -> Arc<Watch> {
-        self.profiles.watch_for(profile)
+        self.watch_view(profile)
     }
 
     /// Generates missing scrub thumbnail strips for the current catalog.
@@ -308,6 +635,24 @@ impl App {
             }
         })
     }
+}
+
+/// `<state>/v2/library.db`, or one in memory without a state folder (or when the file can't
+/// be opened: the server still runs, and says so).
+fn open_library(state: Option<&Path>, events: &Events) -> Library {
+    if let Some(s) = state {
+        match Library::open(&s.join("v2")) {
+            Ok(l) => return l,
+            Err(e) => {
+                eprintln!("core-engine: library database: {e}; keeping it in memory");
+                events.add(
+                    "library",
+                    format!("The library database couldn't be opened ({e}); progress is kept in memory until restart"),
+                );
+            }
+        }
+    }
+    Library::open_in_memory().expect("an in-memory database")
 }
 
 /// An item id: 12 lower-case hex digits.
@@ -403,6 +748,42 @@ mod tests {
             assert_eq!(app.http_streams(), 1);
         }
         assert_eq!(app.http_streams(), 0);
+        assert!(!app.activity.is_playing());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cache_settings_from_the_environment() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |k: &str| {
+                pairs
+                    .iter()
+                    .find(|(n, _)| *n == k)
+                    .map(|(_, v)| v.to_string())
+            }
+        };
+        let d = CacheSettings::from_lookup(env(&[]));
+        assert_eq!(d, CacheSettings::default());
+        assert!(d.enabled);
+        assert_eq!((d.max_bytes, d.min_free_bytes), (40 * GIB, 20 * GIB));
+        for off in ["0", "false", "OFF", " off "] {
+            let s = CacheSettings::from_lookup(move |k: &str| {
+                (k == "MEDIA_CORE_CACHE").then(|| off.to_string())
+            });
+            assert!(!s.enabled, "{off}");
+            assert!(s.manager(Some(Path::new("/srv/state"))).is_none());
+        }
+        let s = CacheSettings::from_lookup(env(&[
+            ("MEDIA_CORE_CACHE", "1"),
+            ("MEDIA_CORE_CACHE_DIR", "/srv/cache"),
+            ("MEDIA_CORE_CACHE_MAX_GB", "1.5"),
+            ("MEDIA_CORE_CACHE_MIN_FREE_GB", "nope"),
+        ]));
+        assert!(s.enabled);
+        assert_eq!(s.dir, Some(PathBuf::from("/srv/cache")));
+        assert_eq!(s.max_bytes, GIB + GIB / 2);
+        assert_eq!(s.min_free_bytes, 20 * GIB);
+        // No state folder and no folder named: nowhere to cache.
+        assert!(CacheSettings::default().manager(None).is_none());
     }
 }

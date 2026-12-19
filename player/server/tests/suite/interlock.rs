@@ -122,13 +122,11 @@ fn item_page_warms_play_scrub_report_and_continue_watching() {
         std::thread::sleep(Duration::from_millis(5));
     }
 
-    // It's in watch.json for the Go engine and the other apps.
+    // It's in the v2 library for the other apps (v1's `watch.json` is never written).
     core.shutdown();
-    let saved = std::fs::read_to_string(state.join("watch.json")).unwrap();
-    let v = core_engine::json::parse(&saved).unwrap();
-    assert_eq!(
-        v.get(&e1).unwrap().get("watched").unwrap().bool(),
-        Some(true)
-    );
+    let db = core_engine::library::Library::open(&state.join("v2")).unwrap();
+    let saved = db.v1_watch_states("default").unwrap();
+    assert!(saved.iter().any(|(id, s)| id == &e1 && s.watched));
+    assert!(!state.join("watch.json").exists());
     http.shutdown();
 }

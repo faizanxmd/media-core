@@ -10,7 +10,9 @@ use crate::names::guess_release;
 use crate::tmdb::Tmdb;
 use crate::watch::Watch;
 use coreplayer::error::{Error as CpError, Result as CpResult};
-use coreplayer::io::{HttpOptions, HttpSource, Renew};
+use coreplayer::io::{
+    CacheKey, CacheManager, CachedFile, HttpOptions, HttpSource, ReadTier, Renew, Source,
+};
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -989,6 +991,113 @@ OUTPUT RULES:\n\
             tb.enrich_path = Some(path);
         }
         Some(Arc::new(tb))
+    }
+
+    /// `load` against another API address (offline tests).
+    pub fn load_with_base(
+        explicit: Option<String>,
+        state: Option<&Path>,
+        base: Option<String>,
+    ) -> Option<Arc<TorBox>> {
+        let tb = TorBox::load(explicit, state)?;
+        let Some(base) = base.filter(|b| !b.trim().is_empty()) else {
+            return Some(tb);
+        };
+        let mut tb = Arc::try_unwrap(tb).ok()?;
+        tb.base = base.trim_end_matches('/').to_string();
+        Some(Arc::new(tb))
+    }
+
+    /// A file's exact identity, from the account's listing: the torrent's infohash (lower
+    /// case, may be empty), the file's size and its name.
+    pub fn file_identity(
+        self: &Arc<TorBox>,
+        torrent_id: u64,
+        file_id: u64,
+    ) -> Option<(String, u64, String)> {
+        let t = self
+            .list_cached()
+            .into_iter()
+            .find(|t| t.id == torrent_id)?;
+        let f = t.files.iter().find(|f| f.id == file_id)?;
+        let name = if f.short_name.is_empty() {
+            t.name.clone()
+        } else {
+            f.short_name.clone()
+        };
+        Some((t.hash.trim().to_ascii_lowercase(), f.size, name))
+    }
+
+    /// TMDB's match and probed details for each video already enriched, keyed by its
+    /// `tb_<torrent>_<file>` id, for `library::Library::sync_torbox_torrents`. Items not
+    /// enriched yet are queued for it (as listing them always did).
+    pub fn title_hints(self: &Arc<TorBox>) -> HashMap<String, crate::library::TitleHint> {
+        let mut out = HashMap::new();
+        for it in self.library_items() {
+            let e = self.enrich_for(&it);
+            if e.title.is_none() && e.tmdb.is_none() && e.media.is_none() {
+                continue;
+            }
+            let tmdb_id = e
+                .tmdb
+                .as_ref()
+                .map(|m| m.n("tmdb") as i64)
+                .filter(|&t| t > 0);
+            let title = e
+                .tmdb
+                .as_ref()
+                .map(|m| m.s("title").trim().to_string())
+                .filter(|t| !t.is_empty())
+                .or(e.title.clone());
+            out.insert(
+                it.id.clone(),
+                crate::library::TitleHint {
+                    title,
+                    year: e.year,
+                    tmdb_id,
+                    metadata: e.tmdb.clone(),
+                    mediainfo: e.media.clone(),
+                },
+            );
+        }
+        out
+    }
+
+    /// Opens `(torrent_id, file_id)` for reading. With a cache and the file's exact identity
+    /// (infohash and size) known, through the shared disk cache (`tb_<infohash>_<file id>`),
+    /// so playback, thumbnails and prewarming fetch each byte once; returns the source, the
+    /// cached file and its cache key. Without a cache (`MEDIA_CORE_CACHE=0`) or an identity,
+    /// straight from TorBox's link as before.
+    pub fn open_cached_or_direct_source(
+        self: &Arc<TorBox>,
+        cache: Option<&Arc<CacheManager>>,
+        torrent_id: u64,
+        file_id: u64,
+        tier: ReadTier,
+    ) -> CpResult<(Source, Option<Arc<CachedFile>>, Option<String>)> {
+        let identity = self
+            .file_identity(torrent_id, file_id)
+            .filter(|(hash, size, _)| !hash.is_empty() && *size > 0);
+        let (Some(cache), Some((hash, size, _))) = (cache, identity) else {
+            let src: Source = self.open_stream_source(torrent_id, file_id)?;
+            return Ok((src, None, None));
+        };
+        let link = self
+            .request_dl_resolved(torrent_id, file_id, false)
+            .map_err(CpError::Refused)?;
+        let tb = Arc::clone(self);
+        let renew = Renew(Arc::new(move || {
+            tb.request_dl_resolved(torrent_id, file_id, true)
+                .map_err(CpError::Refused)
+        }));
+        let opts = HttpOptions {
+            renew: Some(renew),
+            ..cache.config().http.clone()
+        };
+        let key = format!("tb_{hash}_{file_id}");
+        let cf = cache.open_with(CacheKey::new(key.clone(), size), &link, opts)?;
+        let src: Source = cf.open_source(tier);
+        Ok((src, Some(cf), Some(key)))
     }
 
     /// Lists all torrents on the TorBox account, newest first, with video files flagged.

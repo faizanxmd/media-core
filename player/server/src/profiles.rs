@@ -37,6 +37,9 @@ pub struct Profiles {
     state: Option<PathBuf>,
     readonly: bool,
     inner: Mutex<Inner>,
+    /// The v2 library, where progress lives once the server has opened it: `watch_for`
+    /// reads from it.
+    library: std::sync::OnceLock<Arc<crate::library::Library>>,
 }
 
 impl Profiles {
@@ -113,7 +116,14 @@ impl Profiles {
             state: state.map(Path::to_path_buf),
             readonly,
             inner: Mutex::new(Inner { list, watches }),
+            library: std::sync::OnceLock::new(),
         }
+    }
+
+    /// From now on progress is read from the v2 library (`watch_for`); the v1 files stay as
+    /// they were loaded.
+    pub fn attach_library(&self, library: Arc<crate::library::Library>) {
+        let _ = self.library.set(library);
     }
 
     pub fn list(&self) -> Vec<Profile> {
@@ -124,8 +134,16 @@ impl Profiles {
             .clone()
     }
 
-    /// Preserve legacy read behavior. Mutations must resolve the exact viewer.
+    /// A profile's progress (an unknown profile reads as the default one): from the v2
+    /// library once attached, keyed by v1 id and read only; else the v1 store.
+    /// Mutations must resolve the exact viewer.
     pub fn watch_for(&self, id: Option<&str>) -> Arc<Watch> {
+        if let Some(lib) = self.library.get() {
+            let id = self
+                .resolve_id(id)
+                .unwrap_or_else(|| DEFAULT_ID.to_string());
+            return Arc::new(Watch::view(lib.v1_watch_states(&id).unwrap_or_default()));
+        }
         self.resolve(id)
             .unwrap_or_else(|| self.resolve(None).unwrap())
     }
@@ -141,6 +159,31 @@ impl Profiles {
             .watches
             .get(id)
             .cloned()
+    }
+
+    /// The id of the profile a request names (none: the default one), if it still exists.
+    pub fn resolve_id(&self, id: Option<&str>) -> Option<String> {
+        let id = id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_ID);
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .watches
+            .contains_key(id)
+            .then(|| id.to_string())
+    }
+
+    /// Every profile's id and its v1 progress (as loaded from `watch.json` / `watch-<id>.json`).
+    pub fn v1_watches(&self) -> Vec<(String, Arc<Watch>)> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .watches
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
     }
 
     pub fn create(&self, name: &str) -> Result<Profile, (u16, String)> {

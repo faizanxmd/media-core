@@ -298,15 +298,14 @@ fn progress_and_watched() {
         Some(true)
     );
 
-    // Saved where the Go engine keeps it, readable by it.
+    // Saved in the v2 library (`<state>/v2/library.db`); the v1 `watch.json` is left alone.
     core.shutdown();
-    let saved = std::fs::read_to_string(lib.dir.join("state/watch.json")).unwrap();
-    let v = core_engine::json::parse(&saved).unwrap();
-    assert_eq!(v.get(&id).unwrap().n("pos"), 120000.0);
-    assert_eq!(
-        v.get(&path_id(EP1)).unwrap().get("watched").unwrap().bool(),
-        Some(true)
-    );
+    let db = core_engine::library::Library::open(&lib.dir.join("state/v2")).unwrap();
+    let saved = db.v1_watch_states("default").unwrap();
+    let of = |v1: &str| saved.iter().find(|(i, _)| i == v1).map(|(_, s)| *s);
+    assert_eq!(of(&id).map(|s| s.pos), Some(120000));
+    assert_eq!(of(&path_id(EP1)).map(|s| s.watched), Some(true));
+    assert!(!lib.dir.join("state/watch.json").exists());
 }
 
 #[test]

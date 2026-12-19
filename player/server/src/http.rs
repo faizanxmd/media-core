@@ -90,13 +90,25 @@ pub enum Body {
         chunk: &'static [u8],
         len: u64,
     },
+    /// `len` bytes of a byte source (a cloud file through the cache) from `start`.
+    /// `progress` hears the offset reached now and then (where the viewer is).
+    Source {
+        src: coreplayer::io::Source,
+        start: u64,
+        len: u64,
+        progress: Option<Box<dyn FnMut(u64) + Send>>,
+    },
 }
+
+/// How often `Body::Source` reports where it got to.
+const SOURCE_PROGRESS_EVERY: u64 = 4 << 20;
 
 pub struct Response {
     pub status: u16,
     pub headers: Vec<(String, String)>,
     pub body: Body,
-    pub(crate) _guard: Option<crate::app::StreamGuard>,
+    /// Held until the response is written (an active stream's registration).
+    pub(crate) _guard: Option<Box<dyn Send>>,
 }
 
 impl Response {
@@ -109,8 +121,8 @@ impl Response {
         }
     }
 
-    pub fn with_guard(mut self, guard: crate::app::StreamGuard) -> Response {
-        self._guard = Some(guard);
+    pub fn with_guard(mut self, guard: impl Send + 'static) -> Response {
+        self._guard = Some(Box::new(guard));
         self
     }
 
@@ -131,7 +143,7 @@ impl Response {
     fn len(&self) -> u64 {
         match &self.body {
             Body::Bytes(b) => b.len() as u64,
-            Body::File { len, .. } | Body::Repeat { len, .. } => *len,
+            Body::File { len, .. } | Body::Repeat { len, .. } | Body::Source { len, .. } => *len,
         }
     }
 }
@@ -331,6 +343,44 @@ pub fn write_response(
                 len -= n as u64;
             }
         }
+        Body::Source {
+            src,
+            start,
+            len,
+            mut progress,
+        } => {
+            w.write_all(h.as_bytes())?;
+            src.will_read(start);
+            let mut buf = vec![0u8; FILE_COPY_BUF.min(len as usize).max(1)];
+            let (mut off, end) = (start, start + len);
+            let mut told = start;
+            if let Some(p) = progress.as_mut() {
+                p(start);
+            }
+            let res = (|| {
+                while off < end {
+                    let want = ((end - off) as usize).min(buf.len());
+                    let n = src
+                        .read_at(off, &mut buf[..want])
+                        .map_err(|e| std::io::Error::other(e.to_string()))?;
+                    if n == 0 {
+                        return Err(std::io::Error::other("source ended early"));
+                    }
+                    w.write_all(&buf[..n])?;
+                    off += n as u64;
+                    if off - told >= SOURCE_PROGRESS_EVERY {
+                        told = off;
+                        if let Some(p) = progress.as_mut() {
+                            p(off);
+                        }
+                    }
+                }
+                Ok(())
+            })();
+            // This reader is done; the cached file carries on for anyone else.
+            src.cancel();
+            res?;
+        }
     }
     w.flush()
 }
@@ -447,6 +497,64 @@ fn connection(core: &Handle, local: SocketAddr, sock: TcpStream) {
     let _ = w.shutdown(Shutdown::Both);
 }
 
+/// The one byte range a request asks for of `size` bytes: `Ok(None)` for the whole (no
+/// range, or several), `Err(())` when it can't be served (416).
+fn asked_range(req: &Request, size: u64) -> Result<Option<(u64, u64)>, ()> {
+    let Some(spec) = req.header("range").and_then(|r| r.strip_prefix("bytes=")) else {
+        return Ok(None);
+    };
+    if spec.contains(',') {
+        return Ok(None);
+    }
+    let (a, b) = spec.split_once('-').unwrap_or((spec, ""));
+    let (a, b) = (a.trim(), b.trim());
+    match (a.parse::<u64>(), b.parse::<u64>()) {
+        (Ok(s), Ok(e)) if s <= e && s < size => Ok(Some((s, e.min(size - 1)))),
+        (Ok(s), Err(_)) if b.is_empty() && s < size => Ok(Some((s, size - 1))),
+        (Err(_), Ok(n)) if a.is_empty() && n > 0 && size > 0 => {
+            Ok(Some((size.saturating_sub(n), size - 1)))
+        }
+        _ => Err(()),
+    }
+}
+
+/// A byte source of `size` bytes, whole or the one range asked for, as `serve_file` does a
+/// file. `progress` hears how far the response got.
+pub fn serve_source(
+    req: &Request,
+    src: coreplayer::io::Source,
+    size: u64,
+    content_type: &str,
+    progress: Option<Box<dyn FnMut(u64) + Send>>,
+) -> Response {
+    let (status, s, e) = match asked_range(req, size) {
+        Ok(None) => (200, 0, size.saturating_sub(1)),
+        Ok(Some((s, e))) => (206, s, e),
+        Err(()) => {
+            return Response::text(416, "invalid range")
+                .header("Content-Range", &format!("bytes */{size}"))
+        }
+    };
+    let mut headers = vec![
+        ("Content-Type".into(), content_type.into()),
+        ("Accept-Ranges".into(), "bytes".into()),
+    ];
+    if status == 206 {
+        headers.push(("Content-Range".into(), format!("bytes {s}-{e}/{size}")));
+    }
+    Response {
+        status,
+        headers,
+        body: Body::Source {
+            src,
+            start: s,
+            len: if size == 0 { 0 } else { e - s + 1 },
+            progress,
+        },
+        _guard: None,
+    }
+}
+
 /// A file, whole or the one byte range asked for (`Range: bytes=a-b`); HEAD-friendly.
 pub fn serve_file(req: &Request, path: &std::path::Path, content_type: &str) -> Response {
     let Ok(file) = File::open(path) else {
@@ -469,21 +577,11 @@ pub fn serve_file(req: &Request, path: &std::path::Path, content_type: &str) -> 
         },
         _guard: None,
     };
-    let Some(spec) = req.header("range").and_then(|r| r.strip_prefix("bytes=")) else {
-        return whole(file);
-    };
-    if spec.contains(',') {
-        return whole(file); // several ranges: the whole file is a fine answer
-    }
-    let (a, b) = spec.split_once('-').unwrap_or((spec, ""));
-    let (a, b) = (a.trim(), b.trim());
-    let range = match (a.parse::<u64>(), b.parse::<u64>()) {
-        (Ok(s), Ok(e)) if s <= e && s < size => Some((s, e.min(size - 1))),
-        (Ok(s), Err(_)) if b.is_empty() && s < size => Some((s, size - 1)),
-        (Err(_), Ok(n)) if a.is_empty() && n > 0 && size > 0 => {
-            Some((size.saturating_sub(n), size - 1))
-        }
-        _ => None,
+    // Several ranges: the whole file is a fine answer.
+    let range = match asked_range(req, size) {
+        Ok(None) => return whole(file),
+        Ok(r) => r,
+        Err(()) => None,
     };
     match range {
         Some((s, e)) => Response {

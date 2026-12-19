@@ -170,6 +170,24 @@ impl Watch {
         self.lock().m.get(id).copied()
     }
 
+    /// Every item's state, by id (to bring `watch.json` into the v2 library).
+    pub fn entries(&self) -> Vec<(String, WState)> {
+        self.lock().m.iter().map(|(k, v)| (k.clone(), *v)).collect()
+    }
+
+    /// A progress view in memory holding exactly these states: the v2 library's progress
+    /// read through the v1 code (Continue Watching, unseen counts). Never written anywhere.
+    pub fn view(states: impl IntoIterator<Item = (String, WState)>) -> Watch {
+        let w = Watch::memory();
+        {
+            let mut g = w.lock();
+            for (id, s) in states {
+                g.m.insert(id, s);
+            }
+        }
+        w
+    }
+
     /// A position report from the player. Past 90% (or a reported end) counts as watched.
     /// `at` is when it happened, for a report saved offline and sent later (0: now); one
     /// older than what is known is dropped, so a phone coming back online can't undo what was

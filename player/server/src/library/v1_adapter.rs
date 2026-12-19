@@ -484,6 +484,20 @@ impl Library {
 
     /// Continue Watching as v1 items, newest first.
     pub fn v1_continue_watching(&self, profile_id: &str, limit: usize) -> Result<Vec<Value>> {
+        Ok(self
+            .v1_continue_watching_at(profile_id, limit)?
+            .into_iter()
+            .map(|(_, v)| v)
+            .collect())
+    }
+
+    /// Continue Watching as v1 items with each entry's last activity (unix seconds), newest
+    /// first: for merging with another row.
+    pub fn v1_continue_watching_at(
+        &self,
+        profile_id: &str,
+        limit: usize,
+    ) -> Result<Vec<(f64, Value)>> {
         let entries = self.continue_watching(profile_id, limit)?;
         let c = self.lock();
         let shape = Shape {
@@ -510,7 +524,7 @@ impl Library {
                 storage,
                 v1_id,
             };
-            out.push(playable_json(&c, Some(profile_id), &t, &p, shape)?);
+            out.push((e.at, playable_json(&c, Some(profile_id), &t, &p, shape)?));
         }
         Ok(out)
     }

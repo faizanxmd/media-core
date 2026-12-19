@@ -35,7 +35,11 @@ const USAGE: &str = "usage: core-engine --root <library> [--state <dir>] [--devi
   --setup-code       generate and print a one-time setup code if unclaimed
   --open             this computer may come in without a key
   --tailnet-admin    Tailscale devices may use the management site (never the video)
-  -V, --version      print version and exit";
+  -V, --version      print version and exit
+
+Cloud cache (environment): MEDIA_CORE_CACHE=0 turns it off (TorBox streams straight from
+TorBox); MEDIA_CORE_CACHE_DIR (default <state>/v2/cache), MEDIA_CORE_CACHE_MAX_GB (40),
+MEDIA_CORE_CACHE_MIN_FREE_GB (20).";
 
 use core_engine::VERSION;
 
@@ -111,6 +115,9 @@ fn main() {
     cfg.open = open;
     cfg.tailnet_admin = tailnet_admin;
     cfg.releases_url = Some(core_engine::system::RELEASES.to_string());
+    // A seek or reconnect opens the next stream well within this: background work waits.
+    cfg.activity_cooldown = std::time::Duration::from_secs(2);
+    cfg.cache = core_engine::CacheSettings::from_env();
     if let Some(n) = name {
         cfg.name = n;
     }
@@ -156,7 +163,8 @@ fn main() {
             .name("core-engine-thumbs".into())
             .spawn(move || {
                 std::thread::sleep(std::time::Duration::from_secs(15));
-                let busy = || !bg.playing().is_empty() || bg.app().http_streams() > 0;
+                // Every stream registers with the gate: local and TorBox `core://`, HTTP.
+                let busy = bg.app().activity.yield_check();
                 loop {
                     if busy() {
                         std::thread::sleep(std::time::Duration::from_secs(20));
@@ -172,9 +180,9 @@ fn main() {
                     if busy() {
                         continue;
                     }
-                    let n = bg.app().generate_thumbs_unless(&busy);
+                    let n = bg.app().generate_thumbs_v2(&busy);
                     if n > 0 {
-                        eprintln!("core-engine: generated scrub thumbs for {n} item(s)");
+                        eprintln!("core-engine: generated scrub thumbs for {n} file(s)");
                     }
                     if busy() {
                         continue;
