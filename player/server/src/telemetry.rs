@@ -131,6 +131,15 @@ pub struct AttemptRow {
     pub frames_dropped: Option<i64>,
     pub video_decoder: String,
     pub audio_path: String,
+    /// The engine's side of cloud films read through its disk cache, over the attempt's
+    /// connections; none when unknown (local films, direct links, no engine connection).
+    /// Mean wait for the origin's headers, its silences cut off, open-ended requests given up
+    /// for bounded ranges, and the engine's reconnects to the origin (not the app's own
+    /// reconnects to the engine, which are `reconnects`).
+    pub upstream_first_byte_ms: Option<i64>,
+    pub upstream_timeouts: Option<i64>,
+    pub upstream_fallbacks: Option<i64>,
+    pub upstream_reconnects: Option<i64>,
 }
 
 /// A stamp of the running engine binary (its modified time, unix seconds): `crate::VERSION`
@@ -165,13 +174,16 @@ struct HealthRow {
     buffer_ahead_ms: Option<i64>,
     frames_shown: Option<i64>,
     frames_dropped: Option<i64>,
+    upstream_first_byte_ms: Option<i64>,
+    upstream_fallbacks: Option<i64>,
 }
 
 fn health_rows(c: &Connection) -> Vec<HealthRow> {
     c.prepare(
         "SELECT app_version, platform, source, outcome, startup_ms, stalls, stall_ms, seek_ms,
          played_ms, open_ms, day, shadow_read_ahead, engine_version, network_rate,
-         buffer_ahead_ms, frames_shown, frames_dropped FROM attempts",
+         buffer_ahead_ms, frames_shown, frames_dropped, upstream_first_byte_ms,
+         upstream_fallbacks FROM attempts",
     )
     .and_then(|mut st| {
         st.query_map([], |r| {
@@ -194,6 +206,8 @@ fn health_rows(c: &Connection) -> Vec<HealthRow> {
                 buffer_ahead_ms: r.get(14)?,
                 frames_shown: r.get(15)?,
                 frames_dropped: r.get(16)?,
+                upstream_first_byte_ms: r.get(17)?,
+                upstream_fallbacks: r.get(18)?,
             })
         })?
         .collect()
@@ -217,6 +231,10 @@ struct GroupStats {
     /// Frames shown and dropped, over attempts that reported both.
     frames: (i64, i64),
     engines: Vec<(String, usize)>,
+    /// Cloud origin waits for headers, and attempts that gave up an open-ended request,
+    /// over attempts whose upstream figures are known.
+    first_bytes: Vec<i64>,
+    fallbacks: Option<i64>,
 }
 
 impl GroupStats {
@@ -247,6 +265,12 @@ impl GroupStats {
                 .iter()
                 .filter_map(|r| Some((r.frames_shown?, r.frames_dropped?)))
                 .fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1)),
+            first_bytes: sorted(&|r| r.upstream_first_byte_ms),
+            fallbacks: rs
+                .iter()
+                .filter_map(|r| r.upstream_fallbacks)
+                .map(|n| (n > 0) as i64)
+                .reduce(|a, b| a + b),
             engines: {
                 let mut e: std::collections::BTreeMap<&str, usize> = Default::default();
                 for r in rs {
@@ -285,6 +309,7 @@ impl GroupStats {
             ("seek", &self.seeks),
             ("engine_open", &self.opens),
             ("buffer_ahead", &self.buffers),
+            ("upstream_first_byte", &self.first_bytes),
         ] {
             if !v.is_empty() {
                 g.push(&format!("{name}_p50_ms"), pct(v, 50));
@@ -300,6 +325,9 @@ impl GroupStats {
         if !self.rates.is_empty() {
             g.push("network_rate_p10", pct(&self.rates, 10));
             g.push("network_rate_p50", pct(&self.rates, 50));
+        }
+        if let Some(n) = self.fallbacks {
+            g.push("upstream_fallback_attempts", n);
         }
         let (shown, dropped) = self.frames;
         if shown + dropped > 0 {
@@ -818,6 +846,10 @@ const ATTEMPT_COLUMNS: &[(&str, &str)] = &[
     ("frames_dropped", "INTEGER"),
     ("video_decoder", "TEXT"),
     ("audio_path", "TEXT"),
+    ("upstream_first_byte_ms", "INTEGER"),
+    ("upstream_timeouts", "INTEGER"),
+    ("upstream_fallbacks", "INTEGER"),
+    ("upstream_reconnects", "INTEGER"),
 ];
 
 fn migrate(c: &Connection) -> rusqlite::Result<()> {
@@ -839,9 +871,9 @@ const ATTEMPT_INSERT: &str = "INSERT INTO attempts(day, attempt, final_report, e
   engine_build, platform, app_version, source, outcome, cause, startup_ms, stalls, stall_ms,
   seeks, errors, reconnects, seek_ms, played_ms, open_ms, warmth, shadow_read_ahead,
   network_rate, network_trouble, buffer_ahead_ms, frames_shown, frames_dropped, video_decoder,
-  audio_path)
+  audio_path, upstream_first_byte_ms, upstream_timeouts, upstream_fallbacks, upstream_reconnects)
  VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,
-  ?25,?26,?27,?28)
+  ?25,?26,?27,?28,?29,?30,?31,?32)
  ON CONFLICT(attempt) DO UPDATE SET final_report = excluded.final_report,
   engine_version = excluded.engine_version, engine_build = excluded.engine_build,
   platform = excluded.platform, app_version = excluded.app_version, source = excluded.source,
@@ -852,7 +884,11 @@ const ATTEMPT_INSERT: &str = "INSERT INTO attempts(day, attempt, final_report, e
   shadow_read_ahead = excluded.shadow_read_ahead, network_rate = excluded.network_rate,
   network_trouble = excluded.network_trouble, buffer_ahead_ms = excluded.buffer_ahead_ms,
   frames_shown = excluded.frames_shown, frames_dropped = excluded.frames_dropped,
-  video_decoder = excluded.video_decoder, audio_path = excluded.audio_path
+  video_decoder = excluded.video_decoder, audio_path = excluded.audio_path,
+  upstream_first_byte_ms = excluded.upstream_first_byte_ms,
+  upstream_timeouts = excluded.upstream_timeouts,
+  upstream_fallbacks = excluded.upstream_fallbacks,
+  upstream_reconnects = excluded.upstream_reconnects
  WHERE attempts.final_report IS NOT 1 OR excluded.final_report = 1";
 
 fn opt(s: &str) -> Option<&str> {
@@ -891,6 +927,10 @@ fn insert_attempt(c: &Connection, day: i64, a: &AttemptRow) -> rusqlite::Result<
             a.frames_dropped,
             opt(&a.video_decoder),
             opt(&a.audio_path),
+            a.upstream_first_byte_ms,
+            a.upstream_timeouts,
+            a.upstream_fallbacks,
+            a.upstream_reconnects,
         ],
     )
 }
@@ -2101,6 +2141,8 @@ mod tests {
             buffer_ahead_ms: None,
             frames_shown: None,
             frames_dropped: None,
+            upstream_first_byte_ms: None,
+            upstream_fallbacks: None,
         };
         let today = 20_000;
         let mut rows: Vec<HealthRow> = (0..8).map(|_| row(today, "closed")).collect();
@@ -2199,6 +2241,10 @@ mod tests {
             source: "local_core".into(),
             outcome: "closed".into(),
             network_rate: Some(4_000_000),
+            upstream_first_byte_ms: Some(1400),
+            upstream_timeouts: Some(1),
+            upstream_fallbacks: Some(1),
+            upstream_reconnects: Some(2),
             ..Default::default()
         });
         t.flush();
@@ -2208,11 +2254,22 @@ mod tests {
         let old = rows.iter().find(|r| r.get("attempt").is_none()).unwrap();
         // What the old row never had stays unknown, not 0.
         assert!(old.get("network_rate").is_none() && old.get("engine_version").is_none());
+        assert!(old.get("upstream_fallbacks").is_none());
+        let new = rows.iter().find(|r| r.get("attempt").is_some()).unwrap();
+        assert_eq!(
+            (
+                new.n("upstream_first_byte_ms"),
+                new.n("upstream_reconnects")
+            ),
+            (1400.0, 2.0)
+        );
         let h = t.health();
         let g = &h.get("groups").unwrap().arr()[0];
         let e = g.get("engine_versions").unwrap();
         assert_eq!((e.n("unknown"), e.n("2.0")), (1.0, 1.0), "{}", g.to_json());
         assert_eq!(g.n("network_rate_p50"), 4_000_000.0);
+        assert_eq!(g.n("upstream_first_byte_p50_ms"), 1400.0);
+        assert_eq!(g.n("upstream_fallback_attempts"), 1.0);
         drop(t);
         // Opening it again changes nothing.
         let t = Telemetry::open(&d);

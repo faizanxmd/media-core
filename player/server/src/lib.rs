@@ -988,6 +988,7 @@ fn serve(shared: &Arc<Shared>, conn_id: u64, sock: &TcpStream) -> Result<()> {
                 session: guard.session_id(),
                 media_bytes: Some(guard.media_bytes()),
                 cached: Some(cf.is_some()),
+                upstream: diag::Upstream::of(&src),
                 ..Default::default()
             };
             let note = match (&known, &cf, cache_key) {
@@ -1089,6 +1090,7 @@ fn serve(shared: &Arc<Shared>, conn_id: u64, sock: &TcpStream) -> Result<()> {
     // Any sound decoders went with `send`: their children are reaped by now.
     // The request reader ends with the socket.
     if let Some(src) = &remote_src {
+        shared.app.diag.engine_upstream(conn_id, src.stats());
         src.cancel();
     }
     // What the cache now holds of the film, for `/api/v2/title`.

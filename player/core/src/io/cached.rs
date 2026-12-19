@@ -22,7 +22,7 @@
 
 use super::http::{abort, Reply, Request, Response, Url};
 use super::sparse::{self, CacheKey, ChunkTier, SparseFile};
-use super::{ByteSource, Halt, HttpOptions, Renew, SourceStats};
+use super::{ByteSource, Halt, HttpOptions, Renew, SourceStats, UpstreamStats};
 use crate::error::{Error, Result};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
@@ -40,10 +40,17 @@ const RETRY_FOR: Duration = Duration::from_secs(8);
 const PROGRESS_STEP: usize = 16 << 10;
 /// Longest the stream's socket may stay silent before it reconnects.
 const STREAM_SILENCE: Duration = Duration::from_secs(7);
-/// A silent open-ended playback request gets one quick retry as a finite range.
-/// Keep the normal silence allowance on that retry for a slow origin.
-const PLAYBACK_SILENCE: Duration = Duration::from_millis(1250);
+/// How long an open-ended playback request may stay silent, waiting for its headers or
+/// mid-body, before the stream retries it at once as a bounded range. Well above a healthy
+/// cloud origin's first byte (about 1.5 s) and the short pauses one makes mid-film.
+const PLAYBACK_SILENCE: Duration = Duration::from_secs(3);
+/// The first bounded range after an open-ended request went silent. Each one that arrives
+/// doubles the next, up to `MAX_RECOVERY_RANGE`, so a slow first byte costs less per byte.
 const RECOVERY_RANGE: u64 = 4 << 20;
+#[cfg(not(test))]
+const MAX_RECOVERY_RANGE: u64 = 32 << 20;
+#[cfg(test)]
+const MAX_RECOVERY_RANGE: u64 = 8 << 20;
 /// A link is asked for again at most this often.
 const RENEW_EVERY: Duration = Duration::from_secs(10);
 /// The map is written at least this often while chunks are being written...
@@ -896,6 +903,16 @@ impl Pins {
     }
 }
 
+/// How the stream asks for the rest of the file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ask {
+    /// One request for all of it: the usual.
+    Open,
+    /// Bounded ranges of `size`, after an open-ended playback request went silent.
+    /// `confirmed`: it went silent again after recovering, so it stays this way.
+    Ranges { size: u64, confirmed: bool },
+}
+
 struct MemBlock {
     data: Arc<Vec<u8>>,
     tier: ChunkTier,
@@ -1098,7 +1115,10 @@ impl Core {
                 closing: false,
                 refused: None,
                 error: None,
-                stats: SourceStats::default(),
+                stats: SourceStats {
+                    upstream: Some(UpstreamStats::default()),
+                    ..SourceStats::default()
+                },
             }),
             key,
             len,
@@ -1872,6 +1892,8 @@ impl Core {
         read_timeout: Duration,
         mut on_sock: impl FnMut(&TcpStream),
     ) -> Result<(Url, Response)> {
+        // Time to the headers, redirects included: the upstream's first-byte delay.
+        let asked_at = Instant::now();
         let mut hops = 0;
         loop {
             let (url, headers) = {
@@ -1890,6 +1912,15 @@ impl Core {
                 read_timeout,
             }
             .exchange(&mut on_sock);
+            if matches!(reply, Ok(Reply::Body(_))) {
+                let ms = asked_at.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                if let Some(u) = self.lock().stats.upstream.as_mut() {
+                    u.answered += 1;
+                    u.first_byte_ms_total += ms as u64;
+                    u.first_byte_ms_last = ms;
+                    u.first_byte_ms_max = u.first_byte_ms_max.max(ms);
+                }
+            }
             let reply = match reply {
                 // Nothing there, inside a file of the size cached: not this file any more.
                 Err(Error::Eof) => {
@@ -2110,7 +2141,11 @@ impl Core {
     fn stream(self: Arc<Self>) {
         let mut failures = 0u32;
         let mut seen = u64::MAX;
-        let mut bounded = false;
+        // How the rest of the file is asked for. Lasts across seeks: it is about the origin.
+        let mut ask = Ask::Open;
+        // An open-ended request went silent and the bounded ranges after it worked: the next
+        // open-ended request is a probe, and its silence too settles it for this file.
+        let mut struck = false;
         loop {
             let (gen, from, playback) = {
                 let mut s = self.lock();
@@ -2147,14 +2182,16 @@ impl Core {
                     matches!(s.owner, Some((_, ReadTier::Playback))),
                 )
             };
-            // Some origins serve probes promptly but stall on a request for the
-            // rest of a large file. Keep one reader and the same partial chunk,
-            // changing only the end of the HTTP range after a timeout.
-            let to = bounded.then(|| from.saturating_add(RECOVERY_RANGE).min(self.len) - 1);
-            let silence = if playback && !bounded {
-                PLAYBACK_SILENCE
-            } else {
-                STREAM_SILENCE
+            // Some origins serve probes promptly but stall on a request for the rest of a
+            // large file. Keep one reader and the same partial chunk, changing only the end
+            // of the HTTP range after a silence.
+            let (to, silence) = match ask {
+                Ask::Open if playback => (None, PLAYBACK_SILENCE),
+                Ask::Open => (None, STREAM_SILENCE),
+                Ask::Ranges { size, .. } => (
+                    Some(from.saturating_add(size).min(self.len) - 1),
+                    STREAM_SILENCE,
+                ),
             };
             let resp = self.request(from, to, self.opts.read_timeout.min(silence), |sock| {
                 let mut s = self.lock();
@@ -2176,7 +2213,28 @@ impl Core {
                 continue;
             }
             match result {
-                Ok(()) => failures = 0,
+                Ok(()) => {
+                    failures = 0;
+                    // Only a request that brought something counts as working.
+                    if s.stream_at > from {
+                        ask = match ask {
+                            Ask::Ranges { size, confirmed }
+                                if confirmed || size < MAX_RECOVERY_RANGE =>
+                            {
+                                Ask::Ranges {
+                                    size: (size * 2).min(MAX_RECOVERY_RANGE),
+                                    confirmed,
+                                }
+                            }
+                            // Recovered: try the rest of the file in one request again.
+                            Ask::Ranges { .. } => Ask::Open,
+                            Ask::Open => {
+                                struck = false;
+                                Ask::Open
+                            }
+                        };
+                    }
+                }
                 Err(Error::Refused(m)) => {
                     let url = url.unwrap_or_else(|| s.url.clone());
                     drop(s);
@@ -2208,15 +2266,29 @@ impl Core {
                     self.data.notify_all();
                     let silent = matches!(&e, Error::Io(err) if matches!(err.kind(),
                         std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock));
-                    if playback && !bounded && silent {
-                        bounded = true;
+                    if silent {
+                        if let Some(u) = s.stats.upstream.as_mut() {
+                            u.timeouts += 1;
+                        }
+                    }
+                    // Any other failure keeps how the file is asked for: a dropped bounded
+                    // range is asked for again as one, after the usual backoff.
+                    if silent && playback && ask == Ask::Open {
+                        ask = Ask::Ranges {
+                            size: if struck {
+                                MAX_RECOVERY_RANGE
+                            } else {
+                                RECOVERY_RANGE
+                            },
+                            confirmed: struck,
+                        };
+                        struck = true;
+                        if let Some(u) = s.stats.upstream.as_mut() {
+                            u.fallbacks += 1;
+                        }
                         if failures == 1 {
                             continue;
                         }
-                    } else if bounded {
-                        // A failed finite range must not strand an origin that
-                        // only supports open-ended reads. Keep the retry backoff.
-                        bounded = false;
                     }
                     let wait = Duration::from_millis((100u64 << failures.min(5)).min(3000));
                     let until = Instant::now() + wait;
@@ -2701,6 +2773,14 @@ mod tests {
         open_stall: bool,
         /// Send this many bytes before stalling an open-ended response.
         stall_after: usize,
+        /// Wait this long before every reply's headers (a slow but healthy origin).
+        head_delay: Duration,
+        /// Pause an open-ended body once for `pause_for` when it reaches this file offset.
+        pause_at: Option<usize>,
+        pause_for: Duration,
+        /// Cut off the first bounded request of 1 MiB or more after 64 KiB.
+        drop_big_range: bool,
+        once: Arc<AtomicBool>,
     }
 
     /// A range server on localhost that logs every request.
@@ -2773,6 +2853,9 @@ mod tests {
                 to,
                 viewer,
             });
+            if !cfg.head_delay.is_zero() {
+                thread::sleep(cfg.head_delay);
+            }
             if to.is_none() {
                 if let Some(code) = cfg.open_status {
                     let _ = write!(w, "HTTP/1.1 {code} Nope\r\nContent-Length: 0\r\n\r\n");
@@ -2811,8 +2894,21 @@ mod tests {
                 thread::sleep(Duration::from_secs(10));
                 return;
             }
+            let cut = cfg.drop_big_range
+                && to.is_some()
+                && end - from >= 1 << 20
+                && !cfg.once.swap(true, Ordering::SeqCst);
             let mut at = from as usize;
             while at <= end as usize {
+                if cut && at >= from as usize + (64 << 10) {
+                    return;
+                }
+                if to.is_none()
+                    && cfg.pause_at.is_some_and(|p| at >= p)
+                    && !cfg.once.swap(true, Ordering::SeqCst)
+                {
+                    thread::sleep(cfg.pause_for);
+                }
                 let n = (end as usize + 1 - at).min(16 << 10);
                 if w.write_all(&data[at..at + n]).is_err() {
                     return;
@@ -3546,6 +3642,132 @@ mod tests {
         let asked = m.asked();
         assert_eq!(asked[1].from, sent as u64);
         assert!(asked[1].to.is_some());
+    }
+
+    fn upstream(f: &CachedFile) -> UpstreamStats {
+        f.stats()
+            .upstream
+            .expect("the cache keeps upstream figures")
+    }
+
+    /// No request after the probe was a recovery range.
+    fn no_recovery_ranges(asked: &[Asked]) {
+        assert!(
+            asked
+                .iter()
+                .all(|a| a.to.is_none_or(|t| t - a.from < 1 << 20)),
+            "{asked:?}"
+        );
+    }
+
+    #[test]
+    fn a_slow_healthy_first_byte_keeps_open_requests_across_a_seek() {
+        let data = Arc::new(pattern(6 << 20));
+        let m = mock(
+            data.clone(),
+            MockCfg {
+                head_delay: Duration::from_millis(1400),
+                ..Default::default()
+            },
+        );
+        let dir = TempDir::new("cache-slow-head");
+        let mgr = CacheManager::new(config(&dir.0, 64 << 10));
+        let f = mgr
+            .open(CacheKey::new("film-slow", data.len() as u64), &m.url("/f"))
+            .unwrap();
+        let play = f.open_source(ReadTier::Playback);
+        read_range(&play, &data, 0, 2 << 20);
+        read_range(&play, &data, 4 << 20, data.len());
+        no_recovery_ranges(&m.asked());
+        let u = upstream(&f);
+        assert_eq!((u.timeouts, u.fallbacks), (0, 0), "{u:?}");
+        assert!(u.answered >= 2 && u.first_byte_ms_max >= 1400, "{u:?}");
+        assert_eq!(f.stats().reconnects, 0);
+    }
+
+    #[test]
+    fn a_short_pause_mid_film_keeps_the_open_request() {
+        let data = Arc::new(pattern(5 << 20));
+        let m = mock(
+            data.clone(),
+            MockCfg {
+                pause_at: Some(3 << 20),
+                pause_for: Duration::from_millis(1350),
+                ..Default::default()
+            },
+        );
+        let dir = TempDir::new("cache-pause");
+        let mgr = CacheManager::new(config(&dir.0, 64 << 10));
+        let f = mgr
+            .open(CacheKey::new("film-pause", data.len() as u64), &m.url("/f"))
+            .unwrap();
+        read_all(&f.open_source(ReadTier::Playback), &data);
+        no_recovery_ranges(&m.asked());
+        assert_eq!(upstream(&f).fallbacks, 0);
+        assert_eq!(f.stats().reconnects, 0);
+    }
+
+    #[test]
+    fn a_dropped_recovery_range_is_asked_for_again_as_a_range() {
+        let data = Arc::new(pattern(5 << 20));
+        let m = mock(
+            data.clone(),
+            MockCfg {
+                open_stall: true,
+                drop_big_range: true,
+                ..Default::default()
+            },
+        );
+        let dir = TempDir::new("cache-drop-range");
+        let mgr = CacheManager::new(config(&dir.0, 64 << 10));
+        let f = mgr
+            .open(CacheKey::new("film-drop", data.len() as u64), &m.url("/f"))
+            .unwrap();
+        read_all(&f.open_source(ReadTier::Playback), &data);
+        let asked = m.asked();
+        let open: Vec<_> = asked.iter().filter(|a| a.to.is_none()).collect();
+        assert_eq!(open.len(), 1, "{asked:?}");
+        let u = upstream(&f);
+        assert_eq!((u.timeouts, u.fallbacks), (1, 1), "{u:?}");
+        assert!(f.stats().reconnects >= 2);
+    }
+
+    #[test]
+    fn a_second_silence_after_recovering_keeps_bounded_ranges() {
+        let data = Arc::new(pattern(20 << 20));
+        let m = mock(
+            data.clone(),
+            MockCfg {
+                open_stall: true,
+                ..Default::default()
+            },
+        );
+        let dir = TempDir::new("cache-relapse");
+        let mgr = CacheManager::new(config(&dir.0, 64 << 10));
+        let f = mgr
+            .open(
+                CacheKey::new("film-relapse", data.len() as u64),
+                &m.url("/f"),
+            )
+            .unwrap();
+        read_all(&f.open_source(ReadTier::Playback), &data);
+        let asked = m.asked();
+        let open: Vec<usize> = (0..asked.len())
+            .filter(|&i| asked[i].to.is_none())
+            .collect();
+        // The first silence, then one probe once the ranges reached their largest.
+        assert_eq!(open.len(), 2, "{asked:?}");
+        let sizes: Vec<u64> = asked[open[0]..]
+            .iter()
+            .filter_map(|a| a.to.map(|t| t - a.from + 1))
+            .collect();
+        assert_eq!(
+            sizes[..2],
+            [RECOVERY_RANGE, MAX_RECOVERY_RANGE],
+            "{asked:?}"
+        );
+        assert!(asked[open[1] + 1..].iter().all(|a| a.to.is_some()));
+        assert_eq!(upstream(&f).fallbacks, 2);
     }
 
     #[test]

@@ -1079,6 +1079,15 @@ fn a_players_report_joins_the_engines_record_in_diagnostics() {
     );
     assert!(eng[0].n("media_bytes_sent") > 0.0);
     assert!(eng[0].get("cached").is_some() && eng[0].get("source_ms").is_some());
+    // Read through the disk cache: the origin's side, apart from the app's reconnects.
+    assert_eq!(eng[0].get("cached").and_then(Value::bool), Some(true));
+    let up = eng[0].get("upstream").expect("upstream figures");
+    assert!(up.n("requests") >= 1.0, "{}", d.to_json());
+    assert!(up.get("first_byte_ms").is_some(), "{}", d.to_json());
+    assert_eq!(
+        (up.n("timeouts"), up.n("fallbacks"), up.n("reconnects")),
+        (0.0, 0.0, 0.0)
+    );
     // The local command's view of the same.
     let v = core_engine::diag::fetch_local(&s.api().to_string(), Some(ADMIN)).unwrap();
     let text = core_engine::diag::summary(&v);

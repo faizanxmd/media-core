@@ -10,9 +10,10 @@
 //! is the app's playhead.
 
 use crate::json::Value;
+use coreplayer::io::{ByteSource, SourceStats};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 /// Engine connections remembered (open and recent).
@@ -48,6 +49,87 @@ pub struct Start {
     pub cached: Option<bool>,
     /// Cloud films: opening the upstream source.
     pub source_ms: Option<u64>,
+    /// Cloud films read through the disk cache: what its upstream requests met.
+    pub upstream: Option<Upstream>,
+}
+
+/// Where a connection's upstream figures are read, and what they were when it opened: the
+/// cached file is shared, so a connection's share is the difference.
+#[derive(Clone, Debug)]
+pub struct Upstream {
+    source: Weak<dyn ByteSource>,
+    base: SourceStats,
+}
+
+impl Upstream {
+    /// None for a source that keeps no upstream figures (a direct link, a local file).
+    pub fn of(src: &Arc<dyn ByteSource>) -> Option<Upstream> {
+        let base = src.stats();
+        base.upstream.map(|_| Upstream {
+            source: Arc::downgrade(src),
+            base,
+        })
+    }
+}
+
+/// One connection's share of the cloud origin's figures (`UpstreamStats`), apart from the
+/// app's own reconnects to the engine.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct UpShare {
+    requests: i64,
+    first_byte_ms_total: i64,
+    /// The latest wait, when there was one in this share.
+    first_byte_ms_last: Option<i64>,
+    timeouts: i64,
+    fallbacks: i64,
+    reconnects: i64,
+}
+
+impl UpShare {
+    fn between(base: &SourceStats, now: &SourceStats) -> Option<UpShare> {
+        let (b, n) = (base.upstream?, now.upstream?);
+        let d = |x: u64, y: u64| x.saturating_sub(y) as i64;
+        let requests = d(n.answered.into(), b.answered.into());
+        Some(UpShare {
+            requests,
+            first_byte_ms_total: d(n.first_byte_ms_total, b.first_byte_ms_total),
+            first_byte_ms_last: (requests > 0).then_some(n.first_byte_ms_last.into()),
+            timeouts: d(n.timeouts.into(), b.timeouts.into()),
+            fallbacks: d(n.fallbacks.into(), b.fallbacks.into()),
+            reconnects: d(now.reconnects.into(), base.reconnects.into()),
+        })
+    }
+
+    fn add(self, o: UpShare) -> UpShare {
+        UpShare {
+            requests: self.requests + o.requests,
+            first_byte_ms_total: self.first_byte_ms_total + o.first_byte_ms_total,
+            first_byte_ms_last: o.first_byte_ms_last.or(self.first_byte_ms_last),
+            timeouts: self.timeouts + o.timeouts,
+            fallbacks: self.fallbacks + o.fallbacks,
+            reconnects: self.reconnects + o.reconnects,
+        }
+    }
+
+    /// The mean wait for headers; none when no request was answered.
+    fn first_byte_ms(&self) -> Option<i64> {
+        (self.requests > 0).then(|| self.first_byte_ms_total / self.requests)
+    }
+
+    fn to_json(self) -> Value {
+        let mut o = Value::obj();
+        o.push("requests", self.requests);
+        if let Some(ms) = self.first_byte_ms() {
+            o.push("first_byte_ms", ms);
+        }
+        if let Some(ms) = self.first_byte_ms_last {
+            o.push("first_byte_last_ms", ms);
+        }
+        o.push("timeouts", self.timeouts);
+        o.push("fallbacks", self.fallbacks);
+        o.push("reconnects", self.reconnects);
+        o
+    }
 }
 
 struct EngineRec {
@@ -67,6 +149,20 @@ struct EngineRec {
     requests: u64,
     active: u64,
     bytes_asked: u64,
+    /// The upstream figures as the connection ended (`engine_upstream`).
+    upstream_final: Option<SourceStats>,
+}
+
+impl EngineRec {
+    /// This connection's share of the upstream figures: final once it ended, else live.
+    fn upstream(&self) -> Option<UpShare> {
+        let up = self.start.as_ref()?.upstream.as_ref()?;
+        let now = match self.upstream_final {
+            Some(f) => f,
+            None => up.source.upgrade()?.stats(),
+        };
+        UpShare::between(&up.base, &now)
+    }
 }
 
 /// HTTP requests of one device for one path this close together are one record.
@@ -220,6 +316,7 @@ impl Diag {
             requests: 0,
             active: 0,
             bytes_asked: 0,
+            upstream_final: None,
         });
     }
 
@@ -284,6 +381,7 @@ impl Diag {
                     requests: 1,
                     active: 1,
                     bytes_asked: bytes,
+                    upstream_final: None,
                 });
                 conn
             }
@@ -319,6 +417,11 @@ impl Diag {
                 e.scrubs += scrubs;
             });
         }
+    }
+
+    /// The upstream figures as the connection lets its source go.
+    pub fn engine_upstream(&self, conn: u64, stats: SourceStats) {
+        self.with(conn, |e| e.upstream_final = Some(stats));
     }
 
     /// The connection ended: `Ok` when the player left, else why.
@@ -513,6 +616,23 @@ impl Diag {
     }
 }
 
+/// A connection's upstream figures for the summary: the wait for headers, and anything
+/// that went wrong.
+fn upstream_text(e: &Value) -> String {
+    let mut t = String::new();
+    if let Some(u) = e.get("upstream") {
+        if u.get("first_byte_ms").is_some() {
+            t += &format!(" upstream_first_byte={}ms", u.n("first_byte_ms"));
+        }
+        for k in ["timeouts", "fallbacks", "reconnects"] {
+            if u.n(k) > 0.0 {
+                t += &format!(" upstream_{k}={}", u.n(k));
+            }
+        }
+    }
+    t
+}
+
 fn running(outcome: &str) -> bool {
     matches!(outcome, "starting" | "playing")
 }
@@ -565,6 +685,7 @@ pub fn summary(v: &Value) -> String {
                         mb(e.n("media_bytes_sent"))
                     )
                 };
+                line += &upstream_text(e);
                 if !e.s("end").is_empty() && e.s("end") != "ok" {
                     line += &format!(" end=\"{}\"", e.s("end"));
                 }
@@ -577,7 +698,7 @@ pub fn summary(v: &Value) -> String {
     let lone = v.get("engine_only").map(Value::arr).unwrap_or_default();
     for e in lone.iter().take(10) {
         out += &format!(
-            "ENGINE {} {} open={} sent={} end={} path={}\n",
+            "ENGINE {} {} open={} sent={}{} end={} path={}\n",
             e.s("kind"),
             match e.s("device") {
                 "" => "local",
@@ -585,6 +706,7 @@ pub fn summary(v: &Value) -> String {
             },
             e.get("open").and_then(Value::bool).unwrap_or(false),
             mb(e.n("media_bytes_sent")),
+            upstream_text(e),
             match e.s("end") {
                 "" => "-",
                 x => x,
@@ -792,6 +914,14 @@ fn health_row(
         .find(|(ei, _)| owner[*ei] == Owner::Attempt(i))
         .map(|(_, e)| e);
     let started = engine.and_then(|e| e.start.as_ref());
+    // Every connection of the attempt that kept upstream figures; none known: unknown.
+    let upstream = g
+        .engine
+        .iter()
+        .enumerate()
+        .filter(|(ei, _)| owner[*ei] == Owner::Attempt(i))
+        .filter_map(|(_, e)| e.upstream())
+        .reduce(UpShare::add);
     let source = match engine {
         Some(_) => started.map_or("not_started", |s| s.kind),
         None if a.path.starts_with("api/v1/stream/") => "http",
@@ -828,6 +958,10 @@ fn health_row(
         frames_dropped: num("frames_dropped"),
         video_decoder: r.s("video_decoder").to_string(),
         audio_path: r.s("audio_path").to_string(),
+        upstream_first_byte_ms: upstream.and_then(|u| u.first_byte_ms()),
+        upstream_timeouts: upstream.map(|u| u.timeouts),
+        upstream_fallbacks: upstream.map(|u| u.fallbacks),
+        upstream_reconnects: upstream.map(|u| u.reconnects),
     }
 }
 
@@ -853,6 +987,9 @@ fn engine_json(e: &EngineRec, now: Instant) -> Value {
             }
             if let Some(ms) = s.source_ms {
                 o.push("source_ms", ms as i64);
+            }
+            if let Some(u) = e.upstream() {
+                o.push("upstream", u.to_json());
             }
             if s.kind == "http" {
                 o.push("requests", e.requests as i64);
@@ -1191,5 +1328,111 @@ mod tests {
         );
         assert!(d.report(tv, &closed).unwrap().health.is_none());
         assert!(d.sweep_unfinished_at(later).is_empty());
+    }
+
+    /// A cached cloud source whose upstream figures the test sets.
+    struct Upstreamed(Mutex<SourceStats>);
+
+    impl ByteSource for Upstreamed {
+        fn len(&self) -> Option<u64> {
+            Some(1)
+        }
+        fn read_at(&self, _: u64, _: &mut [u8]) -> coreplayer::Result<usize> {
+            Ok(0)
+        }
+        fn stats(&self) -> SourceStats {
+            *self.0.lock().unwrap()
+        }
+    }
+
+    #[test]
+    fn a_connections_upstream_share_reaches_the_view_and_the_health_row() {
+        use coreplayer::io::UpstreamStats;
+        let at = |answered, total, last, timeouts, fallbacks, reconnects| SourceStats {
+            reconnects,
+            upstream: Some(UpstreamStats {
+                answered,
+                first_byte_ms_total: total,
+                first_byte_ms_last: last,
+                first_byte_ms_max: last,
+                timeouts,
+                fallbacks,
+            }),
+            ..Default::default()
+        };
+        // A prewarm already met the origin once: only what came after is this connection's.
+        let src = Arc::new(Upstreamed(Mutex::new(at(1, 900, 900, 0, 0, 0))));
+        let dyn_src: Arc<dyn ByteSource> = src.clone();
+        let d = Diag::default();
+        let tv = Some("tv".to_string());
+        d.engine_open(1, tv.clone(), "film");
+        d.engine_started(
+            1,
+            Start {
+                kind: "cloud_core",
+                upstream: Upstream::of(&dyn_src),
+                ..Default::default()
+            },
+        );
+        *src.0.lock().unwrap() = at(4, 900 + 1400 + 1500 + 1300, 1300, 1, 1, 2);
+        let v = d.to_json();
+        let up = v.get("engine_only").unwrap().arr()[0]
+            .get("upstream")
+            .cloned()
+            .unwrap();
+        assert_eq!(
+            (
+                up.n("requests"),
+                up.n("first_byte_ms"),
+                up.n("first_byte_last_ms")
+            ),
+            (3.0, 1400.0, 1300.0)
+        );
+        assert_eq!(
+            (up.n("timeouts"), up.n("fallbacks"), up.n("reconnects")),
+            (1.0, 1.0, 2.0)
+        );
+        assert!(summary(&v).contains("upstream_first_byte=1400ms upstream_timeouts=1"));
+        // Kept as the connection let go of its source, after which it can't be read.
+        d.engine_upstream(1, src.stats());
+        drop((src, dyn_src));
+        d.engine_closed(1, Ok(()));
+        let closed = parse(
+            r#"{"attempt":"attempt-up-1","platform":"tv","app_version":"1","path":"film",
+            "report":{"outcome":"closed","age_ms":60000,"first_frame_ms":900,"reconnects":0}}"#,
+        )
+        .unwrap();
+        let r = d.report(tv, &closed).unwrap().health.unwrap();
+        assert_eq!(r.reconnects, 0, "the app's own reconnects stay apart");
+        assert_eq!(
+            (
+                r.upstream_first_byte_ms,
+                r.upstream_timeouts,
+                r.upstream_fallbacks,
+                r.upstream_reconnects
+            ),
+            (Some(1400), Some(1), Some(1), Some(2))
+        );
+
+        // A local film keeps no upstream figures: unknown, not zero.
+        d.engine_open(2, Some("tv".into()), "local");
+        d.engine_started(
+            2,
+            Start {
+                kind: "local_core",
+                ..Default::default()
+            },
+        );
+        d.engine_closed(2, Ok(()));
+        let local = parse(
+            r#"{"attempt":"attempt-up-2","platform":"tv","app_version":"1","path":"local",
+            "report":{"outcome":"closed","age_ms":60000,"first_frame_ms":900}}"#,
+        )
+        .unwrap();
+        let r = d.report(Some("tv".into()), &local).unwrap().health.unwrap();
+        assert_eq!(
+            (r.upstream_first_byte_ms, r.upstream_fallbacks),
+            (None, None)
+        );
     }
 }
