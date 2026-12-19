@@ -64,11 +64,11 @@ impl Library {
     /// edition when the library has no state there yet or an older one, so running it again
     /// (every start) changes nothing and never undoes newer v2 progress. Returns how many
     /// states were written. Ids the library doesn't know are skipped.
-    pub fn import_v1_watch(&self, profile_id: &str, entries: &[(String, WState)]) -> Result<usize> {
+    pub fn import_v1_watch(&self, profile_id: &str, watch: &crate::watch::Watch) -> Result<usize> {
         let mut c = self.lock();
         let tx = c.transaction()?;
         let mut n = 0;
-        for (v1_id, s) in entries {
+        for (v1_id, s) in &watch.entries() {
             let file_id: Option<String> = tx
                 .query_row(
                     "SELECT file_id FROM v1_aliases WHERE v1_id = ?1 AND file_id IS NOT NULL",
@@ -95,6 +95,11 @@ impl Library {
                     |r| r.get(0),
                 )
                 .optional()?;
+            for (session, seq) in watch.sequences(v1_id) {
+                tx.execute("INSERT INTO watch_sequences(profile_id,edition_id,session_id,last_seq,updated_at)
+                    VALUES(?1,?2,?3,?4,?5) ON CONFLICT(profile_id,edition_id,session_id)
+                    DO UPDATE SET last_seq=MAX(last_seq,excluded.last_seq)", params![profile_id,file.edition_id,session,seq,s.at])?;
+            }
             if existing.is_some_and(|at| at >= s.at) {
                 continue;
             }
@@ -124,6 +129,23 @@ impl Library {
         }
         tx.commit()?;
         Ok(n)
+    }
+
+    /// Roll back both deletes if the profile list cannot be saved.
+    pub(crate) fn delete_profile_history(
+        &self,
+        id: &str,
+        save: impl FnOnce() -> std::result::Result<(), (u16, String)>,
+    ) -> std::result::Result<(), (u16, String)> {
+        let failed = |e: rusqlite::Error| (503, e.to_string());
+        let mut conn = self.lock();
+        let tx = conn.transaction().map_err(failed)?;
+        tx.execute("DELETE FROM watch_sequences WHERE profile_id=?1", [id])
+            .map_err(failed)?;
+        tx.execute("DELETE FROM watch_state WHERE profile_id=?1", [id])
+            .map_err(failed)?;
+        save()?;
+        tx.commit().map_err(failed)
     }
 
     /// Scrub strip sizes by v1 id, for files that have a v2 strip.

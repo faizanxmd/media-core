@@ -592,6 +592,7 @@ pub fn handle(core: &Handle, local: SocketAddr, req: &Request) -> Response {
                     ("shows", (c.shows.len() as i64).into()),
                     ("library_bytes", size.into()),
                     ("playing", (core.playing().len() as i64).into()),
+                    ("library_storage_ok", (!app.storage_failed()).into()),
                     ("problems", (app.events.list().len() as i64).into()),
                     ("core_port", core.addr().port().into()),
                     ("items", (c.len() as i64).into()),
@@ -880,6 +881,9 @@ fn cache_status(app: &crate::app::App) -> Value {
 
 /// `/api/v2/editions/{merge,split,default}`: editions changed by hand.
 fn editions(app: &crate::app::App, req: &Request, action: &str) -> Response {
+    if app.storage_failed() {
+        return err(503, "Library storage unavailable. Retry later.");
+    }
     let b = match body(req) {
         Ok(b) => b,
         Err(r) => return r,
@@ -1333,11 +1337,15 @@ fn body(req: &Request) -> Result<Value, Response> {
 }
 
 fn progress(core: &Handle, req: &Request) -> Response {
+    let app = core.app();
+    if app.storage_failed() {
+        return err(503, "Library storage unavailable. Retry later.");
+    }
     let b = match body(req) {
         Ok(b) => b,
         Err(r) => return r,
     };
-    let app = core.app();
+
     let id = b.s("id");
     let ended = b.get("ended").and_then(Value::bool).unwrap_or(false);
     let Some(profile) = app.profile_id(selected_profile(req)) else {
@@ -1365,7 +1373,13 @@ fn progress(core: &Handle, req: &Request) -> Response {
     };
     // Into the v2 library, for library and TorBox files alike (`cloud_…`, `tb_…` ids too).
     let lib = &app.library;
-    let mut res = lib.report_progress_v1(&profile, id, &report);
+    let write = || {
+        app.profiles
+            .with_viewer(&profile, || lib.report_progress_v1(&profile, id, &report))
+    };
+    let Some(mut res) = write() else {
+        return err(409, "Profile no longer exists");
+    };
     if matches!(res, Err(library::Error::NotFound(_))) {
         // Perhaps only just added: bring the library up to date and look once more.
         if app.catalog().get(id).is_some() {
@@ -1373,7 +1387,10 @@ fn progress(core: &Handle, req: &Request) -> Response {
         } else if app.torbox.is_some() {
             app.sync_torbox_library();
         }
-        res = lib.report_progress_v1(&profile, id, &report);
+        let Some(retry) = write() else {
+            return err(409, "Profile no longer exists");
+        };
+        res = retry;
     }
     match res {
         Ok(s) => json(200, &s.to_wstate().to_json()),
@@ -1383,11 +1400,15 @@ fn progress(core: &Handle, req: &Request) -> Response {
 }
 
 fn watched(core: &Handle, req: &Request) -> Response {
+    let app = core.app();
+    if app.storage_failed() {
+        return err(503, "Library storage unavailable. Retry later.");
+    }
     let b = match body(req) {
         Ok(b) => b,
         Err(r) => return r,
     };
-    let app = core.app();
+
     let c = app.catalog();
     let id = b.s("id");
     let on = b.get("watched").and_then(Value::bool).unwrap_or(false);
@@ -1395,10 +1416,19 @@ fn watched(core: &Handle, req: &Request) -> Response {
         return err(409, "Profile no longer exists. Choose a profile.");
     };
     let lib = &app.library;
-    let mut res = lib.set_watched_v1(&profile, &[id], on);
+    let write = || {
+        app.profiles
+            .with_viewer(&profile, || lib.set_watched_v1(&profile, &[id], on))
+    };
+    let Some(mut res) = write() else {
+        return err(409, "Profile no longer exists");
+    };
     if matches!(res, Err(library::Error::NotFound(_))) && c.get(id).is_some() {
         app.sync_library();
-        res = lib.set_watched_v1(&profile, &[id], on);
+        let Some(retry) = write() else {
+            return err(409, "Profile no longer exists");
+        };
+        res = retry;
     }
     match res {
         Ok(()) => {}

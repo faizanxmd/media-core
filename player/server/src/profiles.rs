@@ -224,6 +224,12 @@ impl Profiles {
         Ok(out)
     }
 
+    /// Keep deletion serialized with the actual database write, including retries.
+    pub(crate) fn with_viewer<T>(&self, id: &str, write: impl FnOnce() -> T) -> Option<T> {
+        let g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        g.watches.contains_key(id).then(write)
+    }
+
     pub fn delete(&self, id: &str) -> Result<(), (u16, String)> {
         if id == DEFAULT_ID {
             return Err((400, "cannot delete the default profile".into()));
@@ -234,12 +240,19 @@ impl Profiles {
         if list.len() == g.list.len() {
             return Err((404, "profile not found".into()));
         }
-        self.save(&list)?;
+        if let Some(lib) = self.library.get() {
+            if self.state.is_some() && lib.path().is_none() {
+                return Err((503, "Library storage unavailable".into()));
+            }
+            lib.delete_profile_history(id, || self.save(&list))?;
+        } else {
+            self.save(&list)?;
+        }
         g.list = list;
         if let Some(w) = g.watches.remove(id) {
             w.invalidate();
         }
-        if let Some(dir) = &self.state {
+        if let Some(dir) = self.state.as_ref().filter(|_| self.library.get().is_none()) {
             if let Err(e) = std::fs::remove_file(dir.join(format!("watch-{id}.json"))) {
                 if e.kind() != std::io::ErrorKind::NotFound {
                     eprintln!("core-engine: cleaning up deleted profile {id}: {e}");

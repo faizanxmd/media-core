@@ -170,6 +170,10 @@ impl Watch {
         self.lock().m.get(id).copied()
     }
 
+    pub(crate) fn sequences(&self, id: &str) -> Vec<(String, i64)> {
+        self.lock().sequences.get(id).cloned().unwrap_or_default()
+    }
+
     /// Every item's state, by id (to bring `watch.json` into the v2 library).
     pub fn entries(&self) -> Vec<(String, WState)> {
         self.lock().m.iter().map(|(k, v)| (k.clone(), *v)).collect()

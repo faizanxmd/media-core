@@ -625,6 +625,61 @@ fn audit_edition_default() {
 }
 
 #[test]
+fn audit_delete_profile() {
+    let s = setup(true, |_| {});
+    let app = s.core.app();
+    let id = app.profiles.create("Morgan").unwrap().id;
+    let file = s.state.join(format!("watch-{id}.json"));
+    std::fs::write(&file, b"{}").unwrap();
+    app.library
+        .report_progress_v1(
+            &id,
+            &path_id(LOCAL),
+            &core_engine::library::Report {
+                pos_ms: 90000,
+                dur_ms: 600000,
+                order: Some(("sess".to_string(), 5)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    app.profiles.delete(&id).unwrap();
+    let db = rusqlite::Connection::open(s.state.join("v2/library.db")).unwrap();
+    let count = |table: &str| {
+        db.query_row(
+            &format!("select count(*) from {table} where profile_id=?1"),
+            [&id],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        (
+            file.exists(),
+            count("watch_state"),
+            count("watch_sequences")
+        ),
+        (true, 0, 0),
+        "v1 preserved, v2 states, v2 sequences"
+    );
+}
+
+#[test]
+fn audit_v1_replay() {
+    let id = path_id(LOCAL);
+    let v1 = format!(
+        r#"{{"{id}":{{"pos":900000,"dur":6000000,"watched":false,"at":1700000000,"sequences":{{"audit":5}}}}}}"#
+    );
+    let s = setup(true, |state| touch(state, "watch.json", v1.as_bytes()));
+    assert_eq!(s.core.app().watch_for(None).get(&id).unwrap().pos, 900000);
+    assert_eq!(
+        audit_post(&s, &id, 300000).n("pos"),
+        900000.,
+        "older sequence accepted after migration"
+    );
+}
+
+#[test]
 fn audit_replaced_file() {
     let s = setup(true, |_| {});
     let app = s.core.app();
@@ -654,6 +709,26 @@ fn audit_replaced_file() {
         new.thumb_count,
         old.size_bytes,
         new.size_bytes
+    );
+}
+
+#[test]
+fn audit_unwritable_db() {
+    let s = setup(true, |state| {
+        touch(state, "v2/library.db", b"unreadable database")
+    });
+    let id = path_id(LOCAL);
+    let r = post_json(
+        s.api(),
+        "/api/v1/progress",
+        Some(KEY),
+        &format!(r#"{{"id":"{id}","pos":600000,"dur":6000000}}"#),
+    );
+    assert_eq!(
+        r.status,
+        503,
+        "memory-only progress acknowledged as saved: {}",
+        r.text()
     );
 }
 
@@ -794,6 +869,39 @@ fn audit_cache_throughput() {
         cdn.asked.lock().unwrap().len() - count
     );
     assert_eq!(cdn.asked.lock().unwrap().len(), count);
+}
+
+#[test]
+fn audit_split_sequence() {
+    let s = setup(true, |_| {});
+    let _ = cloud_film(&s);
+    let db = &s.core.app().library;
+    let a = db.resolve_v1_id(&path_id(LOCAL)).unwrap().unwrap();
+    let b = db.resolve_v1_id("tb_8_3").unwrap().unwrap();
+    db.merge_editions(&a.edition.unwrap().id, &b.edition.unwrap().id)
+        .unwrap();
+    let report = |pos_ms, seq| {
+        db.report_progress_v1(
+            "default",
+            "tb_8_3",
+            &core_engine::library::Report {
+                pos_ms,
+                dur_ms: 6000000,
+                order: Some(("audit".into(), seq)),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .pos_ms
+    };
+    assert_eq!(report(900000, 5), 900000);
+    db.split_file_to_new_edition(&b.file.unwrap().id, "Different cut")
+        .unwrap();
+    assert_eq!(
+        report(300000, 1),
+        900000,
+        "stale sequence after splitting an edition"
+    );
 }
 
 #[test]

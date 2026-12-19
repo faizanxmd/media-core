@@ -775,6 +775,9 @@ pub(super) fn split_watch(c: &Connection, old: &str, new: &str, file_id: &str) -
         let rows = st.query_map([old, file_id], WatchState::from_row)?;
         rows.collect::<rusqlite::Result<_>>()?
     };
+    // A delayed report for the split file must still respect the old sequence.
+    c.execute("INSERT INTO watch_sequences(profile_id,edition_id,session_id,last_seq,updated_at)
+        SELECT profile_id,?2,session_id,last_seq,updated_at FROM watch_sequences WHERE edition_id=?1",params![old,new])?;
     for s in on_file {
         write_state(
             c,

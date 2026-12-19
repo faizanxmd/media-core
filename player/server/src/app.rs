@@ -269,7 +269,7 @@ impl App {
         sync_local(&library, &catalog, &events);
         profiles.attach_library(library.clone());
         for (profile, w) in profiles.v1_watches() {
-            if let Err(e) = library.import_v1_watch(&profile, &w.entries()) {
+            if let Err(e) = library.import_v1_watch(&profile, &w) {
                 events.add(
                     "library",
                     format!("Couldn't bring v1 watch progress in for profile {profile}: {e}"),
@@ -410,6 +410,10 @@ impl App {
         if due {
             self.sync_torbox_library();
         }
+    }
+
+    pub fn storage_failed(&self) -> bool {
+        self.state.is_some() && self.library.path().is_none()
     }
 
     /// The profile a request names (none: the default), if it still exists.
@@ -722,7 +726,7 @@ fn open_library(state: Option<&Path>, events: &Events) -> Library {
                 eprintln!("core-engine: library database: {e}; keeping it in memory");
                 events.add(
                     "library",
-                    format!("The library database couldn't be opened ({e}); progress is kept in memory until restart"),
+                    format!("The library database could not be opened ({e}). Progress saves are disabled until storage recovers and the server restarts."),
                 );
             }
         }
