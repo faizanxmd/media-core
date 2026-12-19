@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- Linux installer: keep the existing user service and configuration during upgrades. Run `sh install.sh --rollback` to restore the previous binary.
 - Server: `python3 scripts/backup.py` saves a daily V2 library snapshot with profiles, settings and paired devices.
 - Engine: If a TorBox stream goes silent during cached playback, retry from the first missing byte in smaller ranges so playback can start without reopening the film.
 - Engine: a next-episode prefetch rule runs in shadow mode. Near the end of an episode it notes that it would fetch the next one, and playback health scores that against what viewers did (how often right, how many binges it caught, how far ahead). Counts only, no titles; nothing is fetched. System shows it, with the read-ahead trial, under "On trial, not acting".

@@ -14,7 +14,9 @@ Personal home-network media server and native video player for Android TV, Andro
 curl -fsSL https://github.com/faizanxmd/media-core/releases/latest/download/install.sh | sh
 ```
 
-On Linux with systemd, rerun the installer to update. It leaves an active engine running and shows both versions. If a restart is pending, wait for playback and downloads to finish, then run `systemctl --user restart media-core.service`.
+On Linux with systemd, check your state backup before upgrading. Rerun the installer to update the binary. It preserves the existing user service and configuration. When playback and downloads finish, use the restart command it prints.
+
+To undo an upgrade, run `sh install.sh --rollback` from this checkout and follow the printed restart command. This restores the previous binary only. If the upgrade changed the database incompatibly, restore the matching pre-upgrade state with the service stopped before starting the older engine.
 
 ## Build from source
 

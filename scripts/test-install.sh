@@ -20,7 +20,7 @@ cat > "$sandbox/bin/systemctl" <<'SH'
 set -eu
 echo "$*" >> "$TMPDIR/actions"
 case "$2" in
-  show|status) [ "$SCENARIO" != manual ] || exit 1; echo 123 ;;
+  show|status) [ "$SCENARIO" != manual ] || exit 1; echo 0 ;;
   daemon-reload|enable) ;;
   is-active) [ "$SCENARIO" != crashed ] && [ -f "$TMPDIR/active" ] ;;
   start) [ "$SCENARIO" != failed ] || exit 1; touch "$TMPDIR/active" ;;
@@ -96,3 +96,38 @@ run_case invalid 1 'readiness'
 run_case wrong 1 'unexpected version'
 run_case manual 0 'Start Media Core with'
 run_case mac 0 'Start Media Core with'
+
+# Same version string, different builds. No public unit or default media tree
+# should appear when upgrading a wrapper-managed household.
+export OS=Linux SCENARIO=existing
+rm -rf "$HOME"
+bin="$HOME/.local/bin"
+units="$HOME/.config/systemd/user"
+mkdir -p "$bin" "$units"
+printf '%s\n' '#!/bin/sh' '# previous build' 'echo "core-engine 2.0.0"' > "$sandbox/old"
+cp "$sandbox/old" "$bin/core-engine"
+chmod 755 "$bin/core-engine"
+echo "exec $bin/core-engine" > "$bin/core-engine-run"
+for unit in media-core-engine.service media-core.service; do
+  echo 'ExecStart=%h/.local/bin/core-engine-run' > "$units/$unit"
+  : > "$sandbox/actions"
+  sh install.sh > "$sandbox/output"
+  grep -Fq "systemctl --user restart $unit" "$sandbox/output"
+  if cmp -s "$sandbox/old" "$bin/core-engine"; then exit 1; fi
+  sh install.sh > "$sandbox/output"
+  grep -q 'already installed' "$sandbox/output"
+  sh install.sh --rollback > "$sandbox/output"
+  grep -Fq "systemctl --user restart $unit" "$sandbox/output"
+  cmp "$sandbox/old" "$bin/core-engine"
+  grep -Fxq 'ExecStart=%h/.local/bin/core-engine-run' "$units/$unit"
+  grep -Fxq "exec $bin/core-engine" "$bin/core-engine-run"
+  [ ! -e "$MEDIA_CORE_ROOT" ]
+  if grep -v '^--user show ' "$sandbox/actions"; then exit 1; fi
+  rm "$units/$unit"
+  echo "ok - upgrade and rollback $unit"
+done
+touch "$units/media-core.service" "$units/media-core-engine.service"
+if sh install.sh > "$sandbox/output" 2>&1; then exit 1; fi
+grep -q 'both Media Core' "$sandbox/output"
+cmp "$sandbox/old" "$bin/core-engine"
+echo 'ok - conflicting units leave binary untouched'
