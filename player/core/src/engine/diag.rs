@@ -126,6 +126,9 @@ struct State {
 /// The attempt's record. Shared by the player's threads.
 pub struct Log {
     id: String,
+    /// What was opened, as the server names it: the address's path, unescaped for
+    /// `core://`, without any query (keys, signatures).
+    path: String,
     started: Instant,
     state: Mutex<State>,
 }
@@ -152,10 +155,27 @@ impl Default for Log {
     }
 }
 
+/// The path part of `uri`, as the server sees it.
+pub fn uri_path(uri: &str) -> String {
+    if crate::stream::is_stream(uri) {
+        return crate::stream::parse_uri(uri)
+            .map(|(_, p)| p.split(['?', '#']).next().unwrap_or("").to_string())
+            .unwrap_or_default();
+    }
+    let rest = uri.split_once("://").map_or(uri, |(_, r)| r);
+    let path = rest.find('/').map_or("", |i| &rest[i..]);
+    path.split(['?', '#']).next().unwrap_or("").to_string()
+}
+
 impl Log {
     pub fn new() -> Log {
+        Log::for_uri("")
+    }
+
+    pub fn for_uri(uri: &str) -> Log {
         Log {
             id: new_id(),
+            path: uri_path(uri),
             started: Instant::now(),
             state: Mutex::default(),
         }
@@ -328,10 +348,11 @@ impl Log {
         let s = &snap.stats;
         let _ = write!(
             o,
-            "{{\"v\":1,\"attempt\":\"{}\",\"age_ms\":{ms},\"outcome\":\"{}\"",
+            "{{\"v\":1,\"attempt\":\"{}\",\"age_ms\":{ms},\"outcome\":\"{}\",\"path\":",
             self.id,
             outcome(&st).name()
         );
+        quote(&mut o, &self.path);
         if let Some((kind, msg)) = &st.last_error {
             let _ = write!(o, ",\"cause\":\"{}\",\"error\":", cause(kind));
             quote(&mut o, &format!("{kind}: {msg}"));
@@ -511,6 +532,21 @@ mod tests {
         assert!(!j.contains("token"), "{j}");
         assert!(!j.to_lowercase().contains("wi-fi") && !j.contains("wifi"));
         assert_eq!(cause("something new"), "unknown");
+    }
+
+    #[test]
+    fn the_path_never_carries_a_query() {
+        assert_eq!(
+            uri_path("core://10.0.0.2:8791/Movies/A%20B.mkv"),
+            "Movies/A B.mkv"
+        );
+        assert_eq!(
+            uri_path("http://10.0.0.2:8790/api/v1/stream/x?token=k"),
+            "/api/v1/stream/x"
+        );
+        assert_eq!(uri_path("/srv/media/film.mkv"), "/srv/media/film.mkv");
+        let j = Log::for_uri("core://h/id1?k=v").to_json(&Snapshot::default());
+        assert!(j.contains("\"path\":\"id1\""), "{j}");
     }
 
     #[test]

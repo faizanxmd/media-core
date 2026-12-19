@@ -92,6 +92,43 @@ class CorePlayer(
     var networkTrouble = false
         private set
 
+    /**
+     * Receives Core Player's diagnostics report (JSON) for each playback attempt, on the main thread: at the first
+     * picture, every [DIAG_EVERY_MS] while the session lives, and once more as it closes (failed or not). The app sends
+     * it on to its server; it must not block.
+     */
+    var onDiagnostics: ((String) -> Unit)? = null
+
+    private val diagTick = object : Runnable {
+        override fun run() {
+            reportDiag(session?.handle ?: 0L, closing = false)
+            main.postDelayed(this, DIAG_EVERY_MS)
+        }
+    }
+
+    private fun reportDiag(h: Long, closing: Boolean) {
+        val cb = onDiagnostics ?: return
+        if (h == 0L) return
+        val j = runCatching { NativePlayer.diagnostics(h, closing) }.getOrNull() ?: return
+        runCatching { cb(j) }
+    }
+
+    /** A session that never got an engine (it couldn't be made): reported here, the engine having no record. */
+    private fun reportNoEngine(message: String) {
+        val cb = onDiagnostics ?: return
+        val uri = items.getOrNull(index)?.localConfiguration?.uri ?: return
+        val path = if (uri.scheme == "core") uri.path.orEmpty().removePrefix("/") else uri.path.orEmpty()
+        val j = JSONObject()
+            .put("v", 1)
+            .put("attempt", java.util.UUID.randomUUID().toString().replace("-", "").take(16))
+            .put("age_ms", 0)
+            .put("outcome", "failed_start")
+            .put("cause", "device")
+            .put("error", message)
+            .put("path", path)
+        runCatching { cb(j.toString()) }
+    }
+
     /** The engine's live numbers (decoder, drops, buffer, network rate) for the stats panel. */
     fun stats(): JSONObject? {
         val h = session?.handle?.takeIf { it != 0L } ?: return null
@@ -428,10 +465,14 @@ class CorePlayer(
     private fun opened(s: Session, h: Long) {
         if (session !== s || s.closed) return // closeSession closed it
         if (h == 0L) {
-            fail(if (NativePlayer.loaded) "couldn't start" else "not installed on this device", PlaybackException.ERROR_CODE_FAILED_RUNTIME_CHECK)
+            val why = if (NativePlayer.loaded) "couldn't start" else "not installed on this device"
+            reportNoEngine(why)
+            fail(why, PlaybackException.ERROR_CODE_FAILED_RUNTIME_CHECK)
             return
         }
         s.handle = h
+        main.removeCallbacks(diagTick)
+        main.postDelayed(diagTick, DIAG_EVERY_MS)
         vsync.start()
         if (s.videoFps > 0f) applyFrameRate(surface, s.videoFps)
         applyVolume()
@@ -659,6 +700,9 @@ class CorePlayer(
         }
         s.handle = 0L
         networkTrouble = false
+        main.removeCallbacks(diagTick)
+        // The attempt's last report, saying how it ended, while the engine can still tell.
+        reportDiag(h, closing = true)
         // Returns once the decoders have let go of the surface (quick: it never waits on the network).
         if (h != 0L) NativePlayer.close(h)
         applyFrameRate(surface, 0f)
@@ -741,7 +785,14 @@ class CorePlayer(
                 val h = j.optInt("height")
                 if (w > 0 && h > 0) videoSize = VideoSize(w, h, j.optDouble("aspect", 1.0).toFloat().takeIf { it > 0f } ?: 1f)
             }
-            EV_FIRST_FRAME -> firstFrame = true
+            EV_FIRST_FRAME -> {
+                firstFrame = true
+                // Startup timing reaches the server at once, not at the next tick.
+                if (!s.reportedStart) {
+                    s.reportedStart = true
+                    reportDiag(s.handle, closing = false)
+                }
+            }
             EV_NETWORK -> networkTrouble = j.optBoolean("trouble")
             EV_ERROR -> s.lastError = j.optString("kind") to j.optString("message")
             EV_TRACKS -> {
@@ -787,6 +838,7 @@ class CorePlayer(
         /** The handle in use (main thread), set once the session is set up. */
         var handle = 0L
         var phase = "opening"
+        var reportedStart = false
         var durationUs = C.TIME_UNSET
         var tracks: CoreTracks? = null
         var video = -1
@@ -827,6 +879,8 @@ class CorePlayer(
         private const val DUCKED = 0.2f
         /** How often Choreographer refreshes vsync phase while playing (avoids per-frame overhead). */
         private const val VSYNC_SAMPLE_INTERVAL_MS = 2_000L
+        /** How often a playing session's diagnostics go to the server. */
+        private const val DIAG_EVERY_MS = 30_000L
 
         private const val EV_OPENED = 1
         private const val EV_PHASE = 2

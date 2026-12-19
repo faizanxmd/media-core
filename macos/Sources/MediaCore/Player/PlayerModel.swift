@@ -206,6 +206,8 @@ final class PlayerModel: ObservableObject, CoreEngineDelegate {
         durationMs = item.durationMs
         cues = []
         error = nil
+        // The film this replaces (the next episode) has had its last say.
+        sendDiag(closing: true)
         if let warm = PrewarmStore.shared.take(key: Self.prewarmKey(item.id, startMs)) {
             engine.openPrepared(warm, opts)
         } else {
@@ -282,6 +284,7 @@ final class PlayerModel: ObservableObject, CoreEngineDelegate {
         thumbsReady = false
         ticker?.invalidate()
         NSCursor.setHiddenUntilMouseMoves(false)
+        sendDiag(closing: true)
         engine.stop()
         nowPlaying.detach()
         if let a = activity { ProcessInfo.processInfo.endActivity(a) }
@@ -305,6 +308,7 @@ final class PlayerModel: ObservableObject, CoreEngineDelegate {
             let p = j["phase"] as? String ?? phase
             phase = p
             if p == "ended" { ended() }
+            if p == "failed" { sendDiag() }
             nowPlaying.update(self)
         case Int(CORE_EVENT_VIDEO_SIZE):
             let w = j["width"] as? Double ?? 16, h = j["height"] as? Double ?? 9
@@ -343,6 +347,7 @@ final class PlayerModel: ObservableObject, CoreEngineDelegate {
             playing = s.playing
         }
         if playing, Date().timeIntervalSince(lastReport) > 10 { report(ended: false) }
+        if Date().timeIntervalSince(lastDiag) > 30 { sendDiag() }
         if playing, hudVisible, scrubMs == nil, !hoveringTimeline, !showAudio, !showSubtitles,
            Date().timeIntervalSince(lastActivity) > 3 {
             hudVisible = false
@@ -352,6 +357,20 @@ final class PlayerModel: ObservableObject, CoreEngineDelegate {
         }
         if showStats, Int(Date().timeIntervalSince1970 * 10) % 5 == 0 { stats = engine.stats() ?? "" }
         nowPlaying.position(self)
+    }
+
+    private var lastDiag = Date()
+
+    /// This playback attempt's diagnostics for the server's admin view (`/api/v1/diag`): best
+    /// effort, fire and forget, never retried.
+    private func sendDiag(closing: Bool = false) {
+        lastDiag = Date()
+        guard let api = app.api, let rep = engine.diagnostics(closing: closing),
+              let data = rep.data(using: .utf8),
+              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let attempt = obj["attempt"] as? String else { return }
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
+        api.postDetached("/api/v1/diag", ["attempt": attempt, "platform": "mac", "app_version": version, "report": obj])
     }
 
     /// Tells the server where the film is (`/api/v1/progress`).

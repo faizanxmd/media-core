@@ -546,6 +546,7 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
 
     private fun newPlayer(): CorePlayer {
         val c = CorePlayer(this) { uri -> authLines(uri) }
+        c.onDiagnostics = { report -> Api.diag("phone", BuildConfig.VERSION_NAME, report) }
         c.addListener(listener)
         return c
     }

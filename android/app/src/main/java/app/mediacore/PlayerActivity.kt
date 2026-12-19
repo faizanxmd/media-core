@@ -756,6 +756,7 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
     /** Core Player, the only player: anything it can't play ends in an error that says so. */
     private fun newPlayer(): CorePlayer {
         val c = CorePlayer(this) { uri -> authLines(uri) }
+        c.onDiagnostics = { report -> Api.diag("tv", BuildConfig.VERSION_NAME, report) }
         c.addListener(listener)
         return c
     }

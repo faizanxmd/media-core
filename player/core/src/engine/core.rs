@@ -230,7 +230,7 @@ impl Core {
             asked: Mutex::new(None),
             cues: Mutex::new(Store::new(bitmaps)),
             source: Mutex::new(None),
-            diag: super::diag::Log::new(),
+            diag: super::diag::Log::for_uri(uri),
         }
     }
 

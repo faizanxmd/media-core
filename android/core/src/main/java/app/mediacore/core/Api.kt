@@ -592,6 +592,28 @@ object Api {
      * that may pass: no server yet, the network, a timeout, or the server busy or erroring (5xx, 408, 429). A refusal
      * that will never change (unknown title, deleted profile) is not a failure to retry.
      */
+    /**
+     * One playback attempt's diagnostics (Core Player's report JSON) for the server's admin view. Best effort: sent on
+     * OkHttp's own threads, never retried or queued, and dropped with no server yet, so it never holds up playback.
+     */
+    fun diag(platform: String, appVersion: String, report: String) {
+        val address = base
+        if (address.isEmpty()) return
+        val rep = runCatching { JSONObject(report) }.getOrNull() ?: return
+        val body = JSONObject()
+            .put("attempt", rep.optString("attempt"))
+            .put("platform", platform)
+            .put("app_version", appVersion)
+            .put("report", rep)
+        http.newCall(
+            Request.Builder().url("$address/api/v1/diag")
+                .post(body.toString().toRequestBody("application/json".toMediaType())).build()
+        ).enqueue(object : okhttp3.Callback {
+            override fun onFailure(call: okhttp3.Call, e: IOException) {}
+            override fun onResponse(call: okhttp3.Call, response: okhttp3.Response) = response.close()
+        })
+    }
+
     internal fun progress(owner: Viewer, body: JSONObject, failed: () -> Unit = {}, accepted: (JSONObject) -> Unit) {
         val address = base
         if (address.isEmpty()) { // no server yet: the position is kept and sent later (Offline.sync)
