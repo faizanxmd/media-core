@@ -6,18 +6,25 @@
 //!
 //! Sources keep the player's *back* buffer (bytes already read, kept for skipping back) and a
 //! short read-ahead. The forward buffer is the engine's packet queues, measured in time.
+//!
+//! A `CacheManager` adds a disk cache in front of the network: `CachedSource`s share one
+//! `CachedFile` per exact remote file, kept chunk by chunk in a sparse `SparseFile`.
 
 mod cache;
+mod cached;
 mod file;
 mod http;
 mod net;
 mod reader;
+mod sparse;
 
 pub use cache::BlockCache;
+pub use cached::{CacheConfig, CacheCoverage, CacheManager, CachedFile, CachedSource, ReadTier};
 pub use file::FileSource;
 pub use http::Url;
 pub use net::{Halt, HttpOptions, HttpSource, Renew};
 pub use reader::Reader;
+pub use sparse::{free_space, probe_punch_hole, CacheKey, ChunkState, ChunkTier, SparseFile};
 
 use crate::error::Result;
 use std::sync::Arc;
