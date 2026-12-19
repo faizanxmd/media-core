@@ -1685,7 +1685,8 @@ async function paintTelemetry() {
   if (!h.enabled) { setHtml($('health'), `<div class="none">Off (no state folder)</div>`); setHtml($('viewing'), ''); return; }
   $('tmDiag').checked = !!h.settings.diagnostics;
   const groups = h.groups || [];
-  setHtml($('health'), groups.length ? `<div>${groups.map(g => {
+  const alerts = (h.alerts || []).map(a => `<div class="line"><span class="msg ${a.level === 'err' ? 'err' : ''}">${esc(a.message)}</span></div>`).join('');
+  setHtml($('health'), groups.length ? `<div>${alerts}${groups.map(g => {
     const o = g.outcomes || {}, bad = (o.failed_start || 0) + (o.failed || 0);
     const bits = [`${g.attempts} plays`, bad ? `${bad} failed` : '', g.startup_p50_ms != null ? `start ${(g.startup_p50_ms / 1000).toFixed(1)}s (90%: ${(g.startup_p90_ms / 1000).toFixed(1)}s)` : '', g.seek_p50_ms != null ? `seek ${(g.seek_p50_ms / 1000).toFixed(1)}s` : '', g.rebuffer_ratio ? `${(g.rebuffer_ratio * 100).toFixed(1)}% stalled` : ''].filter(Boolean).join(' · ');
     return `<div class="line"><span class="w">${esc(g.platform || '?')} ${esc(g.app_version || '')}</span><span class="t">${esc(g.source)}</span><span class="x num">${esc(bits)}</span></div>`;

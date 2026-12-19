@@ -111,6 +111,7 @@ pub struct AttemptRow {
 }
 
 struct HealthRow {
+    day: i64,
     version: String,
     platform: String,
     source: String,
@@ -126,7 +127,7 @@ struct HealthRow {
 fn health_rows(c: &Connection) -> Vec<HealthRow> {
     c.prepare(
         "SELECT app_version, platform, source, outcome, startup_ms, stalls, stall_ms, seek_ms,
-         played_ms, open_ms FROM attempts",
+         played_ms, open_ms, day FROM attempts",
     )
     .and_then(|mut st| {
         st.query_map([], |r| {
@@ -142,6 +143,7 @@ fn health_rows(c: &Connection) -> Vec<HealthRow> {
                 seek_ms: r.get(7)?,
                 played_ms: r.get(8)?,
                 open_ms: r.get(9)?,
+                day: r.get(10)?,
             })
         })?
         .collect()
@@ -228,6 +230,55 @@ impl GroupStats {
         }
         g
     }
+}
+
+/// Fewest recent attempts on a platform before its failure share can raise an alert.
+pub const ALERT_MIN: usize = 10;
+
+/// Problems worth a line at the top of System: many recent plays on one platform failing to
+/// start (a fifth or more of at least `ALERT_MIN` in two days), a version flagged worse, or
+/// telemetry rows dropped. Each says what it saw, not why.
+fn alerts(rows: &[HealthRow], regs: &Value, dropped: u64, today: i64) -> Value {
+    let mut out = Vec::new();
+    let mut by: std::collections::BTreeMap<&str, (usize, usize)> = Default::default();
+    for r in rows.iter().filter(|r| r.day >= today - 1) {
+        let e = by.entry(r.platform.as_str()).or_default();
+        e.0 += 1;
+        e.1 += usize::from(r.outcome == "failed_start");
+    }
+    for (plat, (n, failed)) in by {
+        if n >= ALERT_MIN && failed * 5 >= n {
+            out.push(alert(
+                "err",
+                format!("{failed} of {n} plays on {plat} didn't start in the last two days"),
+            ));
+        }
+    }
+    for r in regs.arr().iter().filter(|r| r.s("verdict") == "worse") {
+        out.push(alert(
+            "",
+            format!(
+                "{} {} looks worse than {}",
+                r.s("platform"),
+                r.s("version"),
+                r.s("against")
+            ),
+        ));
+    }
+    if dropped > 0 {
+        out.push(alert(
+            "",
+            format!("{dropped} telemetry rows dropped (the disk was slow)"),
+        ));
+    }
+    Value::Arr(out)
+}
+
+fn alert(level: &str, message: String) -> Value {
+    let mut o = Value::obj();
+    o.push("level", level);
+    o.push("message", message);
+    o
 }
 
 /// Fewest attempts on each side before two versions are compared.
@@ -787,7 +838,17 @@ impl Telemetry {
             stats.push((ver, plat, src, st));
         }
         v.push("groups", groups);
-        v.push("regressions", regressions(&stats));
+        let regs = regressions(&stats);
+        v.push(
+            "alerts",
+            alerts(
+                &rows,
+                &regs,
+                self.dropped.load(Ordering::Relaxed),
+                day_now(),
+            ),
+        );
+        v.push("regressions", regs);
         v
     }
 
@@ -1260,6 +1321,35 @@ mod tests {
         assert!(regressions(&stats).arr().is_empty());
         assert!(version_key("1.10") > version_key("1.9"));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn alerts_need_enough_recent_failures() {
+        let row = |day, outcome: &str| HealthRow {
+            day,
+            version: "1".into(),
+            platform: "tv".into(),
+            source: "local_core".into(),
+            outcome: outcome.into(),
+            startup_ms: None,
+            stall_ms: 0,
+            stalls: 0,
+            seek_ms: None,
+            played_ms: None,
+            open_ms: None,
+        };
+        let today = 20_000;
+        let mut rows: Vec<HealthRow> = (0..8).map(|_| row(today, "closed")).collect();
+        rows.extend((0..2).map(|_| row(today, "failed_start")));
+        let a = alerts(&rows, &Value::Arr(vec![]), 0, today);
+        assert_eq!(a.arr().len(), 1, "{}", a.to_json());
+        assert!(a.arr()[0].s("message").starts_with("2 of 10 plays on tv"));
+        // Old failures and too few plays say nothing.
+        let old: Vec<HealthRow> = (0..10).map(|_| row(today - 5, "failed_start")).collect();
+        assert!(alerts(&old, &Value::Arr(vec![]), 0, today).arr().is_empty());
+        let few: Vec<HealthRow> = (0..5).map(|_| row(today, "failed_start")).collect();
+        assert!(alerts(&few, &Value::Arr(vec![]), 0, today).arr().is_empty());
+        assert_eq!(alerts(&[], &Value::Arr(vec![]), 3, today).arr().len(), 1);
     }
 
     #[test]
