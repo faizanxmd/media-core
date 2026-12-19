@@ -1042,7 +1042,7 @@ fn a_players_report_joins_the_engines_record_in_diagnostics() {
             player.mark_closed();
         }
         format!(
-            r#"{{"attempt":"{}","platform":"test","app_version":"0","path":"/{cloud}","report":{}}}"#,
+            r#"{{"attempt":"{}","platform":"test","app_version":"0","report":{}}}"#,
             player.attempt_id(),
             player.diagnostics()
         )
@@ -1064,6 +1064,12 @@ fn a_players_report_joins_the_engines_record_in_diagnostics() {
     );
     assert!(eng[0].n("media_bytes_sent") > 0.0);
     assert!(eng[0].get("cached").is_some() && eng[0].get("source_ms").is_some());
+    // The local command's view of the same.
+    let v = core_engine::diag::fetch_local(&s.api().to_string(), Some(ADMIN)).unwrap();
+    let text = core_engine::diag::summary(&v);
+    assert!(text.starts_with("LIVE   test d_tv playing"), "{text}");
+    assert!(text.contains("| engine cloud_core"), "{text}");
+    assert!(core_engine::diag::fetch_local(&s.api().to_string(), Some(KEY)).is_err());
 
     // Closing: the last report says how it ended, and the engine closes its record.
     let last = report(true);

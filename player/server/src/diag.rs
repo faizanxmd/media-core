@@ -267,7 +267,10 @@ impl Diag {
             device,
             platform: short(body.s("platform"), 24),
             app_version: short(body.s("app_version"), 40),
-            path: norm_path(body.s("path")),
+            path: norm_path(match body.s("path") {
+                "" => rep.s("path"),
+                p => p,
+            }),
             began,
             heard: now,
             reports: 1,
@@ -328,6 +331,104 @@ impl Diag {
         v.push("engine_only", unclaimed);
         v
     }
+}
+
+/// `/api/v2/diag` as a few plain lines, newest first: for `core-engine diag` and agents.
+pub fn summary(v: &Value) -> String {
+    fn mb(n: f64) -> String {
+        format!("{:.1} MB", n / 1e6)
+    }
+    let mut out = String::new();
+    for (label, key) in [("LIVE", "live"), ("RECENT", "recent")] {
+        for a in v.get(key).map(Value::arr).unwrap_or_default() {
+            let c = a.get("client").cloned().unwrap_or_else(Value::obj);
+            let mut line = format!(
+                "{label:6} {} {} {:<15}",
+                a.s("platform"),
+                match a.s("device") {
+                    "" => "local",
+                    d => d,
+                },
+                c.s("outcome")
+            );
+            if c.get("first_frame_ms").and_then(Value::num).is_some() {
+                line += &format!(" start={:.1}s", c.n("first_frame_ms") / 1000.0);
+            }
+            for k in ["seeks", "stalls", "errors"] {
+                if c.n(k) > 0.0 {
+                    line += &format!(" {k}={}", c.n(k));
+                }
+            }
+            if c.get("position_ms").is_some() {
+                line += &format!(" playhead={}s", (c.n("position_ms") / 1000.0) as i64);
+            }
+            if !c.s("cause").is_empty() {
+                line += &format!(" cause={} error=\"{}\"", c.s("cause"), c.s("error"));
+            }
+            for e in a.get("engine").map(Value::arr).unwrap_or_default() {
+                line += &format!(
+                    " | engine {} {} open={}ms sent={}",
+                    e.s("kind"),
+                    e.s("warmth"),
+                    e.n("open_ms"),
+                    mb(e.n("media_bytes_sent"))
+                );
+                if !e.s("end").is_empty() && e.s("end") != "ok" {
+                    line += &format!(" end=\"{}\"", e.s("end"));
+                }
+            }
+            line += &format!(" path={}", a.s("path"));
+            out += line.trim_end();
+            out.push('\n');
+        }
+    }
+    let lone = v.get("engine_only").map(Value::arr).unwrap_or_default();
+    for e in lone.iter().take(10) {
+        out += &format!(
+            "ENGINE {} {} open={} sent={} end={} path={}\n",
+            e.s("kind"),
+            match e.s("device") {
+                "" => "local",
+                d => d,
+            },
+            e.get("open").and_then(Value::bool).unwrap_or(false),
+            mb(e.n("media_bytes_sent")),
+            match e.s("end") {
+                "" => "-",
+                x => x,
+            },
+            e.s("path")
+        );
+    }
+    if out.is_empty() {
+        out = "no playback attempts since the engine started\n".into();
+    }
+    out
+}
+
+/// Asks the engine on this computer (`addr`, its HTTP API) for `/api/v2/diag`.
+pub fn fetch_local(addr: &str, token: Option<&str>) -> Result<Value, String> {
+    use std::io::{Read, Write};
+    let mut s = std::net::TcpStream::connect(addr).map_err(|e| format!("{addr}: {e}"))?;
+    let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
+    let auth = token.map_or(String::new(), |t| format!("Authorization: Bearer {t}\r\n"));
+    write!(
+        s,
+        "GET /api/v2/diag HTTP/1.1\r\nHost: localhost\r\n{auth}Connection: close\r\n\r\n"
+    )
+    .map_err(|e| e.to_string())?;
+    let mut resp = String::new();
+    s.read_to_string(&mut resp).map_err(|e| e.to_string())?;
+    let (head, body) = resp.split_once("\r\n\r\n").ok_or("no answer")?;
+    let status = head.split(' ').nth(1).unwrap_or("");
+    if status != "200" {
+        return Err(format!(
+            "HTTP {status}: {} (run on the server; give CORE_ENGINE_TOKEN or start it with --open)",
+            body.trim()
+        ));
+    }
+    // A chunked body never comes from this server's API: one JSON document.
+    crate::json::parse(body.trim()).map_err(|e| e.to_string())
 }
 
 fn engine_json(e: &EngineRec, now: Instant) -> Value {
@@ -467,6 +568,22 @@ mod tests {
             (g.attempts.len(), g.engine.len()),
             (MAX_ATTEMPTS, MAX_ENGINE)
         );
+    }
+
+    #[test]
+    fn the_summary_is_one_line_an_attempt() {
+        let d = Diag::default();
+        d.engine_open(1, None, "x");
+        d.report(None, &body("abcdef0123456789", "x", "failed_start"))
+            .unwrap();
+        let s = summary(&d.to_json());
+        assert_eq!(s.lines().count(), 1, "{s}");
+        assert!(s.starts_with("RECENT tv local failed_start"), "{s}");
+        assert!(
+            s.contains("| engine not_started") && s.contains("path=x"),
+            "{s}"
+        );
+        assert!(summary(&Diag::default().to_json()).starts_with("no playback"));
     }
 
     #[test]

@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- Web manager: System shows recent playback attempts (outcome, start time, stalls, seeks, playhead, what the engine sent, and the reason when one failed). `core-engine diag` prints the same on the server, a line each.
 - TV, phone and Mac: each playback attempt's diagnostics go to the engine (at the first picture, every 30 s, and when it ends or fails), best effort and never in the way of playback.
 - Engine: playback diagnostics. Apps report each attempt to `POST /api/v1/diag`; admins see live and recent attempts at `GET /api/v2/diag`, joined to what the engine saw of the same core:// connection (open time, parsed-film warmth, cache and upstream open time, media sent, seeks, how it ended). Kept in memory only.
 - Core Player: each playback attempt keeps a small diagnostics record (first picture and sound, seeks, stalls, errors and how it ended, failed starts included) that the apps can send to the engine. Failures are named by what the error says; unknown ones stay unknown.

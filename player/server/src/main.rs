@@ -36,6 +36,8 @@ const USAGE: &str = "usage: core-engine --root <library> [--state <dir>] [--devi
   --open             this computer may come in without a key
   --tailnet-admin    Tailscale devices may use the management site (never the video)
   -V, --version      print version and exit
+core-engine diag [--http addr:port] [--json]
+                     recent playback attempts, a line each (CORE_ENGINE_TOKEN for a key)
 
 Cloud cache (environment): MEDIA_CORE_CACHE=0 turns it off (TorBox streams straight from
 TorBox); MEDIA_CORE_CACHE_DIR (default <state>/v2/cache), MEDIA_CORE_CACHE_MAX_GB (40),
@@ -46,6 +48,32 @@ use core_engine::VERSION;
 fn usage() -> ! {
     eprintln!("{USAGE}");
     exit(2)
+}
+
+/// `core-engine diag [--http addr:port] [--json]`: the playback attempts the engine on this
+/// computer knows of, a line each (`CORE_ENGINE_TOKEN` when it needs a key).
+fn diag(mut args: impl Iterator<Item = String>) -> ! {
+    let mut addr = "127.0.0.1:8790".to_string();
+    let mut raw = false;
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "--http" => addr = args.next().unwrap_or_else(|| usage()),
+            "--json" => raw = true,
+            _ => usage(),
+        }
+    }
+    let token = std::env::var("CORE_ENGINE_TOKEN")
+        .ok()
+        .filter(|t| !t.is_empty());
+    match core_engine::diag::fetch_local(&addr, token.as_deref()) {
+        Ok(v) if raw => println!("{}", v.to_json()),
+        Ok(v) => print!("{}", core_engine::diag::summary(&v)),
+        Err(e) => {
+            eprintln!("core-engine diag: {e}");
+            exit(1)
+        }
+    }
+    exit(0)
 }
 
 fn main() {
@@ -65,6 +93,9 @@ fn main() {
     let mut open = false;
     let mut tailnet_admin = false;
     let mut args = std::env::args().skip(1);
+    if std::env::args().nth(1).as_deref() == Some("diag") {
+        diag(args.skip(1));
+    }
     while let Some(a) = args.next() {
         let mut value = || args.next().unwrap_or_else(|| usage());
         match a.as_str() {

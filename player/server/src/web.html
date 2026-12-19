@@ -396,6 +396,7 @@ td.y,td.f{color:var(--ink2)}
           <div><div class="lbl">Watching now</div><div id="playing"></div></div>
           <div><div class="lbl">Recent problems<span class="spacer"></span><button class="tlink hide" id="btnEvClear" type="button">Clear</button></div><div id="events"></div></div>
         </div>
+        <div class="lbl">Playback attempts</div><div id="attempts"></div>
         <div class="engine">
           <span class="num" id="engine"></span><span class="spacer"></span>
           <button class="btn sm" id="btnRescan" type="button">Rescan</button>
@@ -1624,7 +1625,8 @@ window.revoke = async (btn, id, name) => {
 
 /* ---------- system ---------- */
 async function loadSystem() {
-  const [, pl, ev, tl] = await Promise.all([loadStrip(), api('/api/playing'), api('/api/events'), api('/api/tools').catch(() => null)]);
+  const [, pl, ev, tl, dg] = await Promise.all([loadStrip(), api('/api/playing'), api('/api/events'), api('/api/tools').catch(() => null), api('/api/v2/diag').catch(() => null)]);
+  paintAttempts(dg);
   const m = sys.machine || {}, d = m.disk || {}, mem = m.memory || {};
   // Silent while healthy: a row only for a missing tool, TMDB without a key, or a full disk.
   const warns = [];
@@ -1652,6 +1654,27 @@ async function loadSystem() {
   const up = sys.uptime || 0, u = sys.update || {};
   $('engine').innerHTML = `v${esc(sys.version)} · Up ${up >= 86400 ? Math.floor(up / 86400) + 'd ' + Math.floor(up % 86400 / 3600) + 'h' : dur(up)}`
     + (u.available ? ` · <a href="https://github.com/faizanxmd/media-core/releases/latest" target="_blank" rel="noopener">${esc(u.latest)} available</a>` : '');
+}
+/* One line per playback attempt (newest first): what the app saw beside what the engine sent.
+   Sent bytes are only what left the server; the playhead is what the app reports. */
+const OUTCOME = { starting: 'Starting', playing: 'Playing', ended: 'Finished', closed: 'Stopped', failed_start: "Didn't start", failed: 'Failed', abandoned_start: 'Left before start' };
+function paintAttempts(dg) {
+  const rows = [...(dg?.live || []), ...(dg?.recent || [])].slice(0, 12);
+  const name = id => devices.find(d => d.id === id)?.name || id || 'This computer';
+  setHtml($('attempts'), rows.length ? `<div>${rows.map(a => {
+    const c = a.client || {}, e = (a.engine || [])[0] || {};
+    const bad = /fail/.test(c.outcome || '');
+    const bits = [
+      c.first_frame_ms != null ? `start ${(c.first_frame_ms / 1000).toFixed(1)}s` : '',
+      c.stalls ? `${c.stalls} stall${c.stalls > 1 ? 's' : ''}` : '',
+      c.seeks ? `${c.seeks} seek${c.seeks > 1 ? 's' : ''}` : '',
+      c.position_ms != null ? `at ${clock(c.position_ms)}` : '',
+      e.media_bytes_sent ? `${bytes(e.media_bytes_sent)} sent` : '',
+      e.warmth ? e.warmth + (e.cached ? ', cached' : '') : '',
+    ].filter(Boolean).join(' · ');
+    const why = bad ? ` — ${esc(c.cause || 'unknown')}${c.error ? ': ' + esc(c.error) : ''}` : '';
+    return `<div class="line"><span class="w">${esc(name(a.device))}</span><span class="msg ${bad ? 'err' : ''}" title="${esc(a.path)}">${esc(OUTCOME[c.outcome] || c.outcome || '?')}${why}</span><span class="x num">${esc(bits)}</span></div>`;
+  }).join('')}</div>` : `<div class="none">None yet</div>`);
 }
 $('btnEvClear').onclick = async () => { try { await api('/api/events/clear', 'POST'); loadSystem(); } catch (err) { fail(err); } };
 $('btnSync').onclick = async () => {
