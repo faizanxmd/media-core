@@ -637,6 +637,17 @@ impl Library {
     /// What to play next in a show: where the profile is in it (`continue_watching`'s rule),
     /// or its first episode if it hasn't started. `None` once it's caught up.
     pub fn next_episode(&self, profile_id: &str, show_id: &str) -> Result<Option<Title>> {
+        self.episode_pick(profile_id, show_id, None, false)
+    }
+
+    /// The Play button stays usable for a finished show and respects the selected season.
+    pub(crate) fn episode_pick(
+        &self,
+        profile_id: &str,
+        show_id: &str,
+        season: Option<&str>,
+        replay: bool,
+    ) -> Result<Option<Title>> {
         let c = self.lock();
         let show = need_title(&c, show_id)?;
         if show.kind != TitleKind::Show {
@@ -645,6 +656,9 @@ impl Library {
         let by_title = states_by_title(&c, profile_id)?;
         let mut eps = Vec::new();
         for e in episodes_of_show(&c, show_id)? {
+            if season.is_some() && e.parent_id.as_deref() != season {
+                continue;
+            }
             if title_available(&c, &e.id)? {
                 eps.push(e);
             }
@@ -657,7 +671,21 @@ impl Library {
         if !started {
             return Ok(eps.into_iter().next());
         }
-        Ok(where_in_show(&eps, &by_title).map(|(n, _, _)| eps[n].clone()))
+        let next = where_in_show(&eps, &by_title).map(|(n, _, _)| &eps[n]);
+        Ok(next
+            .or_else(|| {
+                if !replay {
+                    return None;
+                }
+                eps.iter()
+                    .find(|e| {
+                        !by_title
+                            .get(&e.id)
+                            .is_some_and(|states| states.iter().any(|w| w.watched))
+                    })
+                    .or_else(|| eps.first())
+            })
+            .cloned())
     }
 
     /// The episode after this one in its show (autoplay), the server can play.

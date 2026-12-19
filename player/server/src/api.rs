@@ -676,64 +676,14 @@ pub fn handle(core: &Handle, local: SocketAddr, req: &Request) -> Response {
             let list: Vec<Value> = app.profiles.list().iter().map(|p| p.to_json()).collect();
             json(200, &map(vec![("profiles", Value::Arr(list))]))
         }
-        ["api", "v1", "home"] => {
+        ["api", "v1", "home"]
+        | ["api", "v1", "movies"]
+        | ["api", "v1", "shows"]
+        | ["api", "v1", "search"] => {
             only!("GET");
+            app.catalog(); // schedule a refresh when the folder changed
             app.sync_torbox_if_due();
-            let w = watch_for(app, req);
-            let profile = app.profile_id(selected_profile(req));
-            home(
-                &app.catalog(),
-                &w,
-                &thumb_index(app),
-                &app.library,
-                profile.as_deref(),
-            )
-        }
-        ["api", "v1", "movies"] => {
-            only!("GET");
-            app.sync_torbox_if_due();
-            let c = app.catalog();
-            let w = watch_for(app, req);
-            let profile = app.profile_id(selected_profile(req));
-            let mut items = list_vec(&c, &w, &thumb_index(app), &c.movies);
-            items.extend(cloud_items(app, profile.as_deref(), TitleKind::Movie));
-            json(200, &map(vec![("items", Value::Arr(items))]))
-        }
-        ["api", "v1", "shows"] => {
-            only!("GET");
-            app.sync_torbox_if_due();
-            let c = app.catalog();
-            let w = watch_for(app, req);
-            let profile = app.profile_id(selected_profile(req));
-            let mut items = list_vec(&c, &w, &thumb_index(app), &c.shows);
-            items.extend(cloud_items(app, profile.as_deref(), TitleKind::Show));
-            json(200, &map(vec![("items", Value::Arr(items))]))
-        }
-        ["api", "v1", "search"] => {
-            only!("GET");
-            app.sync_torbox_if_due();
-            let c = app.catalog();
-            let w = watch_for(app, req);
-            let profile = app.profile_id(selected_profile(req));
-            let q = req.query("q").unwrap_or("");
-            let hits = search(&c, q);
-            let mut items = list_vec(&c, &w, &thumb_index(app), &hits);
-            let nq = norm_title(q);
-            if !nq.is_empty() {
-                for kind in [TitleKind::Movie, TitleKind::Show] {
-                    for v in cloud_items(app, profile.as_deref(), kind) {
-                        let mut hay = norm_title(v.s("title"));
-                        if let Some(m) = v.get("meta") {
-                            hay += " ";
-                            hay += &norm_title(m.s("title"));
-                        }
-                        if hay.contains(&nq) {
-                            items.push(v);
-                        }
-                    }
-                }
-            }
-            json(200, &map(vec![("items", Value::Arr(items))]))
+            listing(app, req, parts[2]).unwrap_or_else(|e| library_err(&e))
         }
         ["api", "v1", "item", id] => {
             only!("GET");
@@ -1012,21 +962,6 @@ fn thumb_index(app: &crate::app::App) -> ThumbIndex<'_> {
     }
 }
 
-/// The films or shows only the cloud has (TorBox), as v1 grid items from the v2 library;
-/// what the library folder has is listed from its catalog.
-fn cloud_items(app: &crate::app::App, profile: Option<&str>, kind: TitleKind) -> Vec<Value> {
-    if app.torbox.is_none() {
-        return Vec::new();
-    }
-    let c = app.catalog();
-    app.library
-        .v1_cloud_items(profile, kind)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|v| c.get(v.s("id")).is_none())
-        .collect()
-}
-
 /// A TMDB image file name: `[A-Za-z0-9_-]{5,64}\.(jpg|png)`.
 fn img_name(f: &str) -> bool {
     let Some((stem, ext)) = f.rsplit_once('.') else {
@@ -1223,189 +1158,98 @@ fn item_json(c: &Catalog, w: &Watch, thumbs: &ThumbIndex, i: usize, shape: Shape
     v
 }
 
-/// Poster rows and grids: no chapters, no cast.
-fn list_vec(c: &Catalog, w: &Watch, thumbs: &ThumbIndex, xs: &[usize]) -> Vec<Value> {
-    let shape = Shape {
-        slim: true,
-        no_chapters: true,
-        ..Shape::default()
+/// Select files and episodes exactly once, in the library. The folder catalog
+/// remains the source for file administration, never a second row of titles.
+fn listing(app: &crate::app::App, req: &Request, page: &str) -> library::Result<Response> {
+    let lib = &app.library;
+    let profile = app.profile_id(selected_profile(req));
+    let p = profile.as_deref();
+    let query = (page == "search").then(|| norm_title(req.query("q").unwrap_or("")));
+    let mut movies = if page == "shows" {
+        vec![]
+    } else {
+        lib.v1_list(p, TitleKind::Movie, query.as_deref())?
     };
-    xs.iter()
-        .map(|&i| item_json(c, w, thumbs, i, shape))
-        .collect()
+    let shows = if page == "movies" {
+        vec![]
+    } else {
+        lib.v1_list(p, TitleKind::Show, query.as_deref())?
+    };
+    for item in &mut movies {
+        legacy_thumbs(app, item);
+    }
+    if page == "home" {
+        let mut cont = match p {
+            Some(p) => lib.v1_continue_watching(p, 40)?,
+            None => vec![],
+        };
+        for item in &mut cont {
+            legacy_thumbs(app, item);
+        }
+        let mut recent: Vec<_> = movies.iter().chain(&shows).collect();
+        recent.sort_by(|a, b| b.n("added").total_cmp(&a.n("added")));
+        let recent = recent.into_iter().take(20).cloned().collect();
+        return Ok(json(
+            200,
+            &map(vec![
+                ("continue", Value::Arr(cont)),
+                ("recent", Value::Arr(recent)),
+                ("movies", Value::Arr(movies)),
+                ("shows", Value::Arr(shows)),
+                ("downloading", Value::Null),
+            ]),
+        ));
+    }
+    movies.extend(shows);
+    Ok(json(200, &map(vec![("items", Value::Arr(movies))])))
 }
 
-fn home(
-    c: &Catalog,
-    w: &Watch,
-    thumbs: &ThumbIndex,
-    lib: &library::Library,
-    profile: Option<&str>,
-) -> Response {
-    // The library folder's row, read through the v2 progress view, with each entry's last
-    // activity (an unstarted next episode takes its neighbour's, keeping the order).
-    let mut last = f64::MAX;
-    let mut cont: Vec<(f64, Value)> = w
-        .continue_row(c)
-        .into_iter()
-        .map(|i| {
-            let shape = Shape {
-                with_show: true,
-                ..Shape::default()
-            };
-            let v = item_json(c, w, thumbs, i, shape);
-            if let Some(at) = v.get("watch").map(|s| s.n("at")) {
-                last = at;
-            }
-            (last, v)
-        })
-        .collect();
-    // Cloud films and episodes in progress, from the v2 library.
-    if let Some(p) = profile {
-        for (at, v) in lib.v1_continue_watching_at(p, 40).unwrap_or_default() {
-            if v.s("source") == "torbox" && c.get(v.s("id")).is_none() {
-                cont.push((at, v));
-            }
+fn legacy_thumbs(app: &crate::app::App, v: &mut Value) {
+    if matches!(v.s("type"), "movie" | "episode")
+        && v.s("source") == "local"
+        && v.get("thumbs").is_none()
+    {
+        let count = app.legacy_thumb_count(v.s("id"));
+        if count > 0 {
+            v.push("thumbs", count);
         }
     }
-    cont.sort_by(|a, b| b.0.total_cmp(&a.0));
-    let cont: Vec<Value> = cont.into_iter().map(|(_, v)| v).collect();
-    let cloud = |kind| -> Vec<Value> {
-        lib.v1_cloud_items(profile, kind)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|v| c.get(v.s("id")).is_none())
-            .collect()
-    };
-    // Recently added: films by file date, shows by their newest episode.
-    let mut recent: Vec<usize> = c.movies.iter().chain(&c.shows).copied().collect();
-    recent.sort_by_key(|&i| std::cmp::Reverse(c.item(i).added));
-    recent.truncate(20);
-    let slim = Shape {
-        slim: true,
-        ..Shape::default()
-    };
-    let mut recent: Vec<Value> = recent
-        .iter()
-        .map(|&i| item_json(c, w, thumbs, i, slim))
-        .collect();
-    let mut movies = list_vec(c, w, thumbs, &c.movies);
-    let mut shows = list_vec(c, w, thumbs, &c.shows);
-    for (kind, out) in [
-        (TitleKind::Movie, &mut movies),
-        (TitleKind::Show, &mut shows),
-    ] {
-        for j in cloud(kind) {
-            if recent.len() < 24 {
-                recent.push(j.clone());
-            }
-            out.push(j);
-        }
-    }
-    json(
-        200,
-        &map(vec![
-            ("continue", cont.into()),
-            ("recent", recent.into()),
-            ("movies", Value::Arr(movies)),
-            ("shows", Value::Arr(shows)),
-            // Nothing downloads here; Go writes its empty list as null.
-            ("downloading", Value::Null),
-        ]),
-    )
-}
-
-/// Films and shows whose title, TMDB title or cast holds the words asked for.
-fn search(c: &Catalog, q: &str) -> Vec<usize> {
-    let q = norm_title(q);
-    if q.is_empty() {
-        return Vec::new();
-    }
-    c.movies
-        .iter()
-        .chain(&c.shows)
-        .copied()
-        .filter(|&i| {
-            let it = c.item(i);
-            let mut t = norm_title(&it.title);
-            if let Some(m) = &it.meta {
-                t += " ";
-                t += &norm_title(m.s("title"));
-                for p in m.get("cast").map(Value::arr).unwrap_or_default() {
-                    t += " ";
-                    t += &norm_title(p.s("name"));
+    if let Value::Obj(fields) = v {
+        for (key, val) in fields {
+            if matches!(key.as_str(), "seasons" | "episodes") {
+                if let Value::Arr(items) = val {
+                    for item in items {
+                        legacy_thumbs(app, item);
+                    }
                 }
             }
-            t.contains(&q)
-        })
-        .collect()
+        }
+    }
 }
 
 fn item(core: &Handle, req: &Request, id: &str) -> Response {
     let app = core.app();
-    let c = app.catalog();
-    let w = watch_for(app, req);
-    let Some(i) = c.index(id) else {
-        if let Some(r) = cloud_item(core, req, id) {
-            return r;
-        }
-        if let Some(tb_client) = app.torbox.as_ref() {
-            if let Some(tb) = tb_client.library_item(id) {
-                core.prewarm(&crate::torbox::stream_key(tb.torrent_id, tb.file_id));
-                let enriched = tb_client.enrich_for(&tb);
-                return json(
-                    200,
-                    &map(vec![("item", tb.to_api_json(&w, false, &enriched, false))]),
-                );
-            }
-        }
-        return err(404, "not in the library (rescanned?)");
-    };
-    let it = c.item(i);
-    let full = Shape {
-        deep: true,
-        with_show: true,
-        ..Shape::default()
-    };
-    let small = Shape {
-        with_show: true,
-        ..Shape::default()
-    };
-    let mut out = vec![("item", item_json(&c, &w, &thumb_index(app), i, full))];
-    // What Play would start: parse its film now, so it's in memory when Play is pressed.
-    let mut play = it.playable().then_some(i);
-    if it.kind == Kind::Episode {
-        if let Some(n) = c.next_episode(i) {
-            out.push(("next", item_json(&c, &w, &thumb_index(app), n, small)));
+    app.catalog();
+    if let Some(r) = library_item(core, req, id) {
+        return r;
+    }
+    if let Some(tb_client) = app.torbox.as_ref() {
+        if let Some(tb) = tb_client.library_item(id) {
+            core.prewarm(&crate::torbox::stream_key(tb.torrent_id, tb.file_id));
+            let enriched = tb_client.enrich_for(&tb);
+            return json(
+                200,
+                &map(vec![(
+                    "item",
+                    tb.to_api_json(&watch_for(app, req), false, &enriched, false),
+                )]),
+            );
         }
     }
-    if matches!(it.kind, Kind::Show | Kind::Season) {
-        // The big Play button: the episode in progress, or the next one not seen.
-        let eps = c.episodes_of(i);
-        let pick = w
-            .carry_on(&c, &eps)
-            .map(|p| p.0)
-            .or_else(|| {
-                eps.iter()
-                    .copied()
-                    .find(|&e| w.get(&c.item(e).id).is_none_or(|s| !s.watched))
-            })
-            .or_else(|| eps.first().copied());
-        if let Some(p) = pick {
-            out.push(("up_next", item_json(&c, &w, &thumb_index(app), p, small)));
-            play = Some(p);
-        }
-    }
-    if let Some(p) = play {
-        core.prewarm(&c.item(p).id);
-    }
-    json(200, &map(out))
+    err(404, "not in the library (rescanned?)")
 }
 
-/// A title only the v2 library knows (a TorBox film, episode, show or season, by its
-/// `cloud_…` or `tb_…` id), as `/api/v1/item` answers: with the next episode, or a show's
-/// Play pick, and its film parsed ahead.
-fn cloud_item(core: &Handle, req: &Request, id: &str) -> Option<Response> {
+fn library_item(core: &Handle, req: &Request, id: &str) -> Option<Response> {
     let app = core.app();
     let profile = app.profile_id(selected_profile(req));
     let p = profile.as_deref();
@@ -1416,12 +1260,26 @@ fn cloud_item(core: &Handle, req: &Request, id: &str) -> Option<Response> {
         r = lib.resolve_v1_id(id).ok().flatten();
     }
     let r = r?;
-    let item = lib.v1_item(p, id).ok().flatten()?;
+    if r.file.is_some()
+        && !r.locations.iter().any(|l| {
+            l.available
+                && matches!(
+                    l.kind,
+                    StorageKind::LocalPermanent | StorageKind::TorBoxRemote
+                )
+        })
+    {
+        return None;
+    }
+    let mut item = lib.v1_item(p, id).ok().flatten()?;
+    legacy_thumbs(app, &mut item);
     let mut out = vec![("item", item)];
     let mut play: Option<String> = None;
     let item_of = |t: &library::Title| -> Option<Value> {
         let v1 = lib.v1_id_of(p, &t.id).ok()?;
-        lib.v1_item(p, &v1).ok().flatten()
+        let mut v = lib.v1_item(p, &v1).ok().flatten()?;
+        legacy_thumbs(app, &mut v);
+        Some(v)
     };
     match r.title.kind {
         TitleKind::Movie => play = Some(id.to_string()),
@@ -1439,11 +1297,11 @@ fn cloud_item(core: &Handle, req: &Request, id: &str) -> Option<Response> {
                 .show_id
                 .clone()
                 .unwrap_or_else(|| r.title.id.clone());
-            let pick = p
-                .and_then(|p| lib.next_episode(p, &show).ok().flatten())
-                .filter(|e| {
-                    r.title.kind == TitleKind::Show || e.parent_id.as_deref() == Some(&r.title.id)
-                });
+            let season = (r.title.kind == TitleKind::Season).then_some(r.title.id.as_str());
+            let pick = lib
+                .episode_pick(p.unwrap_or_default(), &show, season, true)
+                .ok()
+                .flatten();
             if let Some(e) = pick {
                 if let Some(v) = item_of(&e) {
                     play = Some(v.s("id").to_string());
@@ -1547,28 +1405,14 @@ fn watched(core: &Handle, req: &Request) -> Response {
         Err(library::Error::NotFound(_)) => return err(404, "unknown item"),
         Err(e) => return err(500, &e.to_string()),
     }
-    let Some(i) = c.index(id) else {
-        // A cloud title: answered from the v2 library.
-        let item = lib
-            .v1_item(Some(&profile), id)
-            .ok()
-            .flatten()
-            .unwrap_or(Value::Null);
-        return json(200, &map(vec![("ok", true.into()), ("item", item)]));
-    };
-    let w = app.watch_view(Some(&profile));
-    let full = Shape {
-        deep: true,
-        with_show: true,
-        ..Shape::default()
-    };
-    json(
-        200,
-        &map(vec![
-            ("ok", true.into()),
-            ("item", item_json(&c, &w, &thumb_index(app), i, full)),
-        ]),
-    )
+    match lib.v1_item(Some(&profile), id) {
+        Ok(Some(mut item)) => {
+            legacy_thumbs(app, &mut item);
+            json(200, &map(vec![("ok", true.into()), ("item", item)]))
+        }
+        Ok(None) => not_found(),
+        Err(e) => library_err(&e),
+    }
 }
 
 fn video_mime(ext: &str) -> &'static str {

@@ -4,7 +4,7 @@
 //! `path_id(rel)` (so a phone's offline copies still match), a show or season its folder's
 //! id, a TorBox file a stable `cloud_…` id (and its old `tb_<torrent>_<file>` id while that
 //! upload lasts). A film or episode is shown in the edition the profile played last (else the
-//! default), from its best file, with progress rolled up over its editions.
+//! default), from its best file, with that edition's resume position.
 
 use super::model::{
     Edition, MediaFile, StorageChoice, StorageKind, StorageLocation, Title, TitleKind,
@@ -256,15 +256,29 @@ fn playable_json(
     if let Some(n) = p.file.as_ref().map(|f| f.thumb_count).filter(|&n| n > 0) {
         v.push("thumbs", n);
     }
-    if let Some(mut m) = t.metadata.clone() {
+    let mut meta = t.metadata.clone();
+    if let Some(show_id) = &t.show_id {
+        if let Some(show) = get_title(c, show_id)?.and_then(|s| s.metadata) {
+            let m = meta.get_or_insert_with(Value::obj);
+            for key in ["poster", "backdrop", "cert", "logo"] {
+                if m.s(key).is_empty() && !show.s(key).is_empty() {
+                    m.set(key, show.s(key));
+                }
+            }
+            if !show.s("title").is_empty() {
+                v.set("show", show.s("title"));
+            }
+        }
+    }
+    if let Some(mut m) = meta {
         if shape.slim {
             m.remove("cast");
         }
         v.push("meta", m);
     }
     if let Some(profile) = profile {
-        if let Some(w) = title_summary(c, profile, t)?.v1_state() {
-            v.push("watch", w.to_json());
+        if let Some(w) = super::watch::get_state(c, profile, &p.edition.id)? {
+            v.push("watch", w.to_wstate().to_json());
         }
     }
     // v2 ids, and TorBox's current ids for apps that still ask for those.
@@ -300,9 +314,14 @@ fn group_json(
     let mut added = 0i64;
     let mut size = 0i64;
     let mut unseen = 0usize;
+    let mut local = false;
     for ep in &eps {
         if let Some(p) = pick(c, profile, ep)? {
             if let Some(f) = &p.file {
+                local |= p
+                    .storage
+                    .as_ref()
+                    .is_some_and(|s| s.primary.kind == StorageKind::LocalPermanent);
                 added = added.max(f.added_at);
                 size += f.size_bytes;
             }
@@ -318,7 +337,7 @@ fn group_json(
     let mut v = Value::obj();
     v.push("id", title_v1_id(c, &t.id)?);
     v.push("type", t.kind.as_str());
-    v.push("source", "local");
+    v.push("source", if local { "local" } else { "torbox" });
     v.push("title", t.title.as_str());
     if t.year != 0 {
         v.push("year", t.year);
@@ -425,15 +444,20 @@ impl Library {
 
     /// Films the server can play, as v1 grid items (sorted by title).
     pub fn v1_movies(&self, profile_id: Option<&str>) -> Result<Vec<Value>> {
-        self.v1_list(profile_id, TitleKind::Movie)
+        self.v1_list(profile_id, TitleKind::Movie, None)
     }
 
     /// Shows with an episode the server can play, as v1 grid items (sorted by title).
     pub fn v1_shows(&self, profile_id: Option<&str>) -> Result<Vec<Value>> {
-        self.v1_list(profile_id, TitleKind::Show)
+        self.v1_list(profile_id, TitleKind::Show, None)
     }
 
-    fn v1_list(&self, profile: Option<&str>, kind: TitleKind) -> Result<Vec<Value>> {
+    pub(crate) fn v1_list(
+        &self,
+        profile: Option<&str>,
+        kind: TitleKind,
+        query: Option<&str>,
+    ) -> Result<Vec<Value>> {
         let c = self.lock();
         let avail = available_titles(&c)?;
         let shape = Shape {
@@ -442,6 +466,20 @@ impl Library {
         };
         let mut out = Vec::new();
         for t in titles_of_kind(&c, kind)? {
+            if let Some(q) = query {
+                let matches = |s: &str| crate::names::norm_title(s).contains(q);
+                if q.is_empty()
+                    || !(matches(&t.title)
+                        || t.metadata.as_ref().is_some_and(|m| {
+                            matches(m.s("title"))
+                                || m.get("cast").is_some_and(|cast| {
+                                    cast.arr().iter().any(|p| matches(p.s("name")))
+                                })
+                        }))
+                {
+                    continue;
+                }
+            }
             let has = match kind {
                 TitleKind::Movie => avail.contains(&t.id),
                 _ => super::store::title_available(&c, &t.id)?,

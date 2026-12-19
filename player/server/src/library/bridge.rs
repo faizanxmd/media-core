@@ -11,7 +11,7 @@ use super::{Library, Result};
 use crate::json::Value;
 use crate::watch::WState;
 use rusqlite::{params, OptionalExtension};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 /// A file waiting for its scrub strip, and where its bytes can be read.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -124,34 +124,6 @@ impl Library {
         }
         tx.commit()?;
         Ok(n)
-    }
-
-    /// Films and shows (the top-level titles) with a copy in the library folder.
-    pub fn local_title_ids(&self) -> Result<HashSet<String>> {
-        let c = self.lock();
-        let mut st = c.prepare_cached(
-            "SELECT DISTINCT COALESCE(t.show_id, t.id) FROM storage_locations l
-               JOIN files f ON f.id = l.file_id
-               JOIN editions e ON e.id = f.edition_id
-               JOIN titles t ON t.id = e.title_id
-             WHERE l.available = 1 AND l.kind = 'local_permanent'",
-        )?;
-        let rows = st.query_map([], |r| r.get::<_, String>(0))?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
-    }
-
-    /// Films (or shows) the server can play only from the cloud, as v1 grid items: what the
-    /// library folder's catalog doesn't already list.
-    pub fn v1_cloud_items(&self, profile_id: Option<&str>, kind: TitleKind) -> Result<Vec<Value>> {
-        let local = self.local_title_ids()?;
-        let all = match kind {
-            TitleKind::Show => self.v1_shows(profile_id)?,
-            _ => self.v1_movies(profile_id)?,
-        };
-        Ok(all
-            .into_iter()
-            .filter(|v| !local.contains(v.s("title_id")))
-            .collect())
     }
 
     /// Scrub strip sizes by v1 id, for files that have a v2 strip.

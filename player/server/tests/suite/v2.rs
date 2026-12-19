@@ -573,6 +573,57 @@ fn v2_scrub_strips_for_library_and_cloud_files() {
     assert!(!s.state.join("thumbs").read_dir().unwrap().any(|_| true));
     drop(s.lib);
 }
+fn audit_post(s: &Setup, id: &str, pos: i64) -> Value {
+    let body = format!(r#"{{"id":"{id}","pos":{pos},"dur":6000000,"session":"audit","seq":1}}"#);
+    let r = post_json(s.api(), "/api/v1/progress", Some(KEY), &body);
+    assert_eq!(r.status, 200);
+    r.json()
+}
+
+#[test]
+fn audit_edition_resume() {
+    let s = setup(true, |_| {});
+    let _ = cloud_film(&s);
+    let db = &s.core.app().library;
+    let l = db.resolve_v1_id(&path_id(LOCAL)).unwrap().unwrap();
+    let t = db.resolve_v1_id("tb_8_3").unwrap().unwrap();
+    assert_eq!(l.title.id, t.title.id);
+    assert_ne!(l.edition, t.edition);
+    audit_post(&s, &path_id(LOCAL), 600000);
+    let v = get(s.api(), "/api/v1/item/tb_8_3", Some(KEY)).json();
+    assert!(db
+        .watch_state("default", &t.edition.unwrap().id)
+        .unwrap()
+        .is_none());
+    let item = v.get("item").unwrap();
+    assert_eq!(
+        item.get("watch").map_or(0., |w| w.n("pos")),
+        0.,
+        "other cut inherited local resume, item={}",
+        item.to_json()
+    );
+}
+
+#[test]
+fn audit_edition_default() {
+    let s = setup(true, |_| {});
+    let _ = cloud_film(&s);
+    let db = &s.core.app().library;
+    let t = db.resolve_v1_id("tb_8_3").unwrap().unwrap();
+    db.set_default_edition(&t.edition.unwrap().id).unwrap();
+    let expected = db.v1_id_of(Some("default"), &t.title.id).unwrap();
+    assert!(expected.starts_with("cloud_"));
+    let grid = get(s.api(), "/api/v1/movies", Some(KEY)).json();
+    let item = grid
+        .get("items")
+        .unwrap()
+        .arr()
+        .iter()
+        .find(|v| v.s("title") == "A Film")
+        .unwrap();
+    assert_eq!(item.s("id"), expected, "grid ignored admin default");
+}
+
 #[test]
 fn audit_replaced_file() {
     let s = setup(true, |_| {});
@@ -604,6 +655,71 @@ fn audit_replaced_file() {
         old.size_bytes,
         new.size_bytes
     );
+}
+
+fn audit_show(s: &Setup, local: bool) -> Value {
+    if local {
+        s.lib.add(
+            "clip.mkv",
+            "TV Shows/Moss Garden (2019)/Season 01/Moss Garden - S01E01.mkv",
+        );
+        s.core.app().refresh(true);
+    }
+    let _ = cloud_film(s);
+    let t = core_engine::torbox::Torrent {
+        id: 22,
+        hash: "aa4455".into(),
+        name: "Moss.Garden.S01.1080p".into(),
+        size: CLOUD_SIZE,
+        progress: 1.,
+        state: "cached".into(),
+        cached: true,
+        ready: true,
+        files: vec![core_engine::torbox::TorrentFile {
+            id: 4,
+            name: "Moss.Garden.S01E02.mkv".into(),
+            short_name: "Moss.Garden.S01E02.mkv".into(),
+            size: CLOUD_SIZE,
+            is_video: true,
+        }],
+    };
+    let db = &s.core.app().library;
+    db.sync_torbox_torrents(&[t], &Default::default()).unwrap();
+    let shows = db.v1_shows(Some("default")).unwrap();
+    assert_eq!(shows.len(), 1);
+    assert_eq!(shows[0].n("count"), if local { 2. } else { 1. });
+    let grid = get(s.api(), "/api/v1/shows", Some(KEY)).json();
+    let items = grid.get("items").unwrap().arr();
+    assert_eq!(items.len(), 1);
+    items[0].clone()
+}
+#[test]
+fn audit_mixed_show() {
+    let s = setup(true, |_| {});
+    let show = audit_show(&s, true);
+    assert_eq!(show.n("count"), 2., "{}", show.to_json());
+    let search = get(s.api(), "/api/v1/search?q=moss", Some(KEY)).json();
+    assert_eq!(
+        search.get("items").unwrap().arr(),
+        std::slice::from_ref(&show)
+    );
+    let details = |id: &str| get(s.api(), &format!("/api/v1/item/{id}"), Some(KEY)).json();
+    let page = details(show.s("id"));
+    let seasons = page.get("item").unwrap().get("seasons").unwrap().arr();
+    let episodes = seasons[0].get("episodes").unwrap().arr();
+    assert_eq!(episodes.len(), 2);
+    assert_eq!(episodes[0].s("source"), "local");
+    assert_eq!(episodes[1].s("source"), "torbox");
+    let season = details(seasons[0].s("id"));
+    assert_eq!(season.get("up_next").unwrap().s("id"), episodes[0].s("id"));
+    let next = details(episodes[0].s("id"));
+    assert_eq!(next.get("next").unwrap().s("id"), episodes[1].s("id"));
+}
+#[test]
+fn audit_cloud_show() {
+    let s = setup(true, |_| {});
+    let show = audit_show(&s, false);
+    assert_eq!(show.s("source"), "torbox", "{}", show.to_json());
 }
 
 #[test]
@@ -698,6 +814,23 @@ fn audit_first_refresh_outage() {
     assert!(
         db.is_available(title).unwrap(),
         "outage committed as an empty library: {report:?}"
+    );
+}
+
+#[test]
+fn audit_duplicate_continue() {
+    let s = setup(true, |_| {});
+    let _ = cloud_film(&s);
+    audit_post(&s, &path_id(LOCAL), 300000);
+    std::thread::sleep(Duration::from_millis(10));
+    audit_post(&s, "tb_8_3", 600000);
+    let home = get(s.api(), "/api/v1/home", Some(KEY)).json();
+    let row = home.get("continue").unwrap().arr();
+    assert_eq!(
+        row.iter().filter(|i| i.s("title") == "A Film").count(),
+        1,
+        "{}",
+        home.get("continue").unwrap().to_json()
     );
 }
 
