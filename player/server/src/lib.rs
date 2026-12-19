@@ -46,6 +46,7 @@ pub mod hash;
 pub mod http;
 pub mod ingest;
 pub mod json;
+pub mod library;
 pub mod markers;
 pub mod media;
 pub mod mediainfo;
