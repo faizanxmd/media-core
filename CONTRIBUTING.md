@@ -14,6 +14,8 @@ sh scripts/test-install.sh
 scripts/check-private.sh && scripts/check-repo-rules.sh
 ```
 
+While iterating, `scripts/check-fast.sh [base]` runs formatting, clippy and the tests for what changed, and `scripts/agent-evals.sh` checks that `core-engine diag` reads canned playback failures correctly. They don't replace the checks above.
+
 Keep each PR focused. Add a line under `Unreleased` in [CHANGELOG.md](CHANGELOG.md) for user-facing changes. Contributions are licensed under the [MIT License](LICENSE).
 
 ## Extended tests
