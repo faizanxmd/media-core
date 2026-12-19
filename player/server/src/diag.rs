@@ -452,17 +452,13 @@ fn finished(g: &mut Inner, i: usize) -> Option<crate::telemetry::AttemptRow> {
     if a.recorded || matches!(outcome, "" | "starting" | "playing") {
         return None;
     }
-    let source = g
-        .engine
-        .iter()
-        .rev()
-        .find(|e| matches(a, e))
-        .map(|e| e.start.as_ref().map_or("not_started", |s| s.kind))
-        .unwrap_or(if a.path.starts_with("api/v1/stream/") {
-            "http"
-        } else {
-            "unknown"
-        });
+    let engine = g.engine.iter().rev().find(|e| matches(a, e));
+    let started = engine.and_then(|e| e.start.as_ref());
+    let source = match engine {
+        Some(_) => started.map_or("not_started", |s| s.kind),
+        None if a.path.starts_with("api/v1/stream/") => "http",
+        None => "unknown",
+    };
     let r = &a.report;
     let n = |k: &str| r.get(k).and_then(Value::num).map_or(0, |n| n as i64);
     let row = crate::telemetry::AttemptRow {
@@ -480,6 +476,13 @@ fn finished(g: &mut Inner, i: usize) -> Option<crate::telemetry::AttemptRow> {
         seeks: n("seeks"),
         errors: n("errors"),
         reconnects: n("reconnects"),
+        seek_ms: (n("seeks") > 0 && n("last_seek_ms") > 0).then(|| n("last_seek_ms")),
+        played_ms: r
+            .get("first_frame_ms")
+            .and_then(Value::num)
+            .map(|f| (n("age_ms") - f as i64).max(0)),
+        open_ms: started.map(|s| s.open_ms as i64),
+        warmth: started.map_or("", |s| s.warmth).to_string(),
     };
     g.attempts[i].recorded = true;
     Some(row)

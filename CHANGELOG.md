@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- Web manager: playback health also shows seek time and the share of playing time spent stalled per app version, and flags a newer version that starts slower or fails more than the one before (only with at least 20 plays on each side).
 - Engine: local telemetry in `<state>/v2/telemetry.db`, never sent anywhere. Playback health (outcome, start time, stalls by app version, platform and source; no titles or devices) is kept 90 days and can be turned off. Viewing history (watched stretches, pauses, seeks, rewinds, resumes, abandons, completions and a per-film heatmap) is off until turned on for a profile. Both can be deleted at once from System, and deleting a profile deletes its history.
 - Web manager: System shows recent playback attempts (outcome, start time, stalls, seeks, playhead, what the engine sent, and the reason when one failed). `core-engine diag` prints the same on the server, a line each.
 - TV, phone and Mac: each playback attempt's diagnostics go to the engine (at the first picture, every 30 s, and when it ends or fails), best effort and never in the way of playback.

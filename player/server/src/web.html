@@ -1687,9 +1687,9 @@ async function paintTelemetry() {
   const groups = h.groups || [];
   setHtml($('health'), groups.length ? `<div>${groups.map(g => {
     const o = g.outcomes || {}, bad = (o.failed_start || 0) + (o.failed || 0);
-    const bits = [`${g.attempts} plays`, bad ? `${bad} failed` : '', g.startup_p50_ms != null ? `start ${(g.startup_p50_ms / 1000).toFixed(1)}s (90%: ${(g.startup_p90_ms / 1000).toFixed(1)}s)` : '', g.stalls ? `${g.stalls} stalls` : ''].filter(Boolean).join(' · ');
+    const bits = [`${g.attempts} plays`, bad ? `${bad} failed` : '', g.startup_p50_ms != null ? `start ${(g.startup_p50_ms / 1000).toFixed(1)}s (90%: ${(g.startup_p90_ms / 1000).toFixed(1)}s)` : '', g.seek_p50_ms != null ? `seek ${(g.seek_p50_ms / 1000).toFixed(1)}s` : '', g.rebuffer_ratio ? `${(g.rebuffer_ratio * 100).toFixed(1)}% stalled` : ''].filter(Boolean).join(' · ');
     return `<div class="line"><span class="w">${esc(g.platform || '?')} ${esc(g.app_version || '')}</span><span class="t">${esc(g.source)}</span><span class="x num">${esc(bits)}</span></div>`;
-  }).join('')}</div>` : `<div class="none">Nothing yet</div>`);
+  }).join('')}${(h.regressions || []).filter(r => r.verdict === 'worse').map(r => `<div class="line"><span class="w">${esc(r.platform)} ${esc(r.version)}</span><span class="msg err">Worse than ${esc(r.against)}</span><span class="x">${esc((r.findings || []).join(' · '))}</span></div>`).join('')}</div>` : `<div class="none">Nothing yet</div>`);
   const on = new Set(h.settings.viewing_profiles || []);
   setHtml($('viewing'), `<div>${(pr.profiles || []).map(p => `<div class="line"><span class="w">${esc(p.name)}</span>
     <label class="t"><input type="checkbox" data-vp="${esc(p.id)}" ${on.has(p.id) ? 'checked' : ''}> Keep</label>

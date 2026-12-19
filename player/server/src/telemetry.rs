@@ -101,6 +101,198 @@ pub struct AttemptRow {
     pub seeks: i64,
     pub errors: i64,
     pub reconnects: i64,
+    /// The last seek's time to a picture, when there was one.
+    pub seek_ms: Option<i64>,
+    /// How long it ran after the first picture (none: it never showed one).
+    pub played_ms: Option<i64>,
+    /// The engine's OPEN to manifest, and whether the film was parsed already.
+    pub open_ms: Option<i64>,
+    pub warmth: String,
+}
+
+struct HealthRow {
+    version: String,
+    platform: String,
+    source: String,
+    outcome: String,
+    startup_ms: Option<i64>,
+    stall_ms: i64,
+    stalls: i64,
+    seek_ms: Option<i64>,
+    played_ms: Option<i64>,
+    open_ms: Option<i64>,
+}
+
+fn health_rows(c: &Connection) -> Vec<HealthRow> {
+    c.prepare(
+        "SELECT app_version, platform, source, outcome, startup_ms, stalls, stall_ms, seek_ms,
+         played_ms, open_ms FROM attempts",
+    )
+    .and_then(|mut st| {
+        st.query_map([], |r| {
+            let s = |i| r.get::<_, Option<String>>(i).map(Option::unwrap_or_default);
+            Ok(HealthRow {
+                version: s(0)?,
+                platform: s(1)?,
+                source: s(2)?,
+                outcome: s(3)?,
+                startup_ms: r.get(4)?,
+                stalls: r.get::<_, Option<i64>>(5)?.unwrap_or(0),
+                stall_ms: r.get::<_, Option<i64>>(6)?.unwrap_or(0),
+                seek_ms: r.get(7)?,
+                played_ms: r.get(8)?,
+                open_ms: r.get(9)?,
+            })
+        })?
+        .collect()
+    })
+    .unwrap_or_default()
+}
+
+/// One version, platform and source's numbers.
+#[derive(Debug, Default, PartialEq)]
+struct GroupStats {
+    attempts: usize,
+    outcomes: Vec<(String, usize)>,
+    starts: Vec<i64>,
+    seeks: Vec<i64>,
+    opens: Vec<i64>,
+    stalls: i64,
+    stall_ms: i64,
+    played_ms: i64,
+}
+
+impl GroupStats {
+    fn of(rs: &[&HealthRow]) -> GroupStats {
+        let mut names: Vec<&str> = rs.iter().map(|r| r.outcome.as_str()).collect();
+        names.sort_unstable();
+        names.dedup();
+        let sorted = |f: &dyn Fn(&HealthRow) -> Option<i64>| {
+            let mut v: Vec<i64> = rs.iter().filter_map(|r| f(r)).collect();
+            v.sort_unstable();
+            v
+        };
+        GroupStats {
+            attempts: rs.len(),
+            outcomes: names
+                .iter()
+                .map(|o| (o.to_string(), rs.iter().filter(|r| r.outcome == *o).count()))
+                .collect(),
+            starts: sorted(&|r| r.startup_ms),
+            seeks: sorted(&|r| r.seek_ms),
+            opens: sorted(&|r| r.open_ms),
+            stalls: rs.iter().map(|r| r.stalls).sum(),
+            stall_ms: rs.iter().map(|r| r.stall_ms).sum(),
+            played_ms: rs.iter().filter_map(|r| r.played_ms).sum(),
+        }
+    }
+
+    fn count(&self, outcome: &str) -> usize {
+        self.outcomes
+            .iter()
+            .find(|(o, _)| o == outcome)
+            .map_or(0, |(_, n)| *n)
+    }
+
+    /// Attempts that failed before a picture, of all.
+    fn failed_start_rate(&self) -> f64 {
+        self.count("failed_start") as f64 / self.attempts.max(1) as f64
+    }
+
+    fn to_json(&self, ver: &str, plat: &str, src: &str) -> Value {
+        let mut g = Value::obj();
+        g.push("app_version", ver);
+        g.push("platform", plat);
+        g.push("source", src);
+        g.push("attempts", self.attempts as i64);
+        let mut outcomes = Value::obj();
+        for (o, n) in &self.outcomes {
+            outcomes.push(o, *n as i64);
+        }
+        g.push("outcomes", outcomes);
+        for (name, v) in [
+            ("startup", &self.starts),
+            ("seek", &self.seeks),
+            ("engine_open", &self.opens),
+        ] {
+            if !v.is_empty() {
+                g.push(&format!("{name}_p50_ms"), pct(v, 50));
+                g.push(&format!("{name}_p90_ms"), pct(v, 90));
+            }
+        }
+        g.push("stalls", self.stalls);
+        g.push("stall_ms", self.stall_ms);
+        if self.played_ms > 0 {
+            let r = self.stall_ms as f64 / (self.played_ms + self.stall_ms) as f64;
+            g.push("rebuffer_ratio", (r * 10_000.0).round() / 10_000.0);
+        }
+        g
+    }
+}
+
+/// Fewest attempts on each side before two versions are compared.
+pub const COMPARE_MIN: usize = 20;
+
+/// `1.10.2` after `1.9`: numbers compared as numbers, the rest as text.
+fn version_key(v: &str) -> Vec<(u64, String)> {
+    v.split(['.', '-', '+'])
+        .map(|p| {
+            let n: String = p.chars().take_while(char::is_ascii_digit).collect();
+            (n.parse().unwrap_or(0), p[n.len()..].to_string())
+        })
+        .collect()
+}
+
+/// For each platform and source, the newest version against the one before: worse startup
+/// (median up by a quarter and at least 300 ms) or more failed starts (5 points more). Too
+/// few attempts on either side says so instead of guessing.
+fn regressions(stats: &[(String, String, String, GroupStats)]) -> Value {
+    let mut pairs: std::collections::BTreeMap<(&str, &str), Vec<(&str, &GroupStats)>> =
+        Default::default();
+    for (ver, plat, src, st) in stats {
+        pairs
+            .entry((plat.as_str(), src.as_str()))
+            .or_default()
+            .push((ver.as_str(), st));
+    }
+    let mut out = Vec::new();
+    for ((plat, src), mut vs) in pairs {
+        if vs.len() < 2 {
+            continue;
+        }
+        vs.sort_by_key(|(v, _)| version_key(v));
+        let (new_v, new) = vs[vs.len() - 1];
+        let (old_v, old) = vs[vs.len() - 2];
+        let mut o = Value::obj();
+        o.push("platform", plat);
+        o.push("source", src);
+        o.push("version", new_v);
+        o.push("against", old_v);
+        if new.attempts < COMPARE_MIN || old.attempts < COMPARE_MIN {
+            o.push("verdict", "not_enough_data");
+            out.push(o);
+            continue;
+        }
+        let mut found = Vec::new();
+        if new.starts.len() >= COMPARE_MIN && old.starts.len() >= COMPARE_MIN {
+            let (a, b) = (pct(&old.starts, 50), pct(&new.starts, 50));
+            if b * 4 > a * 5 && b - a >= 300 {
+                found.push(Value::from(format!("startup median {a} ms -> {b} ms")));
+            }
+        }
+        let (fa, fb) = (old.failed_start_rate(), new.failed_start_rate());
+        if fb - fa >= 0.05 {
+            found.push(Value::from(format!(
+                "failed starts {:.0}% -> {:.0}%",
+                fa * 100.0,
+                fb * 100.0
+            )));
+        }
+        o.push("verdict", if found.is_empty() { "ok" } else { "worse" });
+        o.push("findings", found);
+        out.push(o);
+    }
+    Value::Arr(out)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -352,7 +544,8 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS attempts(day INTEGER NOT NULL, platform TEXT, app_version TEXT,
   source TEXT, outcome TEXT, cause TEXT, startup_ms INTEGER, stalls INTEGER, stall_ms INTEGER,
-  seeks INTEGER, errors INTEGER, reconnects INTEGER);
+  seeks INTEGER, errors INTEGER, reconnects INTEGER, seek_ms INTEGER, played_ms INTEGER,
+  open_ms INTEGER, warmth TEXT);
 CREATE TABLE IF NOT EXISTS intervals(day INTEGER NOT NULL, profile TEXT NOT NULL,
   title TEXT NOT NULL, start_ms INTEGER, end_ms INTEGER, dur_ms INTEGER);
 CREATE TABLE IF NOT EXISTS view_events(day INTEGER NOT NULL, profile TEXT NOT NULL,
@@ -570,69 +763,31 @@ impl Telemetry {
         Some(c)
     }
 
-    /// Playback health by app version, platform and source: attempts, how they ended, and
-    /// startup (median and 90th percentile, ms) and stalls.
+    /// Playback health by app version, platform and source: attempts, how they ended,
+    /// startup and seek time (median and 90th percentile, ms), the engine's open time, the
+    /// share of playing time spent stalled, and versions that look worse than the one before.
     pub fn health(&self) -> Value {
         let mut v = Value::obj();
         v.push("enabled", self.enabled());
         v.push("settings", self.settings().to_json());
         v.push("dropped", self.dropped.load(Ordering::Relaxed) as i64);
+        let rows = self.read().map(|c| health_rows(&c)).unwrap_or_default();
+        let mut by: std::collections::BTreeMap<(String, String, String), Vec<&HealthRow>> =
+            Default::default();
+        for r in &rows {
+            by.entry((r.version.clone(), r.platform.clone(), r.source.clone()))
+                .or_default()
+                .push(r);
+        }
         let mut groups: Vec<Value> = Vec::new();
-        if let Some(c) = self.read() {
-            type Row = (String, String, String, String, Option<i64>, i64, i64);
-            let rows: Vec<Row> = c
-                .prepare(
-                    "SELECT app_version, platform, source, outcome, startup_ms, stalls, stall_ms
-                     FROM attempts",
-                )
-                .and_then(|mut st| {
-                    st.query_map([], |r| {
-                        Ok((
-                            r.get::<_, Option<String>>(0)?.unwrap_or_default(),
-                            r.get::<_, Option<String>>(1)?.unwrap_or_default(),
-                            r.get::<_, Option<String>>(2)?.unwrap_or_default(),
-                            r.get::<_, Option<String>>(3)?.unwrap_or_default(),
-                            r.get(4)?,
-                            r.get::<_, Option<i64>>(5)?.unwrap_or(0),
-                            r.get::<_, Option<i64>>(6)?.unwrap_or(0),
-                        ))
-                    })?
-                    .collect()
-                })
-                .unwrap_or_default();
-            let mut by: std::collections::BTreeMap<(String, String, String), Vec<&Row>> =
-                Default::default();
-            for r in &rows {
-                by.entry((r.0.clone(), r.1.clone(), r.2.clone()))
-                    .or_default()
-                    .push(r);
-            }
-            for ((ver, plat, src), rs) in by {
-                let mut g = Value::obj();
-                g.push("app_version", ver.as_str());
-                g.push("platform", plat.as_str());
-                g.push("source", src.as_str());
-                g.push("attempts", rs.len() as i64);
-                let mut outcomes = Value::obj();
-                let mut names: Vec<&str> = rs.iter().map(|r| r.3.as_str()).collect();
-                names.sort_unstable();
-                names.dedup();
-                for o in names {
-                    outcomes.push(o, rs.iter().filter(|r| r.3 == o).count() as i64);
-                }
-                g.push("outcomes", outcomes);
-                let mut starts: Vec<i64> = rs.iter().filter_map(|r| r.4).collect();
-                starts.sort_unstable();
-                if !starts.is_empty() {
-                    g.push("startup_p50_ms", pct(&starts, 50));
-                    g.push("startup_p90_ms", pct(&starts, 90));
-                }
-                g.push("stalls", rs.iter().map(|r| r.5).sum::<i64>());
-                g.push("stall_ms", rs.iter().map(|r| r.6).sum::<i64>());
-                groups.push(g);
-            }
+        let mut stats: Vec<(String, String, String, GroupStats)> = Vec::new();
+        for ((ver, plat, src), rs) in by {
+            let st = GroupStats::of(&rs);
+            groups.push(st.to_json(&ver, &plat, &src));
+            stats.push((ver, plat, src, st));
         }
         v.push("groups", groups);
+        v.push("regressions", regressions(&stats));
         v
     }
 
@@ -782,7 +937,8 @@ fn writer(conn: Connection, rx: Receiver<Job>, mut settings: Settings) {
         for j in jobs {
             let r = match j {
                 Job::Attempt(day, a) => conn.execute(
-                    "INSERT INTO attempts VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+                    "INSERT INTO attempts VALUES
+                     (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
                     params![
                         day,
                         a.platform,
@@ -795,7 +951,11 @@ fn writer(conn: Connection, rx: Receiver<Job>, mut settings: Settings) {
                         a.stall_ms,
                         a.seeks,
                         a.errors,
-                        a.reconnects
+                        a.reconnects,
+                        a.seek_ms,
+                        a.played_ms,
+                        a.open_ms,
+                        a.warmth
                     ],
                 ),
                 Job::Interval {
@@ -1030,6 +1190,75 @@ mod tests {
             .unwrap()
             .arr()
             .is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_newer_version_is_flagged_only_with_enough_data() {
+        let d = dir();
+        let t = Telemetry::open(&d);
+        let row = |ver: &str, ms: i64, outcome: &str| AttemptRow {
+            platform: "tv".into(),
+            app_version: ver.into(),
+            source: "local_core".into(),
+            outcome: outcome.into(),
+            startup_ms: (outcome != "failed_start").then_some(ms),
+            played_ms: Some(100_000),
+            stall_ms: 1_000,
+            ..Default::default()
+        };
+        for _ in 0..25 {
+            t.attempt(row("1.9", 1000, "closed"));
+            t.attempt(row("1.10", 2000, "closed"));
+        }
+        for _ in 0..5 {
+            t.attempt(row("1.10", 0, "failed_start"));
+            t.attempt(row("2.0-beta", 500, "closed"));
+        }
+        t.flush();
+        let h = t.health();
+        let regs = h.get("regressions").unwrap().arr();
+        // 2.0-beta is newest but has only five plays.
+        assert_eq!(regs[0].s("verdict"), "not_enough_data", "{}", h.to_json());
+        assert_eq!(regs[0].s("version"), "2.0-beta");
+        let g = h
+            .get("groups")
+            .unwrap()
+            .arr()
+            .iter()
+            .find(|g| g.s("app_version") == "1.9")
+            .cloned()
+            .unwrap();
+        assert_eq!(
+            g.n("rebuffer_ratio"),
+            (1000.0f64 / 101_000.0 * 10_000.0).round() / 10_000.0
+        );
+        // Without the beta, 1.10 against 1.9: slower and failing more.
+        let mut stats: Vec<_> = ["1.9", "1.10"]
+            .iter()
+            .map(|v| {
+                let rows = health_rows(&t.read().unwrap());
+                let rs: Vec<&HealthRow> = rows.iter().filter(|r| r.version == *v).collect();
+                (
+                    v.to_string(),
+                    "tv".to_string(),
+                    "local_core".to_string(),
+                    GroupStats::of(&rs),
+                )
+            })
+            .collect();
+        let r = regressions(&stats);
+        let r = &r.arr()[0];
+        assert_eq!(
+            (r.s("version"), r.s("verdict")),
+            ("1.10", "worse"),
+            "{}",
+            r.to_json()
+        );
+        assert_eq!(r.get("findings").unwrap().arr().len(), 2);
+        stats.truncate(1);
+        assert!(regressions(&stats).arr().is_empty());
+        assert!(version_key("1.10") > version_key("1.9"));
         let _ = std::fs::remove_dir_all(&d);
     }
 
