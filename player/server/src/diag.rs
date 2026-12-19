@@ -1,0 +1,477 @@
+//! Playback diagnostics: what the engine saw of each `core://` connection, and what the apps
+//! report of each playback attempt, tied together for `/api/v2/diag`.
+//!
+//! Kept in memory only and bounded (`MAX_ENGINE`, `MAX_ATTEMPTS`): a restart forgets it, and
+//! nothing here is written to disk or sent anywhere. The engine side is updated a few times
+//! per connection (open, start, every few hundred packets, close), never per packet.
+//!
+//! An attempt is matched to the engine's connections by device, the path asked for, and
+//! time. The bytes the engine sent are shown as sent, never as watched: what the viewer saw
+//! is the app's playhead.
+
+use crate::json::Value;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+/// Engine connections remembered (open and recent).
+pub const MAX_ENGINE: usize = 200;
+/// App reports remembered.
+pub const MAX_ATTEMPTS: usize = 100;
+/// Events kept from one app report.
+const MAX_REPORT_EVENTS: usize = 200;
+/// An attempt not heard from in this long is listed as recent, not live.
+const LIVE_FOR: Duration = Duration::from_secs(45);
+/// How far before an attempt's start its connections may have opened (a prewarm).
+const MATCH_SLACK: Duration = Duration::from_secs(150);
+
+/// How a connection began on the engine.
+#[derive(Clone, Debug, Default)]
+pub struct Start {
+    pub kind: &'static str,
+    pub session: u64,
+    /// The session's media payload counter (`PlaybackGuard::media_bytes`).
+    pub media_bytes: Option<Arc<AtomicU64>>,
+    /// OPEN to manifest sent.
+    pub open_ms: u64,
+    /// Whether the parsed film was ready (`hot`, `forked`) or read afresh (`cold`).
+    pub warmth: &'static str,
+    /// Cloud films: read through the disk cache.
+    pub cached: Option<bool>,
+    /// Cloud films: opening the upstream source.
+    pub source_ms: Option<u64>,
+}
+
+struct EngineRec {
+    conn: u64,
+    device: Option<String>,
+    path: String,
+    opened: Instant,
+    start: Option<Start>,
+    seeks: u64,
+    scrubs: u64,
+    /// When it closed, and how: `ok` (the player left), or the error.
+    closed: Option<(Instant, String)>,
+    /// The counter's last value, kept once the session is gone.
+    media_final: u64,
+}
+
+struct Attempt {
+    id: String,
+    device: Option<String>,
+    platform: String,
+    app_version: String,
+    path: String,
+    /// When this attempt began, from the report's age.
+    began: Instant,
+    heard: Instant,
+    reports: u32,
+    /// The latest report, trimmed to the fields below.
+    report: Value,
+}
+
+#[derive(Default)]
+struct Inner {
+    engine: VecDeque<EngineRec>,
+    attempts: VecDeque<Attempt>,
+}
+
+#[derive(Default)]
+pub struct Diag {
+    inner: Mutex<Inner>,
+}
+
+/// The fields of the Core Player report kept (`coreplayer::engine::diag`). Anything else a
+/// client sends is dropped.
+const NUMBERS: &[&str] = &[
+    "age_ms",
+    "first_frame_ms",
+    "first_audio_ms",
+    "startup_ms",
+    "last_seek_ms",
+    "position_ms",
+    "duration_ms",
+    "buffer_ahead_ms",
+    "buffer_bytes",
+    "seeks",
+    "stalls",
+    "stall_ms",
+    "video_stalls",
+    "errors",
+    "network_trouble",
+    "network_bytes",
+    "network_rate",
+    "reconnects",
+    "frames_shown",
+    "frames_dropped",
+    "dropped_events",
+];
+const STRINGS: &[(&str, usize)] = &[
+    ("outcome", 24),
+    ("cause", 24),
+    ("error", 200),
+    ("video_decoder", 80),
+    ("audio_path", 80),
+];
+const BOOLS: &[&str] = &["playing", "prewarmed"];
+
+/// A path as both sides name it: no leading `/`, no query or fragment.
+pub fn norm_path(p: &str) -> String {
+    let p = p.split(['?', '#']).next().unwrap_or("");
+    p.trim_start_matches('/').chars().take(300).collect()
+}
+
+fn short(s: &str, n: usize) -> String {
+    s.chars().take(n).collect()
+}
+
+fn valid_id(id: &str) -> bool {
+    (8..=64).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+impl Diag {
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// A `core://` OPEN arrived for `path`.
+    pub fn engine_open(&self, conn: u64, device: Option<String>, path: &str) {
+        let mut g = self.lock();
+        if g.engine.len() >= MAX_ENGINE {
+            // The oldest closed one goes; with every one still open, the oldest.
+            let i = g
+                .engine
+                .iter()
+                .position(|e| e.closed.is_some())
+                .unwrap_or(0);
+            g.engine.remove(i);
+        }
+        g.engine.push_back(EngineRec {
+            conn,
+            device,
+            path: norm_path(path),
+            opened: Instant::now(),
+            start: None,
+            seeks: 0,
+            scrubs: 0,
+            closed: None,
+            media_final: 0,
+        });
+    }
+
+    /// Who it turned out to be, once the key was checked.
+    pub fn engine_device(&self, conn: u64, device: Option<String>) {
+        self.with(conn, |e| e.device = device);
+    }
+
+    fn with(&self, conn: u64, f: impl FnOnce(&mut EngineRec)) {
+        let mut g = self.lock();
+        if let Some(e) = g.engine.iter_mut().rev().find(|e| e.conn == conn) {
+            f(e);
+        }
+    }
+
+    /// The manifest went out: the film is open.
+    pub fn engine_started(&self, conn: u64, start: Start) {
+        self.with(conn, |e| e.start = Some(start));
+    }
+
+    /// Seeks and scrubs since the last call.
+    pub fn engine_progress(&self, conn: u64, seeks: u64, scrubs: u64) {
+        if seeks > 0 || scrubs > 0 {
+            self.with(conn, |e| {
+                e.seeks += seeks;
+                e.scrubs += scrubs;
+            });
+        }
+    }
+
+    /// The connection ended: `Ok` when the player left, else why.
+    pub fn engine_closed(&self, conn: u64, result: Result<(), String>) {
+        self.with(conn, |e| {
+            e.media_final = e
+                .start
+                .as_ref()
+                .and_then(|s| s.media_bytes.as_ref())
+                .map_or(0, |m| m.load(Ordering::Relaxed));
+            let how = match result {
+                Ok(()) => "ok".to_string(),
+                Err(m) => short(&m, 200),
+            };
+            e.closed = Some((Instant::now(), how));
+        });
+    }
+
+    /// An app's report of one attempt (`POST /api/v1/diag`). `device` is who sent it.
+    pub fn report(&self, device: Option<String>, body: &Value) -> Result<(), String> {
+        let id = body.s("attempt");
+        if !valid_id(id) {
+            return Err("attempt must be 8-64 letters, digits, - or _".into());
+        }
+        let Some(rep) = body.get("report").filter(|r| matches!(r, Value::Obj(_))) else {
+            return Err("report must be an object".into());
+        };
+        let mut kept = Value::obj();
+        for k in NUMBERS {
+            if let Some(n) = rep.get(k).and_then(Value::num) {
+                kept.push(k, n);
+            }
+        }
+        for (k, n) in STRINGS {
+            if let Some(s) = rep.get(k).and_then(Value::str) {
+                kept.push(k, short(s, *n));
+            }
+        }
+        for k in BOOLS {
+            if let Some(b) = rep.get(k).and_then(Value::bool) {
+                kept.push(k, b);
+            }
+        }
+        let events: Vec<Value> = rep
+            .get("events")
+            .map(Value::arr)
+            .unwrap_or_default()
+            .iter()
+            .rev()
+            .take(MAX_REPORT_EVENTS)
+            .rev()
+            .filter_map(|e| {
+                let a = e.arr();
+                let ms = a.first()?.num()?;
+                let kind = short(a.get(1)?.str()?, 24);
+                let detail = short(a.get(2).and_then(Value::str).unwrap_or(""), 200);
+                Some(Value::Arr(vec![ms.into(), kind.into(), detail.into()]))
+            })
+            .collect();
+        kept.push("events", events);
+        let now = Instant::now();
+        let age = Duration::from_millis(rep.n("age_ms").clamp(0.0, 86_400_000.0) as u64);
+        let began = now.checked_sub(age).unwrap_or(now);
+        let mut g = self.lock();
+        let same = |a: &Attempt| a.id == id && a.device == device;
+        if let Some(a) = g.attempts.iter_mut().find(|a| same(a)) {
+            a.heard = now;
+            a.reports += 1;
+            a.report = kept;
+            return Ok(());
+        }
+        if g.attempts.len() >= MAX_ATTEMPTS {
+            g.attempts.pop_front();
+        }
+        g.attempts.push_back(Attempt {
+            id: id.to_string(),
+            device,
+            platform: short(body.s("platform"), 24),
+            app_version: short(body.s("app_version"), 40),
+            path: norm_path(body.s("path")),
+            began,
+            heard: now,
+            reports: 1,
+            report: kept,
+        });
+        Ok(())
+    }
+
+    /// Live and recent attempts, newest first, each with the engine connections it used;
+    /// then engine connections no report claimed (older apps, refusals, prewarms not played).
+    pub fn to_json(&self) -> Value {
+        let g = self.lock();
+        let now = Instant::now();
+        let mut claimed = vec![false; g.engine.len()];
+        let mut live = Vec::new();
+        let mut recent = Vec::new();
+        for a in g.attempts.iter().rev() {
+            let mut o = Value::obj();
+            o.push("attempt", a.id.as_str());
+            if let Some(d) = &a.device {
+                o.push("device", d.as_str());
+            }
+            o.push("platform", a.platform.as_str());
+            o.push("app_version", a.app_version.as_str());
+            o.push("path", a.path.as_str());
+            o.push("began_s_ago", now.duration_since(a.began).as_secs() as i64);
+            o.push("heard_s_ago", now.duration_since(a.heard).as_secs() as i64);
+            o.push("reports", a.reports as i64);
+            o.push("client", a.report.clone());
+            let mut engine = Vec::new();
+            for (i, e) in g.engine.iter().enumerate() {
+                let near = e.opened + MATCH_SLACK >= a.began && e.opened <= a.heard;
+                if !a.path.is_empty() && e.path == a.path && e.device == a.device && near {
+                    claimed[i] = true;
+                    engine.push(engine_json(e, now));
+                }
+            }
+            o.push("engine", engine);
+            let outcome = a.report.s("outcome");
+            let running = matches!(outcome, "starting" | "playing");
+            if running && now.duration_since(a.heard) < LIVE_FOR {
+                live.push(o);
+            } else {
+                recent.push(o);
+            }
+        }
+        let unclaimed: Vec<Value> = g
+            .engine
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(i, _)| !claimed[*i])
+            .map(|(_, e)| engine_json(e, now))
+            .collect();
+        let mut v = Value::obj();
+        v.push("live", live);
+        v.push("recent", recent);
+        v.push("engine_only", unclaimed);
+        v
+    }
+}
+
+fn engine_json(e: &EngineRec, now: Instant) -> Value {
+    let mut o = Value::obj();
+    o.push("conn", e.conn as i64);
+    if let Some(d) = &e.device {
+        o.push("device", d.as_str());
+    }
+    o.push("path", e.path.as_str());
+    o.push(
+        "opened_s_ago",
+        now.duration_since(e.opened).as_secs() as i64,
+    );
+    match &e.start {
+        Some(s) => {
+            o.push("kind", s.kind);
+            o.push("session_id", s.session as i64);
+            o.push("open_ms", s.open_ms as i64);
+            o.push("warmth", s.warmth);
+            if let Some(c) = s.cached {
+                o.push("cached", c);
+            }
+            if let Some(ms) = s.source_ms {
+                o.push("source_ms", ms as i64);
+            }
+            let sent = match (&e.closed, &s.media_bytes) {
+                (None, Some(m)) => m.load(Ordering::Relaxed),
+                _ => e.media_final,
+            };
+            o.push("media_bytes_sent", sent as i64);
+        }
+        None => o.push("kind", "not_started"),
+    }
+    o.push("seeks", e.seeks as i64);
+    o.push("scrubs", e.scrubs as i64);
+    match &e.closed {
+        Some((at, how)) => {
+            o.push("open", false);
+            o.push("secs", at.duration_since(e.opened).as_secs() as i64);
+            o.push("end", how.as_str());
+        }
+        None => {
+            o.push("open", true);
+            o.push("secs", now.duration_since(e.opened).as_secs() as i64);
+        }
+    }
+    o
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::json::parse;
+
+    fn body(id: &str, path: &str, outcome: &str) -> Value {
+        parse(&format!(
+            r#"{{"attempt":"{id}","platform":"tv","app_version":"1.2","path":"{path}",
+            "report":{{"outcome":"{outcome}","age_ms":1500,"position_ms":4000,
+            "secret":"dropped","events":[[0,"phase","opening"],[900,"first_frame",""],"junk"]}}}}"#
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_report_joins_its_engine_connection_and_keeps_only_known_fields() {
+        let d = Diag::default();
+        let tv = Some("tv-1".to_string());
+        d.engine_open(7, tv.clone(), "/item-42");
+        let counter = Arc::new(AtomicU64::new(0));
+        d.engine_started(
+            7,
+            Start {
+                kind: "local_core",
+                session: 3,
+                media_bytes: Some(counter.clone()),
+                open_ms: 12,
+                warmth: "hot",
+                ..Default::default()
+            },
+        );
+        counter.store(5_000, Ordering::Relaxed);
+        d.engine_progress(7, 2, 0);
+        // Another device's connection to the same film isn't this attempt's.
+        d.engine_open(8, Some("phone".into()), "item-42");
+        d.report(
+            tv.clone(),
+            &body("abcdef0123456789", "/item-42?x=1", "playing"),
+        )
+        .unwrap();
+        let v = d.to_json();
+        let live = v.get("live").unwrap().arr();
+        assert_eq!(live.len(), 1, "{}", v.to_json());
+        let a = &live[0];
+        assert!(a.get("client").unwrap().get("secret").is_none());
+        assert_eq!(a.get("client").unwrap().n("position_ms"), 4000.0);
+        assert_eq!(
+            a.get("client").unwrap().get("events").unwrap().arr().len(),
+            2
+        );
+        let eng = a.get("engine").unwrap().arr();
+        assert_eq!(eng.len(), 1);
+        assert_eq!(eng[0].n("media_bytes_sent"), 5000.0);
+        assert_eq!(eng[0].n("seeks"), 2.0);
+        assert_eq!(v.get("engine_only").unwrap().arr().len(), 1);
+
+        // Closing keeps the final count; a finished attempt moves to recent.
+        d.engine_closed(7, Ok(()));
+        counter.store(9_999, Ordering::Relaxed);
+        d.report(tv, &body("abcdef0123456789", "item-42", "closed"))
+            .unwrap();
+        let v = d.to_json();
+        assert!(v.get("live").unwrap().arr().is_empty());
+        let r = &v.get("recent").unwrap().arr()[0];
+        assert_eq!(r.n("reports"), 2.0);
+        let eng = &r.get("engine").unwrap().arr()[0];
+        assert_eq!((eng.n("media_bytes_sent"), eng.s("end")), (5000.0, "ok"));
+    }
+
+    #[test]
+    fn bad_reports_are_refused_and_memory_stays_bounded() {
+        let d = Diag::default();
+        assert!(d.report(None, &body("short", "x", "playing")).is_err());
+        assert!(d
+            .report(None, &body("has space in it", "x", "playing"))
+            .is_err());
+        let no_report = parse(r#"{"attempt":"abcdef0123456789"}"#).unwrap();
+        assert!(d.report(None, &no_report).is_err());
+        for i in 0..(MAX_ATTEMPTS + 10) {
+            d.report(None, &body(&format!("attempt{i:06}"), "x", "ended"))
+                .unwrap();
+        }
+        for i in 0..(MAX_ENGINE as u64 + 10) {
+            d.engine_open(i, None, "x");
+        }
+        let g = d.lock();
+        assert_eq!(
+            (g.attempts.len(), g.engine.len()),
+            (MAX_ATTEMPTS, MAX_ENGINE)
+        );
+    }
+
+    #[test]
+    fn paths_compare_without_slashes_or_queries() {
+        assert_eq!(norm_path("/Movies/A.mkv?token=x"), "Movies/A.mkv");
+        assert_eq!(norm_path("id#frag"), "id");
+    }
+}

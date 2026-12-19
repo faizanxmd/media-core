@@ -222,6 +222,8 @@ pub struct App {
     /// Every stream (local and cloud `core://`, HTTP) registers here; background work
     /// stands aside while anything plays.
     pub activity: ActivityGate,
+    /// Playback diagnostics, in memory only (`/api/v2/diag`).
+    pub diag: Arc<crate::diag::Diag>,
     /// The disk cache cloud files are read through; `None` with `MEDIA_CORE_CACHE=0`.
     pub cache: Option<Arc<CacheManager>>,
     cat: Arc<CatalogState>,
@@ -297,6 +299,7 @@ impl App {
             tailnet_admin: false,
             library: library.clone(),
             activity: ActivityGate::new(),
+            diag: Arc::default(),
             cache: None,
             cat: Arc::new(CatalogState {
                 root: root.to_path_buf(),

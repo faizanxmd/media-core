@@ -40,6 +40,7 @@ pub const ROUTES: &[(&str, &str)] = &[
     ("GET", "/api/v1/item/{id}"),
     ("POST", "/api/v1/progress"),
     ("POST", "/api/v1/watched"),
+    ("POST", "/api/v1/diag"),
     ("GET", "/api/v1/sub/{id}/{n}"),
     ("GET", "/api/v1/thumbs/{id}"),
     ("GET", "/api/v1/stream/{id}"),
@@ -79,6 +80,7 @@ pub const ROUTES: &[(&str, &str)] = &[
     ("GET", "/api/v2/library"),
     ("GET", "/api/v2/title/{id}"),
     ("GET", "/api/v2/cache"),
+    ("GET", "/api/v2/diag"),
     ("POST", "/api/v2/editions/merge"),
     ("POST", "/api/v2/editions/split"),
     ("POST", "/api/v2/editions/default"),
@@ -698,6 +700,24 @@ pub fn handle(core: &Handle, local: SocketAddr, req: &Request) -> Response {
             only!("POST");
             watched(core, req)
         }
+        ["api", "v1", "diag"] => {
+            only!("POST");
+            if req.body.len() > 64 << 10 {
+                return err(413, "report too large");
+            }
+            let b = match body(req) {
+                Ok(b) => b,
+                Err(r) => return r,
+            };
+            let device = match &who {
+                Some(Who::Device(d)) => Some(d.id.clone()),
+                _ => None,
+            };
+            match app.diag.report(device, &b) {
+                Ok(()) => json(200, &map(vec![("ok", true.into())])),
+                Err(m) => err(400, &m),
+            }
+        }
         ["api", "v1", "thumbs", id] => {
             only!("GET");
             // The v2 strip first (`<state>/v2/thumbs/<file id>.bin`), then a v1 one.
@@ -793,6 +813,13 @@ pub fn handle(core: &Handle, local: SocketAddr, req: &Request) -> Response {
                 return err(403, "admin");
             }
             json(200, &cache_status(app))
+        }
+        ["api", "v2", "diag"] => {
+            only!("GET");
+            if !who.as_ref().is_some_and(Who::is_admin) {
+                return err(403, "admin");
+            }
+            json(200, &app.diag.to_json())
         }
         ["api", "v2", "editions", "merge"] => {
             only!("POST");

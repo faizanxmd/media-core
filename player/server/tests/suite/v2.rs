@@ -1018,3 +1018,68 @@ fn stale_cache_snapshot_is_not_shown_as_available() {
         .unwrap();
     assert_eq!(cached.get("available").and_then(Value::bool), Some(false));
 }
+
+#[test]
+fn a_players_report_joins_the_engines_record_in_diagnostics() {
+    use coreplayer::engine::{Event, Options, Phase, Player};
+    use coreplayer::sim::{SimConfig, SimPlatform};
+    let s = setup(true, |_| {});
+    let cloud = cloud_film(&s).s("id").to_string();
+    let opts = Options {
+        http: opts(KEY),
+        ..Default::default()
+    };
+    let platform = Arc::new(SimPlatform::new(SimConfig::default()));
+    let player = Player::open(&s.core.url(&cloud), platform, Arc::new(|_: Event| {}), opts);
+    let until = Instant::now() + Duration::from_secs(10);
+    while !player.diagnostics().contains("\"first_frame\"") {
+        assert!(Instant::now() < until, "{}", player.diagnostics());
+        assert_ne!(player.snapshot().phase, Some(Phase::Failed));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let report = |closing: bool| {
+        if closing {
+            player.mark_closed();
+        }
+        format!(
+            r#"{{"attempt":"{}","platform":"test","app_version":"0","path":"/{cloud}","report":{}}}"#,
+            player.attempt_id(),
+            player.diagnostics()
+        )
+    };
+    let r = post_json(s.api(), "/api/v1/diag", Some(KEY), &report(false));
+    assert_eq!(r.status, 200, "{}", r.text());
+    // Players may report; only the admin reads.
+    assert_eq!(get(s.api(), "/api/v2/diag", Some(KEY)).status, 403);
+    let d = get(s.api(), "/api/v2/diag", Some(ADMIN)).json();
+    let live = d.get("live").unwrap().arr();
+    assert_eq!(live.len(), 1, "{}", d.to_json());
+    assert_eq!(live[0].s("device"), "d_tv");
+    assert_eq!(live[0].get("client").unwrap().s("outcome"), "playing");
+    let eng = live[0].get("engine").unwrap().arr();
+    assert_eq!(eng.len(), 1, "{}", d.to_json());
+    assert_eq!(
+        (eng[0].s("kind"), eng[0].get("open").unwrap().bool()),
+        ("cloud_core", Some(true))
+    );
+    assert!(eng[0].n("media_bytes_sent") > 0.0);
+    assert!(eng[0].get("cached").is_some() && eng[0].get("source_ms").is_some());
+
+    // Closing: the last report says how it ended, and the engine closes its record.
+    let last = report(true);
+    drop(player);
+    let r = post_json(s.api(), "/api/v1/diag", Some(KEY), &last);
+    assert_eq!(r.status, 200);
+    wait_until("the engine closed the connection", 5, || {
+        let d = get(s.api(), "/api/v2/diag", Some(ADMIN)).json();
+        let recent = d.get("recent").unwrap().arr().to_vec();
+        recent.len() == 1
+            && recent[0].get("client").unwrap().s("outcome") == "closed"
+            && recent[0].get("engine").unwrap().arr()[0]
+                .get("open")
+                .unwrap()
+                .bool()
+                == Some(false)
+    });
+    drop(s.lib);
+}

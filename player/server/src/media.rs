@@ -443,6 +443,16 @@ pub enum Warmth {
     Cold,
 }
 
+impl Warmth {
+    pub fn name(self) -> &'static str {
+        match self {
+            Warmth::Hot => "hot",
+            Warmth::Forked => "forked",
+            Warmth::Cold => "cold",
+        }
+    }
+}
+
 impl Cache {
     pub fn new(cap: usize, idle_per_film: usize) -> Cache {
         Cache {

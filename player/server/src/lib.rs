@@ -39,6 +39,7 @@ pub mod aria2;
 pub mod audio_decode;
 pub mod auth;
 pub mod catalog;
+pub mod diag;
 pub mod discover;
 pub mod events;
 pub mod flow;
@@ -859,6 +860,10 @@ fn connection(shared: Arc<Shared>, sock: TcpStream) {
     shared.stats().connections += 1;
     let peer = sock.peer_addr().ok();
     let res = serve(&shared, id, &sock);
+    shared
+        .app
+        .diag
+        .engine_closed(id, res.as_ref().map(|_| ()).map_err(|e| e.to_string()));
     if shared.log {
         match &res {
             Ok(()) => eprintln!("core-engine: {peer:?} done"),
@@ -911,6 +916,8 @@ fn serve(shared: &Arc<Shared>, conn_id: u64, sock: &TcpStream) -> Result<()> {
     if let Some(entry) = shared.conns().get_mut(&conn_id) {
         entry.asked = path.clone();
     }
+    let asked_at = Instant::now();
+    shared.app.diag.engine_open(conn_id, None, &path);
     let refuse = |w: &mut BufWriter<TcpStream>, e: Error| -> Result<()> {
         shared.stats().refused += 1;
         proto::write_server(
@@ -938,13 +945,14 @@ fn serve(shared: &Arc<Shared>, conn_id: u64, sock: &TcpStream) -> Result<()> {
     if let Some(entry) = shared.conns().get_mut(&conn_id) {
         entry.device = device.clone();
     }
+    shared.app.diag.engine_device(conn_id, device.clone());
     let target = match shared.target(&path) {
         Ok(t) => t,
         Err(e) => return refuse(&mut w, e),
     };
     let app = &shared.app;
     // Every stream counts as playing for as long as `serve` runs (the tracker's guard).
-    let (mut media, remote_src, mut tracker, cache_note) = match target {
+    let (mut media, remote_src, mut tracker, cache_note, mut start) = match target {
         Target::Cloud(tid, fid) => {
             let Some(tb) = app.torbox.as_ref() else {
                 return refuse(&mut w, Error::Refused("TorBox is not configured".into()));
@@ -963,6 +971,7 @@ fn serve(shared: &Arc<Shared>, conn_id: u64, sock: &TcpStream) -> Result<()> {
             let guard = app
                 .activity
                 .register(StreamKind::CloudCore, key.clone(), label, device);
+            let source_at = Instant::now();
             let (src, cf, cache_key) = match tb.open_cached_or_direct_source(
                 app.cache.as_ref(),
                 tid,
@@ -971,6 +980,13 @@ fn serve(shared: &Arc<Shared>, conn_id: u64, sock: &TcpStream) -> Result<()> {
             ) {
                 Ok(s) => s,
                 Err(e) => return refuse(&mut w, e),
+            };
+            let mut start = diag::Start {
+                kind: "cloud_core",
+                session: guard.session_id(),
+                media_bytes: Some(guard.media_bytes()),
+                cached: Some(cf.is_some()),
+                ..Default::default()
             };
             let note = match (&known, &cf, cache_key) {
                 (Some(f), Some(cf), Some(ck)) => Some((f.file_id.clone(), ck, cf.clone())),
@@ -992,7 +1008,9 @@ fn serve(shared: &Arc<Shared>, conn_id: u64, sock: &TcpStream) -> Result<()> {
                         Warmth::Forked => shared.stats().opens_forked += 1,
                         _ => shared.stats().opens_cold += 1,
                     }
-                    (m, Some(src), tracker, note)
+                    start.warmth = warmth.name();
+                    start.source_ms = Some(source_at.elapsed().as_millis() as u64);
+                    (m, Some(src), tracker, note, start)
                 }
                 Err(e) => {
                     src.cancel();
@@ -1021,6 +1039,13 @@ fn serve(shared: &Arc<Shared>, conn_id: u64, sock: &TcpStream) -> Result<()> {
                 Warmth::Forked => shared.stats().opens_forked += 1,
                 Warmth::Cold => shared.stats().opens_cold += 1,
             }
+            let start = diag::Start {
+                kind: "local_core",
+                session: guard.session_id(),
+                media_bytes: Some(guard.media_bytes()),
+                warmth: warmth.name(),
+                ..Default::default()
+            };
             let tracker = Tracker {
                 guard,
                 activity: app.activity.clone(),
@@ -1028,7 +1053,7 @@ fn serve(shared: &Arc<Shared>, conn_id: u64, sock: &TcpStream) -> Result<()> {
                 cached: None,
                 last: None,
             };
-            (media, None, tracker, None)
+            (media, None, tracker, None, start)
         }
     };
     let manifest = media.manifest.clone();
@@ -1042,6 +1067,8 @@ fn serve(shared: &Arc<Shared>, conn_id: u64, sock: &TcpStream) -> Result<()> {
     )?;
     w.flush()?;
     shared.stats().bytes_out += n as u64 + 4;
+    start.open_ms = asked_at.elapsed().as_millis() as u64;
+    shared.app.diag.engine_started(conn_id, start);
     sock.set_read_timeout(None)?;
 
     let inbox = Arc::new(Inbox {
@@ -1056,7 +1083,7 @@ fn serve(shared: &Arc<Shared>, conn_id: u64, sock: &TcpStream) -> Result<()> {
             .spawn(move || requests(r, &inbox, remote_for_req))
             .map_err(Error::Io)?
     };
-    let res = send(shared, &mut w, &mut media, &inbox, &mut tracker);
+    let res = send(shared, conn_id, &mut w, &mut media, &inbox, &mut tracker);
     // Any sound decoders went with `send`: their children are reaped by now.
     // The request reader ends with the socket.
     if let Some(src) = &remote_src {
@@ -1145,6 +1172,7 @@ fn requests(mut r: BufReader<TcpStream>, inbox: &Inbox, remote: Option<Source>) 
 /// room (`flow`).
 fn send(
     shared: &Shared,
+    conn_id: u64,
     w: &mut BufWriter<TcpStream>,
     media: &mut Media,
     inbox: &Arc<Inbox>,
@@ -1174,6 +1202,10 @@ fn send(
     // Counted locally, added to the shared stats now and then.
     let mut local = Stats::default();
     let flush_stats = |local: &mut Stats| {
+        shared
+            .app
+            .diag
+            .engine_progress(conn_id, local.seeks, local.scrubs);
         let mut s = shared.stats();
         s.bytes_out += local.bytes_out;
         s.packets_out += local.packets_out;
