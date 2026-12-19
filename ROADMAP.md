@@ -25,7 +25,7 @@ blamed on Wi-Fi), and bytes the engine sent are never read as "watched".
 - [x] Playback health by app version, platform and source (default on, opt-out)
 - [x] Viewing intervals from progress reports, opt-in per profile: pause, seek, rewind,
       abandonment, resume, completion; per-title heatmaps (`/api/v2/telemetry/viewing`)
-- [ ] Viewing view in the web manager (API only today)
+- [x] Viewing view in the web manager (titles by time watched, heatmap); JS syntax-checked, not driven in a browser
 - [ ] Track and edition choices, browsing (opt-in)
 
 ## 3. Reproduce and measure

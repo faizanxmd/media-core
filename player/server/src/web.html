@@ -398,7 +398,7 @@ td.y,td.f{color:var(--ink2)}
         </div>
         <div class="lbl">Playback attempts</div><div id="attempts"></div>
         <div class="lbl">Playback health<span class="spacer"></span><label class="tlink"><input type="checkbox" id="tmDiag"> Keep</label><button class="tlink" id="tmDiagDel" type="button">Delete</button></div><div id="health"></div>
-        <div class="lbl">Viewing history <small>(per profile, off unless turned on; stays on this server)</small></div><div id="viewing"></div>
+        <div class="lbl">Viewing history <small>(per profile, off unless turned on; stays on this server)</small></div><div id="viewing"></div><div id="viewDetail"></div>
         <div class="engine">
           <span class="num" id="engine"></span><span class="spacer"></span>
           <button class="btn sm" id="btnRescan" type="button">Rescan</button>
@@ -1695,7 +1695,8 @@ async function paintTelemetry() {
   const on = new Set(h.settings.viewing_profiles || []);
   setHtml($('viewing'), `<div>${(pr.profiles || []).map(p => `<div class="line"><span class="w">${esc(p.name)}</span>
     <label class="t"><input type="checkbox" data-vp="${esc(p.id)}" ${on.has(p.id) ? 'checked' : ''}> Keep</label>
-    <span class="x"><button class="tlink" data-vd="${esc(p.id)}" type="button">Delete</button></span></div>`).join('')}</div>`);
+    <span class="x"><button class="tlink" data-vs="${esc(p.id)}" type="button">Show</button> <button class="tlink" data-vd="${esc(p.id)}" type="button">Delete</button></span></div>`).join('')}</div>`);
+  document.querySelectorAll('[data-vs]').forEach(b => b.onclick = () => showViewing(b.dataset.vs, (pr.profiles || []).find(p => p.id === b.dataset.vs)?.name).catch(fail));
   document.querySelectorAll('[data-vp]').forEach(b => b.onchange = async () => {
     try { await api('/api/v2/telemetry/settings', 'POST', { profile: b.dataset.vp, viewing: b.checked }); } catch (err) { fail(err); }
   });
@@ -1703,6 +1704,38 @@ async function paintTelemetry() {
     if (!confirm('Delete this profile\'s viewing history?')) return;
     try { await api('/api/v2/telemetry/delete', 'POST', { what: 'viewing', profile: b.dataset.vd }); toast('Deleted'); } catch (err) { fail(err); }
   });
+}
+/* One profile's viewing: titles by time watched, and a heatmap of the one picked. Drawn
+   on request into its own box, so the System refresh never repaints it under the pointer. */
+const titleNames = new Map();
+async function titleName(id) {
+  if (titleNames.has(id)) return titleNames.get(id);
+  const hit = lib.find(i => i.id === id);
+  let n = hit ? nameOf(hit) : null;
+  if (!n) { try { const d = await api('/api/v1/item/' + encodeURIComponent(id)); const it = d.item || d; n = it.show ? `${it.show} · S${pad(it.season)}E${pad(it.episode)}` : it.title; } catch {} }
+  titleNames.set(id, n || id);
+  return n || id;
+}
+async function showViewing(profile, pname, title) {
+  const q = `/api/v2/telemetry/viewing?profile=${encodeURIComponent(profile)}` + (title ? `&title=${encodeURIComponent(title)}` : '');
+  const v = await api(q);
+  const rows = (v.titles || []).slice(0, 20);
+  const names = await Promise.all(rows.map(t => titleName(t.title)));
+  const mins = ms => Math.round((ms || 0) / 60000);
+  let html = `<div class="lbl">${esc(pname || profile)}${v.collecting ? '' : ' <small>(not collecting)</small>'}<span class="spacer"></span><button class="tlink" id="vClose" type="button">Close</button></div>`;
+  html += rows.length ? rows.map((t, i) => `<div class="line"><span class="w"><button class="tlink" data-vt="${esc(t.title)}" type="button">${esc(names[i])}</button></span>
+    <span class="x num">${esc([`${mins(t.watched_ms)} min watched`, t.complete ? `${t.complete} finished` : '', t.abandon ? `${t.abandon} left` : '', t.rewind ? `${t.rewind} rewinds` : '', t.seek_forward ? `${t.seek_forward} skips` : ''].filter(Boolean).join(' · '))}</span></div>`).join('')
+    : `<div class="none">Nothing kept for this profile</div>`;
+  const heat = v.heatmap || [];
+  if (title && heat.length) {
+    const top = Math.max(1, ...heat);
+    html += `<div class="lbl">${esc(await titleName(title))}: how often each part was watched</div>
+      <div style="display:flex;align-items:flex-end;gap:1px;height:48px" role="img" aria-label="Viewing heatmap">${heat.map((c, i) =>
+        `<i title="${Math.round(i * 2)}%: ${c}×" style="flex:1;height:${Math.max(2, c / top * 100)}%;background:var(--accent);opacity:${c ? 0.35 + 0.65 * c / top : 0.15}"></i>`).join('')}</div>`;
+  }
+  $('viewDetail').innerHTML = html;
+  $('vClose').onclick = () => { $('viewDetail').innerHTML = ''; };
+  document.querySelectorAll('[data-vt]').forEach(b => b.onclick = () => showViewing(profile, pname, b.dataset.vt).catch(fail));
 }
 $('tmDiag').onchange = async () => {
   try { await api('/api/v2/telemetry/settings', 'POST', { diagnostics: $('tmDiag').checked }); } catch (err) { fail(err); }
