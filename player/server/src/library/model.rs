@@ -81,8 +81,8 @@ fn bad_text(col: usize, what: &str) -> rusqlite::Error {
 }
 
 /// A JSON column: `None` when NULL or not valid JSON.
-fn json_col(r: &Row, col: &str) -> rusqlite::Result<Option<Value>> {
-    let s: Option<String> = r.get(col)?;
+fn json_col(r: &Row, idx: usize) -> rusqlite::Result<Option<Value>> {
+    let s: Option<String> = r.get(idx)?;
     Ok(s.and_then(|s| json::parse(&s).ok()))
 }
 
@@ -113,21 +113,21 @@ impl Title {
          season_num, episode_num, tmdb_id, metadata_json, added_at, updated_at";
 
     pub(crate) fn from_row(r: &Row) -> rusqlite::Result<Title> {
-        let kind: String = r.get("kind")?;
+        let kind: String = r.get(1)?;
         Ok(Title {
-            id: r.get("id")?,
+            id: r.get(0)?,
             kind: TitleKind::parse(&kind).ok_or_else(|| bad_text(1, "title kind"))?,
-            title: r.get("title")?,
-            sort_key: r.get("sort_key")?,
-            year: r.get("year")?,
-            parent_id: r.get("parent_id")?,
-            show_id: r.get("show_id")?,
-            season_num: r.get("season_num")?,
-            episode_num: r.get("episode_num")?,
-            tmdb_id: r.get("tmdb_id")?,
-            metadata: json_col(r, "metadata_json")?,
-            added_at: r.get("added_at")?,
-            updated_at: r.get("updated_at")?,
+            title: r.get(2)?,
+            sort_key: r.get(3)?,
+            year: r.get(4)?,
+            parent_id: r.get(5)?,
+            show_id: r.get(6)?,
+            season_num: r.get(7)?,
+            episode_num: r.get(8)?,
+            tmdb_id: r.get(9)?,
+            metadata: json_col(r, 10)?,
+            added_at: r.get(11)?,
+            updated_at: r.get(12)?,
         })
     }
 
@@ -176,7 +176,7 @@ pub struct Edition {
     pub created_at: i64,
 }
 
-fn span(r: &Row, a: &str, b: &str) -> rusqlite::Result<Option<(f64, f64)>> {
+fn span(r: &Row, a: usize, b: usize) -> rusqlite::Result<Option<(f64, f64)>> {
     let a: Option<f64> = r.get(a)?;
     let b: Option<f64> = r.get(b)?;
     Ok(a.zip(b))
@@ -190,20 +190,17 @@ fn span_json((start, end): (f64, f64)) -> Value {
 }
 
 impl Edition {
-    pub(crate) const COLS: &'static str = "id, title_id, label, duration_ms, chapters_json, \
-         intro_start_s, intro_end_s, credits_start_s, credits_end_s, is_default, created_at";
-
     pub(crate) fn from_row(r: &Row) -> rusqlite::Result<Edition> {
         Ok(Edition {
-            id: r.get("id")?,
-            title_id: r.get("title_id")?,
-            label: r.get("label")?,
-            duration_ms: r.get("duration_ms")?,
-            chapters: json_col(r, "chapters_json")?,
-            intro: span(r, "intro_start_s", "intro_end_s")?,
-            credits: span(r, "credits_start_s", "credits_end_s")?,
-            is_default: r.get("is_default")?,
-            created_at: r.get("created_at")?,
+            id: r.get(0)?,
+            title_id: r.get(1)?,
+            label: r.get(2)?,
+            duration_ms: r.get(3)?,
+            chapters: json_col(r, 4)?,
+            intro: span(r, 5, 6)?,
+            credits: span(r, 7, 8)?,
+            is_default: r.get(9)?,
+            created_at: r.get(10)?,
         })
     }
 
@@ -247,21 +244,18 @@ pub struct MediaFile {
 }
 
 impl MediaFile {
-    pub(crate) const COLS: &'static str = "id, edition_id, identity_key, filename, size_bytes, \
-         duration_ms, mediainfo_json, manifest_json, thumb_count, added_at";
-
     pub(crate) fn from_row(r: &Row) -> rusqlite::Result<MediaFile> {
         Ok(MediaFile {
-            id: r.get("id")?,
-            edition_id: r.get("edition_id")?,
-            identity_key: r.get("identity_key")?,
-            filename: r.get("filename")?,
-            size_bytes: r.get("size_bytes")?,
-            duration_ms: r.get("duration_ms")?,
-            mediainfo: json_col(r, "mediainfo_json")?,
-            manifest: json_col(r, "manifest_json")?,
-            thumb_count: r.get("thumb_count")?,
-            added_at: r.get("added_at")?,
+            id: r.get(0)?,
+            edition_id: r.get(1)?,
+            identity_key: r.get(2)?,
+            filename: r.get(3)?,
+            size_bytes: r.get(4)?,
+            duration_ms: r.get(5)?,
+            mediainfo: json_col(r, 6)?,
+            manifest: json_col(r, 7)?,
+            thumb_count: r.get(8)?,
+            added_at: r.get(9)?,
         })
     }
 
@@ -306,26 +300,22 @@ pub struct StorageLocation {
 }
 
 impl StorageLocation {
-    pub(crate) const COLS: &'static str = "id, file_id, kind, local_path, rel_path, infohash, \
-         torbox_torrent_id, torbox_file_id, cache_key, cached_bytes, device_id, available, \
-         updated_at";
-
     pub(crate) fn from_row(r: &Row) -> rusqlite::Result<StorageLocation> {
-        let kind: String = r.get("kind")?;
+        let kind: String = r.get(2)?;
         Ok(StorageLocation {
-            id: r.get("id")?,
-            file_id: r.get("file_id")?,
+            id: r.get(0)?,
+            file_id: r.get(1)?,
             kind: StorageKind::parse(&kind).ok_or_else(|| bad_text(2, "storage kind"))?,
-            local_path: r.get("local_path")?,
-            rel_path: r.get("rel_path")?,
-            infohash: r.get("infohash")?,
-            torbox_torrent_id: r.get("torbox_torrent_id")?,
-            torbox_file_id: r.get("torbox_file_id")?,
-            cache_key: r.get("cache_key")?,
-            cached_bytes: r.get("cached_bytes")?,
-            device_id: r.get("device_id")?,
-            available: r.get("available")?,
-            updated_at: r.get("updated_at")?,
+            local_path: r.get(3)?,
+            rel_path: r.get(4)?,
+            infohash: r.get(5)?,
+            torbox_torrent_id: r.get(6)?,
+            torbox_file_id: r.get(7)?,
+            cache_key: r.get(8)?,
+            cached_bytes: r.get(9)?,
+            device_id: r.get(10)?,
+            available: r.get(11)?,
+            updated_at: r.get(12)?,
         })
     }
 

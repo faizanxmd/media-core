@@ -13,7 +13,7 @@ use super::store::{
     best_file_of_edition, children_of, episodes_of_show, files_of, get_edition, get_file,
     get_title, locations_of, need_title, titles_of_kind,
 };
-use super::watch::{available_titles, display_edition, title_summary, Report, WatchState};
+use super::watch::{available_titles, display_edition, watched_titles, Report, WatchState};
 use super::{Error, Library, Result};
 use crate::json::Value;
 use rusqlite::{Connection, OptionalExtension};
@@ -43,11 +43,12 @@ pub struct V1Resolved {
 }
 
 fn get_alias(c: &Connection, v1_id: &str) -> Result<Option<V1Alias>> {
-    Ok(c.query_row(
-        "SELECT v1_id, kind, title_id, edition_id, file_id, rel_path FROM v1_aliases
+    let mut st = c.prepare_cached(
+        "SELECT v1_id, kind, title_id, edition_id, file_id, rel_path FROM v1_aliases \
          WHERE v1_id = ?1",
-        [v1_id],
-        |r| {
+    )?;
+    Ok(st
+        .query_row([v1_id], |r| {
             Ok(V1Alias {
                 v1_id: r.get(0)?,
                 kind: r.get(1)?,
@@ -56,9 +57,8 @@ fn get_alias(c: &Connection, v1_id: &str) -> Result<Option<V1Alias>> {
                 file_id: r.get(4)?,
                 rel_path: r.get(5)?,
             })
-        },
-    )
-    .optional()?)
+        })
+        .optional()?)
 }
 
 fn resolve(c: &Connection, v1_id: &str) -> Result<Option<V1Resolved>> {
@@ -95,25 +95,20 @@ fn resolve(c: &Connection, v1_id: &str) -> Result<Option<V1Resolved>> {
 /// The v1 id a file is shown under: the first one it was given (so it never changes under
 /// a phone's offline copy, even after the file is promoted into the library).
 fn file_v1_id(c: &Connection, file_id: &str) -> Result<Option<String>> {
-    Ok(c.query_row(
-        "SELECT v1_id FROM v1_aliases WHERE file_id = ?1 AND kind <> 'legacy'
+    let mut st = c.prepare_cached(
+        "SELECT v1_id FROM v1_aliases WHERE file_id = ?1 AND kind <> 'legacy' \
          ORDER BY rowid LIMIT 1",
-        [file_id],
-        |r| r.get(0),
-    )
-    .optional()?)
+    )?;
+    Ok(st.query_row([file_id], |r| r.get(0)).optional()?)
 }
 
 /// The v1 id a show or season is shown under: its library folder's when it has one.
 fn title_v1_id(c: &Connection, title_id: &str) -> Result<String> {
-    let id: Option<String> = c
-        .query_row(
-            "SELECT v1_id FROM v1_aliases WHERE title_id = ?1 AND file_id IS NULL
-             ORDER BY rel_path IS NULL, rowid LIMIT 1",
-            [title_id],
-            |r| r.get(0),
-        )
-        .optional()?;
+    let mut st = c.prepare_cached(
+        "SELECT v1_id FROM v1_aliases WHERE title_id = ?1 AND file_id IS NULL \
+         ORDER BY rel_path IS NULL, rowid LIMIT 1",
+    )?;
+    let id: Option<String> = st.query_row([title_id], |r| r.get(0)).optional()?;
     Ok(id.unwrap_or_else(|| title_id.to_string()))
 }
 
@@ -185,6 +180,7 @@ fn playable_json(
     t: &Title,
     p: &Pick,
     shape: Shape,
+    parent_show: Option<(&str, &Title)>,
 ) -> Result<Value> {
     let mut v = Value::obj();
     v.push("id", p.v1_id.as_str());
@@ -205,9 +201,18 @@ fn playable_json(
     if t.year != 0 {
         v.push("year", t.year);
     }
-    if let Some(show_id) = &t.show_id {
-        v.push("show_id", title_v1_id(c, show_id)?);
-        if let Some(show) = get_title(c, show_id)? {
+    let loaded_show = match (&t.show_id, parent_show) {
+        (Some(_), Some(_)) | (None, _) => None,
+        (Some(show_id), None) => Some((title_v1_id(c, show_id)?, get_title(c, show_id)?)),
+    };
+    let show_ref: Option<(&str, Option<&Title>)> = match (&t.show_id, parent_show, &loaded_show) {
+        (Some(_), Some((vid, s)), _) => Some((vid, Some(s))),
+        (Some(_), None, Some((vid, s))) => Some((vid.as_str(), s.as_ref())),
+        _ => None,
+    };
+    if let Some((show_vid, show)) = show_ref {
+        v.push("show_id", show_vid);
+        if let Some(show) = show {
             v.push("show", show.title.as_str());
         }
     }
@@ -257,16 +262,16 @@ fn playable_json(
         v.push("thumbs", n);
     }
     let mut meta = t.metadata.clone();
-    if let Some(show_id) = &t.show_id {
-        if let Some(show) = get_title(c, show_id)?.and_then(|s| s.metadata) {
+    if let Some((_, Some(show))) = show_ref {
+        if let Some(show_meta) = &show.metadata {
             let m = meta.get_or_insert_with(Value::obj);
             for key in ["poster", "backdrop", "cert", "logo"] {
-                if m.s(key).is_empty() && !show.s(key).is_empty() {
-                    m.set(key, show.s(key));
+                if m.s(key).is_empty() && !show_meta.s(key).is_empty() {
+                    m.set(key, show_meta.s(key));
                 }
             }
-            if !show.s("title").is_empty() {
-                v.set("show", show.s("title"));
+            if !show_meta.s("title").is_empty() {
+                v.set("show", show_meta.s("title"));
             }
         }
     }
@@ -302,7 +307,9 @@ fn group_json(
     profile: Option<&str>,
     t: &Title,
     avail: &HashSet<String>,
+    watched: Option<&HashSet<String>>,
     shape: Shape,
+    parent_show: Option<(&str, &Title)>,
 ) -> Result<Value> {
     let eps: Vec<Title> = match t.kind {
         TitleKind::Show => episodes_of_show(c, &t.id)?,
@@ -311,12 +318,19 @@ fn group_json(
     .into_iter()
     .filter(|e| avail.contains(&e.id))
     .collect();
+    let keep_picks = shape.deep && t.kind == TitleKind::Season;
+    let mut picks: Vec<Option<Pick>> = if keep_picks {
+        Vec::with_capacity(eps.len())
+    } else {
+        Vec::new()
+    };
     let mut added = 0i64;
     let mut size = 0i64;
     let mut unseen = 0usize;
     let mut local = false;
     for ep in &eps {
-        if let Some(p) = pick(c, profile, ep)? {
+        let picked = pick(c, profile, ep)?;
+        if let Some(p) = &picked {
             if let Some(f) = &p.file {
                 local |= p
                     .storage
@@ -326,27 +340,43 @@ fn group_json(
                 size += f.size_bytes;
             }
         }
-        if let Some(profile) = profile {
-            if !title_summary(c, profile, ep)?.watched {
-                unseen += 1;
-            }
-        } else {
+        if keep_picks {
+            picks.push(picked);
+        }
+        if watched.is_none_or(|w| !w.contains(&ep.id)) {
             unseen += 1;
         }
     }
+    let my_v1_id = title_v1_id(c, &t.id)?;
     let mut v = Value::obj();
-    v.push("id", title_v1_id(c, &t.id)?);
+    v.push("id", my_v1_id.as_str());
     v.push("type", t.kind.as_str());
     v.push("source", if local { "local" } else { "torbox" });
     v.push("title", t.title.as_str());
     if t.year != 0 {
         v.push("year", t.year);
     }
-    if let Some(show_id) = t.show_id.as_ref().filter(|_| t.kind == TitleKind::Season) {
-        v.push("show_id", title_v1_id(c, show_id)?);
-        if let Some(show) = get_title(c, show_id)? {
-            v.push("show", show.title.as_str());
-        }
+    let loaded_show = match (
+        t.show_id.as_ref().filter(|_| t.kind == TitleKind::Season),
+        parent_show,
+    ) {
+        (Some(_), Some(_)) | (None, _) => None,
+        (Some(show_id), None) => Some((title_v1_id(c, show_id)?, get_title(c, show_id)?)),
+    };
+    let season_show: Option<(&str, &Title)> = match (
+        t.show_id.as_ref().filter(|_| t.kind == TitleKind::Season),
+        parent_show,
+        &loaded_show,
+    ) {
+        (Some(_), Some(ps), _) => Some(ps),
+        (Some(_), None, Some((vid, Some(s)))) => Some((vid.as_str(), s)),
+        _ => None,
+    };
+    if let Some((show_vid, show)) = season_show {
+        v.push("show_id", show_vid);
+        v.push("show", show.title.as_str());
+    } else if let Some((show_vid, None)) = &loaded_show {
+        v.push("show_id", show_vid.as_str());
     }
     if let Some(s) = t.season_num.filter(|&s| s != 0) {
         v.push("season", s);
@@ -369,18 +399,33 @@ fn group_json(
     if shape.deep && t.kind == TitleKind::Show {
         let mut seasons = Vec::new();
         for s in children_of(c, &t.id)? {
-            let has = children_of(c, &s.id)?.iter().any(|e| avail.contains(&e.id));
+            let has = eps.iter().any(|e| e.parent_id.as_deref() == Some(&s.id));
             if has {
-                seasons.push(group_json(c, profile, &s, avail, shape)?);
+                seasons.push(group_json(
+                    c,
+                    profile,
+                    &s,
+                    avail,
+                    watched,
+                    shape,
+                    Some((my_v1_id.as_str(), t)),
+                )?);
             }
         }
         v.push("seasons", seasons);
     }
     if shape.deep && t.kind == TitleKind::Season {
-        let mut out = Vec::new();
-        for ep in &eps {
-            if let Some(p) = pick(c, profile, ep)? {
-                out.push(playable_json(c, profile, ep, &p, Shape::default())?);
+        let mut out = Vec::with_capacity(eps.len());
+        for (ep, picked) in eps.iter().zip(picks) {
+            if let Some(p) = picked {
+                out.push(playable_json(
+                    c,
+                    profile,
+                    ep,
+                    &p,
+                    Shape::default(),
+                    season_show,
+                )?);
             }
         }
         v.push("episodes", out);
@@ -393,15 +438,18 @@ fn title_json(
     profile: Option<&str>,
     t: &Title,
     avail: &HashSet<String>,
+    watched: Option<&HashSet<String>>,
     shape: Shape,
 ) -> Result<Option<Value>> {
     if t.kind.playable() {
         match pick(c, profile, t)? {
-            Some(p) => Ok(Some(playable_json(c, profile, t, &p, shape)?)),
+            Some(p) => Ok(Some(playable_json(c, profile, t, &p, shape, None)?)),
             None => Ok(None),
         }
     } else {
-        Ok(Some(group_json(c, profile, t, avail, shape)?))
+        Ok(Some(group_json(
+            c, profile, t, avail, watched, shape, None,
+        )?))
     }
 }
 
@@ -415,19 +463,21 @@ impl Library {
     /// Every v1 id given to a title or its files.
     pub fn v1_aliases_of(&self, title_id: &str) -> Result<Vec<V1Alias>> {
         let c = self.lock();
-        let ids: Vec<String> = {
-            let mut st =
-                c.prepare("SELECT v1_id FROM v1_aliases WHERE title_id = ?1 ORDER BY rowid")?;
-            let rows = st.query_map([title_id], |r| r.get(0))?;
-            rows.collect::<rusqlite::Result<_>>()?
-        };
-        let mut out = Vec::with_capacity(ids.len());
-        for id in ids {
-            if let Some(a) = get_alias(&c, &id)? {
-                out.push(a);
-            }
-        }
-        Ok(out)
+        let mut st = c.prepare_cached(
+            "SELECT v1_id, kind, title_id, edition_id, file_id, rel_path FROM v1_aliases \
+             WHERE title_id = ?1 ORDER BY rowid",
+        )?;
+        let rows = st.query_map([title_id], |r| {
+            Ok(V1Alias {
+                v1_id: r.get(0)?,
+                kind: r.get(1)?,
+                title_id: r.get(2)?,
+                edition_id: r.get(3)?,
+                file_id: r.get(4)?,
+                rel_path: r.get(5)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// The v1 id a title is shown under.
@@ -460,6 +510,10 @@ impl Library {
     ) -> Result<Vec<Value>> {
         let c = self.lock();
         let avail = available_titles(&c)?;
+        let watched = match (kind.playable(), profile) {
+            (false, Some(p)) => Some(watched_titles(&c, p)?),
+            _ => None,
+        };
         let shape = Shape {
             deep: false,
             slim: true,
@@ -485,7 +539,7 @@ impl Library {
                 _ => super::store::title_available(&c, &t.id)?,
             };
             if has {
-                if let Some(v) = title_json(&c, profile, &t, &avail, shape)? {
+                if let Some(v) = title_json(&c, profile, &t, &avail, watched.as_ref(), shape)? {
                     out.push(v);
                 }
             }
@@ -513,11 +567,17 @@ impl Library {
                 v1_id.to_string()
             };
             return match pick_file(&c, &shown, f)? {
-                Some(p) => Ok(Some(playable_json(&c, profile_id, &r.title, &p, deep)?)),
+                Some(p) => Ok(Some(playable_json(
+                    &c, profile_id, &r.title, &p, deep, None,
+                )?)),
                 None => Ok(None),
             };
         }
-        title_json(&c, profile_id, &r.title, &avail, deep)
+        let watched = match (!r.title.kind.playable(), profile_id) {
+            (true, Some(p)) => Some(watched_titles(&c, p)?),
+            _ => None,
+        };
+        title_json(&c, profile_id, &r.title, &avail, watched.as_ref(), deep)
     }
 
     /// Continue Watching as v1 items, newest first.
@@ -562,7 +622,10 @@ impl Library {
                 storage,
                 v1_id,
             };
-            out.push((e.at, playable_json(&c, Some(profile_id), &t, &p, shape)?));
+            out.push((
+                e.at,
+                playable_json(&c, Some(profile_id), &t, &p, shape, None)?,
+            ));
         }
         Ok(out)
     }

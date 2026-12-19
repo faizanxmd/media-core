@@ -123,8 +123,11 @@ pub fn edition_label(name: &str) -> String {
 // Reads.
 
 pub(super) fn get_title(c: &Connection, id: &str) -> Result<Option<Title>> {
-    let sql = format!("SELECT {} FROM titles WHERE id = ?1", Title::COLS);
-    Ok(c.query_row(&sql, [id], Title::from_row).optional()?)
+    let mut st = c.prepare_cached(
+        "SELECT id, kind, title, sort_key, year, parent_id, show_id, season_num, episode_num, \
+         tmdb_id, metadata_json, added_at, updated_at FROM titles WHERE id = ?1",
+    )?;
+    Ok(st.query_row([id], Title::from_row).optional()?)
 }
 
 pub(super) fn need_title(c: &Connection, id: &str) -> Result<Title> {
@@ -132,8 +135,11 @@ pub(super) fn need_title(c: &Connection, id: &str) -> Result<Title> {
 }
 
 pub(super) fn get_edition(c: &Connection, id: &str) -> Result<Option<Edition>> {
-    let sql = format!("SELECT {} FROM editions WHERE id = ?1", Edition::COLS);
-    Ok(c.query_row(&sql, [id], Edition::from_row).optional()?)
+    let mut st = c.prepare_cached(
+        "SELECT id, title_id, label, duration_ms, chapters_json, intro_start_s, intro_end_s, \
+         credits_start_s, credits_end_s, is_default, created_at FROM editions WHERE id = ?1",
+    )?;
+    Ok(st.query_row([id], Edition::from_row).optional()?)
 }
 
 pub(super) fn need_edition(c: &Connection, id: &str) -> Result<Edition> {
@@ -141,8 +147,11 @@ pub(super) fn need_edition(c: &Connection, id: &str) -> Result<Edition> {
 }
 
 pub(super) fn get_file(c: &Connection, id: &str) -> Result<Option<MediaFile>> {
-    let sql = format!("SELECT {} FROM files WHERE id = ?1", MediaFile::COLS);
-    Ok(c.query_row(&sql, [id], MediaFile::from_row).optional()?)
+    let mut st = c.prepare_cached(
+        "SELECT id, edition_id, identity_key, filename, size_bytes, duration_ms, mediainfo_json, \
+         manifest_json, thumb_count, added_at FROM files WHERE id = ?1",
+    )?;
+    Ok(st.query_row([id], MediaFile::from_row).optional()?)
 }
 
 pub(super) fn need_file(c: &Connection, id: &str) -> Result<MediaFile> {
@@ -150,110 +159,105 @@ pub(super) fn need_file(c: &Connection, id: &str) -> Result<MediaFile> {
 }
 
 pub(super) fn file_by_identity(c: &Connection, key: &str) -> Result<Option<MediaFile>> {
-    let sql = format!(
-        "SELECT {} FROM files WHERE identity_key = ?1",
-        MediaFile::COLS
-    );
-    Ok(c.query_row(&sql, [key], MediaFile::from_row).optional()?)
+    let mut st = c.prepare_cached(
+        "SELECT id, edition_id, identity_key, filename, size_bytes, duration_ms, mediainfo_json, \
+         manifest_json, thumb_count, added_at FROM files WHERE identity_key = ?1",
+    )?;
+    Ok(st.query_row([key], MediaFile::from_row).optional()?)
 }
 
 /// The file whose library copy is at `rel`.
 pub(super) fn file_at_local_rel(c: &Connection, rel: &str) -> Result<Option<String>> {
-    Ok(c.query_row(
+    let mut st = c.prepare_cached(
         "SELECT file_id FROM storage_locations WHERE kind = 'local_permanent' AND rel_path = ?1",
-        [rel],
-        |r| r.get(0),
-    )
-    .optional()?)
+    )?;
+    Ok(st.query_row([rel], |r| r.get(0)).optional()?)
 }
 
 pub(super) fn editions_of(c: &Connection, title_id: &str) -> Result<Vec<Edition>> {
-    let sql = format!(
-        "SELECT {} FROM editions WHERE title_id = ?1 ORDER BY is_default DESC, created_at, rowid",
-        Edition::COLS
-    );
-    let mut st = c.prepare_cached(&sql)?;
+    let mut st = c.prepare_cached(
+        "SELECT id, title_id, label, duration_ms, chapters_json, intro_start_s, intro_end_s, \
+         credits_start_s, credits_end_s, is_default, created_at FROM editions \
+         WHERE title_id = ?1 ORDER BY is_default DESC, created_at, rowid",
+    )?;
     let rows = st.query_map([title_id], Edition::from_row)?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 pub(super) fn files_of(c: &Connection, edition_id: &str) -> Result<Vec<MediaFile>> {
-    let sql = format!(
-        "SELECT {} FROM files WHERE edition_id = ?1 ORDER BY added_at, rowid",
-        MediaFile::COLS
-    );
-    let mut st = c.prepare_cached(&sql)?;
+    let mut st = c.prepare_cached(
+        "SELECT id, edition_id, identity_key, filename, size_bytes, duration_ms, mediainfo_json, \
+         manifest_json, thumb_count, added_at FROM files WHERE edition_id = ?1 \
+         ORDER BY added_at, rowid",
+    )?;
     let rows = st.query_map([edition_id], MediaFile::from_row)?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 pub(super) fn locations_of(c: &Connection, file_id: &str) -> Result<Vec<StorageLocation>> {
-    let sql = format!(
-        "SELECT {} FROM storage_locations WHERE file_id = ?1 ORDER BY id",
-        StorageLocation::COLS
-    );
-    let mut st = c.prepare_cached(&sql)?;
+    let mut st = c.prepare_cached(
+        "SELECT id, file_id, kind, local_path, rel_path, infohash, torbox_torrent_id, \
+         torbox_file_id, cache_key, cached_bytes, device_id, available, updated_at \
+         FROM storage_locations WHERE file_id = ?1 ORDER BY id",
+    )?;
     let rows = st.query_map([file_id], StorageLocation::from_row)?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 /// Seasons of a show (specials last) or episodes of a season, in order.
 pub(super) fn children_of(c: &Connection, parent_id: &str) -> Result<Vec<Title>> {
-    let sql = format!(
-        "SELECT {} FROM titles WHERE parent_id = ?1
+    let mut st = c.prepare_cached(
+        "SELECT id, kind, title, sort_key, year, parent_id, show_id, season_num, episode_num, \
+         tmdb_id, metadata_json, added_at, updated_at FROM titles WHERE parent_id = ?1 \
          ORDER BY season_num = 0, season_num, episode_num, sort_key, rowid",
-        Title::COLS
-    );
-    let mut st = c.prepare_cached(&sql)?;
+    )?;
     let rows = st.query_map([parent_id], Title::from_row)?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 /// A show's episodes in viewing order: the main run, then specials.
 pub(super) fn episodes_of_show(c: &Connection, show_id: &str) -> Result<Vec<Title>> {
-    let sql = format!(
-        "SELECT {} FROM titles WHERE show_id = ?1 AND kind = 'episode'
+    let mut st = c.prepare_cached(
+        "SELECT id, kind, title, sort_key, year, parent_id, show_id, season_num, episode_num, \
+         tmdb_id, metadata_json, added_at, updated_at FROM titles \
+         WHERE show_id = ?1 AND kind = 'episode' \
          ORDER BY season_num = 0, season_num, episode_num, sort_key, rowid",
-        Title::COLS
-    );
-    let mut st = c.prepare_cached(&sql)?;
+    )?;
     let rows = st.query_map([show_id], Title::from_row)?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 pub(super) fn titles_of_kind(c: &Connection, kind: TitleKind) -> Result<Vec<Title>> {
-    let sql = format!(
-        "SELECT {} FROM titles WHERE kind = ?1 ORDER BY sort_key, year, rowid",
-        Title::COLS
-    );
-    let mut st = c.prepare_cached(&sql)?;
+    let mut st = c.prepare_cached(
+        "SELECT id, kind, title, sort_key, year, parent_id, show_id, season_num, episode_num, \
+         tmdb_id, metadata_json, added_at, updated_at FROM titles WHERE kind = ?1 \
+         ORDER BY sort_key, year, rowid",
+    )?;
     let rows = st.query_map([kind.as_str()], Title::from_row)?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-/// Kinds of location the server can play a whole file from.
-const STREAMABLE: &str = "('local_permanent', 'torbox_remote')";
-
 /// The server can play some file of this edition now.
 pub(super) fn edition_available(c: &Connection, edition_id: &str) -> Result<bool> {
-    let sql = format!(
-        "SELECT EXISTS (SELECT 1 FROM storage_locations l JOIN files f ON f.id = l.file_id
-         WHERE f.edition_id = ?1 AND l.available = 1 AND l.kind IN {STREAMABLE})"
-    );
-    Ok(c.query_row(&sql, [edition_id], |r| r.get(0))?)
+    let mut st = c.prepare_cached(
+        "SELECT EXISTS (SELECT 1 FROM storage_locations l JOIN files f ON f.id = l.file_id \
+         WHERE f.edition_id = ?1 AND l.available = 1 \
+           AND l.kind IN ('local_permanent', 'torbox_remote'))",
+    )?;
+    Ok(st.query_row([edition_id], |r| r.get(0))?)
 }
 
 /// The server can play this film or episode, or some episode of this show or season, now.
 pub(super) fn title_available(c: &Connection, title_id: &str) -> Result<bool> {
-    let sql = format!(
-        "SELECT EXISTS (SELECT 1 FROM storage_locations l
-           JOIN files f ON f.id = l.file_id
-           JOIN editions e ON e.id = f.edition_id
-           JOIN titles t ON t.id = e.title_id
-         WHERE (t.id = ?1 OR t.parent_id = ?1 OR t.show_id = ?1)
-           AND l.available = 1 AND l.kind IN {STREAMABLE})"
-    );
-    Ok(c.query_row(&sql, [title_id], |r| r.get(0))?)
+    let mut st = c.prepare_cached(
+        "SELECT EXISTS (SELECT 1 FROM storage_locations l \
+           JOIN files f ON f.id = l.file_id \
+           JOIN editions e ON e.id = f.edition_id \
+           JOIN titles t ON t.id = e.title_id \
+         WHERE (t.id = ?1 OR t.parent_id = ?1 OR t.show_id = ?1) \
+           AND l.available = 1 AND l.kind IN ('local_permanent', 'torbox_remote'))",
+    )?;
+    Ok(st.query_row([title_id], |r| r.get(0))?)
 }
 
 /// The best place to play a file from: the library folder, else TorBox (with the sparse

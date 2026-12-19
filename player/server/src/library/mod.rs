@@ -113,6 +113,8 @@ impl Library {
         let _mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.pragma_update(None, "temp_store", "MEMORY")?;
+        conn.pragma_update(None, "cache_size", -8000)?;
         conn.busy_timeout(Duration::from_millis(5000))?;
         schema::migrate(&mut conn)?;
         Ok(Library {

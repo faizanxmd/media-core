@@ -51,17 +51,17 @@ impl WatchState {
 
     fn from_row(r: &Row) -> rusqlite::Result<WatchState> {
         Ok(WatchState {
-            profile_id: r.get("profile_id")?,
-            edition_id: r.get("edition_id")?,
-            title_id: r.get("title_id")?,
-            pos_ms: r.get("pos_ms")?,
-            dur_ms: r.get("dur_ms")?,
-            watched: r.get("watched")?,
-            plays: r.get("plays")?,
-            audio_pref: r.get("audio_pref")?,
-            sub_pref: r.get("sub_pref")?,
-            last_file_id: r.get("last_file_id")?,
-            updated_at: r.get("updated_at")?,
+            profile_id: r.get(0)?,
+            edition_id: r.get(1)?,
+            title_id: r.get(2)?,
+            pos_ms: r.get(3)?,
+            dur_ms: r.get(4)?,
+            watched: r.get(5)?,
+            plays: r.get(6)?,
+            audio_pref: r.get(7)?,
+            sub_pref: r.get(8)?,
+            last_file_id: r.get(9)?,
+            updated_at: r.get(10)?,
         })
     }
 
@@ -201,38 +201,48 @@ pub(super) fn get_state(
     profile: &str,
     edition: &str,
 ) -> Result<Option<WatchState>> {
-    let sql = format!(
-        "SELECT {} FROM watch_state WHERE profile_id = ?1 AND edition_id = ?2",
-        WatchState::COLS
-    );
-    Ok(c.query_row(&sql, [profile, edition], WatchState::from_row)
+    let mut st = c.prepare_cached(
+        "SELECT profile_id, edition_id, title_id, pos_ms, dur_ms, watched, plays, \
+         audio_pref, sub_pref, last_file_id, updated_at FROM watch_state \
+         WHERE profile_id = ?1 AND edition_id = ?2",
+    )?;
+    Ok(st
+        .query_row([profile, edition], WatchState::from_row)
         .optional()?)
 }
 
 fn states_of_title(c: &Connection, profile: &str, title_id: &str) -> Result<Vec<WatchState>> {
-    let sql = format!(
-        "SELECT {} FROM watch_state WHERE profile_id = ?1 AND title_id = ?2
-         ORDER BY updated_at DESC",
-        WatchState::COLS
-    );
-    let mut st = c.prepare_cached(&sql)?;
+    let mut st = c.prepare_cached(
+        "SELECT profile_id, edition_id, title_id, pos_ms, dur_ms, watched, plays, \
+         audio_pref, sub_pref, last_file_id, updated_at FROM watch_state \
+         WHERE profile_id = ?1 AND title_id = ?2 ORDER BY updated_at DESC",
+    )?;
     let rows = st.query_map([profile, title_id], WatchState::from_row)?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 /// Every state of a profile, by title, most recent first.
 fn states_by_title(c: &Connection, profile: &str) -> Result<HashMap<String, Vec<WatchState>>> {
-    let sql = format!(
-        "SELECT {} FROM watch_state WHERE profile_id = ?1 ORDER BY updated_at DESC",
-        WatchState::COLS
-    );
-    let mut st = c.prepare_cached(&sql)?;
+    let mut st = c.prepare_cached(
+        "SELECT profile_id, edition_id, title_id, pos_ms, dur_ms, watched, plays, \
+         audio_pref, sub_pref, last_file_id, updated_at FROM watch_state \
+         WHERE profile_id = ?1 ORDER BY updated_at DESC",
+    )?;
     let mut out: HashMap<String, Vec<WatchState>> = HashMap::new();
     for s in st.query_map([profile], WatchState::from_row)? {
         let s = s?;
         out.entry(s.title_id.clone()).or_default().push(s);
     }
     Ok(out)
+}
+
+/// Films and episodes this profile has finished (in any edition).
+pub(super) fn watched_titles(c: &Connection, profile: &str) -> Result<HashSet<String>> {
+    let mut st = c.prepare_cached(
+        "SELECT DISTINCT title_id FROM watch_state WHERE profile_id = ?1 AND watched = 1",
+    )?;
+    let rows = st.query_map([profile], |r| r.get::<_, String>(0))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 /// Films and episodes the server can play now.
@@ -372,6 +382,9 @@ pub(super) fn display_edition(
     let eds = editions_of(c, title_id)?;
     if eds.is_empty() {
         return Ok(None);
+    }
+    if eds.len() == 1 {
+        return Ok(eds.into_iter().next());
     }
     let mut avail = Vec::with_capacity(eds.len());
     for e in &eds {
