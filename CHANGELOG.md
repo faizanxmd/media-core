@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- Engine diagnostics: each engine connection now belongs to at most one playback attempt (a retry no longer claims its predecessor's connections), and connections from players without a device id that could belong to several attempts are marked ambiguous instead of guessed.
 - Core Player: an adaptive read-ahead rule runs in shadow mode only; each attempt records what it would have chosen, and playback health tables that against real stalls. Playback is unchanged.
 - Web manager: playback health warns when a fifth or more of the last two days' plays on one platform failed to start (10 plays or more), when a new version looks worse, or when telemetry rows were dropped.
 - `core-engine diag --scenario <attempt>` turns a reported playback attempt into a replay script; files dropped in `player/core/tests/data/scenarios` are replayed by the player's tests on the test clip.

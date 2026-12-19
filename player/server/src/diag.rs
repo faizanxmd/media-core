@@ -25,6 +25,9 @@ const MAX_REPORT_EVENTS: usize = 200;
 const LIVE_FOR: Duration = Duration::from_secs(45);
 /// How far before an attempt's start its connections may have opened (a prewarm).
 const MATCH_SLACK: Duration = Duration::from_secs(150);
+/// A connection may open a little after an attempt's latest report (a reconnect between
+/// reports is caught by the next one; a finished attempt's window closes here).
+const REPORT_GRACE: Duration = Duration::from_secs(5);
 
 /// How a connection began on the engine.
 #[derive(Clone, Debug, Default)]
@@ -295,10 +298,10 @@ impl Diag {
     pub fn to_json(&self) -> Value {
         let g = self.lock();
         let now = Instant::now();
-        let mut claimed = vec![false; g.engine.len()];
+        let owner = assign(&g);
         let mut live = Vec::new();
         let mut recent = Vec::new();
-        for a in g.attempts.iter().rev() {
+        for (ai, a) in g.attempts.iter().enumerate().rev() {
             let mut o = Value::obj();
             o.push("attempt", a.id.as_str());
             if let Some(d) = &a.device {
@@ -313,8 +316,7 @@ impl Diag {
             o.push("client", a.report.clone());
             let mut engine = Vec::new();
             for (i, e) in g.engine.iter().enumerate() {
-                if matches(a, e) {
-                    claimed[i] = true;
+                if owner[i] == Owner::Attempt(ai) {
                     engine.push(engine_json(e, now));
                 }
             }
@@ -332,8 +334,14 @@ impl Diag {
             .iter()
             .enumerate()
             .rev()
-            .filter(|(i, _)| !claimed[*i])
-            .map(|(_, e)| engine_json(e, now))
+            .filter(|(i, _)| !matches!(owner[*i], Owner::Attempt(_)))
+            .map(|(i, e)| {
+                let mut o = engine_json(e, now);
+                if owner[i] == Owner::Ambiguous {
+                    o.push("ambiguous", true);
+                }
+                o
+            })
             .collect();
         let mut v = Value::obj();
         v.push("live", live);
@@ -492,9 +500,52 @@ pub fn fetch_local(addr: &str, token: Option<&str>) -> Result<Value, String> {
     crate::json::parse(body.trim()).map_err(|e| e.to_string())
 }
 
-fn matches(a: &Attempt, e: &EngineRec) -> bool {
-    let near = e.opened + MATCH_SLACK >= a.began && e.opened <= a.heard;
+/// Who an engine record belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Owner {
+    None,
+    Attempt(usize),
+    /// Several attempts could own it and nothing tells them apart: left unmatched.
+    Ambiguous,
+}
+
+/// Whether `e` could belong to `a`: the same device and path, opened from a little before
+/// the attempt began (a prewarm) to just after its latest report.
+fn could_own(a: &Attempt, e: &EngineRec) -> bool {
+    let near = e.opened + MATCH_SLACK >= a.began && e.opened <= a.heard + REPORT_GRACE;
     !a.path.is_empty() && e.path == a.path && e.device == a.device && near
+}
+
+/// Gives each engine record to at most one attempt. Of the candidates, the one that began
+/// most recently before the connection opened owns it (a retry owns its own connections,
+/// not its predecessor's); a connection opened before every candidate began (a prewarm)
+/// goes to the earliest. Without a device id (the token, this computer) players can't be
+/// told apart, so a record with more than one candidate is left ambiguous rather than
+/// guessed.
+fn assign(g: &Inner) -> Vec<Owner> {
+    g.engine
+        .iter()
+        .map(|e| {
+            let cands: Vec<(usize, &Attempt)> = g
+                .attempts
+                .iter()
+                .enumerate()
+                .filter(|(_, a)| could_own(a, e))
+                .collect();
+            match cands.len() {
+                0 => return Owner::None,
+                1 => return Owner::Attempt(cands[0].0),
+                _ if e.device.is_none() => return Owner::Ambiguous,
+                _ => {}
+            }
+            let before = cands
+                .iter()
+                .filter(|(_, a)| a.began <= e.opened)
+                .max_by_key(|(_, a)| a.began);
+            let pick = before.or_else(|| cands.iter().min_by_key(|(_, a)| a.began));
+            pick.map_or(Owner::None, |(i, _)| Owner::Attempt(*i))
+        })
+        .collect()
 }
 
 /// The health row for attempt `i` if it has just finished: no title, path or device.
@@ -504,7 +555,14 @@ fn finished(g: &mut Inner, i: usize) -> Option<crate::telemetry::AttemptRow> {
     if a.recorded || matches!(outcome, "" | "starting" | "playing") {
         return None;
     }
-    let engine = g.engine.iter().rev().find(|e| matches(a, e));
+    let owner = assign(g);
+    let engine = g
+        .engine
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(ei, _)| owner[*ei] == Owner::Attempt(i))
+        .map(|(_, e)| e);
     let started = engine.and_then(|e| e.start.as_ref());
     let source = match engine {
         Some(_) => started.map_or("not_started", |s| s.kind),
@@ -727,6 +785,81 @@ mod tests {
              # 0 phase opening\n1200 seek 600000\n1300 skip -10000\n# 1500 stall \n1600 pause\n"
         );
         assert!(scenario(&d.to_json(), "nope").is_none());
+    }
+
+    /// Sets when engine record `conn` opened and when attempt `id` began, `secs` ago.
+    fn at(d: &Diag, conn: Option<(u64, u64)>, attempt: Option<(&str, u64)>) {
+        let now = Instant::now();
+        let mut g = d.lock();
+        if let Some((c, secs)) = conn {
+            let e = g.engine.iter_mut().find(|e| e.conn == c).unwrap();
+            e.opened = now - Duration::from_secs(secs);
+        }
+        if let Some((id, secs)) = attempt {
+            let a = g.attempts.iter_mut().find(|a| a.id == id).unwrap();
+            a.began = now - Duration::from_secs(secs);
+        }
+    }
+
+    fn owners(d: &Diag) -> Vec<(String, Vec<i64>)> {
+        let v = d.to_json();
+        ["live", "recent"]
+            .iter()
+            .flat_map(|k| v.get(k).unwrap().arr().to_vec())
+            .map(|a| {
+                let mut c: Vec<i64> = a
+                    .get("engine")
+                    .unwrap()
+                    .arr()
+                    .iter()
+                    .map(|e| e.n("conn") as i64)
+                    .collect();
+                c.sort();
+                (a.s("attempt").to_string(), c)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_retry_owns_its_own_connections_and_a_prewarm_goes_to_the_first() {
+        let d = Diag::default();
+        let tv = Some("tv".to_string());
+        for c in [1, 2, 3] {
+            d.engine_open(c, tv.clone(), "film");
+        }
+        d.report(tv.clone(), &body("attempt-first-1", "film", "failed_start"))
+            .unwrap();
+        d.report(tv.clone(), &body("attempt-retry-2", "film", "playing"))
+            .unwrap();
+        // conn 1: a prewarm 100 s ago; conn 2: the first attempt's, 60 s ago; conn 3: the retry's.
+        at(&d, Some((1, 100)), Some(("attempt-first-1", 60)));
+        at(&d, Some((2, 59)), Some(("attempt-retry-2", 20)));
+        at(&d, Some((3, 19)), None);
+        let o = owners(&d);
+        assert!(o.contains(&("attempt-retry-2".into(), vec![3])), "{o:?}");
+        assert!(o.contains(&("attempt-first-1".into(), vec![1, 2])), "{o:?}");
+    }
+
+    #[test]
+    fn players_without_a_device_are_not_guessed_between() {
+        let d = Diag::default();
+        d.engine_open(1, None, "film");
+        d.report(None, &body("local-player-a", "film", "playing"))
+            .unwrap();
+        d.report(None, &body("local-player-b", "film", "playing"))
+            .unwrap();
+        let v = d.to_json();
+        assert!(owners(&d).iter().all(|(_, c)| c.is_empty()));
+        let lone = &v.get("engine_only").unwrap().arr()[0];
+        assert_eq!(lone.get("ambiguous").unwrap().bool(), Some(true));
+        // A connection opened after a finished attempt's last report isn't its.
+        let d = Diag::default();
+        d.report(None, &body("local-player-c", "film", "closed"))
+            .unwrap();
+        d.engine_open(2, None, "film");
+        at(&d, Some((2, 0)), Some(("local-player-c", 120)));
+        d.lock().attempts[0].heard = Instant::now() - Duration::from_secs(60);
+        assert!(owners(&d)[0].1.is_empty());
     }
 
     #[test]
