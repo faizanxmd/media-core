@@ -202,11 +202,14 @@ pub(super) fn run(core: Arc<Core>, setup: VideoSetup, aspect: f32, _hw: HwToken)
                     kind: Kind::Video,
                     gen: lane.gen,
                 }),
-                Err(error) => lane.core.send(Msg::LaneError {
-                    kind: Kind::Video,
-                    gen: lane.gen,
-                    error,
-                }),
+                Err(error) => {
+                    lane.core.diag.fault("video_decoder");
+                    lane.core.send(Msg::LaneError {
+                        kind: Kind::Video,
+                        gen: lane.gen,
+                        error,
+                    })
+                }
             }
             // Wait for control to seek (new generation) before trying again.
             let g = lane.gen;

@@ -116,6 +116,27 @@ pub fn cause(kind: &str) -> &'static str {
     }
 }
 
+/// Which part of the device failed, for a `platform` error: what the failing lane said
+/// (`Log::fault`), else what the message names, else just `device`.
+pub fn device_cause(hint: Option<&'static str>, message: &str) -> &'static str {
+    if let Some(h) = hint {
+        return h;
+    }
+    let m = message.to_ascii_lowercase();
+    if m.contains("video decoder")
+        || m.contains("producing pictures")
+        || m.contains("making pictures")
+    {
+        "video_decoder"
+    } else if m.contains("audio decoder") || m.contains("sound decoder") {
+        "audio_decoder"
+    } else if m.contains("audio output") || m.contains("audiotrack") {
+        "audio_output"
+    } else {
+        "device"
+    }
+}
+
 #[derive(Default)]
 struct State {
     events: VecDeque<Entry>,
@@ -132,7 +153,10 @@ struct State {
     stall_ms: u64,
     seeks: u32,
     errors: u32,
-    last_error: Option<(&'static str, String)>,
+    /// The last error's kind, text and cause.
+    last_error: Option<(&'static str, String, &'static str)>,
+    /// The part of the device the next `platform` error comes from (`Log::fault`).
+    fault: Option<&'static str>,
     network_trouble: u32,
     closed: bool,
 }
@@ -257,7 +281,11 @@ impl Log {
             Event::Error { kind, message } => {
                 st.errors += 1;
                 let msg = redact(message);
-                st.last_error = Some((kind, msg.clone()));
+                let c = match *kind {
+                    "platform" => device_cause(st.fault.take(), message),
+                    k => cause(k),
+                };
+                st.last_error = Some((kind, msg.clone(), c));
                 Self::push(&mut st, ms, "error", format!("{kind}: {msg}"));
             }
             Event::TracksChanged { audio, subtitle } => {
@@ -302,6 +330,17 @@ impl Log {
             Phase::Failed => "failed",
         };
         Self::push(st, ms, "phase", name.into());
+    }
+
+    /// A decoder or output is failing: `video_decoder`, `audio_decoder` or `audio_output`.
+    /// Names the cause of the `platform` error that follows.
+    pub fn fault(&self, part: &'static str) {
+        self.lock().fault = Some(part);
+    }
+
+    /// A fault was dealt with (passthrough refused: decoding instead).
+    pub fn clear_fault(&self) {
+        self.lock().fault = None;
     }
 
     /// Sound is ready to play (the first time, or after a seek).
@@ -368,8 +407,8 @@ impl Log {
             outcome(&st).name()
         );
         quote(&mut o, &self.path);
-        if let Some((kind, msg)) = &st.last_error {
-            let _ = write!(o, ",\"cause\":\"{}\",\"error\":", cause(kind));
+        if let Some((kind, msg, c)) = &st.last_error {
+            let _ = write!(o, ",\"cause\":\"{c}\",\"error\":");
             quote(&mut o, &format!("{kind}: {msg}"));
         }
         let opt = |v: Option<u64>| v.map_or("null".to_string(), |v| v.to_string());
@@ -672,6 +711,39 @@ mod tests {
         assert_eq!(uri_path("/srv/media/film.mkv"), "/srv/media/film.mkv");
         let j = Log::for_uri("core://h/id1?k=v").to_json(&Snapshot::default());
         assert!(j.contains("\"path\":\"id1\""), "{j}");
+    }
+
+    #[test]
+    fn device_failures_name_the_part() {
+        let fail = |hint: Option<&'static str>, msg: &str| {
+            let log = Log::new();
+            if let Some(h) = hint {
+                log.fault(h);
+            }
+            log.event(&Event::Error {
+                kind: "platform",
+                message: msg.into(),
+            });
+            log.event(&Event::Phase(Phase::Failed));
+            log.to_json(&Snapshot::default())
+        };
+        assert!(fail(Some("audio_output"), "device: write failed")
+            .contains("\"cause\":\"audio_output\""));
+        assert!(fail(None, "device: no video decoder").contains("\"cause\":\"video_decoder\""));
+        assert!(fail(None, "device: no audio decoder").contains("\"cause\":\"audio_decoder\""));
+        assert!(fail(None, "device: something else").contains("\"cause\":\"device\""));
+        // A hint is used once.
+        let log = Log::new();
+        log.fault("video_decoder");
+        for _ in 0..2 {
+            log.event(&Event::Error {
+                kind: "platform",
+                message: "x".into(),
+            });
+        }
+        assert!(log
+            .to_json(&Snapshot::default())
+            .contains("\"cause\":\"device\""));
     }
 
     #[test]

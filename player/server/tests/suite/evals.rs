@@ -28,6 +28,11 @@ const CASES: &[Case] = &[
         says: &["cause=device"],
     },
     Case {
+        name: "a failing audio output is named, not blamed on the network",
+        report: r#"{"outcome":"failed","cause":"audio_output","error":"platform: write failed","first_frame_ms":800}"#,
+        says: &["cause=audio_output"],
+    },
+    Case {
         name: "a healthy play shows start time, stalls and where the viewer is",
         report: r#"{"outcome":"playing","first_frame_ms":1500,"stalls":2,"seeks":1,"position_ms":1200000}"#,
         says: &[

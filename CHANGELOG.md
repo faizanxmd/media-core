@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- Core Player diagnostics tell a failing video decoder, audio decoder and audio output apart (`video_decoder`, `audio_decoder`, `audio_output`) instead of a general `device`.
 - Engine diagnostics: plays over plain HTTP (`/api/v1/stream`) show as one record per film and device, with the number of range requests and the bytes they asked for. Downloads are left out.
 - Engine diagnostics: each engine connection now belongs to at most one playback attempt (a retry no longer claims its predecessor's connections), and connections from players without a device id that could belong to several attempts are marked ambiguous instead of guessed.
 - Core Player: an adaptive read-ahead rule runs in shadow mode only; each attempt records what it would have chosen, and playback health tables that against real stalls. Playback is unchanged.

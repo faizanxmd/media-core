@@ -308,9 +308,15 @@ pub(super) fn run(core: Arc<Core>, path: AudioPath, _hw: HwToken) {
                     });
                     None
                 }
-                Err(e) => Some(e),
+                Err(e) => {
+                    lane.core.diag.fault("audio_decoder");
+                    Some(e)
+                }
             },
-            Err(Fault::Output(e)) => Some(e),
+            Err(Fault::Output(e)) => {
+                lane.core.diag.fault("audio_output");
+                Some(e)
+            }
         };
         if let Some(error) = error {
             lane.core.send(Msg::LaneError {

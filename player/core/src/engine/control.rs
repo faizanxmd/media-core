@@ -675,6 +675,7 @@ impl Ctl {
         }
         self.stalls.push_back(now);
         if self.stalls.len() > MAX_STALL_RESTARTS {
+            self.core.diag.fault("video_decoder");
             self.fail(Error::platform(
                 "the video decoder stopped producing pictures",
             ));
@@ -732,6 +733,8 @@ impl Ctl {
     /// The TV turned the compressed sound down (or stopped taking it): decode it here, from
     /// where we are, rather than play on silent. Every track from now on is decoded here.
     fn decode_instead(&mut self, e: Error) {
+        // Handled here: the output's fault is no cause of a later error.
+        self.core.diag.clear_fault();
         self.passthrough_refused = true;
         let mut prefs = self.core.opts.prefs.clone();
         prefs.passthrough = false;

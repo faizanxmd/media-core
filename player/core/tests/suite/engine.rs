@@ -512,3 +512,17 @@ fn reported_scenarios_replay_without_failing() {
         assert!(!j.contains("\"outcome\":\"failed"), "{}: {j}", f.display());
     }
 }
+
+#[test]
+fn a_failing_video_decoder_is_named_in_diagnostics() {
+    // Every decoder fails at its first picture: replacing it doesn't help.
+    let cfg = SimConfig {
+        video_errors: (1..=200).collect(),
+        ..Default::default()
+    };
+    let r = start_on(MKV, Options::default(), cfg);
+    r.wait(10.0, "failed", |r| r.phase() == Some(Phase::Failed));
+    let j = r.p().diagnostics();
+    assert!(j.contains("\"cause\":\"video_decoder\""), "{j}");
+    assert!(j.contains("\"outcome\":\"failed"), "{j}");
+}
