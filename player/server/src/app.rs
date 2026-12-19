@@ -24,7 +24,7 @@ use crate::tmdb::Tmdb;
 use crate::torbox::TorBox;
 use crate::watch::{WState, Watch};
 use coreplayer::io::{CacheConfig, CacheManager, FileSource, ReadTier, Source};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -136,7 +136,7 @@ impl CatalogState {
             }
             l.0 = sig;
         }
-        let fresh = Arc::new(Catalog::scan(&self.root, self.state.as_deref()));
+        let fresh = Arc::new(Catalog::scan_v2(&self.root, self.state.as_deref()));
         *self.catalog.write().unwrap_or_else(|p| p.into_inner()) = fresh.clone();
         sync_local(&self.library, &fresh, &self.events);
     }
@@ -228,7 +228,7 @@ pub struct App {
     aspect_lock: Mutex<()>,
     thumbs_v2_lock: Mutex<()>,
     /// Files whose v2 strip can't (or needn't) be made, so a pass doesn't try them again.
-    thumbs_v2_skip: Mutex<HashSet<String>>,
+    thumbs_v2_skip: Mutex<HashMap<String, Instant>>,
     torbox_synced: Mutex<Option<Instant>>,
 }
 
@@ -243,8 +243,18 @@ impl App {
         aria: Option<Aria2>,
         torbox: Option<Arc<TorBox>>,
     ) -> App {
+        if let Some(st) = &state {
+            for name in ["markers.json", "mediainfo.json"] {
+                let target = st.join("v2").join(name);
+                if !target.exists() {
+                    if let Ok(data) = std::fs::read(st.join(name)) {
+                        let _ = crate::catalog::write_atomic_private(&target, &data);
+                    }
+                }
+            }
+        }
         let sig = signature(root, state.as_deref());
-        let catalog = Catalog::scan(root, state.as_deref());
+        let catalog = Catalog::scan_v2(root, state.as_deref());
         // Read once, to bring v1 progress into the library; never written by v2.
         let watch = Arc::new(match &state {
             Some(s) => Watch::load(&s.join("watch.json")),
@@ -252,7 +262,7 @@ impl App {
         });
         let profiles = Profiles::load(state.as_deref(), watch.clone());
         let thumbs = Thumbs::new(state.as_deref());
-        let markers = Markers::new(state.as_deref());
+        let markers = Markers::new(state.as_ref().map(|s| s.join("v2")).as_deref());
         let setup_path = state.as_ref().map(|s| s.join("setup.code"));
         let events = Arc::new(Events::load(state.as_deref()));
         let library = Arc::new(open_library(state.as_deref(), &events));
@@ -300,7 +310,7 @@ impl App {
             }),
             aspect_lock: Mutex::new(()),
             thumbs_v2_lock: Mutex::new(()),
-            thumbs_v2_skip: Mutex::new(HashSet::new()),
+            thumbs_v2_skip: Mutex::new(HashMap::new()),
             torbox_synced: Mutex::new(None),
         }
     }
@@ -429,12 +439,35 @@ impl App {
             .max_by(|a, b| a.at.total_cmp(&b.at))
     }
 
+    pub(crate) fn legacy_strip(&self, id: &str) -> Option<PathBuf> {
+        let path = self.thumbs.file_of(id)?;
+        let r = self.library.resolve_v1_id(id).ok()??;
+        let file = r.file?;
+        (file.identity_key.starts_with("local:") && r.locations.iter().any(|l| l.available))
+            .then_some(path)
+    }
+
+    pub(crate) fn legacy_thumb_count(&self, id: &str) -> usize {
+        let n = self.thumbs.count(id);
+        if n > 0 && self.legacy_strip(id).is_some() {
+            n
+        } else {
+            0
+        }
+    }
+
     /// The v2 scrub strip for a v1 id, when one has been made.
     pub fn thumb_strip_v2(&self, v1_id: &str) -> Option<PathBuf> {
         let v2 = self.v2_dir()?;
         let file = self.library.resolve_v1_id(v1_id).ok()??.file?;
         let p = crate::thumbs_v2::strip_path(&v2, &file.id);
-        p.is_file().then_some(p)
+        if p.is_file() {
+            return Some(p);
+        }
+        if file.thumb_count > 0 {
+            let _ = self.library.set_thumb_count(&file.id, 0);
+        }
+        None
     }
 
     /// Makes missing v2 scrub strips (`<state>/v2/thumbs/<file id>.bin`), one file at a
@@ -450,6 +483,8 @@ impl App {
             .thumbs_v2_lock
             .lock()
             .unwrap_or_else(|p| p.into_inner());
+        self.skipped_thumbs()
+            .retain(|_, until| *until > Instant::now());
         let skip_len = self.skipped_thumbs().len();
         let jobs = match self.library.files_needing_thumbs(skip_len + 32) {
             Ok(j) => j,
@@ -460,7 +495,7 @@ impl App {
             if busy() {
                 break;
             }
-            if self.skipped_thumbs().contains(&job.file_id) {
+            if self.skipped_thumbs().contains_key(&job.file_id) {
                 continue;
             }
             let path = crate::thumbs_v2::strip_path(&v2, &job.file_id);
@@ -468,7 +503,9 @@ impl App {
                 let _ = self.library.set_thumb_count(&job.file_id, h.frames as i64);
                 continue;
             }
-            if job.local_path.is_some() && job.v1_ids.iter().any(|id| self.thumbs.count(id) > 0) {
+            if job.local_path.is_some()
+                && job.v1_ids.iter().any(|id| self.legacy_thumb_count(id) > 0)
+            {
                 self.skip_thumbs(&job.file_id);
                 continue;
             }
@@ -532,14 +569,17 @@ impl App {
         Some((src, cf))
     }
 
-    fn skipped_thumbs(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
+    fn skipped_thumbs(&self) -> std::sync::MutexGuard<'_, HashMap<String, Instant>> {
         self.thumbs_v2_skip
             .lock()
             .unwrap_or_else(|p| p.into_inner())
     }
 
     fn skip_thumbs(&self, file_id: &str) {
-        self.skipped_thumbs().insert(file_id.to_string());
+        self.skipped_thumbs().insert(
+            file_id.to_string(),
+            Instant::now() + Duration::from_secs(3600),
+        );
     }
 
     /// Polls `aria2` once; if any download finished placing into the library, refreshes
@@ -621,11 +661,11 @@ impl App {
     /// Upgrades legacy mediainfo entries and computes active aspect ratios for movies
     /// (never TV episodes), yielding immediately whenever `busy()` reports active playback.
     pub fn detect_aspects(&self, busy: &dyn Fn() -> bool) -> AspectPass {
-        let Some(state) = self.state.as_deref() else {
+        let Some(state) = self.v2_dir() else {
             return AspectPass::default();
         };
         let _g = self.aspect_lock.lock().unwrap_or_else(|p| p.into_inner());
-        crate::mediainfo::fill_missing(state, &self.catalog(), busy, &|| self.refresh(true))
+        crate::mediainfo::fill_missing(&state, &self.catalog(), busy, &|| self.refresh(true))
     }
 
     /// Watch progress for the requested profile id (defaulting to the primary profile), read

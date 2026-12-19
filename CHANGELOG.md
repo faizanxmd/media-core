@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- Engine: Replacing a file refreshes its scrub strip. V2 keeps media details and markers separate from legacy files.
 - Engine: Failed TorBox listings preserve the last known library. Background metadata probes wait for idle playback and share the cache.
 - Engine: TorBox playback and scrub strips share a disk cache (`MEDIA_CORE_CACHE=0` disables it). Custom cache roots use a dedicated `media-core-v2` subdirectory. Title details show current cache coverage.
 - Engine: TorBox films stream through Core Player's own network reader instead of curl, and each film is parsed once, so Play after opening its page, or a reconnect, skips re-reading its header and index over the internet.

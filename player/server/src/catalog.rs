@@ -313,11 +313,12 @@ fn tmetas(v: Option<Value>) -> HashMap<String, Value> {
 }
 
 impl Saved {
-    fn read(state: Option<&Path>) -> Saved {
+    fn read(state: Option<&Path>, derived: Option<&Path>) -> Saved {
         let Some(st) = state else {
             return Saved::default();
         };
-        let media = as_map(read_json(&st.join("mediainfo.json")))
+        let derived = derived.unwrap_or(st);
+        let media = as_map(read_json(&derived.join("mediainfo.json")))
             .into_iter()
             .filter_map(|(k, e)| {
                 let v = e.n("v") as i64;
@@ -342,7 +343,7 @@ impl Saved {
             movies: tmetas(read_json(&t.join("movies.json"))),
             shows: tmetas(read_json(&t.join("shows.json"))),
             seasons: as_map(read_json(&t.join("seasons.json"))),
-            markers: crate::markers::load(st),
+            markers: crate::markers::load(derived),
         }
     }
 
@@ -399,6 +400,8 @@ pub fn signature(root: &Path, state: Option<&Path>) -> u64 {
         for f in [
             "mediainfo.json",
             "markers.json",
+            "v2/markers.json",
+            "v2/mediainfo.json",
             "tmdb/matches.json",
             "tmdb/movies.json",
             "tmdb/shows.json",
@@ -413,7 +416,15 @@ pub fn signature(root: &Path, state: Option<&Path>) -> u64 {
 impl Catalog {
     /// Reads the library under `root` (and what the state folder knows about it).
     pub fn scan(root: &Path, state: Option<&Path>) -> Catalog {
-        let saved = Saved::read(state);
+        Self::scan_with_state(root, state, state)
+    }
+
+    pub(crate) fn scan_v2(root: &Path, state: Option<&Path>) -> Catalog {
+        Self::scan_with_state(root, state, state.map(|s| s.join("v2")).as_deref())
+    }
+
+    fn scan_with_state(root: &Path, shared: Option<&Path>, state: Option<&Path>) -> Catalog {
+        let saved = Saved::read(shared, state);
         let mut c = Catalog::default();
 
         let movies = scan_tree(&root.join("Movies"), "Movies");

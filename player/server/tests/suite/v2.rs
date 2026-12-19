@@ -574,6 +574,39 @@ fn v2_scrub_strips_for_library_and_cloud_files() {
     drop(s.lib);
 }
 #[test]
+fn audit_replaced_file() {
+    let s = setup(true, |_| {});
+    let app = s.core.app();
+    let id = path_id(LOCAL);
+    let file = || {
+        app.library
+            .resolve_v1_id(&id)
+            .unwrap()
+            .unwrap()
+            .file
+            .unwrap()
+    };
+    let old = file();
+    let saved = core_engine::thumbs_v2::strip_path(&s.state.join("v2"), &old.id);
+    std::fs::create_dir_all(saved.parent().unwrap()).unwrap();
+    std::fs::write(&saved, b"old strip marker").unwrap();
+    app.library.set_thumb_count(&old.id, 123).unwrap();
+    s.lib.add("dual.mkv", LOCAL);
+    app.refresh(true);
+    let new = file();
+    assert_ne!(old.size_bytes, new.size_bytes);
+    let r = get(s.api(), &format!("/api/v1/thumbs/{id}?v=2"), Some(KEY));
+    assert!(
+        !(r.status == 200 && r.body == b"old strip marker"),
+        "old strip served, file id unchanged={}, thumb count={}, sizes {} -> {}",
+        old.id == new.id,
+        new.thumb_count,
+        old.size_bytes,
+        new.size_bytes
+    );
+}
+
+#[test]
 fn audit_cache_ownership() {
     use coreplayer::io::{ByteSource, CacheConfig, CacheKey, CacheManager, ReadTier};
     let lib = Library::new();
@@ -665,6 +698,29 @@ fn audit_first_refresh_outage() {
     assert!(
         db.is_available(title).unwrap(),
         "outage committed as an empty library: {report:?}"
+    );
+}
+
+#[test]
+fn audit_real_strip_replacement() {
+    let _lock = util::ffmpeg_lock();
+    let s = setup(false, |_| {});
+    let app = s.core.app();
+    assert_eq!(app.generate_thumbs_v2(&|| false), 1);
+    let id = path_id(LOCAL);
+    let strip = || get(s.api(), &format!("/api/v1/thumbs/{id}?v=2"), Some(KEY)).body;
+    let orig = strip();
+    assert_eq!(&orig[..4], b"MCT2");
+    s.lib.add("gap.mkv", LOCAL);
+    app.refresh(true);
+    let n = app.generate_thumbs_v2(&|| false);
+    assert_eq!(n, 1);
+    let replacement = strip();
+    assert!(replacement.starts_with(b"MCT2"));
+    assert!(
+        replacement != orig,
+        "actual MCT2 unchanged ({} bytes) after different clip replaced original, {n} regenerated",
+        orig.len()
     );
 }
 

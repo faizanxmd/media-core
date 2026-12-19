@@ -750,19 +750,19 @@ pub fn handle(core: &Handle, local: SocketAddr, req: &Request) -> Response {
         ["api", "v1", "thumbs", id] => {
             only!("GET");
             // The v2 strip first (`<state>/v2/thumbs/<file id>.bin`), then a v1 one.
-            match app.thumb_strip_v2(id).or_else(|| app.thumbs.file_of(id)) {
+            match app.thumb_strip_v2(id).or_else(|| app.legacy_strip(id)) {
                 // Apps that read only `MCT1` (they don't ask for `v=2`) get it made on the fly.
                 Some(p) if req.query("v") != Some("2") && !thumbs::is_mct1(&p) => {
                     match std::fs::read(&p).ok().and_then(|b| thumbs::as_mct1(&b)) {
                         Some(v1) => Response::new(200, "application/octet-stream", v1)
-                            .header("Cache-Control", "public, max-age=31536000, immutable"),
+                            .header("Cache-Control", "private, no-cache"),
                         None => not_found(),
                     }
                 }
                 Some(p) => {
                     let mut r = serve_file(req, &p, "application/octet-stream");
                     if r.status < 300 {
-                        r = r.header("Cache-Control", "public, max-age=31536000, immutable");
+                        r = r.header("Cache-Control", "private, no-cache");
                     }
                     r
                 }
@@ -2453,7 +2453,7 @@ fn library_delete(core: &Handle, req: &Request) -> Response {
     match crate::ingest::delete_item(&app.root, &cat, id) {
         Ok(()) => {
             core.prune_cache();
-            app.thumbs.remove(id);
+
             app.markers.remove(id);
             app.refresh(true);
             json(200, &map(vec![("ok", true.into())]))

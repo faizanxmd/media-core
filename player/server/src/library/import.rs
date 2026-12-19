@@ -2,7 +2,7 @@
 //! the TorBox account (`crate::torbox::Torrent`).
 //!
 //! Both are idempotent: run them after every scan or listing. A file is found again by its
-//! identity (`local:<path in library>`, or `torbox:<infohash>:<file id>:<size>`), so a
+//! local path and revision, or by `torbox:<infohash>:<file id>:<size>`, so a
 //! re-added torrent with a new TorBox id lands on the very same file, edition and watch
 //! history. A new file always starts a new edition: files are never folded into an edition on
 //! a guess. What a source no longer has is marked unavailable, never deleted, so watch
@@ -53,6 +53,7 @@ pub struct LocalEntry {
     /// The video's absolute path and its path inside the library (films and episodes); a
     /// show's folder; a season's `<show folder>#s<n>`.
     pub local_path: String,
+    revision: Option<String>,
     pub rel: String,
 }
 
@@ -75,6 +76,7 @@ impl LocalEntry {
             credits: None,
             meta: None,
             local_path: String::new(),
+            revision: None,
             rel: String::new(),
         }
     }
@@ -102,6 +104,19 @@ impl LocalEntry {
             .and_then(|p| p.to_str())
             .unwrap_or_default()
             .to_string();
+        // Gather filesystem facts before taking the database lock. An atomic
+        // replacement may preserve both length and modification time.
+        #[cfg(unix)]
+        if let Some(m) = it.file.as_ref().and_then(|p| p.metadata().ok()) {
+            use std::os::unix::fs::MetadataExt;
+            e.revision = Some(format!(
+                "{}:{}:{}:{}",
+                m.dev(),
+                m.ino(),
+                m.mtime(),
+                m.mtime_nsec()
+            ));
+        }
         e.subs = it
             .subs
             .iter()
@@ -352,11 +367,36 @@ impl Library {
                         continue;
                     }
                     report.files_seen += 1;
-                    let identity = format!("local:{}", en.rel);
-                    let known = match file_at_local_rel(&tx, &en.rel)? {
+                    let mut identity = format!("local:{}", en.rel);
+                    let mut known = match file_at_local_rel(&tx, &en.rel)? {
                         Some(id) => super::store::get_file(&tx, &id)?,
                         None => file_by_identity(&tx, &identity)?,
                     };
+                    // Keep the path alias, but never reuse a different encode's
+                    // timeline, strip, or cloud location.
+                    if let Some(old) = &known {
+                        let prior = old.manifest.as_ref().map(|m| m.s("revision")).unwrap_or("");
+                        let changed = old.size_bytes != en.size
+                            || match &en.revision {
+                                Some(now) if !prior.is_empty() => now != prior,
+                                _ => {
+                                    old.identity_key.starts_with("local")
+                                        && en.added > 0
+                                        && en.added != old.added_at
+                                }
+                            };
+                        if changed {
+                            tx.execute("DELETE FROM storage_locations WHERE kind='local_permanent' AND file_id=?1",[&old.id])?;
+                            identity = format!(
+                                "local-revision:{}:{}:{}:{}",
+                                en.size,
+                                en.added,
+                                en.revision.as_deref().unwrap_or(""),
+                                en.rel
+                            );
+                            known = file_by_identity(&tx, &identity)?;
+                        }
+                    }
                     let title = match &known {
                         Some(f) => title_of_file(&tx, &f.edition_id)?,
                         None if en.kind == TitleKind::Movie => {
@@ -394,8 +434,11 @@ impl Library {
                         en.tmdb_id(),
                         en.meta.as_ref(),
                     )?;
-                    let manifest = (!en.subs.is_empty()).then(|| {
+                    let manifest = (en.revision.is_some() || !en.subs.is_empty()).then(|| {
                         let mut m = Value::obj();
+                        if let Some(stamp) = &en.revision {
+                            m.push("revision", stamp.as_str());
+                        }
                         m.push("subs", en.subs.clone());
                         m
                     });

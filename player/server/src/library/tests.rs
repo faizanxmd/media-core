@@ -277,7 +277,9 @@ fn local_sync_keeps_v1_ids_and_marks_removed_files_unavailable() {
     // Watch an episode, then delete its file.
     lib.report_progress_v1("pat", &path_id(e2_rel), &progress(600_000, 1_500_000, 0.0))
         .unwrap();
-    std::fs::remove_file(root.join(e2_rel)).unwrap();
+    // Move the original away and back. Recreating the path would be a new revision.
+    let offline = dir.0.join("offline");
+    std::fs::rename(root.join(e2_rel), &offline).unwrap();
     let r = lib.sync_local_catalog(&Catalog::scan(&root, None)).unwrap();
     assert_eq!(r.marked_unavailable, 1);
     let gone = lib.resolve_v1_id(&path_id(e2_rel)).unwrap().unwrap();
@@ -290,7 +292,7 @@ fn local_sync_keeps_v1_ids_and_marks_removed_files_unavailable() {
         "history outlives the file"
     );
     // Back again: the same file, edition and progress.
-    touch(&root, e2_rel);
+    std::fs::rename(offline, root.join(e2_rel)).unwrap();
     lib.sync_local_catalog(&Catalog::scan(&root, None)).unwrap();
     let back = lib.resolve_v1_id(&path_id(e2_rel)).unwrap().unwrap();
     assert_eq!(back.file.unwrap().id, gone.file.unwrap().id);
@@ -654,6 +656,13 @@ fn promoting_a_torbox_file_keeps_file_edition_thumbs_and_progress() {
     let dir = TempDir::new("promote");
     let root = dir.0.join("lib");
     touch(&root, rel);
+    // A promoted copy has the cloud file's length. Use a sparse fixture.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(root.join(rel))
+        .unwrap()
+        .set_len(file.size_bytes as u64)
+        .unwrap();
     let r = lib.sync_local_catalog(&Catalog::scan(&root, None)).unwrap();
     assert_eq!((r.files_created, r.editions_created), (0, 0));
     assert_eq!(lib.editions(&film.id).unwrap().len(), 1);

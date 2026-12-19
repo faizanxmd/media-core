@@ -76,9 +76,13 @@ impl Library {
                     |r| r.get(0),
                 )
                 .optional()?;
-            let Some(file) = file_id.and_then(|f| get_file(&tx, &f).ok().flatten()) else {
+            let Some(id) = file_id else { continue };
+            let Some(file) = get_file(&tx, &id)? else {
                 continue;
             };
+            if file.identity_key.starts_with("local-revision:") {
+                continue;
+            }
             let title_id: String = tx.query_row(
                 "SELECT title_id FROM editions WHERE id = ?1",
                 [&file.edition_id],

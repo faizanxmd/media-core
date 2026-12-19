@@ -142,6 +142,8 @@ fn episodes_get_markers_while_films_and_chaptered_episodes_are_skipped() {
     let core = Server::bind("127.0.0.1:0", cfg).unwrap().spawn();
     let app = core.app();
 
+    assert!(!state.join("markers.json").exists());
+    let state = state.join("v2");
     // Busy: immediately yields with more=true and caches nothing.
     let busy_pass = app.detect_markers(&|| true, Duration::from_secs(600));
     assert_eq!(busy_pass.done, 0);
