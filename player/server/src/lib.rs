@@ -1160,6 +1160,8 @@ fn send(
             }
         })
     });
+    // This session's media payload bytes, for `/api/v2/cache`: one relaxed add a packet.
+    let media_bytes = tracker.guard.media_bytes();
     let mut streaming = false;
     // After an exact seek: the pictures still to leave out.
     let mut thin: Option<Thin> = None;
@@ -1270,7 +1272,7 @@ fn send(
                 // Sound decoded since: it goes now, whatever the window says (it is what
                 // was read within it, coming out a little later).
                 for p in changes.ready(&mut local) {
-                    put(w, gen, &p, &mut flow, &mut local)?;
+                    put(w, gen, &p, &mut flow, &mut local, &media_bytes)?;
                 }
             }
             if let Some((g, to, Ask::Scrub)) = seek {
@@ -1287,6 +1289,7 @@ fn send(
                             Some(mut p) => {
                                 changes.video(&mut p, &mut local);
                                 let m = proto::write_packet(w, gen, &p)? as u64;
+                                media_bytes.fetch_add(p.data.len() as u64, Ordering::Relaxed);
                                 local.packets_out += 1;
                                 let e = local.by_track.entry(p.track).or_default();
                                 e.0 += 1;
@@ -1369,7 +1372,7 @@ fn send(
                         }
                     }
                     for p in changes.pass(p, &mut local) {
-                        put(w, gen, &p, &mut flow, &mut local)?;
+                        put(w, gen, &p, &mut flow, &mut local, &media_bytes)?;
                     }
                     if local.packets_out >= 256 {
                         flush_stats(&mut local);
@@ -1378,7 +1381,7 @@ fn send(
                 Err(Error::Eof) => {
                     // The decoders' last sound first.
                     for p in changes.finish(&mut local) {
-                        put(w, gen, &p, &mut flow, &mut local)?;
+                        put(w, gen, &p, &mut flow, &mut local, &media_bytes)?;
                     }
                     let n = proto::write_server(w, &ServerMsg::Eof { gen })? as u64;
                     flow.sent_bytes(n, Instant::now());
@@ -1412,8 +1415,10 @@ fn put(
     p: &Packet,
     flow: &mut flow::Flow,
     local: &mut Stats,
+    media_bytes: &AtomicU64,
 ) -> Result<()> {
     let n = proto::write_packet(w, gen, p)? as u64;
+    media_bytes.fetch_add(p.data.len() as u64, Ordering::Relaxed);
     flow.sent_bytes(n, Instant::now());
     local.max_in_flight = local.max_in_flight.max(flow.in_flight());
     local.bytes_out += n;

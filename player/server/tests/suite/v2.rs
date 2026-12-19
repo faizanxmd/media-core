@@ -349,6 +349,7 @@ fn every_stream_holds_the_playback_gate() {
     let status = get(s.api(), "/api/v2/cache", Some(ADMIN)).json();
     let sess = status.get("sessions").unwrap().arr();
     assert_eq!(sess[0].s("kind"), "cloud_core");
+    assert!(sess[0].n("media_bytes") > 0.0, "{}", status.to_json());
     drop(d);
     wait_until("the cloud stream let go", 5, || !app.activity.is_playing());
     // What it read is on disk, under the v2 state folder.
@@ -374,6 +375,11 @@ fn every_stream_holds_the_playback_gate() {
         (sess[0].kind, sess[0].cloud),
         (core_engine::activity::StreamKind::HttpStream, true)
     );
+    // HTTP sessions don't claim a media byte count they can't know.
+    let status = get(s.api(), "/api/v2/cache", Some(ADMIN)).json();
+    let row = &status.get("sessions").unwrap().arr()[0];
+    assert_eq!(row.s("kind"), "http");
+    assert!(row.get("media_bytes").is_none(), "{}", status.to_json());
     assert!(app.activity.should_yield_background());
     drop(sock);
     wait_until("the HTTP stream let go", 10, || !app.activity.is_playing());

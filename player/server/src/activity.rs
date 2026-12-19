@@ -49,10 +49,27 @@ pub struct ActiveSession {
     pub play_pos_ms: Option<i64>,
     /// The file byte offset the viewer is at, when the stream knows.
     pub play_byte_offset: Option<u64>,
+    /// Media payload bytes written to the player so far, across seeks (`core://` only;
+    /// protocol framing not counted). A snapshot taken when the list was made.
+    pub media_bytes: u64,
+}
+
+/// A session in the map, with its byte counter: the stream adds to it without the lock.
+struct Entry {
+    session: ActiveSession,
+    media_bytes: Arc<AtomicU64>,
+}
+
+impl Entry {
+    fn snapshot(&self) -> ActiveSession {
+        let mut s = self.session.clone();
+        s.media_bytes = self.media_bytes.load(Ordering::Relaxed);
+        s
+    }
 }
 
 struct Inner {
-    sessions: Mutex<BTreeMap<u64, ActiveSession>>,
+    sessions: Mutex<BTreeMap<u64, Entry>>,
     /// Sessions registered now; read without the lock.
     active: AtomicUsize,
     /// Cloud sessions registered now.
@@ -113,7 +130,7 @@ impl ActivityGate {
         }
     }
 
-    fn sessions(&self) -> MutexGuard<'_, BTreeMap<u64, ActiveSession>> {
+    fn sessions(&self) -> MutexGuard<'_, BTreeMap<u64, Entry>> {
         // A guard dropped while unwinding must still unregister: never give up on poison.
         self.inner
             .sessions
@@ -155,12 +172,20 @@ impl ActivityGate {
             started_at: Instant::now(),
             play_pos_ms: None,
             play_byte_offset: None,
+            media_bytes: 0,
         };
+        let media_bytes = Arc::new(AtomicU64::new(0));
         {
             // The map, the counters and the flag change together under the lock, so the flag
             // never disagrees with the count once the lock is let go.
             let mut map = self.sessions();
-            map.insert(session_id, session);
+            map.insert(
+                session_id,
+                Entry {
+                    session,
+                    media_bytes: media_bytes.clone(),
+                },
+            );
             self.inner.active.fetch_add(1, Ordering::SeqCst);
             if cloud {
                 self.inner.cloud_active.fetch_add(1, Ordering::SeqCst);
@@ -170,15 +195,16 @@ impl ActivityGate {
         PlaybackGuard {
             gate: self.clone(),
             session_id,
+            media_bytes,
         }
     }
 
     fn unregister(&self, session_id: u64) {
         let mut map = self.sessions();
-        let Some(s) = map.remove(&session_id) else {
+        let Some(e) = map.remove(&session_id) else {
             return;
         };
-        if s.cloud {
+        if e.session.cloud {
             self.inner.cloud_active.fetch_sub(1, Ordering::SeqCst);
         }
         if self.inner.active.fetch_sub(1, Ordering::SeqCst) == 1 {
@@ -235,7 +261,7 @@ impl ActivityGate {
     /// Streams open now, oldest first, one per device and file (a player may hold a few
     /// connections to the same film: the oldest stands for them).
     pub fn active_sessions(&self) -> Vec<ActiveSession> {
-        let mut all: Vec<ActiveSession> = self.sessions().values().cloned().collect();
+        let mut all: Vec<ActiveSession> = self.sessions().values().map(Entry::snapshot).collect();
         all.sort_by_key(|s| (s.started_at, s.session_id));
         let mut out: Vec<ActiveSession> = Vec::with_capacity(all.len());
         for s in all {
@@ -251,7 +277,7 @@ impl ActivityGate {
 
     /// Every stream open now (no merging), oldest first.
     pub fn all_sessions(&self) -> Vec<ActiveSession> {
-        let mut all: Vec<ActiveSession> = self.sessions().values().cloned().collect();
+        let mut all: Vec<ActiveSession> = self.sessions().values().map(Entry::snapshot).collect();
         all.sort_by_key(|s| (s.started_at, s.session_id));
         all
     }
@@ -261,6 +287,7 @@ impl ActivityGate {
     pub fn min_play_offset_for_file(&self, file_key: &str) -> Option<u64> {
         self.sessions()
             .values()
+            .map(|e| &e.session)
             .filter(|s| s.file_key == file_key)
             .filter_map(|s| s.play_byte_offset)
             .min()
@@ -272,6 +299,7 @@ impl ActivityGate {
 pub struct PlaybackGuard {
     gate: ActivityGate,
     session_id: u64,
+    media_bytes: Arc<AtomicU64>,
 }
 
 impl PlaybackGuard {
@@ -283,7 +311,7 @@ impl PlaybackGuard {
     /// known. `None` leaves that one as it was.
     pub fn update_position(&self, play_pos_ms: Option<i64>, play_byte_offset: Option<u64>) {
         let mut map = self.gate.sessions();
-        if let Some(s) = map.get_mut(&self.session_id) {
+        if let Some(s) = map.get_mut(&self.session_id).map(|e| &mut e.session) {
             if play_pos_ms.is_some() {
                 s.play_pos_ms = play_pos_ms;
             }
@@ -293,10 +321,16 @@ impl PlaybackGuard {
         }
     }
 
+    /// The session's media byte counter: a stream adds each packet's payload to it (one
+    /// relaxed atomic add, no lock), and `/api/v2/cache` reads it.
+    pub fn media_bytes(&self) -> Arc<AtomicU64> {
+        self.media_bytes.clone()
+    }
+
     /// Changes the label shown for the stream (a title learnt after opening).
     pub fn set_label(&self, label: impl Into<String>) {
-        if let Some(s) = self.gate.sessions().get_mut(&self.session_id) {
-            s.label = label.into();
+        if let Some(e) = self.gate.sessions().get_mut(&self.session_id) {
+            e.session.label = label.into();
         }
     }
 }

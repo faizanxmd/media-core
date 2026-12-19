@@ -113,6 +113,9 @@ fn a_scrub_sends_one_keyframe_and_nothing_else() {
     assert_eq!((s.scrubs, s.seeks, s.packets_out), (1, 0, 1), "{s:?}");
     assert_eq!(s.by_track.len(), 1, "only the picture: {:?}", s.by_track);
     eprintln!("one scrub: {wire} bytes on the wire");
+    // The scrub picture's payload counts as media sent, its framing doesn't.
+    let sess = srv.app().activity.active_sessions();
+    assert_eq!(sess[0].media_bytes, p.data.len() as u64);
 
     // A second step, then letting go: the stream picks up with sound from there.
     w.send(ClientMsg::Scrub {

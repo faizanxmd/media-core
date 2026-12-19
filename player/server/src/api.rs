@@ -871,6 +871,9 @@ fn cache_status(app: &crate::app::App) -> Value {
             if let Some(b) = s.play_byte_offset {
                 o.push("byte", b as i64);
             }
+            if s.kind != StreamKind::HttpStream {
+                o.push("media_bytes", s.media_bytes as i64);
+            }
             o
         })
         .collect();

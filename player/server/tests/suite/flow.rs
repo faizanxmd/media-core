@@ -386,3 +386,22 @@ fn the_default_window_keeps_a_big_film_flowing() {
         "{s:?}"
     );
 }
+
+#[test]
+fn each_session_counts_the_media_bytes_it_sent_across_seeks() {
+    let lib = lib();
+    let srv = serve_tight(&lib);
+    let mut c = Raw::open(&srv, BIG);
+    let payload =
+        |ps: &[coreplayer::media::Packet]| -> u64 { ps.iter().map(|p| p.data.len() as u64).sum() };
+    let mut want = 0;
+    for gen in 1..=2 {
+        c.send(ClientMsg::Seek { gen, to: Us::MIN });
+        want += payload(&c.read_to_eof(gen));
+    }
+    let sessions = srv.app().activity.active_sessions();
+    assert_eq!(sessions.len(), 1, "{sessions:?}");
+    // Every payload byte from both runs, and none of the framing.
+    assert_eq!(sessions[0].media_bytes, want);
+    assert!(want > 0 && want < c.received);
+}
