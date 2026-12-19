@@ -22,7 +22,7 @@
 
 use super::http::{abort, Reply, Request, Response, Url};
 use super::sparse::{self, CacheKey, ChunkTier, SparseFile};
-use super::{ByteSource, HttpOptions, SourceStats};
+use super::{ByteSource, Halt, HttpOptions, Renew, SourceStats};
 use crate::error::{Error, Result};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
@@ -52,8 +52,10 @@ const READ_THROUGH_CHUNKS: u64 = 4;
 const PREFETCH_QUEUE: usize = 64;
 /// One eviction frees at most this much more than asked, to batch map writes.
 const EVICT_SLACK_MAX: u64 = 16 << 20;
-/// How long opening waits for the same file's previous coordinator to finish writing.
-const REOPEN_WAIT: Duration = Duration::from_secs(10);
+/// A sequential reader silent this long no longer holds the stream: another may take it.
+const OWNER_IDLE: Duration = Duration::from_secs(2);
+/// `last_direct` when there is none.
+const NO_CHUNK: u64 = u64::MAX;
 
 /// Who is reading, which decides how a miss is fetched and how long its chunks are kept.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -153,8 +155,10 @@ struct Mgr {
     /// The folder can be written at all.
     disk_ok: bool,
     state: Mutex<MgrState>,
-    /// Signalled when an open file's coordinator has finished.
+    /// Signalled when an open file's coordinator has finished, or a file stopped being busy.
     closed: Condvar,
+    /// Held while making room, so two writers short of room don't both evict for it.
+    evicting: Mutex<()>,
 }
 
 #[derive(Default)]
@@ -162,10 +166,14 @@ struct MgrState {
     active: HashMap<CacheKey, Active>,
     /// Files on disk no one has open, oldest use first.
     inactive: Vec<Inactive>,
+    /// File stems whose files are being opened, deleted or let go right now, without the
+    /// lock held: nothing else may touch them meanwhile.
+    busy: HashSet<String>,
 }
 
 struct Active {
-    handle: Weak<CachedFile>,
+    /// The openers' shared handle: while it lives, the file is open.
+    handle: Weak<Handle>,
     core: Weak<Core>,
 }
 
@@ -198,8 +206,10 @@ impl CacheManager {
                 state: Mutex::new(MgrState {
                     active: HashMap::new(),
                     inactive,
+                    busy: HashSet::new(),
                 }),
                 closed: Condvar::new(),
+                evicting: Mutex::new(()),
             }),
         }
     }
@@ -227,8 +237,10 @@ impl CacheManager {
         self.open_with(key, url, self.mgr.cfg.http.clone())
     }
 
-    /// Opens `key` at `url`. A file already open is shared (and given the newer link); one
-    /// still finishing its writes is waited for.
+    /// Opens `key` at `url`. A file already open is shared, and given this opener's link,
+    /// headers and renewal; one that was cancelled, or is still finishing its writes after
+    /// its last handle went, is taken up again. There is never more than one coordinator
+    /// for a file. `http.halt` cancels only the readers opened through the handle returned.
     pub fn open_with(
         &self,
         key: CacheKey,
@@ -239,49 +251,91 @@ impl CacheManager {
         if key.size == 0 {
             return Err(Error::unsupported("an empty file"));
         }
-        let until = Instant::now() + REOPEN_WAIT;
+        let stem = key.file_stem();
         let mut st = self.mgr.lock();
         loop {
-            if let Some(a) = st.active.get(&key) {
-                if let Some(h) = a.handle.upgrade() {
-                    h.core.use_link(url);
-                    return Ok(h);
+            let found = st
+                .active
+                .get(&key)
+                .map(|a| (a.core.upgrade(), a.handle.upgrade()));
+            match found {
+                Some((Some(core), held)) => {
+                    let (handle, respawn) = {
+                        let mut s = core.lock();
+                        let respawn = core.revive(&mut s, url, &http);
+                        let handle = match held {
+                            Some(h) => h,
+                            None => {
+                                s.opener_gen += 1;
+                                Arc::new(Handle {
+                                    core: core.clone(),
+                                    gen: s.opener_gen,
+                                })
+                            }
+                        };
+                        (handle, respawn)
+                    };
+                    if let Some(a) = st.active.get_mut(&key) {
+                        a.handle = Arc::downgrade(&handle);
+                    }
+                    drop(st);
+                    if respawn {
+                        core.start_writer();
+                    }
+                    return Ok(Arc::new(CachedFile {
+                        core,
+                        _handle: handle,
+                        halt: http.halt,
+                    }));
                 }
-                if a.core.strong_count() > 0 && Instant::now() < until {
-                    st = self
-                        .mgr
-                        .closed
-                        .wait_timeout(st, Duration::from_millis(50))
-                        .unwrap_or_else(|e| e.into_inner())
-                        .0;
-                    continue;
+                Some((None, _)) => {
+                    st.active.remove(&key);
                 }
-                st.active.remove(&key);
+                None => {}
             }
-            break;
+            if !st.busy.contains(&stem) {
+                break;
+            }
+            st = self
+                .mgr
+                .closed
+                .wait_timeout(st, Duration::from_millis(50))
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
         }
-        let stem = key.file_stem();
+        // Opening the files is slow disk work: done without the lock, the stem kept busy.
+        st.busy.insert(stem.clone());
         st.inactive.retain(|i| i.stem != stem);
-        let core = Arc::new(Core::new(&self.mgr, key.clone(), url, http));
-        let handle = Arc::new(CachedFile { core: core.clone() });
-        st.active.insert(
-            key,
-            Active {
-                handle: Arc::downgrade(&handle),
-                core: Arc::downgrade(&core),
-            },
-        );
         drop(st);
-        if core.data_file.is_some() {
-            let w = core.clone();
-            thread::Builder::new()
-                .name("cp-cache-write".into())
-                .spawn(move || w.writer())
-                .map_err(Error::Io)?;
+        let cs = self.mgr.cfg.chunk_size.max(4096);
+        let disk = if self.mgr.disk_ok {
+            SparseFile::open(&self.mgr.cfg.dir, &key, cs).ok()
         } else {
-            core.mark_writer_done();
+            None
+        };
+        let core = Arc::new(Core::new(&self.mgr, key.clone(), url, &http, disk));
+        let handle = Arc::new(Handle {
+            core: core.clone(),
+            gen: 0,
+        });
+        {
+            let mut st = self.mgr.lock();
+            st.busy.remove(&stem);
+            st.active.insert(
+                key,
+                Active {
+                    handle: Arc::downgrade(&handle),
+                    core: Arc::downgrade(&core),
+                },
+            );
         }
-        Ok(handle)
+        self.mgr.closed.notify_all();
+        core.start_writer();
+        Ok(Arc::new(CachedFile {
+            core,
+            _handle: handle,
+            halt: http.halt,
+        }))
     }
 
     /// Waits until no coordinator for `key` is left (its last writes done). True if none is.
@@ -329,74 +383,121 @@ impl Mgr {
 
     /// Makes room for `need` more bytes: within the budget and above the free-space floor,
     /// evicting what it may. Called by a file's writer, holding none of that file's locks.
+    /// The slow disk work (deleting files, punching holes, writing maps) happens without the
+    /// manager's lock.
     fn reserve(&self, need: u64) -> Room {
+        enum Step {
+            Remove(String, u64),
+            Evict(Vec<Arc<Core>>),
+        }
         let cfg = &self.cfg;
         let slack = (cfg.max_bytes / 16).min(EVICT_SLACK_MAX);
-        let mut st = self.lock();
+        // Free space is asked once: a file system that frees lazily (btrfs, XFS) would show
+        // nothing freed yet and make every round evict more. What this call frees counts.
+        let free = sparse::free_space(&cfg.dir);
+        let mut freed = 0u64;
+        let mut one: Option<MutexGuard<'_, ()>> = None;
         for _ in 0..256 {
-            let total = st.total();
-            let free = sparse::free_space(&cfg.dir);
-            let floor_short = free.map_or(0, |f| {
-                need.saturating_add(cfg.min_free_bytes).saturating_sub(f)
-            });
-            let over = total.saturating_add(need).saturating_sub(cfg.max_bytes);
-            if floor_short == 0 && over == 0 {
-                return Room::Ok;
-            }
-            let fail = if floor_short > 0 {
-                Room::Floor
-            } else {
-                Room::Full
+            let (step, short, want, fail) = {
+                let mut st = self.lock();
+                let total = st.total();
+                let floor_short = free.map_or(0, |f| {
+                    need.saturating_add(cfg.min_free_bytes)
+                        .saturating_sub(f.saturating_add(freed))
+                });
+                let over = total.saturating_add(need).saturating_sub(cfg.max_bytes);
+                if floor_short == 0 && over == 0 {
+                    return Room::Ok;
+                }
+                let fail = if floor_short > 0 {
+                    Room::Floor
+                } else {
+                    Room::Full
+                };
+                // Even emptying the whole cache would not get above the floor: don't try.
+                if floor_short > total {
+                    return Room::Floor;
+                }
+                if one.is_none() {
+                    drop(st);
+                    one = Some(self.evicting.lock().unwrap_or_else(|p| p.into_inner()));
+                    continue;
+                }
+                let short = over.max(floor_short);
+                let want = short + slack;
+                // Files no one has open go first, the longest unused first.
+                let oldest = (0..st.inactive.len())
+                    .filter(|&i| !st.busy.contains(&st.inactive[i].stem))
+                    .min_by_key(|&i| st.inactive[i].used);
+                if let Some(i) = oldest {
+                    let gone = st.inactive.remove(i);
+                    st.busy.insert(gone.stem.clone());
+                    (Step::Remove(gone.stem, gone.bytes), short, want, fail)
+                } else if !self.punch {
+                    // Without hole punching, dropping a chunk frees nothing.
+                    return fail;
+                } else {
+                    let cores = st
+                        .active
+                        .values()
+                        .filter_map(|a| a.core.upgrade())
+                        .collect();
+                    (Step::Evict(cores), short, want, fail)
+                }
             };
-            // Even emptying the whole cache would not get above the floor: don't try.
-            if floor_short > total {
-                return Room::Floor;
-            }
-            let short = over.max(floor_short);
-            let want = short + slack;
-            // Files no one has open go first, the longest unused first.
-            if let Some(i) = (0..st.inactive.len()).min_by_key(|&i| st.inactive[i].used) {
-                let gone = st.inactive.remove(i);
-                let _ = fs::remove_file(cfg.dir.join(format!("{}.data", gone.stem)));
-                let _ = fs::remove_file(cfg.dir.join(format!("{}.map", gone.stem)));
-                continue;
-            }
-            // Without hole punching, dropping a chunk frees nothing.
-            if !self.punch {
-                return fail;
-            }
-            let cores: Vec<Arc<Core>> = st
-                .active
-                .values()
-                .filter_map(|a| a.core.upgrade())
-                .collect();
-            let Some(victim) = cores
-                .iter()
-                .filter_map(|c| c.best_victim().map(|r| (r, c)))
-                .max_by_key(|(r, _)| *r)
-                .map(|(_, c)| c.clone())
-            else {
-                return fail;
-            };
-            if victim.evict_batch(short, want, self.punch) == 0 {
-                return fail;
+            match step {
+                Step::Remove(stem, bytes) => {
+                    let _ = fs::remove_file(cfg.dir.join(format!("{stem}.data")));
+                    let _ = fs::remove_file(cfg.dir.join(format!("{stem}.map")));
+                    self.lock().busy.remove(&stem);
+                    self.closed.notify_all();
+                    freed = freed.saturating_add(bytes);
+                }
+                Step::Evict(cores) => {
+                    let Some(victim) = cores
+                        .iter()
+                        .filter_map(|c| c.best_victim().map(|r| (r, c)))
+                        .max_by_key(|(r, _)| *r)
+                        .map(|(_, c)| c)
+                    else {
+                        return fail;
+                    };
+                    let n = victim.evict_batch(short, want, self.punch);
+                    if n == 0 {
+                        return fail;
+                    }
+                    freed = freed.saturating_add(n);
+                }
             }
         }
         Room::Full
     }
 
-    /// A file's coordinator finished: its bytes now count as a file no one has open.
+    /// A file's coordinator finished (closed, its writes done): its bytes now count as a file
+    /// no one has open. Nothing happens if it was taken up again meanwhile, or if it is no
+    /// longer the one coordinator for its key (its files then belong to another).
     fn retire(&self, core: &Arc<Core>) {
-        let mut st = self.lock();
-        let mine = st
-            .active
-            .get(&core.key)
-            .is_some_and(|a| std::ptr::eq(a.core.as_ptr(), Arc::as_ptr(core)));
-        if mine {
+        let stem = core.key.file_stem();
+        {
+            let mut st = self.lock();
+            let mine = st
+                .active
+                .get(&core.key)
+                .is_some_and(|a| std::ptr::eq(a.core.as_ptr(), Arc::as_ptr(core)));
+            if !mine || !core.lock().retired() {
+                drop(st);
+                self.closed.notify_all();
+                return;
+            }
             st.active.remove(&core.key);
+            // Busy until its files are let go, so no new coordinator opens them meanwhile.
+            st.busy.insert(stem.clone());
         }
+        // An eviction under way finishes first; none can start after.
+        drop(core.disk().take());
+        let mut st = self.lock();
+        st.busy.remove(&stem);
         if core.data_file.is_some() {
-            let stem = core.key.file_stem();
             st.inactive.retain(|i| i.stem != stem);
             st.inactive.push(Inactive {
                 stem,
@@ -404,6 +505,7 @@ impl Mgr {
                 used: SystemTime::now(),
             });
         }
+        drop(st);
         self.closed.notify_all();
     }
 }
@@ -450,15 +552,27 @@ fn scan(dir: &Path) -> Vec<Inactive> {
     out
 }
 
-/// One exact remote file, shared by all its readers. Dropping the last handle stops its
-/// network work; its writer finishes the disk copy in the background.
+/// One opener's handle on an exact remote file, shared by all its readers. Dropping every
+/// opener's handle stops its network work; its writer finishes the disk copy in the
+/// background.
 pub struct CachedFile {
     core: Arc<Core>,
+    _handle: Arc<Handle>,
+    /// This opener's halt: cancels the readers opened through this handle, and only those.
+    halt: Option<Arc<Halt>>,
 }
 
-impl Drop for CachedFile {
+/// Shared by every opener of a file: the last one gone closes it.
+struct Handle {
+    core: Arc<Core>,
+    /// Which opening this is: a file taken up again gets a new one, and an older handle's
+    /// late close then changes nothing.
+    gen: u64,
+}
+
+impl Drop for Handle {
     fn drop(&mut self) {
-        self.core.close();
+        self.core.close(self.gen);
     }
 }
 
@@ -477,7 +591,17 @@ impl CachedFile {
     }
 
     /// A reader of this file. Several may read at once (playback, thumbnails, a prefetch).
+    /// It is cancelled by the halt this handle was opened with, never another opener's.
     pub fn open_source(self: &Arc<Self>, tier: ReadTier) -> Arc<CachedSource> {
+        self.open_source_with(tier, self.halt.clone())
+    }
+
+    /// A reader of this file cancelled by `halt` (none: only by its own `cancel`).
+    pub fn open_source_with(
+        self: &Arc<Self>,
+        tier: ReadTier,
+        halt: Option<Arc<Halt>>,
+    ) -> Arc<CachedSource> {
         let id = {
             let mut s = self.core.lock();
             s.next_id += 1;
@@ -489,8 +613,9 @@ impl CachedFile {
             id,
             cancelled: AtomicBool::new(false),
             interrupts: AtomicU64::new(0),
+            last_direct: AtomicU64::new(NO_CHUNK),
         });
-        if let Some(h) = &self.core.opts.halt {
+        if let Some(h) = &halt {
             let weak: Weak<dyn ByteSource> = Arc::downgrade(&src) as Weak<dyn ByteSource>;
             h.watch_source(weak);
         }
@@ -499,8 +624,19 @@ impl CachedFile {
 
     /// Where the viewer is: anchors the window kept on disk while playing.
     pub fn set_play_pos(&self, offset: u64) {
-        let mut s = self.core.lock();
-        s.play_pos = Some(offset.min(self.core.len));
+        let c = &self.core;
+        let offset = offset.min(c.len);
+        let mut s = c.lock();
+        // Past everything read (it moved on through cached data without a seek): the window,
+        // and the stream if one runs, follow the viewer rather than pin the gap.
+        if offset > s.read_pos.saturating_add(c.cfg.read_ahead_bytes as u64) {
+            if s.stream_alive {
+                let _ = c.redirect(&mut s, offset, None);
+            } else {
+                s.read_pos = offset;
+            }
+        }
+        s.play_pos = Some(offset);
         s.playing = true;
     }
 
@@ -599,6 +735,15 @@ pub struct CachedSource {
     id: u64,
     cancelled: AtomicBool,
     interrupts: AtomicU64,
+    /// The last chunk this reader fetched on the short path while reading in order
+    /// (`NO_CHUNK`: none): reading the next one means a new sequential run.
+    last_direct: AtomicU64,
+}
+
+impl Drop for CachedSource {
+    fn drop(&mut self) {
+        self.file.core.source_gone(self.id);
+    }
 }
 
 impl CachedSource {
@@ -621,6 +766,7 @@ impl ByteSource for CachedSource {
             cancelled: &self.cancelled,
             interrupts: &self.interrupts,
             since: self.interrupts.load(Ordering::Acquire),
+            last_direct: &self.last_direct,
         };
         self.file.core.read_at(&who, offset, buf)
     }
@@ -628,7 +774,10 @@ impl ByteSource for CachedSource {
         if self.tier.sequential() {
             let c = &self.file.core;
             let mut s = c.lock();
-            c.redirect(&mut s, offset);
+            if c.may_steer(&s, self.id, self.tier) {
+                self.last_direct.store(NO_CHUNK, Ordering::Relaxed);
+                let _ = c.redirect(&mut s, offset, Some((self.id, self.tier)));
+            }
         }
     }
     fn cancel(&self) {
@@ -651,6 +800,7 @@ struct Who<'a> {
     cancelled: &'a AtomicBool,
     interrupts: &'a AtomicU64,
     since: u64,
+    last_direct: &'a AtomicU64,
 }
 
 impl Who<'_> {
@@ -730,7 +880,11 @@ struct St {
     /// The link first given: credentials only go to its server.
     asked: Url,
     headers: Vec<(String, String)>,
+    /// Asks for a new link: the latest opener's.
+    renew: Option<Renew>,
     renewed_at: Option<Instant>,
+    /// Bumped each time the file is taken up again after its last handle went.
+    opener_gen: u64,
 
     // The memory ring.
     mem: HashMap<u64, MemBlock>,
@@ -764,24 +918,33 @@ struct St {
     filling: Option<(u64, Vec<u8>)>,
     /// The best tier it was read at while filling.
     filling_tier: ChunkTier,
-    /// The furthest point playback has read to.
+    /// The furthest point the stream's owner has read to.
     read_pos: u64,
+    /// The sequential reader the stream serves (id, tier), and when it last read.
+    owner: Option<(u64, ReadTier)>,
+    owner_seen: Instant,
+    /// Bytes the stream has brought, ever.
+    stream_bytes: u64,
+    /// The stream stopped for good on an error retrying can't mend, while at `gen`.
+    stream_error: Option<(u64, Error)>,
     /// Where the stream last moved to: its read-ahead grows with what is read past it.
     run_from: u64,
     play_pos: Option<u64>,
     resume_pos: Option<u64>,
     playing: bool,
-    /// The last chunk fetched on the short path for playback: reading the next one means a
-    /// new sequential run.
-    last_direct: Option<u64>,
     speed: u64,
     rate_at: Instant,
     rate_bytes: u64,
 
     // The short-range path.
-    inflight: HashSet<u64>,
+    /// Chunks being fetched → bytes of their fetch so far.
+    inflight: HashMap<u64, u64>,
     short_busy: bool,
+    /// The prefetcher holds the short path: a reader waiting may cut it off.
+    short_by_prefetch: bool,
     short_waiters: u32,
+    /// Bytes the short path has brought, ever.
+    short_bytes: u64,
     /// Sockets of short fetches under way: fetch id → (reader id, socket).
     direct: HashMap<u64, (u64, TcpStream)>,
     next_id: u64,
@@ -795,12 +958,20 @@ struct St {
     stats: SourceStats,
 }
 
+impl St {
+    /// Closed with its writes done: it never touches its files again.
+    fn retired(&self) -> bool {
+        self.closing && self.writer_gone
+    }
+}
+
 struct Core {
     key: CacheKey,
     len: u64,
     cs: u64,
     nchunks: u64,
     cfg: CacheConfig,
+    /// Timeouts (the first opener's). Headers and renewal live in `St`: the latest opener's.
     opts: HttpOptions,
     mgr: Weak<Mgr>,
     punch: bool,
@@ -816,21 +987,24 @@ struct Core {
     data_file: Option<File>,
     /// Bytes this file holds on disk, as the budget counts them.
     charged: AtomicU64,
+    /// Bumped to make the prefetcher give up the short path to a waiting reader.
+    prefetch_yield: AtomicU64,
     #[cfg(test)]
     fail_writes: AtomicBool,
 }
 
 impl Core {
-    fn new(mgr: &Arc<Mgr>, key: CacheKey, url: Url, http: HttpOptions) -> Core {
+    fn new(
+        mgr: &Arc<Mgr>,
+        key: CacheKey,
+        url: Url,
+        http: &HttpOptions,
+        disk: Option<SparseFile>,
+    ) -> Core {
         let cfg = mgr.cfg.clone();
         let cs = cfg.chunk_size.max(4096) as u64;
         let len = key.size;
         let nchunks = len.div_ceil(cs);
-        let disk = if mgr.disk_ok {
-            SparseFile::open(&cfg.dir, &key, cs as usize).ok()
-        } else {
-            None
-        };
         let data_file = disk.as_ref().and_then(|d| d.data_file().try_clone().ok());
         let disk = if data_file.is_some() { disk } else { None };
         let (disk_map, disk_bytes, disk_chunks) = match &disk {
@@ -846,7 +1020,9 @@ impl Core {
                 asked: url.clone(),
                 url,
                 headers: http.headers.clone(),
+                renew: http.renew.clone(),
                 renewed_at: None,
+                opener_gen: 0,
                 mem: HashMap::new(),
                 mem_used: 0,
                 tick: 0,
@@ -860,7 +1036,7 @@ impl Core {
                 writes_dropped: 0,
                 flush_req: 0,
                 flushed: 0,
-                writer_gone: false,
+                writer_gone: data_file.is_none(),
                 stream_alive: false,
                 stream_at: len,
                 gen: 0,
@@ -868,17 +1044,22 @@ impl Core {
                 filling: None,
                 filling_tier: ChunkTier::ReadAhead,
                 read_pos: 0,
+                owner: None,
+                owner_seen: Instant::now(),
+                stream_bytes: 0,
+                stream_error: None,
                 run_from: 0,
                 play_pos: None,
                 resume_pos: None,
                 playing: false,
-                last_direct: None,
                 speed: 0,
                 rate_at: Instant::now(),
                 rate_bytes: 0,
-                inflight: HashSet::new(),
+                inflight: HashMap::new(),
                 short_busy: false,
+                short_by_prefetch: false,
                 short_waiters: 0,
+                short_bytes: 0,
                 direct: HashMap::new(),
                 next_id: 0,
                 prefetch: VecDeque::new(),
@@ -893,7 +1074,7 @@ impl Core {
             len,
             cs,
             nchunks,
-            opts: http,
+            opts: http.clone(),
             cfg,
             mgr: Arc::downgrade(mgr),
             punch: mgr.punch,
@@ -903,6 +1084,7 @@ impl Core {
             disk: Mutex::new(disk),
             data_file,
             charged: AtomicU64::new(charged),
+            prefetch_yield: AtomicU64::new(0),
             #[cfg(test)]
             fail_writes: AtomicBool::new(false),
         }
@@ -920,22 +1102,83 @@ impl Core {
         self.cs.min(self.len.saturating_sub(idx * self.cs))
     }
 
-    /// A newer link to the same file, from a later open.
-    fn use_link(&self, url: Url) {
-        let mut s = self.lock();
-        if s.url != url {
-            s.headers = self.opts.headers.clone();
+    /// A later opener: its link, headers and renewal are used from now on, and a file that
+    /// was cancelled or is closing is made usable again (the stream and the prefetcher start
+    /// again when asked). True when the writer has finished and must be started again.
+    fn revive(&self, s: &mut St, url: Url, http: &HttpOptions) -> bool {
+        if s.cancelled || s.closing {
+            s.cancelled = false;
+            s.closing = false;
+            // A stream still winding down chooses where to read again, for new readers.
+            s.gen += 1;
+            s.owner = None;
+        }
+        let moved = s.asked != url;
+        if moved {
             s.asked = url.clone();
             s.url = url;
-            s.refused = None;
+            s.renewed_at = None;
+        }
+        if moved || !http.headers.is_empty() {
+            s.headers = http.headers.clone();
+        }
+        if http.renew.is_some() {
+            s.renew = http.renew.clone();
+        }
+        // Whatever stopped the last opener, this one gets a fresh try.
+        s.refused = None;
+        s.stream_error = None;
+        let respawn = self.data_file.is_some() && s.writer_gone;
+        if respawn {
+            s.writer_gone = false;
+        }
+        respawn
+    }
+
+    /// Starts the writer thread (none without a data file). If it can't start, the disk copy
+    /// stops and reading goes on from the network.
+    fn start_writer(self: &Arc<Self>) {
+        if self.data_file.is_none() {
+            return;
+        }
+        let w = self.clone();
+        let started = thread::Builder::new()
+            .name("cp-cache-write".into())
+            .spawn(move || w.writer())
+            .is_ok();
+        if !started {
+            let mut s = self.lock();
+            s.writer_gone = true;
+            self.degrade(&mut s, "could not start the disk writer");
+            let closing = s.closing;
+            drop(s);
+            if closing {
+                if let Some(m) = self.mgr.upgrade() {
+                    m.retire(self);
+                }
+            }
         }
     }
 
-    fn mark_writer_done(&self) {
+    /// A reader went: if it held the stream, the stream is free for another.
+    fn source_gone(&self, id: u64) {
         let mut s = self.lock();
-        s.writer_gone = true;
-        drop(s);
-        self.data.notify_all();
+        if s.owner.is_some_and(|(o, _)| o == id) {
+            s.owner = None;
+        }
+    }
+
+    /// May reader `id` (at `tier`) move the stream? Its owner may; another only when the
+    /// owner is gone or silent, or when playback takes it from a lesser reader.
+    fn may_steer(&self, s: &St, id: u64, tier: ReadTier) -> bool {
+        match s.owner {
+            None => true,
+            Some((o, _)) if o == id => true,
+            Some((_, ot)) => {
+                (tier == ReadTier::Playback && ot != ReadTier::Playback)
+                    || s.owner_seen.elapsed() >= OWNER_IDLE
+            }
+        }
     }
 
     fn stats(&self) -> SourceStats {
@@ -961,11 +1204,19 @@ impl Core {
         self.work.notify_all();
     }
 
-    /// The last handle went: stop the network; the writer finishes and retires the file.
-    fn close(self: &Arc<Self>) {
-        self.lock().closing = true;
+    /// The last handle of opening `gen` went: stop the network; the writer finishes and
+    /// retires the file. Nothing if the file was taken up again since.
+    fn close(self: &Arc<Self>, gen: u64) {
+        let done = {
+            let mut s = self.lock();
+            if s.opener_gen != gen {
+                return;
+            }
+            s.closing = true;
+            s.writer_gone
+        };
         self.cancel();
-        if self.data_file.is_none() {
+        if done {
             if let Some(m) = self.mgr.upgrade() {
                 m.retire(self);
             }
@@ -1005,11 +1256,17 @@ impl Core {
         }
     }
 
-    /// Playback read up to `offset + n`: the stream may run on.
-    fn advance(&self, s: &mut St, offset: u64, n: usize) {
+    /// A sequential reader read up to `offset + n`: the stream may run on, if it is that
+    /// reader's (or may become it).
+    fn advance(&self, s: &mut St, who: &Who, offset: u64, n: usize) {
+        if !self.may_steer(s, who.id, who.tier) {
+            return;
+        }
         // A cached chunk far ahead (an index near the end) says nothing about where playing is.
         let in_run = offset <= s.read_pos + self.cfg.read_ahead_bytes as u64;
         if in_run && offset + n as u64 > s.read_pos {
+            s.owner = Some((who.id, who.tier));
+            s.owner_seen = Instant::now();
             s.read_pos = offset + n as u64;
             s.playing = true;
             self.wake.notify_all();
@@ -1103,13 +1360,22 @@ impl Core {
                 }
             }
             if victim.is_none() && s.mem_used > cap * 2 {
-                // The writer can't keep up: lose the oldest unwritten chunk, not playback.
+                // The writer can't keep up: lose the oldest unwritten chunk, not playback. The
+                // chunk just added stays queued for the writer.
+                let mut kept = false;
                 while let Some(k) = s.dirty.pop_front() {
-                    if k != keep && s.mem.get(&k).is_some_and(|b| b.dirty) {
+                    if k == keep {
+                        kept = true;
+                        continue;
+                    }
+                    if s.mem.get(&k).is_some_and(|b| b.dirty) {
                         victim = Some(k);
                         s.writes_dropped += 1;
                         break;
                     }
+                }
+                if kept {
+                    s.dirty.push_front(keep);
                 }
             }
             let Some(v) = victim else { break };
@@ -1153,6 +1419,9 @@ impl Core {
     /// The rank of the first chunk this file would give up, if any.
     fn best_victim(&self) -> Option<(u8, u64)> {
         let s = self.lock();
+        if s.retired() {
+            return None;
+        }
         let pins = self.pins(&s);
         let mut best = None;
         for (i, &t) in s.disk_map.iter().enumerate() {
@@ -1169,12 +1438,16 @@ impl Core {
         best
     }
 
-    /// Drops at least `need` bytes of this file's chunks from disk (fewer if that is all it
-    /// may), least useful first, and up to `want` while they are as unimportant as the first:
-    /// batching never reaches into a more valuable class. Returns the bytes given back.
+    /// Drops up to `need` bytes of this file's chunks from disk, least useful first, and on
+    /// up to `want` to batch map writes, but only while they are as unimportant as the first:
+    /// it never reaches into a more valuable class (another file may have less valuable
+    /// chunks; the caller asks again). Returns the bytes given back.
     fn evict_batch(&self, need: u64, want: u64, punch: bool) -> u64 {
         let idxs: Vec<u64> = {
             let mut s = self.lock();
+            if s.retired() {
+                return 0;
+            }
             let pins = self.pins(&s);
             let mut cands: Vec<((u8, u64), u64)> = s
                 .disk_map
@@ -1197,7 +1470,7 @@ impl Core {
             let mut freed = 0;
             let mut idxs = Vec::new();
             for (rank, i) in cands {
-                if freed >= need && (freed >= want || Some(rank.0) != top) {
+                if Some(rank.0) != top || freed >= want.max(need) {
                     break;
                 }
                 freed += self.chunk_len(i);
@@ -1280,25 +1553,44 @@ impl Core {
 
     /// Points the stream at the first chunk from `offset` on that isn't cached (within the
     /// read-ahead), unless it is already there or about to be. Starts it the first time.
-    fn redirect(self: &Arc<Self>, s: &mut St, offset: u64) {
+    /// `by` (a reader's id and tier) becomes the stream's owner. Fails only when the stream
+    /// thread can't be started.
+    fn redirect(
+        self: &Arc<Self>,
+        s: &mut St,
+        offset: u64,
+        by: Option<(u64, ReadTier)>,
+    ) -> Result<()> {
         if s.cancelled {
-            return;
+            return Ok(());
         }
         let cs = self.cs;
-        s.read_pos = offset.min(self.len);
+        let ra = self.cfg.read_ahead_bytes as u64;
+        let offset = offset.min(self.len);
+        // A jump (a seek, or another reader taking over): the viewer's old place says nothing
+        // about the new one, and would pin everything between them until it is next set.
+        let jumped = offset.saturating_add(cs) < s.read_pos || offset > s.read_pos + ra;
+        if jumped {
+            s.play_pos = None;
+        }
+        if let Some(o) = by {
+            s.owner = Some(o);
+            s.owner_seen = Instant::now();
+        }
+        s.read_pos = offset;
         s.playing = true;
         let idx = offset / cs;
-        let span = (self.cfg.read_ahead_bytes as u64 / cs).max(1);
+        let span = (ra / cs).max(1);
         let mut first = idx;
         while first < self.nchunks && first - idx < span && self.has_chunk(s, first) {
             first += 1;
         }
-        let most = (self.cfg.read_ahead_bytes as u64 / 4).max(cs * 4);
+        let most = (ra / 4).max(cs * 4);
         let near = self.near(s, 0.5, most);
         let at = (first * cs).min(self.len);
         if s.stream_alive && (at == s.stream_at || self.stream_reaches(s, at, near)) {
             self.wake.notify_all();
-            return;
+            return Ok(());
         }
         s.gen += 1;
         s.stream_at = at;
@@ -1309,27 +1601,47 @@ impl Core {
         }
         if !s.stream_alive {
             let me = self.clone();
-            if thread::Builder::new()
+            thread::Builder::new()
                 .name("cp-cache-stream".into())
                 .spawn(move || me.stream())
-                .is_ok()
-            {
-                s.stream_alive = true;
-            }
+                .map_err(Error::Io)?;
+            s.stream_alive = true;
         }
         self.wake.notify_all();
+        Ok(())
     }
 
-    /// Waits for data, failing once nothing has arrived for the read timeout.
+    /// What shows a read of chunk `idx` getting closer: bytes the stream brings while it is
+    /// headed there, the chunk itself filling, a short fetch of it, and (`slot`, a read
+    /// waiting its turn on the short path) that path moving at all. Bytes for other chunks
+    /// (a thumbnail, a prefetch) don't count: they don't bring this read any closer.
+    fn progress(&self, s: &St, idx: u64, slot: bool) -> [u64; 4] {
+        let heading = s.stream_alive && s.stream_at <= (idx + 1) * self.cs;
+        [
+            if heading { s.stream_bytes } else { 0 },
+            match &s.filling {
+                Some((f, v)) if *f == idx => v.len() as u64,
+                _ => 0,
+            },
+            s.inflight.get(&idx).copied().unwrap_or(0),
+            if slot { s.short_bytes } else { 0 },
+        ]
+    }
+
+    /// Waits for data for chunk `idx`, failing once nothing has come closer for the read
+    /// timeout.
     fn wait_data<'a>(
         &self,
         s: MutexGuard<'a, St>,
         deadline: &mut Instant,
-        seen: &mut u64,
+        seen: &mut [u64; 4],
+        idx: u64,
+        slot: bool,
     ) -> Result<MutexGuard<'a, St>> {
         let now = Instant::now();
-        if s.stats.bytes_in != *seen {
-            *seen = s.stats.bytes_in;
+        let p = self.progress(&s, idx, slot);
+        if p != *seen {
+            *seen = p;
             *deadline = now + self.opts.read_timeout;
         }
         if now >= *deadline {
@@ -1362,16 +1674,21 @@ impl Core {
         let seq = who.tier.sequential();
         let mut deadline = Instant::now() + self.opts.read_timeout;
         let mut s = self.lock();
-        let mut seen = s.stats.bytes_in;
+        let mut seen = self.progress(&s, idx, false);
+        // The stream this read pointed (its `gen`): if that one fails for good, so does the read.
+        let mut pointed: Option<u64> = None;
         loop {
             if s.cancelled || who.gone() {
                 return Err(Error::Cancelled);
+            }
+            if s.owner.is_some_and(|(o, _)| o == who.id) {
+                s.owner_seen = Instant::now();
             }
             // In memory, or arriving now.
             if let Some(n) = self.mem_read(&mut s, idx, from, buf) {
                 self.promote(&mut s, idx, tier);
                 if seq {
-                    self.advance(&mut s, offset, n);
+                    self.advance(&mut s, who, offset, n);
                 }
                 return Ok(n);
             }
@@ -1385,7 +1702,7 @@ impl Core {
                     Ok(n) if n > 0 && s.disk_epoch == epoch => {
                         self.promote(&mut s, idx, tier);
                         if seq {
-                            self.advance(&mut s, offset, n);
+                            self.advance(&mut s, who, offset, n);
                         }
                         return Ok(n);
                     }
@@ -1406,33 +1723,55 @@ impl Core {
                 return Err(Error::Refused(m.clone()));
             }
             // Someone is already fetching it.
-            if s.inflight.contains(&idx) {
-                s = self.wait_data(s, &mut deadline, &mut seen)?;
+            if s.inflight.contains_key(&idx) {
+                s = self.wait_data(s, &mut deadline, &mut seen, idx, false)?;
                 continue;
             }
             if seq {
+                if let (Some(g), Some((eg, e))) = (pointed, &s.stream_error) {
+                    if *eg == g && !s.stream_alive {
+                        return Err(copy_error(e));
+                    }
+                }
+                let mine = self.may_steer(&s, who.id, who.tier);
                 let most = (self.cfg.read_ahead_bytes as u64 / 2).max(cs * 8);
                 let near = self.near(&s, 1.0, most);
                 if self.stream_reaches(&s, offset, near) {
-                    if offset > s.read_pos {
+                    if mine && offset > s.read_pos {
+                        s.owner = Some((who.id, who.tier));
+                        s.owner_seen = Instant::now();
                         s.read_pos = offset;
                     }
                     self.wake.notify_all();
-                    s = self.wait_data(s, &mut deadline, &mut seen)?;
+                    s = self.wait_data(s, &mut deadline, &mut seen, idx, false)?;
                     continue;
                 }
                 let in_order = offset >= s.read_pos && offset < s.read_pos + cs * 2;
-                if in_order || s.last_direct == Some(idx.wrapping_sub(1)) {
-                    // Reading on in order: that is the stream's job.
-                    s.last_direct = None;
-                    self.redirect(&mut s, offset);
+                let last = who.last_direct.load(Ordering::Relaxed);
+                let chained = last != NO_CHUNK && last.wrapping_add(1) == idx;
+                // Reading on in order is the stream's job, if this reader may move it. Another
+                // reader's stream is left alone: this one takes the short path.
+                if mine && (in_order || chained) {
+                    who.last_direct.store(NO_CHUNK, Ordering::Relaxed);
+                    self.redirect(&mut s, offset, Some((who.id, who.tier)))?;
+                    pointed = Some(s.gen);
                     continue;
                 }
             }
             // A one-off read (a probe, a thumbnail, an index far away): the short path.
             if s.short_busy {
+                if s.short_by_prefetch {
+                    // A reader comes before a prefetch: cut it off.
+                    self.prefetch_yield.fetch_add(1, Ordering::AcqRel);
+                    for (w, sock) in s.direct.values() {
+                        if *w == 0 {
+                            abort(sock);
+                        }
+                    }
+                    self.data.notify_all();
+                }
                 s.short_waiters += 1;
-                let r = self.wait_data(s, &mut deadline, &mut seen);
+                let r = self.wait_data(s, &mut deadline, &mut seen, idx, true);
                 match r {
                     Ok(g) => {
                         s = g;
@@ -1448,16 +1787,20 @@ impl Core {
             let mut n = 1;
             if who.tier != ReadTier::ProbeOrThumb {
                 let next = idx + 1;
-                if next < self.nchunks && !self.has_chunk(&s, next) && !s.inflight.contains(&next) {
+                if next < self.nchunks
+                    && !self.has_chunk(&s, next)
+                    && !s.inflight.contains_key(&next)
+                {
                     n = 2;
                 }
             }
             s.short_busy = true;
+            s.short_by_prefetch = false;
             for k in idx..idx + n {
-                s.inflight.insert(k);
+                s.inflight.insert(k, 0);
             }
             if seq {
-                s.last_direct = Some(idx + n - 1);
+                who.last_direct.store(idx + n - 1, Ordering::Relaxed);
             }
             drop(s);
             let got = self.fetch_chunks(idx, n, who);
@@ -1517,7 +1860,15 @@ impl Core {
                 read_timeout,
             }
             .exchange(&mut on_sock);
-            let reply = reply?;
+            let reply = match reply {
+                // Nothing there, inside a file of the size cached: not this file any more.
+                Err(Error::Eof) => {
+                    return Err(Error::Refused(
+                        "416: the server has no bytes where this file has them".into(),
+                    ))
+                }
+                r => r?,
+            };
             match reply {
                 Reply::Body(r) => {
                     if r.total.is_some_and(|t| t != self.len) {
@@ -1543,20 +1894,21 @@ impl Core {
     /// After `failed` was refused: asks for a new link, checks it is the same file, and uses
     /// it from now on. True when there is a new link to try.
     fn renew(&self, failed: &Url) -> bool {
-        let Some(renew) = self.opts.renew.clone() else {
-            return false;
-        };
-        {
+        let (renew, headers) = {
             let mut s = self.lock();
             if s.url != *failed {
                 return true;
             }
+            let Some(renew) = s.renew.clone() else {
+                return false;
+            };
             if s.cancelled || s.renewed_at.is_some_and(|t| t.elapsed() < RENEW_EVERY) {
                 return false;
             }
             s.renewed_at = Some(Instant::now());
-        }
-        let fresh = (renew.0)().and_then(|link| self.locate(&link));
+            (renew, s.headers.clone())
+        };
+        let fresh = (renew.0)().and_then(|link| self.locate(&link, &headers));
         let mut s = self.lock();
         match fresh {
             Ok(url) => {
@@ -1574,13 +1926,12 @@ impl Core {
     }
 
     /// Where `link` ends up after redirects, when it serves this same file.
-    fn locate(&self, link: &str) -> Result<Url> {
+    fn locate(&self, link: &str, headers: &[(String, String)]) -> Result<Url> {
         let mut url = Url::parse(link)?;
-        let headers = self.opts.headers.clone();
         for _ in 0..5 {
             let reply = Request {
                 url: &url,
-                headers: &headers,
+                headers,
                 from: 0,
                 to: Some(0),
                 connect_timeout: self.opts.connect_timeout,
@@ -1635,12 +1986,11 @@ impl Core {
                         }
                     },
                 )
-                .map(|(url, mut r)| (url, r.read_into(&mut v[got..])));
+                .map(|(url, mut r)| (url, self.read_counted(&mut r, &mut v[got..], idx, n)));
             self.lock().direct.remove(&id);
             let (url, failed) = match res {
                 Ok((url, (k, r))) => {
                     got += k;
-                    self.lock().stats.bytes_in += k as u64;
                     if k > 0 {
                         retry = Retry::start();
                     }
@@ -1685,6 +2035,39 @@ impl Core {
         };
         result?;
         Ok(v.chunks(self.cs as usize).map(Arc::<[u8]>::from).collect())
+    }
+
+    /// Reads a short fetch of chunks `idx..idx + n` into `buf` in steps, counting each step
+    /// for those chunks so readers waiting on them see it coming.
+    fn read_counted(
+        &self,
+        r: &mut Response,
+        buf: &mut [u8],
+        idx: u64,
+        n: u64,
+    ) -> (usize, Result<()>) {
+        let mut got = 0;
+        while got < buf.len() {
+            let end = (got + PROGRESS_STEP).min(buf.len());
+            let (k, res) = r.read_into(&mut buf[got..end]);
+            got += k;
+            if k > 0 {
+                let mut s = self.lock();
+                s.stats.bytes_in += k as u64;
+                s.short_bytes += k as u64;
+                for i in idx..idx + n {
+                    if let Some(p) = s.inflight.get_mut(&i) {
+                        *p += k as u64;
+                    }
+                }
+                drop(s);
+                self.data.notify_all();
+            }
+            if res.is_err() || got < end {
+                return (got, res);
+            }
+        }
+        (got, Ok(()))
     }
 
     fn stream_timeout(&self) -> Duration {
@@ -1756,6 +2139,15 @@ impl Core {
                     }
                     s = self.lock();
                     s.refused = Some(m);
+                    s.stream_alive = false;
+                    self.data.notify_all();
+                    return;
+                }
+                // Asking again would bring the same (a broken reply): the readers waiting on
+                // the stream fail now rather than at their timeout.
+                Err(e) if !e.is_transient() && !matches!(e, Error::Cancelled) => {
+                    s.error = Some(e.to_string());
+                    s.stream_error = Some((gen, e));
                     s.stream_alive = false;
                     self.data.notify_all();
                     return;
@@ -1857,6 +2249,7 @@ impl Core {
                         v.extend_from_slice(&scratch[..n]);
                     }
                     s.stream_at += n as u64;
+                    s.stream_bytes += n as u64;
                     s.stats.bytes_in += n as u64;
                     s.rate_bytes += n as u64;
                     // Whole: into the ring under the same lock, so no reader ever sees its
@@ -1942,17 +2335,10 @@ impl Core {
     }
 
     /// The prefetch thread: fetches queued ranges on the short path whenever no reader is
-    /// waiting for it.
+    /// waiting for it, and gives it up (the range goes back in the queue) when one comes.
     fn prefetcher(self: Arc<Self>) {
         let never = AtomicBool::new(false);
-        let ints = AtomicU64::new(0);
-        let who = Who {
-            id: 0,
-            tier: ReadTier::Prefetch,
-            cancelled: &never,
-            interrupts: &ints,
-            since: 0,
-        };
+        let no_chunk = AtomicU64::new(NO_CHUNK);
         loop {
             let (off, len) = {
                 let mut s = self.lock();
@@ -1971,7 +2357,8 @@ impl Core {
                         .0;
                 }
             };
-            let last = (off + len - 1) / self.cs;
+            let end = off + len;
+            let last = (end - 1) / self.cs;
             let mut k = off / self.cs;
             while k <= last {
                 let mut s = self.lock();
@@ -1992,24 +2379,36 @@ impl Core {
                     k += 1;
                     continue;
                 }
-                if s.inflight.contains(&k) || self.stream_reaches(&s, k * self.cs, self.cs * 2) {
+                if s.inflight.contains_key(&k) || self.stream_reaches(&s, k * self.cs, self.cs * 2)
+                {
                     k += 1;
                     continue;
                 }
-                let n = if k < last && !self.has_chunk(&s, k + 1) && !s.inflight.contains(&(k + 1))
-                {
-                    2
-                } else {
-                    1
-                };
+                let n =
+                    if k < last && !self.has_chunk(&s, k + 1) && !s.inflight.contains_key(&(k + 1))
+                    {
+                        2
+                    } else {
+                        1
+                    };
                 s.short_busy = true;
+                s.short_by_prefetch = true;
                 for i in k..k + n {
-                    s.inflight.insert(i);
+                    s.inflight.insert(i, 0);
                 }
                 drop(s);
+                let who = Who {
+                    id: 0,
+                    tier: ReadTier::Prefetch,
+                    cancelled: &never,
+                    interrupts: &self.prefetch_yield,
+                    since: self.prefetch_yield.load(Ordering::Acquire),
+                    last_direct: &no_chunk,
+                };
                 let got = self.fetch_chunks(k, n, &who);
                 let mut s = self.lock();
                 s.short_busy = false;
+                s.short_by_prefetch = false;
                 for i in k..k + n {
                     s.inflight.remove(&i);
                 }
@@ -2019,6 +2418,15 @@ impl Core {
                         for (i, b) in blocks.into_iter().enumerate() {
                             self.insert(&mut s, k + i as u64, b, ChunkTier::Prefetch);
                         }
+                    }
+                    // A reader wanted the short path: the rest of the range waits its turn.
+                    Err(Error::Cancelled) if !s.cancelled => {
+                        let at = k * self.cs;
+                        if s.prefetch.len() >= PREFETCH_QUEUE {
+                            s.prefetch.pop_back();
+                        }
+                        s.prefetch.push_front((at, end - at));
+                        break;
                     }
                     // Give up this range.
                     Err(_) => break,
@@ -2071,6 +2479,12 @@ impl Core {
                         continue;
                     }
                     if s.closing {
+                        // Decided under the lock: a file taken up again from here on starts
+                        // a new writer, and this one only retires (which then does nothing).
+                        s.writer_gone = true;
+                        // What is still in memory is let go: the file is closed.
+                        s.mem.clear();
+                        s.mem_used = 0;
                         break Job::Exit;
                     }
                     s = self
@@ -2145,13 +2559,6 @@ impl Core {
                 }
             }
         }
-        {
-            let mut s = self.lock();
-            s.writer_gone = true;
-            // What is still in memory is let go: the file is closed.
-            s.mem.clear();
-            s.mem_used = 0;
-        }
         self.data.notify_all();
         if let Some(m) = self.mgr.upgrade() {
             m.retire(&self);
@@ -2175,6 +2582,21 @@ impl Core {
         drop(d);
         self.charged.fetch_add(data.len() as u64, Ordering::Relaxed);
         Ok(true)
+    }
+}
+
+/// The same error again, for every reader that meets it.
+fn copy_error(e: &Error) -> Error {
+    match e {
+        Error::Io(e) => Error::Io(std::io::Error::new(e.kind(), e.to_string())),
+        Error::Http(m) => Error::Http(m.clone()),
+        Error::Refused(m) => Error::Refused(m.clone()),
+        Error::Malformed(m) => Error::Malformed(m.clone()),
+        Error::Unsupported(m) => Error::Unsupported(m.clone()),
+        Error::Platform(m) => Error::Platform(m.clone()),
+        Error::Cancelled => Error::Cancelled,
+        Error::Eof => Error::Eof,
+        Error::Bug(m) => Error::Bug(m.clone()),
     }
 }
 
@@ -2203,6 +2625,8 @@ mod tests {
         path: String,
         from: u64,
         to: Option<u64>,
+        /// The `X-Viewer` header, when sent.
+        viewer: Option<String>,
     }
 
     #[derive(Clone, Default)]
@@ -2211,6 +2635,12 @@ mod tests {
         pace: Duration,
         /// Paths answered with this status and no body.
         refuse: Vec<(String, u16)>,
+        /// Requests for the rest of the file (`bytes=N-`) are answered with this status.
+        open_status: Option<u16>,
+        /// ...or get a reply for other bytes than asked.
+        open_wrong_range: bool,
+        /// ...or get their headers, then nothing.
+        open_stall: bool,
     }
 
     /// A range server on localhost that logs every request.
@@ -2255,6 +2685,7 @@ mod tests {
             }
             let path = line.split_whitespace().nth(1).unwrap_or("/").to_string();
             let (mut from, mut to, mut close) = (0u64, None, false);
+            let mut viewer = None;
             loop {
                 let mut h = String::new();
                 if r.read_line(&mut h).unwrap_or(0) == 0 {
@@ -2272,12 +2703,22 @@ mod tests {
                 if h.starts_with("connection:") && h.contains("close") {
                     close = true;
                 }
+                if let Some(v) = h.strip_prefix("x-viewer:") {
+                    viewer = Some(v.trim().to_string());
+                }
             }
             asked.lock().unwrap().push(Asked {
                 path: path.clone(),
                 from,
                 to,
+                viewer,
             });
+            if to.is_none() {
+                if let Some(code) = cfg.open_status {
+                    let _ = write!(w, "HTTP/1.1 {code} Nope\r\nContent-Length: 0\r\n\r\n");
+                    return;
+                }
+            }
             if let Some((_, code)) = cfg.refuse.iter().find(|(p, _)| *p == path) {
                 let _ = write!(w, "HTTP/1.1 {code} Nope\r\nContent-Length: 0\r\n\r\n");
                 if close {
@@ -2291,11 +2732,20 @@ mod tests {
                 continue;
             }
             let end = to.map_or(len - 1, |t| t.min(len - 1));
+            let shown = if to.is_none() && cfg.open_wrong_range {
+                from + 1
+            } else {
+                from
+            };
             let head = format!(
-                "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {from}-{end}/{len}\r\nAccept-Ranges: bytes\r\n\r\n",
-                end - from + 1
+                "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {shown}-{end}/{len}\r\nAccept-Ranges: bytes\r\n\r\n",
+                end - shown + 1
             );
             if w.write_all(head.as_bytes()).is_err() {
+                return;
+            }
+            if to.is_none() && cfg.open_stall {
+                thread::sleep(Duration::from_secs(10));
                 return;
             }
             let mut at = from as usize;
@@ -2785,5 +3235,368 @@ mod tests {
             60_000,
         );
         assert_eq!(m.count(), before);
+    }
+
+    fn viewer(mgr: &CacheManager, name: &str) -> (Arc<Halt>, HttpOptions) {
+        let halt = Arc::new(Halt::default());
+        let http = HttpOptions {
+            headers: vec![("X-Viewer".into(), name.into())],
+            halt: Some(halt.clone()),
+            ..mgr.config().http.clone()
+        };
+        (halt, http)
+    }
+
+    #[test]
+    fn one_viewers_halt_never_stops_another() {
+        let data = Arc::new(pattern(2 << 20));
+        let m = mock(
+            data.clone(),
+            MockCfg {
+                refuse: vec![("/old".into(), 403)],
+                ..Default::default()
+            },
+        );
+        let dir = TempDir::new("cache-halt");
+        let mgr = CacheManager::new(config(&dir.0, 64 << 10));
+        let key = CacheKey::new("film-halt", data.len() as u64);
+        let (halt_a, http_a) = viewer(&mgr, "a");
+        let fa = mgr.open_with(key.clone(), &m.url("/f"), http_a).unwrap();
+        let a = fa.open_source(ReadTier::Playback);
+        read_range(&a, &data, 0, 200_000);
+
+        // B opens the same file with its own halt, an expired link, headers and renewal.
+        let renewed = Arc::new(AtomicUsize::new(0));
+        let (halt_b, http_b) = viewer(&mgr, "b");
+        let (r, fresh) = (renewed.clone(), m.url("/new"));
+        let http_b = HttpOptions {
+            renew: Some(Renew(Arc::new(move || {
+                r.fetch_add(1, Ordering::Relaxed);
+                Ok(fresh.clone())
+            }))),
+            ..http_b
+        };
+        let fb = mgr.open_with(key.clone(), &m.url("/old"), http_b).unwrap();
+        let b = fb.open_source(ReadTier::Playback);
+
+        halt_a.halt();
+        let mut buf = [0u8; 10];
+        assert!(matches!(a.read_at(0, &mut buf), Err(Error::Cancelled)));
+        // A reader opened through A's handle after its halt is cancelled too.
+        let late = fa.open_source(ReadTier::ProbeOrThumb);
+        assert!(matches!(late.read_at(0, &mut buf), Err(Error::Cancelled)));
+        drop((a, late));
+
+        // B reads on past what A fetched: through its link, renewed by its renewal, with its
+        // headers.
+        read_range(&b, &data, 1 << 20, 2 << 20);
+        assert!(!halt_b.is_set());
+        assert_eq!(renewed.load(Ordering::Relaxed), 1);
+        let asked = m.asked();
+        assert!(
+            asked
+                .iter()
+                .any(|q| q.path == "/new" && q.viewer.as_deref() == Some("b")),
+            "{asked:?}"
+        );
+
+        // C opens after A's halt fired: nothing of A's halt reaches it.
+        let (_halt_c, http_c) = viewer(&mgr, "c");
+        let fc = mgr.open_with(key, &m.url("/new"), http_c).unwrap();
+        read_one(
+            &fc.open_source(ReadTier::ProbeOrThumb),
+            &data,
+            1_500_000,
+            1000,
+        );
+        read_one(&fc.open_source(ReadTier::Playback), &data, 300_000, 1000);
+    }
+
+    #[test]
+    fn a_cancelled_file_opens_again() {
+        let data = Arc::new(pattern(2 << 20));
+        let m = mock(data.clone(), MockCfg::default());
+        let dir = TempDir::new("cache-revive");
+        let mgr = CacheManager::new(config(&dir.0, 64 << 10));
+        let key = CacheKey::new("film-revive", data.len() as u64);
+        let f = mgr.open(key.clone(), &m.url("/f")).unwrap();
+        let src = f.open_source(ReadTier::Playback);
+        read_range(&src, &data, 0, 300_000);
+        f.cancel();
+        let mut buf = [0u8; 10];
+        assert!(matches!(
+            src.read_at(1 << 20, &mut buf),
+            Err(Error::Cancelled)
+        ));
+        // Opened again while the cancelled handle is still held: it streams.
+        let f2 = mgr.open(key.clone(), &m.url("/f")).unwrap();
+        assert!(Arc::ptr_eq(&f.core, &f2.core));
+        let src2 = f2.open_source(ReadTier::Playback);
+        read_all(&src2, &data);
+        assert!(f2.flush(Duration::from_secs(20)));
+        assert_eq!(f2.coverage().present_chunks, f2.coverage().total_chunks);
+
+        // And cancelled, then closed by everyone, then opened again.
+        f2.cancel();
+        drop((src, src2, f, f2));
+        let f3 = mgr.open(key, &m.url("/f")).unwrap();
+        let thumb = f3.open_source(ReadTier::ProbeOrThumb);
+        read_one(&thumb, &data, 1_700_000, 5000);
+    }
+
+    #[test]
+    fn reopening_a_closing_file_takes_up_its_coordinator() {
+        let data = Arc::new(pattern(2 << 20));
+        let m = mock(data.clone(), MockCfg::default());
+        let dir = TempDir::new("cache-adopt");
+        let mgr = CacheManager::new(config(&dir.0, 64 << 10));
+        let key = CacheKey::new("film-adopt", data.len() as u64);
+        let f = mgr.open(key.clone(), &m.url("/f")).unwrap();
+        let core = f.core.clone();
+        // The writer is kept off the disk: closing, it can't finish.
+        let held = core.disk();
+        let src = f.open_source(ReadTier::Playback);
+        read_range(&src, &data, 0, 1 << 20);
+        drop((src, f));
+        assert!(core.lock().closing);
+        assert!(!core.lock().writer_gone);
+
+        let f2 = mgr.open(key.clone(), &m.url("/f")).unwrap();
+        assert!(Arc::ptr_eq(&f2.core, &core), "a second coordinator");
+        assert!(!core.lock().closing);
+        assert_eq!(mgr.mgr.lock().active.len(), 1);
+        drop(held);
+        let src2 = f2.open_source(ReadTier::Playback);
+        read_all(&src2, &data);
+        assert!(f2.flush(Duration::from_secs(20)));
+        let cov = f2.coverage();
+        assert_eq!(cov.present_chunks, cov.total_chunks, "{cov:?}");
+        drop((src2, f2, core));
+        assert!(mgr.wait_closed(&key, Duration::from_secs(5)));
+
+        // Its files were kept whole: a new manager serves it all from disk.
+        let before = m.count();
+        let mgr = CacheManager::new(config(&dir.0, 64 << 10));
+        let f = mgr.open(key, &m.url("/f")).unwrap();
+        assert!(f.missing_ranges().is_empty(), "{:?}", f.missing_ranges());
+        read_all(&f.open_source(ReadTier::Playback), &data);
+        assert_eq!(m.count(), before);
+    }
+
+    #[test]
+    fn a_broken_reply_fails_waiting_reads_at_once() {
+        let data = Arc::new(pattern(1 << 20));
+        let dir = TempDir::new("cache-fatal");
+        for (cfg, what) in [
+            (
+                MockCfg {
+                    open_status: Some(416),
+                    ..Default::default()
+                },
+                "416",
+            ),
+            (
+                MockCfg {
+                    open_wrong_range: true,
+                    ..Default::default()
+                },
+                "wrong range",
+            ),
+        ] {
+            let m = mock(data.clone(), cfg);
+            let mgr = CacheManager::new(config(&dir.0.join(what.replace(' ', "-")), 64 << 10));
+            let f = mgr
+                .open(CacheKey::new("film-fatal", data.len() as u64), &m.url("/f"))
+                .unwrap();
+            let src = f.open_source(ReadTier::Playback);
+            let t = Instant::now();
+            let mut buf = [0u8; 100];
+            let r = src.read_at(0, &mut buf);
+            match what {
+                "416" => assert!(matches!(r, Err(Error::Refused(_))), "{what}: {r:?}"),
+                _ => assert!(matches!(r, Err(Error::Unsupported(_))), "{what}: {r:?}"),
+            }
+            // Well before the read timeout (5 s).
+            assert!(
+                t.elapsed() < Duration::from_secs(2),
+                "{what}: {:?}",
+                t.elapsed()
+            );
+        }
+    }
+
+    #[test]
+    fn a_stalled_stream_times_out_while_thumbnails_arrive() {
+        let data = Arc::new(pattern(4 << 20));
+        let m = mock(
+            data.clone(),
+            MockCfg {
+                open_stall: true,
+                pace: Duration::from_millis(20),
+                ..Default::default()
+            },
+        );
+        let dir = TempDir::new("cache-stall");
+        let cs = 16usize << 10;
+        let mut cfg = config(&dir.0, cs);
+        cfg.http.read_timeout = Duration::from_secs(1);
+        let mgr = CacheManager::new(cfg);
+        let f = mgr
+            .open(CacheKey::new("film-stall", data.len() as u64), &m.url("/f"))
+            .unwrap();
+        // Thumbnails keep arriving all along, for other chunks.
+        let stop = Arc::new(AtomicBool::new(false));
+        let (thumb, d, st) = (
+            f.open_source(ReadTier::ProbeOrThumb),
+            data.clone(),
+            stop.clone(),
+        );
+        let h = thread::spawn(move || {
+            let mut k = 64usize;
+            while !st.load(Ordering::Relaxed) && (k + 1) * cs < d.len() {
+                read_one(&thumb, &d, k * cs, 100);
+                k += 1;
+            }
+        });
+        thread::sleep(Duration::from_millis(100));
+        let src = f.open_source(ReadTier::Playback);
+        let t = Instant::now();
+        let mut buf = [0u8; 100];
+        let r = src.read_at(0, &mut buf);
+        let took = t.elapsed();
+        let still = !h.is_finished();
+        stop.store(true, Ordering::Relaxed);
+        h.join().unwrap();
+        assert!(
+            matches!(&r, Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::TimedOut),
+            "{r:?}"
+        );
+        assert!(took < Duration::from_secs(3), "{took:?}");
+        assert!(still, "the thumbnails ended first: the test proves nothing");
+    }
+
+    #[test]
+    fn two_sequential_readers_dont_take_turns_with_the_stream() {
+        let data = Arc::new(pattern(8 << 20));
+        let m = mock(
+            data.clone(),
+            MockCfg {
+                pace: Duration::from_millis(1),
+                ..Default::default()
+            },
+        );
+        let dir = TempDir::new("cache-owner");
+        let mgr = CacheManager::new(config(&dir.0, 64 << 10));
+        let f = mgr
+            .open(CacheKey::new("film-owner", data.len() as u64), &m.url("/f"))
+            .unwrap();
+        let go = Arc::new(std::sync::Barrier::new(2));
+        let hs: Vec<_> = [(0usize, 2usize << 20), (4 << 20, 6 << 20)]
+            .into_iter()
+            .map(|(a, b)| {
+                let (src, d, go) = (f.open_source(ReadTier::Playback), data.clone(), go.clone());
+                thread::spawn(move || {
+                    go.wait();
+                    read_range(&src, &d, a, b);
+                })
+            })
+            .collect();
+        for h in hs {
+            h.join().unwrap();
+        }
+        let streams: Vec<_> = m.asked().into_iter().filter(|a| a.to.is_none()).collect();
+        assert!(streams.len() <= 4, "{streams:?}");
+    }
+
+    #[test]
+    fn eviction_takes_another_files_thumbnails_before_this_files_playback() {
+        let data = Arc::new(pattern(4 << 20));
+        let m = mock(data.clone(), MockCfg::default());
+        let dir = TempDir::new("cache-tiers");
+        let cs = 16usize << 10;
+        let mgr = CacheManager::new(CacheConfig {
+            max_bytes: 4 << 20,
+            back_pin_bytes: 16 << 10,
+            read_ahead_bytes: 64 << 10,
+            ..config(&dir.0, cs)
+        });
+        if !mgr.punch_hole_supported() {
+            return;
+        }
+        // A: watched chunks, and one thumbnail far from the viewer.
+        let fa = mgr
+            .open(CacheKey::new("film-a", data.len() as u64), &m.url("/a"))
+            .unwrap();
+        let a = fa.open_source(ReadTier::Playback);
+        read_range(&a, &data, 0, 512 << 10);
+        let ta = fa.open_source(ReadTier::ProbeOrThumb);
+        read_one(&ta, &data, 3_900_000, 1000);
+        // B: thumbnails only.
+        let fb = mgr
+            .open(CacheKey::new("film-b", data.len() as u64), &m.url("/b"))
+            .unwrap();
+        let tb = fb.open_source(ReadTier::ProbeOrThumb);
+        let b_thumbs = [100_000usize, 300_000, 500_000];
+        for &o in &b_thumbs {
+            read_one(&tb, &data, o, 1000);
+        }
+        assert!(fa.flush(Duration::from_secs(20)) && fb.flush(Duration::from_secs(20)));
+        assert_eq!(
+            fa.chunk_tier(3_900_000 / cs as u64),
+            Some(ChunkTier::ProbeOrThumb)
+        );
+        for i in 0..28 {
+            assert_eq!(fa.chunk_tier(i), Some(ChunkTier::Playback), "chunk {i}");
+        }
+
+        // Room for three more chunks than the budget has: four thumbnails can go.
+        let need = (4u64 << 20) - mgr.disk_usage() + 3 * cs as u64;
+        assert!(matches!(mgr.mgr.reserve(need), Room::Ok));
+        assert_eq!(fa.chunk_tier(3_900_000 / cs as u64), None);
+        for &o in &b_thumbs {
+            assert_eq!(fb.chunk_tier((o / cs) as u64), None, "B's thumbnail at {o}");
+        }
+        for i in 0..28 {
+            assert_eq!(fa.chunk_tier(i), Some(ChunkTier::Playback), "A's chunk {i}");
+        }
+    }
+
+    #[test]
+    fn overflowing_memory_keeps_the_newest_chunk_queued() {
+        let dir = TempDir::new("cache-overflow");
+        let cs = 16usize << 10;
+        let mgr = CacheManager::new(CacheConfig {
+            mem_ring_bytes: 0,
+            ..config(&dir.0, cs)
+        });
+        // Never asked: the chunks come from the test.
+        let f = mgr
+            .open(CacheKey::new("film-over", 1 << 20), "http://10.0.0.1/f")
+            .unwrap();
+        let c = &f.core;
+        {
+            let mut s = c.lock();
+            // Nine chunks not written yet (the writer waits on our lock): over twice the
+            // ring's 64 KiB. Chunk 0 is the one just added, and first in the writer's queue.
+            for i in 0..9u64 {
+                s.mem.insert(
+                    i,
+                    MemBlock {
+                        data: vec![i as u8; cs].into(),
+                        tier: ChunkTier::Playback,
+                        dirty: true,
+                        used_at: i,
+                    },
+                );
+                s.mem_used += cs;
+                s.dirty.push_back(i);
+            }
+            c.trim(&mut s, 0);
+            assert!(s.writes_dropped > 0);
+            assert!(s.dirty.contains(&0), "{:?}", s.dirty);
+            assert!(s.mem.get(&0).is_some_and(|b| b.dirty));
+        }
+        assert!(f.flush(Duration::from_secs(20)));
+        assert_eq!(f.chunk_tier(0), Some(ChunkTier::Playback));
     }
 }

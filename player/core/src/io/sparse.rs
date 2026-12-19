@@ -164,6 +164,14 @@ impl SparseFile {
             }
             _ => {
                 // Nothing trustworthy: start empty, and give back whatever the old data held.
+                // The old map goes first and for good: left beside the emptied data file, a
+                // later open would find it valid (the length matches again) and serve holes
+                // as the file's bytes.
+                match fs::remove_file(&f.map_path) {
+                    Ok(()) => sync_dir(&f.map_path),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
+                }
                 f.data.set_len(0)?;
                 f.data.set_len(key.size)?;
                 f.dirty = true;
@@ -312,6 +320,9 @@ impl SparseFile {
         }
         self.write_map(&self.saved.clone())?;
         if punch {
+            // The rename must be durable before the bytes go: a crash could otherwise bring
+            // back the old map over the new holes.
+            sync_dir(&self.map_path);
             for idx in gone {
                 let _ = punch_hole(&self.data, idx * self.chunk, self.chunk_len(idx));
             }
@@ -355,6 +366,14 @@ impl SparseFile {
     pub fn remove(self) -> io::Result<()> {
         let _ = fs::remove_file(&self.map_path);
         fs::remove_file(&self.data_path)
+    }
+}
+
+/// Makes a change to the folder holding `path` (a rename, a deletion) durable, as far as the
+/// platform lets us: best effort, an error changes nothing.
+fn sync_dir(path: &Path) {
+    if let Some(dir) = path.parent() {
+        let _ = File::open(dir).and_then(|d| d.sync_all());
     }
 }
 
@@ -732,13 +751,42 @@ pub(super) mod tests {
         fs::write(&map, &good[..good.len() / 2]).unwrap();
         assert_eq!(SparseFile::open(&dir.0, &key, 1024).unwrap().present(), 0);
 
-        // Missing.
-        fs::remove_file(&map).unwrap();
+        // Missing (the open before already deleted the bad one).
+        assert!(!map.exists());
         assert_eq!(SparseFile::open(&dir.0, &key, 1024).unwrap().present(), 0);
 
         // For another chunk size.
         fs::write(&map, &good).unwrap();
         assert_eq!(SparseFile::open(&dir.0, &key, 2048).unwrap().present(), 0);
+    }
+
+    #[test]
+    fn a_reset_data_file_never_keeps_its_old_map() {
+        let dir = TempDir::new("sparse-reset");
+        let key = CacheKey::new("film-r", 8192);
+        let mut f = SparseFile::open(&dir.0, &key, 1024).unwrap();
+        for i in 0..8 {
+            f.write_chunk(i, &bytes(1024, i as u8), ChunkTier::Playback)
+                .unwrap();
+        }
+        f.checkpoint().unwrap();
+        let (data, map) = (f.data_path().to_path_buf(), f.map_path().to_path_buf());
+        drop(f);
+        // The data file is the wrong length (cut short by a crash, or another tool).
+        OpenOptions::new()
+            .write(true)
+            .open(&data)
+            .unwrap()
+            .set_len(100)
+            .unwrap();
+        let f = SparseFile::open(&dir.0, &key, 1024).unwrap();
+        assert_eq!(f.present(), 0);
+        assert!(!map.exists(), "the old map outlived the reset");
+        // Closed without writing anything: the next open must not trust the old map.
+        drop(f);
+        let f = SparseFile::open(&dir.0, &key, 1024).unwrap();
+        assert_eq!(f.present(), 0);
+        assert_eq!(f.missing_ranges(), vec![(0, 8192)]);
     }
 
     #[test]
