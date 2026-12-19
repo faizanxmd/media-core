@@ -573,3 +573,105 @@ fn v2_scrub_strips_for_library_and_cloud_files() {
     assert!(!s.state.join("thumbs").read_dir().unwrap().any(|_| true));
     drop(s.lib);
 }
+#[test]
+fn audit_cache_ownership() {
+    use coreplayer::io::{ByteSource, CacheConfig, CacheKey, CacheManager, ReadTier};
+    let lib = Library::new();
+    let dir = lib.dir.join("shared");
+    touch(&dir, "notes.map", b"user map");
+    touch(&dir, "archive.data", &vec![42; 524288]);
+    let mut cfg = CacheConfig::new(&dir);
+    cfg.max_bytes = 524288;
+    cfg.min_free_bytes = 0;
+    let m = CacheManager::new(cfg);
+    let cdn = common::serve(Arc::new(vec![9u8; 524288]), common::Mood::Good);
+    let file = m.open(CacheKey::new("audit", 524288), &cdn.url).unwrap();
+    let src = file.open_source(ReadTier::ProbeOrThumb);
+    assert!(src.read_at(0, &mut [0u8; 1024]).unwrap() > 0);
+    file.flush(Duration::from_secs(3));
+    assert_eq!(
+        (
+            dir.join("notes.map").exists(),
+            dir.join("archive.data").exists()
+        ),
+        (true, true),
+        "unrelated .map and .data survival"
+    );
+}
+
+#[test]
+fn audit_cache_throughput() {
+    use coreplayer::io::{ByteSource, CacheConfig, CacheKey, CacheManager, ReadTier};
+    let lib = Library::new();
+    let cfg = CacheConfig::new(lib.dir.join("speed"));
+    let m = CacheManager::new(cfg);
+    let pattern = Arc::new(common::pattern(48 << 20));
+    let cdn = common::serve(pattern.clone(), common::Mood::Trickles(9_000_000));
+    let key = CacheKey::new("speed", pattern.len() as u64);
+    let file = m.open(key.clone(), &cdn.url).unwrap();
+    let src = file.open_source(ReadTier::Playback);
+    let start = Instant::now();
+    let mut off = 0;
+    let mut block = vec![0u8; 65536];
+    src.will_read(0);
+    while off < 32 << 20 {
+        let n = src.read_at(off as u64, &mut block).unwrap();
+        assert!(n > 0);
+        assert_eq!(&block[..n], &pattern[off..off + n]);
+        off += n;
+    }
+    eprintln!(
+        "32 MiB sequential, rate {:.2} Mbit/s, requests {}",
+        (off as f64) * 8. / start.elapsed().as_secs_f64() / 1e6,
+        cdn.asked.lock().unwrap().len()
+    );
+    assert!(file.flush(Duration::from_secs(5)));
+    drop(src);
+    drop(file);
+    assert!(m.wait_closed(&key, Duration::from_secs(5)));
+    let count = cdn.asked.lock().unwrap().len();
+    let file = m.open(key, &cdn.url).unwrap();
+    let src = file.open_source(ReadTier::ProbeOrThumb);
+    let start = Instant::now();
+    for mib in [22usize, 4, 30, 8, 2, 21, 17, 26] {
+        let x = mib << 20;
+        let n = src.read_at(x as u64, &mut block).unwrap();
+        assert_eq!(n, 65536);
+        assert_eq!(&block[..n], &pattern[x..x + n]);
+    }
+    eprintln!(
+        "Reopened, 8 x 64 KiB random disk reads {:?}, additional requests {}",
+        start.elapsed(),
+        cdn.asked.lock().unwrap().len() - count
+    );
+    assert_eq!(cdn.asked.lock().unwrap().len(), count);
+}
+
+#[test]
+fn stale_cache_snapshot_is_not_shown_as_available() {
+    let s = setup(false, |_| {});
+    let item = cloud_film(&s);
+    let app = s.core.app();
+    let resolved = app.library.resolve_v1_id(item.s("id")).unwrap().unwrap();
+    let file = resolved.file.unwrap();
+    app.library
+        .upsert_sparse_cache(&file.id, "gone", file.size_bytes)
+        .unwrap();
+    let page = get(
+        s.api(),
+        &format!("/api/v2/title/{}", resolved.title.id),
+        Some(ADMIN),
+    )
+    .json();
+    let edition = &page.get("title").unwrap().get("editions").unwrap().arr()[0];
+    let file = &edition.get("files").unwrap().arr()[0];
+    assert_eq!(file.get("cache_coverage").and_then(Value::num), Some(0.0));
+    let cached = file
+        .get("locations")
+        .unwrap()
+        .arr()
+        .iter()
+        .find(|v| v.get("cached_bytes").is_some())
+        .unwrap();
+    assert_eq!(cached.get("available").and_then(Value::bool), Some(false));
+}

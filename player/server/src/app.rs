@@ -24,7 +24,7 @@ use crate::tmdb::Tmdb;
 use crate::torbox::TorBox;
 use crate::watch::{WState, Watch};
 use coreplayer::io::{CacheConfig, CacheManager, FileSource, ReadTier, Source};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -99,7 +99,8 @@ impl CacheSettings {
         }
         let dir = self
             .dir
-            .clone()
+            .as_ref()
+            .map(|d| d.join("media-core-v2"))
             .or_else(|| state.map(|s| s.join("v2").join("cache")))?;
         let mut cfg = CacheConfig::new(dir);
         cfg.max_bytes = self.max_bytes;
@@ -315,6 +316,37 @@ impl App {
     pub fn with_cache(mut self, cache: Option<Arc<CacheManager>>) -> App {
         self.cache = cache;
         self
+    }
+
+    /// Inspect cache maps outside the library lock. A stream's close-time
+    /// snapshot can predate both the last writes and subsequent eviction.
+    pub(crate) fn title_v2_json(
+        &self,
+        id: &str,
+        profile: Option<&str>,
+    ) -> crate::library::Result<crate::json::Value> {
+        let mut coverage = HashMap::new();
+        for edition in self.library.editions(id)? {
+            for file in self.library.files(&edition.id)? {
+                let Some(identity) = file.identity_key.strip_prefix("torbox:") else {
+                    continue;
+                };
+                let mut parts = identity.split(':');
+                let (Some(hash), Some(fid), Some(size)) =
+                    (parts.next(), parts.next(), parts.next())
+                else {
+                    continue;
+                };
+                let Ok(size) = size.parse() else { continue };
+                let key = coreplayer::io::CacheKey::new(format!("tb_{hash}_{fid}"), size);
+                let bytes = self
+                    .cache
+                    .as_ref()
+                    .map_or(0, |cache| cache.cached_bytes(&key));
+                coverage.insert(file.id, bytes as i64);
+            }
+        }
+        self.library.title_with_coverage(id, profile, &coverage)
     }
 
     /// `<state>/v2`, where all v2 state lives.

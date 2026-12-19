@@ -232,6 +232,21 @@ impl CacheManager {
         self.mgr.lock().total()
     }
 
+    /// Current coverage for a status request, including writes since the last checkpoint.
+    pub fn cached_bytes(&self, key: &CacheKey) -> u64 {
+        let active = self
+            .mgr
+            .lock()
+            .active
+            .get(key)
+            .and_then(|a| a.core.upgrade());
+        if let Some(core) = active {
+            return core.lock().disk_bytes;
+        }
+        let cfg = self.config();
+        SparseFile::saved_bytes(&cfg.dir, key, cfg.chunk_size.max(4096)).unwrap_or_default()
+    }
+
     /// Opens `key` at `url` with the manager's HTTP options.
     pub fn open(&self, key: CacheKey, url: &str) -> Result<Arc<CachedFile>> {
         self.open_with(key, url, self.mgr.cfg.http.clone())
@@ -513,9 +528,7 @@ impl Mgr {
 /// Can files be made in `dir`?
 fn writable(dir: &Path) -> bool {
     let p = dir.join(format!(".write-probe-{}", std::process::id()));
-    let ok = File::create(&p).is_ok();
-    let _ = fs::remove_file(&p);
-    ok
+    File::create_new(&p).is_ok() && fs::remove_file(&p).is_ok()
 }
 
 /// The cache files already in `dir`, tidying leftovers of a crash on the way.
@@ -527,7 +540,20 @@ fn scan(dir: &Path) -> Vec<Inactive> {
     let mut maps = Vec::new();
     for e in entries.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
-        if name.ends_with(".map.tmp") || name.starts_with(".punch-probe") {
+        // A configured directory can also contain unrelated data and source maps.
+        let Some((_, digest)) = name.strip_prefix("mc2-").and_then(|n| n.rsplit_once('-')) else {
+            continue;
+        };
+        let Some((hash, _)) = digest.split_once('.') else {
+            continue;
+        };
+        if hash.len() != 16
+            || !hash.bytes().all(|b| b.is_ascii_hexdigit())
+            || !e.file_type().is_ok_and(|t| t.is_file())
+        {
+            continue;
+        }
+        if name.ends_with(".map.tmp") {
             let _ = fs::remove_file(e.path());
         } else if let Some(stem) = name.strip_suffix(".data") {
             let Ok(md) = e.metadata() else { continue };
@@ -2830,6 +2856,7 @@ mod tests {
         let cov = f.coverage();
         assert_eq!(cov.present_chunks, cov.total_chunks);
         assert_eq!(cov.cached_bytes, data.len() as u64);
+        assert_eq!(mgr.cached_bytes(&key), cov.cached_bytes);
         assert!(!cov.disk_degraded);
         assert!(f.missing_ranges().is_empty());
         // Playing in order is one stream, not a request per chunk.
@@ -2841,6 +2868,7 @@ mod tests {
         drop(f);
         assert!(mgr.wait_closed(&key, Duration::from_secs(5)));
 
+        assert_eq!(mgr.cached_bytes(&key), cov.cached_bytes);
         // A new manager on the same folder, as after a restart: everything comes from disk.
         let mgr = CacheManager::new(config(&dir.0, 64 << 10));
         let f = mgr.open(key.clone(), &m.url("/film")).unwrap();

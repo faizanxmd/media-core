@@ -56,7 +56,7 @@ impl CacheKey {
                     '_'
                 }
             })
-            .take(64)
+            .take(60)
             .collect();
         // Never hidden, never `.` or `..`.
         while safe.starts_with('.') {
@@ -65,7 +65,7 @@ impl CacheKey {
         let mut h = Fnv::new();
         h.write(self.id.as_bytes());
         h.write(&self.size.to_le_bytes());
-        format!("{safe}-{:016x}", h.finish())
+        format!("mc2-{safe}-{:016x}", h.finish())
     }
 }
 
@@ -125,6 +125,25 @@ pub struct SparseFile {
 }
 
 impl SparseFile {
+    /// Inspect a closed file without creating, truncating or repairing anything.
+    pub(super) fn saved_bytes(dir: &Path, key: &CacheKey, chunk: usize) -> Option<u64> {
+        let stem = key.file_stem();
+        let map = fs::read(dir.join(format!("{stem}.map"))).ok()?;
+        if fs::metadata(dir.join(format!("{stem}.data"))).ok()?.len() != key.size {
+            return None;
+        }
+        let chunks = key.size.div_ceil(chunk as u64) as usize;
+        let states = parse_map(&map, key.size, chunk as u32, chunks)?;
+        Some(
+            states
+                .iter()
+                .enumerate()
+                .filter(|(_, state)| **state != 0)
+                .map(|(i, _)| (key.size - (i * chunk) as u64).min(chunk as u64))
+                .sum(),
+        )
+    }
+
     /// Opens (or creates) `key`'s files in `dir`. A map that can't be used is replaced by an
     /// empty one, and the data file's old bytes are let go.
     pub fn open(dir: &Path, key: &CacheKey, chunk: usize) -> io::Result<SparseFile> {
@@ -557,12 +576,15 @@ pub fn probe_punch_hole(dir: &Path) -> bool {
         std::process::id(),
         N.fetch_add(1, Ordering::Relaxed)
     ));
+    let Ok(f) = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)
+    else {
+        return false;
+    };
     let probe = || -> io::Result<bool> {
-        let f = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&path)?;
         let len = 1u64 << 20;
         f.write_all_at(&vec![0xA5u8; len as usize], 0)?;
         f.sync_data()?;

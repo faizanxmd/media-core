@@ -831,7 +831,7 @@ pub fn handle(core: &Handle, local: SocketAddr, req: &Request) -> Response {
                 return err(403, "admin");
             }
             let profile = app.profile_id(selected_profile(req));
-            match app.library.title_v2_json(id, profile.as_deref()) {
+            match app.title_v2_json(id, profile.as_deref()) {
                 Ok(v) => json(200, &map(vec![("title", v)])),
                 Err(e) => library_err(&e),
             }
@@ -981,7 +981,7 @@ fn editions(app: &crate::app::App, req: &Request, action: &str) -> Response {
     };
     let profile = app.profile_id(selected_profile(req));
     match res {
-        Ok(Some(title)) => match lib.title_v2_json(&title, profile.as_deref()) {
+        Ok(Some(title)) => match app.title_v2_json(&title, profile.as_deref()) {
             Ok(v) => json(200, &map(vec![("ok", true.into()), ("title", v)])),
             Err(e) => library_err(&e),
         },

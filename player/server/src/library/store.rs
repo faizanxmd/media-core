@@ -1043,6 +1043,15 @@ impl Library {
     /// A title as `/api/v2` shows it: its editions with their files and where each is
     /// stored, merge hints, children, and (with a profile) watch progress.
     pub fn title_v2_json(&self, title_id: &str, profile_id: Option<&str>) -> Result<Value> {
+        self.title_with_coverage(title_id, profile_id, &Default::default())
+    }
+
+    pub(crate) fn title_with_coverage(
+        &self,
+        title_id: &str,
+        profile_id: Option<&str>,
+        coverage: &std::collections::HashMap<String, i64>,
+    ) -> Result<Value> {
         let c = self.lock();
         let t = need_title(&c, title_id)?;
         let mut v = t.to_json();
@@ -1055,12 +1064,23 @@ impl Library {
                 let mut files = Vec::new();
                 for f in files_of(&c, &e.id)? {
                     let mut fv = f.to_json();
-                    let locs = locations_of(&c, &f.id)?;
-                    let cached = locs
-                        .iter()
-                        .filter(|l| l.kind == StorageKind::ManagedSparseCache && l.available)
-                        .filter_map(|l| l.cached_bytes)
-                        .max();
+                    let mut locs = locations_of(&c, &f.id)?;
+                    let current = coverage.get(&f.id).copied();
+                    if let Some(bytes) = current {
+                        for loc in locs
+                            .iter_mut()
+                            .filter(|l| l.kind == StorageKind::ManagedSparseCache)
+                        {
+                            loc.cached_bytes = Some(bytes);
+                            loc.available = bytes > 0;
+                        }
+                    }
+                    let cached = current.or_else(|| {
+                        locs.iter()
+                            .filter(|l| l.kind == StorageKind::ManagedSparseCache && l.available)
+                            .filter_map(|l| l.cached_bytes)
+                            .max()
+                    });
                     if let Some(b) = cached.filter(|_| f.size_bytes > 0) {
                         let ratio = (b as f64 / f.size_bytes as f64).clamp(0.0, 1.0);
                         fv.push("cache_coverage", (ratio * 1000.0).round() / 1000.0);
