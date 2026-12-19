@@ -40,6 +40,10 @@ const RETRY_FOR: Duration = Duration::from_secs(8);
 const PROGRESS_STEP: usize = 16 << 10;
 /// Longest the stream's socket may stay silent before it reconnects.
 const STREAM_SILENCE: Duration = Duration::from_secs(7);
+/// A silent open-ended playback request gets one quick retry as a finite range.
+/// Keep the normal silence allowance on that retry for a slow origin.
+const PLAYBACK_SILENCE: Duration = Duration::from_millis(1250);
+const RECOVERY_RANGE: u64 = 4 << 20;
 /// A link is asked for again at most this often.
 const RENEW_EVERY: Duration = Duration::from_secs(10);
 /// The map is written at least this often while chunks are being written...
@@ -893,7 +897,7 @@ impl Pins {
 }
 
 struct MemBlock {
-    data: Arc<[u8]>,
+    data: Arc<Vec<u8>>,
     tier: ChunkTier,
     /// Not on disk yet, and should be.
     dirty: bool,
@@ -1324,7 +1328,7 @@ impl Core {
 
     /// Puts a fetched chunk in the memory ring, queued for the writer when it should go to
     /// disk, and makes room by dropping what is least useful.
-    fn insert(&self, s: &mut St, idx: u64, data: Arc<[u8]>, tier: ChunkTier) {
+    fn insert(&self, s: &mut St, idx: u64, data: Arc<Vec<u8>>, tier: ChunkTier) {
         s.tick += 1;
         let tick = s.tick;
         if let Some(b) = s.mem.get_mut(&idx) {
@@ -1981,7 +1985,7 @@ impl Core {
 
     /// Fetches chunks `idx..idx + n` as one short range. A connection that drops part-way is
     /// resumed where it stopped; the reader giving up (or the file closing) cuts it off.
-    fn fetch_chunks(&self, idx: u64, n: u64, who: &Who) -> Result<Vec<Arc<[u8]>>> {
+    fn fetch_chunks(&self, idx: u64, n: u64, who: &Who) -> Result<Vec<Arc<Vec<u8>>>> {
         let from = idx * self.cs;
         let to = ((idx + n) * self.cs).min(self.len) - 1;
         let mut v = vec![0u8; (to - from + 1) as usize];
@@ -2060,7 +2064,13 @@ impl Core {
             }
         };
         result?;
-        Ok(v.chunks(self.cs as usize).map(Arc::<[u8]>::from).collect())
+        if n == 1 {
+            Ok(vec![Arc::new(v)])
+        } else {
+            Ok(v.chunks(self.cs as usize)
+                .map(|c| Arc::new(c.to_vec()))
+                .collect())
+        }
     }
 
     /// Reads a short fetch of chunks `idx..idx + n` into `buf` in steps, counting each step
@@ -2096,16 +2106,13 @@ impl Core {
         (got, Ok(()))
     }
 
-    fn stream_timeout(&self) -> Duration {
-        self.opts.read_timeout.min(STREAM_SILENCE)
-    }
-
     /// The stream thread: keeps one response flowing into memory, ahead of playback.
     fn stream(self: Arc<Self>) {
         let mut failures = 0u32;
         let mut seen = u64::MAX;
+        let mut bounded = false;
         loop {
-            let (gen, from) = {
+            let (gen, from, playback) = {
                 let mut s = self.lock();
                 loop {
                     if s.cancelled {
@@ -2134,9 +2141,22 @@ impl Core {
                         .unwrap_or_else(|e| e.into_inner())
                         .0;
                 }
-                (s.gen, s.stream_at)
+                (
+                    s.gen,
+                    s.stream_at,
+                    matches!(s.owner, Some((_, ReadTier::Playback))),
+                )
             };
-            let resp = self.request(from, None, self.stream_timeout(), |sock| {
+            // Some origins serve probes promptly but stall on a request for the
+            // rest of a large file. Keep one reader and the same partial chunk,
+            // changing only the end of the HTTP range after a timeout.
+            let to = bounded.then(|| from.saturating_add(RECOVERY_RANGE).min(self.len) - 1);
+            let silence = if playback && !bounded {
+                PLAYBACK_SILENCE
+            } else {
+                STREAM_SILENCE
+            };
+            let resp = self.request(from, to, self.opts.read_timeout.min(silence), |sock| {
                 let mut s = self.lock();
                 match sock.try_clone() {
                     Ok(c) if s.gen == gen && !s.cancelled => s.stream_sock = Some(c),
@@ -2186,6 +2206,18 @@ impl Core {
                     s.stats.reconnects += 1;
                     s.error = Some(e.to_string());
                     self.data.notify_all();
+                    let silent = matches!(&e, Error::Io(err) if matches!(err.kind(),
+                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock));
+                    if playback && !bounded && silent {
+                        bounded = true;
+                        if failures == 1 {
+                            continue;
+                        }
+                    } else if bounded {
+                        // A failed finite range must not strand an origin that
+                        // only supports open-ended reads. Keep the retry backoff.
+                        bounded = false;
+                    }
                     let wait = Duration::from_millis((100u64 << failures.min(5)).min(3000));
                     let until = Instant::now() + wait;
                     while s.gen == gen && !s.cancelled {
@@ -2225,7 +2257,8 @@ impl Core {
             let k = at / cs;
             let first = k * cs;
             let end = (first + cs).min(self.len);
-            {
+            let chunk_len = (end - first) as usize;
+            let mut filled = {
                 let mut s = self.lock();
                 if s.gen != gen || s.cancelled {
                     return Ok(());
@@ -2241,31 +2274,33 @@ impl Core {
                         s.stream_sock = None;
                         return Ok(());
                     }
-                    s.filling = Some((k, Vec::with_capacity((end - first) as usize)));
+                    s.filling = Some((k, Vec::with_capacity(chunk_len)));
                     s.filling_tier = ChunkTier::ReadAhead;
+                    0usize
                 } else {
-                    let resumed = matches!(&s.filling, Some((f, v)) if *f == k && first + v.len() as u64 == at);
-                    if !resumed {
-                        s.stream_at = first;
-                        s.filling = None;
-                        return Err(Error::Http("stream lost its place".into()));
+                    let resumed = match &s.filling {
+                        Some((f, v)) if *f == k && first + v.len() as u64 == at => Some(v.len()),
+                        _ => None,
+                    };
+                    match resumed {
+                        Some(len) => len,
+                        None => {
+                            s.stream_at = first;
+                            s.filling = None;
+                            return Err(Error::Http("stream lost its place".into()));
+                        }
                     }
                 }
-            }
+            };
             // In steps, each readable as it lands.
             let res = loop {
-                let left = {
-                    let s = self.lock();
-                    match &s.filling {
-                        Some((f, v)) if *f == k => (end - first) as usize - v.len(),
-                        _ => 0,
-                    }
-                };
+                let left = chunk_len.saturating_sub(filled);
                 if left == 0 {
                     break Ok(());
                 }
                 let step = left.min(PROGRESS_STEP);
                 let (n, res) = r.read_into(&mut scratch[..step]);
+                filled += n;
                 {
                     let mut s = self.lock();
                     if s.gen != gen || s.cancelled {
@@ -2280,14 +2315,11 @@ impl Core {
                     s.rate_bytes += n as u64;
                     // Whole: into the ring under the same lock, so no reader ever sees its
                     // last byte before the chunk is queued for the disk.
-                    let whole = s
-                        .filling
-                        .as_ref()
-                        .is_some_and(|(_, v)| v.len() as u64 == end - first);
-                    if whole {
-                        let (_, v) = s.filling.take().unwrap();
-                        let tier = s.filling_tier;
-                        self.insert(&mut s, k, Arc::from(v), tier);
+                    if filled == chunk_len {
+                        if let Some((_, v)) = s.filling.take() {
+                            let tier = s.filling_tier;
+                            self.insert(&mut s, k, Arc::new(v), tier);
+                        }
                     }
                 }
                 self.data.notify_all();
@@ -2466,7 +2498,7 @@ impl Core {
     /// It goes on after the file is closed until everything fetched is written.
     fn writer(self: Arc<Self>) {
         enum Job {
-            Write(u64, Arc<[u8]>, ChunkTier),
+            Write(u64, Arc<Vec<u8>>, ChunkTier),
             Checkpoint(u64),
             Exit,
         }
@@ -2667,6 +2699,8 @@ mod tests {
         open_wrong_range: bool,
         /// ...or get their headers, then nothing.
         open_stall: bool,
+        /// Send this many bytes before stalling an open-ended response.
+        stall_after: usize,
     }
 
     /// A range server on localhost that logs every request.
@@ -2771,6 +2805,9 @@ mod tests {
                 return;
             }
             if to.is_none() && cfg.open_stall {
+                let _ = w.write_all(
+                    &data[from as usize..(from as usize + cfg.stall_after).min(data.len())],
+                );
                 thread::sleep(Duration::from_secs(10));
                 return;
             }
@@ -3451,6 +3488,64 @@ mod tests {
                 t.elapsed()
             );
         }
+    }
+
+    #[test]
+    fn cold_playback_recovers_from_a_silent_stream_after_the_cached_header() {
+        let cs = 64 << 10;
+        let data = Arc::new(pattern(5 * 1024 * 1024 + 17));
+        let m = mock(
+            data.clone(),
+            MockCfg {
+                open_stall: true,
+                ..Default::default()
+            },
+        );
+        let dir = TempDir::new("cache-cold");
+        let mgr = CacheManager::new(config(&dir.0, cs));
+        let f = mgr
+            .open(CacheKey::new("film-cold", data.len() as u64), &m.url("/f"))
+            .unwrap();
+        let probe = f.open_source(ReadTier::ProbeOrThumb);
+        read_range(&probe, &data, 0, 2 * cs);
+        let before = m.count();
+        read_all(&f.open_source(ReadTier::Playback), &data);
+        let asked = m.asked();
+        assert_eq!(asked[before].from, (2 * cs) as u64);
+        assert_eq!(asked[before].to, None);
+        assert_eq!(asked[before + 1].from, (2 * cs) as u64);
+        assert!(
+            asked[before + 1..].iter().all(|a| a.to.is_some()),
+            "{asked:?}"
+        );
+        assert!(f.flush(Duration::from_secs(5)));
+        assert!(f.missing_ranges().is_empty());
+    }
+
+    #[test]
+    fn stalled_first_chunk_resumes_at_the_first_missing_byte() {
+        let data = Arc::new(pattern(512 * 1024 + 17));
+        let sent = PROGRESS_STEP + 123;
+        let m = mock(
+            data.clone(),
+            MockCfg {
+                open_stall: true,
+                stall_after: sent,
+                ..Default::default()
+            },
+        );
+        let dir = TempDir::new("cache-partial");
+        let mgr = CacheManager::new(config(&dir.0, 64 << 10));
+        let f = mgr
+            .open(
+                CacheKey::new("film-partial", data.len() as u64),
+                &m.url("/f"),
+            )
+            .unwrap();
+        read_all(&f.open_source(ReadTier::Playback), &data);
+        let asked = m.asked();
+        assert_eq!(asked[1].from, sent as u64);
+        assert!(asked[1].to.is_some());
     }
 
     #[test]
