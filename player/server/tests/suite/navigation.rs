@@ -74,6 +74,14 @@ fn fetch(
             m => panic!("unexpected {m:?}"),
         }
     }
+    // The sender publishes the last batch of counters before releasing its
+    // playback guard. Reading the target packet alone does not synchronize it.
+    drop(s);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while srv.app().activity.is_playing() {
+        assert!(std::time::Instant::now() < deadline, "stream did not close");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
     (info, features, got)
 }
 
