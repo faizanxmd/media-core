@@ -1,0 +1,41 @@
+# Roadmap
+
+What is being built next, in order, and how far it has got. Short on purpose: details live
+in the commits and the code.
+
+Rules for all of it: nothing leaves the server (no outside analytics), nothing blocks
+playback, behavioural data is opt-in per profile, unknown failures stay "unknown" (never
+blamed on Wi-Fi), and bytes the engine sent are never read as "watched".
+
+## 1. Playback diagnostics
+
+- [x] Per-session media bytes in `/api/v2/cache` (core:// only, scrub pictures counted)
+- [x] Core Player attempt record (`coreplayer::engine::diag`): first frame and sound, seeks,
+      stalls, errors with a cause, outcome (failed and abandoned starts too); JNI and macOS C API
+- [x] Engine connection records and `/api/v1/diag` + `/api/v2/diag`, matched by device, path, time
+- [x] Android TV and phone, Mac send reports (web is admin-only: no playback to cover)
+- [x] Web manager System list and `core-engine diag`
+- [ ] HTTP (`/api/v1/stream`) sessions in the engine records
+- [ ] Decoder and audio-output errors as their own event kinds (today: `error` with cause `device`)
+
+## 2. Local telemetry
+
+- [ ] Background, bounded writer to `<state>/v2/telemetry.db`; settings, retention, delete
+- [ ] Diagnostics aggregates by version, device kind and source (default on, opt-out)
+- [ ] Viewing intervals from progress reports, opt-in per profile: pause, seek, rewind,
+      abandonment, resume, completion; per-title heatmaps
+- [ ] Track and edition choices, browsing (opt-in)
+
+## 3. Reproduce and measure
+
+- [ ] Failure report → simulator scenario
+- [ ] Release metrics: startup, rebuffering, seek, cache, reliability
+- [ ] Fast targeted check script and small agent evals
+
+## 4. Data-informed playback
+
+Shadow mode first wherever real data is missing; nothing switched on from a guess.
+
+- [ ] Adaptive read-ahead, next-episode prefetch, backward buffer
+- [ ] Source ranking, per-device compatibility, smarter eviction
+- [ ] Continue Watching, recommendations, storage planning, health alerts
