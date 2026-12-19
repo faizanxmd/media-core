@@ -2,12 +2,15 @@
 
 If a `CLAUDE.local.md` sits next to this file, read it too for machine-specific rules.
 
-## Check before you finish
+## Match checks to the change
 
-```sh
-cd player && cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
-scripts/check-private.sh && scripts/check-repo-rules.sh
-```
+- **Docs or configuration:** Check links or validate the configuration. Skip Rust checks.
+- **Isolated fix:** One focused test is enough if it covers the changed behavior. Verify it actually ran.
+- **Shared code or multiple affected paths:** Run the relevant module or package tests. Include an integration test when the change crosses components.
+- **Rust edits:** Also run `cargo fmt -p PACKAGE --check` and `cargo clippy -p PACKAGE --all-targets -- -D warnings` from `player/` for each affected package.
+- **Before a release or when the impact is unclear:** Run the full suite from `player/` with `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test`.
+
+Before committing, run `scripts/check-private.sh && scripts/check-repo-rules.sh` from the repo root.
 
 ## Rules
 
