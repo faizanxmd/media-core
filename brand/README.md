@@ -163,7 +163,7 @@ Neutral is the default inside the apps. Preferences stay on the device or in the
 | Android TV | Settings → Look → Accent colour | Left and right change the setting. The wordmark updates in Settings. Focused Play uses the deep shade with light text, or a light fill with dark text for Neutral. |
 | Android phone | Settings → Appearance → Accent | Available to viewers and admins. The wordmark and primary actions use the accent. Navigation stays neutral. |
 | macOS | Settings → Appearance → Accent colour | The picker previews the wordmark. The selection applies to the connection and profile screens, primary actions, playback and library progress. |
-| Web manager | System → Accent colour | Applies to controls and the wordmarks in the sidebar, setup and sign-in. The browser saves the choice for this origin. If storage is unavailable the selection lasts for the page session. |
+| Web manager | Settings → Media defaults → Accent | Applies to controls and the wordmarks in the header, setup and sign-in. The browser saves the choice for this origin. If storage is unavailable the selection lasts for the page session. |
 
 Existing TV choices map to the closest new shade when read. White becomes Neutral, Blue becomes Denim, Ember becomes Sand and Red becomes Dusty Rose. An absent or unknown choice uses Neutral. The old value remains in storage until a new choice is made.
 
