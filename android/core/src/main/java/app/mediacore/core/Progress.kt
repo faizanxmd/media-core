@@ -19,6 +19,8 @@ class PlaybackReports(val owner: Viewer) {
     fun next(id: String, pos: Long, dur: Long, ended: Boolean): JSONObject =
         JSONObject().put("id", id).put("pos", pos).put("dur", dur).put("ended", ended)
             .put("session", session).put("seq", ++sequence)
+            // A timeout can arrive after another device has already resumed.
+            .put("at", System.currentTimeMillis() / 1000.0)
 }
 
 /** Downloaded media can be shared. Its resume point belongs to one viewer.
@@ -33,9 +35,22 @@ internal class ProgressStore(
     @Synchronized
     fun save(owner: Viewer, report: JSONObject): Pending {
         val id = report.getString("id")
-        val raw = JSONObject(report.toString()).put("at", System.currentTimeMillis() / 1000.0).toString()
+        val raw = report.toString()
         write(owner.prefix + id, raw)
         return Pending(owner, id, raw)
+    }
+
+    /** Failed requests can finish out of order, even across player sessions. */
+    @Synchronized
+    fun saveFailed(owner: Viewer, report: JSONObject) {
+        val raw = read(owner.prefix + report.getString("id"))
+        val previous = raw?.let { runCatching { JSONObject(it) }.getOrNull() }
+        if (previous != null) {
+            if (previous.optString("session") == report.getString("session")) {
+                if (previous.optLong("seq") >= report.getLong("seq")) return
+            } else if (previous.optDouble("at", 0.0) > report.getDouble("at")) return
+        }
+        save(owner, report)
     }
 
     /** Only seed the downloader's own position. Never overwrite pending playback. */

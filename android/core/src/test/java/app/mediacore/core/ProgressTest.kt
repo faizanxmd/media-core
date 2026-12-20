@@ -72,6 +72,18 @@ class ProgressTest {
         assertTrue(store.pending(river).isEmpty())
     }
 
+    @Test fun timeoutKeepsPlaybackTimeAndCannotReplaceANewerSession() {
+        val old = tick(60000)
+        assertTrue(old.getDouble("at") > 0)
+        old.put("at", 100.25)
+        store.saveFailed(river, old)
+        assertEquals(100.25, JSONObject(store.pending(river).single().raw).getDouble("at"), 0.0)
+        val rewind = PlaybackReports(river).next("film", 25000, 100000, false).put("at", 101.0)
+        store.saveFailed(river, rewind)
+        store.saveFailed(river, old)
+        assertEquals(25000, watch(river)!!.getInt("pos"))
+    }
+
     @Test fun sequenceSurvivesRetryAndEqualPositionsHaveDistinctVersions() {
         val first = store.save(river, tick(40000))
         val latest = store.save(river, tick(40000))

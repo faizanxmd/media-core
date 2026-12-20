@@ -536,6 +536,29 @@ pub extern "system" fn Java_app_mediacore_player_NativePlayer_diagnostics(
         .unwrap_or(std::ptr::null_mut())
 }
 
+/// Records a UI diagnostic transition (`ui_spinner`, `ui_warning`, `ui_freeze`, `ui_telemetry`).
+#[no_mangle]
+pub extern "system" fn Java_app_mediacore_player_NativePlayer_uiEvent<'l>(
+    mut env: JNIEnv<'l>,
+    _c: JClass<'l>,
+    h: jlong,
+    kind: JString<'l>,
+    detail: JString<'l>,
+) {
+    let Some(hd) = handle(h) else { return };
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let Ok(kind) = env.get_string(&kind) else {
+            return;
+        };
+        let Ok(detail) = env.get_string(&detail) else {
+            return;
+        };
+        let kind: String = kind.into();
+        let detail: String = detail.into();
+        hd.player.record_ui_event(&kind, &detail);
+    }));
+}
+
 #[no_mangle]
 pub extern "system" fn Java_app_mediacore_player_NativePlayer_close(
     _e: JNIEnv,

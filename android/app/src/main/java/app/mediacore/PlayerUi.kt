@@ -153,6 +153,7 @@ data class PlayError(val title: String, val message: String, val detail: String)
 class TrackOption(val title: String, val detail: String, val selected: Boolean, val image: String? = null, val pick: () -> Unit)
 
 interface PlayerActions {
+    fun loadingVisible(visible: Boolean, hasNote: Boolean)
     fun togglePlay()
     fun scrub(deltaMs: Long)
     fun scrubTo(ms: Long, commit: Boolean)
@@ -199,7 +200,7 @@ fun PlayerOverlay(st: PlayerState, a: PlayerActions, tv: Boolean, onChrome: (Flo
     LaunchedEffect(lift) { onChrome(lift) }
     Box(Modifier.fillMaxSize().pointerInput(Unit) { detectTapGestures(onTap = { a.tapped() }) }) {
         AnimatedVisibility(!st.firstFrame && st.error == null, enter = fadeIn(tween(0)), exit = fadeOut(Move.fade(Move.Video))) { Starting(st) }
-        QuietLoading(st.firstFrame && st.buffering && st.error == null && st.mode != Mode.Scrub, st.stallNote, Modifier.align(Alignment.Center))
+        QuietLoading(st.firstFrame && st.buffering && st.error == null && st.mode != Mode.Scrub, st.stallNote, Modifier.align(Alignment.Center), a)
 
         SkipMark(st)
 
@@ -268,12 +269,14 @@ private fun Spinner(size: Int, modifier: Modifier = Modifier) {
 
 /** Mid-film, only if the wait is real: a skip inside the buffer lands before this ever appears. */
 @Composable
-private fun QuietLoading(on: Boolean, note: String?, modifier: Modifier) {
+private fun QuietLoading(on: Boolean, note: String?, modifier: Modifier, actions: PlayerActions) {
     var show by remember { mutableStateOf(false) }
     LaunchedEffect(on) {
         show = false
         if (on) { delay(600); show = true }
     }
+    // Only count overlays that pass the delay and reach a successful composition.
+    androidx.compose.runtime.SideEffect { actions.loadingVisible(on && show, note != null) }
     AnimatedVisibility(on && show, modifier, enter = fadeIn(Move.fade(Move.Focus)), exit = fadeOut(Move.fade(Move.Focus))) {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
             Spinner(76)

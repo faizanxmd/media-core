@@ -65,11 +65,11 @@ class ThumbStore(ctx: Context, private val scope: CoroutineScope) {
         job = scope.launch { fetch(file()) }
     }
 
-    /** The picture nearest [ms], or null while it's being read (it then redraws whoever asked). */
+    /** The picture nearest [ms], or null while it's being read (it then redraws whoever asked) or outside a partial strip's range. */
     fun at(ms: Long): ImageBitmap? {
         version
         if (!ready || thumbCount <= 0) return null
-        val i = slot(ms)
+        val i = slotOrNull(ms) ?: return null
         cache.get(i)?.let { return it }
         request(i)
         return null
@@ -79,7 +79,7 @@ class ThumbStore(ctx: Context, private val scope: CoroutineScope) {
     fun near(ms: Long): ImageBitmap? {
         version
         if (!ready || thumbCount <= 0) return null
-        val i = slot(ms)
+        val i = slotOrNull(ms) ?: return null
         for (d in 1..3) {
             cache.get(i - d)?.let { return it }
             cache.get(i + d)?.let { return it }
@@ -90,7 +90,7 @@ class ThumbStore(ctx: Context, private val scope: CoroutineScope) {
     /** Pre-decodes the neighbor frames around [ms] so a 7-frame filmstrip never flashes empty. */
     fun prefetch(ms: Long) {
         if (!ready || thumbCount <= 0) return
-        val center = slot(ms)
+        val center = slotOrNull(ms) ?: return
         for (d in listOf(-3, 3, -2, 2, -1, 1, 0)) { // newest is read first: the center, then its neighbors
             val i = center + d
             if (i in 0 until thumbCount && cache.get(i) == null) request(i)
@@ -99,25 +99,39 @@ class ThumbStore(ctx: Context, private val scope: CoroutineScope) {
 
     /**
      * Where a scrub should land when the picture shown is the one for [ms] (as [at] picks it): that picture's
-     * own time, in ms. Null when the strip doesn't know its pictures' times (MCT1).
+     * own time, in ms. Null when the strip doesn't know its pictures' times (MCT1) or [ms] is outside a partial strip.
      */
     fun landing(ms: Long): Long? {
         val p = pts ?: return null
         if (!ready || thumbCount <= 0) return null
+        val i = slotOrNull(ms) ?: return null
         // Up to the next ms: a keyframe seek lands on the keyframe at or before it, this one.
-        return (p[slot(ms)] + 999) / 1000
+        return (p[i] + 999) / 1000
     }
 
-    /** The picture shown for [ms]: the one nearest it in time (MCT2), else the one of its step. */
-    private fun slot(ms: Long): Int {
+    /**
+     * The picture shown for [ms]: the one nearest it in time (MCT2), else the one of its step.
+     * For MCT2 strips (including partial strips from in-progress checkpoints), returns null when
+     * the nearest available frame is more than 30 s away so scrubbing past the covered range
+     * never shows a misleading stale picture.
+     */
+    private fun slotOrNull(ms: Long): Int? {
         val p = pts ?: return (ms / 1000 / every).toInt().coerceIn(0, thumbCount - 1)
         val us = ms * 1000
         var i = p.binarySearch(us)
-        if (i >= 0) return i.coerceIn(0, thumbCount - 1)
-        i = -i - 1 // the first after
-        if (i <= 0) return 0
-        if (i >= thumbCount) return thumbCount - 1
-        return if (us - p[i - 1] <= p[i] - us) i - 1 else i
+        val idx = if (i >= 0) {
+            i.coerceIn(0, thumbCount - 1)
+        } else {
+            i = -i - 1 // the first after
+            when {
+                i <= 0 -> 0
+                i >= thumbCount -> thumbCount - 1
+                us - p[i - 1] <= p[i] - us -> i - 1
+                else -> i
+            }
+        }
+        val maxGapUs = maxOf(30_000_000L, every * 3_000_000L)
+        return if (kotlin.math.abs(p[idx] - us) <= maxGapUs) idx else null
     }
 
     private fun request(i: Int) {

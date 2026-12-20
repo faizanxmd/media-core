@@ -99,6 +99,16 @@ class CorePlayer(
      */
     var onDiagnostics: ((String) -> Unit)? = null
 
+    /** Set true by apps that call [recordUiEvent] for spinner/warning/freeze transitions. */
+    var uiTelemetryEnabled = false
+
+    /** Records an app UI diagnostic transition (`ui_spinner`, `ui_warning`, `ui_freeze`) on the active attempt. */
+    fun recordUiEvent(kind: String, detail: String) {
+        val h = session?.handle ?: return
+        if (h == 0L) return
+        runCatching { NativePlayer.uiEvent(h, kind, detail) }
+    }
+
     private val diagTick = object : Runnable {
         override fun run() {
             reportDiag(session?.handle ?: 0L, closing = false)
@@ -454,6 +464,7 @@ class CorePlayer(
                     NativePlayer.open(uri.toString(), hdr, sf, caps, s, s.startUs, prefs, sidecars)
                 }.also {
                     s.native = it
+                    if (uiTelemetryEnabled && it != 0L) runCatching { NativePlayer.uiEvent(it, "ui_telemetry", "") }
                     // The engine starts out playing; told at once, it never makes a sound first.
                     if (startPaused && it != 0L) NativePlayer.pause(it)
                 }

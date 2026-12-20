@@ -81,6 +81,8 @@ internal object NativePlayer {
     external fun stats(h: Long): String
     /** This attempt's diagnostics as JSON; [markClosed] just before [close], for the last report. */
     external fun diagnostics(h: Long, markClosed: Boolean): String
+    /** Records an app UI diagnostic transition (`ui_spinner`, `ui_warning`, `ui_freeze`, `ui_telemetry`). */
+    external fun uiEvent(h: Long, kind: String, detail: String)
     external fun close(h: Long)
 }
 

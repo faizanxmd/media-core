@@ -111,6 +111,12 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
     private var pendingSeekTo: Long? = null
     private var pendingSeekAt = 0L
     private var navigatedAt = 0L // the last seek or skip: loading after it is quiet, then a spinner, then a note
+    private var spinnerContext = "viewing"
+    private var warningContext: String? = null
+    private var uiSpinnerSince = 0L // when the TV spinner became visible (0 when hidden)
+    private var uiWarningSince = 0L // when a TV warning note became visible (0 when hidden)
+    private var uiWarningKind: String? = null
+    private var uiFreezeSince = 0L // when silentFreeze became active (0 when not frozen)
     private var warmedNext: String? = null // the next episode's address, made ready near the end (CorePrewarm)
     private val retryRun = Runnable {
         if (released || st.error != null) return@Runnable
@@ -217,25 +223,53 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         val sinceNav = now - navigatedAt
         val navigating = navigatedAt > 0 && sinceNav < NAV_NOTE_MS
         var spinner = stuck
+        var warningKind: String? = null
         if (stuck && st.firstFrame && wantPlay && st.mode != Mode.Scrub && st.error == null) {
             if (bufferSince == 0L) bufferSince = now
             val waited = now - bufferSince
-            st.stallNote = when {
-                // the engine says the network is failing under it (it keeps trying)
-                player.networkTrouble -> if (waited >= 10_000L) "Can't reach ${Api.name} · Retrying…" else "Reconnecting to ${Api.name}…"
+            // Never blame "slow connection" or "can't reach" from elapsed buffering alone:
+            // only confirmed network trouble from the engine names the network.
+            val (note, kind) = when {
+                player.networkTrouble -> if (waited >= 10_000L) {
+                    "Can't reach ${Api.name} · Retrying…" to "unreachable"
+                } else {
+                    "Reconnecting to ${Api.name}…" to "reconnecting"
+                }
                 navigating -> {
                     spinner = sinceNav >= NAV_QUIET_MS
-                    null
+                    null to null
                 }
-                waited >= 10_000L -> "Can't reach ${Api.name} · Retrying…"
-                // ran dry while playing, or a seek still loading after 4 s
-                waited >= NAV_QUIET_MS -> "Slow connection to ${Api.name}…"
-                else -> null
+                silentFreeze -> if (waited >= 10_000L) {
+                    "Still recovering playback…" to "recovering"
+                } else {
+                    null to null
+                }
+                waited >= 10_000L -> "Still loading…" to "loading"
+                waited >= NAV_QUIET_MS -> "Buffering…" to "buffering"
+                else -> null to null
             }
+            st.stallNote = note
+            warningKind = kind
             // Core Player rebuffers and reconnects by itself: a seek from here would only restart it.
         } else {
             bufferSince = 0L
             if (st.stallNote != null && !loading) st.stallNote = null
+        }
+
+        spinnerContext = when {
+            silentFreeze -> "freeze"
+            navigating -> "nav"
+            else -> "viewing"
+        }
+        if (warningKind != null || st.stallNote == null) warningContext = warningKind
+
+        if (silentFreeze && uiFreezeSince == 0L) {
+            uiFreezeSince = now
+            player.recordUiEvent("ui_freeze", "started|pos_ms=$rawPos")
+        } else if (!silentFreeze && uiFreezeSince > 0L) {
+            val dur = (now - uiFreezeSince).coerceAtLeast(0L)
+            uiFreezeSince = 0L
+            player.recordUiEvent("ui_freeze", "ended|dur_ms=$dur|pos_ms=$rawPos")
         }
 
         st.buffering = spinner
@@ -314,6 +348,35 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
     }
 
     // ---------- PlayerActions (the overlay calls these) ----------
+    override fun loadingVisible(visible: Boolean, hasNote: Boolean) {
+        if (released || !::player.isInitialized) return
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (visible && uiSpinnerSince == 0L) {
+            uiSpinnerSince = now
+            player.recordUiEvent("ui_spinner", "shown|$spinnerContext")
+        } else if (!visible && uiSpinnerSince > 0L) {
+            val dur = (now - uiSpinnerSince).coerceAtLeast(0L)
+            uiSpinnerSince = 0L
+            player.recordUiEvent("ui_spinner", "hidden|dur_ms=$dur")
+        }
+
+        val activeWarn = if (visible && hasNote) warningContext else null
+        if (activeWarn != uiWarningKind) {
+            if (uiWarningKind != null && uiWarningSince > 0L) {
+                val dur = (now - uiWarningSince).coerceAtLeast(0L)
+                player.recordUiEvent("ui_warning", "hidden|kind=$uiWarningKind|dur_ms=$dur")
+            }
+            if (activeWarn != null) {
+                uiWarningSince = now
+                uiWarningKind = activeWarn
+                player.recordUiEvent("ui_warning", "shown|kind=$activeWarn|net=${player.networkTrouble}")
+            } else {
+                uiWarningSince = 0L
+                uiWarningKind = null
+            }
+        }
+    }
+
 
     override fun togglePlay() {
         if (st.scrub != null && st.mode != Mode.Scrub) {
@@ -756,6 +819,7 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
     /** Core Player, the only player: anything it can't play ends in an error that says so. */
     private fun newPlayer(): CorePlayer {
         val c = CorePlayer(this) { uri -> authLines(uri) }
+        c.uiTelemetryEnabled = true
         c.onDiagnostics = { report -> Api.diag("tv", BuildConfig.VERSION_NAME, report) }
         c.addListener(listener)
         return c
@@ -1080,6 +1144,10 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
                 dropWarmNext(keep = item?.localConfiguration?.uri?.toString())
                 navigatedAt = 0L
                 bufferSince = 0L
+                uiSpinnerSince = 0L
+                uiWarningSince = 0L
+                uiWarningKind = null
+                uiFreezeSince = 0L
                 st.stallNote = null
                 autoRetries = 0
                 cleanSince = 0L
@@ -1147,6 +1215,7 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
             if (network && autoRetries < 2 && !released) {
                 autoRetries++
                 st.buffering = true
+                warningContext = "connection_lost"
                 st.stallNote = "Connection lost · Reconnecting…"
                 ui.removeCallbacks(retryRun)
                 ui.postDelayed(retryRun, autoRetries * 1200L)

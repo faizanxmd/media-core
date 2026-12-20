@@ -149,23 +149,9 @@ object Offline {
      */
     fun report(owner: Viewer, body: JSONObject, local: Boolean) {
         val pending = if (local) positions.save(owner, body) else null
-        Api.progress(owner, body, failed = { if (pending == null) saveIfNewer(owner, body) }) { response ->
+        Api.progress(owner, body, failed = { if (pending == null) positions.saveFailed(owner, body) }) { response ->
             if (pending != null) positions.acknowledge(pending, response)
             else clearSuperseded(owner, body)
-        }
-    }
-
-    /** Keeps a failed streaming report only when no newer report from the same session is already queued. */
-    private fun saveIfNewer(owner: Viewer, body: JSONObject) {
-        synchronized(positions) {
-            val id = body.optString("id")
-            val key = owner.prefix + id
-            val existing = progressPrefs.getString(key, null)?.let { runCatching { JSONObject(it) }.getOrNull() }
-            if (existing != null && !existing.optBoolean("sent")) {
-                val session = body.optString("session")
-                if (session.isNotEmpty() && existing.optString("session") == session && existing.optLong("seq") >= body.optLong("seq")) return
-            }
-            positions.save(owner, body)
         }
     }
 
