@@ -141,6 +141,7 @@ final class AppModel: ObservableObject {
         if key == nil {
             if hello.pair == false {
                 connection = .ready
+                flushProgress()
                 await refreshRole()
             } else {
                 await beginPairing()
@@ -153,6 +154,7 @@ final class AppModel: ObservableObject {
             deviceID = me.id
             connection = .ready
             serverReachable = true
+            flushProgress()
         } catch APIError.pair {
             Keychain.removeKey(for: origin)
             api = APIClient(base: base, token: nil)
@@ -232,6 +234,7 @@ final class AppModel: ObservableObject {
         self.role = role
         connection = .ready
         reloadToken += 1
+        flushProgress()
         Task { await refreshRole() }
     }
 
@@ -241,6 +244,7 @@ final class AppModel: ObservableObject {
         pairTask = nil
         ItemStash.shared.clear()
         PrewarmStore.shared.cancel()
+        ProgressOutbox.shared.stopRetrying()
         if let base = api?.base { Keychain.removeKey(for: base.absoluteString) }
         defaults.removeObject(forKey: "server")
         defaults.removeObject(forKey: "cachedProfiles")
@@ -266,9 +270,18 @@ final class AppModel: ObservableObject {
     func reload() {
         reloadToken += 1
         Task {
-            if let api, (try? await api.hello()) != nil { serverReachable = true }
+            if let api, (try? await api.hello()) != nil {
+                serverReachable = true
+                flushProgress()
+            }
             await refreshRole()
         }
+    }
+
+    /// Sends final progress this server is still owed (each report keeps its own profile).
+    func flushProgress() {
+        guard let api, ProgressOutbox.shared.hasPending(server: api.base.absoluteString) else { return }
+        ProgressOutbox.shared.flush(using: api)
     }
 
     // ---- playing ----

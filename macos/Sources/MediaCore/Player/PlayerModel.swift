@@ -48,6 +48,9 @@ final class PlayerModel: ObservableObject, CoreEngineDelegate {
     private let progressAPI: APIClient?
     private let progressSession = UUID().uuidString
     private var progressSequence: Int64 = 0
+    private var lastFinal: PendingProgress?
+    /// Where final reports wait for the server (replaced in tests).
+    var outbox = ProgressOutbox.shared
     var hoveringTimeline = false
     private(set) var request: PlayRequest
     private(set) var engine: CoreEngine!
@@ -253,7 +256,7 @@ final class PlayerModel: ObservableObject, CoreEngineDelegate {
                 return
             }
             // Natural end already reported completion while the request was in flight.
-            if phase != "ended" { report(ended: complete) }
+            if phase != "ended" { report(ended: complete, final: true) }
             cancelUpNext()
             request = PlayRequest(itemID: id, startMs: 0)
             item = page.item
@@ -278,7 +281,7 @@ final class PlayerModel: ObservableObject, CoreEngineDelegate {
         guard !closed else { return }
         closed = true
         cancelAdvance()
-        report(ended: phase == "ended")
+        report(ended: phase == "ended", final: true)
         thumbTask?.cancel()
         thumbStrip = nil
         thumbsReady = false
@@ -373,17 +376,31 @@ final class PlayerModel: ObservableObject, CoreEngineDelegate {
         api.postDetached("/api/v1/diag", ["attempt": attempt, "platform": "mac", "app_version": version, "report": obj])
     }
 
-    /// Tells the server where the film is (`/api/v1/progress`).
-    func report(ended: Bool) {
+    /// Tells the server where the film is (`/api/v1/progress`). A `final` report (close, end,
+    /// episode switch) goes through `ProgressOutbox`, kept on disk until the original server
+    /// takes it for the original profile; only periodic reports are fire-and-forget.
+    func report(ended: Bool, final: Bool = false) {
         guard let item, let api = progressAPI, durationMs > 0, positionMs > 0 || ended else { return }
+        let pos = ended ? durationMs : positionMs
+        // Closing a paused window must not supersede a later TV session.
+        if final, lastFinal?.matchesStop(id: item.id, position: pos, ended: ended) == true { return }
         lastReport = Date()
         progressSequence += 1
-        api.progress(id: item.id, posMs: ended ? durationMs : positionMs, durMs: durationMs, ended: ended, profile: profileID,
-                     session: progressSession, sequence: progressSequence)
+        let report = PendingProgress(server: api.base.absoluteString, profile: profileID, id: item.id, pos: pos,
+                                     dur: durationMs, ended: ended, session: progressSession, seq: progressSequence,
+                                     at: lastReport.timeIntervalSince1970)
+        guard final else {
+            lastFinal = nil
+            api.postDetached("/api/v1/progress", report.body, profile: profileID)
+            return
+        }
+        lastFinal = report
+        outbox.add(report)
+        outbox.flush(using: api)
     }
 
     private func ended() {
-        report(ended: true)
+        report(ended: true, final: true)
         playing = false
         if next != nil {
             guard nextTask == nil else { return }
@@ -416,7 +433,15 @@ final class PlayerModel: ObservableObject, CoreEngineDelegate {
     func togglePlay() {
         cancelAdvance()
         poke()
-        if playing { engine.pause(); playing = false; report(ended: false) } else { engine.play(); playing = true }
+        if playing {
+            engine.pause()
+            playing = false
+            report(ended: false, final: true)
+        } else {
+            lastFinal = nil
+            engine.play()
+            playing = true
+        }
         nowPlaying.update(self)
     }
 

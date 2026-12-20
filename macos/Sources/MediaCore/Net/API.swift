@@ -105,6 +105,14 @@ final class APIClient: @unchecked Sendable {
         session.dataTask(with: request(path, method: "POST", body: data, profile: profile)).resume()
     }
 
+    /// A POST for the HTTP status alone: nil when no answer came (offline, timed out).
+    func postStatus(_ path: String, _ body: [String: Any], profile: String? = nil) async -> Int? {
+        guard let data = try? JSONSerialization.data(withJSONObject: body),
+              let answer = try? await session.data(for: request(path, method: "POST", body: data, profile: profile))
+        else { return nil }
+        return (answer.1 as? HTTPURLResponse)?.statusCode
+    }
+
     /// TMDB artwork through the server: `/api/v1/img/<size><path>`.
     func image(_ path: String?, size: String) -> URL? {
         guard let path, !path.isEmpty else { return nil }
@@ -138,10 +146,6 @@ final class APIClient: @unchecked Sendable {
 
     func setWatched(_ id: String, _ on: Bool) async throws -> Item? {
         try await postFor("/api/v1/watched", ["id": id, "watched": on], as: WatchedReply.self).item
-    }
-
-    func progress(id: String, posMs: Int64, durMs: Int64, ended: Bool, profile: String, session: String, sequence: Int64) {
-        postDetached("/api/v1/progress", ["id": id, "pos": posMs, "dur": durMs, "ended": ended, "session": session, "seq": sequence], profile: profile)
     }
 
     func pairStart(name: String) async throws -> PairStart {

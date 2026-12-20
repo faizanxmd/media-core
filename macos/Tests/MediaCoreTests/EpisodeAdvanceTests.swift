@@ -6,6 +6,7 @@ import Testing
 struct EpisodeAdvanceTests {
     private func player() -> PlayerModel {
         let model = PlayerModel(app: AppModel(), request: PlayRequest(itemID: "first"))
+        model.outbox = ProgressOutbox(file: nil)
         model.item = Item(id: "first", type: "episode", title: "First", credits: Span(start: 850, end: 1000))
         model.next = Item(id: "second", type: "episode", title: "Second")
         model.phase = "playing"
