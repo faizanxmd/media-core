@@ -153,6 +153,51 @@ pub fn device_cause(hint: Option<&'static str>, message: &str) -> &'static str {
     }
 }
 
+/// Lightweight condition snapshot attached to seek, stall, and network transitions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Sample {
+    pub pos_ms: Option<i64>,
+    pub buf_ms: Option<i64>,
+    pub buf_bytes: Option<u64>,
+    pub frames_shown: Option<u64>,
+    pub frames_dropped: Option<u64>,
+    pub video_stalls: Option<u32>,
+}
+
+impl Sample {
+    fn is_empty(&self) -> bool {
+        self.pos_ms.is_none()
+            && self.buf_ms.is_none()
+            && self.buf_bytes.is_none()
+            && self.frames_shown.is_none()
+            && self.frames_dropped.is_none()
+            && self.video_stalls.is_none()
+    }
+
+    fn format(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(v) = self.pos_ms {
+            parts.push(format!("pos_ms={v}"));
+        }
+        if let Some(v) = self.buf_ms {
+            parts.push(format!("buf_ms={v}"));
+        }
+        if let Some(v) = self.buf_bytes {
+            parts.push(format!("buf_b={v}"));
+        }
+        if let Some(v) = self.frames_shown {
+            parts.push(format!("shown={v}"));
+        }
+        if let Some(v) = self.frames_dropped {
+            parts.push(format!("dropped={v}"));
+        }
+        if let Some(v) = self.video_stalls.filter(|&n| n > 0) {
+            parts.push(format!("vstalls={v}"));
+        }
+        parts.join(" ")
+    }
+}
+
 #[derive(Default)]
 struct State {
     events: VecDeque<Entry>,
@@ -180,6 +225,8 @@ struct State {
     /// The part of the device the next `platform` error comes from (`Log::fault`).
     fault: Option<&'static str>,
     network_trouble: u32,
+    /// True once the app reports UI telemetry (spinner/warning/freeze support).
+    ui_telemetry: bool,
     closed: bool,
 }
 
@@ -197,7 +244,7 @@ static NEXT: AtomicU64 = AtomicU64::new(1);
 
 /// An id unique enough to tie this attempt's reports and the server's records together: no
 /// randomness source is needed, only uniqueness on this device over a few days.
-fn new_id() -> String {
+pub(super) fn new_id() -> String {
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
     let t = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -233,8 +280,12 @@ impl Log {
     }
 
     pub fn for_uri(uri: &str) -> Log {
+        Log::with_id(uri, new_id())
+    }
+
+    pub fn with_id(uri: &str, id: String) -> Log {
         Log {
-            id: new_id(),
+            id,
             path: uri_path(uri),
             started: Instant::now(),
             state: Mutex::default(),
@@ -263,6 +314,11 @@ impl Log {
 
     /// A player event (called from `Core::emit`). Subtitle cues are ignored.
     pub fn event(&self, e: &Event) {
+        self.event_with(e, Sample::default());
+    }
+
+    /// A player event with a lightweight condition snapshot (playhead, buffer, frame counts).
+    pub fn event_with(&self, e: &Event, sample: Sample) {
         if matches!(e, Event::Cues(_) | Event::VideoSize { .. }) {
             return;
         }
@@ -287,7 +343,7 @@ impl Log {
                 Self::choice(&mut st, ms, "choice_audio", o.audio, false);
                 Self::choice(&mut st, ms, "choice_subtitle", o.subtitle, false);
             }
-            Event::Phase(p) => self.phase(&mut st, ms, *p),
+            Event::Phase(p) => self.phase(&mut st, ms, *p, sample),
             Event::FirstFrame => {
                 let after_seek = st.first_frame_ms.is_some();
                 st.first_frame_ms.get_or_insert(ms);
@@ -300,19 +356,24 @@ impl Log {
                     } else {
                         "first_frame"
                     },
-                    String::new(),
+                    if after_seek && !sample.is_empty() {
+                        sample.format()
+                    } else {
+                        String::new()
+                    },
                 );
             }
             Event::Network { trouble } => {
                 if *trouble {
                     st.network_trouble += 1;
                 }
-                Self::push(
-                    &mut st,
-                    ms,
-                    "network",
-                    if *trouble { "trouble" } else { "recovered" }.into(),
-                );
+                let base = if *trouble { "trouble" } else { "recovered" };
+                let detail = if sample.is_empty() {
+                    base.into()
+                } else {
+                    format!("{base} {}", sample.format())
+                };
+                Self::push(&mut st, ms, "network", detail);
             }
             Event::Error { kind, message } => {
                 st.errors += 1;
@@ -339,22 +400,24 @@ impl Log {
         }
     }
 
-    fn phase(&self, st: &mut State, ms: u64, p: Phase) {
+    fn phase(&self, st: &mut State, ms: u64, p: Phase, sample: Sample) {
         let was = st.phase.replace(p);
         if was == Some(p) {
             return;
         }
+        let mut ended_stall = false;
         match p {
             Phase::Ready => {
                 if let Some(since) = st.stall_since.take() {
                     st.stall_ms += ms.saturating_sub(since);
+                    ended_stall = true;
                 }
                 st.settled = true;
             }
             Phase::Buffering if st.settled && !st.seeking && st.stall_since.is_none() => {
                 st.stalls += 1;
                 st.stall_since = Some(ms);
-                Self::push(st, ms, "stall", String::new());
+                Self::push(st, ms, "stall", sample.format());
                 return;
             }
             Phase::Ended | Phase::Failed => {
@@ -371,7 +434,37 @@ impl Log {
             Phase::Ended => "ended",
             Phase::Failed => "failed",
         };
-        Self::push(st, ms, "phase", name.into());
+        let detail = if (ended_stall || p == Phase::Buffering) && !sample.is_empty() {
+            format!("{name} {}", sample.format())
+        } else {
+            name.into()
+        };
+        Self::push(st, ms, "phase", detail);
+    }
+
+    /// A video decoder stall (decoder stopped producing pictures while input was available).
+    pub fn video_stall(&self, sample: Sample) {
+        let ms = self.ms();
+        let mut st = self.lock();
+        Self::push(&mut st, ms, "video_stall", sample.format());
+    }
+
+    /// An app UI diagnostic transition (spinner, warning, silent freeze, or telemetry capability).
+    pub fn ui_event(&self, kind: &str, detail: &str) {
+        let kind: &'static str = match kind {
+            "ui_spinner" => "ui_spinner",
+            "ui_warning" => "ui_warning",
+            "ui_freeze" => "ui_freeze",
+            "ui_telemetry" => {
+                self.lock().ui_telemetry = true;
+                return;
+            }
+            _ => return,
+        };
+        let ms = self.ms();
+        let mut st = self.lock();
+        st.ui_telemetry = true;
+        Self::push(&mut st, ms, kind, redact(detail));
     }
 
     /// A decoder or output is failing: `video_decoder`, `audio_decoder` or `audio_output`.
@@ -412,9 +505,15 @@ impl Log {
 
     /// A command from the app. `at_us` is the target time, for seeks.
     pub fn command(&self, c: Command, at_us: Option<i64>) {
+        self.command_with(c, at_us, Sample::default());
+    }
+
+    /// A command from the app with a condition snapshot at the time of the command.
+    pub fn command_with(&self, c: Command, at_us: Option<i64>, sample: Sample) {
         let ms = self.ms();
         let mut st = self.lock();
-        if matches!(c, Command::Seek | Command::Skip | Command::CommitScrub) {
+        let is_nav = matches!(c, Command::Seek | Command::Skip | Command::CommitScrub);
+        if is_nav {
             st.seeks += 1;
             st.seeking = true;
             // Running dry at a seek isn't a stall: the stall, if any, ends here.
@@ -432,9 +531,15 @@ impl Log {
             return;
         }
         let key = if c == Command::Skip { "by_ms" } else { "to_ms" };
-        let detail = at_us
+        let mut detail = at_us
             .map(|t| format!("{key}={}", t / 1000))
             .unwrap_or_default();
+        if is_nav && !sample.is_empty() {
+            if !detail.is_empty() {
+                detail.push(' ');
+            }
+            detail.push_str(&sample.format());
+        }
         Self::push(&mut st, ms, c.name(), detail);
     }
 
@@ -504,8 +609,8 @@ impl Log {
         );
         let _ = write!(
             o,
-            ",\"network_bytes\":{},\"network_rate\":{},\"reconnects\":{},\"frames_shown\":{},\"frames_dropped\":{},\"prewarmed\":{}",
-            s.network_bytes, s.network_rate, s.reconnects, s.frames_shown, s.frames_dropped, s.prewarmed
+            ",\"network_bytes\":{},\"network_rate\":{},\"reconnects\":{},\"frames_shown\":{},\"frames_dropped\":{},\"prewarmed\":{},\"ui_telemetry\":{}",
+            s.network_bytes, s.network_rate, s.reconnects, s.frames_shown, s.frames_dropped, s.prewarmed, st.ui_telemetry
         );
         let _ = write!(
             o,

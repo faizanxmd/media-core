@@ -90,6 +90,8 @@ pub struct HttpOptions {
     pub halt: Option<Arc<Halt>>,
     /// Asked for a new link when the server refuses the one in use.
     pub renew: Option<Renew>,
+    /// Playback attempt id for explicit `core://` connection correlation (prewarm, play, reconnect).
+    pub attempt: Option<String>,
 }
 
 impl Default for HttpOptions {
@@ -103,6 +105,7 @@ impl Default for HttpOptions {
             read_timeout: Duration::from_secs(20),
             halt: None,
             renew: None,
+            attempt: None,
         }
     }
 }

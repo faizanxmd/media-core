@@ -22,7 +22,7 @@
 
 use super::http::{abort, Reply, Request, Response, Url};
 use super::sparse::{self, CacheKey, ChunkTier, SparseFile};
-use super::{ByteSource, Halt, HttpOptions, Renew, SourceStats, UpstreamStats};
+use super::{ByteSource, Halt, HttpOptions, Renew, SourceStats, UpstreamEvent, UpstreamStats};
 use crate::error::{Error, Result};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
@@ -67,6 +67,8 @@ const EVICT_SLACK_MAX: u64 = 16 << 20;
 const OWNER_IDLE: Duration = Duration::from_secs(2);
 /// `last_direct` when there is none.
 const NO_CHUNK: u64 = u64::MAX;
+/// Bounded timestamped upstream events kept per cached file.
+const MAX_UPSTREAM_EVENTS: usize = 256;
 
 /// Who is reading, which decides how a miss is fetched and how long its chunks are kept.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -256,6 +258,31 @@ impl CacheManager {
         }
         let cfg = self.config();
         SparseFile::saved_bytes(&cfg.dir, key, cfg.chunk_size.max(4096)).unwrap_or_default()
+    }
+
+    /// Removes an inactive entry. Existing best-effort callers only need to know if it changed.
+    pub fn evict(&self, key: &CacheKey) -> bool {
+        matches!(self.evict_inactive(key), Ok(Some(true)))
+    }
+
+    /// None means active. Keep open_with excluded through both unlinks so a fresh
+    /// coordinator cannot start using files we are about to remove.
+    pub fn evict_inactive(&self, key: &CacheKey) -> std::io::Result<Option<bool>> {
+        let mut s = self.mgr.lock();
+        if s.active.get(key).and_then(|a| a.core.upgrade()).is_some() {
+            return Ok(None);
+        }
+        let stem = key.file_stem();
+        let mut removed = false;
+        for ext in ["map", "data"] {
+            match fs::remove_file(self.mgr.cfg.dir.join(format!("{stem}.{ext}"))) {
+                Ok(()) => removed = true,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                Err(e) => return Err(e),
+            }
+        }
+        s.inactive.retain(|i| i.stem != stem);
+        Ok(Some(removed))
     }
 
     /// Opens `key` at `url` with the manager's HTTP options.
@@ -651,6 +678,8 @@ impl CachedFile {
             cancelled: AtomicBool::new(false),
             interrupts: AtomicU64::new(0),
             last_direct: AtomicU64::new(NO_CHUNK),
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
         });
         if let Some(h) = &halt {
             let weak: Weak<dyn ByteSource> = Arc::downgrade(&src) as Weak<dyn ByteSource>;
@@ -775,6 +804,8 @@ pub struct CachedSource {
     /// The last chunk this reader fetched on the short path while reading in order
     /// (`NO_CHUNK`: none): reading the next one means a new sequential run.
     last_direct: AtomicU64,
+    hits: AtomicU64,
+    misses: AtomicU64,
 }
 
 impl Drop for CachedSource {
@@ -805,7 +836,14 @@ impl ByteSource for CachedSource {
             since: self.interrupts.load(Ordering::Acquire),
             last_direct: &self.last_direct,
         };
-        self.file.core.read_at(&who, offset, buf)
+        let mut missed = false;
+        let result = self.file.core.read_at(&who, offset, buf, &mut missed);
+        if missed {
+            self.misses.fetch_add(1, Ordering::Relaxed);
+        } else if matches!(result, Ok(n) if n > 0) {
+            self.hits.fetch_add(1, Ordering::Relaxed);
+        }
+        result
     }
     fn will_read(&self, offset: u64) {
         if self.tier.sequential() {
@@ -826,7 +864,14 @@ impl ByteSource for CachedSource {
         self.file.core.wake_source(self.id);
     }
     fn stats(&self) -> SourceStats {
-        self.file.core.stats()
+        SourceStats {
+            cache_hits: self.hits.load(Ordering::Relaxed),
+            cache_misses: self.misses.load(Ordering::Relaxed),
+            ..self.file.core.stats()
+        }
+    }
+    fn upstream_events(&self, since_seq: u64) -> (Vec<UpstreamEvent>, u64, u64) {
+        self.file.core.upstream_events(since_seq)
     }
 }
 
@@ -1003,9 +1048,25 @@ struct St {
     refused: Option<String>,
     error: Option<String>,
     stats: SourceStats,
+    upstream_events: VecDeque<UpstreamEvent>,
+    upstream_seq: u64,
 }
 
 impl St {
+    fn record_upstream(&mut self, kind: &'static str, detail: String) {
+        self.upstream_seq += 1;
+        let seq = self.upstream_seq;
+        if self.upstream_events.len() >= MAX_UPSTREAM_EVENTS {
+            self.upstream_events.pop_front();
+        }
+        self.upstream_events.push_back(UpstreamEvent {
+            seq,
+            at: Instant::now(),
+            kind,
+            detail,
+        });
+    }
+
     /// Closed with its writes done: it never touches its files again.
     fn retired(&self) -> bool {
         self.closing && self.writer_gone
@@ -1119,6 +1180,8 @@ impl Core {
                     upstream: Some(UpstreamStats::default()),
                     ..SourceStats::default()
                 },
+                upstream_events: VecDeque::new(),
+                upstream_seq: 0,
             }),
             key,
             len,
@@ -1237,6 +1300,20 @@ impl Core {
             cached: s.mem_used as u64,
             ..s.stats
         }
+    }
+
+    fn upstream_events(&self, since_seq: u64) -> (Vec<UpstreamEvent>, u64, u64) {
+        let s = self.lock();
+        let next = s.upstream_seq;
+        let first_kept = s.upstream_events.front().map_or(next + 1, |e| e.seq);
+        let dropped = first_kept.saturating_sub(since_seq.saturating_add(1));
+        let events = s
+            .upstream_events
+            .iter()
+            .filter(|e| e.seq > since_seq)
+            .cloned()
+            .collect();
+        (events, next, dropped)
     }
 
     fn cancel(&self) {
@@ -1711,7 +1788,13 @@ impl Core {
             .0)
     }
 
-    fn read_at(self: &Arc<Self>, who: &Who, offset: u64, buf: &mut [u8]) -> Result<usize> {
+    fn read_at(
+        self: &Arc<Self>,
+        who: &Who,
+        offset: u64,
+        buf: &mut [u8],
+        missed: &mut bool,
+    ) -> Result<usize> {
         if offset >= self.len || buf.is_empty() {
             return Ok(0);
         }
@@ -1736,6 +1819,7 @@ impl Core {
             }
             // In memory, or arriving now.
             if let Some(n) = self.mem_read(&mut s, idx, from, buf) {
+                s.stats.mem_bytes += n as u64;
                 self.promote(&mut s, idx, tier);
                 if seq {
                     self.advance(&mut s, who, offset, n);
@@ -1750,6 +1834,7 @@ impl Core {
                 s = self.lock();
                 match r {
                     Ok(n) if n > 0 && s.disk_epoch == epoch => {
+                        s.stats.disk_bytes += n as u64;
                         self.promote(&mut s, idx, tier);
                         if seq {
                             self.advance(&mut s, who, offset, n);
@@ -1772,6 +1857,7 @@ impl Core {
             if let Some(m) = &s.refused {
                 return Err(Error::Refused(m.clone()));
             }
+            *missed = true;
             // Someone is already fetching it.
             if s.inflight.contains_key(&idx) {
                 s = self.wait_data(s, &mut deadline, &mut seen, idx, false)?;
@@ -1914,11 +2000,29 @@ impl Core {
             .exchange(&mut on_sock);
             if matches!(reply, Ok(Reply::Body(_))) {
                 let ms = asked_at.elapsed().as_millis().min(u32::MAX as u128) as u32;
-                if let Some(u) = self.lock().stats.upstream.as_mut() {
+                let mut s = self.lock();
+                if let Some(u) = s.stats.upstream.as_mut() {
                     u.answered += 1;
                     u.first_byte_ms_total += ms as u64;
                     u.first_byte_ms_last = ms;
                     u.first_byte_ms_max = u.first_byte_ms_max.max(ms);
+                }
+                let range_desc = match to {
+                    Some(end) => format!("len={}", end.saturating_sub(from) + 1),
+                    None => "open".into(),
+                };
+                s.record_upstream(
+                    "upstream_resp",
+                    format!("first_byte_ms={ms} from={from} {range_desc}"),
+                );
+            } else if let Err(ref e) = reply {
+                if !matches!(e, Error::Cancelled) {
+                    let ms = asked_at.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                    let mut s = self.lock();
+                    s.record_upstream(
+                        "upstream_fail",
+                        format!("kind={} wait_ms={ms} from={from}", e.kind()),
+                    );
                 }
             }
             let reply = match reply {
@@ -1977,6 +2081,7 @@ impl Core {
                 s.url = url;
                 s.refused = None;
                 s.stats.reconnects += 1;
+                s.record_upstream("upstream_reconnect", "reason=renew".into());
                 true
             }
             Err(e) => {
@@ -2121,6 +2226,7 @@ impl Core {
             if k > 0 {
                 let mut s = self.lock();
                 s.stats.bytes_in += k as u64;
+                s.stats.net_bytes += k as u64;
                 s.short_bytes += k as u64;
                 for i in idx..idx + n {
                     if let Some(p) = s.inflight.get_mut(&i) {
@@ -2270,22 +2376,36 @@ impl Core {
                         if let Some(u) = s.stats.upstream.as_mut() {
                             u.timeouts += 1;
                         }
+                        s.record_upstream(
+                            "upstream_timeout",
+                            format!("from={from} failures={failures}"),
+                        );
+                    } else {
+                        s.record_upstream(
+                            "upstream_reconnect",
+                            format!("kind={} from={from} failures={failures}", e.kind()),
+                        );
                     }
                     // Any other failure keeps how the file is asked for: a dropped bounded
                     // range is asked for again as one, after the usual backoff.
                     if silent && playback && ask == Ask::Open {
+                        let range_size = if struck {
+                            MAX_RECOVERY_RANGE
+                        } else {
+                            RECOVERY_RANGE
+                        };
                         ask = Ask::Ranges {
-                            size: if struck {
-                                MAX_RECOVERY_RANGE
-                            } else {
-                                RECOVERY_RANGE
-                            },
+                            size: range_size,
                             confirmed: struck,
                         };
                         struck = true;
                         if let Some(u) = s.stats.upstream.as_mut() {
                             u.fallbacks += 1;
                         }
+                        s.record_upstream(
+                            "upstream_fallback",
+                            format!("range_bytes={range_size} from={from}"),
+                        );
                         if failures == 1 {
                             continue;
                         }
@@ -2384,6 +2504,7 @@ impl Core {
                     s.stream_at += n as u64;
                     s.stream_bytes += n as u64;
                     s.stats.bytes_in += n as u64;
+                    s.stats.net_bytes += n as u64;
                     s.rate_bytes += n as u64;
                     // Whole: into the ring under the same lock, so no reader ever sees its
                     // last byte before the chunk is queued for the disk.
@@ -2997,6 +3118,8 @@ mod tests {
         assert!(asked.iter().all(|a| a.to.is_none()), "{asked:?}");
         assert!(asked.len() <= 3, "{asked:?}");
         let before = m.count();
+        assert!(src.stats().cache_misses > 0);
+        assert!(mgr.evict_inactive(&key).unwrap().is_none());
         drop(src);
         drop(f);
         assert!(mgr.wait_closed(&key, Duration::from_secs(5)));
@@ -3009,7 +3132,11 @@ mod tests {
         let src = f.open_source(ReadTier::Playback);
         read_all(&src, &data);
         let thumb = f.open_source(ReadTier::ProbeOrThumb);
+        let hits = src.stats().cache_hits;
         read_one(&thumb, &data, 1_234_567, 10_000);
+        assert!(hits > 0 && thumb.stats().cache_hits > 0);
+        assert_eq!(src.stats().cache_hits, hits);
+        assert_eq!(src.stats().cache_misses, 0);
         assert_eq!(m.count(), before, "{:?}", &m.asked()[before..]);
     }
 

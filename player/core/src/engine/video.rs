@@ -568,6 +568,7 @@ impl Lane {
         if starving && quiet {
             self.stall_sent = true;
             self.core.stats().video_stalls += 1;
+            self.core.diag.video_stall(self.core.diag_sample());
             self.core.send(Msg::VideoStall { gen: self.gen });
         }
     }

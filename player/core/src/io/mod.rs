@@ -47,12 +47,35 @@ pub trait ByteSource: Send + Sync {
     fn stats(&self) -> SourceStats {
         SourceStats::default()
     }
+    /// Bounded timestamped upstream events since `since_seq` (exclusive).
+    /// Returns `(events, next_seq, dropped_before_window)`.
+    fn upstream_events(&self, _since_seq: u64) -> (Vec<UpstreamEvent>, u64, u64) {
+        (Vec::new(), 0, 0)
+    }
+}
+
+/// One timestamped upstream event recorded by a cached remote source.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpstreamEvent {
+    pub seq: u64,
+    pub at: std::time::Instant,
+    pub kind: &'static str,
+    pub detail: String,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SourceStats {
     /// Bytes received from the network or disk so far.
     pub bytes_in: u64,
+    /// Bytes served from the local disk cache (0 when not a disk-cached source).
+    pub disk_bytes: u64,
+    /// Bytes served from the memory ring (0 when not tracked).
+    pub mem_bytes: u64,
+    /// Reads by this reader served immediately or requiring missing bytes.
+    pub cache_hits: u64,
+    pub cache_misses: u64,
+    /// Bytes fetched upstream for the shared file, including read-ahead.
+    pub net_bytes: u64,
     /// Recent throughput, bytes per second (0 when idle or unknown).
     pub rate: u64,
     /// Bytes held in memory.

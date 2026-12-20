@@ -409,12 +409,12 @@ impl Player {
         listener: Arc<dyn Listener>,
         opts: Options,
     ) -> Player {
-        let uri = match &start {
-            control::Start::Uri(u) => u.as_str(),
-            control::Start::Prepared(pw) => pw.uri(),
+        let (uri, attempt) = match &start {
+            control::Start::Uri(u) => (u.as_str(), None),
+            control::Start::Prepared(pw) => (pw.uri(), Some(pw.attempt_id().to_string())),
         };
         let (tx, rx) = mpsc::channel();
-        let core = Arc::new(Core::new(uri, platform, listener, opts, tx, halt));
+        let core = Arc::new(Core::new(uri, attempt, platform, listener, opts, tx, halt));
         // Until the file is open and the clock set, the position is where it will start.
         *lock(&core.asked) = Some(core.opts.start_at);
         let c = core.clone();
@@ -442,7 +442,9 @@ impl Player {
         self.core.send(Msg::Play(false));
     }
     pub fn seek(&self, to: Us, mode: SeekMode) {
-        self.core.diag.command(diag::Command::Seek, Some(to.0));
+        self.core
+            .diag
+            .command_with(diag::Command::Seek, Some(to.0), self.core.diag_sample());
         *lock(&self.core.asked) = Some(to);
         self.core.send(Msg::Seek(to, mode));
     }
@@ -451,7 +453,9 @@ impl Player {
     /// exactly to the target, never short of it or back where it began. Served from the
     /// buffer when it holds the target.
     pub fn skip(&self, delta: Us) {
-        self.core.diag.command(diag::Command::Skip, Some(delta.0));
+        self.core
+            .diag
+            .command_with(diag::Command::Skip, Some(delta.0), self.core.diag_sample());
         self.core.send(Msg::Skip(delta));
     }
     /// Shows the keyframe at or before `to` as a preview, while the app drags through the
@@ -466,9 +470,11 @@ impl Player {
     /// Ends a drag at `to`: playing (or paused, as the app had it) from there, with sound,
     /// subtitles and the picture in step.
     pub fn commit_scrub(&self, to: Us, mode: SeekMode) {
-        self.core
-            .diag
-            .command(diag::Command::CommitScrub, Some(to.0));
+        self.core.diag.command_with(
+            diag::Command::CommitScrub,
+            Some(to.0),
+            self.core.diag_sample(),
+        );
         *lock(&self.core.asked) = Some(to);
         self.core.send(Msg::CommitScrub(to, mode));
     }
@@ -494,6 +500,10 @@ impl Player {
     /// This attempt's id, shared by every report about it.
     pub fn attempt_id(&self) -> &str {
         self.core.diag.id()
+    }
+    /// Records an app UI transition (`ui_spinner`, `ui_warning`, `ui_freeze`, `ui_telemetry`).
+    pub fn record_ui_event(&self, kind: &str, detail: &str) {
+        self.core.diag.ui_event(kind, detail);
     }
     /// This attempt's diagnostics as compact JSON (`diag`): for the app to send to its
     /// server now and then, and once more as it closes.
@@ -600,7 +610,15 @@ mod tests {
             let (tx, _rx) = mpsc::channel();
             let platform = Arc::new(SimPlatform::new(SimConfig::default()));
             let listener = Arc::new(|_| {});
-            Core::new(uri, platform, listener, opts, tx, Arc::new(Halt::default()))
+            Core::new(
+                uri,
+                None,
+                platform,
+                listener,
+                opts,
+                tx,
+                Arc::new(Halt::default()),
+            )
         };
 
         for ram in [GIB, 1536 << 20, 2 * GIB, 4 * GIB] {

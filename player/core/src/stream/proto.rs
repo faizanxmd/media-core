@@ -206,10 +206,12 @@ impl ErrCode {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ClientMsg {
     /// `path` is relative to the server's library root; `auth` is the `Authorization` value
-    /// (`Bearer …`), or empty.
+    /// (`Bearer …`), or empty; `attempt` is the client's playback attempt id for explicit
+    /// server-side correlation (empty for legacy clients).
     Open {
         path: String,
         auth: String,
+        attempt: String,
     },
     /// Only these tracks are sent from the next packet on.
     Select {
@@ -693,9 +695,16 @@ fn read_body(r: &mut impl Read, len: usize) -> Result<Vec<u8>> {
 pub fn write_client(w: &mut impl Write, msg: &ClientMsg) -> Result<usize> {
     let mut e = Enc::new();
     let tag = match msg {
-        ClientMsg::Open { path, auth } => {
+        ClientMsg::Open {
+            path,
+            auth,
+            attempt,
+        } => {
             e.str(path);
             e.str(auth);
+            if !attempt.is_empty() {
+                e.str(attempt);
+            }
             TAG_OPEN
         }
         ClientMsg::Select { tracks } => {
@@ -757,10 +766,20 @@ pub fn read_client(r: &mut impl Read) -> Result<ClientMsg> {
     let buf = read_body(r, len)?;
     let mut d = Dec(&buf);
     let msg = match tag {
-        TAG_OPEN => ClientMsg::Open {
-            path: d.str()?,
-            auth: d.str()?,
-        },
+        TAG_OPEN => {
+            let path = d.str()?;
+            let auth = d.str()?;
+            let attempt = if !d.0.is_empty() {
+                d.str()?
+            } else {
+                String::new()
+            };
+            ClientMsg::Open {
+                path,
+                auth,
+                attempt,
+            }
+        }
         TAG_SELECT => {
             let n = d.u32()? as usize;
             let mut tracks = Vec::with_capacity(n.min(1024));
@@ -1198,10 +1217,12 @@ mod tests {
             ClientMsg::Open {
                 path: "Movies/A Film (2024)/A Film (2024).mkv".into(),
                 auth: "Bearer made-up-key".into(),
+                attempt: "0123456789abcdef".into(),
             },
             ClientMsg::Open {
                 path: String::new(),
                 auth: String::new(),
+                attempt: String::new(),
             },
             ClientMsg::Select { tracks: vec![] },
             ClientMsg::Select {

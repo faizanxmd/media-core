@@ -461,7 +461,7 @@ fn diagnostics_record_a_start_a_seek_and_a_failed_open() {
         "\"first_frame\"",
         "\"first_audio\"",
         "\"seeks\":1",
-        "\"seek\",\"to_ms=10000\"",
+        "\"seek\",\"to_ms=10000 ",
     ] {
         assert!(j.contains(want), "{want} missing from {j}");
     }

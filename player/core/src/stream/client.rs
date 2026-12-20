@@ -483,6 +483,7 @@ impl CoreStreamDemuxer {
             &ClientMsg::Open {
                 path: self.path.clone(),
                 auth: self.auth.clone(),
+                attempt: self.opts.attempt.clone().unwrap_or_default(),
             },
         )?;
         if let Some(t) = &self.selected {

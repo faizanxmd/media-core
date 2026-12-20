@@ -173,6 +173,7 @@ impl Core {
     /// the one a `Prewarm` opened the film under.
     pub fn new(
         uri: &str,
+        attempt: Option<String>,
         platform: Arc<dyn Platform>,
         listener: Arc<dyn Listener>,
         mut opts: Options,
@@ -181,6 +182,10 @@ impl Core {
     ) -> Core {
         opts.fit_uri(uri);
         opts.http.halt = Some(halt.clone());
+        let attempt = attempt
+            .or_else(|| opts.http.attempt.clone())
+            .unwrap_or_else(super::diag::new_id);
+        opts.http.attempt = Some(attempt.clone());
         let video = Queue::new(History {
             time: opts.history,
             bytes: opts.history_bytes,
@@ -230,7 +235,35 @@ impl Core {
             asked: Mutex::new(None),
             cues: Mutex::new(Store::new(bitmaps)),
             source: Mutex::new(None),
-            diag: super::diag::Log::for_uri(uri),
+            diag: super::diag::Log::with_id(uri, attempt),
+        }
+    }
+
+    pub fn diag_sample(&self) -> super::diag::Sample {
+        let now = self.now_ns();
+        let duration = *lock(&self.duration);
+        let mut position = lock(&self.asked)
+            .unwrap_or_else(|| self.clock.now(now))
+            .max(Us::ZERO);
+        if let Some(d) = duration {
+            position = position.min(d);
+        }
+        let buffered = self
+            .video
+            .last()
+            .into_iter()
+            .chain(self.audio.last())
+            .min()
+            .unwrap_or(position)
+            .max(position);
+        let st = self.stats();
+        super::diag::Sample {
+            pos_ms: Some(position.ms()),
+            buf_ms: Some((buffered - position).ms()),
+            buf_bytes: Some((self.video.bytes() + self.audio.bytes() + self.subs.bytes()) as u64),
+            frames_shown: Some(st.frames_shown),
+            frames_dropped: Some(st.frames_dropped),
+            video_stalls: Some(st.video_stalls),
         }
     }
 
@@ -243,7 +276,14 @@ impl Core {
     }
 
     pub fn emit(&self, e: Event) {
-        self.diag.event(&e);
+        if matches!(
+            e,
+            Event::Phase(_) | Event::FirstFrame | Event::Network { .. } | Event::Error { .. }
+        ) {
+            self.diag.event_with(&e, self.diag_sample());
+        } else {
+            self.diag.event(&e);
+        }
         self.listener.event(e);
     }
 

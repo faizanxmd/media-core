@@ -92,6 +92,7 @@ pub struct Prewarm {
     inner: Arc<Inner>,
     thread: Option<JoinHandle<()>>,
     uri: String,
+    attempt: String,
     start_at: Us,
     /// Handed to a player: dropping no longer halts it.
     handed: bool,
@@ -103,6 +104,12 @@ impl Prewarm {
     pub fn start(uri: &str, platform: Arc<dyn Platform>, mut opts: Options) -> Prewarm {
         let halt = Arc::new(Halt::default());
         opts.http.halt = Some(halt.clone());
+        let attempt = opts
+            .http
+            .attempt
+            .clone()
+            .unwrap_or_else(super::diag::new_id);
+        opts.http.attempt = Some(attempt.clone());
         let inner = Arc::new(Inner {
             slot: Mutex::new(Slot {
                 state: PrewarmState::Opening,
@@ -144,6 +151,7 @@ impl Prewarm {
             inner,
             thread,
             uri: uri.to_string(),
+            attempt,
             start_at,
             handed: false,
         }
@@ -151,6 +159,11 @@ impl Prewarm {
 
     pub fn uri(&self) -> &str {
         &self.uri
+    }
+
+    /// The attempt id sent with this prewarm's connection and handed to `Player::open_prepared`.
+    pub fn attempt_id(&self) -> &str {
+        &self.attempt
     }
 
     /// Where it will start playing (as asked: the player clamps it to the film).
