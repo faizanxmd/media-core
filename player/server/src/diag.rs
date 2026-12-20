@@ -1174,7 +1174,10 @@ mod tests {
             s.contains("| engine not_started") && s.contains("path=x"),
             "{s}"
         );
-        assert!(summary(&Diag::default().to_json()).starts_with("no playback"));
+        assert_eq!(
+            summary(&Diag::default().to_json()),
+            "no recent playback attempts\n"
+        );
     }
 
     #[test]
