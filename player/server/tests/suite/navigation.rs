@@ -38,6 +38,7 @@ fn fetch(
         &ClientMsg::Open {
             path: FILM.into(),
             auth: String::new(),
+            attempt: String::new(),
         },
     )
     .unwrap();

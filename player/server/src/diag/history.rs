@@ -34,6 +34,7 @@ impl Snapshot {
         o.push("app_version", a.app_version.as_str());
         o.push("path", a.path.as_str());
         o.push("began_s_ago", now.duration_since(a.began).as_secs() as i64);
+        o.push("began_unix_ms", a.began_unix_ms);
         o.push("heard_s_ago", now.duration_since(a.heard).as_secs() as i64);
         o.push("reports", a.reports as i64);
         o.push("client", a.report.clone());
@@ -204,6 +205,9 @@ impl Diag {
         }
         let now = Instant::now();
         g.checkpoint = Some(now);
+        for e in g.engine.iter_mut().filter(|e| e.closed.is_none()) {
+            e.drain_upstream();
+        }
         for e in g.engine.iter().filter(|e| e.closed.is_none()) {
             self.engine_snapshot(&g, e, owner_of(&g, e), now)
                 .save(&h.store);
@@ -248,6 +252,10 @@ pub(super) fn combine(
         let mut o = a.data;
         let mut connections = matches.remove(&a.id).unwrap_or_default();
         connections.reverse();
+        if let Some(c) = o.get("client") {
+            let qoe = qoe_summary(c, &connections);
+            o.push("qoe", qoe);
+        }
         o.push("engine", connections);
         if o.get("client").is_some_and(|c| running(c.s("outcome")))
             && o.n("heard_s_ago") < LIVE_FOR.as_secs_f64()

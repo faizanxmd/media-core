@@ -40,6 +40,7 @@ impl Wire {
             &ClientMsg::Open {
                 path: path.into(),
                 auth: String::new(),
+                attempt: String::new(),
             },
         )
         .unwrap();

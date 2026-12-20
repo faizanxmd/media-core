@@ -265,6 +265,23 @@ impl Library {
                 if t.year != 0 {
                     v.push("year", t.year);
                 }
+                if let Some(id) = t.tmdb_id {
+                    v.push("tmdb_id", id);
+                }
+                v.push("added_at", t.added_at);
+                // The ids the v1 API and the admin library list show this title under.
+                let mut st = c.prepare_cached(
+                    "SELECT v1_id FROM v1_aliases WHERE title_id = ?1 AND kind <> 'legacy' ORDER BY rowid",
+                )?;
+                let v1: Vec<String> = st
+                    .query_map([&t.id], |r| r.get(0))?
+                    .collect::<rusqlite::Result<_>>()?;
+                if !v1.is_empty() {
+                    v.push(
+                        "v1_ids",
+                        Value::Arr(v1.iter().map(|s| Value::from(s.as_str())).collect()),
+                    );
+                }
                 if let Some(p) = t.metadata.as_ref().map(|m| m.s("poster")) {
                     if !p.is_empty() {
                         v.push("poster", p);
@@ -279,17 +296,37 @@ impl Library {
                 let mut files = 0usize;
                 let mut bytes = 0i64;
                 let mut kinds: HashMap<&'static str, usize> = HashMap::new();
+                let mut quality = QualitySummary::default();
+                let mut all_editions = 0usize;
+                let mut all_files = 0usize;
+                let mut all_bytes = 0i64;
+                let mut all_quality = QualitySummary::default();
                 for p in &playable {
                     for e in editions_of(&c, &p.id)? {
-                        editions += 1;
+                        all_editions += 1;
+                        let mut ed_avail = false;
                         for f in files_of(&c, &e.id)? {
-                            files += 1;
-                            bytes += f.size_bytes;
+                            all_files += 1;
+                            all_bytes += f.size_bytes;
+                            all_quality.add(f.mediainfo.as_ref(), e.is_default);
                             if let Some(b) = best_storage(&c, &f.id)? {
+                                ed_avail = true;
+                                files += 1;
+                                bytes += f.size_bytes;
+                                quality.add(f.mediainfo.as_ref(), e.is_default);
                                 *kinds.entry(b.primary.kind.as_str()).or_default() += 1;
                             }
                         }
+                        if ed_avail {
+                            editions += 1;
+                        }
                     }
+                }
+                if files == 0 {
+                    editions = all_editions;
+                    files = all_files;
+                    bytes = all_bytes;
+                    quality = all_quality;
                 }
                 if kind == TitleKind::Show {
                     v.push("episodes", playable.len());
@@ -304,6 +341,9 @@ impl Library {
                     storage.push(k, n);
                 }
                 v.push("storage", storage);
+                if let Some(q) = quality.to_json() {
+                    v.push("quality", q);
+                }
                 v.push("available", super::store::title_available(&c, &t.id)?);
                 if let Some(p) = profile_id {
                     v.push("watch", title_summary(&c, p, &t)?.to_json());
@@ -312,5 +352,60 @@ impl Library {
             }
         }
         Ok(out)
+    }
+}
+
+/// A title's picture and sound at a glance, from its files' own details: the preferred
+/// copy's where it has them, and whether other files differ (`mixed`).
+#[derive(Default)]
+struct QualitySummary {
+    first: Option<(String, String, String, Option<f64>)>,
+    from_default: bool,
+    mixed: bool,
+}
+
+impl QualitySummary {
+    fn add(&mut self, info: Option<&Value>, is_default: bool) {
+        let Some(i) = info else { return };
+        let res = i.s("res").to_string();
+        if res.is_empty() {
+            return;
+        }
+        let ar = i.get("ar").and_then(Value::num).filter(|a| *a > 0.5);
+        let this = (res, i.s("hdr").to_string(), i.s("audio").to_string(), ar);
+        match &self.first {
+            None => {
+                self.first = Some(this);
+                self.from_default = is_default;
+            }
+            Some(f) => {
+                if f.0 != this.0 || f.1 != this.1 {
+                    self.mixed = true;
+                }
+                if is_default && !self.from_default {
+                    self.first = Some(this);
+                    self.from_default = true;
+                }
+            }
+        }
+    }
+
+    fn to_json(&self) -> Option<Value> {
+        let (res, hdr, audio, ar) = self.first.as_ref()?;
+        let mut o = Value::obj();
+        o.push("res", res.as_str());
+        if !hdr.is_empty() {
+            o.push("hdr", hdr.as_str());
+        }
+        if !audio.is_empty() {
+            o.push("audio", audio.as_str());
+        }
+        if let Some(a) = ar {
+            o.push("ar", *a);
+        }
+        if self.mixed {
+            o.push("mixed", true);
+        }
+        Some(o)
     }
 }

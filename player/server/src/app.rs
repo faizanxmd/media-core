@@ -228,12 +228,41 @@ pub struct App {
     pub telemetry: Arc<crate::telemetry::Telemetry>,
     /// The disk cache cloud files are read through; `None` with `MEDIA_CORE_CACHE=0`.
     pub cache: Option<Arc<CacheManager>>,
+    /// Release defaults and per-title overrides (`<state>/v2/release-prefs.json`).
+    pub release_prefs: crate::releases::Store,
+    /// Releases already read for the release finder, by info-hash.
+    pub probes: crate::releases::Probes,
     cat: Arc<CatalogState>,
     aspect_lock: Mutex<()>,
     thumbs_v2_lock: Mutex<()>,
     /// Files whose v2 strip can't (or needn't) be made, so a pass doesn't try them again.
     thumbs_v2_skip: Mutex<HashMap<String, Instant>>,
+    /// Bounded diagnostic state for background thumbnail jobs.
+    thumbs_v2_diag: Mutex<HashMap<String, ThumbJobDiag>>,
     torbox_synced: Mutex<Option<Instant>>,
+}
+
+/// Diagnostic record for one background thumbnail job.
+#[derive(Clone, Debug)]
+struct ThumbJobDiag {
+    source: &'static str,
+    state: &'static str,
+    done: usize,
+    total: usize,
+    frames: usize,
+    yields: u32,
+    last_progress_unix: Option<i64>,
+    last_yield_unix: Option<i64>,
+    last_error: Option<String>,
+    retry_at_unix: Option<i64>,
+    updated_unix: i64,
+}
+
+/// A v2 scrub thumbnail response: either a completed strip file or a partial strip built
+/// on the fly from a resumable checkpoint.
+pub enum ThumbPayload {
+    Complete(PathBuf),
+    Partial(Vec<u8>),
 }
 
 impl App {
@@ -311,6 +340,12 @@ impl App {
             diag: Arc::new(crate::diag::Diag::with_history(telemetry.clone())),
             telemetry,
             cache: None,
+            release_prefs: crate::releases::Store::open(
+                state
+                    .as_ref()
+                    .map(|s| s.join("v2").join("release-prefs.json")),
+            ),
+            probes: Default::default(),
             cat: Arc::new(CatalogState {
                 root: root.to_path_buf(),
                 state,
@@ -324,6 +359,7 @@ impl App {
             aspect_lock: Mutex::new(()),
             thumbs_v2_lock: Mutex::new(()),
             thumbs_v2_skip: Mutex::new(HashMap::new()),
+            thumbs_v2_diag: Mutex::new(HashMap::new()),
             torbox_synced: Mutex::new(None),
         }
     }
@@ -392,7 +428,12 @@ impl App {
     /// `torbox:<infohash>:<file id>:<size>` files with TMDB's match where it is known.
     pub fn sync_torbox_library(&self) -> Option<crate::library::SyncReport> {
         let tb = self.torbox.as_ref()?;
-        let torrents = tb.try_list_cached().ok()?;
+        let torrents: Vec<_> = tb
+            .try_list_cached()
+            .ok()?
+            .into_iter()
+            .filter(|t| !tb.is_probing(&t.hash))
+            .collect();
         let hints = tb.title_hints();
         match self.library.sync_torbox_torrents(&torrents, &hints) {
             Ok(r) => {
@@ -487,6 +528,186 @@ impl App {
         None
     }
 
+    /// The v2 scrub strip for a v1 id, falling back to a partial strip assembled from an
+    /// in-progress `MCK2` checkpoint when no complete strip exists yet.
+    pub fn thumb_strip_v2_or_partial(&self, v1_id: &str) -> Option<ThumbPayload> {
+        if let Some(p) = self.thumb_strip_v2(v1_id) {
+            return Some(ThumbPayload::Complete(p));
+        }
+        let v2 = self.v2_dir()?;
+        let file = self.library.resolve_v1_id(v1_id).ok()??.file?;
+        let part = crate::thumbs_v2::part_path(&v2, &file.id);
+        crate::thumbs_v2::partial_strip(&part, &file.id).map(|(bin, _)| ThumbPayload::Partial(bin))
+    }
+
+    /// Number of decoded frames available in an in-progress checkpoint for `v1_id` (0 if none).
+    pub fn partial_thumb_count_v1(&self, v1_id: &str) -> usize {
+        let Some(v2) = self.v2_dir() else {
+            return 0;
+        };
+        let Some(file) = self
+            .library
+            .resolve_v1_id(v1_id)
+            .ok()
+            .flatten()
+            .and_then(|r| r.file)
+        else {
+            return 0;
+        };
+        let part = crate::thumbs_v2::part_path(&v2, &file.id);
+        crate::thumbs_v2::checkpoint_info(&part, Some(&file.id)).map_or(0, |(_, info)| info.frames)
+    }
+
+    /// Diagnostic summary of background thumbnail generation jobs (in-memory state plus any
+    /// `.part` checkpoints on disk so paused/interrupted jobs stay visible across restarts).
+    pub fn thumb_diagnostics(&self) -> crate::json::Value {
+        use crate::json::Value;
+        let now_unix = crate::unix_now();
+        let mut by_id: HashMap<String, Value> = HashMap::new();
+        let mut checkpoints: HashMap<String, crate::thumbs_v2::CheckpointInfo> = HashMap::new();
+        if let Some(v2) = self.v2_dir() {
+            if let Ok(entries) = std::fs::read_dir(v2.join("thumbs")) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.extension().and_then(|e| e.to_str()) == Some("part") {
+                        if let Some((fid, info)) = crate::thumbs_v2::checkpoint_info(&p, None) {
+                            checkpoints.insert(fid, info);
+                        }
+                    }
+                }
+            }
+        }
+        let skips: HashMap<String, i64> = {
+            let now = Instant::now();
+            self.skipped_thumbs()
+                .iter()
+                .filter_map(|(k, until)| {
+                    until
+                        .checked_duration_since(now)
+                        .map(|left| (k.clone(), now_unix + left.as_secs() as i64))
+                })
+                .collect()
+        };
+        let mem: Vec<(String, ThumbJobDiag)> = self
+            .thumbs_v2_diag
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for (fid, d) in mem {
+            let cp = checkpoints.remove(&fid);
+            let mut o = Value::obj();
+            o.push("file_id", fid.as_str());
+            o.push("source", d.source);
+            o.push("state", d.state);
+            let done = cp.as_ref().map_or(d.done, |c| c.done.max(d.done));
+            let total = cp.as_ref().map_or(d.total, |c| c.total.max(d.total));
+            let frames = cp.as_ref().map_or(d.frames, |c| c.frames.max(d.frames));
+            o.push("done", done as i64);
+            o.push("total", total as i64);
+            o.push("frames", frames as i64);
+            o.push(
+                "partial_available",
+                cp.as_ref().is_some_and(|c| c.frames > 0),
+            );
+            if let Some(ms) = cp.as_ref().and_then(|c| c.last_pts_ms) {
+                o.push("last_pts_ms", ms);
+            }
+            if d.yields > 0 {
+                o.push("yields", d.yields as i64);
+            }
+            if let Some(ts) = cp
+                .as_ref()
+                .and_then(|c| c.modified_unix)
+                .or(d.last_progress_unix)
+            {
+                o.push("last_progress_at", ts);
+            }
+            if let Some(ts) = d.last_yield_unix {
+                o.push("last_yield_at", ts);
+            }
+            if let Some(err) = &d.last_error {
+                o.push("last_error", err.as_str());
+            }
+            if let Some(ts) = skips.get(&fid).copied().or(d.retry_at_unix) {
+                if ts > now_unix {
+                    o.push("retry_at", ts);
+                }
+            }
+            o.push("updated_at", d.updated_unix);
+            by_id.insert(fid, o);
+        }
+        // Any checkpoint on disk not yet in memory (e.g. after a restart).
+        for (fid, cp) in checkpoints {
+            let mut o = Value::obj();
+            o.push("file_id", fid.as_str());
+            o.push("source", "unknown");
+            o.push("state", "checkpointed");
+            o.push("done", cp.done as i64);
+            o.push("total", cp.total as i64);
+            o.push("frames", cp.frames as i64);
+            o.push("partial_available", cp.frames > 0);
+            if let Some(ms) = cp.last_pts_ms {
+                o.push("last_pts_ms", ms);
+            }
+            if let Some(ts) = cp.modified_unix {
+                o.push("last_progress_at", ts);
+                o.push("updated_at", ts);
+            }
+            if let Some(&ts) = skips.get(&fid) {
+                if ts > now_unix {
+                    o.push("retry_at", ts);
+                }
+            }
+            by_id.insert(fid, o);
+        }
+        let mut jobs: Vec<Value> = by_id.into_values().collect();
+        jobs.sort_by(|a, b| b.n("updated_at").total_cmp(&a.n("updated_at")));
+        jobs.truncate(32);
+        let mut out = Value::obj();
+        out.push("jobs", jobs);
+        out
+    }
+
+    fn note_thumb_job(
+        &self,
+        file_id: &str,
+        source: &'static str,
+        f: impl FnOnce(&mut ThumbJobDiag),
+    ) {
+        let now = crate::unix_now();
+        let mut map = self
+            .thumbs_v2_diag
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if map.len() >= 64 && !map.contains_key(file_id) {
+            if let Some(oldest) = map
+                .iter()
+                .min_by_key(|(_, v)| v.updated_unix)
+                .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest);
+            }
+        }
+        let entry = map.entry(file_id.to_string()).or_insert(ThumbJobDiag {
+            source,
+            state: "running",
+            done: 0,
+            total: 0,
+            frames: 0,
+            yields: 0,
+            last_progress_unix: None,
+            last_yield_unix: None,
+            last_error: None,
+            retry_at_unix: None,
+            updated_unix: now,
+        });
+        entry.source = source;
+        entry.updated_unix = now;
+        f(entry);
+    }
+
     /// Makes missing v2 scrub strips (`<state>/v2/thumbs/<file id>.bin`), one file at a
     /// time, stopping the moment `busy()` says something plays. Library files are read from
     /// disk; cloud files only through the cache, and only when their container has a keyframe
@@ -526,24 +747,53 @@ impl App {
                 self.skip_thumbs(&job.file_id);
                 continue;
             }
+            let source_kind = if job.local_path.is_some() {
+                "local"
+            } else {
+                "cloud"
+            };
+            let part = crate::thumbs_v2::part_path(&v2, &job.file_id);
+            let pre_cp =
+                crate::thumbs_v2::checkpoint_info(&part, Some(&job.file_id)).map(|(_, i)| i);
+            self.note_thumb_job(&job.file_id, source_kind, |d| {
+                d.state = "running";
+                d.retry_at_unix = None;
+                if let Some(cp) = &pre_cp {
+                    d.done = cp.done;
+                    d.total = cp.total;
+                    d.frames = cp.frames;
+                    d.last_progress_unix = cp.modified_unix;
+                }
+            });
             // The cached file stays open while its strip is made.
             let mut _held = None;
             let src: Source = if let Some(p) = &job.local_path {
                 match FileSource::open(p) {
                     Ok(f) => Arc::new(f),
-                    Err(_) => {
-                        self.skip_thumbs(&job.file_id);
+                    Err(e) => {
+                        let reason = safe_thumb_reason(&format!("open failed: {}", e.kind()));
+                        let retry_at = self.skip_thumbs(&job.file_id);
+                        self.note_thumb_job(&job.file_id, source_kind, |d| {
+                            d.state = "failed";
+                            d.last_error = Some(reason);
+                            d.retry_at_unix = Some(retry_at);
+                        });
                         continue;
                     }
                 }
             } else {
                 match self.cloud_thumb_source(job.torbox) {
-                    Some((src, cf)) => {
+                    Ok((src, cf)) => {
                         _held = Some(cf);
                         src
                     }
-                    None => {
-                        self.skip_thumbs(&job.file_id);
+                    Err(reason) => {
+                        let retry_at = self.skip_thumbs(&job.file_id);
+                        self.note_thumb_job(&job.file_id, source_kind, |d| {
+                            d.state = "failed";
+                            d.last_error = Some(safe_thumb_reason(&reason));
+                            d.retry_at_unix = Some(retry_at);
+                        });
                         continue;
                     }
                 }
@@ -552,10 +802,53 @@ impl App {
             match crate::thumbs_v2::generate(src, &job.file_id, &v2, &opts, busy) {
                 crate::thumbs_v2::GenOutcome::Done { frames } => {
                     let _ = self.library.set_thumb_count(&job.file_id, frames as i64);
+                    let now = crate::unix_now();
+                    self.note_thumb_job(&job.file_id, source_kind, |d| {
+                        d.state = "done";
+                        d.done = frames;
+                        d.total = frames;
+                        d.frames = frames;
+                        d.last_progress_unix = Some(now);
+                        d.last_error = None;
+                        d.retry_at_unix = None;
+                    });
                     made += 1;
                 }
-                crate::thumbs_v2::GenOutcome::Yielded { .. } => break,
-                crate::thumbs_v2::GenOutcome::Failed(_) => self.skip_thumbs(&job.file_id),
+                crate::thumbs_v2::GenOutcome::Yielded { done, total } => {
+                    let cp = crate::thumbs_v2::checkpoint_info(&part, Some(&job.file_id))
+                        .map(|(_, i)| i);
+                    let now = crate::unix_now();
+                    self.note_thumb_job(&job.file_id, source_kind, |d| {
+                        d.state = "yielded";
+                        d.done = cp.as_ref().map_or(done, |c| c.done);
+                        d.total = cp.as_ref().map_or(total, |c| c.total);
+                        d.frames = cp.as_ref().map_or(done, |c| c.frames);
+                        d.yields += 1;
+                        d.last_yield_unix = Some(now);
+                        if let Some(ts) = cp.and_then(|c| c.modified_unix) {
+                            d.last_progress_unix = Some(ts);
+                        }
+                    });
+                    break;
+                }
+                crate::thumbs_v2::GenOutcome::Failed(reason) => {
+                    let safe = safe_thumb_reason(&reason);
+                    let retry_at = self.skip_thumbs(&job.file_id);
+                    let cp = crate::thumbs_v2::checkpoint_info(&part, Some(&job.file_id))
+                        .map(|(_, i)| i);
+                    eprintln!("core-engine: thumbs failed for {}: {safe}", job.file_id);
+                    self.note_thumb_job(&job.file_id, source_kind, |d| {
+                        d.state = "failed";
+                        d.last_error = Some(safe);
+                        d.retry_at_unix = Some(retry_at);
+                        if let Some(c) = cp {
+                            d.done = c.done;
+                            d.total = c.total;
+                            d.frames = c.frames;
+                            d.last_progress_unix = c.modified_unix;
+                        }
+                    });
+                }
             }
         }
         made
@@ -565,25 +858,35 @@ impl App {
     fn cloud_thumb_source(
         &self,
         torbox: Option<(u64, u64)>,
-    ) -> Option<(Source, Arc<coreplayer::io::CachedFile>)> {
-        let (tid, fid) = torbox?;
-        let (tb, cache) = (self.torbox.as_ref()?, self.cache.as_ref()?);
-        let (hash, size, _) = tb.file_identity(tid, fid)?;
+    ) -> Result<(Source, Arc<coreplayer::io::CachedFile>), String> {
+        let (tid, fid) = torbox.ok_or_else(|| "missing cloud reference".to_string())?;
+        let tb = self
+            .torbox
+            .as_ref()
+            .ok_or_else(|| "TorBox not configured".to_string())?;
+        let cache = self
+            .cache
+            .as_ref()
+            .ok_or_else(|| "cloud cache disabled".to_string())?;
+        let (hash, size, _) = tb
+            .file_identity(tid, fid)
+            .ok_or_else(|| "cloud file identity unavailable".to_string())?;
         if hash.is_empty() || size == 0 {
-            return None;
+            return Err("empty cloud file identity".into());
         }
         let (src, cf, _) = tb
             .open_cached_or_direct_source(Some(cache), tid, fid, ReadTier::ProbeOrThumb)
-            .ok()?;
-        let cf = cf?;
+            .map_err(|e| format!("opening cloud source: {}", e.kind()))?;
+        let cf = cf.ok_or_else(|| "cloud source not cached".to_string())?;
         let indexed =
             coreplayer::container::open_with_chunk(src.clone(), crate::thumbs_v2::OPEN_CHUNK)
-                .is_ok_and(|d| !d.keyframes().is_empty());
+                .map_err(|e| format!("reading index: {}", e.kind()))
+                .map(|d| !d.keyframes().is_empty())?;
         if !indexed {
             src.cancel();
-            return None;
+            return Err("no keyframe index".into());
         }
-        Some((src, cf))
+        Ok((src, cf))
     }
 
     fn skipped_thumbs(&self) -> std::sync::MutexGuard<'_, HashMap<String, Instant>> {
@@ -592,13 +895,33 @@ impl App {
             .unwrap_or_else(|p| p.into_inner())
     }
 
-    fn skip_thumbs(&self, file_id: &str) {
+    fn skip_thumbs(&self, file_id: &str) -> i64 {
+        let secs = 3600u64;
         self.skipped_thumbs().insert(
             file_id.to_string(),
-            Instant::now() + Duration::from_secs(3600),
+            Instant::now() + Duration::from_secs(secs),
         );
+        crate::unix_now() + secs as i64
     }
+}
 
+/// Redacts paths, URLs, and query strings from a thumbnail failure reason.
+fn safe_thumb_reason(msg: &str) -> String {
+    let mut out = String::new();
+    for (i, w) in msg.split_whitespace().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        if w.contains("://") || w.contains('/') || w.contains('\\') || w.contains('?') {
+            out.push_str("[redacted]");
+        } else {
+            out.push_str(w);
+        }
+    }
+    out.chars().take(140).collect()
+}
+
+impl App {
     /// Polls `aria2` once; if any download finished placing into the library, refreshes
     /// the catalog and triggers TMDB sync immediately.
     pub fn poll_ingest(&self) -> bool {

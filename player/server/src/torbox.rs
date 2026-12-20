@@ -25,9 +25,9 @@ const DEFAULT_BASE: &str = "https://api.torbox.app";
 const TORRENTIO_BASE: &str = "https://torrentio.strem.fun";
 const DEEPSEEK_CHAT_URL: &str = "https://api.deepseek.com/chat/completions";
 const DEEPSEEK_MODEL: &str = "deepseek-flash";
-const DEFAULT_PICK_PREF: &str = "4K IMAX / HDR / DV WEB-DL with great bitrate, not overkill (~12-38 GB preferred over 70-95 GB Remux), instant cached on TorBox";
 const API_TIMEOUT_SECS: &str = "25";
-const DEEPSEEK_TIMEOUT_SECS: &str = "120";
+/// How long one instruction may take to read before the manager falls back to basic matching.
+const DEEPSEEK_TIMEOUT_SECS: &str = "20";
 /// One stream's blocks: the size the engine's demuxers read in.
 const STREAM_BLOCK: usize = 256 << 10;
 /// Bytes one stream keeps in memory: read-ahead plus what was just played.
@@ -146,112 +146,6 @@ pub struct GrabResult {
     pub file_name: String,
     pub ready: bool,
     pub download_url: Option<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SmartPick {
-    pub hash: String,
-    pub label: String,
-    pub reason: String,
-}
-
-impl SmartPick {
-    pub fn to_json(&self) -> Value {
-        let mut o = Value::obj();
-        o.push("hash", self.hash.as_str());
-        o.push("label", self.label.as_str());
-        o.push("reason", self.reason.as_str());
-        o
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct CuratedPick {
-    pub rank: u32,
-    pub badge: String,
-    pub score: u32,
-    pub verdict: String,
-    pub pros: Vec<String>,
-    pub caveat: String,
-    pub release: Release,
-    pub probed: bool,
-    pub media: Option<Value>,
-}
-
-impl CuratedPick {
-    pub fn to_json(&self) -> Value {
-        let mut o = Value::obj();
-        o.push("rank", self.rank as i64);
-        o.push("badge", self.badge.as_str());
-        o.push("score", self.score as i64);
-        o.push("verdict", self.verdict.as_str());
-        o.push(
-            "pros",
-            Value::Arr(self.pros.iter().map(|s| Value::from(s.as_str())).collect()),
-        );
-        if !self.caveat.is_empty() {
-            o.push("caveat", self.caveat.as_str());
-        }
-        o.push("release", self.release.to_json());
-        o.push("probed", self.probed);
-        if let Some(ref m) = self.media {
-            o.push("media", m.clone());
-        }
-        o
-    }
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct MasteringBrief {
-    pub imax_status: String,
-    pub best_official_master: String,
-    pub fake_warning: String,
-}
-
-impl MasteringBrief {
-    fn is_empty(&self) -> bool {
-        self.imax_status.is_empty()
-            && self.best_official_master.is_empty()
-            && self.fake_warning.is_empty()
-    }
-
-    pub fn to_json(&self) -> Value {
-        let mut o = Value::obj();
-        if !self.imax_status.is_empty() {
-            o.push("imax_status", self.imax_status.as_str());
-        }
-        if !self.best_official_master.is_empty() {
-            o.push("best_official_master", self.best_official_master.as_str());
-        }
-        if !self.fake_warning.is_empty() {
-            o.push("fake_warning", self.fake_warning.as_str());
-        }
-        o
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct CuratedResult {
-    pub summary: String,
-    pub mastering: MasteringBrief,
-    pub probed_count: usize,
-    pub picks: Vec<CuratedPick>,
-}
-
-impl CuratedResult {
-    pub fn to_json(&self) -> Value {
-        let mut o = Value::obj();
-        o.push("summary", self.summary.as_str());
-        if !self.mastering.is_empty() {
-            o.push("mastering", self.mastering.to_json());
-        }
-        o.push("probed_count", self.probed_count as i64);
-        o.push(
-            "picks",
-            Value::Arr(self.picks.iter().map(CuratedPick::to_json).collect()),
-        );
-        o
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -394,6 +288,8 @@ struct BackgroundReads {
     cache: Option<Arc<CacheManager>>,
 }
 
+type DiscoverCache = HashMap<(bool, String, i32, i32), (Vec<Release>, Instant)>;
+
 pub struct TorBox {
     background: std::sync::OnceLock<BackgroundReads>,
     base: String,
@@ -405,7 +301,11 @@ pub struct TorBox {
     tmdb: Mutex<Option<Arc<Tmdb>>>,
     enrich_cache: Mutex<HashMap<String, EnrichedMeta>>,
     meta_inflight: Mutex<HashSet<String>>,
+    probing_hashes: Mutex<HashSet<String>>,
+    discover_cache: Mutex<DiscoverCache>,
     deepseek_key: Mutex<Option<String>>,
+    torrentio_base: String,
+    deepseek_url: String,
 }
 
 impl TorBox {
@@ -439,7 +339,11 @@ impl TorBox {
             tmdb: Mutex::new(None),
             enrich_cache: Mutex::new(HashMap::new()),
             meta_inflight: Mutex::new(HashSet::new()),
+            probing_hashes: Mutex::new(HashSet::new()),
+            discover_cache: Mutex::new(HashMap::new()),
             deepseek_key: Mutex::new(None),
+            torrentio_base: TORRENTIO_BASE.to_string(),
+            deepseek_url: DEEPSEEK_CHAT_URL.to_string(),
         }
     }
 
@@ -500,6 +404,74 @@ impl TorBox {
             );
         }
         cur
+    }
+
+    pub fn is_probing(&self, hash: &str) -> bool {
+        self.probing_hashes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(&hash.to_ascii_lowercase())
+    }
+
+    /// Synchronously seeds `enrich_cache` with known TMDB metadata and any already-probed
+    /// media info so `sync_torbox_library` immediately has poster, TMDB ID and specs.
+    pub fn seed_enrich(
+        &self,
+        id: &str,
+        title: &str,
+        year: i32,
+        tmdb_id: Option<i64>,
+        media: Option<Value>,
+    ) {
+        let mut cur = self
+            .enrich_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(id)
+            .cloned()
+            .unwrap_or_default();
+        let mut changed = false;
+        if !title.is_empty() && cur.title.is_none() {
+            cur.title = Some(title.to_string());
+            changed = true;
+        }
+        if year > 0 && cur.year == 0 {
+            cur.year = year;
+            changed = true;
+        }
+        if cur.tmdb.is_none() {
+            if let Some(tid) = tmdb_id.filter(|&n| n > 0) {
+                let tmdb_opt = self.tmdb.lock().unwrap_or_else(|p| p.into_inner()).clone();
+                if let Some(tmdb) = tmdb_opt {
+                    if let Some(m) = tmdb.movie_meta_for(title, year, Some(tid)) {
+                        let mt = m.s("title");
+                        if !mt.is_empty() {
+                            cur.title = Some(mt.to_string());
+                        }
+                        let my = m.n("year") as i32;
+                        if my > 0 {
+                            cur.year = my;
+                        }
+                        cur.tmdb = Some(m);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if cur.media.is_none() {
+            if let Some(mut m) = media {
+                m.remove("chapters");
+                cur.media = Some(m);
+                changed = true;
+            }
+        }
+        if changed {
+            self.enrich_cache
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(id.to_string(), cur);
+            self.save_enrich_disk();
+        }
     }
 
     /// Triggers background enrichment for a TorBox item:
@@ -670,7 +642,7 @@ impl TorBox {
         body.push("response_format", rf);
         body.push("messages", Value::Arr(vec![sm, um]));
         let raw = curl_request_timeout(
-            DEEPSEEK_CHAT_URL,
+            &self.deepseek_url,
             "POST",
             Some(&key),
             None,
@@ -716,245 +688,113 @@ impl TorBox {
         let _ = write_atomic_private(path, root.to_json().as_bytes());
     }
 
-    /// Uses DeepSeek to curate the top 2–3 video releases matching the user's preference.
-    pub fn smart_pick(
-        &self,
-        title: &str,
-        year: i32,
-        preference: &str,
-        releases: &[Release],
-    ) -> Result<Vec<SmartPick>, String> {
-        let key = self
-            .deepseek_key
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone()
-            .ok_or_else(|| "DeepSeek is not configured (set DEEPSEEK_KEY)".to_string())?;
-        if releases.is_empty() {
-            return Ok(Vec::new());
-        }
-        let pref = if preference.trim().is_empty() {
-            DEFAULT_PICK_PREF
-        } else {
-            preference.trim()
-        };
-        let mut cands = Value::Arr(Vec::new());
-        let mut valid_hashes = HashSet::new();
-        if let Value::Arr(ref mut arr) = cands {
-            for r in releases.iter().take(35) {
-                valid_hashes.insert(r.hash.clone());
-                let mut o = Value::obj();
-                o.push("hash", r.hash.as_str());
-                o.push("cached", r.cached);
-                o.push("res", r.resolution.as_str());
-                o.push("hdr", r.hdr.as_str());
-                o.push("size", r.size_text.as_str());
-                o.push("seeds", r.seeders as i64);
-                o.push("source", r.source.as_str());
-                o.push(
-                    "file",
-                    if r.filename.is_empty() {
-                        r.title.as_str()
-                    } else {
-                        r.filename.as_str()
-                    },
-                );
-                arr.push(o);
-            }
-        }
-        let sys_prompt = "You are a media release curator for a 4K HDR home-cinema server. \
-Pick the best 2 to 3 distinct video releases for the user's preference from the provided candidates. \
-Strongly prefer cached=true (instant on TorBox), clean high-bitrate WEB-DL/IMAX/HDR/DV releases with English or multi audio, and avoid bloated 70-100 GB Remuxes unless requested or no good WEB-DL exists. \
-Give each pick a short label (e.g. 'Best Balance', 'IMAX 4K Pick', 'Compact 4K', 'Max Quality') and a crisp 1-sentence reason. \
-NEVER invent hashes — only use exact hashes from the candidate list. \
-Respond ONLY with JSON: {\"picks\":[{\"hash\":\"...\",\"label\":\"...\",\"reason\":\"...\"}]}";
-        let user_prompt = format!(
-            "Title: {title}{}\nPreference: {pref}\nCandidates:\n{}",
-            if year > 0 {
-                format!(" ({year})")
-            } else {
-                String::new()
-            },
-            cands.to_json()
-        );
-        let mut sys_msg = Value::obj();
-        sys_msg.push("role", "system");
-        sys_msg.push("content", sys_prompt);
-        let mut usr_msg = Value::obj();
-        usr_msg.push("role", "user");
-        usr_msg.push("content", user_prompt);
-        let mut rf = Value::obj();
-        rf.push("type", "json_object");
-        let mut body = Value::obj();
-        body.push("model", DEEPSEEK_MODEL);
-        body.push("temperature", 0.2);
-        body.push("response_format", rf);
-        body.push("messages", Value::Arr(vec![sys_msg, usr_msg]));
-
-        let raw = curl_request_timeout(
-            DEEPSEEK_CHAT_URL,
-            "POST",
-            Some(&key),
-            None,
-            Some(&body.to_json()),
-            DEEPSEEK_TIMEOUT_SECS,
-        )?;
-        parse_deepseek_picks(&raw, &valid_hashes)
+    /// Sends one short text exchange to DeepSeek and returns the reply's content. Only the
+    /// owner's own words and a fixed instruction go out: no library, account or file details.
+    pub fn ask_deepseek(&self, system: &str, user: &str, search: bool) -> Result<String, String> {
+        self.ask_deepseek_json(
+            system,
+            user,
+            512,
+            if search { "6" } else { DEEPSEEK_TIMEOUT_SECS },
+        )
     }
 
-    /// 3-stage high-precision curator:
-    /// 1. Selects up to 4 diverse cached finalists (4K IMAX/HDR WEB-DL sweet spot, compact 4K/1080p,
-    ///    and reference Remux).
-    /// 2. Probes each finalist's real MKV/MP4 header (~1.4 MB in parallel) via TorBox + `probe.rs`
-    ///    and immediately cleans up any temporary TorBox entries.
-    /// 3. Feeds the real verified technical specs (codec, 10-bit, DV profile, real Mb/s bitrate,
-    ///    every audio track & language, subtitles) to `deepseek-v4-pro` to produce a scored
-    ///    comparison chart of the top 2–3 releases.
-    pub fn curate_releases(
-        self: &Arc<TorBox>,
-        title: &str,
-        year: i32,
-        note: &str,
-        releases: &[Release],
-    ) -> Result<CuratedResult, String> {
+    /// Sends a structured JSON prompt to DeepSeek Flash with thinking disabled.
+    pub fn ask_deepseek_json(
+        &self,
+        system: &str,
+        user: &str,
+        max_tokens: i64,
+        timeout_secs: &str,
+    ) -> Result<String, String> {
         let key = self
             .deepseek_key
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone()
-            .ok_or_else(|| "DeepSeek is not configured (set DEEPSEEK_KEY)".to_string())?;
-        if releases.is_empty() {
-            return Ok(CuratedResult {
-                summary: "No releases found to analyze.".into(),
-                mastering: MasteringBrief::default(),
-                probed_count: 0,
-                picks: Vec::new(),
-            });
-        }
-
-        let finalists = select_probe_finalists(releases);
-        let existing_hashes: HashSet<String> = self
-            .my_list()
-            .unwrap_or_else(|_| self.list_cached())
-            .into_iter()
-            .map(|t| t.hash.to_ascii_lowercase())
-            .collect();
-
-        // Probe the top 4 cached finalists in parallel (~1-2s total).
-        let probed_list: Vec<(Release, Option<Value>)> = std::thread::scope(|s| {
-            let handles: Vec<_> = finalists
-                .iter()
-                .map(|r| {
-                    let tb = Arc::clone(self);
-                    let rel = r.clone();
-                    let ex = &existing_hashes;
-                    s.spawn(move || {
-                        let media = tb.probe_cached_release(&rel, ex);
-                        (rel, media)
-                    })
-                })
-                .collect();
-            handles.into_iter().filter_map(|h| h.join().ok()).collect()
-        });
-        // Refresh list cache cleanly after temporary probe cleanups.
-        self.invalidate_list();
-
-        let probed_count = probed_list.iter().filter(|(_, m)| m.is_some()).count();
-        let mut by_hash: HashMap<String, (Release, Option<Value>)> = HashMap::new();
-        let mut payload_arr = Vec::new();
-        for (r, m) in &probed_list {
-            by_hash.insert(r.hash.clone(), (r.clone(), m.clone()));
-            payload_arr.push(curate_candidate_json(r, m.as_ref()));
-        }
-        // Only include unprobed fallback candidates if fewer than 2 finalists probed cleanly.
-        if probed_count < 2 {
-            for r in releases.iter().filter(|r| r.cached).take(8) {
-                if payload_arr.len() >= 6 {
-                    break;
-                }
-                if by_hash.contains_key(&r.hash) {
-                    continue;
-                }
-                by_hash.insert(r.hash.clone(), (r.clone(), None));
-                payload_arr.push(curate_candidate_json(r, None));
-            }
-        }
-
-        let sys_prompt = "You are a senior home-cinema video mastering engineer curating releases for a 4K HDR / Dolby Vision TV streaming server (Media Core).\n\
-You are given REAL probed MKV/MP4 header telemetry (`probed_media`: actual resolution `w`x`h`, `active_frame` from real cropdetect/dimensions, codec, bit depth, exact HDR/Dolby Vision profile, real Mb/s bitrate, EVERY audio track + language in exact track order, and embedded subtitles) for the top cached finalists.\n\
-\n\
-PART 1 — OFFICIAL MASTERING & IMAX DEEP BRIEF (`mastering`):\n\
-Using your knowledge of official home-video masters (4K UHD Blu-Ray, Disney+ IMAX Enhanced, Apple TV+, 3D Blu-Ray, theatrical open matte), honestly answer:\n\
-- `imax_status`: Does an official IMAX / Expanded Aspect Ratio / Open Matte version exist for this movie? State clearly whether it is 100% full-movie IMAX, shifting IMAX scenes only (and approx. how much / which platform), or strictly 2.39:1/1.85:1 with NO official IMAX.\n\
-- `best_official_master`: Compare the official 4K UHD Blu-Ray vs streaming WEB-DL (e.g. Disney+ IMAX Enhanced / Apple TV+) and mention if Hybrid muxes combine the best video (IMAX + DV) with lossless Blu-Ray audio.\n\
-- `fake_warning`: Call out any fake/cropped traps (e.g. 3840x1600 files labeled 'IMAX' that physically have zero expanded vertical pixels, letterboxed 2.39:1 inside 16:9, or unofficial zoomed crops).\n\
-\n\
-PART 2 — STRICT GRADING RUBRIC (100 points) FOR THE PROBED CANDIDATES:\n\
-1. Picture, Aspect Ratio & HDR/DV Compatibility (35 pts): Prefer verified 4K (3840x2160 or 3840x2024 IMAX) HEVC 10-bit with Dolby Vision 8.1, HDR10+, or HDR10. Cross-check `probed_media.active_frame` against the filename! Penalize files claiming 'IMAX' when `active_frame` shows cropped 2.40:1 or letterboxed 2.39:1, and penalize Dolby Vision Profile 5 without HDR10 fallback.\n\
-2. Bitrate Efficiency vs Bloat (25 pts): Sweet spot is ~15-38 Mb/s 4K WEB-DL or high-bitrate encode (~12-40 GB). A 75-95 GB Remux rarely gives proportional visual gain over a strong 20-35 GB 4K WEB-DL/IMAX encode — rank the well-balanced high-bitrate WEB-DL #1 unless the WEB-DL is starved (<12 Mb/s) or the user explicitly asks for Remux.\n\
-3. Verified English Audio & Track Hygiene (25 pts): Inspect `probed_media.tracks` carefully! Prefer native English TrueHD Atmos / DTS-HD MA / DD+ Atmos / DD+ 5.1 as track #1 (default). If Russian/foreign dubs are Track #1 with English buried later, warn explicitly in `caveat` and prefer a clean English-default release when quality is comparable.\n\
-4. Subtitles & Instant Availability (15 pts): Reward verified embedded English subtitles (`probed_media.subs`) and `cached: true`.\n\
-\n\
-OUTPUT RULES:\n\
-- Pick the best 2 to 3 distinct releases, ranked 1 (Best Overall), 2 (Runner-up / Alternative), 3 (Optional 3rd distinct tier like Max Quality Remux or Compact).\n\
-- Cite exact verified numbers from `probed_media` (`mbps`, `hdr`, `active_frame`, `tracks`, `subs`). Never invent specs or hashes.\n\
-- Return ONLY valid JSON matching this exact schema:\n\
-{\"summary\":\"One crisp sentence explaining the #1 recommendation.\",\"mastering\":{\"imax_status\":\"...\",\"best_official_master\":\"...\",\"fake_warning\":\"...\"},\"picks\":[{\"rank\":1,\"hash\":\"exact-40-char-hash\",\"badge\":\"Best Overall\",\"score\":94,\"verdict\":\"One sharp comparative sentence explaining why this wins.\",\"pros\":[\"Verified Dolby Vision 8.1 at 24.8 Mb/s\",\"Verified 3840x2160 active frame\"],\"caveat\":\"Optional honest warning or empty string\"}]}";
-
-        let user_note = note.trim();
-        let user_prompt = format!(
-            "Movie: {title}{}\n{}\nCandidates (probed finalists first):\n{}",
-            if year > 0 {
-                format!(" ({year})")
-            } else {
-                String::new()
-            },
-            if user_note.is_empty() {
-                "User preference: Best quality-to-size sweet spot (4K IMAX / HDR / DV WEB-DL with strong bitrate, not bloated 80 GB Remux unless clearly necessary, English audio + subs)."
-                    .to_string()
-            } else {
-                format!("User preference override: {user_note}")
-            },
-            Value::Arr(payload_arr).to_json()
-        );
-
-        let mut sys_msg = Value::obj();
-        sys_msg.push("role", "system");
-        sys_msg.push("content", sys_prompt);
-        let mut usr_msg = Value::obj();
-        usr_msg.push("role", "user");
-        usr_msg.push("content", user_prompt);
+            .ok_or_else(|| "DeepSeek is not set up".to_string())?;
+        let mut sm = Value::obj();
+        sm.push("role", "system");
+        sm.push("content", system);
+        let mut um = Value::obj();
+        um.push("role", "user");
+        um.push("content", user);
         let mut rf = Value::obj();
         rf.push("type", "json_object");
         let mut thinking = Value::obj();
-        thinking.push("type", "enabled");
+        thinking.push("type", "disabled");
         let mut body = Value::obj();
         body.push("model", DEEPSEEK_MODEL);
         body.push("thinking", thinking);
-        body.push("reasoning_effort", "high");
+        body.push("max_tokens", max_tokens);
+        body.push("temperature", 0.0);
         body.push("response_format", rf);
-        body.push("messages", Value::Arr(vec![sys_msg, usr_msg]));
-
+        body.push("messages", Value::Arr(vec![sm, um]));
         let raw = curl_request_timeout(
-            DEEPSEEK_CHAT_URL,
+            &self.deepseek_url,
             "POST",
             Some(&key),
             None,
             Some(&body.to_json()),
-            DEEPSEEK_TIMEOUT_SECS,
-        )?;
-        parse_curated_result(&raw, &by_hash, probed_count)
+            timeout_secs,
+        )
+        .map_err(|_| "DeepSeek could not be reached".to_string())?;
+        let root = std::str::from_utf8(&raw)
+            .ok()
+            .and_then(|t| json::parse(t).ok())
+            .ok_or_else(|| "DeepSeek sent an unreadable reply".to_string())?;
+        root.get("choices")
+            .and_then(|c| c.arr().first())
+            .and_then(|c| c.get("message"))
+            .map(|m| m.s("content").to_string())
+            .filter(|c| !c.trim().is_empty())
+            .ok_or_else(|| "DeepSeek sent an empty reply".to_string())
     }
 
     /// Temporarily adds a cached release to TorBox (using `add_only_if_cached=true`), probes its
-    /// first ~1.4 MB MKV/MP4 header via `crate::probe::probe`, and deletes the temporary torrent
-    /// immediately if it wasn't already in the user's TorBox cloud.
-    fn probe_cached_release(
-        self: &Arc<TorBox>,
+    /// header via `crate::probe::probe`, and deletes the temporary torrent at once if it wasn't
+    /// already in the account. With `spot`, a frame stored at about 16:9 also gets one
+    /// inexpensive look at a single position for black bars: a measurement, never a verdict.
+    pub(crate) fn probe_release(
+        &self,
         r: &Release,
         existing_hashes: &HashSet<String>,
-    ) -> Option<Value> {
-        let already_owned = existing_hashes.contains(&r.hash);
+        spot: bool,
+    ) -> Option<(Value, Option<(f64, f64)>)> {
+        let hash_lower = r.hash.to_ascii_lowercase();
+        let already_owned = existing_hashes.contains(&hash_lower);
+        struct TempGuard<'a> {
+            tb: &'a TorBox,
+            tid: u64,
+            hash: String,
+            delete_on_drop: bool,
+        }
+        impl Drop for TempGuard<'_> {
+            fn drop(&mut self) {
+                if self.delete_on_drop {
+                    if self.tid > 0 {
+                        let _ = self.tb.delete_torrent(self.tid);
+                    }
+                    self.tb
+                        .probing_hashes
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .remove(&self.hash);
+                }
+            }
+        }
+        if !already_owned {
+            self.probing_hashes
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(hash_lower.clone());
+        }
+        let mut guard = TempGuard {
+            tb: self,
+            tid: 0,
+            hash: hash_lower,
+            delete_on_drop: !already_owned,
+        };
         let magnet = format!("magnet:?xt=urn:btih:{}", r.hash);
         let created = self.create_torrent_opts(&magnet, true).ok()?;
         let tid = if created.torrent_id > 0 {
@@ -966,23 +806,7 @@ OUTPUT RULES:\n\
                 .find(|t| t.hash.eq_ignore_ascii_case(&r.hash))?
                 .id
         };
-        struct TempGuard<'a> {
-            tb: &'a TorBox,
-            tid: u64,
-            delete_on_drop: bool,
-        }
-        impl Drop for TempGuard<'_> {
-            fn drop(&mut self) {
-                if self.delete_on_drop && self.tid > 0 {
-                    let _ = self.tb.delete_torrent(self.tid);
-                }
-            }
-        }
-        let _guard = TempGuard {
-            tb: self.as_ref(),
-            tid,
-            delete_on_drop: !already_owned,
-        };
+        guard.tid = tid;
         let t = self.get_torrent(tid).ok()??;
         if !t.ready {
             return None;
@@ -1000,11 +824,9 @@ OUTPUT RULES:\n\
             .or_else(|| t.files.iter().find(|f| f.is_video))?;
         let dl_url = self.request_dl_resolved(tid, file.id, true).ok()?;
         let probed = crate::probe::probe(&dl_url).ok()?;
-        let mut media = probed.get("media").cloned()?;
-        if let Some(frame_note) = detect_active_frame(&dl_url, &media) {
-            media.set("active_frame", frame_note);
-        }
-        Some(media)
+        let media = probed.get("media").cloned()?;
+        let ratio = spot.then(|| spot_ratio(&dl_url, &media)).flatten();
+        Some((media, ratio))
     }
 
     /// Loads a TorBox API key from an explicit value (`--torbox-key` / `TORBOX_KEY`) or
@@ -1041,18 +863,42 @@ OUTPUT RULES:\n\
         Some(Arc::new(tb))
     }
 
-    /// `load` against another API address (offline tests).
+    /// `load` against other API addresses (offline tests): TorBox, the release index and the
+    /// DeepSeek chat endpoint.
     pub fn load_with_base(
         explicit: Option<String>,
         state: Option<&Path>,
         base: Option<String>,
     ) -> Option<Arc<TorBox>> {
+        TorBox::load_with_upstreams(explicit, state, base, None, None)
+    }
+
+    pub fn load_with_upstreams(
+        explicit: Option<String>,
+        state: Option<&Path>,
+        base: Option<String>,
+        torrentio: Option<String>,
+        deepseek: Option<String>,
+    ) -> Option<Arc<TorBox>> {
         let tb = TorBox::load(explicit, state)?;
-        let Some(base) = base.filter(|b| !b.trim().is_empty()) else {
-            return Some(tb);
+        let pick = |v: Option<String>| {
+            v.filter(|b| !b.trim().is_empty())
+                .map(|b| b.trim_end_matches('/').to_string())
         };
+        let (base, torrentio, deepseek) = (pick(base), pick(torrentio), pick(deepseek));
+        if base.is_none() && torrentio.is_none() && deepseek.is_none() {
+            return Some(tb);
+        }
         let mut tb = Arc::try_unwrap(tb).ok()?;
-        tb.base = base.trim_end_matches('/').to_string();
+        if let Some(b) = base {
+            tb.base = b;
+        }
+        if let Some(t) = torrentio {
+            tb.torrentio_base = t;
+        }
+        if let Some(d) = deepseek {
+            tb.deepseek_url = d;
+        }
         Some(Arc::new(tb))
     }
 
@@ -1480,12 +1326,29 @@ OUTPUT RULES:\n\
         if !imdb.starts_with("tt") || !imdb[2..].bytes().all(|b| b.is_ascii_digit()) {
             return Err("Invalid IMDb ID".into());
         }
+        let key = (
+            is_show,
+            imdb.to_string(),
+            if is_show { season.max(1) } else { 0 },
+            if is_show { episode.max(1) } else { 0 },
+        );
+        {
+            let c = self
+                .discover_cache
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some((cached, when)) = c.get(&key) {
+                if when.elapsed() < Duration::from_secs(600) {
+                    return Ok(cached.clone());
+                }
+            }
+        }
         let url = if is_show {
             let s = season.max(1);
             let e = episode.max(1);
-            format!("{TORRENTIO_BASE}/stream/series/{imdb}:{s}:{e}.json")
+            format!("{}/stream/series/{imdb}:{s}:{e}.json", self.torrentio_base)
         } else {
-            format!("{TORRENTIO_BASE}/stream/movie/{imdb}.json")
+            format!("{}/stream/movie/{imdb}.json", self.torrentio_base)
         };
         let body = curl_request(&url, "GET", None, None, None)?;
         let mut releases = parse_torrentio_streams(&body)?;
@@ -1507,6 +1370,18 @@ OUTPUT RULES:\n\
                 .then_with(|| res_rank(&b.resolution).cmp(&res_rank(&a.resolution)))
                 .then_with(|| b.seeders.cmp(&a.seeders))
         });
+        if !releases.is_empty() {
+            let mut c = self
+                .discover_cache
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if c.len() >= 64 {
+                if let Some(oldest) = c.iter().min_by_key(|(_, (_, t))| t).map(|(k, _)| k.clone()) {
+                    c.remove(&oldest);
+                }
+            }
+            c.insert(key, (releases.clone(), Instant::now()));
+        }
         Ok(releases)
     }
 
@@ -1910,219 +1785,19 @@ fn res_rank(res: &str) -> u8 {
     }
 }
 
-fn parse_deepseek_picks(
-    bytes: &[u8],
-    valid_hashes: &HashSet<String>,
-) -> Result<Vec<SmartPick>, String> {
-    let text = std::str::from_utf8(bytes).map_err(|_| "DeepSeek returned non-UTF-8")?;
-    let root = json::parse(text).map_err(|e| format!("DeepSeek returned invalid JSON: {e}"))?;
-    if let Some(err) = root.get("error") {
-        let msg = err.s("message");
-        if !msg.is_empty() {
-            return Err(format!("DeepSeek error: {msg}"));
-        }
-    }
-    let content = root
-        .get("choices")
-        .and_then(|c| c.arr().first())
-        .and_then(|c| c.get("message"))
-        .map(|m| m.s("content"))
-        .unwrap_or("")
-        .trim();
-    if content.is_empty() {
-        return Err("DeepSeek returned an empty response".into());
-    }
-    let clean = content
-        .strip_prefix("```json")
-        .or_else(|| content.strip_prefix("```"))
-        .unwrap_or(content)
-        .trim()
-        .strip_suffix("```")
-        .unwrap_or(content)
-        .trim();
-    let parsed =
-        json::parse(clean).map_err(|e| format!("DeepSeek pick JSON failed to parse: {e}"))?;
-    let mut seen = HashSet::new();
-    let mut out = Vec::new();
-    if let Some(arr) = parsed.get("picks") {
-        for p in arr.arr() {
-            let hash = p.s("hash").trim().to_ascii_lowercase();
-            if !valid_hashes.contains(&hash) || !seen.insert(hash.clone()) {
-                continue;
-            }
-            let label = p.s("label").trim();
-            let reason = p.s("reason").trim();
-            out.push(SmartPick {
-                hash,
-                label: if label.is_empty() {
-                    "Smart Pick".into()
-                } else {
-                    label.to_string()
-                },
-                reason: reason.to_string(),
-            });
-            if out.len() >= 3 {
-                break;
-            }
-        }
-    }
-    Ok(out)
-}
-
-/// Selects up to 4 diverse cached finalists for real ~1.4 MB MKV/MP4 header probing:
-/// 2 sweet-spot 4K WEB-DL / IMAX / HDR releases (10–45 GB, favoring English-titled releases),
-/// 1 compact 4K/1080p encode (3–15 GB), and 1 reference high-bitrate/Remux (45–105 GB).
-fn select_probe_finalists(releases: &[Release]) -> Vec<Release> {
-    const GIB: u64 = 1024 * 1024 * 1024;
-    let is_cyrillic = |s: &str| s.chars().any(|c| ('\u{0400}'..='\u{04FF}').contains(&c));
-    let is_remux = |r: &Release| {
-        let up = format!("{} {}", r.title, r.filename).to_ascii_uppercase();
-        up.contains("REMUX")
-    };
-    let is_imax = |r: &Release| {
-        let up = format!("{} {}", r.title, r.filename).to_ascii_uppercase();
-        up.contains("IMAX")
-    };
-    let is_pack = |r: &Release| {
-        let up = format!("{} {}", r.title, r.filename).to_ascii_uppercase();
-        up.contains("COLLECTION") || up.contains("TRILOGY") || r.size_bytes > 110 * GIB
-    };
-    let sweet_score = |r: &Release| -> i64 {
-        let mut s = r.seeders as i64;
-        if !is_cyrillic(&r.title) && !is_cyrillic(&r.filename) {
-            s += 500;
-        }
-        if is_imax(r) {
-            s += 250;
-        }
-        if !r.hdr.is_empty() {
-            s += 150;
-        }
-        if r.title.to_ascii_uppercase().contains("WEB-DL")
-            || r.filename.to_ascii_uppercase().contains("WEB-DL")
-        {
-            s += 120;
-        }
-        s
-    };
-
-    let cached: Vec<&Release> = releases
-        .iter()
-        .filter(|r| r.cached && !is_pack(r))
-        .collect();
-    let mut picked: Vec<Release> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
-    fn push_one(picked: &mut Vec<Release>, seen: &mut HashSet<String>, cand: Option<&Release>) {
-        if let Some(r) = cand {
-            if picked.len() < 4 && seen.insert(r.hash.clone()) {
-                picked.push(r.clone());
-            }
-        }
-    }
-
-    // 1 & 2: Top two 4K sweet-spot WEB-DL / encodes (10–45 GB, non-Remux).
-    let mut sweet: Vec<&Release> = cached
-        .iter()
-        .copied()
-        .filter(|r| {
-            r.resolution == "4K"
-                && !is_remux(r)
-                && r.size_bytes >= 10 * GIB
-                && r.size_bytes <= 45 * GIB
-        })
-        .collect();
-    sweet.sort_by_key(|r| std::cmp::Reverse(sweet_score(r)));
-    push_one(&mut picked, &mut seen, sweet.first().copied());
-    push_one(&mut picked, &mut seen, sweet.get(1).copied());
-
-    // 3: Best compact 4K or 1080p encode (3–15 GB).
-    let mut compact: Vec<&Release> = cached
-        .iter()
-        .copied()
-        .filter(|r| {
-            !seen.contains(&r.hash)
-                && matches!(r.resolution.as_str(), "4K" | "1080p")
-                && r.size_bytes >= 3 * GIB
-                && r.size_bytes <= 15 * GIB
-        })
-        .collect();
-    compact.sort_by_key(|r| {
-        std::cmp::Reverse(sweet_score(r) + if r.resolution == "4K" { 200 } else { 0 })
-    });
-    push_one(&mut picked, &mut seen, compact.first().copied());
-
-    // 4: Best reference Remux / high-bitrate 4K (>45 GB) for honest comparison.
-    let mut ref_hi: Vec<&Release> = cached
-        .iter()
-        .copied()
-        .filter(|r| !seen.contains(&r.hash) && r.resolution == "4K" && r.size_bytes > 45 * GIB)
-        .collect();
-    ref_hi.sort_by_key(|r| std::cmp::Reverse(sweet_score(r)));
-    push_one(&mut picked, &mut seen, ref_hi.first().copied());
-
-    // Backfill up to 4 from any remaining cached releases.
-    for r in cached {
-        if picked.len() >= 4 {
-            break;
-        }
-        if seen.insert(r.hash.clone()) {
-            picked.push(r.clone());
-        }
-    }
-    picked
-}
-
-fn curate_candidate_json(r: &Release, media: Option<&Value>) -> Value {
-    let mut o = Value::obj();
-    o.push("hash", r.hash.as_str());
-    o.push("cached", r.cached);
-    o.push("size", r.size_text.as_str());
-    o.push("seeds", r.seeders as i64);
-    o.push("source", r.source.as_str());
-    o.push(
-        "file",
-        if r.filename.is_empty() {
-            r.title.as_str()
-        } else {
-            r.filename.as_str()
-        },
-    );
-    o.push("probed", media.is_some());
-    if let Some(m) = media {
-        o.push("probed_media", m.clone());
-    } else {
-        o.push("res_guess", r.resolution.as_str());
-        o.push("hdr_guess", r.hdr.as_str());
-    }
-    o
-}
-
-/// Determines the true active frame geometry of a probed release:
-/// - Cropped scope containers (e.g. 3840x1600, ratio > 2.05) return instantly (0 ms).
-/// - True 1.90:1 IMAX containers (e.g. 3840x2024) return instantly (0 ms).
-/// - 16:9 containers (e.g. 3840x2160) run a fast single-point `ffmpeg cropdetect` sample
-///   at ~35% into the film to prove whether the image is expanded 1.78:1/1.90:1 or letterboxed 2.39:1.
-fn detect_active_frame(url: &str, media: &Value) -> Option<String> {
-    let w = media.n("w") as u32;
-    let h = media.n("h") as u32;
-    if w == 0 || h == 0 {
+/// One look at a single position (about a third of the way in) for black bars, on a frame
+/// stored at about 16:9. Returns the measured picture ratio and the second it was taken at.
+/// A frame stored wider than that already shows its shape, so it gets no look.
+fn spot_ratio(url: &str, media: &Value) -> Option<(f64, f64)> {
+    let (w, h) = (media.n("w"), media.n("h"));
+    if w <= 0.0 || h <= 0.0 || w / h > 1.86 {
         return None;
     }
-    let coded_ar = w as f64 / h as f64;
-    if coded_ar > 2.05 {
-        return Some(format!(
-            "{w}x{h} ({coded_ar:.2}:1 cropped scope — no IMAX vertical pixels)"
-        ));
-    }
-    if coded_ar >= 1.86 {
-        return Some(format!("{w}x{h} ({coded_ar:.2}:1 expanded IMAX container)"));
-    }
-    // 16:9 container (e.g. 3840x2160): sample active pixels at ~35% duration via ffmpeg cropdetect.
     let dur = media.n("dur");
-    let seek_secs = if dur > 600.0 {
-        (dur * 0.35) as u64
+    let at = if dur > 600.0 {
+        (dur / 3.0).floor()
     } else {
-        300
+        300.0
     };
     let out = Command::new("ffmpeg")
         .args([
@@ -2131,11 +1806,11 @@ fn detect_active_frame(url: &str, media: &Value) -> Option<String> {
             "-rw_timeout",
             "7000000",
             "-ss",
-            &seek_secs.to_string(),
+            &format!("{at:.0}"),
             "-i",
             url,
             "-frames:v",
-            "5",
+            "1",
             "-vf",
             "cropdetect=24:2:0",
             "-f",
@@ -2146,136 +1821,23 @@ fn detect_active_frame(url: &str, media: &Value) -> Option<String> {
         .stderr(Stdio::piped())
         .output()
         .ok()?;
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    let mut active = None;
-    for tok in stderr.split_whitespace() {
-        if let Some(rest) = tok.strip_prefix("crop=") {
-            let mut parts = rest.split(':');
-            if let (Some(cw), Some(ch)) = (
-                parts.next().and_then(|s| s.parse::<u32>().ok()),
-                parts.next().and_then(|s| s.parse::<u32>().ok()),
-            ) {
-                if cw > 0 && ch > 0 {
-                    active = Some((cw, ch));
-                }
-            }
-        }
-    }
-    if let Some((cw, ch)) = active {
-        let ar = cw as f64 / ch as f64;
-        if ar > 2.10 {
-            Some(format!(
-                "{w}x{h} container · Letterboxed {cw}x{ch} ({ar:.2}:1 scope at 35%)"
-            ))
-        } else {
-            Some(format!(
-                "{w}x{h} · Verified expanded {cw}x{ch} ({ar:.2}:1 active frame)"
-            ))
-        }
-    } else {
-        Some(format!("{w}x{h} ({coded_ar:.2}:1 container)"))
-    }
+    let ratio = parse_cropdetect(&String::from_utf8_lossy(&out.stderr))?;
+    Some((ratio, at))
 }
 
-fn parse_curated_result(
-    bytes: &[u8],
-    by_hash: &HashMap<String, (Release, Option<Value>)>,
-    probed_count: usize,
-) -> Result<CuratedResult, String> {
-    let text = std::str::from_utf8(bytes).map_err(|_| "DeepSeek returned non-UTF-8")?;
-    let root = json::parse(text).map_err(|e| format!("DeepSeek returned invalid JSON: {e}"))?;
-    if let Some(err) = root.get("error") {
-        let msg = err.s("message");
-        if !msg.is_empty() {
-            return Err(format!("DeepSeek error: {msg}"));
-        }
-    }
-    let content = root
-        .get("choices")
-        .and_then(|c| c.arr().first())
-        .and_then(|c| c.get("message"))
-        .map(|m| m.s("content"))
-        .unwrap_or("")
-        .trim();
-    if content.is_empty() {
-        return Err("DeepSeek returned an empty response".into());
-    }
-    let clean = content
-        .strip_prefix("```json")
-        .or_else(|| content.strip_prefix("```"))
-        .unwrap_or(content)
-        .trim()
-        .strip_suffix("```")
-        .unwrap_or(content)
-        .trim();
-    let parsed =
-        json::parse(clean).map_err(|e| format!("DeepSeek curate JSON failed to parse: {e}"))?;
-    let summary = parsed.s("summary").trim().to_string();
-    let mastering = parsed
-        .get("mastering")
-        .map(|m| MasteringBrief {
-            imax_status: m.s("imax_status").trim().to_string(),
-            best_official_master: m.s("best_official_master").trim().to_string(),
-            fake_warning: m.s("fake_warning").trim().to_string(),
+/// The last `crop=W:H:X:Y` ffmpeg's cropdetect printed, as a width-to-height ratio.
+fn parse_cropdetect(stderr: &str) -> Option<f64> {
+    stderr
+        .split_whitespace()
+        .rev()
+        .filter_map(|tok| tok.strip_prefix("crop="))
+        .filter_map(|rest| {
+            let mut parts = rest.split(':');
+            let cw = parts.next()?.parse::<f64>().ok()?;
+            let ch = parts.next()?.parse::<f64>().ok()?;
+            (cw > 0.0 && ch > 0.0).then(|| cw / ch)
         })
-        .unwrap_or_default();
-    let mut seen = HashSet::new();
-    let mut picks = Vec::new();
-    if let Some(arr) = parsed.get("picks") {
-        for (i, p) in arr.arr().iter().enumerate() {
-            let hash = p.s("hash").trim().to_ascii_lowercase();
-            let Some((rel, media)) = by_hash.get(&hash) else {
-                continue;
-            };
-            if !seen.insert(hash) {
-                continue;
-            }
-            let raw_rank = p.n("rank") as u32;
-            let rank = if raw_rank == 0 {
-                (i + 1).min(3) as u32
-            } else {
-                raw_rank.clamp(1, 3)
-            };
-            let badge = p.s("badge").trim();
-            let score = (p.n("score") as u32).clamp(1, 100);
-            let verdict = p.s("verdict").trim().to_string();
-            let caveat = p.s("caveat").trim().to_string();
-            let pros: Vec<String> = p
-                .get("pros")
-                .map(Value::arr)
-                .unwrap_or(&[])
-                .iter()
-                .filter_map(|x| x.str().map(|s| s.trim().to_string()))
-                .filter(|s| !s.is_empty())
-                .take(4)
-                .collect();
-            picks.push(CuratedPick {
-                rank,
-                badge: if badge.is_empty() {
-                    format!("Pick #{rank}")
-                } else {
-                    badge.to_string()
-                },
-                score,
-                verdict,
-                pros,
-                caveat,
-                release: rel.clone(),
-                probed: media.is_some(),
-                media: media.clone(),
-            });
-            if picks.len() >= 3 {
-                break;
-            }
-        }
-    }
-    picks.sort_by_key(|p| p.rank);
-    Ok(CuratedResult {
-        summary,
-        mastering,
-        probed_count,
-        picks,
-    })
+        .next()
 }
 
 #[cfg(test)]
@@ -2371,46 +1933,9 @@ mod tests {
     }
 
     #[test]
-    fn deepseek_pick_parser_validates_hashes_and_strips_fences() {
-        let valid: HashSet<String> = [
-            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
-            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
-        ]
-        .into_iter()
-        .collect();
-        let resp = br#"{"choices":[{"message":{"content":"```json\n{\"picks\":[{\"hash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"label\":\"Best Balance\",\"reason\":\"4K IMAX HDR WEB-DL at 27 GB, cached\"},{\"hash\":\"deadbeefdeadbeefdeadbeefdeadbeefdeadbeef\",\"label\":\"Fake\",\"reason\":\"hallucinated\"}]}\n```"}}]}"#;
-        let picks = parse_deepseek_picks(resp, &valid).unwrap();
-        assert_eq!(picks.len(), 1);
-        assert_eq!(picks[0].hash, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
-        assert_eq!(picks[0].label, "Best Balance");
-    }
-
-    #[test]
-    fn curated_parser_attaches_probed_media_and_rejects_unknown_hashes() {
-        let h = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string();
-        let rel = Release {
-            hash: h.clone(),
-            title: "Example.2024.IMAX.2160p.WEB-DL".into(),
-            filename: "Example.2024.IMAX.2160p.WEB-DL.mkv".into(),
-            resolution: "4K".into(),
-            hdr: "DV".into(),
-            size_text: "24.0 GB".into(),
-            size_bytes: 24 * 1024 * 1024 * 1024,
-            seeders: 120,
-            source: "RARBG".into(),
-            cached: true,
-        };
-        let mut media = Value::obj();
-        media.push("mbps", 24.8);
-        media.push("hdr", "Dolby Vision 8.1");
-        let mut map = HashMap::new();
-        map.insert(h.clone(), (rel, Some(media)));
-        let raw = br#"{"choices":[{"message":{"content":"{\"summary\":\"Best balance is the 24 GB IMAX DV WEB-DL.\",\"picks\":[{\"rank\":1,\"hash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"badge\":\"Best Overall\",\"score\":95,\"verdict\":\"Great bitrate without Remux bloat.\",\"pros\":[\"Verified Dolby Vision 8.1 at 24.8 Mb/s\"],\"caveat\":\"\"},{\"rank\":2,\"hash\":\"0000000000000000000000000000000000000000\",\"badge\":\"Fake\",\"score\":99,\"verdict\":\"Hallucinated\"}]}"}}]}"#;
-        let out = parse_curated_result(raw, &map, 1).unwrap();
-        assert_eq!(out.probed_count, 1);
-        assert_eq!(out.picks.len(), 1);
-        assert_eq!(out.picks[0].score, 95);
-        assert!(out.picks[0].probed);
-        assert_eq!(out.picks[0].media.as_ref().unwrap().n("mbps"), 24.8);
+    fn cropdetect_reads_the_last_measurement() {
+        let err = "[Parsed_cropdetect_0] x1:0 crop=3840:1600:0:280\n[Parsed_cropdetect_0] crop=3840:2160:0:0";
+        assert_eq!(parse_cropdetect(err), Some(3840.0 / 2160.0));
+        assert_eq!(parse_cropdetect("nothing here"), None);
     }
 }

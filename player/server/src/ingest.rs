@@ -38,6 +38,9 @@ pub struct Job {
     pub placed: Vec<String>,
     pub created: i64,
     pub updated: i64,
+    /// Where a fresh link can come from when the job is tried again: `torbox:<torrent>:<file>`,
+    /// or "" when the link itself is the source.
+    pub source: String,
 }
 
 impl Job {
@@ -79,6 +82,9 @@ impl Job {
         }
         v.push("created", self.created);
         v.push("updated", self.updated);
+        if !self.source.is_empty() {
+            v.push("source", self.source.as_str());
+        }
         v
     }
 
@@ -110,6 +116,7 @@ impl Job {
                 .collect(),
             created: v.n("created") as i64,
             updated: v.n("updated") as i64,
+            source: v.s("source").to_string(),
         })
     }
 
@@ -136,6 +143,8 @@ pub struct NewJob {
     pub year: i32,
     pub season: i32,
     pub episode: i32,
+    /// See `Job::source`.
+    pub source: String,
 }
 
 struct Queue {
@@ -329,6 +338,7 @@ impl Ingest {
                     placed: Vec::new(),
                     created: now,
                     updated: now,
+                    source: req.source.clone(),
                 };
                 g.jobs.push(job.clone());
                 // Keep the persisted queued record until the first successful poll.
@@ -1069,6 +1079,16 @@ pub fn delete_item(root: &Path, catalog: &Catalog, id: &str) -> Result<(), (u16,
     Ok(())
 }
 
+/// Deletes one video file inside the library, its subtitles, and folders left empty.
+pub fn remove_local_file(
+    root: &Path,
+    file: &Path,
+    subs: &[crate::catalog::Sub],
+) -> Result<(), (u16, String)> {
+    let canon_root = root.canonicalize().map_err(|e| (500, e.to_string()))?;
+    remove_file_and_prune(&canon_root, file, subs)
+}
+
 fn remove_file_and_prune(
     canon_root: &Path,
     file: &Path,
@@ -1313,6 +1333,7 @@ mod throttle_tests {
                 year: 2024,
                 season: 0,
                 episode: 0,
+                source: String::new(),
             })
             .unwrap();
 

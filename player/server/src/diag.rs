@@ -13,11 +13,11 @@ mod history;
 pub(crate) use history::Snapshot;
 
 use crate::json::Value;
-use coreplayer::io::{ByteSource, SourceStats};
+use coreplayer::io::{ByteSource, CacheCoverage, SourceStats, UpstreamEvent};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Engine connections remembered (open and recent).
 pub const MAX_ENGINE: usize = 200;
@@ -25,6 +25,16 @@ pub const MAX_ENGINE: usize = 200;
 pub const MAX_ATTEMPTS: usize = 100;
 /// Events kept from one app report.
 const MAX_REPORT_EVENTS: usize = 200;
+/// Events kept per engine connection (seeks, scrubs, upstream waits/timeouts/reconnects).
+const MAX_ENGINE_EVENTS: usize = 200;
+/// Sustained viewing window after navigation to count playback as recovered without stalling.
+const SUSTAINED_WINDOW_MS: i64 = 3_000;
+
+fn unix_now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
 /// An attempt not heard from in this long is listed as recent, not live.
 const LIVE_FOR: Duration = Duration::from_secs(45);
 /// How far before an attempt's start its connections may have opened (a prewarm).
@@ -54,6 +64,8 @@ pub struct Start {
     pub source_ms: Option<u64>,
     /// Cloud films read through the disk cache: what its upstream requests met.
     pub upstream: Option<Upstream>,
+    /// Cloud films read through the disk cache: cache coverage when the connection opened.
+    pub cache_before: Option<CacheCoverage>,
 }
 
 /// Where a connection's upstream figures are read, and what they were when it opened: the
@@ -62,15 +74,19 @@ pub struct Start {
 pub struct Upstream {
     source: Weak<dyn ByteSource>,
     base: SourceStats,
+    /// Sequence number of the last upstream event already drained (starts at open).
+    seq: u64,
 }
 
 impl Upstream {
     /// None for a source that keeps no upstream figures (a direct link, a local file).
     pub fn of(src: &Arc<dyn ByteSource>) -> Option<Upstream> {
         let base = src.stats();
+        let (_, seq, _) = src.upstream_events(u64::MAX);
         base.upstream.map(|_| Upstream {
             source: Arc::downgrade(src),
             base,
+            seq,
         })
     }
 }
@@ -139,7 +155,10 @@ struct EngineRec {
     conn: u64,
     device: Option<String>,
     path: String,
+    /// Explicit attempt id sent in `OPEN` by newer clients (prewarm, play, reconnect).
+    attempt: Option<String>,
     opened: Instant,
+    opened_unix_ms: i64,
     start: Option<Start>,
     seeks: u64,
     scrubs: u64,
@@ -154,9 +173,47 @@ struct EngineRec {
     bytes_asked: u64,
     /// The upstream figures as the connection ended (`engine_upstream`).
     upstream_final: Option<SourceStats>,
+    /// Cloud cache coverage when the connection closed (if cached).
+    cache_after: Option<CacheCoverage>,
+    /// Timestamped engine/cache/upstream events (`ms` since `opened`, `kind`, `detail`).
+    events: VecDeque<(u64, String, String)>,
+    dropped_events: u64,
 }
 
 impl EngineRec {
+    fn push_event(&mut self, ms: u64, kind: &str, detail: String) {
+        if self.events.len() >= MAX_ENGINE_EVENTS {
+            self.events.pop_front();
+            self.dropped_events += 1;
+        }
+        self.events
+            .push_back((ms, short(kind, 24), short(&detail, 200)));
+    }
+
+    /// Pulls any new timestamped upstream events from the shared source into `self.events`.
+    fn drain_upstream(&mut self) {
+        let (events, next_seq, dropped) = {
+            let Some(up) = self.start.as_mut().and_then(|s| s.upstream.as_mut()) else {
+                return;
+            };
+            let Some(src) = up.source.upgrade() else {
+                return;
+            };
+            let (evs, next, drop_n) = src.upstream_events(up.seq);
+            up.seq = next;
+            (evs, next, drop_n)
+        };
+        let _ = next_seq;
+        self.dropped_events += dropped;
+        for UpstreamEvent {
+            at, kind, detail, ..
+        } in events
+        {
+            let ms = at.saturating_duration_since(self.opened).as_millis() as u64;
+            self.push_event(ms, kind, detail);
+        }
+    }
+
     /// This connection's share of the upstream figures: final once it ended, else live.
     fn upstream(&self) -> Option<UpShare> {
         let up = self.start.as_ref()?.upstream.as_ref()?;
@@ -165,6 +222,20 @@ impl EngineRec {
             None => up.source.upgrade()?.stats(),
         };
         UpShare::between(&up.base, &now)
+    }
+
+    /// Delta of (disk_bytes, mem_bytes, net_bytes) served through the cached source during this connection.
+    fn io_bytes(&self) -> Option<(u64, u64, u64)> {
+        let up = self.start.as_ref()?.upstream.as_ref()?;
+        let now = match self.upstream_final {
+            Some(f) => f,
+            None => up.source.upgrade()?.stats(),
+        };
+        Some((
+            now.disk_bytes.saturating_sub(up.base.disk_bytes),
+            now.mem_bytes.saturating_sub(up.base.mem_bytes),
+            now.net_bytes.saturating_sub(up.base.net_bytes),
+        ))
     }
 }
 
@@ -202,6 +273,7 @@ struct Attempt {
     path: String,
     /// When this attempt began, from the report's age.
     began: Instant,
+    began_unix_ms: i64,
     heard: Instant,
     reports: u32,
     /// The latest report, trimmed to the fields below.
@@ -280,7 +352,7 @@ const STRINGS: &[(&str, usize)] = &[
     ("audio_path", 80),
     ("shadow_read_ahead", 10),
 ];
-const BOOLS: &[&str] = &["playing", "prewarmed"];
+const BOOLS: &[&str] = &["playing", "prewarmed", "ui_telemetry"];
 
 /// A path as both sides name it: no leading `/`, no query or fragment.
 pub fn norm_path(p: &str) -> String {
@@ -306,13 +378,27 @@ impl Diag {
 
     /// A `core://` OPEN arrived for `path`.
     pub fn engine_open(&self, conn: u64, device: Option<String>, path: &str) {
+        self.engine_open_attempt(conn, device, path, None);
+    }
+
+    /// A `core://` OPEN arrived for `path`, optionally carrying the client's explicit `attempt` id.
+    pub fn engine_open_attempt(
+        &self,
+        conn: u64,
+        device: Option<String>,
+        path: &str,
+        attempt: Option<String>,
+    ) {
+        let attempt = attempt.filter(|a| valid_id(a));
         let mut g = self.lock();
         Self::make_room(&mut g);
         g.engine.push_back(EngineRec {
             conn,
             device,
             path: norm_path(path),
+            attempt,
             opened: Instant::now(),
+            opened_unix_ms: unix_now_ms(),
             start: None,
             seeks: 0,
             scrubs: 0,
@@ -322,6 +408,9 @@ impl Diag {
             active: 0,
             bytes_asked: 0,
             upstream_final: None,
+            cache_after: None,
+            events: VecDeque::new(),
+            dropped_events: 0,
         });
         self.save_engine(&g, conn);
     }
@@ -374,7 +463,9 @@ impl Diag {
                     conn,
                     device,
                     path,
+                    attempt: None,
                     opened: now,
+                    opened_unix_ms: unix_now_ms(),
                     start: Some(Start {
                         kind: "http",
                         cached: cloud.then_some(true),
@@ -388,6 +479,9 @@ impl Diag {
                     active: 1,
                     bytes_asked: bytes,
                     upstream_final: None,
+                    cache_after: None,
+                    events: VecDeque::new(),
+                    dropped_events: 0,
                 });
                 conn
             }
@@ -421,7 +515,33 @@ impl Diag {
 
     /// The manifest went out: the film is open.
     pub fn engine_started(&self, conn: u64, start: Start) {
-        self.change(conn, |e| e.start = Some(start));
+        self.change(conn, |e| {
+            let ms = e.opened.elapsed().as_millis() as u64;
+            let mut detail = format!("open_ms={} warmth={}", start.open_ms, start.warmth);
+            if let Some(c) = start.cached {
+                detail += &format!(" cached={c}");
+            }
+            if let Some(cov) = start.cache_before {
+                detail += &format!(" cache_b={}/{}", cov.cached_bytes, cov.total_bytes);
+            }
+            e.start = Some(start);
+            e.push_event(ms, "manifest", detail);
+            e.drain_upstream();
+        });
+    }
+
+    /// Records a timestamped engine event (seek, scrub, etc.) on connection `conn`.
+    pub fn engine_event(&self, conn: u64, kind: &str, detail: String) {
+        self.with(conn, |e| {
+            e.drain_upstream();
+            let ms = e.opened.elapsed().as_millis() as u64;
+            e.push_event(ms, kind, detail);
+        });
+    }
+
+    /// Records the cloud cache coverage as the connection ends.
+    pub fn engine_cache_after(&self, conn: u64, cov: CacheCoverage) {
+        self.with(conn, |e| e.cache_after = Some(cov));
     }
 
     /// Seeks and scrubs since the last call.
@@ -436,12 +556,16 @@ impl Diag {
 
     /// The upstream figures as the connection lets its source go.
     pub fn engine_upstream(&self, conn: u64, stats: SourceStats) {
-        self.with(conn, |e| e.upstream_final = Some(stats));
+        self.with(conn, |e| {
+            e.drain_upstream();
+            e.upstream_final = Some(stats);
+        });
     }
 
     /// The connection ended: `Ok` when the player left, else why.
     pub fn engine_closed(&self, conn: u64, result: Result<(), String>) {
         self.change(conn, |e| {
+            e.drain_upstream();
             e.media_final = e
                 .start
                 .as_ref()
@@ -451,6 +575,8 @@ impl Diag {
                 Ok(()) => "ok".to_string(),
                 Err(m) => short(&m, 200),
             };
+            let ms = e.opened.elapsed().as_millis() as u64;
+            e.push_event(ms, "close", format!("end={how}"));
             e.closed = Some((Instant::now(), how));
         });
     }
@@ -499,8 +625,11 @@ impl Diag {
             .collect();
         kept.push("events", events);
         let now = Instant::now();
-        let age = Duration::from_millis(rep.n("age_ms").clamp(0.0, 86_400_000.0) as u64);
+        let now_unix_ms = unix_now_ms();
+        let age_ms = rep.n("age_ms").clamp(0.0, 86_400_000.0) as u64;
+        let age = Duration::from_millis(age_ms);
         let began = now.checked_sub(age).unwrap_or(now);
+        let began_unix_ms = now_unix_ms.saturating_sub(age_ms as i64);
         let mut g = self.lock();
         let same = |a: &Attempt| a.id == id && a.device == device;
         if let Some(i) = g.attempts.iter().position(same) {
@@ -533,6 +662,7 @@ impl Diag {
                 p => p,
             }),
             began,
+            began_unix_ms,
             heard: now,
             reports: 1,
             report: kept,
@@ -584,8 +714,13 @@ impl Diag {
     /// Live and recent attempts, newest first, each with the engine connections it used;
     /// then engine connections no report claimed (older apps, refusals, prewarms not played).
     pub fn to_json(&self) -> Value {
-        let g = self.lock();
+        let mut g = self.lock();
         let now = Instant::now();
+        for e in g.engine.iter_mut() {
+            if e.closed.is_none() {
+                e.drain_upstream();
+            }
+        }
         let owner = assign(&g);
         let attempts = g
             .attempts
@@ -756,7 +891,8 @@ pub fn scenario(v: &Value, id: &str) -> Option<String> {
         if COMMANDS.contains(&kind) {
             let arg = detail
                 .split_once('=')
-                .map(|(_, n)| format!(" {n}"))
+                .and_then(|(_, rest)| rest.split_whitespace().next())
+                .map(|n| format!(" {n}"))
                 .unwrap_or_default();
             out += &format!("{} {kind}{arg}\n", ms as u64);
         } else {
@@ -800,24 +936,45 @@ enum Owner {
     Ambiguous,
 }
 
-/// Whether `e` could belong to `a`: the same device and path, opened from a little before
-/// the attempt began (a prewarm) to just after its latest report.
+/// Whether `e` could belong to `a` under the legacy heuristic: the same device and path,
+/// opened from a little before the attempt began (a prewarm) to just after its latest report.
+/// Finished attempts never claim connections opened after their final report (e.g. a next
+/// prewarm opened seconds after close).
 fn could_own(a: &Attempt, e: &EngineRec) -> bool {
-    let near = e.opened + MATCH_SLACK >= a.began && e.opened <= a.heard + REPORT_GRACE;
+    if let Some(aid) = &e.attempt {
+        return a.id == *aid && (e.device.is_none() || a.device == e.device);
+    }
+    let end_limit = if running(a.report.s("outcome")) {
+        a.heard + REPORT_GRACE
+    } else {
+        a.heard
+    };
+    let near = e.opened + MATCH_SLACK >= a.began && e.opened <= end_limit;
     !a.path.is_empty() && e.path == a.path && e.device == a.device && near
 }
 
-/// Gives each engine record to at most one attempt. Of the candidates, the one that began
-/// most recently before the connection opened owns it (a retry owns its own connections,
-/// not its predecessor's); a connection opened before every candidate began (a prewarm)
-/// goes to the earliest. Without a device id (the token, this computer) players can't be
-/// told apart, so a record with more than one candidate is left ambiguous rather than
-/// guessed.
+/// Gives each engine record to at most one attempt. When the connection carried an explicit
+/// `attempt` id, it matches ONLY that attempt (or stays unclaimed if no report exists, e.g.
+/// an unplayed prewarm). Otherwise, the legacy fallback picks the candidate that began most
+/// recently before the connection opened (or the earliest candidate for a prewarm), without
+/// attributing a connection opened after a closed attempt to that closed attempt.
 fn assign(g: &Inner) -> Vec<Owner> {
     g.engine.iter().map(|e| owner_of(g, e)).collect()
 }
 
 fn owner_of(g: &Inner, e: &EngineRec) -> Owner {
+    if let Some(aid) = &e.attempt {
+        let mut matches = g
+            .attempts
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| a.id == *aid && (e.device.is_none() || a.device == e.device));
+        return match (matches.next(), matches.next()) {
+            (Some((i, _)), None) => Owner::Attempt(i),
+            (Some(_), Some(_)) => Owner::Ambiguous,
+            (None, _) => Owner::None,
+        };
+    }
     let cands: Vec<(usize, &Attempt)> = g
         .attempts
         .iter()
@@ -959,17 +1116,34 @@ fn health_row(
     }
 }
 
+fn coverage_json(c: CacheCoverage) -> Value {
+    let mut o = Value::obj();
+    o.push("cached_bytes", c.cached_bytes as i64);
+    o.push("total_bytes", c.total_bytes as i64);
+    if c.total_bytes > 0 {
+        let pct = (c.cached_bytes as f64 / c.total_bytes as f64 * 1000.0).round() / 10.0;
+        o.push("pct", pct);
+    }
+    o.push("mem_bytes", c.mem_bytes as i64);
+    o.push("disk_degraded", c.disk_degraded);
+    o
+}
+
 fn engine_json(e: &EngineRec, now: Instant) -> Value {
     let mut o = Value::obj();
     o.push("conn", e.conn as i64);
     if let Some(d) = &e.device {
         o.push("device", d.as_str());
     }
+    if let Some(aid) = &e.attempt {
+        o.push("attempt_id", aid.as_str());
+    }
     o.push("path", e.path.as_str());
     o.push(
         "opened_s_ago",
         now.duration_since(e.opened).as_secs() as i64,
     );
+    o.push("opened_unix_ms", e.opened_unix_ms);
     match &e.start {
         Some(s) => {
             o.push("kind", s.kind);
@@ -981,6 +1155,17 @@ fn engine_json(e: &EngineRec, now: Instant) -> Value {
             }
             if let Some(ms) = s.source_ms {
                 o.push("source_ms", ms as i64);
+            }
+            if let Some(cov) = s.cache_before {
+                o.push("cache_before", coverage_json(cov));
+            }
+            if let Some(cov) = e.cache_after {
+                o.push("cache_after", coverage_json(cov));
+            }
+            if let Some((disk_b, mem_b, net_b)) = e.io_bytes() {
+                o.push("disk_bytes", disk_b as i64);
+                o.push("mem_bytes", mem_b as i64);
+                o.push("net_bytes", net_b as i64);
             }
             if let Some(u) = e.upstream() {
                 o.push("upstream", u.to_json());
@@ -1000,6 +1185,22 @@ fn engine_json(e: &EngineRec, now: Instant) -> Value {
     }
     o.push("seeks", e.seeks as i64);
     o.push("scrubs", e.scrubs as i64);
+    if !e.events.is_empty() {
+        let mut evs: Vec<(u64, &str, &str)> = e
+            .events
+            .iter()
+            .map(|(ms, k, d)| (*ms, k.as_str(), d.as_str()))
+            .collect();
+        evs.sort_by_key(|(ms, _, _)| *ms);
+        let arr: Vec<Value> = evs
+            .into_iter()
+            .map(|(ms, k, d)| Value::Arr(vec![(ms as i64).into(), k.into(), d.into()]))
+            .collect();
+        o.push("events", arr);
+    }
+    if e.dropped_events > 0 {
+        o.push("dropped_events", e.dropped_events as i64);
+    }
     match &e.closed {
         Some((at, how)) => {
             o.push("open", false);
@@ -1012,6 +1213,441 @@ fn engine_json(e: &EngineRec, now: Instant) -> Value {
         }
     }
     o
+}
+
+/// Merges overlapping `[start, end)` intervals (ms) and returns sorted disjoint intervals.
+fn merge_intervals(mut ivs: Vec<(i64, i64)>) -> Vec<(i64, i64)> {
+    ivs.retain(|(s, e)| e > s);
+    ivs.sort_by_key(|(s, e)| (*s, *e));
+    let mut out: Vec<(i64, i64)> = Vec::new();
+    for (s, e) in ivs {
+        if let Some(last) = out.last_mut() {
+            if s <= last.1 {
+                last.1 = last.1.max(e);
+                continue;
+            }
+        }
+        out.push((s, e));
+    }
+    out
+}
+
+fn intervals_total(ivs: &[(i64, i64)]) -> i64 {
+    ivs.iter().map(|(s, e)| (e - s).max(0)).sum()
+}
+
+fn p_sorted(sorted: &[i64], pct: usize) -> i64 {
+    let idx = ((sorted.len() - 1) * pct) / 100;
+    sorted[idx]
+}
+
+/// Computes a deterministic Quality of Experience summary from an attempt's client report
+/// and linked engine connections. Never invents zeros for unavailable metrics: missing
+/// signals stay omitted / `unknown`.
+pub(super) fn qoe_summary(client: &Value, engines: &[Value]) -> Value {
+    let mut q = Value::obj();
+    let events = client.get("events").map(Value::arr).unwrap_or_default();
+    let age_ms = client
+        .get("age_ms")
+        .and_then(Value::num)
+        .map(|n| n.max(0.0) as i64);
+    let first_frame_ms = client
+        .get("first_frame_ms")
+        .and_then(Value::num)
+        .map(|n| n.max(0.0) as i64);
+    let dropped_events = client
+        .get("dropped_events")
+        .and_then(Value::num)
+        .map(|n| n.max(0.0) as i64)
+        .unwrap_or(0);
+    let end_ms = age_ms.unwrap_or_else(|| {
+        events
+            .last()
+            .and_then(|e| e.arr().first()?.num())
+            .map_or(0, |n| n.max(0.0) as i64)
+    });
+
+    let mut ui_reported = client
+        .get("ui_telemetry")
+        .and_then(Value::bool)
+        .unwrap_or(false);
+
+    let mut viewing_interruptions: Vec<(i64, i64)> = Vec::new();
+    let mut nav_intervals: Vec<(i64, i64)> = Vec::new();
+    let mut pause_intervals: Vec<(i64, i64)> = Vec::new();
+    let mut spinner_intervals: Vec<(i64, i64)> = Vec::new();
+    let mut warning_intervals: Vec<(i64, i64)> = Vec::new();
+    let mut freeze_intervals: Vec<(i64, i64)> = Vec::new();
+
+    let mut nav_starts: Vec<(i64, Option<i64>, Option<i64>)> = Vec::new(); // (start, seek_frame, ready)
+    let mut open_stall: Option<i64> = None;
+    let mut open_nav: Option<i64> = None;
+    let mut open_pause: Option<i64> = None;
+    let mut open_spinner: Option<(i64, bool)> = None; // (start, is_nav)
+    let mut open_warning: Option<i64> = None;
+    let mut open_freeze: Option<i64> = None;
+    let mut open_net: Option<i64> = None;
+
+    let mut viewing_stalls: i64 = 0;
+    let mut warning_count: i64 = 0;
+    let mut freeze_count: i64 = 0;
+    let mut confirmed_net_events: i64 = 0;
+
+    for ev in events {
+        let a = ev.arr();
+        let (Some(ms_f), Some(kind)) = (
+            a.first().and_then(Value::num),
+            a.get(1).and_then(Value::str),
+        ) else {
+            continue;
+        };
+        let ms = ms_f.max(0.0) as i64;
+        let detail = a.get(2).and_then(Value::str).unwrap_or("");
+        let phase_name = detail.split_whitespace().next().unwrap_or("");
+
+        match kind {
+            "seek" | "skip" | "commit_scrub" => {
+                if let Some(s) = open_stall.take() {
+                    viewing_interruptions.push((s, ms));
+                }
+                if let Some(s) = open_nav.replace(ms) {
+                    nav_intervals.push((s, ms));
+                }
+                nav_starts.push((ms, None, None));
+            }
+            "seek_frame" => {
+                if let Some(last) = nav_starts.last_mut() {
+                    if last.1.is_none() {
+                        last.1 = Some(ms);
+                    }
+                }
+            }
+            "stall" => {
+                viewing_stalls += 1;
+                if open_stall.is_none() {
+                    open_stall = Some(ms);
+                }
+            }
+            "phase" if phase_name == "ready" => {
+                if let Some(s) = open_stall.take() {
+                    viewing_interruptions.push((s, ms));
+                }
+                if let Some(s) = open_nav.take() {
+                    nav_intervals.push((s, ms));
+                }
+                if let Some(last) = nav_starts.last_mut() {
+                    if last.2.is_none() {
+                        last.2 = Some(ms);
+                    }
+                }
+            }
+            "phase" if matches!(phase_name, "ended" | "failed") => {
+                if let Some(s) = open_stall.take() {
+                    viewing_interruptions.push((s, ms));
+                }
+                if let Some(s) = open_nav.take() {
+                    nav_intervals.push((s, ms));
+                }
+            }
+            "pause" => {
+                if open_pause.is_none() {
+                    open_pause = Some(ms);
+                }
+            }
+            "play" => {
+                if let Some(s) = open_pause.take() {
+                    pause_intervals.push((s, ms));
+                }
+            }
+            "network" => {
+                if phase_name == "trouble" {
+                    confirmed_net_events += 1;
+                    if open_net.is_none() {
+                        open_net = Some(ms);
+                    }
+                } else if phase_name == "recovered" {
+                    if let Some(s) = open_net.take() {
+                        if open_nav.is_none() {
+                            viewing_interruptions.push((s, ms));
+                        }
+                    }
+                }
+            }
+            "ui_spinner" => {
+                ui_reported = true;
+                if detail.starts_with("shown") {
+                    let is_nav = detail.contains("|nav");
+                    if open_spinner.is_none() {
+                        open_spinner = Some((ms, is_nav));
+                    }
+                } else if detail.starts_with("hidden") {
+                    if let Some((s, is_nav)) = open_spinner.take() {
+                        spinner_intervals.push((s, ms));
+                        if !is_nav {
+                            viewing_interruptions.push((s, ms));
+                        }
+                    }
+                }
+            }
+            "ui_warning" => {
+                ui_reported = true;
+                if detail.starts_with("shown") {
+                    warning_count += 1;
+                    if let Some(prev) = open_warning.replace(ms) {
+                        warning_intervals.push((prev, ms));
+                    }
+                } else if detail.starts_with("hidden") {
+                    if let Some(s) = open_warning.take() {
+                        warning_intervals.push((s, ms));
+                    }
+                }
+            }
+            "ui_freeze" => {
+                ui_reported = true;
+                if detail.starts_with("started") {
+                    freeze_count += 1;
+                    if open_freeze.is_none() {
+                        open_freeze = Some(ms);
+                    }
+                } else if detail.starts_with("ended") {
+                    if let Some(s) = open_freeze.take() {
+                        freeze_intervals.push((s, ms));
+                        viewing_interruptions.push((s, ms));
+                    }
+                }
+            }
+            "close" => {
+                if let Some(s) = open_stall.take() {
+                    viewing_interruptions.push((s, ms));
+                }
+                if let Some(s) = open_nav.take() {
+                    nav_intervals.push((s, ms));
+                }
+                if let Some(s) = open_pause.take() {
+                    pause_intervals.push((s, ms));
+                }
+                if let Some((s, is_nav)) = open_spinner.take() {
+                    spinner_intervals.push((s, ms));
+                    if !is_nav {
+                        viewing_interruptions.push((s, ms));
+                    }
+                }
+                if let Some(s) = open_warning.take() {
+                    warning_intervals.push((s, ms));
+                }
+                if let Some(s) = open_freeze.take() {
+                    freeze_intervals.push((s, ms));
+                    viewing_interruptions.push((s, ms));
+                }
+                if let Some(s) = open_net.take() {
+                    if open_nav.is_none() {
+                        viewing_interruptions.push((s, ms));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    // Close any intervals still open at `end_ms`.
+    if let Some(s) = open_stall.take() {
+        viewing_interruptions.push((s, end_ms));
+    }
+    if let Some(s) = open_nav.take() {
+        nav_intervals.push((s, end_ms));
+    }
+    if let Some(s) = open_pause.take() {
+        pause_intervals.push((s, end_ms));
+    }
+    if let Some((s, is_nav)) = open_spinner.take() {
+        spinner_intervals.push((s, end_ms));
+        if !is_nav {
+            viewing_interruptions.push((s, end_ms));
+        }
+    }
+    if let Some(s) = open_warning.take() {
+        warning_intervals.push((s, end_ms));
+    }
+    if let Some(s) = open_freeze.take() {
+        freeze_intervals.push((s, end_ms));
+        viewing_interruptions.push((s, end_ms));
+    }
+
+    let merged_interruptions = merge_intervals(viewing_interruptions);
+    let merged_nav = merge_intervals(nav_intervals);
+    let merged_spinner = merge_intervals(spinner_intervals);
+    let merged_warning = merge_intervals(warning_intervals);
+    let merged_freeze = merge_intervals(freeze_intervals);
+
+    // Interruption time without double counting: prefer merged event intervals when events
+    // exist and none were dropped; otherwise fall back to reported `stall_ms` if larger.
+    let reported_stall_ms = client
+        .get("stall_ms")
+        .and_then(Value::num)
+        .map(|n| n.max(0.0) as i64);
+    let interruption_ms = if !merged_interruptions.is_empty() {
+        let ev_ms = intervals_total(&merged_interruptions);
+        if dropped_events > 0 {
+            ev_ms.max(reported_stall_ms.unwrap_or(0))
+        } else {
+            ev_ms
+        }
+    } else {
+        reported_stall_ms.unwrap_or_default()
+    };
+    q.push("interruption_ms", interruption_ms);
+    q.push(
+        "viewing_stalls",
+        client
+            .get("stalls")
+            .and_then(Value::num)
+            .map_or(viewing_stalls, |n| (n.max(0.0) as i64).max(viewing_stalls)),
+    );
+    q.push("navigation_count", nav_starts.len() as i64);
+    q.push("navigation_ms", intervals_total(&merged_nav));
+
+    // Seek-to-frame and time-to-sustained playback after navigation.
+    let mut seek_to_frame: Vec<i64> = Vec::new();
+    let mut time_to_sustained: Vec<i64> = Vec::new();
+    for (idx, &(start, sf, ready)) in nav_starts.iter().enumerate() {
+        if let Some(f) = sf {
+            seek_to_frame.push((f - start).max(0));
+        }
+        let next_nav = nav_starts
+            .get(idx + 1)
+            .map_or(end_ms, |(ns, _, _)| *ns)
+            .max(start);
+        if let Some(r) = ready {
+            let mut candidate = r;
+            // Advance past any viewing interruption that starts within SUSTAINED_WINDOW_MS of
+            // `candidate` before the next navigation or end of attempt.
+            for &(is, ie) in &merged_interruptions {
+                if ie <= candidate {
+                    continue;
+                }
+                if is >= next_nav {
+                    break;
+                }
+                if is - candidate < SUSTAINED_WINDOW_MS {
+                    candidate = ie.min(next_nav);
+                } else {
+                    break;
+                }
+            }
+            // A short observation or pause cannot prove sustained playback.
+            let until = candidate.saturating_add(SUSTAINED_WINDOW_MS);
+            if until <= next_nav
+                && !pause_intervals
+                    .iter()
+                    .any(|&(s, e)| s < until && e > candidate)
+            {
+                time_to_sustained.push((candidate - start).max(0));
+            }
+        }
+    }
+    if !seek_to_frame.is_empty() {
+        seek_to_frame.sort_unstable();
+        q.push("seek_to_frame_p50_ms", p_sorted(&seek_to_frame, 50));
+        q.push("seek_to_frame_max_ms", *seek_to_frame.last().unwrap());
+    }
+    if !time_to_sustained.is_empty() {
+        time_to_sustained.sort_unstable();
+        q.push("time_to_sustained_p50_ms", p_sorted(&time_to_sustained, 50));
+        q.push(
+            "time_to_sustained_max_ms",
+            *time_to_sustained.last().unwrap(),
+        );
+    }
+
+    // Longest uninterrupted viewing stretch (from first_frame_ms to end_ms, excluding
+    // viewing interruptions, navigation loading, and pauses). Unknown if first_frame_ms missing.
+    if let Some(ff) = first_frame_ms.filter(|&ff| end_ms >= ff && dropped_events == 0) {
+        let mut breaks = Vec::new();
+        breaks.extend_from_slice(&merged_interruptions);
+        breaks.extend_from_slice(&merged_nav);
+        breaks.extend_from_slice(&merge_intervals(pause_intervals));
+        let breaks = merge_intervals(breaks);
+        let mut cur = ff;
+        let mut best = 0i64;
+        for (bs, be) in breaks {
+            if be <= ff {
+                continue;
+            }
+            let s = bs.max(ff);
+            if s > cur {
+                best = best.max(s - cur);
+            }
+            cur = cur.max(be.min(end_ms));
+        }
+        if end_ms > cur {
+            best = best.max(end_ms - cur);
+        }
+        q.push("longest_uninterrupted_ms", best);
+    }
+
+    let net_trouble = client
+        .get("network_trouble")
+        .and_then(Value::num)
+        .map(|n| (n.max(0.0) as i64).max(confirmed_net_events))
+        .unwrap_or(confirmed_net_events);
+    q.push("confirmed_network_trouble", net_trouble);
+
+    if let Some(vs) = client.get("video_stalls").and_then(Value::num) {
+        q.push("decoder_stalls", vs.max(0.0) as i64);
+    }
+    if let (Some(shown), Some(dropped)) = (
+        client.get("frames_shown").and_then(Value::num),
+        client.get("frames_dropped").and_then(Value::num),
+    ) {
+        q.push("frames_shown", shown.max(0.0) as i64);
+        q.push("frames_dropped", dropped.max(0.0) as i64);
+    }
+
+    // UI telemetry: only report counts/durations when the app build actually reports UI events;
+    // otherwise explicitly mark as "unknown" so historical sessions are never misread as 0 warnings.
+    if ui_reported {
+        q.push("ui_telemetry", "reported");
+        q.push("ui_spinner_ms", intervals_total(&merged_spinner));
+        q.push("ui_warning_count", warning_count);
+        q.push("ui_warning_ms", intervals_total(&merged_warning));
+        q.push("ui_freeze_count", freeze_count);
+        q.push("ui_freeze_ms", intervals_total(&merged_freeze));
+    } else {
+        q.push("ui_telemetry", "unknown");
+    }
+
+    if dropped_events > 0 {
+        q.push("omitted_events", dropped_events);
+        q.push("incomplete", true);
+    }
+
+    if let Some(pw) = client.get("prewarmed").and_then(Value::bool) {
+        q.push("prewarmed", pw);
+    }
+    if let Some(e) = engines.first() {
+        let w = e.s("warmth");
+        q.push("index_warmth", if w.is_empty() { "unknown" } else { w });
+        if let Some(cb) = e.get("cache_before").filter(|c| c.n("total_bytes") > 0.0) {
+            let pct = cb.n("pct");
+            let label = if cb.n("cached_bytes") == 0.0 && cb.n("mem_bytes") == 0.0 {
+                "cold"
+            } else if cb.n("cached_bytes") >= cb.n("total_bytes") {
+                "warm"
+            } else {
+                "partial"
+            };
+            q.push("cache_warmth", label);
+            q.push("cache_before_pct", pct);
+            if let Some(ca) = e.get("cache_after") {
+                q.push("cache_after_pct", ca.n("pct"));
+            }
+        } else {
+            q.push("cache_warmth", "unknown");
+        }
+    } else {
+        q.push("index_warmth", "unknown");
+        q.push("cache_warmth", "unknown");
+    }
+    q
 }
 
 #[cfg(test)]
@@ -1431,5 +2067,263 @@ mod tests {
             (r.upstream_first_byte_ms, r.upstream_fallbacks),
             (None, None)
         );
+    }
+
+    #[test]
+    fn regression_reopened_film_with_prewarm_and_unplayed_trailing_prewarm() {
+        // Synthetic fixture matching diag-log:
+        // Play 1 (28s, cold) closes; 2s later prewarm conn 1 opens; 11s later Play 2 (199s,
+        // prewarmed) runs on conn 1 and closes; 2s later unplayed prewarm conn 2 opens.
+        // Verify BOTH explicit attempt correlation AND legacy fallback.
+        for explicit in [true, false] {
+            let d = Diag::default();
+            let tv = Some("tv-living-room".to_string());
+            let now = Instant::now();
+
+            // conn 0: Play 1 (cold), opened 300s ago, closed 272s ago
+            d.engine_open_attempt(
+                10,
+                tv.clone(),
+                "cloud_film_a",
+                explicit.then(|| "attempt-play1-762c".into()),
+            );
+            d.engine_started(
+                10,
+                Start {
+                    kind: "cloud_core",
+                    warmth: "cold",
+                    cached: Some(true),
+                    open_ms: 1200,
+                    ..Default::default()
+                },
+            );
+            d.engine_closed(10, Ok(()));
+
+            // conn 1: Prewarm for Play 2, opened 270s ago (2s after Play 1 closed)
+            d.engine_open_attempt(
+                11,
+                tv.clone(),
+                "cloud_film_a",
+                explicit.then(|| "attempt-play2-2153".into()),
+            );
+            d.engine_started(
+                11,
+                Start {
+                    kind: "cloud_core",
+                    warmth: "forked",
+                    cached: Some(true),
+                    open_ms: 40,
+                    cache_before: Some(CacheCoverage {
+                        cached_bytes: 500_000_000,
+                        total_bytes: 2_000_000_000,
+                        present_chunks: 100,
+                        total_chunks: 400,
+                        mem_bytes: 0,
+                        disk_degraded: false,
+                        punch_hole_supported: true,
+                    }),
+                    ..Default::default()
+                },
+            );
+            d.engine_cache_after(
+                11,
+                CacheCoverage {
+                    cached_bytes: 1_500_000_000,
+                    total_bytes: 2_000_000_000,
+                    present_chunks: 300,
+                    total_chunks: 400,
+                    mem_bytes: 0,
+                    disk_degraded: false,
+                    punch_hole_supported: true,
+                },
+            );
+            d.engine_closed(11, Ok(()));
+
+            // conn 2: Trailing unplayed prewarm opened 58s ago (2s after Play 2 closed)
+            d.engine_open_attempt(
+                12,
+                tv.clone(),
+                "cloud_film_a",
+                explicit.then(|| "attempt-unplayed-9999".into()),
+            );
+            d.engine_started(
+                12,
+                Start {
+                    kind: "cloud_core",
+                    warmth: "forked",
+                    cached: Some(true),
+                    open_ms: 35,
+                    ..Default::default()
+                },
+            );
+            d.engine_closed(12, Ok(()));
+
+            let p1 = parse(
+                r#"{"attempt":"attempt-play1-762c","platform":"tv","app_version":"2.0",
+                "path":"cloud_film_a","report":{"outcome":"closed","age_ms":28000,
+                "first_frame_ms":2000,"prewarmed":false}}"#,
+            )
+            .unwrap();
+            let p2 = parse(
+                r#"{"attempt":"attempt-play2-2153","platform":"tv","app_version":"2.0",
+                "path":"cloud_film_a","report":{"outcome":"closed","age_ms":199000,
+                "first_frame_ms":600,"prewarmed":true}}"#,
+            )
+            .unwrap();
+            d.report(tv.clone(), &p1).unwrap();
+            d.report(tv.clone(), &p2).unwrap();
+
+            // Position timestamps accurately on the timeline.
+            {
+                let mut g = d.lock();
+                g.engine[0].opened = now - Duration::from_secs(300);
+                g.engine[1].opened = now - Duration::from_secs(270);
+                g.engine[2].opened = now - Duration::from_secs(58);
+                g.attempts[0].began = now - Duration::from_secs(300);
+                g.attempts[0].heard = now - Duration::from_secs(272);
+                g.attempts[1].began = now - Duration::from_secs(259);
+                g.attempts[1].heard = now - Duration::from_secs(60);
+            }
+
+            let o = owners(&d);
+            assert!(
+                o.contains(&("attempt-play1-762c".into(), vec![10])),
+                "explicit={explicit} owners={o:?}"
+            );
+            assert!(
+                o.contains(&("attempt-play2-2153".into(), vec![11])),
+                "explicit={explicit} owners={o:?}"
+            );
+            let v = d.to_json();
+            let lone = v.get("engine_only").unwrap().arr();
+            assert_eq!(
+                lone.len(),
+                1,
+                "trailing unplayed prewarm must stay unclaimed"
+            );
+            assert_eq!(lone[0].n("conn"), 12.0);
+            let play2 = v
+                .get("recent")
+                .unwrap()
+                .arr()
+                .iter()
+                .find(|a| a.s("attempt") == "attempt-play2-2153")
+                .unwrap();
+            let qoe = play2.get("qoe").unwrap();
+            assert_eq!(qoe.get("prewarmed").unwrap().bool(), Some(true));
+            assert_eq!(qoe.s("index_warmth"), "forked");
+            assert_eq!(qoe.s("cache_warmth"), "partial");
+            assert_eq!(qoe.n("cache_before_pct"), 25.0);
+            assert_eq!(qoe.n("cache_after_pct"), 75.0);
+        }
+    }
+
+    #[test]
+    fn regression_eight_stalls_zero_network_events_unknown_historical_ui_warnings() {
+        // Synthetic fixture matching diag-log attempt 2153:
+        // 8 stalls totalling 19,890 ms, zero network events, no UI telemetry (historical app).
+        let d = Diag::default();
+        let rep = parse(
+            r#"{"attempt":"attempt-2153-qoe","platform":"tv","app_version":"2.0.3-dev.86",
+            "path":"cloud_film_b","report":{
+              "outcome":"closed","age_ms":199000,"first_frame_ms":600,"stalls":8,"stall_ms":19890,
+              "network_trouble":0,"frames_shown":2751,"frames_dropped":23,"video_stalls":0,"prewarmed":true,
+              "events":[
+                [0,"phase","opening"],[600,"first_frame",""],[700,"phase","ready"],
+                [3000,"commit_scrub","to_ms=508000"],[5000,"seek_frame",""],[5200,"phase","ready"],
+                [12900,"stall",""],[15500,"phase","ready"],
+                [22000,"commit_scrub","to_ms=2371000"],[23000,"seek_frame",""],[23200,"phase","ready"],
+                [33700,"stall",""],[36900,"phase","ready"],
+                [45000,"skip","by_ms=19000"],[46100,"seek_frame",""],[46300,"phase","ready"],
+                [48000,"stall",""],[52500,"phase","ready"],
+                [57000,"commit_scrub","to_ms=6271000"],[58800,"seek_frame",""],[59000,"phase","ready"],
+                [73000,"stall",""],[74700,"phase","ready"],
+                [119000,"commit_scrub","to_ms=4915000"],[120600,"seek_frame",""],[120800,"phase","ready"],
+                [128000,"stall",""],[130500,"phase","ready"],
+                [132000,"skip","by_ms=19000"],[133000,"seek_frame",""],[133200,"phase","ready"],
+                [134000,"stall",""],[135200,"phase","ready"],
+                [138000,"skip","by_ms=19000"],[139000,"seek_frame",""],[139200,"phase","ready"],
+                [140000,"stall",""],[141190,"phase","ready"],
+                [145000,"skip","by_ms=-40000"],[146000,"seek_frame",""],[146200,"phase","ready"],
+                [147000,"stall",""],[150000,"phase","ready"],
+                [199000,"close",""]
+              ]
+            }}"#,
+        )
+        .unwrap();
+        d.report(Some("tv".into()), &rep).unwrap();
+        let v = d.to_json();
+        let a = &v.get("recent").unwrap().arr()[0];
+        let q = a.get("qoe").unwrap();
+        assert_eq!(q.n("interruption_ms"), 19890.0);
+        assert_eq!(q.n("viewing_stalls"), 8.0);
+        assert_eq!(q.n("confirmed_network_trouble"), 0.0);
+        assert_eq!(q.n("navigation_count"), 8.0);
+        assert_eq!(
+            q.s("ui_telemetry"),
+            "unknown",
+            "historical builds must mark UI warnings as unknown, never 0"
+        );
+        assert!(q.get("ui_warning_count").is_none());
+        assert!(
+            q.n("time_to_sustained_max_ms") > q.n("seek_to_frame_max_ms"),
+            "post-seek stalls must push time-to-sustained past seek-to-frame: {q:?}"
+        );
+        assert!(q.n("longest_uninterrupted_ms") >= 40_000.0);
+    }
+
+    #[test]
+    fn qoe_requires_observed_playback_and_exact_cache_coverage() {
+        let client = parse(
+            r#"{"age_ms":9000,"events":[[0,"seek",""],[100,"phase","ready"],
+            [500,"pause",""],[5000,"play",""],[8000,"skip",""],[8500,"phase","ready"]]}"#,
+        )
+        .unwrap();
+        let engine =
+            parse(r#"{"cache_before":{"cached_bytes":4096,"total_bytes":45000000000,"pct":0}}"#)
+                .unwrap();
+        let q = qoe_summary(&client, &[engine]);
+        assert!(q.get("time_to_sustained_p50_ms").is_none());
+        assert_eq!(q.s("cache_warmth"), "partial");
+    }
+
+    #[test]
+    fn qoe_deduplicates_overlapping_spinner_freeze_and_stall_intervals() {
+        let d = Diag::default();
+        let rep = parse(
+            r#"{"attempt":"attempt-dedup-01","platform":"tv","app_version":"2.1",
+            "path":"cloud_film_c","report":{
+              "outcome":"closed","age_ms":40000,"first_frame_ms":1000,"stalls":1,"stall_ms":5000,
+              "network_trouble":0,"ui_telemetry":true,
+              "events":[
+                [0,"phase","opening"],[1000,"first_frame",""],[1100,"phase","ready"],
+                [10000,"stall","pos_ms=9000 buf_ms=0"],
+                [10000,"ui_spinner","shown|viewing"],
+                [11000,"ui_freeze","started|pos_ms=9000"],
+                [12000,"ui_warning","shown|kind=buffering|net=false"],
+                [14000,"ui_freeze","ended|dur_ms=3000|pos_ms=9000"],
+                [15000,"phase","ready pos_ms=9100 buf_ms=2500"],
+                [15000,"ui_spinner","hidden|dur_ms=5000"],
+                [15000,"ui_warning","hidden|kind=buffering|dur_ms=3000"],
+                [40000,"close",""]
+              ]
+            }}"#,
+        )
+        .unwrap();
+        d.report(Some("tv".into()), &rep).unwrap();
+        let v = d.to_json();
+        let q = v.get("recent").unwrap().arr()[0].get("qoe").unwrap();
+        assert_eq!(
+            q.n("interruption_ms"),
+            5000.0,
+            "must not double count overlaps"
+        );
+        assert_eq!(q.s("ui_telemetry"), "reported");
+        assert_eq!(q.n("ui_warning_count"), 1.0);
+        assert_eq!(q.n("ui_warning_ms"), 3000.0);
+        assert_eq!(q.n("ui_spinner_ms"), 5000.0);
+        assert_eq!(q.n("ui_freeze_count"), 1.0);
+        assert_eq!(q.n("ui_freeze_ms"), 3000.0);
+        assert_eq!(q.n("longest_uninterrupted_ms"), 25000.0);
     }
 }

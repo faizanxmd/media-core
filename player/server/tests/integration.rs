@@ -14,6 +14,8 @@ mod evals;
 mod flow;
 #[path = "suite/interlock.rs"]
 mod interlock;
+#[path = "suite/manager.rs"]
+mod manager;
 #[path = "suite/markers.rs"]
 mod markers;
 #[path = "suite/navigation.rs"]

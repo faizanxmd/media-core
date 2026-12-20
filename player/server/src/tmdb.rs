@@ -34,6 +34,9 @@ pub struct Tmdb {
     mu: Mutex<()>,
     /// Requests that got no answer since `take_failures` last looked.
     failures: AtomicUsize,
+    search_cache: Mutex<HashMap<String, (Vec<Value>, std::time::Instant)>>,
+    /// Title pages, keyed by (is_show, id).
+    details_cache: Mutex<HashMap<(bool, i64), (Value, std::time::Instant)>>,
 }
 
 /// Result of a TMDB title search: distinguishes a genuine empty/unmatched answer from a
@@ -54,6 +57,8 @@ impl Tmdb {
             img_base: DEFAULT_IMG_BASE.to_string(),
             mu: Mutex::new(()),
             failures: AtomicUsize::new(0),
+            search_cache: Mutex::new(HashMap::new()),
+            details_cache: Mutex::new(Default::default()),
         }
     }
 
@@ -377,6 +382,248 @@ impl Tmdb {
             })
             .collect();
         Some(out)
+    }
+
+    /// Single-call TMDB search across movies and TV shows. Cached in memory for an hour.
+    pub fn search_multi(&self, query: &str) -> Option<Vec<Value>> {
+        if !self.configured() || query.trim().is_empty() {
+            return None;
+        }
+        let key = format!(
+            "multi:{}",
+            query
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_lowercase()
+        );
+        {
+            let c = self.search_cache.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some((hits, when)) = c.get(&key) {
+                if when.elapsed() < Duration::from_secs(3600) {
+                    return Some(hits.clone());
+                }
+            }
+        }
+        let v = self.get_json("/search/multi", &[("query", query.trim().to_string())])?;
+        let out: Vec<Value> = v
+            .get("results")
+            .map(Value::arr)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|r| {
+                let kind = match r.s("media_type") {
+                    "movie" => "movie",
+                    "tv" => "show",
+                    _ => return None,
+                };
+                let id = r.n("id") as i64;
+                if id <= 0 {
+                    return None;
+                }
+                let (name, date) = result_name(r);
+                let mut o = Value::obj();
+                o.push("tmdb", id);
+                o.push("kind", kind);
+                o.push("title", name);
+                if let Some(y) = year_of(date) {
+                    o.push("year", y);
+                }
+                push_nonempty(&mut o, "poster", r.s("poster_path"));
+                let ov: String = r.s("overview").chars().take(280).collect();
+                push_nonempty(&mut o, "overview", &ov);
+                Some(o)
+            })
+            .take(16)
+            .collect();
+        if !out.is_empty() {
+            let mut c = self.search_cache.lock().unwrap_or_else(|p| p.into_inner());
+            if c.len() >= 256 {
+                if let Some(oldest) = c.iter().min_by_key(|(_, (_, t))| t).map(|(k, _)| k.clone()) {
+                    c.remove(&oldest);
+                }
+            }
+            c.insert(key, (out.clone(), std::time::Instant::now()));
+        }
+        Some(out)
+    }
+
+    fn verify_title(&self, guess: &Value) -> Option<Value> {
+        let kind = match guess.s("kind") {
+            "movie" => Kind::Movie,
+            "show" => Kind::Show,
+            _ => return None,
+        };
+        let title = guess.s("title").trim();
+        if title.is_empty() || title.len() > 512 {
+            return None;
+        }
+        let expected = norm_title(title);
+        let rows = self.search(kind, title, guess.n("year") as i32)?;
+        let mut row = rows
+            .iter()
+            .find(|r| norm_title(r.s("title")) == expected)
+            .or_else(|| rows.iter().find(|r| same_title(r.s("title"), title)))?
+            .clone();
+        row.push("kind", kind.name());
+        Some(row)
+    }
+
+    /// Cache verified searches in memory. Never hold a lock during network I/O.
+    pub fn resolve_search(
+        &self,
+        query: &str,
+        interpret: impl FnOnce() -> Option<Value>,
+    ) -> Vec<Value> {
+        let key = format!(
+            "smart:{}",
+            query
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_lowercase()
+        );
+        let cache = || self.search_cache.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((hits, when)) = cache().get(&key) {
+            if when.elapsed() < Duration::from_secs(3600) {
+                return hits.clone();
+            }
+        }
+        let Some(reply) = interpret() else {
+            return vec![];
+        };
+        let guesses = reply.get("titles").map(Value::arr).unwrap_or_default();
+        let mut hits = Vec::new();
+        // Verify all returned titles in one parallel batch while preserving the model's order.
+        std::thread::scope(|scope| {
+            let jobs: Vec<_> = guesses
+                .iter()
+                .take(8)
+                .map(|g| scope.spawn(move || self.verify_title(g)))
+                .collect();
+            for row in jobs.into_iter().filter_map(|j| j.join().ok().flatten()) {
+                if !hits
+                    .iter()
+                    .any(|r: &Value| r.s("kind") == row.s("kind") && r.n("tmdb") == row.n("tmdb"))
+                {
+                    hits.push(row);
+                }
+            }
+        });
+        if !hits.is_empty() {
+            let mut c = cache();
+            if c.len() >= 256 {
+                if let Some(oldest) = c.iter().min_by_key(|(_, (_, t))| t).map(|(k, _)| k.clone()) {
+                    c.remove(&oldest);
+                }
+            }
+            c.insert(key, (hits.clone(), std::time::Instant::now()));
+        }
+        hits
+    }
+
+    /// What a title page shows about a film or show, in or out of the library: names, year,
+    /// overview, artwork paths, runtime, genres, credits, the original language's English
+    /// name, the IMDb id, and a show's seasons with their episode counts. Kept an hour.
+    /// `None` when TMDB couldn't be asked or doesn't know the id.
+    pub fn details(&self, show: bool, id: i64) -> Option<Value> {
+        if !self.configured() || id <= 0 {
+            return None;
+        }
+        {
+            let c = self.details_cache.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some((v, t)) = c.get(&(show, id)) {
+                if t.elapsed() < std::time::Duration::from_secs(3600) {
+                    return Some(v.clone());
+                }
+            }
+        }
+        let seg = if show { "tv" } else { "movie" };
+        let v = self.get_json(
+            &format!("/{seg}/{id}"),
+            &[("append_to_response", "credits,external_ids".into())],
+        )?;
+        if v.n("id") as i64 != id {
+            return None;
+        }
+        let (name, date) = result_name(&v);
+        let mut m = Value::obj();
+        m.push("tmdb", id);
+        m.push("kind", if show { "show" } else { "movie" });
+        push_nonempty(&mut m, "title", name);
+        if let Some(y) = year_of(date) {
+            m.push("year", y);
+        }
+        push_nonempty(&mut m, "overview", v.s("overview"));
+        push_nonempty(&mut m, "poster", v.s("poster_path"));
+        push_nonempty(&mut m, "backdrop", v.s("backdrop_path"));
+        let runtime = if show {
+            v.get("episode_run_time")
+                .and_then(|r| r.arr().first())
+                .and_then(Value::num)
+                .unwrap_or(0.0) as i64
+        } else {
+            v.n("runtime") as i64
+        };
+        if runtime > 0 {
+            m.push("runtime", runtime);
+        }
+        let genres = names_of(v.get("genres"));
+        if !genres.is_empty() {
+            m.push("genres", Value::Arr(genres));
+        }
+        if let Some(credits) = v.get("credits") {
+            let cast: Vec<Value> = extract_cast(credits)
+                .into_iter()
+                .take(4)
+                .map(|c| Value::from(c.s("name")))
+                .collect();
+            if !cast.is_empty() {
+                m.push("cast", Value::Arr(cast));
+            }
+            let dirs = extract_crew(credits, "Director");
+            if !dirs.is_empty() {
+                m.push("director", Value::Arr(dirs));
+            }
+        }
+        let creators = names_of(v.get("created_by"));
+        if !creators.is_empty() {
+            m.push("creator", Value::Arr(creators));
+        }
+        let lang = crate::releases::language_name(v.s("original_language"));
+        push_nonempty(&mut m, "language", &lang);
+        let imdb = v
+            .get("external_ids")
+            .map(|e| e.s("imdb_id"))
+            .unwrap_or_else(|| v.s("imdb_id"))
+            .trim();
+        if imdb.starts_with("tt") && imdb.len() > 2 && imdb[2..].bytes().all(|b| b.is_ascii_digit())
+        {
+            m.push("imdb", imdb);
+        }
+        if show {
+            let seasons: Vec<Value> = v
+                .get("seasons")
+                .map(Value::arr)
+                .unwrap_or_default()
+                .iter()
+                .filter(|s| s.n("season_number") >= 1.0 && s.n("episode_count") >= 1.0)
+                .map(|s| {
+                    let mut o = Value::obj();
+                    o.push("season", s.n("season_number") as i64);
+                    o.push("episodes", s.n("episode_count") as i64);
+                    push_nonempty(&mut o, "name", s.s("name"));
+                    o
+                })
+                .collect();
+            m.push("seasons", Value::Arr(seasons));
+        }
+        let mut c = self.details_cache.lock().unwrap_or_else(|p| p.into_inner());
+        if c.len() > 200 {
+            c.clear();
+        }
+        c.insert((show, id), (m.clone(), std::time::Instant::now()));
+        Some(m)
     }
 
     /// Looks up the IMDb id (`tt...`) for a TMDB movie or TV show.

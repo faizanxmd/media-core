@@ -616,6 +616,7 @@ fn real_download_survives_queue_reload_and_imports_once() {
         year: 2024,
         season: 0,
         episode: 0,
+        source: String::new(),
     };
     let job = core.app().ingest.add_job(request()).unwrap();
     drop(core);
@@ -640,4 +641,185 @@ fn real_download_survives_queue_reload_and_imports_once() {
     assert_eq!(jobs.len(), 1);
     assert_eq!(jobs[0].state, "done");
     assert_eq!(jobs[0].placed, [FILM]);
+}
+
+#[test]
+fn cache_evict_requires_confirm_refuses_active_and_preserves_watch_progress() {
+    let s = setup();
+    let a = s.http.addr();
+    let app = s.core.app();
+    let cache = app.cache.as_ref().expect("cache enabled in setup");
+    let lib = &app.library;
+
+    let title = lib
+        .create_title(&core_engine::library::NewTitle {
+            kind: core_engine::library::TitleKind::Movie,
+            title: "Cold Test Film".into(),
+            year: 2024,
+            parent_id: None,
+            show_id: None,
+            season_num: None,
+            episode_num: None,
+            tmdb_id: None,
+            metadata: None,
+            added_at: 0,
+        })
+        .unwrap();
+    let edition = lib.create_edition(&title.id, "4K").unwrap();
+    let size = 16 * 1024 * 1024i64;
+    let file = lib
+        .add_file(
+            &edition.id,
+            "torbox:deadbeef:1:16777216",
+            &core_engine::library::FileFacts {
+                filename: "Cold.Test.2024.mkv".into(),
+                size_bytes: size,
+                duration_ms: Some(7_200_000),
+                mediainfo: None,
+                manifest: None,
+                added_at: 0,
+            },
+        )
+        .unwrap();
+    let cache_key_str = "tb_deadbeef_1";
+    let key = coreplayer::io::CacheKey::new(cache_key_str.to_string(), size as u64);
+    lib.upsert_sparse_cache(&file.id, cache_key_str, 4096)
+        .unwrap();
+    // Create synthetic sparse cache files on disk for this inactive movie.
+    let stem = key.file_stem();
+    let data_file = cache.config().dir.join(format!("{stem}.data"));
+    let map_file = cache.config().dir.join(format!("{stem}.map"));
+    std::fs::write(&data_file, vec![0u8; 4096]).unwrap();
+    std::fs::write(&map_file, vec![0u8; 64]).unwrap();
+
+    // Save watch progress for this edition before eviction.
+    lib.report_progress(
+        "default",
+        &edition.id,
+        &core_engine::library::Report {
+            pos_ms: 1_234_000,
+            dur_ms: 7_200_000,
+            ended: false,
+            at: 100.0,
+            order: None,
+            file_id: Some(file.id.clone()),
+            audio_pref: None,
+            sub_pref: None,
+        },
+    )
+    .unwrap();
+
+    // Non-admin refused.
+    assert_eq!(
+        post_json(
+            a,
+            "/api/v2/cache/evict",
+            Some(KEY),
+            &format!(r#"{{"file_id":"{}","confirm":true}}"#, file.id)
+        )
+        .status,
+        403
+    );
+    // Missing confirmation refused.
+    assert_eq!(
+        post_json(
+            a,
+            "/api/v2/cache/evict",
+            Some(ADMIN),
+            &format!(r#"{{"file_id":"{}"}}"#, file.id)
+        )
+        .status,
+        400
+    );
+    // Active playback refused with 409.
+    let guard = app.activity.register(
+        core_engine::activity::StreamKind::CloudCore,
+        file.id.clone(),
+        "Cold Test Film",
+        None,
+    );
+    assert_eq!(
+        post_json(
+            a,
+            "/api/v2/cache/evict",
+            Some(ADMIN),
+            &format!(r#"{{"file_id":"{}","confirm":true}}"#, file.id)
+        )
+        .status,
+        409
+    );
+    assert!(data_file.exists(), "active file cache must not be deleted");
+    drop(guard);
+
+    // Inactive + confirmed succeeds, deletes cache files, and preserves watch progress.
+    let resp = post_json(
+        a,
+        "/api/v2/cache/evict",
+        Some(ADMIN),
+        &format!(r#"{{"file_id":"{}","confirm":true}}"#, file.id),
+    );
+    assert_eq!(resp.status, 200, "{}", resp.text());
+    let v = resp.json();
+    assert_eq!(v.get("evicted").and_then(Value::bool), Some(true));
+    assert!(!data_file.exists() && !map_file.exists());
+    let prog = lib.watch_state("default", &edition.id).unwrap().unwrap();
+    assert_eq!(prog.pos_ms, 1_234_000, "watch progress must be preserved");
+}
+
+#[test]
+fn diag_exposes_paused_thumb_checkpoint_and_thumbs_endpoint_serves_partial_strip() {
+    let s = setup();
+    let a = s.http.addr();
+    let app = s.core.app();
+    let v2 = app.v2_dir().expect("v2 dir");
+    let lib = &app.library;
+
+    // Use the existing movie in `setup()` so it already has a bound v1 id.
+    let v1_id = core_engine::catalog::path_id("Movies/Arrival (2016)/Arrival (2016).mkv");
+    let file = lib
+        .resolve_v1_id(&v1_id)
+        .unwrap()
+        .expect("v1 alias exists")
+        .file
+        .expect("file exists");
+
+    // Write a synthetic MCK2 checkpoint with 64/690 frames.
+    let cp = core_engine::thumbs_v2::part_path(&v2, &file.id);
+    std::fs::create_dir_all(cp.parent().unwrap()).unwrap();
+    let mut raw = Vec::new();
+    raw.extend_from_slice(b"MCK2");
+    raw.extend_from_slice(&690u32.to_be_bytes());
+    raw.extend_from_slice(&0u64.to_be_bytes());
+    raw.extend_from_slice(&(file.size_bytes as u64).to_be_bytes());
+    raw.extend_from_slice(&(file.id.len() as u16).to_be_bytes());
+    raw.extend_from_slice(file.id.as_bytes());
+    for i in 0..64i64 {
+        raw.extend_from_slice(&(i * 10_000_000).to_be_bytes());
+        let jpg = [0xFFu8, 0xD8, i as u8, 0xFF, 0xD9];
+        raw.extend_from_slice(&(jpg.len() as u32).to_be_bytes());
+        raw.extend_from_slice(&jpg);
+    }
+    std::fs::write(&cp, &raw).unwrap();
+
+    // /api/v2/diag reports the 64/690 checkpoint with partial_available = true.
+    let diag_resp = get(a, "/api/v2/diag", Some(ADMIN));
+    assert_eq!(diag_resp.status, 200);
+    let diag = diag_resp.json();
+    let jobs = diag.get("thumbs").unwrap().get("jobs").unwrap().arr();
+    let j = jobs
+        .iter()
+        .find(|j| j.s("file_id") == file.id)
+        .expect("checkpoint visible in /api/v2/diag thumbs");
+    assert_eq!(
+        (j.n("done"), j.n("total"), j.n("frames")),
+        (64.0, 690.0, 64.0)
+    );
+    assert_eq!(j.get("partial_available").and_then(Value::bool), Some(true));
+
+    // /api/v1/thumbs/{v1_id}?v=2 serves a valid partial MCT2 strip with X-Thumbs-Partial: 1.
+    let thumb_resp = get(a, &format!("/api/v1/thumbs/{v1_id}?v=2"), Some(KEY));
+    assert_eq!(thumb_resp.status, 200);
+    assert_eq!(thumb_resp.header("x-thumbs-partial"), Some("1"));
+    let strip = core_engine::thumbs::decode(&thumb_resp.body).expect("valid MCT2 strip");
+    assert_eq!(strip.frames.len(), 64);
 }

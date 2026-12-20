@@ -44,6 +44,7 @@ fn auto_job(url: &str) -> Job {
         placed: Vec::new(),
         created: 0,
         updated: 0,
+        source: String::new(),
     }
 }
 
@@ -321,6 +322,7 @@ fn request() -> NewJob {
         year: 0,
         season: 0,
         episode: 0,
+        source: String::new(),
     }
 }
 

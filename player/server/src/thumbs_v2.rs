@@ -915,20 +915,91 @@ fn load_checkpoint(path: &Path, header: &[u8]) -> (HashMap<i64, Option<Vec<u8>>>
     }
 }
 
-/// How far a checkpoint for `file_id` got: (keyframes done, keyframes picked).
-pub fn checkpoint_progress(path: &Path, file_id: &str) -> Option<(usize, usize)> {
+/// Summary of a resumable `MCK2` checkpoint on disk.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheckpointInfo {
+    /// Total keyframe records written (including empty decodes).
+    pub done: usize,
+    /// Planned keyframes in this strip.
+    pub total: usize,
+    /// Nonempty JPEG frames currently usable for partial scrub previews.
+    pub frames: usize,
+    /// Latest decoded frame time (ms), when at least one nonempty frame exists.
+    pub last_pts_ms: Option<i64>,
+    /// File modification timestamp (unix seconds), when readable.
+    pub modified_unix: Option<i64>,
+}
+
+/// Inspects an `MCK2` checkpoint file for `file_id` (or any valid `MCK2` if `file_id` is None).
+pub fn checkpoint_info(path: &Path, expected_id: Option<&str>) -> Option<(String, CheckpointInfo)> {
     let bin = std::fs::read(path).ok()?;
     if bin.len() < PART_FIXED_LEN || &bin[..4] != PART_MAGIC {
         return None;
     }
     let total = u32::from_be_bytes(bin[4..8].try_into().ok()?) as usize;
     let id_len = u16::from_be_bytes(bin[24..26].try_into().ok()?) as usize;
+    let id_bytes = bin.get(PART_FIXED_LEN..PART_FIXED_LEN + id_len)?;
+    let file_id = std::str::from_utf8(id_bytes).ok()?.to_string();
+    if let Some(want) = expected_id {
+        if file_id != want {
+            return None;
+        }
+    }
+    let (records, _) = parse_records(&bin, PART_FIXED_LEN + id_len);
+    let mut frames = 0usize;
+    let mut last_pts: Option<i64> = None;
+    for (pts, jpeg) in &records {
+        if jpeg.is_some() {
+            frames += 1;
+            last_pts = Some(last_pts.map_or(*pts, |m| m.max(*pts)));
+        }
+    }
+    let modified_unix = std::fs::metadata(path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64);
+    Some((
+        file_id,
+        CheckpointInfo {
+            done: records.len(),
+            total,
+            frames,
+            last_pts_ms: last_pts.map(|p| p / 1000),
+            modified_unix,
+        },
+    ))
+}
+
+/// Builds a valid partial `MCT2` strip from a resumable `MCK2` checkpoint, using only
+/// completed nonempty JPEG records already on disk. Zero network/CPU impact on playback.
+pub fn partial_strip(path: &Path, file_id: &str) -> Option<(Vec<u8>, usize)> {
+    let bin = std::fs::read(path).ok()?;
+    if bin.len() < PART_FIXED_LEN || &bin[..4] != PART_MAGIC {
+        return None;
+    }
+    let id_len = u16::from_be_bytes(bin[24..26].try_into().ok()?) as usize;
     let id = bin.get(PART_FIXED_LEN..PART_FIXED_LEN + id_len)?;
     if id != file_id.as_bytes() {
         return None;
     }
     let (records, _) = parse_records(&bin, PART_FIXED_LEN + id_len);
-    Some((records.len(), total))
+    let mut pairs: Vec<(i64, Vec<u8>)> = records
+        .into_iter()
+        .filter_map(|(pts, jpeg)| jpeg.map(|j| (pts, j)))
+        .collect();
+    if pairs.is_empty() {
+        return None;
+    }
+    pairs.sort_by_key(|(pts, _)| *pts);
+    let count = pairs.len();
+    let (pts, frames): (Vec<i64>, Vec<Vec<u8>>) = pairs.into_iter().unzip();
+    Some((thumbs::encode_mct2(INTERVAL_SECS, &frames, &pts), count))
+}
+
+/// How far a checkpoint for `file_id` got: (keyframes done, keyframes picked).
+pub fn checkpoint_progress(path: &Path, file_id: &str) -> Option<(usize, usize)> {
+    checkpoint_info(path, Some(file_id)).map(|(_, info)| (info.done, info.total))
 }
 
 /// Opens the checkpoint for appending after its `valid` bytes, or starts it afresh.
@@ -1702,6 +1773,37 @@ mod tests {
                 other => panic!("{other:?}"),
             }
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn regression_64_of_690_checkpoint_reports_progress_and_builds_partial_mct2_strip() {
+        let dir = test_dir("cp64_690");
+        let file_id = "synthetic_film_64_690";
+        let picks: Vec<Us> = (0..690).map(|i| Us::from_secs(i * 10)).collect();
+        let hdr = checkpoint_header(file_id, &picks, 45_000_000_000);
+        let cp = part_path(&dir, file_id);
+        let mut f = open_checkpoint_writer(&cp, &hdr, 0).unwrap();
+        let recs: Vec<(i64, Option<Vec<u8>>)> = (0..64)
+            .map(|i| (picks[i].0, Some(vec![0xFF, 0xD8, i as u8, 0xFF, 0xD9])))
+            .collect();
+        append_records(&mut f, &recs);
+        // Append a truncated trailing record to ensure partial reader ignores it safely.
+        f.write_all(&[0u8; 10]).unwrap();
+        drop(f);
+
+        let (seen_id, info) = checkpoint_info(&cp, Some(file_id)).unwrap();
+        assert_eq!(seen_id, file_id);
+        assert_eq!((info.done, info.total, info.frames), (64, 690, 64));
+        assert_eq!(info.last_pts_ms, Some(630_000));
+
+        let (mct2, count) = partial_strip(&cp, file_id).unwrap();
+        assert_eq!(count, 64);
+        let strip = thumbs::decode(&mct2).expect("valid MCT2 partial strip");
+        assert_eq!(strip.frames.len(), 64);
+        let pts = strip.pts_us.unwrap();
+        assert_eq!(pts.first(), Some(&0));
+        assert_eq!(pts.last(), Some(&630_000_000));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1044,6 +1044,90 @@ impl Library {
         Ok(new)
     }
 
+    /// Removes TorBox-only files for a deleted torrent (and any unwatched empty editions/titles)
+    /// so deleting from TorBox doesn't leave dead `Unavailable` ghosts behind. Returns the
+    /// `(file_id, identity_key)` pairs of removed files so disk cache and scrub thumbs can be
+    /// purged immediately.
+    pub fn prune_torbox_torrent(&self, torrent_id: u64) -> Result<Vec<(String, String)>> {
+        let mut c = self.lock();
+        let tx = c.transaction()?;
+        let file_ids: Vec<(String, String, String)> = {
+            let mut st = tx.prepare(
+                "SELECT DISTINCT f.id, f.edition_id, f.identity_key
+                 FROM files f
+                 JOIN storage_locations l ON l.file_id = f.id
+                 WHERE l.kind = 'torbox_remote' AND l.torbox_torrent_id = ?1",
+            )?;
+            let rows = st
+                .query_map([torrent_id as i64], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            rows
+        };
+        let mut removed = Vec::new();
+        for (fid, eid, identity) in file_ids {
+            tx.execute(
+                "DELETE FROM storage_locations WHERE file_id = ?1 AND kind = 'torbox_remote' AND torbox_torrent_id = ?2",
+                params![fid, torrent_id as i64],
+            )?;
+            let other_avail: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM storage_locations WHERE file_id = ?1 AND available = 1",
+                [&fid],
+                |r| r.get(0),
+            )?;
+            if other_avail == 0 {
+                let tid: Option<String> = tx
+                    .query_row("SELECT title_id FROM editions WHERE id = ?1", [&eid], |r| {
+                        r.get(0)
+                    })
+                    .ok();
+                tx.execute("DELETE FROM files WHERE id = ?1", [&fid])?;
+                removed.push((fid, identity));
+                let rem_files: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM files WHERE edition_id = ?1",
+                    [&eid],
+                    |r| r.get(0),
+                )?;
+                let has_watch: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM watch_state WHERE edition_id = ?1",
+                    [&eid],
+                    |r| r.get(0),
+                )?;
+                if rem_files == 0 && has_watch == 0 {
+                    tx.execute("DELETE FROM editions WHERE id = ?1", [&eid])?;
+                }
+                if let Some(tid) = tid {
+                    let rem_ed: i64 = tx.query_row(
+                        "SELECT COUNT(*) FROM editions WHERE title_id = ?1",
+                        [&tid],
+                        |r| r.get(0),
+                    )?;
+                    let rem_children: i64 = tx.query_row(
+                        "SELECT COUNT(*) FROM titles WHERE parent_id = ?1 OR show_id = ?1",
+                        [&tid],
+                        |r| r.get(0),
+                    )?;
+                    if rem_ed == 0 && rem_children == 0 {
+                        tx.execute("DELETE FROM titles WHERE id = ?1", [&tid])?;
+                    }
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(removed)
+    }
+
+    /// Removes a title (and its editions/files) from the library when the user explicitly
+    /// forgets an unavailable title.
+    pub fn forget_title(&self, title_id: &str) -> Result<bool> {
+        let mut c = self.lock();
+        let tx = c.transaction()?;
+        let n = tx.execute("DELETE FROM titles WHERE id = ?1", [title_id])?;
+        tx.commit()?;
+        Ok(n > 0)
+    }
+
     /// A title as `/api/v2` shows it: its editions with their files and where each is
     /// stored, merge hints, children, and (with a profile) watch progress.
     pub fn title_v2_json(&self, title_id: &str, profile_id: Option<&str>) -> Result<Value> {

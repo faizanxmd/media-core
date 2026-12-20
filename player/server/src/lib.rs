@@ -55,6 +55,7 @@ pub mod names;
 pub mod pair;
 pub mod probe;
 pub mod profiles;
+pub mod releases;
 pub mod shadow;
 pub mod system;
 pub mod telemetry;
@@ -122,7 +123,7 @@ pub struct Config {
     pub tmdb_img_base: Option<String>,
     /// Optional TorBox API key. Falls back to `<state>/torbox.key`.
     pub torbox_key: Option<String>,
-    /// Optional DeepSeek API key for Smart Release Picks. Falls back to `<state>/deepseek.key`.
+    /// Optional DeepSeek API key, for reading written release preferences. Falls back to `<state>/deepseek.key`.
     pub deepseek_key: Option<String>,
     /// Optional `aria2c` JSON-RPC endpoint and secret (e.g. `http://127.0.0.1:6800/jsonrpc`).
     pub aria2_url: Option<String>,
@@ -134,6 +135,9 @@ pub struct Config {
     pub tailnet_admin: bool,
     /// Optional TorBox API base URL override (for offline tests).
     pub torbox_api_base: Option<String>,
+    /// Optional release index (Torrentio-style) and DeepSeek chat URL overrides (for offline tests).
+    pub torrentio_base: Option<String>,
+    pub deepseek_url: Option<String>,
     /// After the last stream ends, background work waits this long (2 s in production).
     pub activity_cooldown: Duration,
     /// The cloud disk cache (`MEDIA_CORE_CACHE*`, read by `CacheSettings::from_env`).
@@ -162,6 +166,8 @@ impl Config {
             releases_url: None,
             tailnet_admin: false,
             torbox_api_base: None,
+            torrentio_base: None,
+            deepseek_url: None,
             activity_cooldown: Duration::ZERO,
             cache: CacheSettings::default(),
         }
@@ -301,10 +307,12 @@ impl Server {
                     .as_ref()
                     .and_then(|s| aria2::Aria2::from_conf(&s.join("aria2.conf")))
             });
-        let torbox = torbox::TorBox::load_with_base(
+        let torbox = torbox::TorBox::load_with_upstreams(
             cfg.torbox_key,
             cfg.state.as_deref(),
             cfg.torbox_api_base,
+            cfg.torrentio_base,
+            cfg.deepseek_url,
         );
         if let Some(ref tb) = torbox {
             if let Some(ref t) = tmdb {
@@ -912,15 +920,24 @@ fn serve(shared: &Arc<Shared>, conn_id: u64, sock: &TcpStream) -> Result<()> {
         return Err(Error::malformed("not a core-stream client"));
     }
     w.write_all(proto::MAGIC)?;
-    let (path, auth) = match proto::read_client(&mut r)? {
-        ClientMsg::Open { path, auth } => (path, auth),
+    let (path, auth, attempt) = match proto::read_client(&mut r)? {
+        ClientMsg::Open {
+            path,
+            auth,
+            attempt,
+        } => (path, auth, attempt),
         _ => return Err(Error::malformed("expected OPEN")),
     };
     if let Some(entry) = shared.conns().get_mut(&conn_id) {
         entry.asked = path.clone();
     }
     let asked_at = Instant::now();
-    shared.app.diag.engine_open(conn_id, None, &path);
+    shared.app.diag.engine_open_attempt(
+        conn_id,
+        None,
+        &path,
+        (!attempt.is_empty()).then_some(attempt),
+    );
     let refuse = |w: &mut BufWriter<TcpStream>, e: Error| -> Result<()> {
         shared.stats().refused += 1;
         proto::write_server(
@@ -990,6 +1007,7 @@ fn serve(shared: &Arc<Shared>, conn_id: u64, sock: &TcpStream) -> Result<()> {
                 media_bytes: Some(guard.media_bytes()),
                 cached: Some(cf.is_some()),
                 upstream: diag::Upstream::of(&src),
+                cache_before: cf.as_ref().map(|c| c.coverage()),
                 ..Default::default()
             };
             let note = match (&known, &cf, cache_key) {
@@ -1087,17 +1105,29 @@ fn serve(shared: &Arc<Shared>, conn_id: u64, sock: &TcpStream) -> Result<()> {
             .spawn(move || requests(r, &inbox, remote_for_req))
             .map_err(Error::Io)?
     };
-    let res = send(shared, conn_id, &mut w, &mut media, &inbox, &mut tracker);
+    let res = send(
+        shared,
+        conn_id,
+        &mut w,
+        &mut media,
+        &inbox,
+        &mut tracker,
+        remote_src.as_ref(),
+    );
     // Any sound decoders went with `send`: their children are reaped by now.
     // The request reader ends with the socket.
     if let Some(src) = &remote_src {
         shared.app.diag.engine_upstream(conn_id, src.stats());
         src.cancel();
     }
-    // What the cache now holds of the film, for `/api/v2/title`.
+    // What the cache now holds of the film, for `/api/v2/title` and diagnostics.
     if let Some((file_id, cache_key, cf)) = cache_note {
-        let held = cf.coverage().cached_bytes as i64;
+        let cov = cf.coverage();
+        shared.app.diag.engine_cache_after(conn_id, cov);
+        let held = cov.cached_bytes as i64;
         let _ = app.library.upsert_sparse_cache(&file_id, &cache_key, held);
+    } else if let Some(cf) = &tracker.cached {
+        shared.app.diag.engine_cache_after(conn_id, cf.coverage());
     }
     let _ = sock.shutdown(Shutdown::Both);
     let _ = reader.join();
@@ -1182,6 +1212,7 @@ fn send(
     media: &mut Media,
     inbox: &Arc<Inbox>,
     tracker: &mut Tracker,
+    remote_src: Option<&Source>,
 ) -> Result<()> {
     let mut gen = 0u64;
     let mut changes = Changes::new({
@@ -1318,8 +1349,20 @@ fn send(
                 // The answer and its one picture go at once, whatever the window says, and
                 // then nothing: the player is still dragging, or will seek when it lets go.
                 streaming = false;
+                let before_stats = remote_src.map(|s| s.stats());
+                let t0 = Instant::now();
                 match media.scrub(to) {
                     Ok((kf, frame)) => {
+                        let wait_ms = t0.elapsed().as_millis() as u64;
+                        let detail = seek_diag_detail(
+                            to,
+                            kf,
+                            wait_ms,
+                            before_stats,
+                            remote_src.map(|s| s.stats()),
+                            tracker.cached.as_ref(),
+                        );
+                        shared.app.diag.engine_event(conn_id, "scrub", detail);
                         let msg = ServerMsg::SeekOk { gen, keyframe: kf };
                         let mut n = proto::write_server(w, &msg)? as u64;
                         match frame {
@@ -1348,8 +1391,20 @@ fn send(
             if let Some((g, to, ask)) = seek {
                 gen = g;
                 local.seeks += 1;
+                let before_stats = remote_src.map(|s| s.stats());
+                let t0 = Instant::now();
                 match media.seek(to) {
                     Ok(kf) => {
+                        let wait_ms = t0.elapsed().as_millis() as u64;
+                        let detail = seek_diag_detail(
+                            to,
+                            kf,
+                            wait_ms,
+                            before_stats,
+                            remote_src.map(|s| s.stats()),
+                            tracker.cached.as_ref(),
+                        );
+                        shared.app.diag.engine_event(conn_id, "seek", detail);
                         if ask == Ask::Exact && to > kf {
                             thin = Thin::new(media, to);
                         }
@@ -1443,6 +1498,42 @@ fn send(
     })();
     flush_stats(&mut local);
     res
+}
+
+/// Formats per-seek/scrub diagnostics with wait time, cache hit/miss, byte deltas, and coverage.
+fn seek_diag_detail(
+    to: Us,
+    kf: Us,
+    wait_ms: u64,
+    before: Option<coreplayer::io::SourceStats>,
+    after: Option<coreplayer::io::SourceStats>,
+    cached: Option<&Arc<coreplayer::io::CachedFile>>,
+) -> String {
+    let mut s = format!("to_ms={} kf_ms={} wait_ms={wait_ms}", to.ms(), kf.ms());
+    if let (Some(b), Some(a)) = (before, after) {
+        let disk_b = a.disk_bytes.saturating_sub(b.disk_bytes);
+        let mem_b = a.mem_bytes.saturating_sub(b.mem_bytes);
+        let net_b = a.net_bytes.saturating_sub(b.net_bytes);
+        let cache = if cached.is_none() {
+            "direct"
+        } else {
+            // A concurrent prefetch can move the shared byte counters even on a hit.
+            match (a.cache_hits > b.cache_hits, a.cache_misses > b.cache_misses) {
+                (true, false) => "hit",
+                (false, true) => "miss",
+                (true, true) => "partial",
+                (false, false) => "unknown",
+            }
+        };
+        s += &format!(" cache={cache} disk_b={disk_b} mem_b={mem_b} net_b={net_b}");
+    } else {
+        s += " cache=local";
+    }
+    if let Some(cf) = cached {
+        let cov = cf.coverage();
+        s += &format!(" cov={}/{}", cov.cached_bytes, cov.total_bytes);
+    }
+    s
 }
 
 /// Writes one packet and counts it.

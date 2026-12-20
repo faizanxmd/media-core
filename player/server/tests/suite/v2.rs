@@ -701,6 +701,61 @@ fn audit_v1_replay() {
 }
 
 #[test]
+fn replacement_keeps_progress_only_after_confirming_the_cut() {
+    let s = setup(true, |_| {});
+    let a = s.api();
+    let app = s.core.app();
+    let id = path_id(LOCAL);
+    let item = || get(a, &format!("/api/v1/item/{id}"), Some(KEY)).json();
+    let report = |session: &str, at: i64, pos: i64| {
+        let body = format!(
+            r#"{{"id":"{id}","pos":{pos},"dur":6000000,"session":"{session}","seq":1,"at":{at}}}"#
+        );
+        let r = post_json(a, "/api/v1/progress", Some(KEY), &body);
+        assert_eq!(r.status, 200, "{}", r.text());
+    };
+    let other = app.profiles.create("Morgan").unwrap().id;
+    app.library
+        .report_progress_v1(
+            &other,
+            &id,
+            &core_engine::library::Report {
+                ended: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    report("mac", 100, 600000);
+    let old = item();
+    let old = old.get("item").unwrap();
+    s.lib.add("dual.mkv", LOCAL);
+    app.refresh(true);
+    let new = item();
+    let new = new.get("item").unwrap();
+    assert_eq!(old.s("title_id"), new.s("title_id"));
+    assert_ne!(old.s("edition_id"), new.s("edition_id"));
+    assert!(new.get("watch").is_none());
+
+    let body = format!(
+        r#"{{"keep_edition_id":"{}","absorb_edition_id":"{}"}}"#,
+        new.s("edition_id"),
+        old.s("edition_id")
+    );
+    let r = post_json(a, "/api/v2/editions/merge", Some(ADMIN), &body);
+    assert_eq!(r.status, 200, "{}", r.text());
+    let position = || item().get("item").unwrap().get("watch").unwrap().n("pos");
+    assert_eq!(position(), 600000.0);
+    report("tv", 300, 300000);
+    report("offline", 200, 900000);
+    assert_eq!(position(), 300000.0, "an older retry undid a TV rewind");
+    let watched = app.library.v1_item(Some(&other), &id).unwrap().unwrap();
+    assert_eq!(
+        watched.get("watch").unwrap().get("watched").unwrap().bool(),
+        Some(true)
+    );
+}
+
+#[test]
 fn audit_replaced_file() {
     let s = setup(true, |_| {});
     let app = s.core.app();

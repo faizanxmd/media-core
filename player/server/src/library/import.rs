@@ -555,14 +555,38 @@ impl Library {
                         };
                         let timeline =
                             timeline_of(hint.and_then(|h| h.mediainfo.as_ref()), None, None);
-                        let e = insert_edition(
-                            &tx,
-                            &title.id,
-                            &edition_label(raw),
-                            &identity,
-                            &timeline,
-                        )?;
-                        (insert_file(&tx, &e.id, &identity, &facts)?, title)
+                        // Reuse an empty watched edition (left behind when a previous copy was
+                        // deleted) so watch progress and history restore automatically.
+                        let reused: Option<String> = tx
+                            .query_row(
+                                "SELECT e.id FROM editions e
+                                 WHERE e.title_id = ?1
+                                   AND NOT EXISTS (SELECT 1 FROM files f WHERE f.edition_id = e.id)
+                                 ORDER BY e.is_default DESC, e.rowid ASC LIMIT 1",
+                                [&title.id],
+                                |r| r.get(0),
+                            )
+                            .ok();
+                        let eid = match reused {
+                            Some(id) => {
+                                tx.execute(
+                                    "UPDATE editions SET label = ?1, duration_ms = COALESCE(?2, duration_ms) WHERE id = ?3",
+                                    params![edition_label(raw), timeline.duration_ms, id],
+                                )?;
+                                id
+                            }
+                            None => {
+                                insert_edition(
+                                    &tx,
+                                    &title.id,
+                                    &edition_label(raw),
+                                    &identity,
+                                    &timeline,
+                                )?
+                                .id
+                            }
+                        };
+                        (insert_file(&tx, &eid, &identity, &facts)?, title)
                     }
                 };
                 if let Some(h) = hint {
