@@ -7,6 +7,8 @@
 //!   stays empty, never 0). An attempt that stopped reporting without a final report is kept as
 //!   `unfinished`; a late final report replaces that row rather than adding one. No title, path
 //!   or device id.
+//! - **Detailed diagnostics**: separate engine and client snapshots for up to seven days.
+//!   Kept under the playback health switch, independently of viewing history.
 //! - **Viewing** (off unless a profile opts in): watched intervals and pause, seek, rewind,
 //!   resume, abandonment and completion, worked out from the progress reports the apps send
 //!   anyway, keyed by profile and item id, dated by day only.
@@ -537,6 +539,8 @@ pub struct ViewEvent {
 }
 
 enum Job {
+    Diagnostic(crate::diag::Snapshot),
+    Link(String, Option<String>),
     Attempt(i64, Box<AttemptRow>),
     Interval {
         day: i64,
@@ -814,6 +818,9 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS diagnostics(
+  id TEXT PRIMARY KEY, saved INTEGER NOT NULL, owner TEXT, data TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS diagnostics_saved ON diagnostics(saved);
 CREATE TABLE IF NOT EXISTS attempts(day INTEGER NOT NULL, platform TEXT, app_version TEXT,
   source TEXT, outcome TEXT, cause TEXT, startup_ms INTEGER, stalls INTEGER, stall_ms INTEGER,
   seeks INTEGER, errors INTEGER, reconnects INTEGER, seek_ms INTEGER, played_ms INTEGER,
@@ -1040,6 +1047,62 @@ impl Telemetry {
                 let _ = wait.recv_timeout(Duration::from_secs(5));
             }
         }
+    }
+
+    pub(crate) fn keeping_diagnostics(&self) -> bool {
+        self.enabled() && lock(&self.settings).diagnostics
+    }
+
+    pub(crate) fn snapshot(&self, row: crate::diag::Snapshot) {
+        if self.keeping_diagnostics() {
+            self.send(Job::Diagnostic(row));
+        }
+    }
+
+    // A report can arrive after the connection closed. Relink only existing rows, so
+    // a late report cannot recreate a connection the owner already deleted.
+    pub(crate) fn link(&self, id: String, owner: Option<String>) {
+        if self.keeping_diagnostics() {
+            self.send(Job::Link(id, owner));
+        }
+    }
+
+    pub(crate) fn diagnostics(&self) -> Vec<crate::diag::Snapshot> {
+        let Some(c) = self.read() else { return vec![] };
+        let cutoff = diagnostic_cutoff(&lock(&self.settings));
+        let mut result = Vec::new();
+        for (prefix, limit) in [
+            ("a:*", crate::diag::MAX_ATTEMPTS),
+            ("e:*", crate::diag::MAX_ENGINE),
+        ] {
+            let rows = c
+                .prepare(
+                    "SELECT id,saved,owner,data FROM diagnostics WHERE saved >= ?1 AND id GLOB ?2
+                 ORDER BY saved DESC,rowid DESC LIMIT ?3",
+                )
+                .and_then(|mut st| {
+                    st.query_map(params![cutoff, prefix, limit], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, String>(3)?))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                });
+            match rows {
+                Ok(rows) => {
+                    for (id, saved, owner, raw) in rows {
+                        if let Ok(data) = json::parse(&raw) {
+                            result.push(crate::diag::Snapshot {
+                                id,
+                                saved,
+                                owner,
+                                data,
+                            });
+                        }
+                    }
+                }
+                Err(e) => eprintln!("core-engine: reading diagnostics: {e}"),
+            }
+        }
+        result
     }
 
     /// A finished attempt, for playback health.
@@ -1614,6 +1677,15 @@ fn writer(conn: Connection, rx: Receiver<Job>, mut settings: Settings, errs: &Wr
         let mut batch = Batch::begin(&conn);
         for j in jobs {
             let r = match j {
+                Job::Diagnostic(row) => conn.execute(
+                    "INSERT INTO diagnostics(id,saved,owner,data) VALUES (?1,?2,?3,?4)
+                     ON CONFLICT(id) DO UPDATE SET saved=excluded.saved,owner=excluded.owner,data=excluded.data",
+                    params![row.id, row.saved, row.owner, row.data.to_json()],
+                ),
+                Job::Link(id, owner) => conn.execute(
+                    "UPDATE diagnostics SET owner=?2 WHERE id=?1",
+                    params![id, owner],
+                ),
                 Job::Attempt(day, a) => insert_attempt(&conn, day, &a),
                 Job::Interval {
                     day,
@@ -1729,6 +1801,7 @@ fn delete(
 ) -> rusqlite::Result<()> {
     let tx = conn.unchecked_transaction()?;
     if diagnostics {
+        tx.execute("DELETE FROM diagnostics", [])?;
         tx.execute("DELETE FROM attempts", [])?;
         tx.execute("DELETE FROM shadow_prefetch", [])?;
     }
@@ -1746,7 +1819,15 @@ fn delete(
 /// Everything kept about what a profile watched, chose and browsed.
 const VIEWING_TABLES: [&str; 3] = ["intervals", "view_events", "prefs"];
 
+fn diagnostic_cutoff(s: &Settings) -> i64 {
+    crate::unix_now() - 86_400 * i64::from(s.keep_diagnostics_days.min(7))
+}
+
 fn prune(conn: &Connection, s: &Settings) {
+    let _ = conn.execute(
+        "DELETE FROM diagnostics WHERE saved < ?1",
+        [diagnostic_cutoff(s)],
+    );
     let today = day_now();
     let d = today - i64::from(s.keep_diagnostics_days);
     let v = today - i64::from(s.keep_viewing_days);
@@ -1843,6 +1924,57 @@ mod tests {
         ));
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn diagnostic_snapshots_survive_restart_and_follow_health_controls() {
+        use crate::diag::Diag;
+        let d = dir();
+        {
+            let t = Arc::new(Telemetry::open(&d));
+            let diag = Arc::new(Diag::with_history(t.clone()));
+            let tv = Some("fake-device".to_string());
+            diag.engine_open(1, tv.clone(), "cloud_123456789abc?token=secret");
+            diag.engine_closed(1, Ok(()));
+            let body = json::parse(r#"{"attempt":"attempt-one","platform":"tv","report":{"path":"cloud_123456789abc","outcome":"closed","first_frame_ms":320}}"#).unwrap();
+            diag.report(tv, &body).unwrap();
+            diag.engine_open(2, None, "Movies/Private.mkv");
+            diag.engine_progress(2, 3, 4);
+            diag.checkpoint();
+            drop(diag.http_request(None, "api/v1/stream/abcdef123456", 12, true));
+            drop(diag.http_request(None, "api/v1/stream/abcdef123456", 13, true));
+            t.flush();
+            assert_eq!(diag.to_json().get("recent").unwrap().arr().len(), 1);
+        }
+        let t = Arc::new(Telemetry::open(&d));
+        let diag = Diag::with_history(t.clone());
+        let v = diag.to_json();
+        let text = v.to_json();
+        for private in ["secret", "fake-device", "Private.mkv"] {
+            assert!(!text.contains(private));
+        }
+        assert!(v.get("live").unwrap().arr().is_empty());
+        let a = &v.get("recent").unwrap().arr()[0];
+        assert_eq!(a.get("client").unwrap().n("first_frame_ms"), 320.);
+        assert_eq!(a.get("engine").unwrap().arr()[0].s("end"), "ok");
+        let alone = v.get("engine_only").unwrap().arr();
+        assert_eq!(alone.len(), 2);
+        assert!(alone
+            .iter()
+            .any(|e| e.s("end") == "unfinished" && e.n("seeks") == 3.));
+        assert!(alone
+            .iter()
+            .any(|e| e.n("requests") == 2. && e.n("bytes_asked") == 25.));
+        diag.engine_open(2, None, "other");
+        t.flush();
+        assert_eq!(diag.to_json().get("engine_only").unwrap().arr().len(), 3);
+        t.update(&json::parse(r#"{"diagnostics":false}"#).unwrap())
+            .unwrap();
+        t.delete(true, false, None).unwrap();
+        diag.engine_closed(2, Ok(()));
+        t.flush();
+        assert!(t.diagnostics().is_empty());
+        let _ = std::fs::remove_dir_all(d);
     }
 
     #[test]

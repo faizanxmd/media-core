@@ -966,7 +966,12 @@ pub fn handle(core: &Handle, local: SocketAddr, req: &Request) -> Response {
             };
             let profile = Some(b.s("profile")).filter(|p| !p.is_empty());
             match app.telemetry.delete(diagnostics, viewing, profile) {
-                Ok(()) => json(200, &map(vec![("ok", true.into())])),
+                Ok(()) => {
+                    if diagnostics {
+                        app.diag.clear_recent();
+                    }
+                    json(200, &map(vec![("ok", true.into())]))
+                }
                 Err(e) => err(500, &e),
             }
         }

@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- Engine: playback health keeps detailed app and server diagnostics locally for up to seven days, including connections from older players. Recent sessions survive restarts and can be cleared with playback health.
 - Engine: cached cloud playback no longer drops to small range requests when an origin is merely slow to answer (up to about 3 s) or pauses briefly mid-film. After a real silence it uses bounded ranges that grow, tries one request for the rest again once they work, and keeps ranges only if the origin goes silent a second time; a dropped range is retried as a range. Diagnostics and playback health record the origin's first-byte wait, timeouts, fallbacks and the engine's reconnects to it, apart from the app's own reconnects, and leave them empty when unknown.
 - Engine: playback health keeps each attempt's engine version and build, network rate and trouble, buffer ahead, frames shown and dropped, and the decoder and sound path, leaving unknown figures empty. An attempt that stops reporting is kept as `unfinished`, never as a crash, and a late final report replaces it. `GET /api/v2/telemetry/attempts?days=30` lists the rows. Telemetry deletes now say when they fail, and playback health counts rows the database refused.
 - Linux installer: keep the existing user service and configuration during upgrades. Run `sh install.sh --rollback` to restore the previous binary.

@@ -396,7 +396,7 @@ td.y,td.f{color:var(--ink2)}
           <div><div class="lbl">Watching now</div><div id="playing"></div></div>
           <div><div class="lbl">Recent problems<span class="spacer"></span><button class="tlink hide" id="btnEvClear" type="button">Clear</button></div><div id="events"></div></div>
         </div>
-        <div class="lbl">Playback attempts</div><div id="attempts"></div>
+        <div class="lbl">Playback attempts · Details with item IDs kept locally for up to 7 days when playback health is on</div><div id="attempts"></div>
         <div class="lbl">Playback health<span class="spacer"></span><label class="tlink"><input type="checkbox" id="tmDiag"> Keep</label><button class="tlink" id="tmDiagDel" type="button">Delete</button></div><div id="health"></div>
         <div class="lbl">Viewing history <small>(per profile, off unless turned on: what was watched, sound and subtitle choices, pages opened and searches made, never what was typed; stays on this server)</small></div><div id="viewing"></div><div id="viewDetail"></div>
         <div class="engine">
@@ -1662,12 +1662,20 @@ async function loadSystem() {
    Sent bytes are only what left the server; the playhead is what the app reports. */
 const OUTCOME = { starting: 'Starting', playing: 'Playing', ended: 'Finished', closed: 'Stopped', failed_start: "Didn't start", failed: 'Failed', abandoned_start: 'Left before start' };
 function paintAttempts(dg) {
-  const rows = [...(dg?.live || []), ...(dg?.recent || [])].slice(0, 12);
+  const alone = (dg?.engine_only || []).map(e => ({
+    ...e, engine: [e], began_s_ago: e.opened_s_ago,
+    client: { outcome: e.open ? 'Connected' : e.end === 'ok' ? 'Disconnected' : e.end || 'Closed', seeks: e.seeks },
+  }));
+  const rows = [...(dg?.live || []), ...[...(dg?.recent || []), ...alone]
+    .sort((a, b) => a.began_s_ago - b.began_s_ago)].slice(0, 12);
   const name = id => devices.find(d => d.id === id)?.name || id || 'This computer';
   setHtml($('attempts'), rows.length ? `<div>${rows.map(a => {
     const c = a.client || {}, e = (a.engine || [])[0] || {};
     const bad = /fail/.test(c.outcome || '');
     const bits = [
+      a.archived ? when(a.saved_at) : '',
+      a.engine && !a.attempt ? 'Server only' : '',
+      e.open_ms != null && e.kind !== 'http' ? `open ${e.open_ms} ms` : '',
       c.first_frame_ms != null ? `start ${(c.first_frame_ms / 1000).toFixed(1)}s` : '',
       c.stalls ? `${c.stalls} stall${c.stalls > 1 ? 's' : ''}` : '',
       c.seeks ? `${c.seeks} seek${c.seeks > 1 ? 's' : ''}` : '',
@@ -1677,7 +1685,7 @@ function paintAttempts(dg) {
       e.warmth ? e.warmth + (e.cached ? ', cached' : '') : '',
     ].filter(Boolean).join(' · ');
     const why = bad ? ` — ${esc(c.cause || 'unknown')}${c.error ? ': ' + esc(c.error) : ''}` : '';
-    return `<div class="line"><span class="w">${esc(name(a.device))}</span><span class="msg ${bad ? 'err' : ''}" title="${esc(a.path)}">${esc(OUTCOME[c.outcome] || c.outcome || '?')}${why}</span><span class="x num">${esc(bits)}</span></div>`;
+    return `<div class="line"><span class="w">${esc(a.archived ? a.platform || 'Server' : name(a.device))}</span><span class="msg ${bad ? 'err' : ''}" title="${esc(a.path || '')}">${esc(OUTCOME[c.outcome] || c.outcome || '?')}${why}</span><span class="x num">${esc(bits)}</span></div>`;
   }).join('')}</div>` : `<div class="none">None yet</div>`);
 }
 /* Local telemetry: health by version, platform and source; viewing history per profile (opt-in). */
@@ -1760,7 +1768,7 @@ $('tmDiag').onchange = async () => {
   try { await api('/api/v2/telemetry/settings', 'POST', { diagnostics: $('tmDiag').checked }); } catch (err) { fail(err); }
 };
 $('tmDiagDel').onclick = async () => {
-  if (!confirm('Delete playback health history?')) return;
+  if (!confirm('Delete playback health and saved app and server diagnostics?')) return;
   try { await api('/api/v2/telemetry/delete', 'POST', { what: 'diagnostics' }); toast('Deleted'); paintTelemetry(); } catch (err) { fail(err); }
 };
 $('btnEvClear').onclick = async () => { try { await api('/api/events/clear', 'POST'); loadSystem(); } catch (err) { fail(err); } };

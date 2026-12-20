@@ -222,7 +222,7 @@ pub struct App {
     /// Every stream (local and cloud `core://`, HTTP) registers here; background work
     /// stands aside while anything plays.
     pub activity: ActivityGate,
-    /// Playback diagnostics, in memory only (`/api/v2/diag`).
+    /// Live and recent playback diagnostics (`/api/v2/diag`).
     pub diag: Arc<crate::diag::Diag>,
     /// Playback health and opt-in viewing history, in `<state>/v2/telemetry.db`.
     pub telemetry: Arc<crate::telemetry::Telemetry>,
@@ -308,7 +308,7 @@ impl App {
             tailnet_admin: false,
             library: library.clone(),
             activity: ActivityGate::new(),
-            diag: Arc::default(),
+            diag: Arc::new(crate::diag::Diag::with_history(telemetry.clone())),
             telemetry,
             cache: None,
             cat: Arc::new(CatalogState {

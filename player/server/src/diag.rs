@@ -1,13 +1,16 @@
 //! Playback diagnostics: what the engine saw of each `core://` connection, and what the apps
 //! report of each playback attempt, tied together for `/api/v2/diag`.
 //!
-//! Kept in memory only and bounded (`MAX_ENGINE`, `MAX_ATTEMPTS`): a restart forgets it, and
-//! nothing here is written to disk or sent anywhere. The engine side is updated a few times
+//! Live records are bounded by `MAX_ENGINE` and `MAX_ATTEMPTS`. With playback health on,
+//! local snapshots survive restarts. The engine side is updated a few times
 //! per connection (open, start, every few hundred packets, close), never per packet.
 //!
 //! An attempt is matched to the engine's connections by device, the path asked for, and
 //! time. The bytes the engine sent are shown as sent, never as watched: what the viewer saw
 //! is the app's playhead.
+
+mod history;
+pub(crate) use history::Snapshot;
 
 use crate::json::Value;
 use coreplayer::io::{ByteSource, SourceStats};
@@ -180,7 +183,7 @@ pub struct HttpGuard {
 impl Drop for HttpGuard {
     fn drop(&mut self) {
         if let Some(d) = self.diag.upgrade() {
-            d.with(self.conn, |e| {
+            d.change(self.conn, |e| {
                 e.active = e.active.saturating_sub(1);
                 if e.active == 0 {
                     e.closed = Some((Instant::now(), "ok".into()));
@@ -235,11 +238,13 @@ struct Inner {
     engine: VecDeque<EngineRec>,
     attempts: VecDeque<Attempt>,
     next_http: u64,
+    checkpoint: Option<Instant>,
 }
 
 #[derive(Default)]
 pub struct Diag {
     inner: Mutex<Inner>,
+    history: Option<history::History>,
 }
 
 /// The fields of the Core Player report kept (`coreplayer::engine::diag`). Anything else a
@@ -318,6 +323,7 @@ impl Diag {
             bytes_asked: 0,
             upstream_final: None,
         });
+        self.save_engine(&g, conn);
     }
 
     fn make_room(g: &mut Inner) {
@@ -386,6 +392,7 @@ impl Diag {
                 conn
             }
         };
+        self.save_engine(&g, conn);
         HttpGuard {
             diag: Arc::downgrade(self),
             conn,
@@ -394,7 +401,7 @@ impl Diag {
 
     /// Who it turned out to be, once the key was checked.
     pub fn engine_device(&self, conn: u64, device: Option<String>) {
-        self.with(conn, |e| e.device = device);
+        self.change(conn, |e| e.device = device);
     }
 
     fn with(&self, conn: u64, f: impl FnOnce(&mut EngineRec)) {
@@ -404,9 +411,17 @@ impl Diag {
         }
     }
 
+    fn change(&self, conn: u64, f: impl FnOnce(&mut EngineRec)) {
+        let mut g = self.lock();
+        if let Some(e) = g.engine.iter_mut().rev().find(|e| e.conn == conn) {
+            f(e);
+            self.save_engine(&g, conn);
+        }
+    }
+
     /// The manifest went out: the film is open.
     pub fn engine_started(&self, conn: u64, start: Start) {
-        self.with(conn, |e| e.start = Some(start));
+        self.change(conn, |e| e.start = Some(start));
     }
 
     /// Seeks and scrubs since the last call.
@@ -426,7 +441,7 @@ impl Diag {
 
     /// The connection ended: `Ok` when the player left, else why.
     pub fn engine_closed(&self, conn: u64, result: Result<(), String>) {
-        self.with(conn, |e| {
+        self.change(conn, |e| {
             e.media_final = e
                 .start
                 .as_ref()
@@ -490,6 +505,10 @@ impl Diag {
         let same = |a: &Attempt| a.id == id && a.device == device;
         if let Some(i) = g.attempts.iter().position(same) {
             let a = &mut g.attempts[i];
+            // A delayed heartbeat must not replace the final persisted outcome.
+            if a.recorded == Recorded::Final && running(kept.s("outcome")) {
+                return Ok(Reported::default());
+            }
             a.heard = now;
             a.reports += 1;
             a.report = kept;
@@ -498,6 +517,7 @@ impl Diag {
             if a.recorded == Recorded::Unfinished {
                 a.recorded = Recorded::No;
             }
+            self.save_attempt(&g, i);
             return Ok(reported(&mut g, i));
         }
         if g.attempts.len() >= MAX_ATTEMPTS {
@@ -520,6 +540,7 @@ impl Diag {
             choices_upto: -1.0,
         });
         let i = g.attempts.len() - 1;
+        self.save_attempt(&g, i);
         Ok(reported(&mut g, i))
     }
 
@@ -566,53 +587,27 @@ impl Diag {
         let g = self.lock();
         let now = Instant::now();
         let owner = assign(&g);
-        let mut live = Vec::new();
-        let mut recent = Vec::new();
-        for (ai, a) in g.attempts.iter().enumerate().rev() {
-            let mut o = Value::obj();
-            o.push("attempt", a.id.as_str());
-            if let Some(d) = &a.device {
-                o.push("device", d.as_str());
-            }
-            o.push("platform", a.platform.as_str());
-            o.push("app_version", a.app_version.as_str());
-            o.push("path", a.path.as_str());
-            o.push("began_s_ago", now.duration_since(a.began).as_secs() as i64);
-            o.push("heard_s_ago", now.duration_since(a.heard).as_secs() as i64);
-            o.push("reports", a.reports as i64);
-            o.push("client", a.report.clone());
-            let mut engine = Vec::new();
-            for (i, e) in g.engine.iter().enumerate() {
-                if owner[i] == Owner::Attempt(ai) {
-                    engine.push(engine_json(e, now));
-                }
-            }
-            o.push("engine", engine);
-            if running(a.report.s("outcome")) && now.duration_since(a.heard) < LIVE_FOR {
-                live.push(o);
-            } else {
-                recent.push(o);
-            }
-        }
-        let unclaimed: Vec<Value> = g
+        let attempts = g
+            .attempts
+            .iter()
+            .rev()
+            .map(|a| Snapshot::attempt(a, now))
+            .collect();
+        let engine = g
             .engine
             .iter()
             .enumerate()
             .rev()
-            .filter(|(i, _)| !matches!(owner[*i], Owner::Attempt(_)))
-            .map(|(i, e)| {
-                let mut o = engine_json(e, now);
-                if owner[i] == Owner::Ambiguous {
-                    o.push("ambiguous", true);
-                }
-                o
-            })
+            .map(|(i, e)| self.engine_snapshot(&g, e, owner[i], now))
             .collect();
-        let mut v = Value::obj();
-        v.push("live", live);
-        v.push("recent", recent);
-        v.push("engine_only", unclaimed);
-        v
+        drop(g);
+        // Never hold the playback lock across SQLite reads.
+        let history = self
+            .history
+            .as_ref()
+            .map(|h| h.store.diagnostics())
+            .unwrap_or_default();
+        history::combine(attempts, engine, history)
     }
 }
 
@@ -715,7 +710,7 @@ pub fn summary(v: &Value) -> String {
         );
     }
     if out.is_empty() {
-        out = "no playback attempts since the engine started\n".into();
+        out = "no recent playback attempts\n".into();
     }
     out
 }
@@ -819,29 +814,28 @@ fn could_own(a: &Attempt, e: &EngineRec) -> bool {
 /// told apart, so a record with more than one candidate is left ambiguous rather than
 /// guessed.
 fn assign(g: &Inner) -> Vec<Owner> {
-    g.engine
+    g.engine.iter().map(|e| owner_of(g, e)).collect()
+}
+
+fn owner_of(g: &Inner, e: &EngineRec) -> Owner {
+    let cands: Vec<(usize, &Attempt)> = g
+        .attempts
         .iter()
-        .map(|e| {
-            let cands: Vec<(usize, &Attempt)> = g
-                .attempts
-                .iter()
-                .enumerate()
-                .filter(|(_, a)| could_own(a, e))
-                .collect();
-            match cands.len() {
-                0 => return Owner::None,
-                1 => return Owner::Attempt(cands[0].0),
-                _ if e.device.is_none() => return Owner::Ambiguous,
-                _ => {}
-            }
-            let before = cands
-                .iter()
-                .filter(|(_, a)| a.began <= e.opened)
-                .max_by_key(|(_, a)| a.began);
-            let pick = before.or_else(|| cands.iter().min_by_key(|(_, a)| a.began));
-            pick.map_or(Owner::None, |(i, _)| Owner::Attempt(*i))
-        })
-        .collect()
+        .enumerate()
+        .filter(|(_, a)| could_own(a, e))
+        .collect();
+    match cands.len() {
+        0 => return Owner::None,
+        1 => return Owner::Attempt(cands[0].0),
+        _ if e.device.is_none() => return Owner::Ambiguous,
+        _ => {}
+    }
+    let before = cands
+        .iter()
+        .filter(|(_, a)| a.began <= e.opened)
+        .max_by_key(|(_, a)| a.began);
+    let pick = before.or_else(|| cands.iter().min_by_key(|(_, a)| a.began));
+    pick.map_or(Owner::None, |(i, _)| Owner::Attempt(*i))
 }
 
 fn reported(g: &mut Inner, i: usize) -> Reported {
