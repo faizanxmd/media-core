@@ -672,10 +672,6 @@ struct Tracker {
     last: Option<Instant>,
     /// Picked keyframes for the scrub strip, kept as they pass (cloud files).
     thumbs: Option<thumbs_capture::Session>,
-    /// This connection's own measure of the film's byte rate, for the cache's read-ahead.
-    film: coreplayer::io::FilmRateMeter,
-    /// The one track `film` is fed (`Media::film_rate_track`): None measures nothing.
-    film_track: Option<TrackId>,
 }
 
 /// How often a stream tells the gate (and the cache) where its viewer is.
@@ -685,16 +681,6 @@ impl Tracker {
     fn packet(&mut self, p: &Packet) {
         if let Some(t) = &mut self.thumbs {
             t.packet(p);
-        }
-        if let Some(cf) = self
-            .cached
-            .as_ref()
-            .filter(|_| self.film_track == Some(p.track))
-        {
-            // Bytes over media time, from this viewer's packets alone.
-            if let Some(rate) = self.film.packet(p.track, p.pos, p.pts.0, Instant::now()) {
-                cf.note_film_rate(rate);
-            }
         }
         if self.last.is_some_and(|t| t.elapsed() < TRACK_EVERY) {
             return;
@@ -713,20 +699,11 @@ impl Tracker {
         }
     }
 
-    /// The film's byte rate is timed on `track` from now on (a new selection).
-    fn time_film_on(&mut self, track: Option<TrackId>) {
-        if track != self.film_track {
-            self.film_track = track;
-            self.film.reset();
-        }
-    }
-
     /// After a seek the next packet is reported at once.
     fn seeked(&mut self) {
         if let Some(t) = &mut self.thumbs {
             t.seeked();
         }
-        self.film.reset();
         self.start_offset = None;
         self.last = None;
     }
@@ -1067,8 +1044,6 @@ fn serve(shared: &Arc<Shared>, conn_id: u64, sock: &TcpStream) -> Result<()> {
                 start_offset: None,
                 last: None,
                 thumbs: None,
-                film: Default::default(),
-                film_track: None,
             };
             match shared
                 .remote
@@ -1133,8 +1108,6 @@ fn serve(shared: &Arc<Shared>, conn_id: u64, sock: &TcpStream) -> Result<()> {
                 start_offset: None,
                 last: None,
                 thumbs: None,
-                film: Default::default(),
-                film_track: None,
             };
             (media, None, tracker, None, start)
         }
@@ -1316,7 +1289,6 @@ fn send(
     remote_src: Option<&Source>,
 ) -> Result<()> {
     let mut gen = 0u64;
-    tracker.time_film_on(media.film_rate_track());
     let mut changes = Changes::new({
         let inbox = Arc::downgrade(inbox);
         Arc::new(move || {
@@ -1458,7 +1430,6 @@ fn send(
             }
             if let Some(tracks) = select {
                 media.select(&tracks);
-                tracker.time_film_on(media.film_rate_track());
                 changes.keep_only(&tracks);
             }
             if seek.is_some() {
@@ -1858,150 +1829,6 @@ fn error(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    mod film_rate {
-        use super::*;
-        use coreplayer::io::{CacheConfig, CacheKey, CacheManager};
-        use coreplayer::media::Kind;
-
-        const MB: u64 = 1 << 20;
-
-        fn clip() -> Media {
-            let p = format!("{}/../core/tests/data/clip.mkv", env!("CARGO_MANIFEST_DIR"));
-            let src: Source = Arc::new(coreplayer::io::FileSource::open(&p).unwrap());
-            Remote::new(1).take("torbox/9/9", src).unwrap().0
-        }
-
-        /// A stream's tracker as `open` makes it for a cloud film: a real gate's guard and a
-        /// real cache file (never read from here).
-        fn tracker(name: &str) -> (Tracker, Arc<CachedFile>, CacheManager) {
-            let dir = std::env::temp_dir().join(format!(
-                "core-engine-film-rate-{name}-{}",
-                std::process::id()
-            ));
-            let _ = std::fs::remove_dir_all(&dir);
-            let mut cfg = CacheConfig::new(&dir);
-            cfg.min_free_bytes = 0;
-            let mgr = CacheManager::new(cfg);
-            let cf = mgr
-                .open(CacheKey::new(name, 4096 * MB), "http://127.0.0.1:9/film")
-                .unwrap();
-            let gate = activity::ActivityGate::new();
-            let guard = gate.register(StreamKind::CloudCore, name, name, None);
-            let t = Tracker {
-                guard,
-                activity: gate,
-                key: name.into(),
-                cached: Some(cf.clone()),
-                start_offset: None,
-                last: None,
-                thumbs: None,
-                film: Default::default(),
-                film_track: None,
-            };
-            (t, cf, mgr)
-        }
-
-        fn packet(track: TrackId, t_us: i64, pos: u64) -> Packet {
-            Packet {
-                track,
-                pts: Us(t_us),
-                dts: None,
-                duration: None,
-                key: false,
-                data: vec![0; 16],
-                pos,
-            }
-        }
-
-        /// `rate` bytes per second of film, from `from_us` for `secs`: each of `tracks` every
-        /// 40 ms, at the bytes the film has reached by then.
-        fn play(t: &mut Tracker, tracks: &[TrackId], rate: u64, from_us: i64, secs: i64) {
-            let mut at = 0;
-            while at < secs * 1_000_000 {
-                let pos = rate * (at as u64) / 1_000_000;
-                for (i, &tr) in tracks.iter().enumerate() {
-                    t.packet(&packet(tr, from_us + at, pos + i as u64 * 100));
-                }
-                at += 40_000;
-            }
-        }
-
-        #[test]
-        fn a_subtitle_first_does_not_keep_the_picture_from_measuring() {
-            let mut media = clip();
-            let info = media.manifest.info.clone();
-            let video = info.of_kind(Kind::Video).next().unwrap().id;
-            let audio = info.of_kind(Kind::Audio).next().unwrap().id;
-            let sub = info.of_kind(Kind::Subtitle).next().unwrap().id;
-            media.select(&[video, audio, sub]);
-            let (mut t, cf, _mgr) = tracker("subfirst");
-            t.time_film_on(media.film_rate_track());
-            // The first packet out is a subtitle, then the film plays on.
-            t.packet(&packet(sub, 0, 0));
-            play(&mut t, &[audio, video], 2 * MB, 0, 30);
-            let got = cf.film_rate();
-            assert!(got.abs_diff(2 * MB) <= 2 * MB / 50, "{got}");
-            // Subtitles alone measure nothing.
-            let (mut t, cf, _mgr) = tracker("subonly");
-            media.select(&[sub]);
-            t.time_film_on(media.film_rate_track());
-            play(&mut t, &[sub], 2 * MB, 0, 30);
-            assert_eq!(cf.film_rate(), 0);
-        }
-
-        #[test]
-        fn sound_alone_is_measured_on_the_sound() {
-            let mut media = clip();
-            let info = media.manifest.info.clone();
-            let audio = info.of_kind(Kind::Audio).next().unwrap().id;
-            let sub = info.of_kind(Kind::Subtitle).next().unwrap().id;
-            let (mut t, cf, _mgr) = tracker("audioonly");
-            t.time_film_on(media.film_rate_track());
-            // The picture is switched off mid-stream: the sound times it from then on.
-            media.select(&[sub, audio]);
-            t.time_film_on(media.film_rate_track());
-            t.packet(&packet(sub, 0, 0));
-            play(&mut t, &[audio], MB / 4, 0, 30);
-            let got = cf.film_rate();
-            assert!(got.abs_diff(MB / 4) <= MB / 200, "{got}");
-        }
-
-        #[test]
-        fn each_connection_measures_alone_and_a_seek_restarts() {
-            let media = clip();
-            let video = media.film_rate_track().unwrap();
-            let (mut a, cf, _mgr) = tracker("twoviewers");
-            let mut b = Tracker {
-                guard: a
-                    .activity
-                    .register(StreamKind::CloudCore, "twoviewers", "b", None),
-                activity: a.activity.clone(),
-                key: "twoviewers".into(),
-                cached: Some(cf.clone()),
-                start_offset: None,
-                last: None,
-                thumbs: None,
-                film: Default::default(),
-                film_track: None,
-            };
-            a.time_film_on(Some(video));
-            b.time_film_on(Some(video));
-            // Two viewers far apart, packets alternating, plus seeks on one of them.
-            let mut at = 0i64;
-            while at < 40_000_000 {
-                let pos = 3 * MB * (at as u64) / 1_000_000;
-                a.packet(&packet(video, at, pos));
-                b.packet(&packet(video, 3_000_000_000 + at, 2000 * MB + pos));
-                if at % 10_000_000 == 0 {
-                    b.seeked();
-                }
-                at += 40_000;
-            }
-            let got = cf.film_rate();
-            assert!(got.abs_diff(3 * MB) <= 3 * MB / 50, "{got}");
-        }
-    }
 
     #[test]
     fn only_this_readers_misses_raise_the_landing_reserve() {

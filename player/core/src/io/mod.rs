@@ -15,7 +15,6 @@ mod cached;
 mod file;
 mod http;
 mod net;
-mod readahead;
 mod reader;
 mod sparse;
 
@@ -24,7 +23,6 @@ pub use cached::{CacheConfig, CacheCoverage, CacheManager, CachedFile, CachedSou
 pub use file::FileSource;
 pub use http::Url;
 pub use net::{Halt, HttpOptions, HttpSource, Renew};
-pub use readahead::FilmRateMeter;
 pub use reader::Reader;
 pub use sparse::{free_space, probe_punch_hole, CacheKey, ChunkState, ChunkTier, SparseFile};
 

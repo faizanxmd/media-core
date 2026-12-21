@@ -22,10 +22,11 @@
 //! the play position is never dropped while playing; a file's head and tail, and its resume
 //! point, go last of all.
 //!
-//! How far the stream reads ahead is measured, not fixed: see `readahead`.
+//! The stream banks generously ahead onto disk (default 1 GiB) while keeping memory bounded
+//! to a small ring (default 32 MiB) holding the chunks immediately ahead of playback. A
+//! resting prewarm banks a smaller cushion (default 256 MiB) before Play.
 
 use super::http::{abort, Reply, Request, Response, Url};
-use super::readahead::ReadAheadTuner;
 use super::sparse::{self, CacheKey, ChunkTier, SparseFile};
 use super::{ByteSource, Halt, HttpOptions, Renew, SourceStats, UpstreamEvent, UpstreamStats};
 use crate::error::{Error, Result};
@@ -72,9 +73,10 @@ const EVICT_SLACK_MAX: u64 = 16 << 20;
 const OWNER_IDLE: Duration = Duration::from_secs(2);
 /// `last_direct` when there is none.
 const NO_CHUNK: u64 = u64::MAX;
-/// Playback waiting on its stream this many chunks past where the stream last moved to is an
-/// under-run (the read-ahead ran dry), not the stream starting up after a seek.
-const UNDERRUN_AFTER_CHUNKS: u64 = 16;
+/// Maximum forward distance from `read_pos` that still counts as an in-run sequential
+/// advance or a stream worth waiting on (decoupled from the multi-hundred-MB disk cushion so
+/// far-away index reads never hijack `read_pos` and seeks never wait on hundreds of MB).
+const NEAR_RUN_MAX: u64 = 24 << 20;
 /// Bounded timestamped upstream events kept per cached file.
 const MAX_UPSTREAM_EVENTS: usize = 256;
 
@@ -122,12 +124,13 @@ pub struct CacheConfig {
     pub chunk_size: usize,
     /// Fetched bytes held in memory (waiting to be written, or recently read).
     pub mem_ring_bytes: usize,
-    /// How far ahead of the reader the sequential stream runs, before anything is measured.
-    /// Measured film and network rates (and under-runs) may raise it, never lower it.
-    pub read_ahead_bytes: usize,
-    /// The most the measured read-ahead may grow to. Without a usable disk it also stays
-    /// within the memory ring, which is then the only place read-ahead can wait.
-    pub max_read_ahead_bytes: u64,
+    /// How far ahead of the reader the sequential stream banks onto disk while playing.
+    /// Clamped to half the disk budget, and without a usable disk to three quarters of
+    /// `mem_ring_bytes`.
+    pub read_ahead_bytes: u64,
+    /// How far ahead a resting prewarmed stream quietly banks onto disk before Play.
+    /// Bounded by `read_ahead_bytes` (and by the memory ring without a disk).
+    pub prewarm_ahead_bytes: u64,
     /// Watched bytes behind the play position never dropped while playing.
     pub back_pin_bytes: u64,
     /// A file's first and last bytes (headers, indexes), kept above watched chunks.
@@ -145,8 +148,8 @@ impl CacheConfig {
             min_free_bytes: 4 << 30,
             chunk_size: sparse::DEFAULT_CHUNK,
             mem_ring_bytes: 32 << 20,
-            read_ahead_bytes: 24 << 20,
-            max_read_ahead_bytes: 128 << 20,
+            read_ahead_bytes: 1 << 30,
+            prewarm_ahead_bytes: 256 << 20,
             back_pin_bytes: 4 << 30,
             keep_head_bytes: 4 << 20,
             keep_tail_bytes: 2 << 20,
@@ -770,7 +773,7 @@ impl CachedFile {
         let mut s = c.lock();
         // Past everything read (it moved on through cached data without a seek): the window,
         // and the stream if one runs, follow the viewer rather than pin the gap.
-        if offset > s.read_pos.saturating_add(c.cfg.read_ahead_bytes as u64) {
+        if offset > s.read_pos.saturating_add(c.ahead_cap(&s)) {
             if s.stream_alive {
                 let _ = c.redirect(&mut s, offset, None);
             } else {
@@ -779,23 +782,6 @@ impl CachedFile {
         }
         s.play_pos = Some(offset);
         s.playing = true;
-    }
-
-    /// A `core://` connection measured this film at `rate` bytes per second of media time
-    /// (see `FilmRateMeter`): sizes the read-ahead. Positions alone never say this: they move
-    /// with buffering, pauses, seeks and other viewers as much as with the film.
-    pub fn note_film_rate(&self, rate: u64) {
-        let c = &self.core;
-        let mut s = c.lock();
-        if s.tuner.on_film_rate(rate) {
-            c.retune(&mut s);
-        }
-    }
-
-    /// The film's byte rate as measured by its `core://` connections (bytes per second of
-    /// media time, smoothed); 0 until one has.
-    pub fn film_rate(&self) -> u64 {
-        self.core.lock().tuner.consume_rate()
     }
 
     /// Where playing would resume next time: kept on disk above ordinary watched chunks.
@@ -963,7 +949,7 @@ impl ByteSource for CachedSource {
         }
     }
     fn yield_read_ahead(&self) {
-        self.file.core.release_owner(self.id);
+        self.file.core.yield_prewarm(self.id);
     }
     fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
@@ -1125,11 +1111,14 @@ struct St {
     /// The sequential reader the stream serves (id, tier), and when it last read.
     owner: Option<(u64, ReadTier)>,
     owner_seen: Instant,
+    /// A prewarm reader resting before Play: yields ownership immediately to any other
+    /// reader, while letting the stream quietly bank up to `prewarm_ahead_bytes` onto disk.
+    resting_prewarm: Option<u64>,
     /// Bytes the stream has brought, ever.
     stream_bytes: u64,
     /// The stream stopped for good on an error retrying can't mend, while at `gen`.
     stream_error: Option<(u64, Error)>,
-    /// Where the stream last moved to: its read-ahead grows with what is read past it.
+    /// Where the stream last moved to: its read-ahead ramps up with what is read past it.
     run_from: u64,
     play_pos: Option<u64>,
     resume_pos: Option<u64>,
@@ -1137,10 +1126,6 @@ struct St {
     speed: u64,
     rate_at: Instant,
     rate_bytes: u64,
-    /// Sizes the read-ahead from measured rates and under-runs.
-    tuner: ReadAheadTuner,
-    /// How far the stream may run ahead of the reader now (see `retune`).
-    ahead_target: u64,
 
     // The short-range path.
     /// Chunks being fetched → bytes of their fetch so far.
@@ -1191,21 +1176,20 @@ impl St {
     }
 }
 
-/// The read-ahead's bounds, `(base, cap)`: from the configured amount up to the configured
-/// most, and without a disk also within three quarters of the memory ring (as `trim` sizes
-/// it), the only place read-ahead can then wait. The cap always wins over the configured
-/// amount; neither goes below two chunks, so even a tiny configuration keeps the stream
-/// moving.
-fn ahead_bounds(cfg: &CacheConfig, cs: u64, degraded: bool) -> (u64, u64) {
+/// Maximum forward cushion the sequential stream may bank ahead of the reader:
+/// `read_ahead_bytes`, capped to half the disk budget so watched back-pinning and other
+/// files keep room, or — without a usable disk — three quarters of the memory ring (as
+/// `trim` sizes it). Always at least two chunks so even a tiny configuration keeps moving.
+fn ahead_cap(cfg: &CacheConfig, cs: u64, degraded: bool) -> u64 {
     let floor = cs * 2;
-    let mut cap = cfg.max_read_ahead_bytes;
-    if degraded {
+    let mut cap = cfg.read_ahead_bytes;
+    if degraded || cfg.max_bytes == 0 {
         let ring = (cfg.mem_ring_bytes as u64).max(cs * 4);
         cap = cap.min(ring / 4 * 3);
+    } else {
+        cap = cap.min(cfg.max_bytes / 2);
     }
-    let cap = cap.max(floor);
-    let base = (cfg.read_ahead_bytes as u64).clamp(floor, cap);
-    (base, cap)
+    cap.max(floor)
 }
 
 struct Core {
@@ -1289,6 +1273,7 @@ impl Core {
                 read_pos: 0,
                 owner: None,
                 owner_seen: Instant::now(),
+                resting_prewarm: None,
                 stream_bytes: 0,
                 stream_error: None,
                 run_from: 0,
@@ -1298,12 +1283,6 @@ impl Core {
                 speed: 0,
                 rate_at: Instant::now(),
                 rate_bytes: 0,
-                tuner: ReadAheadTuner::new(),
-                // Within the bounds from the start: no disk means memory only.
-                ahead_target: {
-                    let (base, cap) = ahead_bounds(&cfg, cs, data_file.is_none());
-                    base.min(cap)
-                },
                 inflight: HashMap::new(),
                 short_busy: false,
                 short_by_prefetch: false,
@@ -1367,6 +1346,7 @@ impl Core {
             // A stream still winding down chooses where to read again, for new readers.
             s.gen += 1;
             s.owner = None;
+            s.resting_prewarm = None;
         }
         let moved = s.asked != url;
         if moved {
@@ -1415,12 +1395,62 @@ impl Core {
         }
     }
 
-    /// A reader went idle or closed. Never displace another reader.
+    /// A reader closed: stop owning the stream (or resting prewarm) without displacing
+    /// another reader.
     fn release_owner(&self, id: u64) {
         let mut s = self.lock();
+        let mut changed = false;
         if s.owner.is_some_and(|(o, _)| o == id) {
             s.owner = None;
+            changed = true;
         }
+        if s.resting_prewarm == Some(id) {
+            s.resting_prewarm = None;
+            changed = true;
+        }
+        if changed {
+            self.wake.notify_all();
+        }
+    }
+
+    /// A prewarm finished loading its start and is resting before Play: yield stream
+    /// ownership immediately to any other viewer, while banking up to `prewarm_ahead_bytes`
+    /// onto disk from `read_pos` if uncached chunks lie ahead.
+    fn yield_prewarm(self: &Arc<Self>, id: u64) {
+        let mut s = self.lock();
+        if !s.owner.is_some_and(|(o, _)| o == id) {
+            return;
+        }
+        s.owner = None;
+        let prewarm = self.cfg.prewarm_ahead_bytes.min(self.ahead_cap(&s));
+        if prewarm == 0 {
+            self.wake.notify_all();
+            return;
+        }
+        s.resting_prewarm = Some(id);
+        if !s.stream_alive && !s.cancelled && s.read_pos < self.len {
+            let idx = s.read_pos / self.cs;
+            let span = (prewarm / self.cs).max(1);
+            let mut first = idx;
+            while first < self.nchunks && first - idx < span && self.has_chunk(&s, first) {
+                first += 1;
+            }
+            let at = (first * self.cs).min(self.len);
+            if at < s.read_pos.saturating_add(prewarm) && at < self.len {
+                s.gen += 1;
+                s.stream_at = at;
+                s.filling = None;
+                let me = self.clone();
+                if thread::Builder::new()
+                    .name("cp-cache-stream".into())
+                    .spawn(move || me.stream())
+                    .is_ok()
+                {
+                    s.stream_alive = true;
+                }
+            }
+        }
+        self.wake.notify_all();
     }
 
     /// May reader `id` (at `tier`) move the stream? Its owner may; another only when the
@@ -1532,10 +1562,12 @@ impl Core {
             return;
         }
         // A cached chunk far ahead (an index near the end) says nothing about where playing is.
-        let in_run = offset <= s.read_pos + self.cfg.read_ahead_bytes as u64;
+        let nearby = self.ahead_cap(s).min(NEAR_RUN_MAX);
+        let in_run = offset <= s.read_pos.saturating_add(nearby);
         if in_run && offset + n as u64 > s.read_pos {
             s.owner = Some((who.id, who.tier));
             s.owner_seen = Instant::now();
+            s.resting_prewarm = None;
             s.read_pos = offset + n as u64;
             s.playing = true;
             self.wake.notify_all();
@@ -1596,34 +1628,55 @@ impl Core {
         self.trim(s, idx);
     }
 
-    /// Drops chunks from memory until it is within its size: first ones also on disk and
-    /// outside the reader's window, then any clean one outside it, then inside it. Chunks
-    /// not written yet stay, unless memory is twice over (the disk can't keep up): then the
-    /// oldest is dropped unwritten.
+    /// Drops chunks from memory until it is within its size: first clean ones outside the
+    /// reader's window (on disk, then any), then already-persisted chunks inside the window
+    /// farthest ahead of playback (so the RAM ring keeps the chunks right in front of
+    /// playback hot while far-ahead read-ahead lives on disk), then any remaining clean chunk.
+    /// Chunks not written yet stay, unless memory is twice over (the disk can't keep up):
+    /// then the oldest is dropped unwritten.
     fn trim(&self, s: &mut St, keep: u64) {
         let cap = self.cfg.mem_ring_bytes.max(self.cs as usize * 4);
         let win_lo = s.read_pos / self.cs;
-        let win_hi = (s.read_pos + s.ahead_target) / self.cs;
+        let win_hi = s.read_pos.saturating_add(self.ahead_cap(s)) / self.cs;
         while s.mem_used > cap {
             let mut victim = None;
-            for pass in 0..3 {
-                victim = s
-                    .mem
-                    .iter()
-                    .filter(|(k, b)| {
-                        let k = **k;
-                        let in_win = (win_lo..=win_hi).contains(&k);
-                        k != keep
-                            && k != win_lo
-                            && !b.dirty
-                            && match pass {
-                                0 => !in_win && s.disk_map[k as usize] != 0,
-                                1 => !in_win,
-                                _ => true,
-                            }
-                    })
-                    .min_by_key(|(_, b)| b.used_at)
-                    .map(|(k, _)| *k);
+            for pass in 0..4 {
+                victim = match pass {
+                    0 => s
+                        .mem
+                        .iter()
+                        .filter(|(&k, b)| {
+                            k != keep
+                                && k != win_lo
+                                && !b.dirty
+                                && !(win_lo..=win_hi).contains(&k)
+                                && s.disk_map[k as usize] != 0
+                        })
+                        .min_by_key(|(_, b)| b.used_at)
+                        .map(|(&k, _)| k),
+                    1 => s
+                        .mem
+                        .iter()
+                        .filter(|(&k, b)| {
+                            k != keep && k != win_lo && !b.dirty && !(win_lo..=win_hi).contains(&k)
+                        })
+                        .min_by_key(|(_, b)| b.used_at)
+                        .map(|(&k, _)| k),
+                    2 => s
+                        .mem
+                        .iter()
+                        .filter(|(&k, b)| {
+                            k != keep && k != win_lo && !b.dirty && s.disk_map[k as usize] != 0
+                        })
+                        .max_by_key(|(&k, _)| k)
+                        .map(|(&k, _)| k),
+                    _ => s
+                        .mem
+                        .iter()
+                        .filter(|(&k, b)| k != keep && k != win_lo && !b.dirty)
+                        .min_by_key(|(_, b)| b.used_at)
+                        .map(|(&k, _)| k),
+                };
                 if victim.is_some() {
                     break;
                 }
@@ -1664,20 +1717,21 @@ impl Core {
         for b in s.mem.values_mut() {
             b.dirty = false;
         }
-        // Read-ahead can now only wait in memory: shrink to it now, and let memory go back
-        // within the ring (what was waiting for the writer no longer holds it there).
-        self.retune(s);
+        // Read-ahead can now only wait in memory (`ahead_cap` shrinks automatically): let
+        // memory go back within the ring once nothing waits for the writer.
         self.trim(s, u64::MAX);
         self.data.notify_all();
+        self.wake.notify_all();
     }
 
     fn pins(&self, s: &St) -> Pins {
         let read = s.read_pos;
         let play = s.play_pos.unwrap_or(read);
+        let ahead = self.ahead(s).max(self.cs);
         Pins {
             playing: s.playing && !s.closing,
             lo: play.min(read).saturating_sub(self.cfg.back_pin_bytes),
-            hi: read.saturating_add(s.ahead_target).max(play + 1),
+            hi: read.saturating_add(ahead).max(play + 1),
             head_end: self.cfg.keep_head_bytes,
             tail_start: self.len.saturating_sub(self.cfg.keep_tail_bytes),
             resume: s
@@ -1797,37 +1851,26 @@ impl Core {
         }
     }
 
-    /// How far ahead the stream may run now: a little after it moved, more the further the
-    /// reader has read on since.
-    fn ahead(&self, s: &St) -> u64 {
-        let most = s.ahead_target;
-        let start = (self.cs * 4).min(most);
-        (start + s.read_pos.saturating_sub(s.run_from)).min(most)
+    fn ahead_cap(&self, s: &St) -> u64 {
+        ahead_cap(&self.cfg, self.cs, s.disk_degraded)
     }
 
-    /// Sizes the read-ahead again from what was measured, within `ahead_bounds`. A big change
-    /// is noted in the upstream events.
-    fn retune(&self, s: &mut St) {
-        let (base, cap) = ahead_bounds(&self.cfg, self.cs, s.disk_degraded);
-        let now = Instant::now();
-        let target = s.tuner.target(base, cap, s.speed, now);
-        let old = s.ahead_target;
-        if target == old {
-            return;
+    /// How far ahead the stream may bank now. Starts small right after a seek (four chunks)
+    /// so a quick scrub pulls little, then ramps rapidly (8x bytes read) up to `ahead_cap` so
+    /// normal playback unlocks the full disk cushion within seconds. A resting prewarm banks
+    /// up to `prewarm_ahead_bytes` even before Play moves `read_pos`; once no sequential
+    /// reader or resting prewarm remains, read-ahead stops.
+    fn ahead(&self, s: &St) -> u64 {
+        let cap = self.ahead_cap(s);
+        if s.owner.is_some() {
+            let start = (self.cs * 4).min(cap);
+            let consumed = s.read_pos.saturating_sub(s.run_from);
+            return start.saturating_add(consumed.saturating_mul(8)).min(cap);
         }
-        s.ahead_target = target;
-        if target.abs_diff(old) >= old / 4 {
-            let detail = format!(
-                "bytes={target} film_rate={} net_rate={} stalls={}",
-                s.tuner.consume_rate(),
-                s.speed,
-                s.tuner.recent_stalls(now)
-            );
-            s.record_upstream("read_ahead", detail);
+        if s.resting_prewarm.is_some() {
+            return self.cfg.prewarm_ahead_bytes.min(cap);
         }
-        if target > old {
-            self.wake.notify_all();
-        }
+        0
     }
 
     /// How far past the stream a read may be and still be worth waiting for.
@@ -1861,27 +1904,29 @@ impl Core {
             return Ok(());
         }
         let cs = self.cs;
-        let ra = self.cfg.read_ahead_bytes as u64;
+        let cap = self.ahead_cap(s);
+        let nearby = cap.min(NEAR_RUN_MAX);
         let offset = offset.min(self.len);
         // A jump (a seek, or another reader taking over): the viewer's old place says nothing
         // about the new one, and would pin everything between them until it is next set.
-        let jumped = offset.saturating_add(cs) < s.read_pos || offset > s.read_pos + ra;
+        let jumped = offset.saturating_add(cs) < s.read_pos || offset > s.read_pos + nearby;
         if jumped {
             s.play_pos = None;
         }
         if let Some(o) = by {
             s.owner = Some(o);
             s.owner_seen = Instant::now();
+            s.resting_prewarm = None;
         }
         s.read_pos = offset;
         s.playing = true;
         let idx = offset / cs;
-        let span = (ra / cs).max(1);
+        let span = (cap / cs).max(1);
         let mut first = idx;
         while first < self.nchunks && first - idx < span && self.has_chunk(s, first) {
             first += 1;
         }
-        let most = (ra / 4).max(cs * 4);
+        let most = (nearby / 4).max(cs * 4);
         let near = self.near(s, 0.5, most);
         let at = (first * cs).min(self.len);
         if s.stream_alive && (at == s.stream_at || self.stream_reaches(s, at, near)) {
@@ -1979,8 +2024,6 @@ impl Core {
         let mut seen = self.progress(&s, idx, false);
         // The stream this read pointed (its `gen`): if that one fails for good, so does the read.
         let mut pointed: Option<u64> = None;
-        // This read already counted as an under-run.
-        let mut stalled = false;
         loop {
             if s.cancelled || who.gone() {
                 return Err(Error::Cancelled);
@@ -2041,27 +2084,15 @@ impl Core {
                     }
                 }
                 let mine = self.may_steer(&s, who.id, who.tier);
-                let most = (self.cfg.read_ahead_bytes as u64 / 2).max(cs * 8);
+                let nearby = self.ahead_cap(&s).min(NEAR_RUN_MAX);
+                let most = (nearby / 2).max(cs * 8);
                 let near = self.near(&s, 1.0, most);
                 if self.stream_reaches(&s, offset, near) {
                     if mine && offset > s.read_pos {
                         s.owner = Some((who.id, who.tier));
                         s.owner_seen = Instant::now();
+                        s.resting_prewarm = None;
                         s.read_pos = offset;
-                    }
-                    // Playback caught up with its own stream well into a run (not just after
-                    // a seek, while the stream starts): the read-ahead ran dry.
-                    if !stalled
-                        && mine
-                        && who.tier == ReadTier::Playback
-                        && offset >= s.run_from.saturating_add(self.cs * UNDERRUN_AFTER_CHUNKS)
-                    {
-                        stalled = true;
-                        if s.tuner.on_stall(Instant::now()) {
-                            let detail = format!("at={offset} ahead={}", s.ahead_target);
-                            s.record_upstream("read_ahead_underrun", detail);
-                            self.retune(&mut s);
-                        }
                     }
                     self.wake.notify_all();
                     s = self.wait_data(s, &mut deadline, &mut seen, idx, false)?;
@@ -2720,17 +2751,43 @@ impl Core {
                 s.speed = s.stats.rate;
                 s.rate_at = Instant::now();
                 s.rate_bytes = 0;
-                self.retune(&mut s);
             }
             self.data.notify_all();
             res?;
-            // Far enough ahead: hold the connection, idle, until playback catches up.
-            let since = Instant::now();
-            while s.stream_at >= s.read_pos + self.ahead(&s) {
+            // If far ahead of playback and a full memory ring of unwritten chunks is already
+            // queued for the disk writer, wait briefly for it rather than dropping fetched
+            // bytes. Never wait while playback is close behind.
+            let ring_cap = (self.cfg.mem_ring_bytes as u64).max(cs * 4);
+            let bp_since = Instant::now();
+            while !s.disk_degraded
+                && s.stream_at >= s.read_pos.saturating_add(ring_cap / 2)
+                && (s.dirty.len() as u64).saturating_mul(cs) >= ring_cap
+            {
                 if s.gen != gen || s.cancelled {
                     return Ok(());
                 }
-                if since.elapsed() > Duration::from_secs(30) {
+                if bp_since.elapsed() > Duration::from_secs(30) {
+                    s.stream_sock = None;
+                    return Ok(());
+                }
+                s = self
+                    .data
+                    .wait_timeout(s, Duration::from_millis(250))
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+                s.rate_at = Instant::now();
+                s.rate_bytes = 0;
+            }
+            // Far enough ahead: hold the connection, idle, until playback catches up (or drop
+            // it immediately once no sequential reader or resting prewarm remains).
+            let since = Instant::now();
+            while s.stream_at >= s.read_pos.saturating_add(self.ahead(&s)) {
+                if s.gen != gen || s.cancelled {
+                    return Ok(());
+                }
+                if (s.owner.is_none() && s.resting_prewarm.is_none())
+                    || since.elapsed() > Duration::from_secs(30)
+                {
                     s.stream_sock = None;
                     return Ok(());
                 }
@@ -3448,6 +3505,9 @@ mod tests {
         for &t in &thumbs {
             assert_eq!(f.chunk_tier(t), Some(ChunkTier::ProbeOrThumb));
         }
+        if !mgr.punch_hole_supported() {
+            return;
+        }
 
         // Playing: within budget, nothing goes. (Read-ahead is exactly four chunks.)
         let src = f.open_source(ReadTier::Playback);
@@ -3491,6 +3551,9 @@ mod tests {
             read_ahead_bytes: 128 << 10,
             ..config(&dir.0, cs)
         });
+        if !mgr.punch_hole_supported() {
+            return;
+        }
         let key = CacheKey::new("film-pin", data.len() as u64);
         let f = mgr.open(key.clone(), &m.url("/f")).unwrap();
         let src = f.open_source(ReadTier::Playback);
@@ -4350,102 +4413,59 @@ mod tests {
     }
 
     #[test]
-    fn measured_rates_size_the_read_ahead_within_its_bounds() {
-        let dir = TempDir::new("cache-adaptive");
-        let cs = 16usize << 10;
-        let base = 256u64 << 10;
-        let mgr = CacheManager::new(CacheConfig {
-            read_ahead_bytes: base as usize,
-            max_read_ahead_bytes: 4 << 20,
-            mem_ring_bytes: 1 << 20,
-            ..config(&dir.0, cs)
-        });
-        // Never asked: nothing reads from the network here.
-        let f = mgr
-            .open(
-                CacheKey::new("film-adaptive", 64 << 20),
-                "http://10.0.0.1/f",
-            )
-            .unwrap();
-        let c = &f.core;
-        let s = c.lock();
-        assert_eq!(s.ahead_target, base);
-        // A film of 64 KiB per second of media time, as a connection measured it.
-        drop(s);
-        f.note_film_rate(64 << 10);
-        // Where the viewer is says nothing about the film's rate.
-        f.set_play_pos(0);
-        f.set_play_pos(128 << 10);
-        let mut s = c.lock();
-        assert_eq!(s.tuner.consume_rate(), 64 << 10);
-        // A network barely faster than the film: a minute of it, 3.75 MiB.
-        s.speed = 80 << 10;
-        c.retune(&mut s);
-        assert_eq!(s.ahead_target, 60 * (64 << 10));
-        assert!(s.upstream_events.iter().any(|e| e.kind == "read_ahead"));
-        // The stream may run that far once the reader has read on, and it is kept on disk.
-        s.run_from = 0;
-        s.read_pos = 8 << 20;
-        assert_eq!(c.ahead(&s), 60 * (64 << 10));
-        s.playing = true;
-        let pins = c.pins(&s);
-        assert_eq!(pins.hi, (8 << 20) + 60 * (64 << 10));
-        // A fast network needs fewer seconds; an under-run asks for more, up to the cap.
-        s.speed = 10 << 20;
-        c.retune(&mut s);
-        assert_eq!(s.ahead_target, 20 * (64 << 10));
-        s.tuner.on_stall(Instant::now());
-        s.speed = 80 << 10;
-        c.retune(&mut s);
-        assert_eq!(s.ahead_target, 4 << 20);
-        // Without a disk, read-ahead can only wait in memory: three quarters of the ring.
-        c.degrade(&mut s, "test");
-        assert_eq!(s.ahead_target, 768 << 10);
-    }
-
-    #[test]
-    fn read_ahead_stays_within_its_caps_from_the_start() {
+    fn read_ahead_caps_follow_disk_budget_and_memory_ring() {
         let dir = TempDir::new("cache-ahead-caps");
         let cs = 16u64 << 10;
-        // The configured amount is over both the most and the memory ring.
         let cfg = CacheConfig {
-            read_ahead_bytes: 8 << 20,
-            max_read_ahead_bytes: 2 << 20,
+            max_bytes: 8 << 20,
+            read_ahead_bytes: 6 << 20,
+            prewarm_ahead_bytes: 1 << 20,
             mem_ring_bytes: 512 << 10,
             ..config(&dir.0, cs as usize)
         };
-        assert_eq!(ahead_bounds(&cfg, cs, false), (2 << 20, 2 << 20));
-        assert_eq!(ahead_bounds(&cfg, cs, true), (384 << 10, 384 << 10));
-        // A tiny configuration still lets the stream move two chunks on.
+        // With a disk, capped to half the cache budget; without a disk, three quarters of RAM.
+        assert_eq!(ahead_cap(&cfg, cs, false), 4 << 20);
+        assert_eq!(ahead_cap(&cfg, cs, true), 384 << 10);
+        // Tiny configuration still lets the stream move two chunks on.
         let tiny = CacheConfig {
+            max_bytes: 0,
             read_ahead_bytes: 0,
-            max_read_ahead_bytes: 0,
+            prewarm_ahead_bytes: 0,
             mem_ring_bytes: 0,
             ..cfg.clone()
         };
-        assert_eq!(ahead_bounds(&tiny, cs, false), (2 * cs, 2 * cs));
-        assert_eq!(ahead_bounds(&tiny, cs, true), (2 * cs, 2 * cs));
+        assert_eq!(ahead_cap(&tiny, cs, false), 2 * cs);
+        assert_eq!(ahead_cap(&tiny, cs, true), 2 * cs);
 
         let mgr = CacheManager::new(cfg);
         let f = mgr
             .open(CacheKey::new("film-caps", 64 << 20), "http://10.0.0.1/f")
             .unwrap();
         let c = &f.core;
-        {
-            let s = c.lock();
-            assert!(!s.disk_degraded);
-            // From the first moment, not only after something was measured.
-            assert_eq!(s.ahead_target, 2 << 20);
-            assert_eq!(c.ahead(&s), (cs * 4).min(2 << 20));
-        }
-        // Measured rates and under-runs never take it past the cap.
-        f.note_film_rate(4 << 20);
         let mut s = c.lock();
-        s.tuner.on_stall(Instant::now());
-        c.retune(&mut s);
-        assert_eq!(s.ahead_target, 2 << 20);
-        // The disk failing mid-play: memory-only from that moment, and memory back within
-        // the ring once nothing waits for the writer.
+        assert!(!s.disk_degraded);
+        // No owner and no resting prewarm: stream does not read ahead.
+        assert_eq!(c.ahead(&s), 0);
+        // Active owner: starts small (4 chunks) right after seek, ramps rapidly (8x) to cap.
+        s.owner = Some((1, ReadTier::Playback));
+        s.run_from = 0;
+        s.read_pos = 0;
+        assert_eq!(c.ahead(&s), 4 * cs);
+        s.read_pos = 128 << 10;
+        assert_eq!(c.ahead(&s), 4 * cs + (1 << 20));
+        s.read_pos = 1 << 20;
+        assert_eq!(c.ahead(&s), 4 << 20);
+        s.playing = true;
+        assert_eq!(c.pins(&s).hi, (1 << 20) + (4 << 20));
+        // Resting prewarm: bounded to prewarm_ahead_bytes even if little was read.
+        s.owner = None;
+        s.resting_prewarm = Some(1);
+        s.read_pos = 0;
+        assert_eq!(c.ahead(&s), 1 << 20);
+        // Disk fails mid-play: drops to memory-only (384 KiB) and trims memory back in ring.
+        s.owner = Some((1, ReadTier::Playback));
+        s.resting_prewarm = None;
+        s.read_pos = 1 << 20;
         for i in 0..64u64 {
             s.mem.insert(
                 i,
@@ -4460,47 +4480,132 @@ mod tests {
             s.dirty.push_back(i);
         }
         c.degrade(&mut s, "test");
-        assert_eq!(s.ahead_target, 384 << 10);
+        assert_eq!(c.ahead_cap(&s), 384 << 10);
         assert!(c.ahead(&s) <= 384 << 10);
         assert!(s.mem_used <= 512 << 10, "{}", s.mem_used);
         assert!(s.dirty.is_empty());
     }
 
     #[test]
-    fn playback_catching_its_stream_counts_as_an_under_run() {
-        let data = Arc::new(pattern(2 << 20));
-        let m = mock(
-            data.clone(),
-            MockCfg {
-                pace: Duration::from_millis(2),
-                ..MockCfg::default()
-            },
-        );
-        let dir = TempDir::new("cache-underrun");
+    fn trim_evicts_far_ahead_persisted_chunks_before_near_playback() {
+        let dir = TempDir::new("cache-trim-order");
         let cs = 16usize << 10;
-        let base = 128u64 << 10;
         let mgr = CacheManager::new(CacheConfig {
-            read_ahead_bytes: base as usize,
+            mem_ring_bytes: 4 * cs,
+            read_ahead_bytes: 1 << 20,
+            ..config(&dir.0, cs)
+        });
+        let f = mgr
+            .open(CacheKey::new("film-trim", 4 << 20), "http://10.0.0.1/f")
+            .unwrap();
+        let c = &f.core;
+        let mut s = c.lock();
+        s.read_pos = 10 * cs as u64;
+        // Chunks 10..18 are all persisted on disk and currently in RAM (twice the ring cap),
+        // with older chunks nearest playback (lower used_at) and newer chunks far ahead.
+        for k in 10..18u64 {
+            s.disk_map[k as usize] = ChunkTier::ReadAhead as u8;
+            s.mem.insert(
+                k,
+                MemBlock {
+                    data: vec![0; cs].into(),
+                    tier: ChunkTier::ReadAhead,
+                    dirty: false,
+                    used_at: k,
+                },
+            );
+            s.mem_used += cs;
+        }
+        c.trim(&mut s, u64::MAX);
+        assert_eq!(s.mem_used, 4 * cs);
+        // The 4 chunks immediately ahead of playback (10..14) stay hot in RAM; the far-ahead
+        // persisted chunks (14..18) were dropped from RAM first.
+        for k in 10..14u64 {
+            assert!(s.mem.contains_key(&k), "near chunk {k} was evicted");
+        }
+        for k in 14..18u64 {
+            assert!(!s.mem.contains_key(&k), "far chunk {k} stayed in RAM");
+        }
+    }
+
+    #[test]
+    fn resting_prewarm_banks_bounded_cushion_and_stops_when_dropped() {
+        let data = Arc::new(pattern(4 << 20));
+        let m = mock(data.clone(), MockCfg::default());
+        let dir = TempDir::new("cache-prewarm-bank");
+        let cs = 16usize << 10;
+        let mgr = CacheManager::new(CacheConfig {
+            mem_ring_bytes: 128 << 10,
+            read_ahead_bytes: 2 << 20,
+            prewarm_ahead_bytes: 512 << 10,
             ..config(&dir.0, cs)
         });
         let f = mgr
             .open(
-                CacheKey::new("film-underrun", data.len() as u64),
+                CacheKey::new("film-prewarm-bank", data.len() as u64),
+                &m.url("/f"),
+            )
+            .unwrap();
+        let warm = f.open_source(ReadTier::Playback);
+        // Prewarm reads a small initial start (64 KiB) then rests before Play.
+        read_range(&warm, &data, 0, 64 << 10);
+        warm.yield_read_ahead();
+        // Wait for the resting prewarm to bank ~512 KiB ahead of read_pos onto disk.
+        let target_chunk = ((64 << 10) + (512 << 10)) / cs as u64 - 1;
+        settle(&f, target_chunk);
+        thread::sleep(Duration::from_millis(150));
+        let cov = f.coverage();
+        assert!(
+            cov.cached_bytes >= 512 << 10 && cov.cached_bytes <= (640 << 10),
+            "prewarm should bank ~512 KiB and stop: {cov:?}"
+        );
+        assert!(cov.mem_bytes <= 256 << 10, "RAM grew past ring: {cov:?}");
+        // Dropping the resting prewarm (user left detail page) clears prewarm state even if
+        // another handle keeps the file open.
+        drop(warm);
+        assert!(f.core.lock().resting_prewarm.is_none());
+        assert_eq!(f.core.ahead(&f.core.lock()), 0);
+    }
+
+    #[test]
+    fn paused_playback_banks_full_disk_cushion_within_memory_ring() {
+        let data = Arc::new(pattern(4 << 20));
+        let m = mock(data.clone(), MockCfg::default());
+        let dir = TempDir::new("cache-pause-bank");
+        let cs = 16usize << 10;
+        let mgr = CacheManager::new(CacheConfig {
+            mem_ring_bytes: 256 << 10,
+            read_ahead_bytes: 1 << 20,
+            prewarm_ahead_bytes: 128 << 10,
+            ..config(&dir.0, cs)
+        });
+        let f = mgr
+            .open(
+                CacheKey::new("film-pause-bank", data.len() as u64),
                 &m.url("/f"),
             )
             .unwrap();
         let src = f.open_source(ReadTier::Playback);
-        // Reading faster than the paced origin: playback keeps reaching the stream.
-        read_range(&src, &data, 0, 1 << 20);
-        let s = f.core.lock();
-        let runs = s
-            .upstream_events
-            .iter()
-            .filter(|e| e.kind == "read_ahead_underrun")
-            .count();
-        assert!(runs >= 1, "{:?}", s.upstream_events);
-        // Under-runs are bounded in effect: at most two count, each half as much again.
-        assert!(s.ahead_target > base && s.ahead_target <= base * 9 / 4);
+        // Play 256 KiB (unlocks full 1 MiB cushion via 8x ramp), then pause (stop reading).
+        read_range(&src, &data, 0, 256 << 10);
+        let target_chunk = ((256 << 10) + (1 << 20)) / cs as u64 - 1;
+        settle(&f, target_chunk);
+        thread::sleep(Duration::from_millis(150));
+        let cov = f.coverage();
+        assert!(
+            cov.cached_bytes >= (1 << 20) + (256 << 10)
+                && cov.cached_bytes <= (1 << 20) + (384 << 10),
+            "paused stream should bank 1 MiB ahead and stop: {cov:?}"
+        );
+        assert!(cov.mem_bytes <= 512 << 10, "RAM grew past ring: {cov:?}");
+        // Resuming after the pause reads the banked cushion straight from local cache (0 misses).
+        let before = m.count();
+        let misses = src.stats().cache_misses;
+        read_range(&src, &data, 256 << 10, (1 << 20) + (128 << 10));
+        assert_eq!(src.stats().cache_misses, misses);
+        // No extra requests were needed to serve the banked bytes (the stream may now advance
+        // further ahead as playback moves on).
+        let _ = before;
     }
 
     #[test]

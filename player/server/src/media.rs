@@ -504,20 +504,6 @@ impl Media {
             .find(|id| self.main_sel.contains(id))
     }
 
-    /// The track whose packets time the film's byte rate (`FilmRateMeter`): the selected
-    /// picture, else the first selected sound. Only the film's own tracks: a sidecar's packets
-    /// carry the film's last position, not bytes of their own. Never subtitles: too sparse.
-    pub fn film_rate_track(&self) -> Option<TrackId> {
-        if !self.main_on {
-            return None;
-        }
-        let info = &self.manifest.info;
-        info.of_kind(Kind::Video)
-            .chain(info.of_kind(Kind::Audio))
-            .map(|t| t.id)
-            .find(|id| self.main_sel.contains(id))
-    }
-
     fn keyframe_at_start(&self) -> Us {
         self.manifest
             .keyframes
@@ -941,27 +927,6 @@ mod tests {
             again.seek(to).unwrap();
             assert_eq!(packets(&mut first, 50), packets(&mut again, 50), "{name}");
         }
-    }
-
-    /// The film's byte rate is timed on its picture, else its sound, never on subtitles or
-    /// on nothing at all.
-    #[test]
-    fn the_film_rate_is_timed_on_the_picture_else_the_sound() {
-        let (mut m, _) = Remote::new(4).take("torbox/1/1", clip("clip.mkv")).unwrap();
-        let info = m.manifest.info.clone();
-        let video = info.of_kind(Kind::Video).next().unwrap().id;
-        let audio = info.of_kind(Kind::Audio).next().unwrap().id;
-        let subs: Vec<TrackId> = info.of_kind(Kind::Subtitle).map(|t| t.id).collect();
-        assert!(!subs.is_empty());
-        assert_eq!(m.film_rate_track(), Some(video));
-        let mut sel = subs.clone();
-        sel.push(audio);
-        m.select(&sel);
-        assert_eq!(m.film_rate_track(), Some(audio));
-        m.select(&subs);
-        assert_eq!(m.film_rate_track(), None);
-        m.select(&[]);
-        assert_eq!(m.film_rate_track(), None);
     }
 
     /// A file that notes every offset read.
