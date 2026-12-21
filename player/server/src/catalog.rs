@@ -697,14 +697,6 @@ impl Catalog {
             }
         }
     }
-
-    /// What plays after an episode (autoplay).
-    pub fn next_episode(&self, i: usize) -> Option<usize> {
-        let show = self.index(&self.items[i].show_id)?;
-        let eps = self.episodes_of(show);
-        let at = eps.iter().position(|&e| e == i)?;
-        eps.get(at + 1).copied()
-    }
 }
 
 /// A folder's entries, sorted by name (as Go's `os.ReadDir`): (name, is a folder).

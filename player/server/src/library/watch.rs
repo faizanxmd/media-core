@@ -543,13 +543,6 @@ impl Library {
         Ok(())
     }
 
-    /// A title's progress rolled up over its editions (or episodes).
-    pub fn title_watch_summary(&self, profile_id: &str, title_id: &str) -> Result<TitleWatch> {
-        let c = self.lock();
-        let t = need_title(&c, title_id)?;
-        title_summary(&c, profile_id, &t)
-    }
-
     /// The edition a profile should see and play for a title.
     pub fn display_edition(
         &self,

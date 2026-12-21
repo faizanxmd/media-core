@@ -364,13 +364,6 @@ impl PlaybackGuard {
     pub fn media_bytes(&self) -> Arc<AtomicU64> {
         self.media_bytes.clone()
     }
-
-    /// Changes the label shown for the stream (a title learnt after opening).
-    pub fn set_label(&self, label: impl Into<String>) {
-        if let Some(e) = self.gate.sessions().get_mut(&self.session_id) {
-            e.session.label = label.into();
-        }
-    }
 }
 
 impl std::fmt::Debug for PlaybackGuard {

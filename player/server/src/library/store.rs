@@ -839,17 +839,6 @@ impl Library {
         Ok(())
     }
 
-    pub fn set_edition_label(&self, edition_id: &str, label: &str) -> Result<()> {
-        let n = self.lock().execute(
-            "UPDATE editions SET label = ?2 WHERE id = ?1",
-            params![edition_id, label],
-        )?;
-        if n == 0 {
-            return Err(Error::NotFound(format!("edition {edition_id}")));
-        }
-        Ok(())
-    }
-
     /// Makes an edition the one its title shows and plays by default.
     pub fn set_default_edition(&self, edition_id: &str) -> Result<()> {
         let mut c = self.lock();
@@ -885,30 +874,6 @@ impl Library {
         self.lock().execute(
             "DELETE FROM storage_locations WHERE file_id = ?1 AND kind = 'managed_sparse_cache'",
             [file_id],
-        )?;
-        Ok(())
-    }
-
-    /// Records a phone's offline copy of a file.
-    pub fn upsert_device_offline(&self, file_id: &str, device_id: &str) -> Result<()> {
-        if device_id.is_empty() {
-            return Err(Error::Invalid("a device id is needed".into()));
-        }
-        let c = self.lock();
-        need_file(&c, file_id)?;
-        let loc = LocationUpsert {
-            device_id: device_id.to_string(),
-            available: true,
-            ..LocationUpsert::default()
-        };
-        upsert_location(&c, file_id, StorageKind::DeviceOffline, &loc)
-    }
-
-    pub fn remove_device_offline(&self, file_id: &str, device_id: &str) -> Result<()> {
-        self.lock().execute(
-            "DELETE FROM storage_locations
-             WHERE file_id = ?1 AND kind = 'device_offline' AND device_id = ?2",
-            params![file_id, device_id],
         )?;
         Ok(())
     }

@@ -36,5 +36,4 @@ fn scans_movies_shows_subtitles_and_ignores_hidden_entries() {
     assert_eq!(show.count, 2);
     let eps = c.episodes_of(c.shows[0]);
     assert_eq!(eps.len(), 2);
-    assert_eq!(c.next_episode(eps[0]), Some(eps[1]));
 }
