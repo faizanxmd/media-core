@@ -350,7 +350,6 @@ const STRINGS: &[(&str, usize)] = &[
     ("error", 200),
     ("video_decoder", 80),
     ("audio_path", 80),
-    ("shadow_read_ahead", 10),
 ];
 const BOOLS: &[&str] = &["playing", "prewarmed", "ui_telemetry"];
 
@@ -1101,7 +1100,6 @@ fn health_row(
         played_ms: num("first_frame_ms").map(|f| (n("age_ms") - f).max(0)),
         open_ms: started.map(|s| s.open_ms as i64),
         warmth: started.map_or("", |s| s.warmth).to_string(),
-        shadow_read_ahead: r.s("shadow_read_ahead").to_string(),
         network_rate: num("network_rate"),
         network_trouble: num("network_trouble"),
         buffer_ahead_ms: num("buffer_ahead_ms"),

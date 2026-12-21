@@ -682,32 +682,3 @@ fn scrub_strips_carry_their_times_to_apps_that_ask() {
     assert_eq!(v1.body, core_engine::thumbs::as_mct1(&v2.body).unwrap());
     assert_eq!(&v1.body[..4], b"MCT1");
 }
-
-#[test]
-fn the_next_episode_prefetch_rule_is_scored_in_shadow_only() {
-    let (_lib, core, http) = setup(|_| {});
-    let a = http.addr();
-    let report = |id: &str, pos: i64, seq: i64| {
-        let body =
-            format!(r#"{{"id":"{id}","pos":{pos},"dur":1500000,"session":"s-{id}","seq":{seq}}}"#);
-        assert_eq!(
-            post_json(a, "/api/v1/progress", Some(KEY), &body).status,
-            200
-        );
-    };
-    let (e1, e2) = (path_id(EP1), path_id(EP2));
-    report(&e1, 0, 1);
-    report(&e1, 1_440_000, 2);
-    report(&e2, 0, 1);
-    // A film is never an episode: nothing to predict.
-    report(&film_id(), 1_440_000, 1);
-    core.app().telemetry.flush();
-    let h = core.app().telemetry.health();
-    let p = h.get("shadow_prefetch").unwrap();
-    assert_eq!(
-        (p.n("predicted"), p.n("hit"), p.n("continued")),
-        (1.0, 1.0, 1.0),
-        "{}",
-        p.to_json()
-    );
-}

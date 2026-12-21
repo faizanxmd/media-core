@@ -122,8 +122,6 @@ pub struct AttemptRow {
     /// The engine's OPEN to manifest, and whether the film was parsed already.
     pub open_ms: Option<i64>,
     pub warmth: String,
-    /// What the shadow read-ahead rule would have done (`coreplayer::engine::diag`).
-    pub shadow_read_ahead: String,
     /// The player's figures at its last report; none when it didn't send them.
     /// Network rate in bytes a second, and how often the network was in trouble.
     pub network_rate: Option<i64>,
@@ -170,7 +168,6 @@ struct HealthRow {
     seek_ms: Option<i64>,
     played_ms: Option<i64>,
     open_ms: Option<i64>,
-    shadow: String,
     engine_version: String,
     network_rate: Option<i64>,
     buffer_ahead_ms: Option<i64>,
@@ -183,7 +180,7 @@ struct HealthRow {
 fn health_rows(c: &Connection) -> Vec<HealthRow> {
     c.prepare(
         "SELECT app_version, platform, source, outcome, startup_ms, stalls, stall_ms, seek_ms,
-         played_ms, open_ms, day, shadow_read_ahead, engine_version, network_rate,
+         played_ms, open_ms, day, engine_version, network_rate,
          buffer_ahead_ms, frames_shown, frames_dropped, upstream_first_byte_ms,
          upstream_fallbacks FROM attempts",
     )
@@ -202,14 +199,13 @@ fn health_rows(c: &Connection) -> Vec<HealthRow> {
                 played_ms: r.get(8)?,
                 open_ms: r.get(9)?,
                 day: r.get(10)?,
-                shadow: s(11)?,
-                engine_version: s(12)?,
-                network_rate: r.get(13)?,
-                buffer_ahead_ms: r.get(14)?,
-                frames_shown: r.get(15)?,
-                frames_dropped: r.get(16)?,
-                upstream_first_byte_ms: r.get(17)?,
-                upstream_fallbacks: r.get(18)?,
+                engine_version: s(11)?,
+                network_rate: r.get(12)?,
+                buffer_ahead_ms: r.get(13)?,
+                frames_shown: r.get(14)?,
+                frames_dropped: r.get(15)?,
+                upstream_first_byte_ms: r.get(16)?,
+                upstream_fallbacks: r.get(17)?,
             })
         })?
         .collect()
@@ -344,71 +340,6 @@ impl GroupStats {
         g.push("engine_versions", e);
         g
     }
-}
-
-/// The shadow read-ahead rule against what happened: for each decision it would have made,
-/// how many attempts there were and how many stalled. A useful rule shows far more stalls
-/// under `raise` than under `keep`; until the numbers say so it stays in shadow.
-fn shadow_table(rows: &[HealthRow]) -> Value {
-    let mut out = Value::obj();
-    for d in ["raise", "hold", "keep", "unknown"] {
-        let rs: Vec<&HealthRow> = rows.iter().filter(|r| r.shadow == d).collect();
-        if rs.is_empty() {
-            continue;
-        }
-        let mut o = Value::obj();
-        o.push("attempts", rs.len() as i64);
-        o.push("stalled", rs.iter().filter(|r| r.stalls > 0).count() as i64);
-        out.push(d, o);
-    }
-    out
-}
-
-/// The next-episode prefetch rule against what viewers did: how often a prediction was
-/// followed by the episode (precision), how many continuations it saw coming (recall), and
-/// how long before the episode began it would have started fetching.
-fn prefetch_table(c: &Connection) -> Value {
-    let count = |e: &str| -> i64 {
-        c.query_row(
-            "SELECT COUNT(*) FROM shadow_prefetch WHERE event = ?1",
-            [e],
-            |r| r.get(0),
-        )
-        .unwrap_or(0)
-    };
-    let (predicted, hit, miss, continued) = (
-        count("predicted"),
-        count("hit"),
-        count("miss"),
-        count("continued"),
-    );
-    let mut o = Value::obj();
-    o.push("predicted", predicted);
-    o.push("hit", hit);
-    o.push("miss", miss);
-    o.push("continued", continued);
-    if hit + miss > 0 {
-        o.push(
-            "precision",
-            (hit as f64 / (hit + miss) as f64 * 100.0).round() / 100.0,
-        );
-    }
-    if continued > 0 {
-        o.push(
-            "recall",
-            (hit as f64 / continued as f64 * 100.0).round() / 100.0,
-        );
-    }
-    let mut leads: Vec<i64> = c
-        .prepare("SELECT lead_ms FROM shadow_prefetch WHERE event = 'hit'")
-        .and_then(|mut st| st.query_map([], |r| r.get(0))?.collect())
-        .unwrap_or_default();
-    if !leads.is_empty() {
-        leads.sort_unstable();
-        o.push("lead_ms_p50", pct(&leads, 50));
-        o.push("lead_ms_p10", pct(&leads, 10));
-    }
-    o
 }
 
 /// Fewest recent attempts on a platform before its failure share can raise an alert.
@@ -565,12 +496,6 @@ enum Job {
         title: String,
         value: String,
         flag: bool,
-    },
-    /// What the next-episode prefetch rule (shadow mode) saw: no titles or profiles.
-    Shadow {
-        day: i64,
-        event: &'static str,
-        lead_ms: i64,
     },
     Delete {
         diagnostics: bool,
@@ -769,7 +694,6 @@ pub struct Telemetry {
     settings: Mutex<Settings>,
     tx: Option<SyncSender<Job>>,
     viewing: Mutex<Viewing>,
-    prefetch: Mutex<crate::shadow::Prefetch>,
     dropped: Arc<AtomicU64>,
     writes: Arc<WriteErrors>,
 }
@@ -800,7 +724,6 @@ impl Default for Telemetry {
             settings: Mutex::default(),
             tx: None,
             viewing: Mutex::default(),
-            prefetch: Mutex::default(),
             dropped: Arc::default(),
             writes: Arc::default(),
         }
@@ -876,11 +799,11 @@ fn migrate(c: &Connection) -> rusqlite::Result<()> {
 /// Every `attempts` column a row sets, in `AttemptRow` order.
 const ATTEMPT_INSERT: &str = "INSERT INTO attempts(day, attempt, final_report, engine_version,
   engine_build, platform, app_version, source, outcome, cause, startup_ms, stalls, stall_ms,
-  seeks, errors, reconnects, seek_ms, played_ms, open_ms, warmth, shadow_read_ahead,
+  seeks, errors, reconnects, seek_ms, played_ms, open_ms, warmth,
   network_rate, network_trouble, buffer_ahead_ms, frames_shown, frames_dropped, video_decoder,
   audio_path, upstream_first_byte_ms, upstream_timeouts, upstream_fallbacks, upstream_reconnects)
  VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,
-  ?25,?26,?27,?28,?29,?30,?31,?32)
+  ?25,?26,?27,?28,?29,?30,?31)
  ON CONFLICT(attempt) DO UPDATE SET final_report = excluded.final_report,
   engine_version = excluded.engine_version, engine_build = excluded.engine_build,
   platform = excluded.platform, app_version = excluded.app_version, source = excluded.source,
@@ -888,7 +811,7 @@ const ATTEMPT_INSERT: &str = "INSERT INTO attempts(day, attempt, final_report, e
   stalls = excluded.stalls, stall_ms = excluded.stall_ms, seeks = excluded.seeks,
   errors = excluded.errors, reconnects = excluded.reconnects, seek_ms = excluded.seek_ms,
   played_ms = excluded.played_ms, open_ms = excluded.open_ms, warmth = excluded.warmth,
-  shadow_read_ahead = excluded.shadow_read_ahead, network_rate = excluded.network_rate,
+  network_rate = excluded.network_rate,
   network_trouble = excluded.network_trouble, buffer_ahead_ms = excluded.buffer_ahead_ms,
   frames_shown = excluded.frames_shown, frames_dropped = excluded.frames_dropped,
   video_decoder = excluded.video_decoder, audio_path = excluded.audio_path,
@@ -926,7 +849,6 @@ fn insert_attempt(c: &Connection, day: i64, a: &AttemptRow) -> rusqlite::Result<
             a.played_ms,
             a.open_ms,
             a.warmth,
-            a.shadow_read_ahead,
             a.network_rate,
             a.network_trouble,
             a.buffer_ahead_ms,
@@ -992,7 +914,6 @@ impl Telemetry {
             settings: Mutex::new(settings),
             tx: Some(tx),
             viewing: Mutex::default(),
-            prefetch: Mutex::default(),
             dropped: Arc::default(),
             writes,
         }
@@ -1209,55 +1130,6 @@ impl Telemetry {
         });
     }
 
-    /// Feeds the next-episode prefetch rule (shadow mode: it never fetches anything). Kept
-    /// with playback health, as counts without titles. `next_of` names the episode after
-    /// `id`, asked once per episode.
-    pub fn prefetch(
-        &self,
-        profile: &str,
-        id: &str,
-        pos_ms: i64,
-        dur_ms: i64,
-        next_of: impl FnOnce() -> Option<String>,
-    ) {
-        self.prefetch_at(Instant::now(), profile, id, pos_ms, dur_ms, next_of);
-    }
-
-    /// `prefetch`, saying what time it is.
-    pub fn prefetch_at(
-        &self,
-        now: Instant,
-        profile: &str,
-        id: &str,
-        pos_ms: i64,
-        dur_ms: i64,
-        next_of: impl FnOnce() -> Option<String>,
-    ) {
-        if !self.enabled() || !lock(&self.settings).diagnostics {
-            return;
-        }
-        let ev = lock(&self.prefetch).report(now, profile, id, pos_ms, dur_ms, next_of);
-        self.write_prefetch(ev);
-    }
-
-    fn write_prefetch(&self, ev: Vec<crate::shadow::PrefetchEvent>) {
-        use crate::shadow::PrefetchEvent as E;
-        let day = day_now();
-        for e in ev {
-            let (event, lead_ms) = match e {
-                E::Predicted => ("predicted", 0),
-                E::Hit { lead } => ("hit", lead.as_millis() as i64),
-                E::Miss => ("miss", 0),
-                E::Continued => ("continued", 0),
-            };
-            self.send(Job::Shadow {
-                day,
-                event,
-                lead_ms,
-            });
-        }
-    }
-
     fn write_observed(&self, seen: Observed) {
         let day = day_now();
         for (profile, title, start_ms, end_ms, dur_ms) in seen.intervals {
@@ -1337,7 +1209,6 @@ impl Telemetry {
                 }
                 None => *v = Viewing::default(),
             }
-            lock(&self.prefetch).forget(profile);
         }
         if self.tx.is_none() {
             return if self.path.is_some() {
@@ -1415,15 +1286,6 @@ impl Telemetry {
         v.push(
             "unfinished",
             rows.iter().filter(|r| r.outcome == "unfinished").count() as i64,
-        );
-        v.push("shadow_read_ahead", shadow_table(&rows));
-        let missed = lock(&self.prefetch).sweep(Instant::now());
-        self.write_prefetch(missed);
-        v.push(
-            "shadow_prefetch",
-            self.read()
-                .map(|c| prefetch_table(&c))
-                .unwrap_or_else(Value::obj),
         );
         v
     }
@@ -1717,14 +1579,6 @@ fn writer(conn: Connection, rx: Receiver<Job>, mut settings: Settings, errs: &Wr
                 } => conn.execute(
                     "INSERT INTO prefs VALUES (?1,?2,?3,?4,?5,?6)",
                     params![day, profile, kind, title, value, flag],
-                ),
-                Job::Shadow {
-                    day,
-                    event,
-                    lead_ms,
-                } => conn.execute(
-                    "INSERT INTO shadow_prefetch VALUES (?1,?2,?3)",
-                    params![day, event, lead_ms],
                 ),
                 Job::Delete {
                     diagnostics,
@@ -2112,58 +1966,6 @@ mod tests {
     }
 
     #[test]
-    fn the_prefetch_rule_is_scored_against_a_synthetic_binge_without_titles() {
-        let d = dir();
-        let t = Telemetry::open(&d);
-        let t0 = Instant::now();
-        let next = |id: &str| -> Option<String> {
-            let n: u32 = id.strip_prefix("show-e")?.parse().ok()?;
-            (n < 4).then(|| format!("show-e{}", n + 1))
-        };
-        // Four episodes back to back, then one started cold: three hits, one miss
-        // (episode four, the last, has no next), three continuations.
-        for ep in 1..=4u64 {
-            let id = format!("show-e{ep}");
-            let base = t0 + Duration::from_secs((ep - 1) * 1600);
-            for (s, pos) in [(0, 0), (1300, 1_300_000), (1420, 1_420_000)] {
-                t.prefetch_at(
-                    base + Duration::from_secs(s),
-                    "p1",
-                    &id,
-                    pos,
-                    1_500_000,
-                    || next(&id),
-                );
-            }
-        }
-        t.prefetch_at(t0, "p2", "show-e1", 1_450_000, 1_500_000, || {
-            next("show-e1")
-        });
-        let later = t0 + crate::shadow::WINDOW * 2;
-        let missed = lock(&t.prefetch).sweep(later);
-        t.write_prefetch(missed);
-        t.flush();
-        let h = t.health();
-        let p = h.get("shadow_prefetch").unwrap();
-        assert_eq!(
-            (p.n("predicted"), p.n("hit"), p.n("miss"), p.n("continued")),
-            (4.0, 3.0, 1.0, 3.0),
-            "{}",
-            p.to_json()
-        );
-        assert_eq!((p.n("precision"), p.n("recall")), (0.75, 1.0));
-        assert_eq!(p.n("lead_ms_p50"), 180_000.0);
-        let db = std::fs::read(d.join("telemetry.db")).unwrap();
-        assert!(!db.windows(6).any(|w| w == b"show-e"));
-        t.delete(true, false, None).unwrap();
-        assert_eq!(
-            t.health().get("shadow_prefetch").unwrap().n("predicted"),
-            0.0
-        );
-        let _ = std::fs::remove_dir_all(&d);
-    }
-
-    #[test]
     fn a_newer_version_is_flagged_only_with_enough_data() {
         let d = dir();
         let t = Telemetry::open(&d);
@@ -2233,27 +2035,6 @@ mod tests {
     }
 
     #[test]
-    fn the_shadow_rule_is_tabled_against_real_stalls() {
-        let d = dir();
-        let t = Telemetry::open(&d);
-        for (shadow, stalls) in [("raise", 2), ("raise", 0), ("keep", 0)] {
-            t.attempt(AttemptRow {
-                outcome: "closed".into(),
-                shadow_read_ahead: shadow.into(),
-                stalls,
-                ..Default::default()
-            });
-        }
-        t.flush();
-        let s = t.health().get("shadow_read_ahead").cloned().unwrap();
-        let raise = s.get("raise").unwrap();
-        assert_eq!((raise.n("attempts"), raise.n("stalled")), (2.0, 1.0));
-        assert_eq!(s.get("keep").unwrap().n("stalled"), 0.0);
-        assert!(s.get("hold").is_none());
-        let _ = std::fs::remove_dir_all(&d);
-    }
-
-    #[test]
     fn alerts_need_enough_recent_failures() {
         let row = |day, outcome: &str| HealthRow {
             day,
@@ -2267,7 +2048,6 @@ mod tests {
             seek_ms: None,
             played_ms: None,
             open_ms: None,
-            shadow: String::new(),
             engine_version: String::new(),
             network_rate: None,
             buffer_ahead_ms: None,
