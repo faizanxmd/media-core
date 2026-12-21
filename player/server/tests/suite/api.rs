@@ -500,11 +500,11 @@ fn every_admin_route_rejects_player_key() {
 /// so no route can silently bypass the auth and admin-role checks above.
 #[test]
 fn every_handled_api_route_is_in_routes_table() {
-    let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/api.rs"))
-        .expect("read src/api.rs");
+    let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/api/mod.rs"))
+        .expect("read src/api/mod.rs");
     let start = src
         .find("match parts[..]")
-        .expect("match parts[..] in api.rs");
+        .expect("match parts[..] in api/mod.rs");
     let body = &src[start..];
     let end = body.find("\n    }\n").expect("end of match parts[..]");
     let match_block = &body[..end];
