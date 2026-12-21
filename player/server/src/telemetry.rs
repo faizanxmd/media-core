@@ -754,8 +754,7 @@ CREATE TABLE IF NOT EXISTS view_events(day INTEGER NOT NULL, profile TEXT NOT NU
   title TEXT NOT NULL, kind TEXT, pos_ms INTEGER, to_ms INTEGER);
 CREATE TABLE IF NOT EXISTS prefs(day INTEGER NOT NULL, profile TEXT NOT NULL,
   kind TEXT NOT NULL, title TEXT NOT NULL, value TEXT NOT NULL, flag INTEGER NOT NULL);
-CREATE TABLE IF NOT EXISTS shadow_prefetch(day INTEGER NOT NULL, event TEXT NOT NULL,
-  lead_ms INTEGER);
+DROP TABLE IF EXISTS shadow_prefetch;
 CREATE INDEX IF NOT EXISTS prefs_p ON prefs(profile, kind);
 CREATE INDEX IF NOT EXISTS attempts_day ON attempts(day);
 CREATE INDEX IF NOT EXISTS intervals_pt ON intervals(profile, title);
@@ -1657,7 +1656,6 @@ fn delete(
     if diagnostics {
         tx.execute("DELETE FROM diagnostics", [])?;
         tx.execute("DELETE FROM attempts", [])?;
-        tx.execute("DELETE FROM shadow_prefetch", [])?;
     }
     if viewing {
         for t in VIEWING_TABLES {
@@ -1686,7 +1684,6 @@ fn prune(conn: &Connection, s: &Settings) {
     let d = today - i64::from(s.keep_diagnostics_days);
     let v = today - i64::from(s.keep_viewing_days);
     let _ = conn.execute("DELETE FROM attempts WHERE day < ?1", [d]);
-    let _ = conn.execute("DELETE FROM shadow_prefetch WHERE day < ?1", [d]);
     for t in VIEWING_TABLES {
         let _ = conn.execute(&format!("DELETE FROM {t} WHERE day < ?1"), [v]);
     }

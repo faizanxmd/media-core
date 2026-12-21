@@ -200,13 +200,18 @@ impl Flow {
         (self.min_rtt, self.max_bw())
     }
 
-    /// `n` more bytes written.
-    pub fn sent_bytes(&mut self, n: u64, now: Instant) {
+    /// Whether recording the next `sent_bytes` call needs a timestamp for RTT sampling.
+    pub fn needs_mark(&self) -> bool {
+        self.marks.len() < MARKS
+    }
+
+    /// `n` more bytes written; `now` is only needed when `needs_mark()` is true.
+    pub fn sent_bytes_opt(&mut self, n: u64, now: Option<Instant>) {
         self.sent += n;
-        if self.marks.len() < MARKS {
+        if let Some(at) = now.filter(|_| self.marks.len() < MARKS) {
             self.marks.push_back(Mark {
                 end: self.sent,
-                at: now,
+                at,
                 acked: self.acked,
                 acked_at: self.acked_at,
             });
@@ -214,6 +219,11 @@ impl Flow {
         if self.in_flight() >= self.window {
             self.round.limited = true;
         }
+    }
+
+    /// `n` more bytes written.
+    pub fn sent_bytes(&mut self, n: u64, now: Instant) {
+        self.sent_bytes_opt(n, Some(now));
     }
 
     /// The client has received `received` bytes in all, as of `now`.

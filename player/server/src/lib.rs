@@ -1573,9 +1573,9 @@ fn send(
                             continue;
                         }
                     }
-                    for p in changes.pass(p, &mut local) {
-                        put(w, gen, &p, &mut flow, &mut local, &media_bytes)?;
-                    }
+                    changes.pass(p, &mut local, |out, local| {
+                        put(w, gen, out, &mut flow, local, &media_bytes)
+                    })?;
                     if local.packets_out >= 256 {
                         flush_stats(&mut local);
                     }
@@ -1669,7 +1669,8 @@ fn put(
 ) -> Result<()> {
     let n = proto::write_packet(w, gen, p)? as u64;
     media_bytes.fetch_add(p.data.len() as u64, Ordering::Relaxed);
-    flow.sent_bytes(n, Instant::now());
+    let now = flow.needs_mark().then(Instant::now);
+    flow.sent_bytes_opt(n, now);
     local.max_in_flight = local.max_in_flight.max(flow.in_flight());
     local.bytes_out += n;
     local.packets_out += 1;
@@ -1742,6 +1743,9 @@ impl Changes {
     }
 
     fn video(&mut self, p: &mut Packet, local: &mut Stats) {
+        if self.dovi.is_empty() {
+            return;
+        }
         if let Some(f) = self.dovi.get_mut(&p.track) {
             let (c, e) = (f.converted, f.el_dropped);
             f.convert(&mut p.data);
@@ -1750,15 +1754,24 @@ impl Changes {
         }
     }
 
-    /// What goes out for packet `p`: itself, changed or not, or for a decoded track the PCM
-    /// made so far.
-    fn pass(&mut self, mut p: Packet, local: &mut Stats) -> Vec<Packet> {
+    /// Streams packet `p` directly without allocating on the common direct-play path, or
+    /// feeds a server-side PCM decoder when enabled for that track.
+    fn pass(
+        &mut self,
+        mut p: Packet,
+        local: &mut Stats,
+        mut emit: impl FnMut(&Packet, &mut Stats) -> Result<()>,
+    ) -> Result<()> {
+        if self.pcm.is_empty() {
+            self.video(&mut p, local);
+            return emit(&p, local);
+        }
         let Some((t, max)) = self.pcm.get(&p.track) else {
             self.video(&mut p, local);
-            return vec![p];
+            return emit(&p, local);
         };
         if self.broken.contains(&p.track) {
-            return Vec::new();
+            return Ok(());
         }
         if !self.decoders.contains_key(&p.track) {
             match PcmDecoder::start(t, *max, p.pts, self.wake.clone()) {
@@ -1768,7 +1781,7 @@ impl Changes {
                 }
                 Err(_) => {
                     self.broken.insert(p.track);
-                    return Vec::new();
+                    return Ok(());
                 }
             }
         }
@@ -1777,11 +1790,14 @@ impl Changes {
             let id = p.track;
             self.decoders.remove(&id);
             self.broken.insert(id);
-            return Vec::new();
+            return Ok(());
         }
         let out = d.take();
         local.pcm_packets += out.len() as u64;
-        out
+        for pkt in &out {
+            emit(pkt, local)?;
+        }
+        Ok(())
     }
 
     /// PCM every decoder has ready.

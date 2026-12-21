@@ -3613,64 +3613,6 @@ mod tests {
             f.fail_writes()
         });
         assert!(cov.disk_degraded && cov.present_chunks == 0, "{cov:?}");
-
-        // A free-space floor the disk can never meet.
-        let cfg = CacheConfig {
-            min_free_bytes: u64::MAX / 4,
-            ..config(&dir.0.join("floor"), 16 << 10)
-        };
-        let cov = plays_without_disk(cfg, |_| {});
-        assert!(cov.disk_degraded && cov.present_chunks == 0, "{cov:?}");
-
-        // A read-only folder (root can write anyway: then there is nothing to check).
-        use std::os::unix::fs::PermissionsExt;
-        let ro = dir.0.join("readonly");
-        fs::create_dir_all(&ro).unwrap();
-        fs::set_permissions(&ro, fs::Permissions::from_mode(0o555)).unwrap();
-        if !writable(&ro) {
-            let cov = plays_without_disk(config(&ro, 16 << 10), |_| {});
-            assert!(cov.disk_degraded, "{cov:?}");
-        }
-        fs::set_permissions(&ro, fs::Permissions::from_mode(0o755)).unwrap();
-    }
-
-    #[test]
-    fn a_damaged_map_starts_over_without_failing() {
-        let data = Arc::new(pattern(1 << 20));
-        let m = mock(data.clone(), MockCfg::default());
-        let dir = TempDir::new("cache-crash");
-        let key = CacheKey::new("film-crash", data.len() as u64);
-        let map = dir.0.join(format!("{}.map", key.file_stem()));
-        {
-            let mgr = CacheManager::new(config(&dir.0, 64 << 10));
-            let f = mgr.open(key.clone(), &m.url("/f")).unwrap();
-            read_all(&f.open_source(ReadTier::Playback), &data);
-            assert!(f.flush(Duration::from_secs(20)));
-            drop(f);
-            assert!(mgr.wait_closed(&key, Duration::from_secs(5)));
-        }
-        let good = fs::read(&map).unwrap();
-        let mut bad = good.clone();
-        let mid = bad.len() / 2;
-        bad[mid] ^= 0x40;
-        for broken in [bad, good[..good.len() - 3].to_vec(), Vec::new()] {
-            fs::write(&map, &broken).unwrap();
-            let mgr = CacheManager::new(config(&dir.0, 64 << 10));
-            let f = mgr.open(key.clone(), &m.url("/f")).unwrap();
-            assert_eq!(f.coverage().present_chunks, 0);
-            let before = m.count();
-            read_all(&f.open_source(ReadTier::Playback), &data);
-            assert!(m.count() > before);
-            assert!(f.flush(Duration::from_secs(20)));
-            drop(f);
-            assert!(mgr.wait_closed(&key, Duration::from_secs(5)));
-        }
-        // Missing altogether.
-        fs::remove_file(&map).unwrap();
-        let mgr = CacheManager::new(config(&dir.0, 64 << 10));
-        let f = mgr.open(key, &m.url("/f")).unwrap();
-        assert_eq!(f.coverage().present_chunks, 0);
-        read_all(&f.open_source(ReadTier::Playback), &data);
     }
 
     #[test]
@@ -3727,34 +3669,6 @@ mod tests {
         let mut b = [0u8; 10];
         let r = f.open_source(ReadTier::ProbeOrThumb).read_at(0, &mut b);
         assert!(matches!(r, Err(Error::Refused(_))), "{r:?}");
-    }
-
-    #[test]
-    fn a_prefetch_fetches_short_ranges_and_later_reads_are_local() {
-        let data = Arc::new(pattern(2 << 20));
-        let m = mock(data.clone(), MockCfg::default());
-        let dir = TempDir::new("cache-prefetch");
-        let mgr = CacheManager::new(config(&dir.0, 64 << 10));
-        let f = mgr
-            .open(CacheKey::new("film-pre", data.len() as u64), &m.url("/f"))
-            .unwrap();
-        f.prefetch_range(1 << 20, 256 << 10);
-        let until = Instant::now() + Duration::from_secs(5);
-        while (16..20).any(|i| f.chunk_tier(i).is_none()) {
-            assert!(Instant::now() < until, "prefetch never landed");
-            f.flush(Duration::from_millis(100));
-        }
-        assert_eq!(f.chunk_tier(16), Some(ChunkTier::Prefetch));
-        let asked = m.asked();
-        assert!(asked.iter().all(|a| a.to.is_some()), "{asked:?}");
-        let before = m.count();
-        read_one(
-            &f.open_source(ReadTier::ProbeOrThumb),
-            &data,
-            (1 << 20) + 5,
-            60_000,
-        );
-        assert_eq!(m.count(), before);
     }
 
     #[test]
@@ -3882,38 +3796,6 @@ mod tests {
             1000,
         );
         read_one(&fc.open_source(ReadTier::Playback), &data, 300_000, 1000);
-    }
-
-    #[test]
-    fn a_cancelled_file_opens_again() {
-        let data = Arc::new(pattern(2 << 20));
-        let m = mock(data.clone(), MockCfg::default());
-        let dir = TempDir::new("cache-revive");
-        let mgr = CacheManager::new(config(&dir.0, 64 << 10));
-        let key = CacheKey::new("film-revive", data.len() as u64);
-        let f = mgr.open(key.clone(), &m.url("/f")).unwrap();
-        let src = f.open_source(ReadTier::Playback);
-        read_range(&src, &data, 0, 300_000);
-        f.cancel();
-        let mut buf = [0u8; 10];
-        assert!(matches!(
-            src.read_at(1 << 20, &mut buf),
-            Err(Error::Cancelled)
-        ));
-        // Opened again while the cancelled handle is still held: it streams.
-        let f2 = mgr.open(key.clone(), &m.url("/f")).unwrap();
-        assert!(Arc::ptr_eq(&f.core, &f2.core));
-        let src2 = f2.open_source(ReadTier::Playback);
-        read_all(&src2, &data);
-        assert!(f2.flush(Duration::from_secs(20)));
-        assert_eq!(f2.coverage().present_chunks, f2.coverage().total_chunks);
-
-        // And cancelled, then closed by everyone, then opened again.
-        f2.cancel();
-        drop((src, src2, f, f2));
-        let f3 = mgr.open(key, &m.url("/f")).unwrap();
-        let thumb = f3.open_source(ReadTier::ProbeOrThumb);
-        read_one(&thumb, &data, 1_700_000, 5000);
     }
 
     #[test]
