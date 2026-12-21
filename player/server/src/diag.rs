@@ -26,7 +26,7 @@ pub const MAX_ATTEMPTS: usize = 100;
 /// Events kept from one app report.
 const MAX_REPORT_EVENTS: usize = 200;
 /// Events kept per engine connection (seeks, scrubs, upstream waits/timeouts/reconnects).
-const MAX_ENGINE_EVENTS: usize = 200;
+const MAX_ENGINE_EVENTS: usize = 1000;
 /// Sustained viewing window after navigation to count playback as recovered without stalling.
 const SUSTAINED_WINDOW_MS: i64 = 3_000;
 
