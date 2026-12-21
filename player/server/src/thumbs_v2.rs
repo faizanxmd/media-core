@@ -66,6 +66,9 @@ const FIND_LOOK: usize = 2048;
 const SCAN_YIELD_EVERY: u64 = 64;
 /// How often a running ffmpeg is checked on.
 const POLL: Duration = Duration::from_millis(50);
+/// Backoff delays before retrying a transient keyframe read error (yield-checked).
+const KEYFRAME_RETRY_DELAYS: [Duration; 2] =
+    [Duration::from_millis(250), Duration::from_millis(750)];
 /// The same picture settings as `thumbs.rs`.
 const SCALE: &str = "scale=320:-2,format=yuvj420p";
 const QUALITY: &str = "8";
@@ -78,6 +81,9 @@ pub struct Options {
     pub chunk: usize,
     /// One ffmpeg run taking longer than this is stopped and counts as failed.
     pub ffmpeg_timeout: Duration,
+    /// Fail immediately if the container lacks a keyframe index (never scan a whole cloud
+    /// file linearly over the network).
+    pub require_index: bool,
 }
 
 impl Default for Options {
@@ -86,6 +92,7 @@ impl Default for Options {
             batch_size: DEFAULT_BATCH_SIZE,
             chunk: OPEN_CHUNK,
             ffmpeg_timeout: Duration::from_secs(120),
+            require_index: false,
         }
     }
 }
@@ -97,8 +104,11 @@ pub enum GenOutcome {
     Done { frames: usize },
     /// Stopped for playback; `done` of `total` keyframes are saved in the checkpoint.
     Yielded { done: usize, total: usize },
-    /// No strip can be made (no video, unknown codec, no ffmpeg, too few pictures, a read
-    /// error). The checkpoint is kept unless the failure was the pictures themselves.
+    /// A temporary network/read error stopped this pass after retries (any completed frames
+    /// were saved to the checkpoint); callers should retry soon rather than wait an hour.
+    TransientFailed(String),
+    /// No strip can be made (no video, unknown codec, no ffmpeg, too few pictures, a permanent
+    /// read error). The checkpoint is kept unless the failure was the pictures themselves.
     Failed(String),
 }
 
@@ -191,16 +201,39 @@ pub fn generate_strip(
     if !audio_decode::available() {
         return Err(GenOutcome::Failed("ffmpeg isn't available".into()));
     }
-    let fail = |what: &str, e: Error| GenOutcome::Failed(format!("{what}: {e}"));
+    let fail = |what: &str, e: Error| {
+        let msg = format!("{what}: {e}");
+        if e.is_transient() {
+            GenOutcome::TransientFailed(msg)
+        } else {
+            GenOutcome::Failed(msg)
+        }
+    };
     let src_len = src.len().unwrap_or(0);
-    let mut demux =
-        coreplayer::container::open_with_chunk(src, opts.chunk).map_err(|e| fail("opening", e))?;
+    let mut demux = {
+        let mut attempt = 0usize;
+        loop {
+            match coreplayer::container::open_with_chunk(src.clone(), opts.chunk) {
+                Ok(d) => break d,
+                Err(e) if e.is_transient() && attempt < 1 => {
+                    attempt += 1;
+                    if wait_retry(KEYFRAME_RETRY_DELAYS[0], should_yield) {
+                        let (done, total) = checkpoint
+                            .and_then(|cp| checkpoint_progress(cp, file_id))
+                            .unwrap_or((0, 0));
+                        return Err(GenOutcome::Yielded { done, total });
+                    }
+                }
+                Err(e) => return Err(fail("opening", e)),
+            }
+        }
+    };
     let Some(track) = demux.info().of_kind(Kind::Video).next().cloned() else {
         return Err(GenOutcome::Failed("no video track".into()));
     };
     let framer = Framer::for_track(&track).map_err(GenOutcome::Failed)?;
     let duration = demux.info().duration;
-    let kfs = keyframes(demux.as_mut(), track.id, should_yield)?;
+    let kfs = keyframes(demux.as_mut(), track.id, opts.require_index, should_yield)?;
     let picks = thumbs::pick_keyframes(&kfs, duration, Us::from_secs(INTERVAL_SECS as i64));
     if picks.is_empty() {
         return Err(GenOutcome::Failed("no keyframes".into()));
@@ -236,44 +269,63 @@ pub fn generate_strip(
         if should_yield() {
             return Err(yielded(&done));
         }
-        // Read the batch's keyframes.
+        // Read the batch's keyframes, retrying transient cloud read errors briefly.
         let mut aus: Vec<(Us, Option<Vec<u8>>)> = Vec::with_capacity(chunk.len());
+        let mut read_err: Option<GenOutcome> = None;
         for &p in &chunk {
             if should_yield() {
-                return Err(yielded(&done));
+                read_err = Some(yielded(&done));
+                break;
             }
-            let pkt = read_keyframe(demux.as_mut(), p, track.id)
-                .map_err(|e| fail("reading a keyframe", e))?;
-            aus.push((p, pkt.and_then(|d| framer.access_unit(&d))));
-        }
-        // Decode the ones that could be read.
-        let inputs: Vec<&[u8]> = aus.iter().filter_map(|(_, a)| a.as_deref()).collect();
-        let decoded = match decode(&framer, &inputs, opts.ffmpeg_timeout, should_yield) {
-            Decoded::Pictures {
-                pictures,
-                batch,
-                singles,
-            } => {
-                batch_runs += batch;
-                single_runs += singles;
-                pictures
-            }
-            Decoded::Yielded => return Err(yielded(&done)),
-        };
-        let mut decoded = decoded.into_iter();
-        let records: Vec<(i64, Option<Vec<u8>>)> = aus
-            .into_iter()
-            .map(|(p, au)| (p.0, au.and_then(|_| decoded.next().flatten())))
-            .collect();
-        match checkpoint.map(|cp| append_checkpoint(cp, &header, &records, Append::Owner)) {
-            Some(Ok(on_disk)) => {
-                done = on_disk;
-                // A record cut short on disk must not lose this run's work.
-                for (pts, jpeg) in records {
-                    done.entry(pts).or_insert(jpeg);
+            match read_keyframe_with_retry(demux.as_mut(), p, track.id, should_yield) {
+                Ok(pkt) => aus.push((p, pkt.and_then(|d| framer.access_unit(&d)))),
+                Err(ReadStop::Yielded) => {
+                    read_err = Some(yielded(&done));
+                    break;
+                }
+                Err(ReadStop::Failed(e)) => {
+                    read_err = Some(fail("reading a keyframe", e));
+                    break;
                 }
             }
-            Some(Err(_)) | None => done.extend(records),
+        }
+        // Decode and save whatever keyframes we already read in this batch before returning,
+        // so a yield or cloud timeout mid-batch never throws away already-downloaded frames.
+        if !aus.is_empty() {
+            let inputs: Vec<&[u8]> = aus.iter().filter_map(|(_, a)| a.as_deref()).collect();
+            let decoded = match decode(&framer, &inputs, opts.ffmpeg_timeout, should_yield) {
+                Decoded::Pictures {
+                    pictures,
+                    batch,
+                    singles,
+                } => {
+                    batch_runs += batch;
+                    single_runs += singles;
+                    pictures
+                }
+                Decoded::Yielded => return Err(yielded(&done)),
+            };
+            let mut decoded = decoded.into_iter();
+            let records: Vec<(i64, Option<Vec<u8>>)> = aus
+                .into_iter()
+                .map(|(p, au)| (p.0, au.and_then(|_| decoded.next().flatten())))
+                .collect();
+            match checkpoint.map(|cp| append_checkpoint(cp, &header, &records, Append::Owner)) {
+                Some(Ok(on_disk)) => {
+                    done = on_disk;
+                    // A record cut short on disk must not lose this run's work.
+                    for (pts, jpeg) in records {
+                        done.entry(pts).or_insert(jpeg);
+                    }
+                }
+                Some(Err(_)) | None => done.extend(records),
+            }
+        }
+        if let Some(stop) = read_err {
+            return Err(match stop {
+                GenOutcome::Yielded { .. } => yielded(&done),
+                other => other,
+            });
         }
     }
     if let Some(cp) = checkpoint {
@@ -429,14 +481,18 @@ impl Plan {
 }
 
 /// The main video track's keyframe times, sorted: from the index, or by reading the film's
-/// packets when it has none.
+/// packets when it has none (unless `require_index` forbids a full-file scan).
 fn keyframes(
     demux: &mut dyn Demuxer,
     video: TrackId,
+    require_index: bool,
     should_yield: &dyn Fn() -> bool,
 ) -> Result<Vec<Us>, GenOutcome> {
     let mut kfs = demux.keyframes().to_vec();
     if kfs.is_empty() {
+        if require_index {
+            return Err(GenOutcome::Failed("no keyframe index".into()));
+        }
         demux.select(&[video]);
         let mut seen = 0u64;
         loop {
@@ -448,6 +504,11 @@ fn keyframes(
                 Ok(p) if p.track == video && p.key => kfs.push(p.pts),
                 Ok(_) => {}
                 Err(Error::Eof) => break,
+                Err(e) if e.is_transient() => {
+                    return Err(GenOutcome::TransientFailed(format!(
+                        "scanning for keyframes: {e}"
+                    )));
+                }
                 Err(e) => return Err(GenOutcome::Failed(format!("scanning for keyframes: {e}"))),
             }
         }
@@ -455,6 +516,49 @@ fn keyframes(
     kfs.sort();
     kfs.dedup();
     Ok(kfs)
+}
+
+enum ReadStop {
+    Yielded,
+    Failed(Error),
+}
+
+/// Sleeps up to `delay`, returning true at once if `should_yield()` becomes true.
+fn wait_retry(delay: Duration, should_yield: &dyn Fn() -> bool) -> bool {
+    let until = Instant::now() + delay;
+    loop {
+        if should_yield() {
+            return true;
+        }
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return false;
+        }
+        std::thread::sleep(left.min(POLL));
+    }
+}
+
+/// Reads one keyframe, retrying transient errors briefly while staying yield-responsive.
+fn read_keyframe_with_retry(
+    demux: &mut dyn Demuxer,
+    at: Us,
+    video: TrackId,
+    should_yield: &dyn Fn() -> bool,
+) -> Result<Option<Vec<u8>>, ReadStop> {
+    let mut attempt = 0usize;
+    loop {
+        match read_keyframe(demux, at, video) {
+            Ok(pkt) => return Ok(pkt),
+            Err(e) if e.is_transient() && attempt < KEYFRAME_RETRY_DELAYS.len() => {
+                let delay = KEYFRAME_RETRY_DELAYS[attempt];
+                attempt += 1;
+                if wait_retry(delay, should_yield) {
+                    return Err(ReadStop::Yielded);
+                }
+            }
+            Err(e) => return Err(ReadStop::Failed(e)),
+        }
+    }
 }
 
 /// The keyframe at `at` (within `SAME_FRAME`), with any packets after it that carry the
@@ -2003,6 +2107,122 @@ mod tests {
         let pts = strip.pts_us.unwrap();
         assert_eq!(pts.first(), Some(&0));
         assert_eq!(pts.last(), Some(&630_000_000));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Wraps a ByteSource and injects transient `WouldBlock` (`os error 11`) errors after
+    /// `skip_reads` successful `read_at` calls, for `remaining_fails` attempts (or forever if
+    /// `usize::MAX`).
+    struct FlakySource {
+        inner: Source,
+        skip_reads: usize,
+        seen: std::sync::atomic::AtomicUsize,
+        remaining_fails: std::sync::atomic::AtomicUsize,
+        hits: std::sync::atomic::AtomicUsize,
+    }
+
+    impl coreplayer::io::ByteSource for FlakySource {
+        fn len(&self) -> Option<u64> {
+            self.inner.len()
+        }
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> coreplayer::Result<usize> {
+            let n = self.seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n >= self.skip_reads {
+                let left = self
+                    .remaining_fails
+                    .load(std::sync::atomic::Ordering::SeqCst);
+                if left > 0 {
+                    if left != usize::MAX {
+                        self.remaining_fails
+                            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    self.hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    return Err(Error::Io(std::io::Error::new(
+                        std::io::ErrorKind::WouldBlock,
+                        "simulated cloud read timeout (os error 11)",
+                    )));
+                }
+            }
+            self.inner.read_at(offset, buf)
+        }
+    }
+
+    fn open_read_count(clip: &Path, chunk: usize) -> usize {
+        let probe = Arc::new(FlakySource {
+            inner: file_src(clip),
+            skip_reads: usize::MAX,
+            seen: std::sync::atomic::AtomicUsize::new(0),
+            remaining_fails: std::sync::atomic::AtomicUsize::new(0),
+            hits: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let d = coreplayer::container::open_with_chunk(probe.clone(), chunk).unwrap();
+        assert!(!d.keyframes().is_empty());
+        probe.seen.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[test]
+    fn transient_keyframe_read_error_retries_and_finishes_strip() {
+        if !audio_decode::available() {
+            return;
+        }
+        let dir = test_dir("transient_retry");
+        let clip = Path::new(env!("CARGO_MANIFEST_DIR")).join("../core/tests/data/clip.mkv");
+        let chunk = 4096;
+        let open_reads = open_read_count(&clip, chunk);
+        let flaky = Arc::new(FlakySource {
+            inner: file_src(&clip),
+            skip_reads: open_reads + 1,
+            seen: std::sync::atomic::AtomicUsize::new(0),
+            remaining_fails: std::sync::atomic::AtomicUsize::new(2),
+            hits: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let opts = Options {
+            chunk,
+            require_index: true,
+            ..Options::default()
+        };
+        let out = generate(flaky.clone(), "flaky_ok", &dir, &opts, &|| false);
+        assert!(
+            matches!(out, GenOutcome::Done { frames } if frames > 0),
+            "{out:?}"
+        );
+        assert_eq!(flaky.hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persistent_transient_error_saves_partial_batch_and_returns_transient_failed() {
+        if !audio_decode::available() {
+            return;
+        }
+        let dir = test_dir("transient_partial");
+        let clip = Path::new(env!("CARGO_MANIFEST_DIR")).join("../core/tests/data/clip.mkv");
+        let chunk = 4096;
+        let open_reads = open_read_count(&clip, chunk);
+        // Let the first few keyframe reads inside a single large batch succeed, then fail
+        // permanently with a transient `WouldBlock`: those keyframes must still be decoded and
+        // checkpointed to `.part` before returning `GenOutcome::TransientFailed`.
+        let flaky = Arc::new(FlakySource {
+            inner: file_src(&clip),
+            skip_reads: open_reads + 1,
+            seen: std::sync::atomic::AtomicUsize::new(0),
+            remaining_fails: std::sync::atomic::AtomicUsize::new(usize::MAX),
+            hits: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let opts = Options {
+            batch_size: 64,
+            chunk,
+            require_index: true,
+            ..Options::default()
+        };
+        let out = generate(flaky, "flaky_part", &dir, &opts, &|| false);
+        assert!(matches!(out, GenOutcome::TransientFailed(_)), "{out:?}");
+        let cp = part_path(&dir, "flaky_part");
+        let (_, info) = checkpoint_info(&cp, Some("flaky_part")).expect("partial checkpoint saved");
+        assert!(
+            info.frames > 0 && info.done < info.total,
+            "expected partial progress saved: {info:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

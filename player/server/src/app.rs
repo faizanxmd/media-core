@@ -796,6 +796,7 @@ impl App {
             });
             // The cached file stays open while its strip is made.
             let mut _held = None;
+            let mut opts = crate::thumbs_v2::Options::default();
             let src: Source = if let Some(p) = &job.local_path {
                 match FileSource::open(p) {
                     Ok(f) => Arc::new(f),
@@ -811,13 +812,18 @@ impl App {
                     }
                 }
             } else {
+                opts.require_index = true;
                 match self.cloud_thumb_source(job.torbox) {
                     Ok((src, cf)) => {
                         _held = Some(cf);
                         src
                     }
-                    Err(reason) => {
-                        let retry_at = self.skip_thumbs(&job.file_id);
+                    Err((reason, transient)) => {
+                        let retry_at = if transient {
+                            self.skip_thumbs_for(&job.file_id, 120)
+                        } else {
+                            self.skip_thumbs(&job.file_id)
+                        };
                         self.note_thumb_job(&job.file_id, source_kind, |d| {
                             d.state = "failed";
                             d.last_error = Some(safe_thumb_reason(&reason));
@@ -827,7 +833,6 @@ impl App {
                     }
                 }
             };
-            let opts = crate::thumbs_v2::Options::default();
             match crate::thumbs_v2::generate(src, &job.file_id, &v2, &opts, busy) {
                 crate::thumbs_v2::GenOutcome::Done { frames } => {
                     let _ = self.library.set_thumb_count(&job.file_id, frames as i64);
@@ -860,6 +865,27 @@ impl App {
                     });
                     break;
                 }
+                crate::thumbs_v2::GenOutcome::TransientFailed(reason) => {
+                    let safe = safe_thumb_reason(&reason);
+                    let retry_at = self.skip_thumbs_for(&job.file_id, 120);
+                    let cp = crate::thumbs_v2::checkpoint_info(&part, Some(&job.file_id))
+                        .map(|(_, i)| i);
+                    eprintln!(
+                        "core-engine: thumbs paused (retry in 2m) for {}: {safe}",
+                        job.file_id
+                    );
+                    self.note_thumb_job(&job.file_id, source_kind, |d| {
+                        d.state = "failed";
+                        d.last_error = Some(safe);
+                        d.retry_at_unix = Some(retry_at);
+                        if let Some(c) = cp {
+                            d.done = c.done;
+                            d.total = c.total;
+                            d.frames = c.frames;
+                            d.last_progress_unix = c.modified_unix;
+                        }
+                    });
+                }
                 crate::thumbs_v2::GenOutcome::Failed(reason) => {
                     let safe = safe_thumb_reason(&reason);
                     let retry_at = self.skip_thumbs(&job.file_id);
@@ -883,38 +909,37 @@ impl App {
         made
     }
 
-    /// A TorBox file opened through the cache for thumbnails, if it has a keyframe index.
+    /// A TorBox file opened through the cache for thumbnails. Keyframe-index enforcement is
+    /// handled once inside `thumbs_v2::generate` (`Options::require_index`) so the container
+    /// is never parsed twice. Returns `Err((reason, transient))`.
     fn cloud_thumb_source(
         &self,
         torbox: Option<(u64, u64)>,
-    ) -> Result<(Source, Arc<coreplayer::io::CachedFile>), String> {
-        let (tid, fid) = torbox.ok_or_else(|| "missing cloud reference".to_string())?;
+    ) -> Result<(Source, Arc<coreplayer::io::CachedFile>), (String, bool)> {
+        let (tid, fid) = torbox.ok_or_else(|| ("missing cloud reference".to_string(), false))?;
         let tb = self
             .torbox
             .as_ref()
-            .ok_or_else(|| "TorBox not configured".to_string())?;
+            .ok_or_else(|| ("TorBox not configured".to_string(), false))?;
         let cache = self
             .cache
             .as_ref()
-            .ok_or_else(|| "cloud cache disabled".to_string())?;
+            .ok_or_else(|| ("cloud cache disabled".to_string(), false))?;
         let (hash, size, _) = tb
             .file_identity(tid, fid)
-            .ok_or_else(|| "cloud file identity unavailable".to_string())?;
+            .ok_or_else(|| ("cloud file identity unavailable".to_string(), true))?;
         if hash.is_empty() || size == 0 {
-            return Err("empty cloud file identity".into());
+            return Err(("empty cloud file identity".into(), false));
         }
         let (src, cf, _) = tb
             .open_cached_or_direct_source(Some(cache), tid, fid, ReadTier::ProbeOrThumb)
-            .map_err(|e| format!("opening cloud source: {}", e.kind()))?;
-        let cf = cf.ok_or_else(|| "cloud source not cached".to_string())?;
-        let indexed =
-            coreplayer::container::open_with_chunk(src.clone(), crate::thumbs_v2::OPEN_CHUNK)
-                .map_err(|e| format!("reading index: {}", e.kind()))
-                .map(|d| !d.keyframes().is_empty())?;
-        if !indexed {
-            src.cancel();
-            return Err("no keyframe index".into());
-        }
+            .map_err(|e| {
+                (
+                    format!("opening cloud source: {}", e.kind()),
+                    e.is_transient(),
+                )
+            })?;
+        let cf = cf.ok_or_else(|| ("cloud source not cached".to_string(), false))?;
         Ok((src, cf))
     }
 
@@ -925,7 +950,10 @@ impl App {
     }
 
     fn skip_thumbs(&self, file_id: &str) -> i64 {
-        let secs = 3600u64;
+        self.skip_thumbs_for(file_id, 3600)
+    }
+
+    fn skip_thumbs_for(&self, file_id: &str, secs: u64) -> i64 {
         self.skipped_thumbs().insert(
             file_id.to_string(),
             Instant::now() + Duration::from_secs(secs),

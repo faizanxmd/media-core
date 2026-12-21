@@ -42,6 +42,9 @@ use std::time::{Duration, Instant, SystemTime};
 
 /// How long a server that fails outright is tried again before the error counts.
 const RETRY_FOR: Duration = Duration::from_secs(8);
+/// Minimum retries for a transient short-range failure (e.g. a single hung CDN socket that
+/// hit `STREAM_SILENCE` already exceeds `RETRY_FOR`, so it still gets fresh retries).
+const SHORT_RETRIES: u32 = 2;
 /// The stream counts what it reads in steps this big, so waiting readers see progress.
 const PROGRESS_STEP: usize = 16 << 10;
 /// Longest the stream's socket may stay silent before it reconnects.
@@ -1002,7 +1005,7 @@ impl Retry {
         }
     }
     fn after(&mut self, e: &Error) -> Option<Duration> {
-        if !e.is_transient() || self.since.elapsed() >= RETRY_FOR {
+        if !e.is_transient() || (self.n >= SHORT_RETRIES && self.since.elapsed() >= RETRY_FOR) {
             return None;
         }
         self.n += 1;
@@ -2357,7 +2360,7 @@ impl Core {
                 .request(
                     from + got as u64,
                     Some(to),
-                    self.opts.read_timeout,
+                    self.opts.read_timeout.min(STREAM_SILENCE),
                     |sock| {
                         let mut s = self.lock();
                         match sock.try_clone() {
@@ -3158,6 +3161,8 @@ mod tests {
         pause_for: Duration,
         /// Cut off the first bounded request of 1 MiB or more after 64 KiB.
         drop_big_range: bool,
+        /// Stall the very first bounded short-range request once before headers.
+        short_stall_once: bool,
         once: Arc<AtomicBool>,
     }
 
@@ -3233,6 +3238,10 @@ mod tests {
             });
             if !cfg.head_delay.is_zero() {
                 thread::sleep(cfg.head_delay);
+            }
+            if cfg.short_stall_once && to.is_some() && !cfg.once.swap(true, Ordering::SeqCst) {
+                thread::sleep(Duration::from_secs(10));
+                return;
             }
             if to.is_none() {
                 if let Some(code) = cfg.open_status {
@@ -4260,6 +4269,33 @@ mod tests {
         );
         assert!(took < Duration::from_secs(3), "{took:?}");
         assert!(still, "the thumbnails ended first: the test proves nothing");
+    }
+
+    #[test]
+    fn a_hung_short_fetch_retries_and_succeeds() {
+        let data = Arc::new(pattern(512 << 10));
+        let m = mock(
+            data.clone(),
+            MockCfg {
+                short_stall_once: true,
+                ..Default::default()
+            },
+        );
+        let dir = TempDir::new("cache-short-retry");
+        let mut cfg = config(&dir.0, 64 << 10);
+        cfg.http.read_timeout = Duration::from_millis(600);
+        let mgr = CacheManager::new(cfg);
+        let f = mgr
+            .open(
+                CacheKey::new("film-short-retry", data.len() as u64),
+                &m.url("/f"),
+            )
+            .unwrap();
+        let thumb = f.open_source(ReadTier::ProbeOrThumb);
+        // The first short-range request stalls past read_timeout (simulating a hung CDN
+        // socket / os error 11); fetch_chunks retries on a fresh connection and succeeds.
+        read_one(&thumb, &data, 200_000, 4096);
+        assert!(m.count() >= 2, "{:?}", m.asked());
     }
 
     #[test]
