@@ -270,7 +270,9 @@ fn rapid_seeks_under_a_tight_window_settle_on_the_last() {
     while last_ok.is_none() {
         assert!(Instant::now() < until, "the last seek was never answered");
         match c.next(Duration::from_millis(300)) {
-            Some(ServerMsg::SeekOk { gen: 50, keyframe }) => last_ok = Some(keyframe),
+            Some(ServerMsg::SeekOk {
+                gen: 50, keyframe, ..
+            }) => last_ok = Some(keyframe),
             Some(_) => {}
             // Stuck behind a full window of stale packets: acknowledge them.
             None => c.ack(),

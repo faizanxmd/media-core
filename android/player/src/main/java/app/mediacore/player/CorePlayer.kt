@@ -307,6 +307,16 @@ class CorePlayer(
         NativePlayer.scrub(h, ms.coerceAtLeast(0) * 1000)
     }
 
+    /**
+     * Where a drag shown with thumbnails (no picture asked for) rests now. Over `core://`, a server that takes it
+     * warms its cache there once the drag settles, so the landing that follows starts sooner. Nothing moves: not
+     * the picture, the clock or the position. Cheap; call it as the drag moves.
+     */
+    fun scrubHint(ms: Long) {
+        val h = session?.handle?.takeIf { it != 0L } ?: return
+        NativePlayer.scrubHint(h, ms.coerceAtLeast(0) * 1000)
+    }
+
     /** Ends a drag at [ms], at the keyframe before it (or, [exact], the very frame), playing or paused as set. */
     fun commitScrub(ms: Long, exact: Boolean) {
         val us = ms.coerceAtLeast(0) * 1000

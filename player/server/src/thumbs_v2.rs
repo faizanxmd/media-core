@@ -161,7 +161,12 @@ pub fn generate(
     let part = part_path(v2_dir, file_id);
     match generate_strip(src, file_id, Some(&part), opts, should_yield) {
         Ok(g) => match write_atomic_private(&strip_path(v2_dir, file_id), &g.bin) {
-            Ok(()) => GenOutcome::Done { frames: g.frames },
+            Ok(()) => {
+                // Playback may have started one again before the strip landed.
+                let _g = checkpoint_lock();
+                let _ = std::fs::remove_file(&part);
+                GenOutcome::Done { frames: g.frames }
+            }
             Err(e) => GenOutcome::Failed(format!("writing the strip: {e}")),
         },
         Err(stop) => stop,
@@ -202,32 +207,40 @@ pub fn generate_strip(
     }
     let total = picks.len();
     let header = checkpoint_header(file_id, &picks, src_len);
-    let (mut done, valid) = match checkpoint {
-        Some(cp) => load_checkpoint(cp, &header),
-        None => (HashMap::new(), 0),
+    let mut done = match checkpoint {
+        Some(cp) => {
+            let _g = checkpoint_lock();
+            load_checkpoint(cp, &header).0
+        }
+        None => HashMap::new(),
     };
-    let mut writer = checkpoint.and_then(|cp| open_checkpoint_writer(cp, &header, valid));
 
     demux.select(&[track.id]);
     let (mut batch_runs, mut single_runs) = (0usize, 0usize);
-    let remaining: Vec<Us> = picks
-        .iter()
-        .copied()
-        .filter(|p| !done.contains_key(&p.0))
-        .collect();
-    for chunk in remaining.chunks(opts.batch_size.max(1)) {
-        let yielded = || GenOutcome::Yielded {
+    let batch_size = opts.batch_size.max(1);
+    loop {
+        // Picked afresh each batch: playback may have saved some keyframes meanwhile.
+        let chunk: Vec<Us> = picks
+            .iter()
+            .copied()
+            .filter(|p| !done.contains_key(&p.0))
+            .take(batch_size)
+            .collect();
+        if chunk.is_empty() {
+            break;
+        }
+        let yielded = |done: &HashMap<i64, Option<Vec<u8>>>| GenOutcome::Yielded {
             done: done.len(),
             total,
         };
         if should_yield() {
-            return Err(yielded());
+            return Err(yielded(&done));
         }
         // Read the batch's keyframes.
         let mut aus: Vec<(Us, Option<Vec<u8>>)> = Vec::with_capacity(chunk.len());
-        for &p in chunk {
+        for &p in &chunk {
             if should_yield() {
-                return Err(yielded());
+                return Err(yielded(&done));
             }
             let pkt = read_keyframe(demux.as_mut(), p, track.id)
                 .map_err(|e| fail("reading a keyframe", e))?;
@@ -235,7 +248,7 @@ pub fn generate_strip(
         }
         // Decode the ones that could be read.
         let inputs: Vec<&[u8]> = aus.iter().filter_map(|(_, a)| a.as_deref()).collect();
-        let decoded = match decode(&framer, &inputs, opts, should_yield) {
+        let decoded = match decode(&framer, &inputs, opts.ffmpeg_timeout, should_yield) {
             Decoded::Pictures {
                 pictures,
                 batch,
@@ -245,45 +258,174 @@ pub fn generate_strip(
                 single_runs += singles;
                 pictures
             }
-            Decoded::Yielded => return Err(yielded()),
+            Decoded::Yielded => return Err(yielded(&done)),
         };
         let mut decoded = decoded.into_iter();
         let records: Vec<(i64, Option<Vec<u8>>)> = aus
             .into_iter()
             .map(|(p, au)| (p.0, au.and_then(|_| decoded.next().flatten())))
             .collect();
-        if let Some(f) = writer.as_mut() {
-            append_records(f, &records);
+        match checkpoint.map(|cp| append_checkpoint(cp, &header, &records, Append::Owner)) {
+            Some(Ok(on_disk)) => {
+                done = on_disk;
+                // A record cut short on disk must not lose this run's work.
+                for (pts, jpeg) in records {
+                    done.entry(pts).or_insert(jpeg);
+                }
+            }
+            Some(Err(_)) | None => done.extend(records),
         }
-        done.extend(records);
     }
-    drop(writer);
     if let Some(cp) = checkpoint {
+        let _g = checkpoint_lock();
         let _ = std::fs::remove_file(cp);
     }
 
+    let (bin, frames) = build_strip(&picks, &mut done)?;
+    Ok(Generated {
+        frames,
+        bin,
+        picked: total,
+        batch_runs,
+        single_runs,
+    })
+}
+
+/// The strip from every pick's record, keeping `thumbs.rs`'s rule: most pictures, or none.
+fn build_strip(
+    picks: &[Us],
+    done: &mut HashMap<i64, Option<Vec<u8>>>,
+) -> Result<(Vec<u8>, usize), GenOutcome> {
+    let total = picks.len();
     let mut frames = Vec::with_capacity(total);
     let mut pts = Vec::with_capacity(total);
-    for p in &picks {
+    for p in picks {
         if let Some(Some(jpeg)) = done.remove(&p.0) {
             frames.push(jpeg);
             pts.push(p.0);
         }
     }
-    // As `thumbs.rs`: most pictures, or none at all.
     if frames.is_empty() || frames.len() * 2 < total {
         return Err(GenOutcome::Failed(format!(
             "only {} of {total} keyframes decoded",
             frames.len()
         )));
     }
-    Ok(Generated {
-        frames: frames.len(),
-        bin: thumbs::encode_mct2(INTERVAL_SECS, &frames, &pts),
-        picked: total,
-        batch_runs,
-        single_runs,
-    })
+    let n = frames.len();
+    Ok((thumbs::encode_mct2(INTERVAL_SECS, &frames, &pts), n))
+}
+
+/// What a strip for one file needs, worked out from a keyframe index already in hand (a
+/// playing stream's manifest), so pictures can be saved without opening the file again.
+/// The checkpoint header is the one `generate` writes for the same file, picks and length.
+pub(crate) struct Plan {
+    pub file_id: String,
+    pub video: TrackId,
+    /// Sorted.
+    pub picks: Vec<Us>,
+    pub header: Vec<u8>,
+    framer: Framer,
+}
+
+impl Plan {
+    /// None when no strip can come from this index: no video, no keyframes, an unknown
+    /// codec or a bad id.
+    pub fn from_index(
+        file_id: &str,
+        info: &coreplayer::media::MediaInfo,
+        keyframes: &[Us],
+        src_len: u64,
+    ) -> Option<Plan> {
+        if !valid_id(file_id) {
+            return None;
+        }
+        let track = info.of_kind(Kind::Video).next()?;
+        let framer = Framer::for_track(track).ok()?;
+        let mut kfs = keyframes.to_vec();
+        kfs.sort();
+        kfs.dedup();
+        let picks =
+            thumbs::pick_keyframes(&kfs, info.duration, Us::from_secs(INTERVAL_SECS as i64));
+        if picks.is_empty() {
+            return None;
+        }
+        Some(Plan {
+            header: checkpoint_header(file_id, &picks, src_len),
+            file_id: file_id.to_string(),
+            video: track.id,
+            picks,
+            framer,
+        })
+    }
+
+    /// The pick a keyframe at `pts` stands for (the same tolerance as reading it back).
+    pub fn pick_near(&self, pts: Us) -> Option<Us> {
+        let i = self.picks.partition_point(|&k| k < pts - SAME_FRAME);
+        self.picks
+            .get(i)
+            .copied()
+            .filter(|&k| (k - pts).abs() <= SAME_FRAME)
+    }
+
+    /// Keyframe packets (as the container holds them) to JPEGs, one per input in order: None
+    /// where a packet didn't parse or decode. None overall when `stop` ended it.
+    pub fn decode(
+        &self,
+        packets: &[&[u8]],
+        timeout: Duration,
+        stop: &dyn Fn() -> bool,
+    ) -> Option<Vec<Option<Vec<u8>>>> {
+        let aus: Vec<Option<Vec<u8>>> =
+            packets.iter().map(|p| self.framer.access_unit(p)).collect();
+        let inputs: Vec<&[u8]> = aus.iter().filter_map(|a| a.as_deref()).collect();
+        let Decoded::Pictures { pictures, .. } = decode(&self.framer, &inputs, timeout, stop)
+        else {
+            return None;
+        };
+        let mut pictures = pictures.into_iter();
+        Some(
+            aus.iter()
+                .map(|a| a.as_ref().and_then(|_| pictures.next().flatten()))
+                .collect(),
+        )
+    }
+
+    /// What its checkpoint holds now, when the checkpoint is this plan's.
+    pub fn saved(&self, v2_dir: &Path) -> HashMap<i64, Option<Vec<u8>>> {
+        let _g = checkpoint_lock();
+        load_checkpoint(&part_path(v2_dir, &self.file_id), &self.header).0
+    }
+
+    /// Adds pictures to this plan's checkpoint, starting one when there is none. A
+    /// checkpoint another run started with other picks or another length is left alone.
+    pub fn save(
+        &self,
+        v2_dir: &Path,
+        records: &[(i64, Option<Vec<u8>>)],
+    ) -> std::io::Result<HashMap<i64, Option<Vec<u8>>>> {
+        append_checkpoint(
+            &part_path(v2_dir, &self.file_id),
+            &self.header,
+            records,
+            Append::Join,
+        )
+    }
+
+    /// When every pick has a record, writes the strip and drops the checkpoint: Some(the
+    /// pictures). None while some are missing or when too few decoded (the idle run then
+    /// decides, as it always has).
+    pub fn finish(&self, v2_dir: &Path) -> Option<usize> {
+        let _g = checkpoint_lock();
+        let part = part_path(v2_dir, &self.file_id);
+        let (mut done, _) = load_checkpoint(&part, &self.header);
+        if self.picks.iter().any(|p| !done.contains_key(&p.0)) {
+            return None;
+        }
+        let (bin, frames) = build_strip(&self.picks, &mut done).ok()?;
+        write_atomic_private(&strip_path(v2_dir, &self.file_id), &bin).ok()?;
+        let _ = std::fs::remove_file(&part);
+        Some(frames)
+    }
 }
 
 /// The main video track's keyframe times, sorted: from the index, or by reading the film's
@@ -359,7 +501,7 @@ enum Decoded {
 fn decode(
     framer: &Framer,
     aus: &[&[u8]],
-    opts: &Options,
+    timeout: Duration,
     should_yield: &dyn Fn() -> bool,
 ) -> Decoded {
     if aus.is_empty() {
@@ -370,12 +512,7 @@ fn decode(
         };
     }
     if aus.len() > 1 {
-        match run_ffmpeg(
-            framer,
-            framer.stream(aus),
-            opts.ffmpeg_timeout,
-            should_yield,
-        ) {
+        match run_ffmpeg(framer, framer.stream(aus), timeout, should_yield) {
             Run::Yielded => return Decoded::Yielded,
             Run::Done { ok: true, jpegs } if jpegs.len() == aus.len() => {
                 return Decoded::Pictures {
@@ -389,12 +526,7 @@ fn decode(
     }
     let mut pictures = Vec::with_capacity(aus.len());
     for au in aus {
-        match run_ffmpeg(
-            framer,
-            framer.stream(&[au]),
-            opts.ffmpeg_timeout,
-            should_yield,
-        ) {
+        match run_ffmpeg(framer, framer.stream(&[au]), timeout, should_yield) {
             Run::Yielded => return Decoded::Yielded,
             Run::Done { jpegs, .. } => pictures.push(jpegs.into_iter().next()),
             Run::Failed => pictures.push(None),
@@ -1002,33 +1134,32 @@ pub fn checkpoint_progress(path: &Path, file_id: &str) -> Option<(usize, usize)>
     checkpoint_info(path, Some(file_id)).map(|(_, info)| (info.done, info.total))
 }
 
-/// Opens the checkpoint for appending after its `valid` bytes, or starts it afresh.
-fn open_checkpoint_writer(path: &Path, header: &[u8], valid: u64) -> Option<std::fs::File> {
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    if valid >= header.len() as u64 && valid > 0 {
-        let mut f = opts.open(path).ok()?;
-        f.set_len(valid).ok()?;
-        f.seek(SeekFrom::End(0)).ok()?;
-        Some(f)
-    } else {
-        opts.truncate(true);
-        let mut f = opts.open(path).ok()?;
-        f.write_all(header).ok()?;
-        f.flush().ok()?;
-        Some(f)
-    }
+/// Every change to any checkpoint (the idle run's and playback's) happens under this lock,
+/// so two writers never interleave records or cut each other's off.
+fn checkpoint_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-fn append_records(f: &mut std::fs::File, records: &[(i64, Option<Vec<u8>>)]) {
+/// Who is appending, which decides what happens to a checkpoint with another header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Append {
+    /// The idle run, which read the file itself: it starts the checkpoint afresh.
+    Owner,
+    /// Playback: it adds to a matching checkpoint or starts a missing one, and otherwise
+    /// leaves the file alone.
+    Join,
+}
+
+/// Appends whole records after the checkpoint's last whole record (a record cut short by a
+/// crash is cut off first) and returns everything it then holds. A new checkpoint is written
+/// whole under a temporary name, so a reader never sees half a header.
+fn append_checkpoint(
+    path: &Path,
+    header: &[u8],
+    records: &[(i64, Option<Vec<u8>>)],
+    who: Append,
+) -> std::io::Result<HashMap<i64, Option<Vec<u8>>>> {
     let mut buf = Vec::new();
     for (pts, jpeg) in records {
         buf.extend_from_slice(&pts.to_be_bytes());
@@ -1036,7 +1167,38 @@ fn append_records(f: &mut std::fs::File, records: &[(i64, Option<Vec<u8>>)]) {
         buf.extend_from_slice(&(body.len() as u32).to_be_bytes());
         buf.extend_from_slice(body);
     }
-    let _ = f.write_all(&buf).and_then(|()| f.flush());
+    let _g = checkpoint_lock();
+    let existing = match std::fs::read(path) {
+        Ok(b) => Some(b),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    match existing {
+        Some(bin) if bin.starts_with(header) => {
+            let (mut map, valid) = parse_records(&bin, header.len());
+            let mut f = std::fs::OpenOptions::new().write(true).open(path)?;
+            f.set_len(valid as u64)?;
+            f.seek(SeekFrom::Start(valid as u64))?;
+            f.write_all(&buf)?;
+            f.flush()?;
+            for (pts, jpeg) in records {
+                map.insert(*pts, jpeg.clone());
+            }
+            Ok(map)
+        }
+        Some(_) if who == Append::Join => Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "another run's checkpoint",
+        )),
+        // The strip is made: nothing to add to.
+        None if who == Append::Join && path.with_extension("bin").is_file() => Err(
+            std::io::Error::new(std::io::ErrorKind::AlreadyExists, "the strip is made"),
+        ),
+        _ => {
+            write_atomic_private(path, &[header, &buf].concat())?;
+            Ok(records.iter().cloned().collect())
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1307,9 +1469,13 @@ mod tests {
         let part = part_path(&dir, "f1");
         let picks = [Us::ZERO, Us::from_secs(10), Us::from_secs(20)];
         let header = checkpoint_header("f1", &picks, 1234);
-        let mut f = open_checkpoint_writer(&part, &header, 0).unwrap();
-        append_records(&mut f, &[(0, Some(vec![1, 2, 3])), (10_000_000, None)]);
-        drop(f);
+        append_checkpoint(
+            &part,
+            &header,
+            &[(0, Some(vec![1, 2, 3])), (10_000_000, None)],
+            Append::Owner,
+        )
+        .unwrap();
         let (map, valid) = load_checkpoint(&part, &header);
         assert_eq!(map.len(), 2);
         assert_eq!(map[&0], Some(vec![1, 2, 3]));
@@ -1326,11 +1492,16 @@ mod tests {
         std::fs::write(&part, &raw).unwrap();
         let (map, valid2) = load_checkpoint(&part, &header);
         assert_eq!((map.len(), valid2), (2, valid));
-        let mut f = open_checkpoint_writer(&part, &header, valid2).unwrap();
-        append_records(&mut f, &[(20_000_000, Some(vec![7]))]);
-        drop(f);
+        let on_disk =
+            append_checkpoint(&part, &header, &[(20_000_000, Some(vec![7]))], Append::Join)
+                .unwrap();
         let (map, _) = load_checkpoint(&part, &header);
         assert_eq!(map[&20_000_000], Some(vec![7]));
+        assert_eq!((map.len(), on_disk), (3, map.clone()));
+        // Playback never replaces a checkpoint with another header; the idle run does.
+        let other = checkpoint_header("f1", &picks, 999);
+        assert!(append_checkpoint(&part, &other, &[(0, None)], Append::Join).is_err());
+        assert_eq!(load_checkpoint(&part, &header).0.len(), 3);
 
         // Another file, other picks or another length: started afresh.
         for other in [
@@ -1726,7 +1897,7 @@ mod tests {
         match decode(
             &framer,
             &[&good, &junk, &good],
-            &Options::default(),
+            Options::default().ffmpeg_timeout,
             &|| false,
         ) {
             Decoded::Pictures {
@@ -1777,18 +1948,46 @@ mod tests {
     }
 
     #[test]
+    fn two_writers_appending_at_once_keep_every_whole_record() {
+        let dir = test_dir("two_writers");
+        let part = part_path(&dir, "f1");
+        let picks: Vec<Us> = (0..400).map(|i| Us::from_secs(i * 10)).collect();
+        let header = checkpoint_header("f1", &picks, 1234);
+        // The idle run and playback, interleaving appends of different sizes.
+        std::thread::scope(|s| {
+            for (who, start) in [(Append::Owner, 0usize), (Append::Join, 1)] {
+                let (part, header, picks) = (&part, &header, &picks);
+                s.spawn(move || {
+                    for i in (start..picks.len()).step_by(2) {
+                        let jpeg = vec![i as u8; 1 + (i * 37) % 3000];
+                        // Join can find nothing there yet; it starts the checkpoint itself.
+                        append_checkpoint(part, header, &[(picks[i].0, Some(jpeg))], who).unwrap();
+                    }
+                });
+            }
+        });
+        let (map, valid) = load_checkpoint(&part, &header);
+        assert_eq!(map.len(), picks.len());
+        assert_eq!(valid, std::fs::metadata(&part).unwrap().len());
+        for (i, p) in picks.iter().enumerate() {
+            assert_eq!(map[&p.0], Some(vec![i as u8; 1 + (i * 37) % 3000]));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn regression_64_of_690_checkpoint_reports_progress_and_builds_partial_mct2_strip() {
         let dir = test_dir("cp64_690");
         let file_id = "synthetic_film_64_690";
         let picks: Vec<Us> = (0..690).map(|i| Us::from_secs(i * 10)).collect();
         let hdr = checkpoint_header(file_id, &picks, 45_000_000_000);
         let cp = part_path(&dir, file_id);
-        let mut f = open_checkpoint_writer(&cp, &hdr, 0).unwrap();
         let recs: Vec<(i64, Option<Vec<u8>>)> = (0..64)
             .map(|i| (picks[i].0, Some(vec![0xFF, 0xD8, i as u8, 0xFF, 0xD9])))
             .collect();
-        append_records(&mut f, &recs);
+        append_checkpoint(&cp, &hdr, &recs, Append::Owner).unwrap();
         // Append a truncated trailing record to ensure partial reader ignores it safely.
+        let mut f = std::fs::OpenOptions::new().append(true).open(&cp).unwrap();
         f.write_all(&[0u8; 10]).unwrap();
         drop(f);
 

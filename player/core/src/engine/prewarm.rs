@@ -1,4 +1,4 @@
-//! Prewarm: the film opened, its tracks picked, sought and its first second or two loaded,
+//! Prewarm: the film opened, its tracks picked, sought and its first few seconds loaded,
 //! before the app's Play.
 //!
 //! An app starts one when a press of Play is likely soon: a title page opens, an episode
@@ -240,7 +240,13 @@ impl Prewarm {
                 let _ = t.join(); // it has finished: the result is out
             }
         }
-        res
+        res.map(|result| {
+            let mut warm = result?;
+            if !warm.early {
+                warm.demux.prewarm_idle(false)?;
+            }
+            Ok(warm)
+        })
     }
 }
 
@@ -282,7 +288,11 @@ fn work(inner: &Inner, uri: &str, p: &dyn Platform, opts: &Options) -> Result<Wa
     let target = control::clamp(opts.start_at, info.duration);
     let keyframe = demux.seek(target)?;
     let lead = roles.video.or(roles.audio);
-    let until = target.max(keyframe) + AHEAD.max(opts.start_after);
+    // With time before Play, build the same reserve as a slow landing. Play
+    // can still take over immediately, even before the first packet arrives.
+    let until = target.max(keyframe) + AHEAD.max(opts.start_reserve());
+    let mut lead_until = Us::MIN;
+    let mut audio_until = Us::MIN;
     let cap = MAX_BYTES.min(opts.buffer_bytes / 2);
     let (mut packets, mut bytes): (Vec<Packet>, usize) = (Vec::new(), 0);
     let (mut ended, mut early) = (false, false);
@@ -302,15 +312,27 @@ fn work(inner: &Inner, uri: &str, p: &dyn Platform, opts: &Options) -> Result<Wa
             }
             Err(e) => return Err(e),
         };
-        let reached = Some(p.track) == lead && p.pts >= until;
         if Some(p.track) == lead {
-            lock(&inner.slot).loaded = (p.pts - target).max(Us::ZERO);
+            lead_until = lead_until.max(p.pts);
+            lock(&inner.slot).loaded = (lead_until - target).max(Us::ZERO);
         }
+        if Some(p.track) == roles.audio {
+            audio_until = audio_until.max(p.pts);
+        }
+        // Interleaved audio can trail the picture. Bound the wait for a track
+        // with a gap, in addition to the byte cap and the early handover above.
+        let reached = lead_until >= until
+            && (roles.audio.is_none()
+                || audio_until >= until
+                || lead_until >= until + Us::from_secs(2));
         bytes += p.data.len();
         packets.push(p);
         if reached || bytes >= cap || lead.is_none() {
             break;
         }
+    }
+    if !early {
+        demux.prewarm_idle(true)?;
     }
     Ok(Warm {
         source,

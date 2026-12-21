@@ -24,6 +24,9 @@ pub(super) enum Msg {
     Skip(Us),
     /// The drag ended here: play on from it.
     CommitScrub(Us, SeekMode),
+    /// Where a drag shown by the app's own thumbnails rests: a hint for the source to fetch
+    /// ahead, which moves nothing here.
+    ScrubHint(Us),
     Audio(TrackId),
     Subtitle(Option<TrackId>),
     Stop,
@@ -43,6 +46,10 @@ pub(super) enum Msg {
     },
     /// Frames stopped coming out of the video decoder while it had input.
     VideoStall {
+        gen: u64,
+    },
+    /// The server had to wait for missing bytes at this generation's seek.
+    SeekCacheMiss {
         gen: u64,
     },
     LoaderEnded {

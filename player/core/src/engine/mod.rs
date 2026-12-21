@@ -10,13 +10,13 @@
 //!
 //! Each arrow is a queue tagged with a seek generation. A seek is: bump the generation, clear the
 //! queues, point the loader at the keyframe. Lanes see the new generation, flush, and drop what
-//! comes before the target. Control starts the clock when every lane has its first output.
+//! comes before the target. Control starts the clock when the lanes and the playback reserve are ready.
 //!
 //! Two things make it feel quicker than it is:
 //!
 //! - **Prewarm**: on a title page (or near the end of an episode) the app starts a `Prewarm`.
 //!   It opens the film, picks the tracks, seeks to where playing will start and loads the
-//!   first second or two, all before Play. `Player::open_prepared` takes that live session
+//!   first few seconds, all before Play. `Player::open_prepared` takes that live session
 //!   as it is, so Play goes straight to the decoders.
 //! - **Scrubbing**: `Player::scrub` shows the keyframe at or before each point the app drags
 //!   to, one picture per step (over `core://` the server sends just that packet), with the
@@ -97,6 +97,14 @@ impl Default for Options {
 }
 
 impl Options {
+    /// Shared by prewarm and cold landings. Leave headroom for interleaved
+    /// audio before the loader stops at its video limit.
+    fn start_reserve(&self) -> Us {
+        self.resume_after
+            .min(Us(self.buffer_ahead.0 / 2))
+            .max(self.start_after)
+    }
+
     /// The most the buffers above can hold, together.
     pub fn memory(&self) -> usize {
         self.buffer_bytes
@@ -466,6 +474,13 @@ impl Player {
         self.core.diag.command(diag::Command::Scrub, Some(to.0));
         *lock(&self.core.asked) = Some(to);
         self.core.send(Msg::Scrub(to));
+    }
+    /// Says a drag the app shows with its own thumbnails rests near `to`, so the source can
+    /// fetch what a landing there needs ahead of time (over `core://`, a server that lists
+    /// `FEATURE_SCRUB_HINT` warms its cache once the drag settles). Nothing moves: not the
+    /// picture, the clock or the position. Cheap; call it as the drag moves.
+    pub fn scrub_hint(&self, to: Us) {
+        self.core.send(Msg::ScrubHint(to));
     }
     /// Ends a drag at `to`: playing (or paused, as the app had it) from there, with sound,
     /// subtitles and the picture in step.

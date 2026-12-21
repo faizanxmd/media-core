@@ -78,7 +78,7 @@ struct State {
     /// The tracks wanted, when selected.
     selected: Option<Vec<TrackId>>,
     /// The server's answer to the current seek.
-    seek_ok: Option<Us>,
+    seek_ok: Option<(Us, bool)>,
     /// The current seek's stream has ended.
     eof: bool,
     /// The server reported this since the current seek.
@@ -155,6 +155,21 @@ impl CoreStreamSource {
             out.sock = None;
             Error::Io(e)
         })
+    }
+
+    /// A scrub hint on whatever connection is open now; none open, or a write that fails,
+    /// drops it (advice only: the reads find a broken connection as they would without it).
+    fn hint(&self, to: Us) {
+        let mut buf = Vec::with_capacity(16);
+        if proto::write_client(&mut buf, &ClientMsg::ScrubHint { to }).is_err() {
+            return;
+        }
+        let mut out = self.out.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(mut s) = out.sock.as_ref() {
+            if s.write_all(&buf).is_err() {
+                out.sock = None;
+            }
+        }
     }
 
     /// Takes the sending end out of use (the connection broke, or is being replaced).
@@ -594,7 +609,7 @@ impl CoreStreamDemuxer {
             if self.src.stopped(&st) || st.interrupts != wake {
                 return Err(Error::Cancelled);
             }
-            if let Some(kf) = st.seek_ok {
+            if let Some((kf, _)) = st.seek_ok {
                 return Ok(kf);
             }
             if let Some((code, m)) = &st.failed {
@@ -694,6 +709,36 @@ fn changed(was: &MediaInfo, now: &MediaInfo) -> Option<String> {
 }
 
 impl Demuxer for CoreStreamDemuxer {
+    fn scrub_hints(&self) -> Option<crate::container::ScrubHints> {
+        if self.features & proto::FEATURE_SCRUB_HINT == 0 {
+            return None;
+        }
+        let src = Arc::downgrade(&self.src);
+        Some(Arc::new(move |to| {
+            if let Some(src) = src.upgrade() {
+                src.hint(to);
+            }
+        }))
+    }
+
+    fn seek_cache_miss(&self) -> bool {
+        self.src.lock().seek_ok.is_some_and(|(_, miss)| miss)
+    }
+
+    fn prewarm_idle(&mut self, idle: bool) -> Result<()> {
+        if self.features & proto::FEATURE_PREWARM_IDLE != 0 {
+            self.send(&ClientMsg::PrewarmIdle(idle))?;
+            if !idle {
+                // Time spent on the title page is not a network throughput sample.
+                let mut st = self.src.lock();
+                st.rate_at = Instant::now();
+                st.rate_bytes = 0;
+                st.stats.rate = 0;
+            }
+        }
+        Ok(())
+    }
+
     fn info(&self) -> &MediaInfo {
         &self.info
     }
@@ -910,8 +955,12 @@ fn read_loop(src: Arc<CoreStreamSource>, epoch: u64, sock: TcpStream) {
                 }
                 st = src.wait(st);
             },
-            ServerMsg::SeekOk { gen, keyframe } if gen == st.gen => {
-                st.seek_ok = Some(keyframe);
+            ServerMsg::SeekOk {
+                gen,
+                keyframe,
+                cache_miss,
+            } if gen == st.gen => {
+                st.seek_ok = Some((keyframe, cache_miss));
                 // The server has moved to `gen`: no packets of the old generation follow.
                 st.keep = None;
                 src.cv.notify_all();

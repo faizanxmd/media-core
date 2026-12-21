@@ -13,7 +13,7 @@ use super::loader::{self, LoaderControl, Primed, Roles};
 use super::prewarm::{Prewarm, Warm};
 use super::select::{self, Prefs, VideoSetup};
 use super::{audio, subs, video, Event, Opened, Options, Phase, SeekMode};
-use crate::container::Demuxer;
+use crate::container::{Demuxer, ScrubHints};
 use crate::error::{Error, Result};
 use crate::io::Source;
 use crate::media::{Kind, MediaInfo, TrackId};
@@ -36,6 +36,27 @@ const GIVE_UP: Duration = Duration::from_secs(20);
 const DEAD_WAIT: Duration = Duration::from_secs(1);
 /// Running dry again within this long of the last resume counts as the same bad patch.
 const REBUFFER_WINDOW: Duration = Duration::from_secs(60);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StartKind {
+    Normal,
+    FileNavigation,
+    CacheMiss,
+}
+
+/// TV traces showed fast landings within 460 ms. After a slower file seek the
+/// ordinary 800 ms start leaves only 300 ms before underrun. Keep showing the
+/// first picture immediately, but build the recovery reserve before rolling.
+/// Elapsed time includes decoding and is not evidence of a network fault.
+fn start_need(opts: &Options, start: StartKind, elapsed: Duration) -> Us {
+    if start == StartKind::CacheMiss
+        || (start == StartKind::FileNavigation && elapsed >= Duration::from_millis(500))
+    {
+        opts.start_reserve()
+    } else {
+        opts.start_after
+    }
+}
 
 /// How much to load ahead before resuming after running dry for the `streak`th time in a bad
 /// patch: more each time, so a weak link plays in longer runs instead of stuttering.
@@ -65,6 +86,8 @@ struct Ctl {
     core: Arc<Core>,
     info: Arc<MediaInfo>,
     loader: Arc<LoaderControl>,
+    /// Where a thumbnail drag's place goes, when the source takes it.
+    hints: Option<ScrubHints>,
     roles: Roles,
     /// The video and audio lanes: they own the decoders.
     lanes: Vec<JoinHandle<()>>,
@@ -77,6 +100,7 @@ struct Ctl {
     stream: u64,
     target: Us,
     mode: SeekMode,
+    start_kind: StartKind,
     rebuffering: bool,
     /// Times run dry in the current bad patch, and when playing last resumed after one.
     rebuffers: u32,
@@ -408,6 +432,7 @@ fn open_with(core: &Arc<Core>, source: Source, demux: Box<dyn Demuxer>) -> Resul
     }));
     let keyframes = demux.keyframes().to_vec();
     let can_reread = demux.can_reread();
+    let hints = demux.scrub_hints();
 
     let loader = Arc::new(LoaderControl::default());
     let (mut lanes, mut others) = (Vec::new(), Vec::new());
@@ -473,6 +498,7 @@ fn open_with(core: &Arc<Core>, source: Source, demux: Box<dyn Demuxer>) -> Resul
         core: core.clone(),
         info,
         loader,
+        hints,
         roles,
         lanes,
         others,
@@ -481,6 +507,7 @@ fn open_with(core: &Arc<Core>, source: Source, demux: Box<dyn Demuxer>) -> Resul
         stream: 0,
         target: Us::ZERO,
         mode: SeekMode::Exact,
+        start_kind: StartKind::Normal,
         rebuffering: false,
         rebuffers: 0,
         resumed_at: None,
@@ -556,6 +583,12 @@ impl Ctl {
                 }
             }
             Msg::Scrub(to) => self.scrub(to),
+            // Never the playhead, the clock or a generation: only the source hears it.
+            Msg::ScrubHint(to) => {
+                if let Some(h) = &self.hints {
+                    h(self.clamp(to));
+                }
+            }
             Msg::Skip(delta) => self.skip(delta),
             // Letting go of a drag is a seek: from the buffer if it can, else the file.
             Msg::Seek(to, mode) | Msg::CommitScrub(to, mode) => {
@@ -568,7 +601,8 @@ impl Ctl {
                     self.core.log(&format!("seek to {to}: in the buffer"));
                 } else {
                     self.core.log(&format!("seek to {to}: from the file"));
-                    self.seek(to, mode)
+                    self.seek(to, mode);
+                    self.start_kind = StartKind::FileNavigation;
                 }
             }
             Msg::Audio(id) => self.switch_audio(id),
@@ -601,6 +635,9 @@ impl Ctl {
                 Kind::Video => self.video_ended = true,
                 _ => self.audio_ended = true,
             },
+            Msg::SeekCacheMiss { gen } if gen == self.gen => {
+                self.start_kind = StartKind::CacheMiss;
+            }
             // After in-buffer seeks the loader may still report under an older generation.
             Msg::LoaderEnded { gen } if gen >= self.stream => self.loader_ended = true,
             // While scrubbing every step starts the decoder again anyway.
@@ -727,6 +764,7 @@ impl Ctl {
             self.core
                 .log(&format!("skip {delta} to {to} ({mode:?}): from the file"));
             self.seek(to, mode);
+            self.start_kind = StartKind::FileNavigation;
         }
     }
 
@@ -940,6 +978,7 @@ impl Ctl {
         self.loader.regen(new);
         self.target = to;
         self.mode = mode;
+        self.start_kind = StartKind::Normal;
         self.rebuffering = false;
         self.video_ready = None;
         self.audio_ready = !self.has_audio();
@@ -993,6 +1032,7 @@ impl Ctl {
         self.loader_dead = None;
         self.target = to;
         self.mode = mode;
+        self.start_kind = StartKind::Normal;
         self.rebuffering = false;
         self.video_ready = None;
         self.audio_ready = !self.has_audio();
@@ -1082,7 +1122,7 @@ impl Ctl {
                         self.core.opts.buffer_ahead,
                     )
                 } else {
-                    self.core.opts.start_after
+                    start_need(&self.core.opts, self.start_kind, self.seek_at.elapsed())
                 };
                 // A full byte budget also counts: the loader won't read more until playing
                 // takes some (a high-bitrate scene can fill it short of `need`).
@@ -1379,6 +1419,35 @@ mod tests {
         // clamped.
         let (to, mode) = skip_target(&kfs, s(37.0), s(10.0), dur);
         assert_eq!((to, mode), (s(38.5), SeekMode::Exact));
+    }
+
+    #[test]
+    fn confirmed_misses_and_slow_file_navigation_build_a_recovery_reserve() {
+        let mut opts = Options::default();
+        let slow = Duration::from_millis(500);
+        assert_eq!(
+            start_need(&opts, StartKind::CacheMiss, Duration::ZERO),
+            opts.resume_after
+        );
+        assert_eq!(start_need(&opts, StartKind::Normal, slow), opts.start_after);
+        assert_eq!(
+            start_need(&opts, StartKind::FileNavigation, Duration::from_millis(499)),
+            opts.start_after
+        );
+        assert_eq!(
+            start_need(&opts, StartKind::FileNavigation, slow),
+            opts.resume_after
+        );
+        opts.buffer_ahead = Us::from_secs(2);
+        assert_eq!(
+            start_need(&opts, StartKind::FileNavigation, slow),
+            Us::from_secs(1)
+        );
+        opts.buffer_ahead = Us::from_secs(1);
+        assert_eq!(
+            start_need(&opts, StartKind::FileNavigation, slow),
+            opts.start_after
+        );
     }
 
     #[test]

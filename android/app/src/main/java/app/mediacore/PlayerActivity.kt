@@ -134,6 +134,10 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
     private var holdFrom = Mode.Hidden
     private var holdResume = false
     private var holdOrigin = 0L // where you were before skipping or scrubbing: Back returns here
+    private var tapKey = 0 // key held down since tapSkip so a late settle keeps the pre-tap holdOrigin
+    private var tapDownTime = -1L
+    private var tapSettled = false // settle fired while tapKey stayed down
+    private var holdSettled = false // this hold inherited an already-dispatched tap skip
     private var holding = false // the key is down right now; the playhead stays after it comes up
     // live scrubbing: the picture on screen follows the held position (Core Player shows its keyframes)
     private var scrubbedLive = false // a scrub is showing: the next landing ends it
@@ -379,6 +383,7 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
 
 
     override fun togglePlay() {
+        clearTapOrigin()
         if (st.scrub != null && st.mode != Mode.Scrub) {
             ui.removeCallbacks(settle)
             settle.run()
@@ -395,18 +400,27 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         st.playing = player.playWhenReady
     }
 
+    private fun clearTapOrigin() {
+        tapKey = 0
+        tapDownTime = -1L
+        tapSettled = false
+    }
+
     /**
      * A press of Left/Right, as streaming apps do it: the turning mark adds up 10 s per tap immediately, and a single
      * keyframe seek fires once the taps pause (350 ms). Coalescing avoids hammering the hardware decoder with
      * back-to-back flushes on high-bitrate 4K/DV files, and cancels cleanly if the press turns into a hold.
      */
-    private fun tapSkip(dir: Int) {
+    private fun tapSkip(dir: Int, key: Int, downTime: Long) {
         ui.removeCallbacks(settle)
         ui.removeCallbacks(commit)
         ui.removeCallbacks(hideSeek)
         ui.removeCallbacks(autoHide)
         ui.removeCallbacks(clearSkipped)
         if (st.scrub == null) { holdOrigin = player.currentPosition; st.scrubFrom = holdOrigin }
+        tapKey = key
+        tapDownTime = downTime
+        tapSettled = false
         val from = st.scrub ?: player.currentPosition
         val to = (from + dir * 10_000L).coerceIn(0, maxOf(0, st.dur - 1000))
         st.scrub = to
@@ -423,6 +437,8 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         val to = st.scrub ?: return@Runnable
         if (scrubbedLive) seekSync(to) else skipTo(to)
         st.scrub = null
+        // Keep holdOrigin only while the key from this tap is still down so a late hold can return to it.
+        tapSettled = tapKey != 0 && abs(to - holdOrigin) > 1500
         refresh()
         if (st.mode == Mode.Full) poke()
     }
@@ -431,7 +447,7 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
      * Left/Right held: the film holds still and the picture strip takes over. It stays after the key
      * comes up, so you can go back and forth: Left/Right step, a hold scrubs, OK lands and plays, Back cancels.
      */
-    private fun startHold(dir: Int, key: Int) {
+    private fun startHold(dir: Int, key: Int, downTime: Long) {
         ui.removeCallbacks(clearSkipped)
         st.skipped = 0
         ui.removeCallbacks(commit)
@@ -439,12 +455,16 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         ui.removeCallbacks(autoHide)
         holdFrom = st.mode
         holdResume = player.playWhenReady
-        if (st.scrub == null) holdOrigin = player.currentPosition
+        val sameTap = tapKey != 0 && tapKey == key && tapDownTime == downTime
+        val keepOrigin = st.scrub != null || sameTap
+        if (!keepOrigin) { holdOrigin = player.currentPosition; st.scrubFrom = holdOrigin }
+        holdSettled = sameTap && tapSettled
+        clearTapOrigin()
         st.scrub = st.scrub ?: player.currentPosition
         player.playWhenReady = false
         st.mode = Mode.Scrub
         view.subtitleView?.visibility = android.view.View.INVISIBLE
-        st.thumbs?.ensure()
+        st.thumbs?.ensure(scrubbing = true)
         liveScrub(st.scrub) // a tap's target not yet landed: show it now
         runHold(dir, key)
     }
@@ -470,10 +490,11 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
      */
     private fun liveScrub(ms: Long?) {
         if (ms == null || ms == lastLiveMs) return
-        // When scrub thumbnails are ready, keep the picture still under the Netflix-style strip.
-        if (st.thumbs?.ready == true) return
+        // When scrub thumbnails are ready, keep the picture still under the Netflix-style strip,
+        // and let the server warm where the drag rests instead.
+        if (st.thumbs?.covers(ms) == true) { player.scrubHint(ms); return }
         // a held D-pad moves the target many times a second: one keyframe fetch per half second of movement at most
-        if (lastLiveMs >= 0L && abs(ms - lastLiveMs) < 500L) return
+        if (lastLiveMs >= 0L && abs(ms - lastLiveMs) < 500L) { player.scrubHint(ms); return } // still warm where it rests
         lastLiveMs = ms
         scrubbedLive = true
         player.scrubTo(ms)
@@ -481,6 +502,8 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
 
     /** A hold cut short by something else (the next episode, an error): stop it and bring the subtitles back. */
     private fun abandonHold() {
+        clearTapOrigin()
+        holdSettled = false
         scrubbedLive = false // a new item or an error: the session it scrubbed is gone
         lastLiveMs = -1L
         if (st.mode != Mode.Scrub && !holding) return
@@ -495,8 +518,7 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         val store = st.thumbs
         val to = st.scrub
         if (store != null && to != null && st.mode == Mode.Scrub) {
-            val step = store.stepMs.coerceAtLeast(1000L) // the strip's center picture, as ScrubPreview picks it
-            store.landing(to / step * step)?.let { st.scrub = it.coerceIn(0, maxOf(0, st.dur - 1000)) }
+            store.landing(to)?.let { st.scrub = it.coerceIn(0, maxOf(0, st.dur - 1000)) }
         }
         view.subtitleView?.visibility = android.view.View.VISIBLE
         st.focusTo = null
@@ -508,13 +530,16 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
     /** Back: as if nothing happened. */
     private fun cancelHold() {
         stopHold()
+        val settled = holdSettled
+        holdSettled = false
+        clearTapOrigin()
         view.subtitleView?.visibility = android.view.View.VISIBLE
         st.focusTo = null
         st.mode = holdFrom
         st.scrub = null
         // the press that began the hold already jumped 10 s: go back to where you were
         // (a live scrub always lands: it holds the sound until it does)
-        if (scrubbedLive || abs(player.currentPosition - holdOrigin) > 1500) seekSync(holdOrigin)
+        if (scrubbedLive || settled || abs(player.currentPosition - holdOrigin) > 1500) seekSync(holdOrigin, exact = true)
         if (holdResume) player.playWhenReady = true
         poke()
         if (st.mode == Mode.Seek) ui.postDelayed(hideSeek, 1200)
@@ -548,17 +573,17 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
 
     /**
      * Lands on the nearest keyframe: the picture is there at once. An exact seek decodes forward from the keyframe
-     * before, which is the freeze a skip used to have. After a live scrub, this ends it there.
+     * before. Back uses an exact landing to restore the original frame, even after a settled tap.
      */
-    private fun seekSync(to: Long) {
+    private fun seekSync(to: Long, exact: Boolean = false) {
         pendingSeekTo = to
         pendingSeekAt = System.currentTimeMillis()
         navigatedAt = pendingSeekAt
         st.pos = to
-        if (scrubbedLive) {
+        if (scrubbedLive || exact) {
             scrubbedLive = false
             lastLiveMs = -1L
-            player.commitScrub(to, exact = false)
+            player.commitScrub(to, exact = exact)
             seeked(to) // not a Media3 seek: no discontinuity is reported for it
         } else {
             player.seekTo(to) // Core Player lands on the keyframe by default
@@ -591,6 +616,7 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
     private fun cancelSkip() {
         ui.removeCallbacks(settle)
         ui.removeCallbacks(commit)
+        clearTapOrigin()
         st.scrub = null
     }
 
@@ -712,7 +738,7 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
 
     private fun loadThumbs(j: JSONObject?) {
         // pictures for scrubbing: fetched right away at home, only when first needed on a thin link
-        if (j != null) st.thumbs?.load(j.optString("id"), j.optInt("thumbs"), eager = !Api.away)
+        if (j != null) st.thumbs?.load(j.optString("id"), j.optInt("thumbs"), eager = !Api.away, partial = j.optBoolean("thumbs_partial"))
     }
 
     // ---------- lifecycle ----------
@@ -802,6 +828,7 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
                     st.scrub != null && st.mode == Mode.Seek -> { ui.removeCallbacks(commit); st.scrub = null; st.mode = Mode.Hidden } // cancel the seek
                     st.scrub != null -> {
                         ui.removeCallbacks(settle)
+                        clearTapOrigin()
                         if (st.mode == Mode.Hidden) { st.scrub = null; finish() }
                         else { settle.run(); if (st.mode == Mode.Full && player.playWhenReady) st.mode = Mode.Hidden }
                     }
@@ -1306,6 +1333,9 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
             KeyEvent.KEYCODE_VOLUME_UP, KeyEvent.KEYCODE_VOLUME_DOWN, KeyEvent.KEYCODE_VOLUME_MUTE -> return super.dispatchKeyEvent(event)
         }
         if (tv && st.mode == Mode.Scrub) { scrubKeys(event); return true }
+        if (event.action == KeyEvent.ACTION_UP && tapKey != 0 && event.keyCode == tapKey && event.downTime == tapDownTime) {
+            clearTapOrigin()
+        }
         val down = event.action == KeyEvent.ACTION_DOWN
         val first = down && event.repeatCount == 0
         // media keys do the same thing whatever is on screen
@@ -1324,8 +1354,8 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
             val free = st.error == null && st.sheet == null && (st.mode != Mode.Full || st.barFocused || !isDpad)
             if (dir != 0 && free) {
                 if (st.dur <= 0) return true // nothing loaded yet to skip through
-                if (first) tapSkip(dir)
-                else if (down) startHold(dir, event.keyCode)
+                if (first) tapSkip(dir, event.keyCode, event.downTime)
+                else if (down) startHold(dir, event.keyCode, event.downTime)
                 return true
             }
         }

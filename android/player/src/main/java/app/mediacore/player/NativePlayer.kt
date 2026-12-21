@@ -67,6 +67,8 @@ internal object NativePlayer {
     external fun skip(h: Long, deltaUs: Long)
     /** Shows the keyframe at or before [us] while the viewer drags; end the drag with [commitScrub]. */
     external fun scrub(h: Long, us: Long)
+    /** Where a drag shown with thumbnails rests: the source may fetch ahead there; nothing moves. */
+    external fun scrubHint(h: Long, us: Long)
     /** Ends a drag at [us]: playing (or paused) from there, with sound and subtitles in step. */
     external fun commitScrub(h: Long, us: Long, exact: Boolean)
     external fun selectAudio(h: Long, id: Int)

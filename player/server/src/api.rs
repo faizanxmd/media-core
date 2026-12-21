@@ -1333,7 +1333,7 @@ fn evict_file_cache(app: &crate::app::App, req: &Request) -> Response {
     // Refuse if any active playback/stream session is using this file.
     let active_keys: Vec<String> = app
         .activity
-        .active_sessions()
+        .all_sessions()
         .into_iter()
         .map(|s| s.file_key)
         .collect();

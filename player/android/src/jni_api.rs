@@ -397,6 +397,17 @@ pub extern "system" fn Java_app_mediacore_player_NativePlayer_scrub(
     with(h, |p| p.scrub(Us(us.max(0))));
 }
 
+/// Where a drag shown with thumbnails rests: a hint for the source, which moves nothing.
+#[no_mangle]
+pub extern "system" fn Java_app_mediacore_player_NativePlayer_scrubHint(
+    _e: JNIEnv,
+    _c: JClass,
+    h: jlong,
+    us: jlong,
+) {
+    with(h, |p| p.scrub_hint(Us(us.max(0))));
+}
+
 /// Ends a drag at `us`, at the keyframe before it or (`exact`) the very frame.
 #[no_mangle]
 pub extern "system" fn Java_app_mediacore_player_NativePlayer_commitScrub(

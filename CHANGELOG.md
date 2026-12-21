@@ -1,6 +1,14 @@
 # Changelog
 
 ## [Unreleased]
+- Cloud films build their scrub previews from the keyframes playback already downloads, so watched parts need no second download and the background worker only fills in the rest.
+- New local and cloud files wake the background preview worker. TV and phone refresh partial previews on later plays and check for newly available pictures on the first scrub.
+- Core Player and engine keep prepared sessions ready for Play while letting background work and other viewers use the connection to the cloud. Playback diagnostics record when a prewarm rests and when Play takes over.
+- TV: Back during a held skip returns to the original position even if the initial tap already triggered a seek.
+- TV and phone: scrubbing now uses live previews in gaps in a partial strip, shows times for black frames, and snaps only to a decoded preview.
+- TV and phone: when a scrub through a cloud film rests for a moment, the engine fetches the part of the film where it rests into its cache in the background, including while you scrub with thumbnails, so landing there starts sooner. A later rest or a jump calls off what is left of the earlier fetch. It never moves the playhead or watch progress.
+- Core Player: after a confirmed cache miss or slow jump outside the player buffer, show the first picture immediately and load more before playing to reduce freezes just after the jump.
+- Engine: cloud playback reads further ahead when the film's measured bitrate is close to the connection's speed or after the player runs dry (up to 128 MB, or the memory buffer without a disk cache). When the disk cache is full, thumbnail and probe chunks are cleared first, keeping watched parts and resume points of older films longer.
 - Web manager: open shows by season, check season packs in TorBox and queue verified episodes together. Save cloud episodes in bulk or choose a single episode.
 - Web manager: Settings now links to separate pages for activity, release preferences, storage, appearance, devices, connections, playback health, viewing history and the engine.
 - Playback diagnostics & QoE: explicit attempt-to-connection correlation across prewarm handoff, reconnects and retries (with safe legacy fallback that avoids attributing a next prewarm to a closed play), distinguishing session prewarming, engine index warmth and disk cache warmth.

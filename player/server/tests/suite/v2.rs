@@ -1372,3 +1372,93 @@ fn an_attempt_that_went_quiet_is_kept_once_and_its_late_final_report_replaces_it
     assert!(v.get("attempts").unwrap().arr().is_empty());
     drop(s.lib);
 }
+
+#[test]
+fn a_played_cloud_film_gets_its_scrub_strip_without_another_download() {
+    let s = setup(true, |_| {});
+    let app = s.core.app().clone();
+    let cloud = cloud_film(&s).s("id").to_string();
+    let file_id = app.library.cloud_file(7, 3).unwrap().unwrap().file_id;
+    let strip = s.state.join(format!("v2/thumbs/{file_id}.bin"));
+    assert!(!strip.exists());
+
+    // Watched through to the end of the clip.
+    let mut d = CoreStreamDemuxer::open(&s.core.url(&cloud), opts(KEY)).unwrap();
+    let duration = d.info().duration.unwrap();
+    while let Ok(p) = d.read() {
+        if p.pts >= duration {
+            break;
+        }
+    }
+    drop(d);
+    wait_until("the cloud stream let go", 5, || !app.activity.is_playing());
+    let asked = s._cdn.asked.lock().unwrap().len();
+
+    // The keyframes it read become the strip; nothing more is asked of the CDN.
+    assert!(app.thumb_capture.flush(Duration::from_secs(60)));
+    assert_eq!(s._cdn.asked.lock().unwrap().len(), asked);
+    let bin = std::fs::read(&strip).expect("a strip from playback");
+    let src: coreplayer::io::Source =
+        Arc::new(coreplayer::io::FileSource::open(data("clip.mkv").to_str().unwrap()).unwrap());
+    let want = core_engine::thumbs_v2::generate_strip(
+        src,
+        &file_id,
+        None,
+        &core_engine::thumbs_v2::Options::default(),
+        &|| false,
+    )
+    .unwrap();
+    assert_eq!(bin, want.bin);
+    let f = app.library.get_file(&file_id).unwrap().unwrap();
+    assert_eq!(f.thumb_count, want.frames as i64);
+    assert_eq!(app.thumb_capture.stats().finished, 1);
+    let diag = app.thumb_diagnostics();
+    assert_eq!(
+        diag.get("playback_capture").unwrap().n("finished"),
+        1.0,
+        "{}",
+        diag.to_json()
+    );
+    // The idle run finds this strip made and leaves it be (it makes the other files' own).
+    app.generate_thumbs_v2(&|| false);
+    assert_eq!(std::fs::read(&strip).unwrap(), bin);
+    assert!(!s.state.join(format!("v2/thumbs/{file_id}.part")).exists());
+    drop(s.lib);
+}
+
+/// Scrubbing a cloud film warms its cache where the drag settles: once, at the bytes the
+/// film's index says a landing there reads, and not while the drag moves or after a seek
+/// has taken over. A thumbnail drag's hints never move the stream or what was watched.
+#[test]
+fn a_settled_scrub_warms_the_cache_where_it_rests() {
+    use core_engine::media::AHEAD_SETTLE;
+    use coreplayer::Us;
+    let s = setup(true, |_| {});
+    let app = s.core.app().clone();
+    let cloud = cloud_film(&s).s("id").to_string();
+    let mut d = CoreStreamDemuxer::open(&s.core.url(&cloud), opts(KEY)).unwrap();
+    let hint = d.scrub_hints().expect("the server takes scrub hints");
+    let diag = || app.diag.to_json().to_json();
+    let warmed = || diag().matches("scrub_ahead").count();
+    // A drag over thumbnails, a hint every 50 ms: nothing fetched while it moves.
+    for t in [2, 4, 6, 8] {
+        hint(Us::from_secs(t));
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(warmed(), 0, "fetched mid-drag");
+    wait_until("the drag settled", 5, || warmed() == 1);
+    // The keyframe at or before 8 s (keyframes every 2 s from 0.005 s), from its cluster.
+    let text = diag();
+    assert!(text.contains("to_ms=8000 kf_ms=6005 range="), "{text}");
+    std::thread::sleep(AHEAD_SETTLE * 2);
+    assert_eq!(warmed(), 1);
+    // Nothing was streamed or watched for it.
+    assert_eq!(s.core.stats().seeks, 0);
+    assert_eq!(s.core.stats().packets_out, 0);
+    // A hint the player then seeks past is called off: the seek reads those bytes itself.
+    hint(Us::from_secs(3));
+    d.seek(Us::from_secs(1)).unwrap();
+    d.read().unwrap();
+    std::thread::sleep(AHEAD_SETTLE * 3);
+    assert_eq!(warmed(), 1);
+}

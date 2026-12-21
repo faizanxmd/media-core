@@ -4,7 +4,8 @@
 //! or a plain HTTP stream left background jobs (thumbnails, probes, downloads) free to take
 //! the CPU and the network mid-film. Every stream registers here instead: `register` hands
 //! back a `PlaybackGuard` that unregisters when it is dropped (the connection closed, the
-//! thread returned or panicked), so a session can't be left behind.
+//! thread returned or panicked). A prepared connection keeps its registration
+//! while resting but counts as active only while loading or after takeover.
 //!
 //! Background work asks `should_yield_background()` (or a closure / flag from
 //! `yield_check` / `subscribe_yield_flag`) between steps. `is_playing()` is a single atomic
@@ -56,6 +57,7 @@ pub struct ActiveSession {
 
 /// A session in the map, with its byte counter: the stream adds to it without the lock.
 struct Entry {
+    idle: bool,
     session: ActiveSession,
     media_bytes: Arc<AtomicU64>,
 }
@@ -138,7 +140,7 @@ impl ActivityGate {
             .unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Registers a stream; it counts as playing until the guard is dropped. A `CloudCore`
+    /// Registers a stream. Only idle prewarms can release the gate before close. A `CloudCore`
     /// stream counts as cloud; use `register_with` for an HTTP stream of a cloud file.
     pub fn register(
         &self,
@@ -182,15 +184,12 @@ impl ActivityGate {
             map.insert(
                 session_id,
                 Entry {
+                    idle: false,
                     session,
                     media_bytes: media_bytes.clone(),
                 },
             );
-            self.inner.active.fetch_add(1, Ordering::SeqCst);
-            if cloud {
-                self.inner.cloud_active.fetch_add(1, Ordering::SeqCst);
-            }
-            self.inner.flag.store(true, Ordering::SeqCst);
+            self.activate(cloud);
         }
         PlaybackGuard {
             gate: self.clone(),
@@ -204,7 +203,22 @@ impl ActivityGate {
         let Some(e) = map.remove(&session_id) else {
             return;
         };
-        if e.session.cloud {
+        if !e.idle {
+            self.deactivate(e.session.cloud);
+        }
+    }
+
+    // Called only under the sessions lock, including on prewarm handover.
+    fn activate(&self, cloud: bool) {
+        self.inner.active.fetch_add(1, Ordering::SeqCst);
+        if cloud {
+            self.inner.cloud_active.fetch_add(1, Ordering::SeqCst);
+        }
+        self.inner.flag.store(true, Ordering::SeqCst);
+    }
+
+    fn deactivate(&self, cloud: bool) {
+        if cloud {
             self.inner.cloud_active.fetch_sub(1, Ordering::SeqCst);
         }
         if self.inner.active.fetch_sub(1, Ordering::SeqCst) == 1 {
@@ -216,7 +230,7 @@ impl ActivityGate {
         }
     }
 
-    /// Whether any stream (local `core://`, cloud `core://`, HTTP) is open. One atomic load.
+    /// Whether any stream is active (including prewarm loading, excluding idle prewarms). One atomic load.
     pub fn is_playing(&self) -> bool {
         self.inner.active.load(Ordering::SeqCst) > 0
     }
@@ -252,16 +266,21 @@ impl ActivityGate {
         move || gate.should_yield_background()
     }
 
-    /// A shared flag that is true exactly while a stream is open (it doesn't wait out the
+    /// A shared flag that is true exactly while a stream is active (it doesn't wait out the
     /// cooldown: use `yield_check` for that). Every call returns the same flag.
     pub fn subscribe_yield_flag(&self) -> Arc<AtomicBool> {
         self.inner.flag.clone()
     }
 
-    /// Streams open now, oldest first, one per device and file (a player may hold a few
+    /// Active streams, excluding idle prewarms, oldest first, one per device and file (a player may hold a few
     /// connections to the same film: the oldest stands for them).
     pub fn active_sessions(&self) -> Vec<ActiveSession> {
-        let mut all: Vec<ActiveSession> = self.sessions().values().map(Entry::snapshot).collect();
+        let mut all: Vec<ActiveSession> = self
+            .sessions()
+            .values()
+            .filter(|e| !e.idle)
+            .map(Entry::snapshot)
+            .collect();
         all.sort_by_key(|s| (s.started_at, s.session_id));
         let mut out: Vec<ActiveSession> = Vec::with_capacity(all.len());
         for s in all {
@@ -287,6 +306,7 @@ impl ActivityGate {
     pub fn min_play_offset_for_file(&self, file_key: &str) -> Option<u64> {
         self.sessions()
             .values()
+            .filter(|e| !e.idle)
             .map(|e| &e.session)
             .filter(|s| s.file_key == file_key)
             .filter_map(|s| s.play_byte_offset)
@@ -303,6 +323,24 @@ pub struct PlaybackGuard {
 }
 
 impl PlaybackGuard {
+    /// The sender has stopped at a prewarm boundary. Keep the open file visible
+    /// to eviction checks, but release the background gate until the player takes it.
+    pub(crate) fn prewarm_idle(&self, idle: bool) {
+        let mut sessions = self.gate.sessions();
+        let Some(entry) = sessions.get_mut(&self.session_id) else {
+            return;
+        };
+        if entry.idle == idle {
+            return;
+        }
+        entry.idle = idle;
+        if idle {
+            self.gate.deactivate(entry.session.cloud);
+        } else {
+            self.gate.activate(entry.session.cloud);
+        }
+    }
+
     pub fn session_id(&self) -> u64 {
         self.session_id
     }
@@ -352,6 +390,31 @@ impl Drop for PlaybackGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resting_prewarms_leave_other_viewers_active_and_keep_their_identity() {
+        let gate = ActivityGate::new();
+        let flag = gate.subscribe_yield_flag();
+        let warm = gate.register(StreamKind::CloudCore, "film", "A", None);
+        warm.update_position(Some(0), Some(1));
+        let viewer = gate.register(StreamKind::CloudCore, "film", "A", None);
+        viewer.update_position(Some(5000), Some(999));
+        warm.prewarm_idle(true);
+        warm.prewarm_idle(true);
+        assert_eq!(gate.min_play_offset_for_file("film"), Some(999));
+        assert_eq!(gate.active_sessions()[0].session_id, viewer.session_id());
+        assert!(gate.is_cloud_playing() && flag.load(Ordering::SeqCst));
+        drop(viewer);
+        assert!(!gate.is_cloud_playing() && !flag.load(Ordering::SeqCst));
+        assert_eq!(gate.all_sessions().len(), 1);
+        warm.prewarm_idle(false);
+        warm.prewarm_idle(false);
+        assert_eq!(gate.active_sessions()[0].session_id, warm.session_id());
+        warm.prewarm_idle(true);
+        drop(warm);
+        assert!(!gate.is_playing());
+        assert!(gate.all_sessions().is_empty());
+    }
 
     #[test]
     fn each_kind_counts_as_playing_until_its_guard_drops() {

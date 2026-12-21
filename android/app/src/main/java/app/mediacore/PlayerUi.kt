@@ -70,7 +70,6 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.TransformOrigin
@@ -666,15 +665,14 @@ private fun BoxScope.ScrubPreview(st: PlayerState, bar: androidx.compose.runtime
     val shown by animateFloatAsState(if (looking) 1f else 0f, Move.fade(Move.Focus), label = "preview")
     if (shown == 0f) return
     val store = st.thumbs
-    val pictures = store != null && store.ready
     val posMs = st.scrub ?: st.pos
-    if (pictures) {
-        val stepMs = store!!.stepMs.coerceAtLeast(1000L)
+    if (store != null && store.covers(posMs)) {
+        val stepMs = store.stepMs.coerceAtLeast(1000L)
         // read the state inside derivedStateOf: a captured posMs would pin the strip to its first frame
         val step by remember(st, stepMs) { derivedStateOf { (st.scrub ?: st.pos) / stepMs } }
         LaunchedEffect(step) { store.prefetch(step * stepMs) }
         // the time OK lands on: the center picture's own keyframe (MCT2), as landHold picks it; else the held time
-        val landsAt = st.scrub?.let { store.landing(step * stepMs)?.coerceIn(0, maxOf(0, st.dur - 1000)) } ?: posMs
+        val landsAt = st.scrub?.let { store.landing(it)?.coerceIn(0, maxOf(0, st.dur - 1000)) } ?: posMs
         val stripW = STRIP_FRAMES * STRIP_W + (STRIP_FRAMES - 1) * STRIP_GAP // a little wider than the screen
         Column(
             Modifier.align(Alignment.BottomCenter)
@@ -708,16 +706,21 @@ private fun BoxScope.ScrubPreview(st: PlayerState, bar: androidx.compose.runtime
                 val half = STRIP_FRAMES / 2
                 for (delta in -half..half) {
                     val tMs = (step + delta) * stepMs
-                    val valid = tMs in 0L..st.dur
+                    val valid = tMs in 0L..st.dur && store.covers(tMs)
+                    val picture = if (valid) store.at(tMs) else null
                     val center = delta == 0
                     Box(
                         Modifier.size(STRIP_W.px, STRIP_H.px)
                             .graphicsLayer { alpha = if (!valid) 0f else if (center) 1f else 0.65f }
                             .then(if (center) Modifier.softShadow(ShadowKind.Small) else Modifier)
-                            .clip(RoundedCornerShape(4.px)).background(Pal.Raised)
+                            .clip(RoundedCornerShape(4.px))
                             .then(if (center) Modifier.border(3.px, Pal.Ink, RoundedCornerShape(4.px)) else Modifier),
                     ) {
-                        if (valid) ThumbPicture(store, tMs)
+                        if (picture != null) {
+                            Image(picture, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+                        } else if (valid) {
+                            Text(clock(if (center) posMs else tMs), Modifier.align(Alignment.Center), style = ts(24, 30, 600, tabular = true))
+                        }
                     }
                 }
             }
@@ -740,18 +743,6 @@ private fun BoxScope.ScrubPreview(st: PlayerState, bar: androidx.compose.runtime
             Text(clock(posMs), style = ts(34, 40, 700, tabular = true).copy(shadow = ChromeShadow), maxLines = 1)
         }
     }
-}
-
-/**
- * A scrub picture. Until its own frame is read it shows the nearest one already in memory, then the
- * slot's previous one, so a slot never flashes empty or lags far behind.
- */
-@Composable
-private fun ThumbPicture(store: ThumbStore, ms: Long) {
-    val last = remember { arrayOfNulls<ImageBitmap>(1) }
-    val pic = store.at(ms) ?: store.near(ms)
-    pic?.let { last[0] = it }
-    last[0]?.let { Image(it, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop) }
 }
 
 // ---------- audio & subtitles ----------

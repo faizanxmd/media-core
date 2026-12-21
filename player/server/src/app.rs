@@ -123,6 +123,7 @@ struct CatalogState {
     /// The v2 library, brought up to date after every scan.
     library: Arc<Library>,
     events: Arc<Events>,
+    markers: Arc<Markers>,
 }
 
 impl CatalogState {
@@ -138,7 +139,7 @@ impl CatalogState {
         }
         let fresh = Arc::new(Catalog::scan_v2(&self.root, self.state.as_deref()));
         *self.catalog.write().unwrap_or_else(|p| p.into_inner()) = fresh.clone();
-        sync_local(&self.library, &fresh, &self.events);
+        sync_local(&self.library, &fresh, &self.events, &self.markers);
     }
 
     fn refresh_sync(&self, always: bool) {
@@ -182,12 +183,23 @@ impl CatalogState {
 }
 
 /// Brings the library folder's catalog into the v2 library.
-fn sync_local(library: &Library, catalog: &Catalog, events: &Events) {
-    if let Err(e) = library.sync_local_catalog(catalog) {
-        events.add(
-            "library",
-            format!("Couldn't update the library database: {e}"),
-        );
+fn sync_local(library: &Library, catalog: &Catalog, events: &Events, markers: &Markers) {
+    match library.sync_local_catalog(catalog) {
+        Ok(report) => wake_for_new_files(markers, &report),
+        Err(e) => {
+            events.add(
+                "library",
+                format!("Couldn't update the library database: {e}"),
+            );
+        }
+    }
+}
+
+/// The same worker prepares thumbnails, aspect ratios and episode markers.
+/// Wake only after import commits. Repeated catalog reads must not keep it busy.
+fn wake_for_new_files(markers: &Markers, report: &crate::library::SyncReport) {
+    if report.files_created > 0 {
+        markers.nudge();
     }
 }
 
@@ -205,7 +217,7 @@ pub struct App {
     pub profiles: Profiles,
     pub thumbs: Thumbs,
     /// Intros and credits found by listening.
-    pub markers: Markers,
+    pub markers: Arc<Markers>,
     /// Recent problems, for the admin page.
     pub events: Arc<Events>,
     /// How busy the processors are (`/api/system`).
@@ -239,6 +251,8 @@ pub struct App {
     thumbs_v2_skip: Mutex<HashMap<String, Instant>>,
     /// Bounded diagnostic state for background thumbnail jobs.
     thumbs_v2_diag: Mutex<HashMap<String, ThumbJobDiag>>,
+    /// Scrub pictures saved from the keyframes cloud playback already reads.
+    pub thumb_capture: crate::thumbs_capture::Capture,
     torbox_synced: Mutex<Option<Instant>>,
 }
 
@@ -295,7 +309,9 @@ impl App {
         });
         let profiles = Profiles::load(state.as_deref(), watch.clone());
         let thumbs = Thumbs::new(state.as_deref());
-        let markers = Markers::new(state.as_ref().map(|s| s.join("v2")).as_deref());
+        let markers = Arc::new(Markers::new(
+            state.as_ref().map(|s| s.join("v2")).as_deref(),
+        ));
         let setup_path = state.as_ref().map(|s| s.join("setup.code"));
         let events = Arc::new(Events::load(state.as_deref()));
         let library = Arc::new(open_library(state.as_deref(), &events));
@@ -306,8 +322,9 @@ impl App {
                 .map(|s| crate::telemetry::Telemetry::open(&s.join("v2")))
                 .unwrap_or_default(),
         );
-        sync_local(&library, &catalog, &events);
+        sync_local(&library, &catalog, &events, &markers);
         profiles.attach_library(library.clone());
+        let thumb_capture = thumb_capture(state.as_deref(), &library);
         for (profile, w) in profiles.v1_watches() {
             if let Err(e) = library.import_v1_watch(&profile, &w) {
                 events.add(
@@ -329,7 +346,7 @@ impl App {
             watch,
             profiles,
             thumbs,
-            markers,
+            markers: markers.clone(),
             events: events.clone(),
             cpu: Cpu::default(),
             updates: Arc::new(Updates::new("")),
@@ -354,12 +371,14 @@ impl App {
                 scan_mu: Mutex::new(()),
                 refreshing: AtomicBool::new(false),
                 library,
+                markers,
                 events: events.clone(),
             }),
             aspect_lock: Mutex::new(()),
             thumbs_v2_lock: Mutex::new(()),
             thumbs_v2_skip: Mutex::new(HashMap::new()),
             thumbs_v2_diag: Mutex::new(HashMap::new()),
+            thumb_capture,
             torbox_synced: Mutex::new(None),
         }
     }
@@ -421,7 +440,7 @@ impl App {
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
-        sync_local(&self.library, &cat, &self.events);
+        sync_local(&self.library, &cat, &self.events, &self.markers);
     }
 
     /// Brings the TorBox account's videos into the v2 library, as
@@ -437,6 +456,7 @@ impl App {
         let hints = tb.title_hints();
         match self.library.sync_torbox_torrents(&torrents, &hints) {
             Ok(r) => {
+                wake_for_new_files(&self.markers, &r);
                 *self.torbox_synced.lock().unwrap_or_else(|p| p.into_inner()) =
                     Some(Instant::now());
                 Some(r)
@@ -667,6 +687,15 @@ impl App {
         jobs.truncate(32);
         let mut out = Value::obj();
         out.push("jobs", jobs);
+        let c = self.thumb_capture.stats();
+        let mut cap = Value::obj();
+        cap.push("queued", c.queued as i64);
+        cap.push("dropped", c.dropped as i64);
+        cap.push("saved", c.saved as i64);
+        cap.push("undecoded", c.undecoded as i64);
+        cap.push("finished", c.finished as i64);
+        cap.push("skipped", c.skipped as i64);
+        out.push("playback_capture", cap);
         out
     }
 
@@ -905,6 +934,23 @@ impl App {
     }
 }
 
+/// Playback's thumbnail capture, writing beside the idle run's strips; it records the strips
+/// it finishes in the library, and starts no checkpoint for a file the library dropped.
+fn thumb_capture(state: Option<&Path>, library: &Arc<Library>) -> crate::thumbs_capture::Capture {
+    let capture = crate::thumbs_capture::Capture::new(
+        state.map(|s| s.join("v2")),
+        crate::thumbs_capture::CaptureOptions::default(),
+    );
+    let (known, finished) = (library.clone(), library.clone());
+    capture.set_hooks(
+        Arc::new(move |id: &str| known.get_file(id).ok().flatten().is_some()),
+        Arc::new(move |id: &str, frames: usize| {
+            let _ = finished.set_thumb_count(id, frames as i64);
+        }),
+    );
+    capture
+}
+
 /// Redacts paths, URLs, and query strings from a thumbnail failure reason.
 fn safe_thumb_reason(msg: &str) -> String {
     let mut out = String::new();
@@ -1135,6 +1181,31 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(20));
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn new_files_wake_preparation_once_even_if_the_library_is_read_again() {
+        let dir = std::env::temp_dir().join(format!("app-prep-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let app = App::new(
+            &dir,
+            None,
+            Auth::new(None, None, true),
+            "Test".into(),
+            None,
+            None,
+            None,
+        );
+        assert!(!app.markers.wait(Duration::ZERO));
+        let movie = dir.join("Movies/First Film (2024)/First Film (2024).mkv");
+        std::fs::create_dir_all(movie.parent().unwrap()).unwrap();
+        std::fs::write(&movie, [0u8; 64]).unwrap();
+        app.refresh(true);
+        assert!(app.markers.wait(Duration::ZERO));
+        app.refresh(true);
+        assert!(!app.markers.wait(Duration::ZERO));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

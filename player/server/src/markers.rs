@@ -660,15 +660,15 @@ impl Markers {
         self.wake.1.notify_all();
     }
 
-    /// Waits up to `t` or until nudged.
-    pub fn wait(&self, t: Duration) {
+    /// Waits up to `t`, returning true if nudged.
+    pub fn wait(&self, t: Duration) -> bool {
         let g = self.wake.0.lock().unwrap_or_else(|p| p.into_inner());
         let (mut g, _) = self
             .wake
             .1
             .wait_timeout_while(g, t, |nudged| !*nudged)
             .unwrap_or_else(|p| p.into_inner());
-        *g = false;
+        std::mem::take(&mut *g)
     }
 
     /// Looks for intros and credits in TV episodes not looked at yet, for up to `budget`,

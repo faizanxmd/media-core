@@ -371,14 +371,7 @@ impl SparseFile {
 
     /// Replaces the map on disk with `states`, all at once.
     fn write_map(&self, states: &[u8]) -> io::Result<()> {
-        let bytes = encode_map(states, self.size, self.chunk as u32);
-        let tmp = self.map_path.with_extension("map.tmp");
-        {
-            let mut f = File::create(&tmp)?;
-            f.write_all(&bytes)?;
-            f.sync_data()?;
-        }
-        fs::rename(&tmp, &self.map_path)
+        write_map_file(&self.map_path, states, self.size, self.chunk as u32)
     }
 
     /// Deletes both files.
@@ -386,6 +379,103 @@ impl SparseFile {
         let _ = fs::remove_file(&self.map_path);
         fs::remove_file(&self.data_path)
     }
+}
+
+/// Replaces the map at `map_path` with `states`, all at once: a temporary file, then a rename.
+fn write_map_file(map_path: &Path, states: &[u8], size: u64, chunk: u32) -> io::Result<()> {
+    let bytes = encode_map(states, size, chunk);
+    let tmp = map_path.with_extension("map.tmp");
+    {
+        let mut f = File::create(&tmp)?;
+        f.write_all(&bytes)?;
+        f.sync_data()?;
+    }
+    fs::rename(&tmp, map_path)
+}
+
+/// What `strip_closed` did to one closed entry.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Stripped {
+    /// Chunks dropped from the map (their blocks punched out).
+    pub chunks: u64,
+    /// Bytes those chunks held.
+    pub bytes: u64,
+}
+
+/// Drops the chunks of a closed entry (`<stem>.data` and `.map` in `dir`, no coordinator
+/// open on them) kept only at `min_tier` or a less important tier, except where they overlap
+/// the file's first `keep_head` or last `keep_tail` bytes (what opening it again reads).
+/// Chunks kept for any better reason stay.
+///
+/// Never creates either file: a missing or unusable entry is left alone (`None`). The new map
+/// is durable before any hole is punched, as in `evict_many`, and keeps the old map's
+/// modification time, which is when the entry was last used.
+pub(super) fn strip_closed(
+    dir: &Path,
+    stem: &str,
+    chunk: usize,
+    min_tier: ChunkTier,
+    keep_head: u64,
+    keep_tail: u64,
+) -> io::Result<Option<Stripped>> {
+    let map_path = dir.join(format!("{stem}.map"));
+    let data_path = dir.join(format!("{stem}.data"));
+    let raw = match fs::read(&map_path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if raw.len() < MAP_HEADER {
+        return Ok(None);
+    }
+    let size = u64::from_le_bytes(raw[16..24].try_into().unwrap());
+    let chunk = chunk as u64;
+    let Some(mut states) = parse_map(&raw, size, chunk as u32, size.div_ceil(chunk) as usize)
+    else {
+        return Ok(None);
+    };
+    let data = match OpenOptions::new().write(true).open(&data_path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if data.metadata()?.len() != size {
+        return Ok(None);
+    }
+    let used = fs::metadata(&map_path)?.modified().ok();
+    let tail_start = size.saturating_sub(keep_tail);
+    let mut gone = Vec::new();
+    let mut out = Stripped::default();
+    for (i, st) in states.iter_mut().enumerate() {
+        if *st == 0 || *st < min_tier as u8 {
+            continue;
+        }
+        let start = i as u64 * chunk;
+        let end = (start + chunk).min(size);
+        if start < keep_head || end > tail_start {
+            continue;
+        }
+        *st = 0;
+        gone.push((start, end - start));
+        out.chunks += 1;
+        out.bytes += end - start;
+    }
+    if gone.is_empty() {
+        return Ok(Some(out));
+    }
+    write_map_file(&map_path, &states, size, chunk as u32)?;
+    if let Some(t) = used {
+        // Best effort: a fresh time would only make this entry look recently used.
+        let _ = File::options()
+            .write(true)
+            .open(&map_path)
+            .and_then(|f| f.set_modified(t));
+    }
+    sync_dir(&map_path);
+    for (start, len) in gone {
+        let _ = punch_hole(&data, start, len);
+    }
+    Ok(Some(out))
 }
 
 /// Makes a change to the folder holding `path` (a rename, a deletion) durable, as far as the
@@ -809,6 +899,48 @@ pub(super) mod tests {
         let f = SparseFile::open(&dir.0, &key, 1024).unwrap();
         assert_eq!(f.present(), 0);
         assert_eq!(f.missing_ranges(), vec![(0, 8192)]);
+    }
+
+    #[test]
+    fn stripping_a_closed_entry_keeps_better_tiers_and_never_creates_files() {
+        let dir = TempDir::new("sparse-strip");
+        let key = CacheKey::new("film-strip", 64 << 10);
+        let stem = key.file_stem();
+        let cs = 4096;
+        assert_eq!(
+            strip_closed(&dir.0, &stem, cs, ChunkTier::ProbeOrThumb, 0, 0).unwrap(),
+            None
+        );
+        assert!(fs::read_dir(&dir.0).unwrap().next().is_none());
+        {
+            let mut f = SparseFile::open(&dir.0, &key, cs).unwrap();
+            f.write_chunk(0, &bytes(cs, 1), ChunkTier::ProbeOrThumb)
+                .unwrap();
+            f.write_chunk(5, &bytes(cs, 2), ChunkTier::ProbeOrThumb)
+                .unwrap();
+            f.write_chunk(6, &bytes(cs, 3), ChunkTier::Playback)
+                .unwrap();
+            f.write_chunk(7, &bytes(cs, 4), ChunkTier::ReadAhead)
+                .unwrap();
+            f.write_chunk(15, &bytes(cs, 5), ChunkTier::ProbeOrThumb)
+                .unwrap();
+            f.checkpoint().unwrap();
+        }
+        let got = strip_closed(&dir.0, &stem, cs, ChunkTier::ProbeOrThumb, 4096, 4096).unwrap();
+        assert_eq!(
+            got,
+            Some(Stripped {
+                chunks: 1,
+                bytes: 4096
+            })
+        );
+        let f = SparseFile::open(&dir.0, &key, cs).unwrap();
+        assert!(f.is_present(0) && f.is_present(15), "head and tail kept");
+        assert!(!f.is_present(5));
+        let mut b = vec![0u8; cs];
+        assert_eq!(f.read_chunk(6, 0, &mut b).unwrap(), cs);
+        assert_eq!(b, bytes(cs, 3));
+        assert!(f.is_present(7));
     }
 
     #[test]

@@ -42,7 +42,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -55,14 +54,12 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import app.mediacore.core.ThumbStore
 import app.mediacore.core.clock
 import coil3.compose.AsyncImage
 import kotlinx.coroutines.Job
@@ -393,11 +390,9 @@ private fun Seekbar(st: PlayerState, a: PlayerActions) {
 @Composable
 private fun BoxScope.ScrubPreview(st: PlayerState) {
     val store = st.thumbs
-    val stepMs = store?.stepMs?.coerceAtLeast(1000L) ?: 10_000L
-    val step by remember(stepMs) { derivedStateOf { (st.scrub ?: st.pos) / stepMs } }
     val frac = if (st.dur > 0) ((st.scrub ?: st.pos).toFloat() / st.dur.toFloat()).coerceIn(0f, 1f) else 0f
     // the time a release lands on: the picture's own keyframe (MCT2), as scrubEnd picks it; else the dragged time
-    val landsAt = st.scrub?.let { store?.landing(step * stepMs)?.coerceIn(0, maxOf(0, st.dur - 1000)) } ?: st.scrub ?: st.pos
+    val landsAt = st.scrub?.let { store?.landing(it)?.coerceIn(0, maxOf(0, st.dur - 1000)) } ?: st.scrub ?: st.pos
 
     BoxWithConstraints(
         Modifier
@@ -412,7 +407,8 @@ private fun BoxScope.ScrubPreview(st: PlayerState) {
             Modifier.padding(start = x).width(boxW),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            if (store != null && store.ready) {
+            val picture = store?.at(st.scrub ?: st.pos)
+            if (picture != null) {
                 Box(
                     Modifier
                         .fillMaxWidth()
@@ -421,7 +417,7 @@ private fun BoxScope.ScrubPreview(st: PlayerState) {
                         .background(Raised)
                         .border(1.5.dp, Ink, CardShape),
                 ) {
-                    ThumbPicture(store, step * stepMs)
+                    Image(picture, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
                 }
             }
             Text(
@@ -436,14 +432,6 @@ private fun BoxScope.ScrubPreview(st: PlayerState) {
             )
         }
     }
-}
-
-/** A scrub picture; the previous one stays up until this one is read, so nothing flashes empty. */
-@Composable
-private fun ThumbPicture(store: ThumbStore, ms: Long) {
-    val last = remember { arrayOfNulls<ImageBitmap>(1) }
-    store.at(ms)?.let { last[0] = it }
-    last[0]?.let { Image(it, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop) }
 }
 
 // ---------- panels, offers, errors ----------

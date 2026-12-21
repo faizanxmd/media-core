@@ -378,6 +378,9 @@ pub(super) fn run(
                     gen = g;
                     from = to;
                     exact = false;
+                    if demux.seek_cache_miss() {
+                        core.send(Msg::SeekCacheMiss { gen });
+                    }
                     core.set_keyframe(gen, p.keyframe);
                     for pk in p.packets {
                         place.note(&pk, lead, &raws);
@@ -417,7 +420,12 @@ pub(super) fn run(
                         core.video.thinned_before(gen, at);
                     }
                     match target {
-                        Some(_) => core.set_keyframe(gen, kf),
+                        Some(_) => {
+                            if demux.seek_cache_miss() {
+                                core.send(Msg::SeekCacheMiss { gen });
+                            }
+                            core.set_keyframe(gen, kf);
+                        }
                         None => {
                             skip = Skip::new(&place);
                         }

@@ -15,6 +15,7 @@ mod cached;
 mod file;
 mod http;
 mod net;
+mod readahead;
 mod reader;
 mod sparse;
 
@@ -23,6 +24,7 @@ pub use cached::{CacheConfig, CacheCoverage, CacheManager, CachedFile, CachedSou
 pub use file::FileSource;
 pub use http::Url;
 pub use net::{Halt, HttpOptions, HttpSource, Renew};
+pub use readahead::FilmRateMeter;
 pub use reader::Reader;
 pub use sparse::{free_space, probe_punch_hole, CacheKey, ChunkState, ChunkTier, SparseFile};
 
@@ -39,6 +41,9 @@ pub trait ByteSource: Send + Sync {
     /// Says reading will continue in order from `offset` (after opening or a seek), so a
     /// network source can point its stream there before the first read asks.
     fn will_read(&self, _offset: u64) {}
+    /// A prepared reader is resting. Let other readers steer shared read-ahead
+    /// immediately, without cancelling this source or discarding cached data.
+    fn yield_read_ahead(&self) {}
     /// Wakes every blocked read with `Error::Cancelled`; the source is unusable afterwards.
     fn cancel(&self) {}
     /// Wakes the reads blocked right now with `Error::Cancelled`, and only those: the reader

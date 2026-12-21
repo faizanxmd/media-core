@@ -14,13 +14,18 @@
 //! short-range path (one or two chunks, on a reused connection) serves probes, thumbnails,
 //! prefetches and one-off far reads (an MKV's Cues, an MP4's moov) without moving the stream.
 //!
-//! When the folder is over budget, files no one has open go first (oldest first), then
-//! chunks of open files by tier: thumbnails and probes, then unread read-ahead, prefetches,
-//! and watched chunks, farthest from where the viewer is first. The window around the play
-//! position is never dropped while playing; a file's head and tail, and its resume point, go
-//! last of all.
+//! When the folder is over budget, thumbnail and probe chunks go first, since they are
+//! wanted once: those of files no one has open (the longest unused first, keeping each
+//! file's head and tail), then those of open files. Then whole files no one has open go
+//! (oldest first), then the other chunks of open files by tier: unread read-ahead,
+//! prefetches, and watched chunks, farthest from where the viewer is first. The window around
+//! the play position is never dropped while playing; a file's head and tail, and its resume
+//! point, go last of all.
+//!
+//! How far the stream reads ahead is measured, not fixed: see `readahead`.
 
 use super::http::{abort, Reply, Request, Response, Url};
+use super::readahead::ReadAheadTuner;
 use super::sparse::{self, CacheKey, ChunkTier, SparseFile};
 use super::{ByteSource, Halt, HttpOptions, Renew, SourceStats, UpstreamEvent, UpstreamStats};
 use crate::error::{Error, Result};
@@ -67,6 +72,9 @@ const EVICT_SLACK_MAX: u64 = 16 << 20;
 const OWNER_IDLE: Duration = Duration::from_secs(2);
 /// `last_direct` when there is none.
 const NO_CHUNK: u64 = u64::MAX;
+/// Playback waiting on its stream this many chunks past where the stream last moved to is an
+/// under-run (the read-ahead ran dry), not the stream starting up after a seek.
+const UNDERRUN_AFTER_CHUNKS: u64 = 16;
 /// Bounded timestamped upstream events kept per cached file.
 const MAX_UPSTREAM_EVENTS: usize = 256;
 
@@ -114,8 +122,12 @@ pub struct CacheConfig {
     pub chunk_size: usize,
     /// Fetched bytes held in memory (waiting to be written, or recently read).
     pub mem_ring_bytes: usize,
-    /// How far ahead of the reader the sequential stream runs.
+    /// How far ahead of the reader the sequential stream runs, before anything is measured.
+    /// Measured film and network rates (and under-runs) may raise it, never lower it.
     pub read_ahead_bytes: usize,
+    /// The most the measured read-ahead may grow to. Without a usable disk it also stays
+    /// within the memory ring, which is then the only place read-ahead can wait.
+    pub max_read_ahead_bytes: u64,
     /// Watched bytes behind the play position never dropped while playing.
     pub back_pin_bytes: u64,
     /// A file's first and last bytes (headers, indexes), kept above watched chunks.
@@ -134,6 +146,7 @@ impl CacheConfig {
             chunk_size: sparse::DEFAULT_CHUNK,
             mem_ring_bytes: 32 << 20,
             read_ahead_bytes: 24 << 20,
+            max_read_ahead_bytes: 128 << 20,
             back_pin_bytes: 4 << 30,
             keep_head_bytes: 4 << 20,
             keep_tail_bytes: 2 << 20,
@@ -194,6 +207,8 @@ struct Inactive {
     stem: String,
     bytes: u64,
     used: SystemTime,
+    /// Its thumbnail and probe chunks were already let go (see `Mgr::reserve`).
+    stripped: bool,
 }
 
 enum Room {
@@ -268,11 +283,21 @@ impl CacheManager {
     /// None means active. Keep open_with excluded through both unlinks so a fresh
     /// coordinator cannot start using files we are about to remove.
     pub fn evict_inactive(&self, key: &CacheKey) -> std::io::Result<Option<bool>> {
+        let stem = key.file_stem();
         let mut s = self.mgr.lock();
+        // Something is working on its files without the lock (opening them, or trimming them
+        // to make room): wait, so nothing rewrites them after they are gone.
+        while s.busy.contains(&stem) {
+            s = self
+                .mgr
+                .closed
+                .wait_timeout(s, Duration::from_millis(50))
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
         if s.active.get(key).and_then(|a| a.core.upgrade()).is_some() {
             return Ok(None);
         }
-        let stem = key.file_stem();
         let mut removed = false;
         for ext in ["map", "data"] {
             match fs::remove_file(self.mgr.cfg.dir.join(format!("{stem}.{ext}"))) {
@@ -440,8 +465,11 @@ impl Mgr {
     /// manager's lock.
     fn reserve(&self, need: u64) -> Room {
         enum Step {
+            /// Let a closed file's thumbnail and probe chunks go, keeping the rest of it.
+            Strip(String),
             Remove(String, u64),
-            Evict(Vec<Arc<Core>>),
+            /// Chunks of open files: only thumbnails and probes when set.
+            Evict(Vec<Arc<Core>>, bool),
         }
         let cfg = &self.cfg;
         let slack = (cfg.max_bytes / 16).min(EVICT_SLACK_MAX);
@@ -450,6 +478,8 @@ impl Mgr {
         let free = sparse::free_space(&cfg.dir);
         let mut freed = 0u64;
         let mut one: Option<MutexGuard<'_, ()>> = None;
+        // No open file has a thumbnail or probe chunk it may give up.
+        let mut open_spec_gone = false;
         for _ in 0..256 {
             let (step, short, want, fail) = {
                 let mut st = self.lock();
@@ -478,27 +508,67 @@ impl Mgr {
                 }
                 let short = over.max(floor_short);
                 let want = short + slack;
-                // Files no one has open go first, the longest unused first.
+                let open_cores = |st: &MgrState| {
+                    st.active
+                        .values()
+                        .filter_map(|a| a.core.upgrade())
+                        .collect::<Vec<_>>()
+                };
+                // Thumbnails and probes are wanted once; what was watched (and where to
+                // resume) may be wanted again. So, in turn: closed files' thumbnail and probe
+                // chunks, the longest unused first; open files' ones; then whole closed files,
+                // the longest unused first; then open files' other chunks, least useful first.
+                let unstripped = (0..st.inactive.len())
+                    .filter(|&i| !st.inactive[i].stripped)
+                    .filter(|&i| !st.busy.contains(&st.inactive[i].stem))
+                    .min_by_key(|&i| st.inactive[i].used);
                 let oldest = (0..st.inactive.len())
                     .filter(|&i| !st.busy.contains(&st.inactive[i].stem))
                     .min_by_key(|&i| st.inactive[i].used);
-                if let Some(i) = oldest {
-                    let gone = st.inactive.remove(i);
-                    st.busy.insert(gone.stem.clone());
-                    (Step::Remove(gone.stem, gone.bytes), short, want, fail)
-                } else if !self.punch {
+                match (self.punch, unstripped, oldest) {
+                    (true, Some(i), _) => {
+                        st.inactive[i].stripped = true;
+                        let stem = st.inactive[i].stem.clone();
+                        st.busy.insert(stem.clone());
+                        (Step::Strip(stem), short, want, fail)
+                    }
+                    (true, _, _) if !open_spec_gone => {
+                        (Step::Evict(open_cores(&st), true), short, want, fail)
+                    }
+                    (_, _, Some(i)) => {
+                        let gone = st.inactive.remove(i);
+                        st.busy.insert(gone.stem.clone());
+                        (Step::Remove(gone.stem, gone.bytes), short, want, fail)
+                    }
                     // Without hole punching, dropping a chunk frees nothing.
-                    return fail;
-                } else {
-                    let cores = st
-                        .active
-                        .values()
-                        .filter_map(|a| a.core.upgrade())
-                        .collect();
-                    (Step::Evict(cores), short, want, fail)
+                    (false, _, None) => return fail,
+                    (true, _, None) => (Step::Evict(open_cores(&st), false), short, want, fail),
                 }
             };
             match step {
+                Step::Strip(stem) => {
+                    let _ = sparse::strip_closed(
+                        &cfg.dir,
+                        &stem,
+                        cfg.chunk_size.max(4096),
+                        ChunkTier::ProbeOrThumb,
+                        cfg.keep_head_bytes,
+                        cfg.keep_tail_bytes,
+                    );
+                    let held = fs::metadata(cfg.dir.join(format!("{stem}.data")))
+                        .ok()
+                        .map(|m| m.blocks() * 512);
+                    let mut st = self.lock();
+                    st.busy.remove(&stem);
+                    if let (Some(e), Some(held)) =
+                        (st.inactive.iter_mut().find(|i| i.stem == stem), held)
+                    {
+                        freed = freed.saturating_add(e.bytes.saturating_sub(held));
+                        e.bytes = held;
+                    }
+                    drop(st);
+                    self.closed.notify_all();
+                }
                 Step::Remove(stem, bytes) => {
                     let _ = fs::remove_file(cfg.dir.join(format!("{stem}.data")));
                     let _ = fs::remove_file(cfg.dir.join(format!("{stem}.map")));
@@ -506,17 +576,20 @@ impl Mgr {
                     self.closed.notify_all();
                     freed = freed.saturating_add(bytes);
                 }
-                Step::Evict(cores) => {
-                    let Some(victim) = cores
+                Step::Evict(cores, spec_only) => {
+                    let victim = cores
                         .iter()
                         .filter_map(|c| c.best_victim().map(|r| (r, c)))
+                        .filter(|(r, _)| !spec_only || r.0 == ChunkTier::ProbeOrThumb as u8)
                         .max_by_key(|(r, _)| *r)
-                        .map(|(_, c)| c)
-                    else {
-                        return fail;
-                    };
-                    let n = victim.evict_batch(short, want, self.punch);
+                        .map(|(_, c)| c);
+                    // evict_batch never reaches past the first chunk's class.
+                    let n = victim.map_or(0, |v| v.evict_batch(short, want, self.punch));
                     if n == 0 {
+                        if spec_only {
+                            open_spec_gone = true;
+                            continue;
+                        }
                         return fail;
                     }
                     freed = freed.saturating_add(n);
@@ -556,6 +629,7 @@ impl Mgr {
                 stem,
                 bytes: core.charged.load(Ordering::Relaxed),
                 used: SystemTime::now(),
+                stripped: false,
             });
         }
         drop(st);
@@ -603,6 +677,7 @@ fn scan(dir: &Path) -> Vec<Inactive> {
                 stem: stem.to_string(),
                 bytes: md.blocks() * 512,
                 used,
+                stripped: false,
             });
         } else if let Some(stem) = name.strip_suffix(".map") {
             maps.push(stem.to_string());
@@ -706,6 +781,23 @@ impl CachedFile {
         s.playing = true;
     }
 
+    /// A `core://` connection measured this film at `rate` bytes per second of media time
+    /// (see `FilmRateMeter`): sizes the read-ahead. Positions alone never say this: they move
+    /// with buffering, pauses, seeks and other viewers as much as with the film.
+    pub fn note_film_rate(&self, rate: u64) {
+        let c = &self.core;
+        let mut s = c.lock();
+        if s.tuner.on_film_rate(rate) {
+            c.retune(&mut s);
+        }
+    }
+
+    /// The film's byte rate as measured by its `core://` connections (bytes per second of
+    /// media time, smoothed); 0 until one has.
+    pub fn film_rate(&self) -> u64 {
+        self.core.lock().tuner.consume_rate()
+    }
+
     /// Where playing would resume next time: kept on disk above ordinary watched chunks.
     pub fn set_resume_pos(&self, offset: Option<u64>) {
         self.core.lock().resume_pos = offset.map(|o| o.min(self.core.len));
@@ -714,7 +806,22 @@ impl CachedFile {
     /// Fetches `[offset, offset + len)` in the background on the short-range path, ahead of a
     /// likely seek, without moving playback's stream.
     pub fn prefetch_range(&self, offset: u64, len: u64) {
-        self.core.prefetch(offset, len);
+        self.core.prefetch(offset, len, 0);
+    }
+
+    /// Prefetches where a seek will likely land: `ranges` replace the ranges of any landing
+    /// asked before that are not fetched yet (at most the chunks in flight still finish).
+    /// Chunks already here are not fetched again.
+    pub fn prefetch_landing(&self, ranges: &[(u64, u64)]) {
+        let gen = self.core.drop_landing();
+        for &(offset, len) in ranges {
+            self.core.prefetch(offset, len, gen);
+        }
+    }
+
+    /// Calls off the landing asked last (a seek reads those bytes itself, or goes elsewhere).
+    pub fn cancel_landing(&self) {
+        self.core.drop_landing();
     }
 
     pub fn coverage(&self) -> CacheCoverage {
@@ -810,7 +917,7 @@ pub struct CachedSource {
 
 impl Drop for CachedSource {
     fn drop(&mut self) {
-        self.file.core.source_gone(self.id);
+        self.file.core.release_owner(self.id);
     }
 }
 
@@ -854,6 +961,9 @@ impl ByteSource for CachedSource {
                 let _ = c.redirect(&mut s, offset, Some((self.id, self.tier)));
             }
         }
+    }
+    fn yield_read_ahead(&self) {
+        self.file.core.release_owner(self.id);
     }
     fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
@@ -1027,6 +1137,10 @@ struct St {
     speed: u64,
     rate_at: Instant,
     rate_bytes: u64,
+    /// Sizes the read-ahead from measured rates and under-runs.
+    tuner: ReadAheadTuner,
+    /// How far the stream may run ahead of the reader now (see `retune`).
+    ahead_target: u64,
 
     // The short-range path.
     /// Chunks being fetched → bytes of their fetch so far.
@@ -1040,7 +1154,11 @@ struct St {
     /// Sockets of short fetches under way: fetch id → (reader id, socket).
     direct: HashMap<u64, (u64, TcpStream)>,
     next_id: u64,
-    prefetch: VecDeque<(u64, u64)>,
+    /// Ranges to fetch at low priority: `(offset, len, landing)`, where `landing` is 0 for a
+    /// plain prefetch, else the landing generation it was queued for (`prefetch_landing`).
+    prefetch: VecDeque<(u64, u64, u64)>,
+    /// The latest landing generation: queued ranges of any older landing are stale.
+    landing_gen: u64,
     prefetcher_alive: bool,
 
     cancelled: bool,
@@ -1071,6 +1189,23 @@ impl St {
     fn retired(&self) -> bool {
         self.closing && self.writer_gone
     }
+}
+
+/// The read-ahead's bounds, `(base, cap)`: from the configured amount up to the configured
+/// most, and without a disk also within three quarters of the memory ring (as `trim` sizes
+/// it), the only place read-ahead can then wait. The cap always wins over the configured
+/// amount; neither goes below two chunks, so even a tiny configuration keeps the stream
+/// moving.
+fn ahead_bounds(cfg: &CacheConfig, cs: u64, degraded: bool) -> (u64, u64) {
+    let floor = cs * 2;
+    let mut cap = cfg.max_read_ahead_bytes;
+    if degraded {
+        let ring = (cfg.mem_ring_bytes as u64).max(cs * 4);
+        cap = cap.min(ring / 4 * 3);
+    }
+    let cap = cap.max(floor);
+    let base = (cfg.read_ahead_bytes as u64).clamp(floor, cap);
+    (base, cap)
 }
 
 struct Core {
@@ -1163,6 +1298,12 @@ impl Core {
                 speed: 0,
                 rate_at: Instant::now(),
                 rate_bytes: 0,
+                tuner: ReadAheadTuner::new(),
+                // Within the bounds from the start: no disk means memory only.
+                ahead_target: {
+                    let (base, cap) = ahead_bounds(&cfg, cs, data_file.is_none());
+                    base.min(cap)
+                },
                 inflight: HashMap::new(),
                 short_busy: false,
                 short_by_prefetch: false,
@@ -1171,6 +1312,7 @@ impl Core {
                 direct: HashMap::new(),
                 next_id: 0,
                 prefetch: VecDeque::new(),
+                landing_gen: 0,
                 prefetcher_alive: false,
                 cancelled: false,
                 closing: false,
@@ -1273,8 +1415,8 @@ impl Core {
         }
     }
 
-    /// A reader went: if it held the stream, the stream is free for another.
-    fn source_gone(&self, id: u64) {
+    /// A reader went idle or closed. Never displace another reader.
+    fn release_owner(&self, id: u64) {
         let mut s = self.lock();
         if s.owner.is_some_and(|(o, _)| o == id) {
             s.owner = None;
@@ -1461,7 +1603,7 @@ impl Core {
     fn trim(&self, s: &mut St, keep: u64) {
         let cap = self.cfg.mem_ring_bytes.max(self.cs as usize * 4);
         let win_lo = s.read_pos / self.cs;
-        let win_hi = (s.read_pos + self.cfg.read_ahead_bytes as u64) / self.cs;
+        let win_hi = (s.read_pos + s.ahead_target) / self.cs;
         while s.mem_used > cap {
             let mut victim = None;
             for pass in 0..3 {
@@ -1522,6 +1664,10 @@ impl Core {
         for b in s.mem.values_mut() {
             b.dirty = false;
         }
+        // Read-ahead can now only wait in memory: shrink to it now, and let memory go back
+        // within the ring (what was waiting for the writer no longer holds it there).
+        self.retune(s);
+        self.trim(s, u64::MAX);
         self.data.notify_all();
     }
 
@@ -1531,9 +1677,7 @@ impl Core {
         Pins {
             playing: s.playing && !s.closing,
             lo: play.min(read).saturating_sub(self.cfg.back_pin_bytes),
-            hi: read
-                .saturating_add(self.cfg.read_ahead_bytes as u64)
-                .max(play + 1),
+            hi: read.saturating_add(s.ahead_target).max(play + 1),
             head_end: self.cfg.keep_head_bytes,
             tail_start: self.len.saturating_sub(self.cfg.keep_tail_bytes),
             resume: s
@@ -1656,9 +1800,34 @@ impl Core {
     /// How far ahead the stream may run now: a little after it moved, more the further the
     /// reader has read on since.
     fn ahead(&self, s: &St) -> u64 {
-        let most = self.cfg.read_ahead_bytes as u64;
+        let most = s.ahead_target;
         let start = (self.cs * 4).min(most);
         (start + s.read_pos.saturating_sub(s.run_from)).min(most)
+    }
+
+    /// Sizes the read-ahead again from what was measured, within `ahead_bounds`. A big change
+    /// is noted in the upstream events.
+    fn retune(&self, s: &mut St) {
+        let (base, cap) = ahead_bounds(&self.cfg, self.cs, s.disk_degraded);
+        let now = Instant::now();
+        let target = s.tuner.target(base, cap, s.speed, now);
+        let old = s.ahead_target;
+        if target == old {
+            return;
+        }
+        s.ahead_target = target;
+        if target.abs_diff(old) >= old / 4 {
+            let detail = format!(
+                "bytes={target} film_rate={} net_rate={} stalls={}",
+                s.tuner.consume_rate(),
+                s.speed,
+                s.tuner.recent_stalls(now)
+            );
+            s.record_upstream("read_ahead", detail);
+        }
+        if target > old {
+            self.wake.notify_all();
+        }
     }
 
     /// How far past the stream a read may be and still be worth waiting for.
@@ -1810,6 +1979,8 @@ impl Core {
         let mut seen = self.progress(&s, idx, false);
         // The stream this read pointed (its `gen`): if that one fails for good, so does the read.
         let mut pointed: Option<u64> = None;
+        // This read already counted as an under-run.
+        let mut stalled = false;
         loop {
             if s.cancelled || who.gone() {
                 return Err(Error::Cancelled);
@@ -1877,6 +2048,20 @@ impl Core {
                         s.owner = Some((who.id, who.tier));
                         s.owner_seen = Instant::now();
                         s.read_pos = offset;
+                    }
+                    // Playback caught up with its own stream well into a run (not just after
+                    // a seek, while the stream starts): the read-ahead ran dry.
+                    if !stalled
+                        && mine
+                        && who.tier == ReadTier::Playback
+                        && offset >= s.run_from.saturating_add(self.cs * UNDERRUN_AFTER_CHUNKS)
+                    {
+                        stalled = true;
+                        if s.tuner.on_stall(Instant::now()) {
+                            let detail = format!("at={offset} ahead={}", s.ahead_target);
+                            s.record_upstream("read_ahead_underrun", detail);
+                            self.retune(&mut s);
+                        }
                     }
                     self.wake.notify_all();
                     s = self.wait_data(s, &mut deadline, &mut seen, idx, false)?;
@@ -2535,6 +2720,7 @@ impl Core {
                 s.speed = s.stats.rate;
                 s.rate_at = Instant::now();
                 s.rate_bytes = 0;
+                self.retune(&mut s);
             }
             self.data.notify_all();
             res?;
@@ -2560,7 +2746,15 @@ impl Core {
         }
     }
 
-    fn prefetch(self: &Arc<Self>, offset: u64, len: u64) {
+    /// Makes every queued landing range stale and returns the new landing generation.
+    fn drop_landing(&self) -> u64 {
+        let mut s = self.lock();
+        s.landing_gen += 1;
+        s.prefetch.retain(|&(_, _, landing)| landing == 0);
+        s.landing_gen
+    }
+
+    fn prefetch(self: &Arc<Self>, offset: u64, len: u64, landing: u64) {
         if len == 0 || offset >= self.len {
             return;
         }
@@ -2571,7 +2765,8 @@ impl Core {
         if s.prefetch.len() >= PREFETCH_QUEUE {
             s.prefetch.pop_front();
         }
-        s.prefetch.push_back((offset, len.min(self.len - offset)));
+        s.prefetch
+            .push_back((offset, len.min(self.len - offset), landing));
         if !s.prefetcher_alive {
             let me = self.clone();
             if thread::Builder::new()
@@ -2591,7 +2786,7 @@ impl Core {
         let never = AtomicBool::new(false);
         let no_chunk = AtomicU64::new(NO_CHUNK);
         loop {
-            let (off, len) = {
+            let (off, len, landing) = {
                 let mut s = self.lock();
                 loop {
                     if s.cancelled {
@@ -2624,6 +2819,10 @@ impl Core {
                 if s.cancelled {
                     s.prefetcher_alive = false;
                     return;
+                }
+                // A newer landing (or a seek) made this one stale: drop the rest of it.
+                if landing != 0 && landing != s.landing_gen {
+                    break;
                 }
                 if self.has_chunk(&s, k) {
                     self.promote(&mut s, k, ChunkTier::Prefetch);
@@ -2676,7 +2875,7 @@ impl Core {
                         if s.prefetch.len() >= PREFETCH_QUEUE {
                             s.prefetch.pop_back();
                         }
-                        s.prefetch.push_front((at, end - at));
+                        s.prefetch.push_front((at, end - at, landing));
                         break;
                     }
                     // Give up this range.
@@ -2866,6 +3065,7 @@ fn private_dropped(headers: &[(String, String)]) -> Vec<(String, String)> {
 mod tests {
     use super::*;
     use crate::io::sparse::tests::TempDir;
+    use crate::io::sparse::ChunkState;
     use crate::io::Renew;
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
@@ -3525,6 +3725,58 @@ mod tests {
         assert_eq!(m.count(), before);
     }
 
+    #[test]
+    fn a_newer_landing_or_a_cancel_drops_what_is_left_of_an_older_one() {
+        const C: u64 = 64 << 10;
+        let data = Arc::new(pattern(4 << 20));
+        let m = mock(
+            data.clone(),
+            MockCfg {
+                head_delay: Duration::from_millis(100),
+                ..MockCfg::default()
+            },
+        );
+        let dir = TempDir::new("cache-landing");
+        let mgr = CacheManager::new(config(&dir.0, C as usize));
+        let f = mgr
+            .open(CacheKey::new("film-land", data.len() as u64), &m.url("/f"))
+            .unwrap();
+        let landed = |from: u64, len: u64| {
+            let until = Instant::now() + Duration::from_secs(10);
+            while (from / C..(from + len) / C).any(|i| f.chunk_tier(i).is_none()) {
+                assert!(Instant::now() < until, "the landing never arrived");
+                f.flush(Duration::from_millis(100));
+            }
+        };
+        // A drag rests at A (a megabyte), then moves on to B before A is fetched.
+        f.prefetch_landing(&[(0, 1 << 20)]);
+        f.prefetch_landing(&[(2 << 20, 4 * C)]);
+        landed(2 << 20, 4 * C);
+        std::thread::sleep(Duration::from_millis(400));
+        // Of A, at most the chunks already in flight.
+        let stale = |lo: u64, hi: u64| {
+            m.asked()
+                .iter()
+                .filter(|a| a.from >= lo && a.from < hi)
+                .count()
+        };
+        assert!(stale(4 * C, 1 << 20) == 0, "{:?}", m.asked());
+        // B again: everything is here, nothing is asked twice.
+        let before = m.count();
+        f.prefetch_landing(&[(2 << 20, 4 * C)]);
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(m.count(), before);
+        // A seek calls off the landing asked last.
+        f.prefetch_landing(&[(3 << 20, 1 << 20)]);
+        f.cancel_landing();
+        std::thread::sleep(Duration::from_millis(800));
+        assert!(stale((3 << 20) + 4 * C, 4 << 20) == 0, "{:?}", m.asked());
+        // A plain prefetch is no landing: a landing leaves it be.
+        f.prefetch_range(1 << 20, 2 * C);
+        f.cancel_landing();
+        landed(1 << 20, 2 * C);
+    }
+
     fn viewer(mgr: &CacheManager, name: &str) -> (Arc<Halt>, HttpOptions) {
         let halt = Arc::new(Halt::default());
         let http = HttpOptions {
@@ -3948,6 +4200,31 @@ mod tests {
     }
 
     #[test]
+    fn idle_prewarm_yields_stream_ownership_without_losing_cached_bytes() {
+        let data = Arc::new(pattern(2 << 20));
+        let m = mock(data.clone(), MockCfg::default());
+        let dir = TempDir::new("cache-prewarm");
+        let mgr = CacheManager::new(config(&dir.0, 64 << 10));
+        let f = mgr
+            .open(CacheKey::new("film", data.len() as u64), &m.url("/f"))
+            .unwrap();
+        let warm = f.open_source(ReadTier::Playback);
+        let viewer = f.open_source(ReadTier::Playback);
+        warm.will_read(0);
+        read_range(&warm, &data, 0, 64 << 10);
+        assert_eq!(f.core.lock().owner.unwrap().0, warm.id);
+        warm.yield_read_ahead();
+        assert!(f.core.lock().owner.is_none());
+        viewer.will_read(1 << 20);
+        warm.yield_read_ahead();
+        assert_eq!(f.core.lock().owner.unwrap().0, viewer.id);
+        read_range(&viewer, &data, 1 << 20, (1 << 20) + 4096);
+        let misses = warm.stats().cache_misses;
+        read_range(&warm, &data, 0, 4096);
+        assert_eq!(warm.stats().cache_misses, misses);
+    }
+
+    #[test]
     fn two_sequential_readers_dont_take_turns_with_the_stream() {
         let data = Arc::new(pattern(8 << 20));
         let m = mock(
@@ -4070,5 +4347,290 @@ mod tests {
         }
         assert!(f.flush(Duration::from_secs(20)));
         assert_eq!(f.chunk_tier(0), Some(ChunkTier::Playback));
+    }
+
+    #[test]
+    fn measured_rates_size_the_read_ahead_within_its_bounds() {
+        let dir = TempDir::new("cache-adaptive");
+        let cs = 16usize << 10;
+        let base = 256u64 << 10;
+        let mgr = CacheManager::new(CacheConfig {
+            read_ahead_bytes: base as usize,
+            max_read_ahead_bytes: 4 << 20,
+            mem_ring_bytes: 1 << 20,
+            ..config(&dir.0, cs)
+        });
+        // Never asked: nothing reads from the network here.
+        let f = mgr
+            .open(
+                CacheKey::new("film-adaptive", 64 << 20),
+                "http://10.0.0.1/f",
+            )
+            .unwrap();
+        let c = &f.core;
+        let s = c.lock();
+        assert_eq!(s.ahead_target, base);
+        // A film of 64 KiB per second of media time, as a connection measured it.
+        drop(s);
+        f.note_film_rate(64 << 10);
+        // Where the viewer is says nothing about the film's rate.
+        f.set_play_pos(0);
+        f.set_play_pos(128 << 10);
+        let mut s = c.lock();
+        assert_eq!(s.tuner.consume_rate(), 64 << 10);
+        // A network barely faster than the film: a minute of it, 3.75 MiB.
+        s.speed = 80 << 10;
+        c.retune(&mut s);
+        assert_eq!(s.ahead_target, 60 * (64 << 10));
+        assert!(s.upstream_events.iter().any(|e| e.kind == "read_ahead"));
+        // The stream may run that far once the reader has read on, and it is kept on disk.
+        s.run_from = 0;
+        s.read_pos = 8 << 20;
+        assert_eq!(c.ahead(&s), 60 * (64 << 10));
+        s.playing = true;
+        let pins = c.pins(&s);
+        assert_eq!(pins.hi, (8 << 20) + 60 * (64 << 10));
+        // A fast network needs fewer seconds; an under-run asks for more, up to the cap.
+        s.speed = 10 << 20;
+        c.retune(&mut s);
+        assert_eq!(s.ahead_target, 20 * (64 << 10));
+        s.tuner.on_stall(Instant::now());
+        s.speed = 80 << 10;
+        c.retune(&mut s);
+        assert_eq!(s.ahead_target, 4 << 20);
+        // Without a disk, read-ahead can only wait in memory: three quarters of the ring.
+        c.degrade(&mut s, "test");
+        assert_eq!(s.ahead_target, 768 << 10);
+    }
+
+    #[test]
+    fn read_ahead_stays_within_its_caps_from_the_start() {
+        let dir = TempDir::new("cache-ahead-caps");
+        let cs = 16u64 << 10;
+        // The configured amount is over both the most and the memory ring.
+        let cfg = CacheConfig {
+            read_ahead_bytes: 8 << 20,
+            max_read_ahead_bytes: 2 << 20,
+            mem_ring_bytes: 512 << 10,
+            ..config(&dir.0, cs as usize)
+        };
+        assert_eq!(ahead_bounds(&cfg, cs, false), (2 << 20, 2 << 20));
+        assert_eq!(ahead_bounds(&cfg, cs, true), (384 << 10, 384 << 10));
+        // A tiny configuration still lets the stream move two chunks on.
+        let tiny = CacheConfig {
+            read_ahead_bytes: 0,
+            max_read_ahead_bytes: 0,
+            mem_ring_bytes: 0,
+            ..cfg.clone()
+        };
+        assert_eq!(ahead_bounds(&tiny, cs, false), (2 * cs, 2 * cs));
+        assert_eq!(ahead_bounds(&tiny, cs, true), (2 * cs, 2 * cs));
+
+        let mgr = CacheManager::new(cfg);
+        let f = mgr
+            .open(CacheKey::new("film-caps", 64 << 20), "http://10.0.0.1/f")
+            .unwrap();
+        let c = &f.core;
+        {
+            let s = c.lock();
+            assert!(!s.disk_degraded);
+            // From the first moment, not only after something was measured.
+            assert_eq!(s.ahead_target, 2 << 20);
+            assert_eq!(c.ahead(&s), (cs * 4).min(2 << 20));
+        }
+        // Measured rates and under-runs never take it past the cap.
+        f.note_film_rate(4 << 20);
+        let mut s = c.lock();
+        s.tuner.on_stall(Instant::now());
+        c.retune(&mut s);
+        assert_eq!(s.ahead_target, 2 << 20);
+        // The disk failing mid-play: memory-only from that moment, and memory back within
+        // the ring once nothing waits for the writer.
+        for i in 0..64u64 {
+            s.mem.insert(
+                i,
+                MemBlock {
+                    data: vec![0; cs as usize].into(),
+                    tier: ChunkTier::ReadAhead,
+                    dirty: true,
+                    used_at: i,
+                },
+            );
+            s.mem_used += cs as usize;
+            s.dirty.push_back(i);
+        }
+        c.degrade(&mut s, "test");
+        assert_eq!(s.ahead_target, 384 << 10);
+        assert!(c.ahead(&s) <= 384 << 10);
+        assert!(s.mem_used <= 512 << 10, "{}", s.mem_used);
+        assert!(s.dirty.is_empty());
+    }
+
+    #[test]
+    fn playback_catching_its_stream_counts_as_an_under_run() {
+        let data = Arc::new(pattern(2 << 20));
+        let m = mock(
+            data.clone(),
+            MockCfg {
+                pace: Duration::from_millis(2),
+                ..MockCfg::default()
+            },
+        );
+        let dir = TempDir::new("cache-underrun");
+        let cs = 16usize << 10;
+        let base = 128u64 << 10;
+        let mgr = CacheManager::new(CacheConfig {
+            read_ahead_bytes: base as usize,
+            ..config(&dir.0, cs)
+        });
+        let f = mgr
+            .open(
+                CacheKey::new("film-underrun", data.len() as u64),
+                &m.url("/f"),
+            )
+            .unwrap();
+        let src = f.open_source(ReadTier::Playback);
+        // Reading faster than the paced origin: playback keeps reaching the stream.
+        read_range(&src, &data, 0, 1 << 20);
+        let s = f.core.lock();
+        let runs = s
+            .upstream_events
+            .iter()
+            .filter(|e| e.kind == "read_ahead_underrun")
+            .count();
+        assert!(runs >= 1, "{:?}", s.upstream_events);
+        // Under-runs are bounded in effect: at most two count, each half as much again.
+        assert!(s.ahead_target > base && s.ahead_target <= base * 9 / 4);
+    }
+
+    #[test]
+    fn closed_files_lose_thumbnails_before_anything_watched() {
+        let data = Arc::new(pattern(4 << 20));
+        let m = mock(data.clone(), MockCfg::default());
+        let dir = TempDir::new("cache-retain");
+        let cs = 16usize << 10;
+        let cfg = CacheConfig {
+            max_bytes: 4 << 20,
+            keep_head_bytes: cs as u64,
+            read_ahead_bytes: 64 << 10,
+            ..config(&dir.0, cs)
+        };
+        let mgr = CacheManager::new(cfg.clone());
+        if !mgr.punch_hole_supported() {
+            return;
+        }
+        let key = CacheKey::new("film-old", data.len() as u64);
+        let thumbs = [1_000_000usize, 2_000_000, 3_000_000];
+        {
+            let f = mgr.open(key.clone(), &m.url("/f")).unwrap();
+            let t = f.open_source(ReadTier::ProbeOrThumb);
+            read_one(&t, &data, 0, 1000);
+            for &o in &thumbs {
+                read_one(&t, &data, o, 1000);
+            }
+            let p = f.open_source(ReadTier::Playback);
+            read_range(&p, &data, 64 << 10, 512 << 10);
+            p.cancel();
+            assert!(f.flush(Duration::from_secs(20)));
+        }
+        assert!(mgr.wait_closed(&key, Duration::from_secs(20)));
+        let map = dir.0.join(format!("{}.map", key.file_stem()));
+        let used = fs::metadata(&map).unwrap().modified().unwrap();
+        thread::sleep(Duration::from_millis(20));
+
+        // Short by two chunks: the closed file's thumbnails go, and nothing else.
+        let need = (4u64 << 20) - mgr.disk_usage() + 2 * cs as u64;
+        assert!(matches!(mgr.mgr.reserve(need), Room::Ok));
+        assert_eq!(fs::metadata(&map).unwrap().modified().unwrap(), used);
+        {
+            let sf = SparseFile::open(&dir.0, &key, cs).unwrap();
+            for &o in &thumbs {
+                assert!(!sf.is_present((o / cs) as u64), "thumbnail at {o} kept");
+            }
+            // The head (what opening reads) and every watched chunk stay.
+            assert_eq!(sf.state(0), ChunkState::Present(ChunkTier::ProbeOrThumb));
+            for i in 4..32 {
+                assert!(sf.is_present(i), "watched chunk {i} dropped");
+            }
+        }
+        // Reopened later, the watched part plays from disk.
+        let f = mgr.open(key.clone(), &m.url("/f")).unwrap();
+        let before = m.count();
+        let p = f.open_source(ReadTier::Playback);
+        read_range(&p, &data, 64 << 10, 256 << 10);
+        assert_eq!(m.count(), before, "{:?}", m.asked());
+        drop(p);
+        drop(f);
+        assert!(mgr.wait_closed(&key, Duration::from_secs(20)));
+
+        // More than the thumbnails can give: the closed file goes whole, as before.
+        let need = (4u64 << 20) - mgr.disk_usage() + (200 << 10);
+        assert!(matches!(mgr.mgr.reserve(need), Room::Ok));
+        assert!(!map.exists());
+    }
+
+    #[test]
+    fn an_open_files_thumbnails_go_before_a_closed_files_watched_chunks() {
+        let data = Arc::new(pattern(4 << 20));
+        let m = mock(data.clone(), MockCfg::default());
+        let dir = TempDir::new("cache-retain-open");
+        let cs = 16usize << 10;
+        let mgr = CacheManager::new(CacheConfig {
+            max_bytes: 4 << 20,
+            read_ahead_bytes: 64 << 10,
+            ..config(&dir.0, cs)
+        });
+        if !mgr.punch_hole_supported() {
+            return;
+        }
+        let old = CacheKey::new("film-watched", data.len() as u64);
+        {
+            let f = mgr.open(old.clone(), &m.url("/a")).unwrap();
+            let p = f.open_source(ReadTier::Playback);
+            read_range(&p, &data, 0, 256 << 10);
+            p.cancel();
+            assert!(f.flush(Duration::from_secs(20)));
+        }
+        assert!(mgr.wait_closed(&old, Duration::from_secs(20)));
+        let fb = mgr
+            .open(
+                CacheKey::new("film-browsed", data.len() as u64),
+                &m.url("/b"),
+            )
+            .unwrap();
+        let t = fb.open_source(ReadTier::ProbeOrThumb);
+        let b_thumbs = [1_000_000usize, 2_000_000, 3_000_000];
+        for &o in &b_thumbs {
+            read_one(&t, &data, o, 1000);
+        }
+        assert!(fb.flush(Duration::from_secs(20)));
+        let need = (4u64 << 20) - mgr.disk_usage() + 2 * cs as u64;
+        assert!(matches!(mgr.mgr.reserve(need), Room::Ok));
+        for &o in &b_thumbs {
+            assert_eq!(fb.chunk_tier((o / cs) as u64), None, "thumbnail at {o}");
+        }
+        let map = dir.0.join(format!("{}.map", old.file_stem()));
+        assert!(map.exists(), "the watched file went before the thumbnails");
+    }
+
+    #[test]
+    fn clearing_a_file_waits_for_a_trim_under_way() {
+        let dir = TempDir::new("cache-clear-busy");
+        let mgr = CacheManager::new(config(&dir.0, 16 << 10));
+        let key = CacheKey::new("film-clear", 1 << 20);
+        drop(SparseFile::open(&dir.0, &key, 16 << 10).unwrap());
+        let stem = key.file_stem();
+        mgr.mgr.lock().busy.insert(stem.clone());
+        let m2 = mgr.clone();
+        let k2 = key.clone();
+        let h = thread::spawn(move || m2.evict_inactive(&k2).unwrap());
+        thread::sleep(Duration::from_millis(150));
+        assert!(
+            !h.is_finished(),
+            "cleared files something was still working on"
+        );
+        mgr.mgr.lock().busy.remove(&stem);
+        mgr.mgr.closed.notify_all();
+        assert_eq!(h.join().unwrap(), Some(true));
     }
 }

@@ -15,7 +15,7 @@ mod tracks;
 use self::boxes::{children, header, Bx};
 use self::samples::{Defaults, Sample};
 use self::tracks::{Shape, TrackDef};
-use super::{Demuxer, Format};
+use super::{Demuxer, Format, IndexedKeyframe};
 use crate::error::{Error, Result};
 use crate::io::{Reader, Source};
 use crate::media::{Codec, Kind, MediaInfo, Packet, TrackId};
@@ -557,6 +557,38 @@ impl Demuxer for Mp4 {
 
     fn keyframes(&self) -> &[Us] {
         &self.keyframes
+    }
+
+    fn keyframe_index(&self) -> Vec<IndexedKeyframe> {
+        if let Some(f) = &self.frags {
+            // Fragments start on keyframes, and a seek reads from the fragment's moof.
+            return f
+                .index
+                .iter()
+                .map(|&(time, at)| IndexedKeyframe { time, head: at, at })
+                .collect();
+        }
+        let Some(m) = self.main else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for s in self.samples[m].iter().filter(|s| s.key) {
+            let time = self.time(m, s.pts());
+            // A seek starts at the earliest sample any track has there (sound interleaved
+            // a little before the picture, say), as `seek` and `pick` do.
+            let head = (0..self.defs.len())
+                .filter(|&t| t != m)
+                .filter_map(|t| self.samples[t].get(self.index_at(t, time)))
+                .map(|x| x.offset)
+                .fold(s.offset, u64::min);
+            out.push(IndexedKeyframe {
+                time,
+                head,
+                at: s.offset,
+            });
+        }
+        out.sort_by_key(|k| k.time);
+        out
     }
 
     fn fork(&self) -> Option<Box<dyn Demuxer>> {

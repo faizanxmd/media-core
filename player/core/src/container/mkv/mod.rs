@@ -13,7 +13,7 @@ mod tracks;
 use self::ebml::{children, header, Element};
 use self::ids::*;
 use self::tracks::Extra;
-use super::{Demuxer, Format};
+use super::{Demuxer, Format, IndexedKeyframe};
 use crate::error::{Error, Result};
 use crate::io::{Reader, Source};
 use crate::media::{Chapter, Kind, MediaInfo, Packet, TrackId};
@@ -550,6 +550,23 @@ impl Demuxer for Mkv {
 
     fn keyframes(&self) -> &[Us] {
         &self.keyframes
+    }
+
+    fn keyframe_index(&self) -> Vec<IndexedKeyframe> {
+        self.cues
+            .iter()
+            .map(|c| IndexedKeyframe {
+                time: c.time,
+                head: c.cluster,
+                // The relative position counts from the cluster's payload, a few header bytes
+                // in: from the cluster plus it is at or just before the block.
+                at: c
+                    .relative
+                    .and_then(|r| c.cluster.checked_add(r))
+                    .filter(|&a| self.segment_end.is_none_or(|end| a < end))
+                    .unwrap_or(c.cluster),
+            })
+            .collect()
     }
 
     fn fork(&self) -> Option<Box<dyn Demuxer>> {

@@ -256,7 +256,7 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         player.playWhenReady = false
         st.mode = Mode.Scrub
         view.subtitleView?.visibility = android.view.View.INVISIBLE
-        st.thumbs?.ensure()
+        st.thumbs?.ensure(scrubbing = true)
         liveScrub(st.scrub)
     }
 
@@ -272,8 +272,7 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         val store = st.thumbs
         val to = st.scrub
         if (store != null && to != null) {
-            val step = store.stepMs.coerceAtLeast(1000L) // the preview's picture, as the scrub bar picks it
-            store.landing(to / step * step)?.let { st.scrub = it.coerceIn(0, maxOf(0, st.dur - 1000)) }
+            store.landing(to)?.let { st.scrub = it.coerceIn(0, maxOf(0, st.dur - 1000)) }
         }
         view.subtitleView?.visibility = android.view.View.VISIBLE
         st.mode = scrubFrom
@@ -303,9 +302,10 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
 
     private fun liveScrub(ms: Long?) {
         if (ms == null) return
-        // When scrub thumbnails are ready, keep the main video still while the preview box updates.
-        if (st.thumbs?.ready == true) return
-        if (lastLiveMs >= 0L && abs(ms - lastLiveMs) < 500L) return
+        // When scrub thumbnails are ready, keep the main video still while the preview box updates,
+        // and let the server warm where the drag rests instead.
+        if (st.thumbs?.covers(ms) == true) { player.scrubHint(ms); return }
+        if (lastLiveMs >= 0L && abs(ms - lastLiveMs) < 500L) { player.scrubHint(ms); return } // still warm where it rests
         lastLiveMs = ms
         scrubbedLive = true
         player.scrubTo(ms)
@@ -421,7 +421,7 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
     }
 
     private fun loadThumbs(j: JSONObject?) {
-        if (j != null) st.thumbs?.load(j.optString("id"), j.optInt("thumbs"), eager = !Api.away)
+        if (j != null) st.thumbs?.load(j.optString("id"), j.optInt("thumbs"), eager = !Api.away, partial = j.optBoolean("thumbs_partial"))
     }
 
     // ---------- lifecycle ----------

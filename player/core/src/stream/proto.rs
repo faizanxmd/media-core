@@ -19,6 +19,11 @@
 //! client drops packets still in flight from before a seek without any further round trip.
 //! A SEEK to `Us::MIN` means "from the very first packet" (reading a file through).
 //!
+//! SEEK_OK may end in a true byte when this seek waited on missing cached bytes.
+//! Older clients skip the tail. An absent byte conveys no evidence of a miss.
+//! FEATURE_PREWARM_IDLE allows PREWARM_IDLE{true} after priming and {false} on
+//! takeover. The sender retains its cursor while idle and resumes without a seek.
+//!
 //! A SCRUB is a seek for a preview while the player drags through the film: the server
 //! answers SEEK_OK and then one PACKET, the main video track's keyframe at or before `to`
 //! (no sound, no subtitles, no other pictures), and sends nothing more until the next SEEK
@@ -27,6 +32,16 @@
 //! ```text
 //!  SCRUB{gen, to}                  ──▶
 //!                                  ◀──     SEEK_OK{gen, keyframe}  PACKET{gen, keyframe}  (or EOF{gen})
+//! ```
+//!
+//! A SCRUB_HINT says where a drag the player shows with its own thumbnails rests, so it
+//! asks for no pictures. It moves nothing: no generation, no read position, no answer. A
+//! server whose source is a cache of a remote file fetches, once the hints have settled, the
+//! bytes its index says a landing there reads first, at low priority, in the background. A
+//! SCRUB counts as a hint too. Only to a server whose MANIFEST lists `FEATURE_SCRUB_HINT`.
+//!
+//! ```text
+//!  SCRUB_HINT{to}                  ──▶     (nothing back)
 //! ```
 //!
 //! A SEEK_EXACT is a SEEK for a player that will show nothing before `to` (it decodes from
@@ -123,6 +138,8 @@ const TAG_SCRUB: u8 = 0x06;
 const TAG_SEEK_EXACT: u8 = 0x07;
 const TAG_TRANSFORM: u8 = 0x08;
 const TAG_REREAD: u8 = 0x09;
+const TAG_PREWARM_IDLE: u8 = 0x0a;
+const TAG_SCRUB_HINT: u8 = 0x0b;
 
 /// The server thins the pictures before an exact seek's target (`ClientMsg::SeekExact`).
 pub const FEATURE_SEEK_EXACT: u32 = 1;
@@ -134,6 +151,10 @@ pub const FEATURE_AUDIO_PCM: u32 = 4;
 pub const FEATURE_PCM_CHANNELS: u32 = 8;
 /// The server takes a REREAD (`ClientMsg::Reread`).
 pub const FEATURE_REREAD: u32 = 16;
+/// A prepared session may stop the sender until Play, without losing its cursor.
+pub const FEATURE_PREWARM_IDLE: u32 = 32;
+/// The server takes a SCRUB_HINT (`ClientMsg::ScrubHint`) and warms its cache from it.
+pub const FEATURE_SCRUB_HINT: u32 = 64;
 
 /// The feature bits a server lists when it can make `t` (all of them are needed).
 pub fn feature_of(t: Transform) -> u32 {
@@ -242,6 +263,12 @@ pub enum ClientMsg {
     Ack {
         received: u64,
     },
+    /// Only with FEATURE_PREWARM_IDLE. This is not a pause during playback.
+    PrewarmIdle(bool),
+    /// Where a thumbnail drag rests. Only with `FEATURE_SCRUB_HINT`; nothing answers it.
+    ScrubHint {
+        to: Us,
+    },
     /// A seek that sends only `only`'s packets up to file position `after` (read already, the
     /// rest), then every selected track. Only to a server with `FEATURE_REREAD`.
     Reread {
@@ -263,6 +290,7 @@ pub enum ServerMsg {
     SeekOk {
         gen: u64,
         keyframe: Us,
+        cache_miss: bool,
     },
     Packet {
         gen: u64,
@@ -729,6 +757,14 @@ pub fn write_client(w: &mut impl Write, msg: &ClientMsg) -> Result<usize> {
             e.i64(to.0);
             TAG_SEEK_EXACT
         }
+        ClientMsg::PrewarmIdle(idle) => {
+            e.bool(*idle);
+            TAG_PREWARM_IDLE
+        }
+        ClientMsg::ScrubHint { to } => {
+            e.i64(to.0);
+            TAG_SCRUB_HINT
+        }
         ClientMsg::Close => TAG_CLOSE,
         ClientMsg::Transform { track, kind } => {
             e.u32(*track);
@@ -800,6 +836,8 @@ pub fn read_client(r: &mut impl Read) -> Result<ClientMsg> {
             gen: d.u64()?,
             to: Us(d.i64()?),
         },
+        TAG_PREWARM_IDLE => ClientMsg::PrewarmIdle(d.bool()?),
+        TAG_SCRUB_HINT => ClientMsg::ScrubHint { to: Us(d.i64()?) },
         TAG_CLOSE => ClientMsg::Close,
         TAG_TRANSFORM => {
             let track = d.u32()?;
@@ -869,9 +907,16 @@ pub fn write_server(w: &mut impl Write, msg: &ServerMsg) -> Result<usize> {
             e.u32(*features);
             TAG_MANIFEST
         }
-        ServerMsg::SeekOk { gen, keyframe } => {
+        ServerMsg::SeekOk {
+            gen,
+            keyframe,
+            cache_miss,
+        } => {
             e.u64(*gen);
             e.i64(keyframe.0);
+            if *cache_miss {
+                e.bool(true);
+            }
             TAG_SEEK_OK
         }
         ServerMsg::Packet { gen, packet } => return write_packet(w, *gen, packet),
@@ -1010,6 +1055,7 @@ pub fn read_server(r: &mut impl Read) -> Result<(ServerMsg, usize)> {
         TAG_SEEK_OK => ServerMsg::SeekOk {
             gen: d.u64()?,
             keyframe: Us(d.i64()?),
+            cache_miss: !d.0.is_empty() && d.bool()?,
         },
         TAG_EOF => ServerMsg::Eof { gen: d.u64()? },
         TAG_ERROR => ServerMsg::Error {
@@ -1273,6 +1319,12 @@ mod tests {
                 only: vec![],
                 after: u64::MAX,
             },
+            ClientMsg::PrewarmIdle(true),
+            ClientMsg::PrewarmIdle(false),
+            ClientMsg::ScrubHint {
+                to: Us::from_secs(1234),
+            },
+            ClientMsg::ScrubHint { to: Us::ZERO },
             ClientMsg::Ack { received: 0 },
             ClientMsg::Ack { received: u64::MAX },
         ];
@@ -1383,6 +1435,12 @@ mod tests {
             ServerMsg::SeekOk {
                 gen: 7,
                 keyframe: Us::from_secs(2),
+                cache_miss: false,
+            },
+            ServerMsg::SeekOk {
+                gen: 8,
+                keyframe: Us::from_secs(3),
+                cache_miss: true,
             },
             ServerMsg::Eof { gen: 9 },
             ServerMsg::Error {

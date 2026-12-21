@@ -16,8 +16,29 @@ use crate::time::Us;
 /// Packets `Demuxer::scrub_frame` reads looking for the keyframe before it gives up.
 const SCRUB_LOOK: usize = 4096;
 
+/// Where a keyframe of the main track sits in the file, from the container's index: what a
+/// seek there reads first. For warming a cache ahead of a likely seek, never for reading.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IndexedKeyframe {
+    pub time: Us,
+    /// The first byte a seek to `time` reads (an MKV cluster's header, the earliest sample
+    /// of any track an MP4 seek starts at).
+    pub head: u64,
+    /// Where the keyframe's own bytes start, at or after `head` (a block inside a cluster,
+    /// when the index says where).
+    pub at: u64,
+}
+
+/// Passes a thumbnail drag's place to the source (`Demuxer::scrub_hints`).
+pub type ScrubHints = std::sync::Arc<dyn Fn(Us) + Send + Sync>;
+
 pub trait Demuxer: Send {
     fn info(&self) -> &MediaInfo;
+
+    /// Let a remote sender rest between finishing a prewarm and taking it over.
+    fn prewarm_idle(&mut self, _idle: bool) -> Result<()> {
+        Ok(())
+    }
 
     /// The next packet in file order, or `Error::Eof` at the end.
     fn read(&mut self) -> Result<Packet>;
@@ -25,6 +46,11 @@ pub trait Demuxer: Send {
     /// Moves to the last keyframe at or before `to` (of the main video track, or of all tracks
     /// when there is no video) and returns its time. The next `read` continues from there.
     fn seek(&mut self, to: Us) -> Result<Us>;
+
+    /// True only when the last seek encountered missing bytes on this reader.
+    fn seek_cache_miss(&self) -> bool {
+        false
+    }
 
     /// `seek` for a player that shows nothing before `to`: it decodes from the keyframe only
     /// to reach `to`. Returns the keyframe and, when the source left out pictures before `to`
@@ -69,6 +95,21 @@ pub trait Demuxer: Send {
     /// Keyframe times of the main video track, when the file has an index.
     fn keyframes(&self) -> &[Us] {
         &[]
+    }
+
+    /// The index's keyframes with where their bytes are, in time order: empty when the file
+    /// has no index that says (or the bytes are elsewhere, over the network).
+    fn keyframe_index(&self) -> Vec<IndexedKeyframe> {
+        Vec::new()
+    }
+
+    /// Where to tell the source that a drag the app shows with its own thumbnails rests,
+    /// so it can fetch ahead for a landing there: a `core://` server listing
+    /// `FEATURE_SCRUB_HINT`. None for any other source. The handle works from any thread,
+    /// even while this demuxer waits in a read, and is advice only: the read position, the
+    /// selection and what `read` returns stay as they are.
+    fn scrub_hints(&self) -> Option<ScrubHints> {
+        None
     }
 
     /// A preview while scrubbing: the keyframe of `video` at or before `to`, and that one

@@ -28,6 +28,7 @@ struct Wire {
     s: TcpStream,
     info: MediaInfo,
     keyframes: Vec<Us>,
+    features: u32,
 }
 
 impl Wire {
@@ -48,13 +49,20 @@ impl Wire {
         let mut magic = [0u8; 4];
         s.read_exact(&mut magic).unwrap();
         assert_eq!(&magic, proto::MAGIC);
-        let (info, keyframes) = match proto::read_server(&mut s).unwrap().0 {
+        let (info, keyframes, features) = match proto::read_server(&mut s).unwrap().0 {
             ServerMsg::Manifest {
-                info, keyframes, ..
-            } => (info, keyframes),
+                info,
+                keyframes,
+                features,
+            } => (info, keyframes, features),
             m => panic!("expected a manifest, got {m:?}"),
         };
-        Wire { s, info, keyframes }
+        Wire {
+            s,
+            info,
+            keyframes,
+            features,
+        }
     }
 
     fn send(&mut self, m: ClientMsg) {
@@ -96,7 +104,9 @@ fn a_scrub_sends_one_keyframe_and_nothing_else() {
     assert!(w.keyframes.contains(&kf));
     w.send(ClientMsg::Scrub { gen: 1, to });
     match w.next().0 {
-        ServerMsg::SeekOk { gen: 1, keyframe } => assert_eq!(keyframe, kf),
+        ServerMsg::SeekOk {
+            gen: 1, keyframe, ..
+        } => assert_eq!(keyframe, kf),
         m => panic!("expected SEEK_OK, got {m:?}"),
     }
     let (p, wire) = match w.next() {
@@ -189,7 +199,12 @@ fn a_scrub_never_waits_behind_the_window() {
     let mut stale = 0usize;
     let kf = loop {
         match w.next() {
-            (ServerMsg::SeekOk { gen: 2, keyframe }, _) => break keyframe,
+            (
+                ServerMsg::SeekOk {
+                    gen: 2, keyframe, ..
+                },
+                _,
+            ) => break keyframe,
             (ServerMsg::Packet { gen: 1, .. }, n) | (ServerMsg::SeekOk { gen: 1, .. }, n) => {
                 stale += n
             }
@@ -413,4 +428,51 @@ fn closing_while_scrubbing_is_quick() {
         r.p().scrub(Us::from_ms(ms));
     }
     assert!(r.close() < Duration::from_millis(500));
+}
+
+/// A thumbnail drag's hints are advice: listed in the manifest, never answered, and the
+/// stream carries on as if they never came (no generation, no seek, nothing sent).
+#[test]
+fn scrub_hints_are_heard_but_never_answered() {
+    let lib = Library::new();
+    lib.add("clip.mkv", FILM);
+    let srv = lib.serve();
+    let mut w = Wire::open(&srv, FILM);
+    assert_ne!(w.features & proto::FEATURE_SCRUB_HINT, 0);
+    for s in [2, 4, 6, 8] {
+        w.send(ClientMsg::ScrubHint {
+            to: Us::from_secs(s),
+        });
+    }
+    assert!(
+        w.silent_for(core_engine::media::AHEAD_SETTLE * 2),
+        "a hint was answered"
+    );
+    let s = srv.stats();
+    assert_eq!((s.scrubs, s.seeks, s.packets_out), (0, 0, 0), "{s:?}");
+    // The next request is answered as the first.
+    let to = Us::from_ms(9_500);
+    w.send(ClientMsg::Seek { gen: 1, to });
+    match w.next().0 {
+        ServerMsg::SeekOk {
+            gen: 1, keyframe, ..
+        } => assert_eq!(keyframe, keyframe_before(to)),
+        m => panic!("expected SEEK_OK, got {m:?}"),
+    }
+    match w.next().0 {
+        ServerMsg::Packet { gen: 1, packet } => assert!(packet.pts >= keyframe_before(to)),
+        m => panic!("expected a packet, got {m:?}"),
+    }
+    // Hints mid-stream leave it streaming on.
+    w.send(ClientMsg::ScrubHint {
+        to: Us::from_secs(1),
+    });
+    for _ in 0..20 {
+        match w.next().0 {
+            ServerMsg::Packet { gen: 1, .. } => {}
+            ServerMsg::Eof { gen: 1 } => break,
+            m => panic!("expected the stream to go on, got {m:?}"),
+        }
+    }
+    assert_eq!(srv.stats().seeks, 1);
 }

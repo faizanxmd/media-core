@@ -385,3 +385,33 @@ fn prewarming_a_local_file_works_the_same() {
 }
 
 const MKV_CLIP: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../core/tests/data/clip.mkv");
+
+#[test]
+fn idle_prewarm_releases_background_work_and_play_reuses_the_same_session() {
+    let _one = one_at_a_time();
+    let lib = Library::new();
+    lib.add("clip.mkv", FILM);
+    let srv = lib.serve();
+    let gate = &srv.app().activity;
+    let dev = sim();
+    let pos = Us::from_ms(9_500);
+    let pw = Prewarm::start(&srv.url(FILM), dev.clone(), at(pos));
+    assert_eq!(pw.wait(Duration::from_secs(10)), PrewarmState::Ready);
+    assert!(pw.loaded() >= Options::default().resume_after);
+    until(5.0, "idle session", || !gate.should_yield_background());
+    let open = gate.all_sessions();
+    assert_eq!(open.len(), 1);
+    assert!(gate.active_sessions().is_empty());
+    let mut r = start_prepared(pw, dev, at(pos));
+    until(5.0, "active handover", || gate.is_playing());
+    assert_eq!(gate.active_sessions()[0].session_id, open[0].session_id);
+    r.wait(5.0, "past primed packets", |r| {
+        r.shown_from(pos + Us::from_secs(3)) >= 2
+    });
+    assert!(r.p().snapshot().stats.prewarmed);
+    assert_eq!(srv.stats().connections, 1);
+    assert!(r.errors().is_empty());
+    r.close();
+    until(5.0, "closed", || gate.all_sessions().is_empty());
+    assert!(!gate.is_playing());
+}
