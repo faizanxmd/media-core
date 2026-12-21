@@ -126,8 +126,21 @@ impl Tmdb {
         let mut new_shows: HashMap<String, Value> = HashMap::new();
         let mut new_seasons: HashMap<String, Value> = HashMap::new();
 
-        let mut updated = 0usize;
         let now = unix_now() as f64;
+        let mut resolve = |folder: &str, kind: Kind, title: &str, year: i32| -> i64 {
+            if let Some(m) = matches.get(folder) {
+                return m.n("id") as i64;
+            }
+            let found = match self.search_one(kind, title, year) {
+                SearchOutcome::Matched(id) => id,
+                SearchOutcome::NotFound => 0,
+                SearchOutcome::NoAnswer => return 0,
+            };
+            let m = crate::jobj! { "id" => found, "at" => now };
+            matches.insert(folder.to_string(), m.clone());
+            new_matches.insert(folder.to_string(), m);
+            found
+        };
 
         for &mi in &catalog.movies {
             if busy() {
@@ -138,30 +151,7 @@ impl Tmdb {
             if folder.is_empty() {
                 continue;
             }
-            let tid = match matches.get(folder) {
-                Some(m) => m.n("id") as i64,
-                None => match self.search_movie(&it.title, it.year) {
-                    SearchOutcome::Matched(found) => {
-                        let mut m = Value::obj();
-                        m.push("id", found);
-                        m.push("at", now);
-                        matches.insert(folder.to_string(), m.clone());
-                        new_matches.insert(folder.to_string(), m);
-                        updated += 1;
-                        found
-                    }
-                    SearchOutcome::NotFound => {
-                        let mut m = Value::obj();
-                        m.push("id", 0i64);
-                        m.push("at", now);
-                        matches.insert(folder.to_string(), m.clone());
-                        new_matches.insert(folder.to_string(), m);
-                        updated += 1;
-                        0
-                    }
-                    SearchOutcome::NoAnswer => 0,
-                },
-            };
+            let tid = resolve(folder, Kind::Movie, &it.title, it.year);
             if tid > 0 {
                 let key = tid.to_string();
                 let fresh = movies
@@ -171,7 +161,6 @@ impl Tmdb {
                     if let Some(meta) = self.fetch_movie(tid) {
                         movies.insert(key.clone(), meta.clone());
                         new_movies.insert(key, meta);
-                        updated += 1;
                     }
                 }
             }
@@ -186,30 +175,7 @@ impl Tmdb {
             if folder.is_empty() {
                 continue;
             }
-            let tid = match matches.get(folder) {
-                Some(m) => m.n("id") as i64,
-                None => match self.search_tv(&show.title, show.year) {
-                    SearchOutcome::Matched(found) => {
-                        let mut m = Value::obj();
-                        m.push("id", found);
-                        m.push("at", now);
-                        matches.insert(folder.to_string(), m.clone());
-                        new_matches.insert(folder.to_string(), m);
-                        updated += 1;
-                        found
-                    }
-                    SearchOutcome::NotFound => {
-                        let mut m = Value::obj();
-                        m.push("id", 0i64);
-                        m.push("at", now);
-                        matches.insert(folder.to_string(), m.clone());
-                        new_matches.insert(folder.to_string(), m);
-                        updated += 1;
-                        0
-                    }
-                    SearchOutcome::NoAnswer => 0,
-                },
-            };
+            let tid = resolve(folder, Kind::Show, &show.title, show.year);
             if tid > 0 {
                 let key = tid.to_string();
                 let airing = shows.get(&key).is_some_and(still_airing);
@@ -220,7 +186,6 @@ impl Tmdb {
                     if let Some(meta) = self.fetch_show(tid, now) {
                         shows.insert(key.clone(), meta.clone());
                         new_shows.insert(key, meta);
-                        updated += 1;
                     }
                 }
                 for &sni in &show.seasons {
@@ -236,12 +201,13 @@ impl Tmdb {
                         if let Some(sm) = self.fetch_season(tid, sn.season, now) {
                             seasons.insert(skey.clone(), sm.clone());
                             new_seasons.insert(skey, sm);
-                            updated += 1;
                         }
                     }
                 }
             }
         }
+
+        let updated = new_matches.len() + new_movies.len() + new_shows.len() + new_seasons.len();
 
         if updated > 0 {
             let _guard = self.mu.lock().unwrap_or_else(|p| p.into_inner());
@@ -254,23 +220,17 @@ impl Tmdb {
                 }
                 save_map(&path, &disk);
             }
-            if !new_movies.is_empty() {
-                let path = self.dir.join("movies.json");
-                let mut disk = read_map(&path);
-                disk.extend(new_movies);
-                save_map(&path, &disk);
-            }
-            if !new_shows.is_empty() {
-                let path = self.dir.join("shows.json");
-                let mut disk = read_map(&path);
-                disk.extend(new_shows);
-                save_map(&path, &disk);
-            }
-            if !new_seasons.is_empty() {
-                let path = self.dir.join("seasons.json");
-                let mut disk = read_map(&path);
-                disk.extend(new_seasons);
-                save_map(&path, &disk);
+            for (name, batch) in [
+                ("movies.json", new_movies),
+                ("shows.json", new_shows),
+                ("seasons.json", new_seasons),
+            ] {
+                if !batch.is_empty() {
+                    let path = self.dir.join(name);
+                    let mut disk = read_map(&path);
+                    disk.extend(batch);
+                    save_map(&path, &disk);
+                }
             }
         }
         updated
@@ -307,8 +267,24 @@ impl Tmdb {
         self.search_one(Kind::Movie, title, year)
     }
 
-    fn search_tv(&self, title: &str, year: i32) -> SearchOutcome {
-        self.search_one(Kind::Show, title, year)
+    fn search_cache_get(&self, key: &str) -> Option<Vec<Value>> {
+        let c = self.search_cache.lock().unwrap_or_else(|p| p.into_inner());
+        c.get(key)
+            .filter(|(_, when)| when.elapsed() < Duration::from_secs(3600))
+            .map(|(hits, _)| hits.clone())
+    }
+
+    fn search_cache_put(&self, key: String, hits: &[Value]) {
+        if hits.is_empty() {
+            return;
+        }
+        let mut c = self.search_cache.lock().unwrap_or_else(|p| p.into_inner());
+        if c.len() >= 256 {
+            if let Some(oldest) = c.iter().min_by_key(|(_, (_, t))| t).map(|(k, _)| k.clone()) {
+                c.remove(&oldest);
+            }
+        }
+        c.insert(key, (hits.to_vec(), std::time::Instant::now()));
     }
 
     /// The one result that really is this title: the name matches (or TMDB gave none to
@@ -365,19 +341,7 @@ impl Tmdb {
             .iter()
             .filter(|r| r.n("id") > 0.0)
             .take(12)
-            .map(|r| {
-                let (name, date) = result_name(r);
-                let mut o = Value::obj();
-                o.push("tmdb", r.n("id") as i64);
-                o.push("title", name);
-                if let Some(y) = year_of(date) {
-                    o.push("year", y);
-                }
-                push_nonempty(&mut o, "poster", r.s("poster_path"));
-                let ov: String = r.s("overview").chars().take(280).collect();
-                push_nonempty(&mut o, "overview", &ov);
-                o
-            })
+            .map(|r| search_hit(r, None))
             .collect();
         Some(out)
     }
@@ -387,21 +351,9 @@ impl Tmdb {
         if !self.configured() || query.trim().is_empty() {
             return None;
         }
-        let key = format!(
-            "multi:{}",
-            query
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-                .to_lowercase()
-        );
-        {
-            let c = self.search_cache.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some((hits, when)) = c.get(&key) {
-                if when.elapsed() < Duration::from_secs(3600) {
-                    return Some(hits.clone());
-                }
-            }
+        let key = cache_key("multi", query);
+        if let Some(hits) = self.search_cache_get(&key) {
+            return Some(hits);
         }
         let v = self.get_json("/search/multi", &[("query", query.trim().to_string())])?;
         let out: Vec<Value> = v
@@ -415,34 +367,11 @@ impl Tmdb {
                     "tv" => "show",
                     _ => return None,
                 };
-                let id = r.n("id") as i64;
-                if id <= 0 {
-                    return None;
-                }
-                let (name, date) = result_name(r);
-                let mut o = Value::obj();
-                o.push("tmdb", id);
-                o.push("kind", kind);
-                o.push("title", name);
-                if let Some(y) = year_of(date) {
-                    o.push("year", y);
-                }
-                push_nonempty(&mut o, "poster", r.s("poster_path"));
-                let ov: String = r.s("overview").chars().take(280).collect();
-                push_nonempty(&mut o, "overview", &ov);
-                Some(o)
+                (r.n("id") as i64 > 0).then(|| search_hit(r, Some(kind)))
             })
             .take(16)
             .collect();
-        if !out.is_empty() {
-            let mut c = self.search_cache.lock().unwrap_or_else(|p| p.into_inner());
-            if c.len() >= 256 {
-                if let Some(oldest) = c.iter().min_by_key(|(_, (_, t))| t).map(|(k, _)| k.clone()) {
-                    c.remove(&oldest);
-                }
-            }
-            c.insert(key, (out.clone(), std::time::Instant::now()));
-        }
+        self.search_cache_put(key, &out);
         Some(out)
     }
 
@@ -473,19 +402,9 @@ impl Tmdb {
         query: &str,
         interpret: impl FnOnce() -> Option<Value>,
     ) -> Vec<Value> {
-        let key = format!(
-            "smart:{}",
-            query
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-                .to_lowercase()
-        );
-        let cache = || self.search_cache.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some((hits, when)) = cache().get(&key) {
-            if when.elapsed() < Duration::from_secs(3600) {
-                return hits.clone();
-            }
+        let key = cache_key("smart", query);
+        if let Some(hits) = self.search_cache_get(&key) {
+            return hits;
         }
         let Some(reply) = interpret() else {
             return vec![];
@@ -508,15 +427,7 @@ impl Tmdb {
                 }
             }
         });
-        if !hits.is_empty() {
-            let mut c = cache();
-            if c.len() >= 256 {
-                if let Some(oldest) = c.iter().min_by_key(|(_, (_, t))| t).map(|(k, _)| k.clone()) {
-                    c.remove(&oldest);
-                }
-            }
-            c.insert(key, (hits.clone(), std::time::Instant::now()));
-        }
+        self.search_cache_put(key, &hits);
         hits
     }
 
@@ -545,16 +456,12 @@ impl Tmdb {
             return None;
         }
         let (name, date) = result_name(&v);
-        let mut m = Value::obj();
-        m.push("tmdb", id);
-        m.push("kind", if show { "show" } else { "movie" });
-        push_nonempty(&mut m, "title", name);
-        if let Some(y) = year_of(date) {
-            m.push("year", y);
-        }
-        push_nonempty(&mut m, "overview", v.s("overview"));
-        push_nonempty(&mut m, "poster", v.s("poster_path"));
-        push_nonempty(&mut m, "backdrop", v.s("backdrop_path"));
+        let mut m = crate::jobj! { "tmdb" => id, "kind" => if show { "show" } else { "movie" } };
+        m.push_nonempty("title", name);
+        m.push_some("year", year_of(date));
+        m.push_nonempty("overview", v.s("overview"));
+        m.push_nonempty("poster", v.s("poster_path"));
+        m.push_nonempty("backdrop", v.s("backdrop_path"));
         let runtime = if show {
             v.get("episode_run_time")
                 .and_then(|r| r.arr().first())
@@ -588,8 +495,10 @@ impl Tmdb {
         if !creators.is_empty() {
             m.push("creator", Value::Arr(creators));
         }
-        let lang = crate::releases::language_name(v.s("original_language"));
-        push_nonempty(&mut m, "language", &lang);
+        m.push_nonempty(
+            "language",
+            &crate::releases::language_name(v.s("original_language")),
+        );
         let imdb = v
             .get("external_ids")
             .map(|e| e.s("imdb_id"))
@@ -607,10 +516,11 @@ impl Tmdb {
                 .iter()
                 .filter(|s| s.n("season_number") >= 1.0 && s.n("episode_count") >= 1.0)
                 .map(|s| {
-                    let mut o = Value::obj();
-                    o.push("season", s.n("season_number") as i64);
-                    o.push("episodes", s.n("episode_count") as i64);
-                    push_nonempty(&mut o, "name", s.s("name"));
+                    let mut o = crate::jobj! {
+                        "season" => s.n("season_number") as i64,
+                        "episodes" => s.n("episode_count") as i64,
+                    };
+                    o.push_nonempty("name", s.s("name"));
                     o
                 })
                 .collect();
@@ -736,11 +646,10 @@ impl Tmdb {
         }
         let mpath = self.dir.join("matches.json");
         let mut matches = read_map(&mpath);
-        let mut m = Value::obj();
-        m.push("id", id);
-        m.push("at", now);
-        m.push("pinned", true);
-        matches.insert(folder.to_string(), m);
+        matches.insert(
+            folder.to_string(),
+            crate::jobj! { "id" => id, "at" => now, "pinned" => true },
+        );
         save_map(&mpath, &matches);
         Ok(())
     }
@@ -839,58 +748,7 @@ impl Tmdb {
                 ("include_image_language", "en,null".into()),
             ],
         )?;
-        let mut m = Value::obj();
-        m.push("tmdb", id);
-        push_nonempty(&mut m, "title", v.s("title"));
-        let date = v.s("release_date");
-        if let Some(y) = year_of(date) {
-            m.push("year", y);
-        }
-        push_nonempty(&mut m, "overview", v.s("overview"));
-        push_nonempty(&mut m, "tagline", v.s("tagline"));
-        push_nonempty(&mut m, "poster", v.s("poster_path"));
-        push_nonempty(&mut m, "backdrop", v.s("backdrop_path"));
-        if let Some(logo) = pick_logo(&v) {
-            m.push("logo", logo);
-        }
-        let rating = (v.n("vote_average") * 10.0).round() / 10.0;
-        if rating > 0.0 {
-            m.push("rating", rating);
-        }
-        let genres = names_of(v.get("genres"));
-        if !genres.is_empty() {
-            m.push("genres", Value::Arr(genres));
-        }
-        if let Some(credits) = v.get("credits") {
-            let cast = extract_cast(credits);
-            if !cast.is_empty() {
-                m.push("cast", Value::Arr(cast));
-            }
-            let dirs = extract_crew(credits, "Director");
-            if !dirs.is_empty() {
-                m.push("director", Value::Arr(dirs));
-            }
-            let music = extract_crew(credits, "Original Music Composer");
-            if !music.is_empty() {
-                m.push("music", Value::Arr(music));
-            }
-        }
-        let runtime = v.n("runtime") as i64;
-        if runtime > 0 {
-            m.push("runtime", runtime);
-        }
-        if let Some(cert) = movie_cert(&v) {
-            m.push("cert", cert);
-        }
-        push_nonempty(&mut m, "date", date);
-        if let Some(studio) = v
-            .get("production_companies")
-            .and_then(|c| c.arr().first())
-            .map(|c| c.s("name"))
-            .filter(|s| !s.is_empty())
-        {
-            m.push("studio", studio);
-        }
+        let mut m = build_tmeta(id, &v, false);
         m.push("v", TMETA_VERSION);
         Some(m)
     }
@@ -906,88 +764,36 @@ impl Tmdb {
                 ("include_image_language", "en,null".into()),
             ],
         )?;
-        let mut m = Value::obj();
-        m.push("tmdb", id);
-        push_nonempty(&mut m, "title", v.s("name"));
-        let date = v.s("first_air_date");
-        if let Some(y) = year_of(date) {
-            m.push("year", y);
-        }
-        push_nonempty(&mut m, "overview", v.s("overview"));
-        push_nonempty(&mut m, "tagline", v.s("tagline"));
-        push_nonempty(&mut m, "poster", v.s("poster_path"));
-        push_nonempty(&mut m, "backdrop", v.s("backdrop_path"));
-        if let Some(logo) = pick_logo(&v) {
-            m.push("logo", logo);
-        }
-        let rating = (v.n("vote_average") * 10.0).round() / 10.0;
-        if rating > 0.0 {
-            m.push("rating", rating);
-        }
-        let genres = names_of(v.get("genres"));
-        if !genres.is_empty() {
-            m.push("genres", Value::Arr(genres));
-        }
-        if let Some(credits) = v.get("credits") {
-            let cast = extract_cast(credits);
-            if !cast.is_empty() {
-                m.push("cast", Value::Arr(cast));
-            }
-            let music = extract_crew(credits, "Original Music Composer");
-            if !music.is_empty() {
-                m.push("music", Value::Arr(music));
-            }
-        }
-        let creators = names_of(v.get("created_by"));
-        if !creators.is_empty() {
-            m.push("creator", Value::Arr(creators));
-        }
-        if let Some(rt) = v
-            .get("episode_run_time")
-            .and_then(|r| r.arr().first())
-            .and_then(Value::num)
-            .map(|n| n as i64)
-            .filter(|&n| n > 0)
-        {
-            m.push("runtime", rt);
-        }
-        if let Some(cert) = tv_cert(&v) {
-            m.push("cert", cert);
-        }
-        push_nonempty(&mut m, "date", date);
-        if let Some(studio) = v
-            .get("networks")
-            .and_then(|c| c.arr().first())
-            .map(|c| c.s("name"))
-            .filter(|s| !s.is_empty())
-        {
-            m.push("studio", studio);
-        }
-        push_nonempty(&mut m, "status", v.s("status"));
+        let mut m = build_tmeta(id, &v, true);
+        m.push_nonempty("status", v.s("status"));
         let seasons: Vec<Value> = v
             .get("seasons")
             .map(Value::arr)
             .unwrap_or_default()
             .iter()
             .map(|s| {
-                let mut o = Value::obj();
-                o.push("n", s.n("season_number") as i64);
-                o.push("eps", s.n("episode_count") as i64);
-                push_nonempty(&mut o, "date", s.s("air_date"));
+                let mut o = crate::jobj! {
+                    "n" => s.n("season_number") as i64,
+                    "eps" => s.n("episode_count") as i64,
+                };
+                o.push_nonempty("date", s.s("air_date"));
                 o
             })
             .collect();
         if !seasons.is_empty() {
-            m.push("seasons_tmdb", Value::Arr(seasons));
+            m.push("seasons_tmdb", seasons);
         }
         if let Some(l) = v
             .get("last_episode_to_air")
             .filter(|l| matches!(l, Value::Obj(_)))
         {
-            let mut o = Value::obj();
-            o.push("s", l.n("season_number") as i64);
-            o.push("e", l.n("episode_number") as i64);
-            m.push("last_aired", o);
+            m.push(
+                "last_aired",
+                crate::jobj! {
+                    "s" => l.n("season_number") as i64,
+                    "e" => l.n("episode_number") as i64,
+                },
+            );
         }
         m.push("at", now);
         m.push("v", SHOW_VERSION);
@@ -997,38 +803,110 @@ impl Tmdb {
     fn fetch_season(&self, show_id: i64, season: i32, now: f64) -> Option<Value> {
         let v = self.get_json(&format!("/tv/{show_id}/season/{season}"), &[])?;
         let mut sm = Value::obj();
-        push_nonempty(&mut sm, "title", v.s("name"));
-        push_nonempty(&mut sm, "overview", v.s("overview"));
-        push_nonempty(&mut sm, "poster", v.s("poster_path"));
-        push_nonempty(&mut sm, "date", v.s("air_date"));
+        sm.push_nonempty("title", v.s("name"));
+        sm.push_nonempty("overview", v.s("overview"));
+        sm.push_nonempty("poster", v.s("poster_path"));
+        sm.push_nonempty("date", v.s("air_date"));
         sm.push("at", now);
 
         let mut eps = Value::obj();
-        if let Some(arr) = v.get("episodes") {
-            for ep in arr.arr() {
-                let n = ep.n("episode_number") as i64;
-                if n <= 0 {
-                    continue;
-                }
-                let mut em = Value::obj();
-                push_nonempty(&mut em, "title", ep.s("name"));
-                push_nonempty(&mut em, "overview", ep.s("overview"));
-                push_nonempty(&mut em, "still", ep.s("still_path"));
-                push_nonempty(&mut em, "date", ep.s("air_date"));
-                let rt = ep.n("runtime") as i64;
-                if rt > 0 {
-                    em.push("runtime", rt);
-                }
-                let rating = (ep.n("vote_average") * 10.0).round() / 10.0;
-                if rating > 0.0 {
-                    em.push("rating", rating);
-                }
-                eps.push(&n.to_string(), em);
+        for ep in v.get("episodes").map(Value::arr).unwrap_or_default() {
+            let n = ep.n("episode_number") as i64;
+            if n <= 0 {
+                continue;
             }
+            let mut em = Value::obj();
+            em.push_nonempty("title", ep.s("name"));
+            em.push_nonempty("overview", ep.s("overview"));
+            em.push_nonempty("still", ep.s("still_path"));
+            em.push_nonempty("date", ep.s("air_date"));
+            let rt = ep.n("runtime") as i64;
+            if rt > 0 {
+                em.push("runtime", rt);
+            }
+            let rating = (ep.n("vote_average") * 10.0).round() / 10.0;
+            if rating > 0.0 {
+                em.push("rating", rating);
+            }
+            eps.push(&n.to_string(), em);
         }
         sm.push("episodes", eps);
         Some(sm)
     }
+}
+
+fn build_tmeta(id: i64, v: &Value, is_show: bool) -> Value {
+    let (title, date) = if is_show {
+        (v.s("name"), v.s("first_air_date"))
+    } else {
+        (v.s("title"), v.s("release_date"))
+    };
+    let mut m = Value::obj();
+    m.push("tmdb", id);
+    m.push_nonempty("title", title);
+    m.push_some("year", year_of(date));
+    m.push_nonempty("overview", v.s("overview"));
+    m.push_nonempty("tagline", v.s("tagline"));
+    m.push_nonempty("poster", v.s("poster_path"));
+    m.push_nonempty("backdrop", v.s("backdrop_path"));
+    m.push_some("logo", pick_logo(v));
+    let rating = (v.n("vote_average") * 10.0).round() / 10.0;
+    if rating > 0.0 {
+        m.push("rating", rating);
+    }
+    let genres = names_of(v.get("genres"));
+    if !genres.is_empty() {
+        m.push("genres", genres);
+    }
+    if let Some(credits) = v.get("credits") {
+        let cast = extract_cast(credits);
+        if !cast.is_empty() {
+            m.push("cast", cast);
+        }
+        if !is_show {
+            let dirs = extract_crew(credits, "Director");
+            if !dirs.is_empty() {
+                m.push("director", dirs);
+            }
+        }
+        let music = extract_crew(credits, "Original Music Composer");
+        if !music.is_empty() {
+            m.push("music", music);
+        }
+    }
+    if is_show {
+        let creators = names_of(v.get("created_by"));
+        if !creators.is_empty() {
+            m.push("creator", creators);
+        }
+    }
+    let runtime = if is_show {
+        v.get("episode_run_time")
+            .and_then(|r| r.arr().first())
+            .and_then(Value::num)
+            .map_or(0, |n| n as i64)
+    } else {
+        v.n("runtime") as i64
+    };
+    if runtime > 0 {
+        m.push("runtime", runtime);
+    }
+    m.push_some("cert", if is_show { tv_cert(v) } else { movie_cert(v) });
+    m.push_nonempty("date", date);
+    let studio_key = if is_show {
+        "networks"
+    } else {
+        "production_companies"
+    };
+    if let Some(studio) = v
+        .get(studio_key)
+        .and_then(|c| c.arr().first())
+        .map(|c| c.s("name"))
+        .filter(|s| !s.is_empty())
+    {
+        m.push("studio", studio);
+    }
+    m
 }
 
 // ---------- TMDB response helpers ----------
@@ -1108,10 +986,29 @@ fn civil_date(secs: i64) -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
-fn push_nonempty(obj: &mut Value, k: &str, v: &str) {
-    if !v.is_empty() {
-        obj.push(k, v);
+fn cache_key(prefix: &str, query: &str) -> String {
+    format!(
+        "{prefix}:{}",
+        query
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase()
+    )
+}
+
+fn search_hit(r: &Value, kind: Option<&str>) -> Value {
+    let (name, date) = result_name(r);
+    let mut o = crate::jobj! { "tmdb" => r.n("id") as i64 };
+    if let Some(k) = kind {
+        o.push("kind", k);
     }
+    o.push("title", name);
+    o.push_some("year", year_of(date));
+    o.push_nonempty("poster", r.s("poster_path"));
+    let ov: String = r.s("overview").chars().take(280).collect();
+    o.push_nonempty("overview", &ov);
+    o
 }
 
 fn year_of(date: &str) -> Option<i64> {
@@ -1137,10 +1034,9 @@ fn extract_cast(credits: &Value) -> Vec<Value> {
         .take(12)
         .filter(|c| !c.s("name").is_empty())
         .map(|c| {
-            let mut p = Value::obj();
-            p.push("name", c.s("name"));
-            push_nonempty(&mut p, "role", c.s("character"));
-            push_nonempty(&mut p, "photo", c.s("profile_path"));
+            let mut p = crate::jobj! { "name" => c.s("name") };
+            p.push_nonempty("role", c.s("character"));
+            p.push_nonempty("photo", c.s("profile_path"));
             p
         })
         .collect()

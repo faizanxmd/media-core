@@ -1,6 +1,6 @@
 //! Streaming, active sessions, cache status/eviction, diagnostics, telemetry, and app downloads.
 
-use super::{err, inside_root, json, json_body, library_err, map, not_found, selected_profile};
+use super::{err, inside_root, json, json_body, library_err, not_found, ok, selected_profile};
 use crate::activity::StreamKind;
 use crate::app::App;
 use crate::auth::Who;
@@ -324,47 +324,40 @@ pub(super) fn playing(core: &Handle) -> Value {
 
 /// `/api/v2/cache`: the cloud cache, and the streams open now.
 pub(super) fn cache_status(app: &App) -> Value {
-    let mut v = Value::obj();
-    match &app.cache {
+    let mut v = match &app.cache {
         Some(c) => {
             let cfg = c.config();
-            v.push("enabled", true);
-            v.push("punch_hole_supported", c.punch_hole_supported());
-            v.push("disk_ok", c.disk_ok());
-            v.push("disk_usage", c.disk_usage() as i64);
-            v.push("max_bytes", cfg.max_bytes as i64);
-            v.push("min_free_bytes", cfg.min_free_bytes as i64);
+            crate::jobj! {
+                "enabled" => true,
+                "punch_hole_supported" => c.punch_hole_supported(),
+                "disk_ok" => c.disk_ok(),
+                "disk_usage" => c.disk_usage() as i64,
+                "max_bytes" => cfg.max_bytes as i64,
+                "min_free_bytes" => cfg.min_free_bytes as i64,
+            }
         }
-        None => v.push("enabled", false),
-    }
+        None => crate::jobj! { "enabled" => false },
+    };
     let sessions: Vec<Value> = app
         .activity
         .active_sessions()
         .into_iter()
         .map(|s| {
-            let mut o = Value::obj();
-            o.push("session_id", s.session_id as i64);
-            o.push(
-                "kind",
-                match s.kind {
+            let mut o = crate::jobj! {
+                "session_id" => s.session_id as i64,
+                "kind" => match s.kind {
                     StreamKind::LocalCore => "local_core",
                     StreamKind::CloudCore => "cloud_core",
                     StreamKind::HttpStream => "http",
                 },
-            );
-            o.push("cloud", s.cloud);
-            o.push("file", s.file_key.as_str());
-            o.push("label", s.label.as_str());
-            if let Some(d) = &s.device {
-                o.push("device", d.as_str());
-            }
+                "cloud" => s.cloud,
+                "file" => s.file_key.as_str(),
+                "label" => s.label.as_str(),
+            };
+            o.push_some("device", s.device.as_deref());
             o.push("secs", s.started_at.elapsed().as_secs() as i64);
-            if let Some(p) = s.play_pos_ms {
-                o.push("pos", p);
-            }
-            if let Some(b) = s.play_byte_offset {
-                o.push("byte", b as i64);
-            }
+            o.push_some("pos", s.play_pos_ms);
+            o.push_some("byte", s.play_byte_offset.map(|b| b as i64));
             if s.kind != StreamKind::HttpStream {
                 o.push("media_bytes", s.media_bytes as i64);
             }
@@ -468,15 +461,12 @@ pub(super) fn evict_file_cache(app: &App, req: &Request) -> Response {
     }
     json(
         200,
-        &map(vec![
-            ("ok", true.into()),
-            ("file_id", file_id.into()),
-            ("evicted", evicted.into()),
-            (
-                "freed_bytes",
-                (if evicted { before } else { 0 } as i64).into(),
-            ),
-        ]),
+        &crate::jobj! {
+            "evicted" => evicted,
+            "file_id" => file_id,
+            "freed_bytes" => if evicted { before } else { 0 } as i64,
+            "ok" => true,
+        },
     )
 }
 
@@ -503,7 +493,7 @@ pub(super) fn diag_report(app: &App, req: &Request, who: Option<&Who>) -> Respon
                     app.telemetry.choice(&p, &done.title, &kind, &what, picked);
                 }
             }
-            json(200, &map(vec![("ok", true.into())]))
+            ok()
         }
         Err(m) => err(400, &m),
     }
@@ -570,7 +560,7 @@ pub(super) fn telemetry_delete(app: &App, req: &Request) -> Response {
             if diagnostics {
                 app.diag.clear_recent();
             }
-            json(200, &map(vec![("ok", true.into())]))
+            ok()
         }
         Err(e) => err(500, &e),
     }

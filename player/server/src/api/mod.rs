@@ -141,150 +141,31 @@ static WEB_HTML: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
         .replace("<!-- icons -->", &ICONS.to_json())
 });
 
+macro_rules! icon_entries {
+    ($($name:literal => $path:literal),* $(,)?) => {{
+        let mut o = Value::obj();
+        $(o.push($name, include_str!(concat!("../../../../brand/icons/contour/", $path)).trim());)*
+        o
+    }};
+}
+
 /// The Contour symbols the manager draws, embedded so the page needs no other request.
 static ICONS: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
-    let mut o = Value::obj();
-    for (name, svg) in [
-        (
-            "add",
-            include_str!("../../../../brand/icons/contour/20/add.svg"),
-        ),
-        (
-            "adjust",
-            include_str!("../../../../brand/icons/contour/20/adjust.svg"),
-        ),
-        (
-            "back",
-            include_str!("../../../../brand/icons/contour/20/back.svg"),
-        ),
-        (
-            "close",
-            include_str!("../../../../brand/icons/contour/20/close.svg"),
-        ),
-        (
-            "computer",
-            include_str!("../../../../brand/icons/contour/20/computer.svg"),
-        ),
-        (
-            "download",
-            include_str!("../../../../brand/icons/contour/20/download.svg"),
-        ),
-        (
-            "downloaded",
-            include_str!("../../../../brand/icons/contour/20/downloaded.svg"),
-        ),
-        (
-            "info",
-            include_str!("../../../../brand/icons/contour/20/info.svg"),
-        ),
-        (
-            "link",
-            include_str!("../../../../brand/icons/contour/20/link.svg"),
-        ),
-        (
-            "pause",
-            include_str!("../../../../brand/icons/contour/20/pause.svg"),
-        ),
-        (
-            "phone",
-            include_str!("../../../../brand/icons/contour/20/phone.svg"),
-        ),
-        (
-            "play",
-            include_str!("../../../../brand/icons/contour/20/play.svg"),
-        ),
-        (
-            "refresh",
-            include_str!("../../../../brand/icons/contour/20/refresh.svg"),
-        ),
-        (
-            "search",
-            include_str!("../../../../brand/icons/contour/20/search.svg"),
-        ),
-        (
-            "server",
-            include_str!("../../../../brand/icons/contour/20/server.svg"),
-        ),
-        (
-            "storage",
-            include_str!("../../../../brand/icons/contour/20/storage.svg"),
-        ),
-        (
-            "tv",
-            include_str!("../../../../brand/icons/contour/20/tv.svg"),
-        ),
-        (
-            "watched",
-            include_str!("../../../../brand/icons/contour/20/watched.svg"),
-        ),
-        (
-            "q-sd",
-            include_str!("../../../../brand/icons/contour/quality/sd.svg"),
-        ),
-        (
-            "q-hd",
-            include_str!("../../../../brand/icons/contour/quality/hd.svg"),
-        ),
-        (
-            "q-fhd",
-            include_str!("../../../../brand/icons/contour/quality/fhd.svg"),
-        ),
-        (
-            "q-qhd",
-            include_str!("../../../../brand/icons/contour/quality/qhd.svg"),
-        ),
-        (
-            "q-4k",
-            include_str!("../../../../brand/icons/contour/quality/4k.svg"),
-        ),
-        (
-            "q-8k",
-            include_str!("../../../../brand/icons/contour/quality/8k.svg"),
-        ),
-        (
-            "m-dv",
-            include_str!("../../../../brand/icons/contour/quality/dolby-vision.svg"),
-        ),
-        (
-            "m-atmos",
-            include_str!("../../../../brand/icons/contour/quality/dolby-atmos.svg"),
-        ),
-        (
-            "m-truehd",
-            include_str!("../../../../brand/icons/contour/quality/dolby-truehd.svg"),
-        ),
-        (
-            "m-ddp",
-            include_str!("../../../../brand/icons/contour/quality/dolby-ddp.svg"),
-        ),
-        (
-            "m-dtshdma",
-            include_str!("../../../../brand/icons/contour/quality/dts-hd-ma.svg"),
-        ),
-        (
-            "m-dts",
-            include_str!("../../../../brand/icons/contour/quality/dts.svg"),
-        ),
-        (
-            "m-hdr10p",
-            include_str!("../../../../brand/icons/contour/quality/hdr10plus.svg"),
-        ),
-        (
-            "m-hdr10",
-            include_str!("../../../../brand/icons/contour/quality/hdr10.svg"),
-        ),
-        (
-            "m-bluray",
-            include_str!("../../../../brand/icons/contour/quality/bluray.svg"),
-        ),
-        (
-            "m-imax",
-            include_str!("../../../../brand/icons/contour/quality/imax.svg"),
-        ),
-    ] {
-        o.push(name, svg.trim());
-    }
-    o
+    icon_entries!(
+        "add" => "20/add.svg", "adjust" => "20/adjust.svg", "back" => "20/back.svg",
+        "close" => "20/close.svg", "computer" => "20/computer.svg", "download" => "20/download.svg",
+        "downloaded" => "20/downloaded.svg", "info" => "20/info.svg", "link" => "20/link.svg",
+        "pause" => "20/pause.svg", "phone" => "20/phone.svg", "play" => "20/play.svg",
+        "refresh" => "20/refresh.svg", "search" => "20/search.svg", "server" => "20/server.svg",
+        "storage" => "20/storage.svg", "tv" => "20/tv.svg", "watched" => "20/watched.svg",
+        "q-sd" => "quality/sd.svg", "q-hd" => "quality/hd.svg", "q-fhd" => "quality/fhd.svg",
+        "q-qhd" => "quality/qhd.svg", "q-4k" => "quality/4k.svg", "q-8k" => "quality/8k.svg",
+        "m-dv" => "quality/dolby-vision.svg", "m-atmos" => "quality/dolby-atmos.svg",
+        "m-truehd" => "quality/dolby-truehd.svg", "m-ddp" => "quality/dolby-ddp.svg",
+        "m-dtshdma" => "quality/dts-hd-ma.svg", "m-dts" => "quality/dts.svg",
+        "m-hdr10p" => "quality/hdr10plus.svg", "m-hdr10" => "quality/hdr10.svg",
+        "m-bluray" => "quality/bluray.svg", "m-imax" => "quality/imax.svg",
+    )
 });
 
 pub(super) fn json(status: u16, v: &Value) -> Response {
@@ -293,17 +174,12 @@ pub(super) fn json(status: u16, v: &Value) -> Response {
     Response::new(status, "application/json", body).header("Cache-Control", "no-store")
 }
 
-/// A JSON object from pairs, keys sorted.
-pub(super) fn map(mut pairs: Vec<(&str, Value)>) -> Value {
-    pairs.sort_by(|a, b| a.0.cmp(b.0));
-    Value::Obj(pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
+pub(super) fn ok() -> Response {
+    json(200, &crate::jobj! { "ok" => true })
 }
 
 pub(super) fn err(status: u16, msg: &str) -> Response {
-    json(
-        status,
-        &map(vec![("ok", false.into()), ("error", msg.into())]),
-    )
+    json(status, &crate::jobj! { "error" => msg, "ok" => false })
 }
 
 pub(super) fn not_found() -> Response {
@@ -368,14 +244,14 @@ pub fn hello(core: &Handle, local: SocketAddr) -> Value {
         .map(|ip| Value::from(format!("http://{}", SocketAddr::new(ip, local.port()))))
         .into_iter()
         .collect();
-    map(vec![
-        ("name", core.app().name.as_str().into()),
-        ("lan", lan.into()),
-        ("api", 1i32.into()),
-        ("pair", core.app().auth.required().into()),
-        ("version", crate::VERSION.into()),
-        ("core_port", core.addr().port().into()),
-    ])
+    crate::jobj! {
+        "api" => 1i32,
+        "core_port" => core.addr().port(),
+        "lan" => lan,
+        "name" => core.app().name.as_str(),
+        "pair" => core.app().auth.required(),
+        "version" => crate::VERSION,
+    }
 }
 
 /// One request: the network, the key, then the route.
@@ -423,14 +299,11 @@ pub fn handle(core: &Handle, local: SocketAddr, req: &Request) -> Response {
             None => {
                 return json(
                     401,
-                    &map(vec![
-                        ("ok", false.into()),
-                        ("error", "pair".into()),
-                        (
-                            "message",
-                            "This device isn't paired with the server.".into(),
-                        ),
-                    ]),
+                    &crate::jobj! {
+                        "error" => "pair",
+                        "message" => "This device isn't paired with the server.",
+                        "ok" => false,
+                    },
                 );
             }
         }
@@ -473,7 +346,7 @@ pub fn handle(core: &Handle, local: SocketAddr, req: &Request) -> Response {
             only!("GET");
             let (k, n) = (req.query("k").unwrap_or(""), req.query("n").unwrap_or(""));
             match app.auth.prove(k, n) {
-                Ok(mac) => json(200, &map(vec![("mac", mac.into())])),
+                Ok(mac) => json(200, &crate::jobj! { "mac" => mac }),
                 Err((s, m)) => err(s, m),
             }
         }
@@ -535,10 +408,7 @@ pub fn handle(core: &Handle, local: SocketAddr, req: &Request) -> Response {
             let waiting: Vec<Value> = app.pairing.waiting().iter().map(|p| p.to_json()).collect();
             json(
                 200,
-                &map(vec![
-                    ("devices", Value::Arr(devs)),
-                    ("waiting", Value::Arr(waiting)),
-                ]),
+                &crate::jobj! { "devices" => devs, "waiting" => waiting },
             )
         }
         ["api", "pair", "approve"] => {
@@ -568,7 +438,7 @@ pub fn handle(core: &Handle, local: SocketAddr, req: &Request) -> Response {
             match app.auth.revoke_device(id) {
                 Ok(true) => {
                     core.disconnect_device(id);
-                    json(200, &map(vec![("ok", true.into())]))
+                    ok()
                 }
                 Ok(false) => err(404, "device not found"),
                 Err(e) => err(400, &e.to_string()),
@@ -577,13 +447,9 @@ pub fn handle(core: &Handle, local: SocketAddr, req: &Request) -> Response {
         ["api", "tmdb", "sync"] => {
             only!("POST");
             admin!();
-            let updated = app.sync_tmdb();
             json(
                 200,
-                &map(vec![
-                    ("ok", true.into()),
-                    ("updated", (updated as i64).into()),
-                ]),
+                &crate::jobj! { "ok" => true, "updated" => app.sync_tmdb() as i64 },
             )
         }
         ["api", "probe"] => {
@@ -606,7 +472,7 @@ pub fn handle(core: &Handle, local: SocketAddr, req: &Request) -> Response {
                         return err(503, e);
                     }
                     let jobs: Vec<Value> = app.ingest.list().iter().map(|j| j.to_json()).collect();
-                    json(200, &map(vec![("jobs", Value::Arr(jobs))]))
+                    json(200, &crate::jobj! { "jobs" => jobs })
                 }
                 "POST" => torbox::jobs_add(core, req),
                 _ => err(405, "method not allowed").header("Allow", "GET, POST"),
@@ -621,7 +487,7 @@ pub fn handle(core: &Handle, local: SocketAddr, req: &Request) -> Response {
                 app.ingest.action(id, action)
             };
             match done {
-                Ok(job) => json(200, &map(vec![("ok", true.into()), ("job", job.to_json())])),
+                Ok(job) => json(200, &crate::jobj! { "job" => job.to_json(), "ok" => true }),
                 Err((s, m)) => err(s, &m),
             }
         }
@@ -629,10 +495,7 @@ pub fn handle(core: &Handle, local: SocketAddr, req: &Request) -> Response {
             only!("POST");
             admin!();
             match app.ingest.clear_finished() {
-                Ok(n) => json(
-                    200,
-                    &map(vec![("ok", true.into()), ("cleared", (n as i64).into())]),
-                ),
+                Ok(n) => json(200, &crate::jobj! { "cleared" => n as i64, "ok" => true }),
                 Err((s, m)) => err(s, &m),
             }
         }
@@ -717,19 +580,19 @@ pub fn handle(core: &Handle, local: SocketAddr, req: &Request) -> Response {
         ["api", "playing"] => {
             only!("GET");
             admin!();
-            json(200, &map(vec![("playing", playback::playing(core))]))
+            json(200, &crate::jobj! { "playing" => playback::playing(core) })
         }
         ["api", "events"] => {
             only!("GET");
             admin!();
             let evs: Vec<Value> = app.events.list().iter().map(|e| e.to_json()).collect();
-            json(200, &map(vec![("events", Value::Arr(evs))]))
+            json(200, &crate::jobj! { "events" => evs })
         }
         ["api", "events", "clear"] => {
             only!("POST");
             admin!();
             app.events.clear();
-            json(200, &map(vec![("ok", true.into())]))
+            ok()
         }
         ["api", "library", "delete"] => {
             only!("POST");
@@ -741,13 +604,9 @@ pub fn handle(core: &Handle, local: SocketAddr, req: &Request) -> Response {
             admin!();
             core.prune_cache();
             app.refresh(true);
-            let c = app.catalog();
             json(
                 200,
-                &map(vec![
-                    ("ok", true.into()),
-                    ("items", (c.len() as i64).into()),
-                ]),
+                &crate::jobj! { "items" => app.catalog().len() as i64, "ok" => true },
             )
         }
         ["api", "system"] => {
@@ -796,7 +655,7 @@ pub fn handle(core: &Handle, local: SocketAddr, req: &Request) -> Response {
         ["api", "v1", "profiles"] => {
             only!("GET");
             let list: Vec<Value> = app.profiles.list().iter().map(|p| p.to_json()).collect();
-            json(200, &map(vec![("profiles", Value::Arr(list))]))
+            json(200, &crate::jobj! { "profiles" => list })
         }
         ["api", "v1", "home"]
         | ["api", "v1", "movies"]
@@ -868,7 +727,7 @@ pub fn handle(core: &Handle, local: SocketAddr, req: &Request) -> Response {
             admin!();
             let profile = app.profile_id(selected_profile(req));
             match app.library.library_v2_json(profile.as_deref()) {
-                Ok(list) => json(200, &map(vec![("titles", Value::Arr(list))])),
+                Ok(list) => json(200, &crate::jobj! { "titles" => list }),
                 Err(e) => err(500, &e.to_string()),
             }
         }
@@ -877,7 +736,7 @@ pub fn handle(core: &Handle, local: SocketAddr, req: &Request) -> Response {
             admin!();
             let profile = app.profile_id(selected_profile(req));
             match app.title_v2_json(id, profile.as_deref()) {
-                Ok(v) => json(200, &map(vec![("title", v)])),
+                Ok(v) => json(200, &crate::jobj! { "title" => v }),
                 Err(e) => library_err(&e),
             }
         }
@@ -965,68 +824,63 @@ fn system_info(core: &Handle) -> Response {
         .sum();
     json(
         200,
-        &map(vec![
-            ("name", app.name.as_str().into()),
-            ("version", crate::VERSION.into()),
-            ("update", update),
-            ("uptime", (app.started.elapsed().as_secs() as i64).into()),
-            ("machine", crate::system::machine(&app.root, &app.cpu)),
-            ("movies", (c.movies.len() as i64).into()),
-            ("shows", (c.shows.len() as i64).into()),
-            ("library_bytes", size.into()),
-            ("playing", (core.playing().len() as i64).into()),
-            ("library_storage_ok", (!app.storage_failed()).into()),
-            ("problems", (app.events.list().len() as i64).into()),
-            ("core_port", core.addr().port().into()),
-            ("items", (c.len() as i64).into()),
-            ("jobs_active", (app.ingest.active_count() as i64).into()),
-            ("connections", (core.open_connections() as i64).into()),
-            ("cached_films", (core.cached_films() as i64).into()),
-            ("bytes_out", (st.bytes_out as i64).into()),
-            ("aria2_ok", app.ingest.aria2_ok().into()),
-            (
-                "tmdb_ok",
-                app.tmdb.as_ref().is_some_and(|t| t.configured()).into(),
-            ),
-            ("torbox_ok", app.torbox.is_some().into()),
-            (
-                "deepseek_ok",
-                app.torbox.as_ref().is_some_and(|t| t.has_deepseek()).into(),
-            ),
-        ]),
+        &crate::jobj! {
+            "aria2_ok" => app.ingest.aria2_ok(),
+            "bytes_out" => st.bytes_out as i64,
+            "cached_films" => core.cached_films() as i64,
+            "connections" => core.open_connections() as i64,
+            "core_port" => core.addr().port(),
+            "deepseek_ok" => app.torbox.as_ref().is_some_and(|t| t.has_deepseek()),
+            "items" => c.len() as i64,
+            "jobs_active" => app.ingest.active_count() as i64,
+            "library_bytes" => size,
+            "library_storage_ok" => !app.storage_failed(),
+            "machine" => crate::system::machine(&app.root, &app.cpu),
+            "movies" => c.movies.len() as i64,
+            "name" => app.name.as_str(),
+            "playing" => core.playing().len() as i64,
+            "problems" => app.events.list().len() as i64,
+            "shows" => c.shows.len() as i64,
+            "tmdb_ok" => app.tmdb.as_ref().is_some_and(|t| t.configured()),
+            "torbox_ok" => app.torbox.is_some(),
+            "update" => update,
+            "uptime" => app.started.elapsed().as_secs() as i64,
+            "version" => crate::VERSION,
+        },
     )
 }
 
 fn tools_info() -> Response {
     let tool = |id: &str, feature: &str| {
-        map(vec![
-            ("id", id.into()),
-            ("feature", feature.into()),
-            ("installed", crate::aria2::tool_installed(id).into()),
-        ])
+        crate::jobj! {
+            "feature" => feature,
+            "id" => id,
+            "installed" => crate::aria2::tool_installed(id),
+        }
     };
-    let tools = Value::Arr(vec![
-        tool("aria2c", "Downloading HTTP links and torrents"),
-        tool("7z", "Unpacking zip, rar and 7z archives"),
-        tool(
-            "ffmpeg",
-            "In-flight audio decoding (TrueHD / DTS-HD MA → PCM)",
-        ),
-    ]);
-    json(200, &map(vec![("tools", tools)]))
+    json(
+        200,
+        &crate::jobj! {
+            "tools" => vec![
+                tool("aria2c", "Downloading HTTP links and torrents"),
+                tool("7z", "Unpacking zip, rar and 7z archives"),
+                tool("ffmpeg", "In-flight audio decoding (TrueHD / DTS-HD MA → PCM)"),
+            ],
+        },
+    )
 }
 
 fn profile_delete(app: &crate::app::App, id: &str) -> Response {
     match app.profiles.delete(id) {
         Ok(()) => {
-            let stop = map(vec![("profile", id.into()), ("viewing", false.into())]);
+            let stop = crate::jobj! { "profile" => id, "viewing" => false };
             let done = app
                 .telemetry
                 .update(&stop)
                 .map(drop)
                 .and_then(|()| app.telemetry.delete(false, true, Some(id)));
             match done {
-                Ok(()) => json(200, &map(vec![("ok", true.into())])),
+                Ok(()) => ok(),
                 Err(e) => err(
                     500,
                     &format!("profile deleted, but not its viewing history: {e}"),
@@ -1064,25 +918,21 @@ fn pair_poll(core: &Handle, req: &Request) -> Response {
     };
     let app = core.app();
     match app.pairing.poll(b.s("poll"), &app.auth) {
-        Ok(PollResult::Pending) => json(200, &map(vec![("state", "pending".into())])),
-        Ok(PollResult::Denied) => json(200, &map(vec![("state", "denied".into())])),
-        Ok(PollResult::Expired) => json(404, &map(vec![("state", "expired".into())])),
+        Ok(PollResult::Pending) => json(200, &crate::jobj! { "state" => "pending" }),
+        Ok(PollResult::Denied) => json(200, &crate::jobj! { "state" => "denied" }),
+        Ok(PollResult::Expired) => json(404, &crate::jobj! { "state" => "expired" }),
         Ok(PollResult::Approved {
             token,
             role,
             name,
             kind,
         }) => {
-            let mut pairs = vec![
-                ("state", "approved".into()),
-                ("role", role.into()),
-                ("name", name.into()),
-            ];
+            let mut body = crate::jobj! { "name" => name, "role" => role, "state" => "approved" };
             if kind == "web" {
-                json(200, &map(pairs)).header("Set-Cookie", &session_cookie_header(&token))
+                json(200, &body).header("Set-Cookie", &session_cookie_header(&token))
             } else {
-                pairs.push(("token", token.into()));
-                json(200, &map(pairs))
+                body.push("token", token);
+                json(200, &body)
             }
         }
         Err((s, m)) => err(s, &m),
@@ -1101,7 +951,7 @@ fn pair_approve(core: &Handle, req: &Request) -> Response {
     {
         Ok(pp) => json(
             200,
-            &map(vec![("ok", true.into()), ("device", pp.to_json())]),
+            &crate::jobj! { "device" => pp.to_json(), "ok" => true },
         ),
         Err(m) => err(404, m),
     }
@@ -1113,7 +963,7 @@ fn pair_deny(core: &Handle, req: &Request) -> Response {
         Err(r) => return r,
     };
     if core.app().pairing.deny(b.s("code")) {
-        json(200, &map(vec![("ok", true.into())]))
+        ok()
     } else {
         err(
             404,
@@ -1125,14 +975,11 @@ fn pair_deny(core: &Handle, req: &Request) -> Response {
 fn setup_state(core: &Handle, req: &Request) -> Response {
     let app = core.app();
     let locked = app.pairing.setup_locked_s(req.peer);
-    let mut pairs = vec![
-        ("claimed", app.auth.claimed().into()),
-        ("name", app.name.as_str().into()),
-    ];
+    let mut out = crate::jobj! { "claimed" => app.auth.claimed(), "name" => app.name.as_str() };
     if locked > 0 {
-        pairs.push(("locked_s", locked.into()));
+        out.push("locked_s", locked);
     }
-    json(200, &map(pairs))
+    json(200, &out)
 }
 
 fn setup_claim(core: &Handle, req: &Request) -> Response {

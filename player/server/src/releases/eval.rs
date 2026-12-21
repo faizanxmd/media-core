@@ -601,15 +601,9 @@ impl Eval {
         let mut o = self.candidate.release.to_json();
         let f = &self.facts;
         let mut fx = Value::obj();
-        if !f.res.is_empty() {
-            fx.push("res", f.res.as_str());
-        }
-        if !f.hdr.is_empty() {
-            fx.push("hdr", f.hdr.as_str());
-        }
-        if !f.source.is_empty() {
-            fx.push("source", f.source);
-        }
+        fx.push_nonempty("res", &f.res);
+        fx.push_nonempty("hdr", &f.hdr);
+        fx.push_nonempty("source", f.source);
         if let Some(b) = f.mbps {
             fx.push("mbps", (b * 10.0).round() / 10.0);
             fx.push("mbps_from", if f.probed { "file" } else { "size" });
@@ -621,32 +615,22 @@ impl Eval {
         if !f.languages.is_empty() {
             fx.push(
                 "languages",
-                Value::Arr(
-                    f.languages
-                        .iter()
-                        .map(|l| Value::from(l.as_str()))
-                        .collect(),
-                ),
+                f.languages
+                    .iter()
+                    .map(|l| Value::from(l.as_str()))
+                    .collect::<Vec<_>>(),
             );
         }
         if let Some(m) = &self.candidate.media {
-            for k in ["audio", "vcodec", "fps", "dur"] {
-                if let Some(v) = m.get(k) {
-                    fx.push(k, v.clone());
-                }
-            }
-            if let Some(t) = m.get("tracks") {
-                fx.push("tracks", t.clone());
-            }
-            if let Some(s) = m.get("subs") {
-                fx.push("subs", s.clone());
+            for k in ["audio", "vcodec", "fps", "dur", "tracks", "subs"] {
+                fx.push_some(k, m.get(k).cloned());
             }
         }
         if let Some(s) = self.candidate.spot {
-            let mut sp = Value::obj();
-            sp.push("ratio", s.ratio);
-            sp.push("at", s.at as i64);
-            fx.push("spot", sp);
+            fx.push(
+                "spot",
+                crate::jobj! { "ratio" => s.ratio, "at" => s.at as i64 },
+            );
         }
         fx.push("probed", f.probed);
         if f.dub {
@@ -656,20 +640,18 @@ impl Eval {
         o.push("facts", fx);
         o.push(
             "checks",
-            Value::Arr(
-                self.checks
-                    .iter()
-                    .map(|c| {
-                        let mut x = Value::obj();
-                        x.push("key", c.key);
-                        x.push("label", c.label.as_str());
-                        x.push("required", c.required);
-                        x.push("state", c.state.as_str());
-                        x.push("note", c.note.as_str());
-                        x
-                    })
-                    .collect(),
-            ),
+            self.checks
+                .iter()
+                .map(|c| {
+                    crate::jobj! {
+                        "key" => c.key,
+                        "label" => c.label.as_str(),
+                        "required" => c.required,
+                        "state" => c.state.as_str(),
+                        "note" => c.note.as_str(),
+                    }
+                })
+                .collect::<Vec<_>>(),
         );
         o.push("label", self.describe());
         o.push("eligible", self.eligible());

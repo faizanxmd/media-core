@@ -1,28 +1,41 @@
 //! TorBox cloud library and download/ingest job endpoints.
 
-use super::{err, json, json_body, map};
+use super::{err, json, json_body, ok};
 use crate::app::App;
 use crate::catalog::Kind;
 use crate::http::{Request, Response};
 use crate::json::Value;
 use crate::Handle;
 
+fn job_from_body(
+    b: &Value,
+    url: String,
+    fallback_title: &str,
+    source: String,
+) -> crate::ingest::NewJob {
+    crate::ingest::NewJob {
+        url,
+        kind: b.s("kind").to_string(),
+        title: if b.s("title").is_empty() {
+            fallback_title.to_string()
+        } else {
+            b.s("title").to_string()
+        },
+        year: b.n("year") as i32,
+        season: b.n("season") as i32,
+        episode: b.n("episode") as i32,
+        source,
+    }
+}
+
 pub(super) fn jobs_add(core: &Handle, req: &Request) -> Response {
     let b = match json_body(req) {
         Ok(v) => v,
         Err(r) => return r,
     };
-    let new_job = crate::ingest::NewJob {
-        url: b.s("url").to_string(),
-        kind: b.s("kind").to_string(),
-        title: b.s("title").to_string(),
-        year: b.n("year") as i32,
-        season: b.n("season") as i32,
-        episode: b.n("episode") as i32,
-        source: String::new(),
-    };
+    let new_job = job_from_body(&b, b.s("url").to_string(), "", String::new());
     match core.app().ingest.add_job(new_job) {
-        Ok(job) => json(200, &map(vec![("ok", true.into()), ("job", job.to_json())])),
+        Ok(job) => json(200, &crate::jobj! { "job" => job.to_json(), "ok" => true }),
         Err((s, m)) => err(s, &m),
     }
 }
@@ -73,24 +86,21 @@ pub(super) fn torbox_list(core: &Handle) -> Response {
     let Some(tb) = core.app().torbox.as_ref() else {
         return json(
             200,
-            &map(vec![
-                ("configured", false.into()),
-                ("deepseek", false.into()),
-                ("torrents", Value::Arr(Vec::new())),
-            ]),
+            &crate::jobj! {
+                "configured" => false,
+                "deepseek" => false,
+                "torrents" => Vec::<Value>::new(),
+            },
         );
     };
     match tb.my_list() {
         Ok(list) => json(
             200,
-            &map(vec![
-                ("configured", true.into()),
-                ("deepseek", tb.has_deepseek().into()),
-                (
-                    "torrents",
-                    Value::Arr(list.iter().map(|t| t.to_json()).collect()),
-                ),
-            ]),
+            &crate::jobj! {
+                "configured" => true,
+                "deepseek" => tb.has_deepseek(),
+                "torrents" => list.iter().map(|t| t.to_json()).collect::<Vec<_>>(),
+            },
         ),
         Err(e) => err(502, &e),
     }
@@ -107,7 +117,7 @@ pub(super) fn torbox_add(core: &Handle, req: &Request) -> Response {
     match tb.create_torrent(b.s("magnet")) {
         Ok(created) => json(
             200,
-            &map(vec![("ok", true.into()), ("torrent", created.to_json())]),
+            &crate::jobj! { "ok" => true, "torrent" => created.to_json() },
         ),
         Err(e) => err(400, &e),
     }
@@ -130,17 +140,9 @@ pub(super) fn torbox_download(core: &Handle, req: &Request) -> Response {
         Ok(u) => u,
         Err(e) => return err(502, &e),
     };
-    let new_job = crate::ingest::NewJob {
-        url,
-        kind: b.s("kind").to_string(),
-        title: b.s("title").to_string(),
-        year: b.n("year") as i32,
-        season: b.n("season") as i32,
-        episode: b.n("episode") as i32,
-        source: format!("torbox:{tid}:{fid}"),
-    };
+    let new_job = job_from_body(&b, url, "", format!("torbox:{tid}:{fid}"));
     match core.app().ingest.add_job(new_job) {
-        Ok(job) => json(200, &map(vec![("ok", true.into()), ("job", job.to_json())])),
+        Ok(job) => json(200, &crate::jobj! { "job" => job.to_json(), "ok" => true }),
         Err((s, m)) => err(s, &m),
     }
 }
@@ -182,7 +184,7 @@ pub(super) fn torbox_delete(core: &Handle, req: &Request) -> Response {
                 }
             }
             app.sync_torbox_library();
-            json(200, &map(vec![("ok", true.into())]))
+            ok()
         }
         Err(e) => err(502, &e),
     }
@@ -219,13 +221,10 @@ pub(super) fn torbox_discover(core: &Handle, req: &Request) -> Response {
     match tb.discover(is_show, &imdb_id, season, episode) {
         Ok(list) => json(
             200,
-            &map(vec![
-                ("imdb", imdb_id.into()),
-                (
-                    "releases",
-                    Value::Arr(list.iter().map(|r| r.to_json()).collect()),
-                ),
-            ]),
+            &crate::jobj! {
+                "imdb" => imdb_id,
+                "releases" => list.iter().map(|r| r.to_json()).collect::<Vec<_>>(),
+            },
         ),
         Err(e) => err(502, &e),
     }
@@ -250,11 +249,7 @@ pub(super) fn torbox_grab(core: &Handle, req: &Request) -> Response {
     if !grabbed.ready {
         return json(
             200,
-            &map(vec![
-                ("ok", true.into()),
-                ("ready", false.into()),
-                ("torrent_id", (grabbed.torrent_id as i64).into()),
-            ]),
+            &crate::jobj! { "ok" => true, "ready" => false, "torrent_id" => grabbed.torrent_id as i64 },
         );
     }
     let core_path = format!("torbox/{}/{}", grabbed.torrent_id, grabbed.file_id);
@@ -291,51 +286,33 @@ pub(super) fn torbox_grab(core: &Handle, req: &Request) -> Response {
         );
     }
     let (title_id, edition_id) = grabbed_title(app, grabbed.torrent_id, grabbed.file_id);
+    let mut out = crate::jobj! {
+        "core_path" => core_path,
+        "edition_id" => edition_id,
+        "file_id" => grabbed.file_id as i64,
+        "ok" => true,
+        "ready" => true,
+        "title_id" => title_id,
+        "torrent_id" => grabbed.torrent_id as i64,
+    };
     if mode == "stream" {
-        return json(
-            200,
-            &map(vec![
-                ("ok", true.into()),
-                ("ready", true.into()),
-                ("torrent_id", (grabbed.torrent_id as i64).into()),
-                ("file_id", (grabbed.file_id as i64).into()),
-                ("file_name", grabbed.file_name.into()),
-                ("core_path", core_path.into()),
-                ("title_id", title_id.into()),
-                ("edition_id", edition_id.into()),
-            ]),
-        );
+        out.push("file_name", grabbed.file_name);
+        return json(200, &out);
     }
     let Some(url) = grabbed.download_url else {
         return err(502, "TorBox did not return a download link");
     };
-    let new_job = crate::ingest::NewJob {
+    let new_job = job_from_body(
+        &b,
         url,
-        kind: b.s("kind").to_string(),
-        title: if b.s("title").is_empty() {
-            grabbed.file_name.clone()
-        } else {
-            b.s("title").to_string()
-        },
-        year: b.n("year") as i32,
-        season: b.n("season") as i32,
-        episode: b.n("episode") as i32,
-        source: format!("torbox:{}:{}", grabbed.torrent_id, grabbed.file_id),
-    };
+        &grabbed.file_name,
+        format!("torbox:{}:{}", grabbed.torrent_id, grabbed.file_id),
+    );
     match app.ingest.add_job(new_job) {
-        Ok(job) => json(
-            200,
-            &map(vec![
-                ("ok", true.into()),
-                ("ready", true.into()),
-                ("torrent_id", (grabbed.torrent_id as i64).into()),
-                ("file_id", (grabbed.file_id as i64).into()),
-                ("core_path", core_path.into()),
-                ("title_id", title_id.into()),
-                ("edition_id", edition_id.into()),
-                ("job", job.to_json()),
-            ]),
-        ),
+        Ok(job) => {
+            out.push("job", job.to_json());
+            json(200, &out)
+        }
         Err((s, m)) => err(s, &m),
     }
 }

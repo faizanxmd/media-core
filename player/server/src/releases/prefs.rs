@@ -92,21 +92,13 @@ impl Prefs {
         let mut o = Value::obj();
         for (key, _) in CRITERIA {
             if let Some(r) = self.rules.get(*key) {
-                let mut x = Value::obj();
-                x.push("value", r.value.as_str());
-                x.push("required", r.required);
-                if !r.param.is_empty() {
-                    x.push("param", r.param.as_str());
-                }
+                let mut x = crate::jobj! { "value" => r.value.as_str(), "required" => r.required };
+                x.push_nonempty("param", &r.param);
                 o.push(key, x);
             }
         }
-        if !self.note.is_empty() {
-            o.push("note", self.note.as_str());
-        }
-        if !self.storage.is_empty() {
-            o.push("storage", self.storage.as_str());
-        }
+        o.push_nonempty("note", &self.note);
+        o.push_nonempty("storage", &self.storage);
         o
     }
 
@@ -205,15 +197,11 @@ impl Store {
         let Some(path) = &self.path else {
             return Ok(());
         };
-        let mut v = Value::obj();
-        v.push("v", 1i64);
-        v.push("ai", s.ai);
-        v.push("defaults", s.defaults.to_json());
         let mut t = Value::obj();
         for (k, p) in &s.titles {
             t.push(k, p.to_json());
         }
-        v.push("titles", t);
+        let v = crate::jobj! { "v" => 1i64, "ai" => s.ai, "defaults" => s.defaults.to_json(), "titles" => t };
         write_atomic_private(path, v.to_json().as_bytes())
             .map_err(|e| format!("Couldn't save preferences: {e}"))
     }

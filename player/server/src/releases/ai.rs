@@ -380,9 +380,7 @@ pub fn analyze_with_ai(
         return None;
     }
     let mut payload = Value::obj();
-    if !title.language.is_empty() {
-        payload.push("title_lang", title.language.as_str());
-    }
+    payload.push_nonempty("title_lang", &title.language);
     if title.runtime > 0 {
         payload.push("runtime_min", title.runtime);
     }
@@ -392,9 +390,10 @@ pub fn analyze_with_ai(
     if let Some(note) = ask_note.map(str::trim).filter(|s| !s.is_empty()) {
         payload.push("ask", cap(note, NOTE_MAX));
     }
-    if let Some(cur) = current.filter(|v| !matches!(v, Value::Null)) {
-        payload.push("current", cur.clone());
-    }
+    payload.push_some(
+        "current",
+        current.filter(|v| !matches!(v, Value::Null)).cloned(),
+    );
     let cur_hash = current
         .map(|v| v.s("hash").trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty());
@@ -402,17 +401,18 @@ pub fn analyze_with_ai(
     for (pos, &idx) in indices.iter().enumerate() {
         let e = &list[idx];
         let r = &e.candidate.release;
-        let mut c = Value::obj();
-        c.push("i", pos as i64);
-        c.push("title", r.title.as_str());
+        let mut c = crate::jobj! {
+            "i" => pos as i64,
+            "title" => r.title.as_str(),
+            "cached" => r.cached,
+            "seeders" => r.seeders as i64,
+        };
         if r.size_bytes > 0 {
             c.push(
                 "size_gb",
                 ((r.size_bytes as f64 / 1e9) * 10.0).round() / 10.0,
             );
         }
-        c.push("cached", r.cached);
-        c.push("seeders", r.seeders as i64);
         if cur_hash
             .as_deref()
             .is_some_and(|h| r.hash.eq_ignore_ascii_case(h))
@@ -421,40 +421,36 @@ pub fn analyze_with_ai(
         }
         if e.facts.probed {
             let mut pr = Value::obj();
-            if !e.facts.res.is_empty() {
-                pr.push("res", e.facts.res.as_str());
-            }
-            if !e.facts.hdr.is_empty() {
-                pr.push("hdr", e.facts.hdr.as_str());
-            }
-            if let Some(b) = e.facts.mbps {
-                pr.push("mbps", (b * 10.0).round() / 10.0);
-            }
+            pr.push_nonempty("res", &e.facts.res);
+            pr.push_nonempty("hdr", &e.facts.hdr);
+            pr.push_some("mbps", e.facts.mbps.map(|b| (b * 10.0).round() / 10.0));
             if !e.facts.languages.is_empty() {
                 pr.push(
                     "languages",
-                    Value::Arr(
-                        e.facts
-                            .languages
-                            .iter()
-                            .map(|l| Value::from(l.as_str()))
-                            .collect(),
-                    ),
+                    e.facts
+                        .languages
+                        .iter()
+                        .map(|l| Value::from(l.as_str()))
+                        .collect::<Vec<_>>(),
                 );
             }
-            if let Some(m) = &e.candidate.media {
-                if let Some(t) = m.get("tracks") {
-                    pr.push("tracks", t.clone());
-                }
-            }
-            if let Some(s) = e.candidate.spot {
-                pr.push("spot_ratio", (s.ratio * 100.0).round() / 100.0);
-            }
+            pr.push_some(
+                "tracks",
+                e.candidate
+                    .media
+                    .as_ref()
+                    .and_then(|m| m.get("tracks"))
+                    .cloned(),
+            );
+            pr.push_some(
+                "spot_ratio",
+                e.candidate.spot.map(|s| (s.ratio * 100.0).round() / 100.0),
+            );
             c.push("probed", pr);
         }
         cands.push(c);
     }
-    payload.push("candidates", Value::Arr(cands));
+    payload.push("candidates", cands);
 
     let raw = match ask(RELEASE_AI_PROMPT, &payload.to_json()) {
         Ok(r) => r,
@@ -567,24 +563,19 @@ pub fn apply_ai_to_json(eval: &Eval, meta: Option<&AiReleaseMeta>) -> Value {
     let Some(m) = meta else {
         return o;
     };
-    if !m.label.is_empty() {
-        o.push("label", m.label.as_str());
-    }
-    if !m.pick.is_empty() {
-        o.push("pick", m.pick.as_str());
-    }
-    if !m.summary.is_empty() {
-        o.push("summary", m.summary.as_str());
-    }
+    o.push_nonempty("label", &m.label);
+    o.push_nonempty("pick", &m.pick);
+    o.push_nonempty("summary", &m.summary);
     if !m.diff.is_empty() {
         o.push(
             "diff",
-            Value::Arr(m.diff.iter().map(|s| Value::from(s.as_str())).collect()),
+            m.diff
+                .iter()
+                .map(|s| Value::from(s.as_str()))
+                .collect::<Vec<_>>(),
         );
     }
-    if !m.warn.is_empty() {
-        o.push("warn", m.warn.as_str());
-    }
+    o.push_nonempty("warn", &m.warn);
     if m.imax {
         o.push("imax", true);
     }
@@ -594,43 +585,31 @@ pub fn apply_ai_to_json(eval: &Eval, meta: Option<&AiReleaseMeta>) -> Value {
         o.set("eligible", false);
     }
     if let Value::Obj(ref mut pairs) = o {
-        if let Some((_, Value::Obj(ref mut fx))) = pairs.iter_mut().find(|(k, _)| k == "facts") {
-            let has_key = |fx: &[(String, Value)], k: &str| {
-                fx.iter().any(|(fk, fv)| {
-                    fk == k && !matches!(fv, Value::Null) && fv.str().is_none_or(|s| !s.is_empty())
-                })
-            };
-            let set_key = |fx: &mut Vec<(String, Value)>, k: &str, v: Value| {
-                if let Some(p) = fx.iter_mut().find(|(fk, _)| fk == k) {
-                    p.1 = v;
-                } else {
-                    fx.push((k.to_string(), v));
-                }
-            };
-            if !m.source.is_empty() && (!eval.facts.probed || !has_key(fx, "source")) {
-                set_key(fx, "source", Value::from(m.source.as_str()));
+        if let Some((_, fx)) = pairs.iter_mut().find(|(k, _)| k == "facts") {
+            let has_source = fx.get("source").is_some_and(|fv| {
+                !matches!(fv, Value::Null) && fv.str().is_none_or(|s| !s.is_empty())
+            });
+            if !m.source.is_empty() && (!eval.facts.probed || !has_source) {
+                fx.set("source", m.source.as_str());
             }
             if !eval.facts.probed {
                 if !m.hdr.is_empty() {
-                    set_key(fx, "hdr", Value::from(m.hdr.as_str()));
+                    fx.set("hdr", m.hdr.as_str());
                 }
                 if !m.audio.is_empty() {
-                    set_key(fx, "audio", Value::from(m.audio.as_str()));
+                    fx.set("audio", m.audio.as_str());
                 }
                 if !m.languages.is_empty() {
-                    set_key(
-                        fx,
+                    fx.set(
                         "languages",
-                        Value::Arr(
-                            m.languages
-                                .iter()
-                                .map(|l| Value::from(l.as_str()))
-                                .collect(),
-                        ),
+                        m.languages
+                            .iter()
+                            .map(|l| Value::from(l.as_str()))
+                            .collect::<Vec<_>>(),
                     );
                 }
                 if m.dub {
-                    set_key(fx, "dub", Value::from(true));
+                    fx.set("dub", true);
                 }
             }
         }

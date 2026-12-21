@@ -1,6 +1,6 @@
 //! TMDB search/details and release preference/ranking endpoints.
 
-use super::{err, json, json_body, map};
+use super::{err, json, json_body};
 use crate::app::App;
 use crate::catalog::Kind;
 use crate::http::{Request, Response};
@@ -55,11 +55,7 @@ pub(super) fn tmdb_search(core: &Handle, req: &Request) -> Response {
         return match tmdb.search_multi(&q) {
             Some(results) => json(
                 200,
-                &map(vec![
-                    ("kind", "multi".into()),
-                    ("query", q.as_str().into()),
-                    ("results", Value::Arr(results)),
-                ]),
+                &crate::jobj! { "kind" => "multi", "query" => q.as_str(), "results" => results },
             ),
             None => err(502, "TMDB didn't answer; try again"),
         };
@@ -79,16 +75,12 @@ pub(super) fn tmdb_search(core: &Handle, req: &Request) -> Response {
             }),
             None => Vec::new(),
         };
-        return json(200, &map(vec![("results", Value::Arr(results))]));
+        return json(200, &crate::jobj! { "results" => results });
     }
     match tmdb.search(kind, &q, year) {
         Some(results) => json(
             200,
-            &map(vec![
-                ("kind", kind.name().into()),
-                ("query", q.as_str().into()),
-                ("results", Value::Arr(results)),
-            ]),
+            &crate::jobj! { "kind" => kind.name(), "query" => q.as_str(), "results" => results },
         ),
         None => err(502, "TMDB didn't answer; try again"),
     }
@@ -97,8 +89,7 @@ pub(super) fn tmdb_search(core: &Handle, req: &Request) -> Response {
 pub(super) fn release_prefs_json(app: &App, key: Option<&str>) -> Value {
     let store = &app.release_prefs;
     let key = key.filter(|k| crate::releases::valid_key(k));
-    let mut o = Value::obj();
-    o.push("defaults", store.defaults().to_json());
+    let mut o = crate::jobj! { "defaults" => store.defaults().to_json() };
     if let Some(k) = key {
         o.push("key", k);
         o.push(
@@ -114,24 +105,23 @@ pub(super) fn release_prefs_json(app: &App, key: Option<&str>) -> Value {
     );
     o.push(
         "overridden",
-        Value::Arr(store.overridden().into_iter().map(Value::from).collect()),
+        store
+            .overridden()
+            .into_iter()
+            .map(Value::from)
+            .collect::<Vec<_>>(),
     );
     o.push(
         "criteria",
-        Value::Arr(
-            crate::releases::CRITERIA
-                .iter()
-                .map(|(k, values)| {
-                    let mut c = Value::obj();
-                    c.push("key", *k);
-                    c.push(
-                        "values",
-                        Value::Arr(values.iter().map(|v| Value::from(*v)).collect()),
-                    );
-                    c
-                })
-                .collect(),
-        ),
+        crate::releases::CRITERIA
+            .iter()
+            .map(|(k, values)| {
+                crate::jobj! {
+                    "key" => *k,
+                    "values" => values.iter().map(|v| Value::from(*v)).collect::<Vec<_>>(),
+                }
+            })
+            .collect::<Vec<_>>(),
     );
     o
 }
@@ -364,14 +354,12 @@ pub(super) fn releases_find(core: &Handle, req: &Request) -> Response {
         }
     }
 
-    let needs_probe = !do_probe && !plan.is_empty();
-    let mut o = Value::obj();
-    o.push("imdb", imdb);
-    o.push("prefs", prefs.to_json());
-    o.push("needs_probe", needs_probe);
-    if let Some(note) = ask_note {
-        o.push("note", note);
-    }
+    let mut o = crate::jobj! {
+        "imdb" => imdb,
+        "prefs" => prefs.to_json(),
+        "needs_probe" => !do_probe && !plan.is_empty(),
+    };
+    o.push_some("note", ask_note);
     if let Some(ai) = ai_choice {
         let mut ordered = Vec::new();
         let mut seen = std::collections::HashSet::new();

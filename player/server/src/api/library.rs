@@ -1,6 +1,6 @@
 //! Library, catalog, watch progress, editions, artwork, subtitles, and thumbnails endpoints.
 
-use super::{err, inside_root, json, json_body, library_err, map, not_found, selected_profile};
+use super::{err, inside_root, json, json_body, library_err, not_found, ok, selected_profile};
 use crate::app::App;
 use crate::catalog::{Catalog, Kind};
 use crate::http::{serve_file, Request, Response};
@@ -107,7 +107,7 @@ fn item_json(c: &Catalog, w: &Watch, thumbs: &ThumbIndex, i: usize, slim: bool) 
             .collect();
         v.push("subs", subs);
     }
-    let span = |(a, b): (f64, f64)| map(vec![("start", a.into()), ("end", b.into())]);
+    let span = |(a, b): (f64, f64)| crate::jobj! { "end" => b, "start" => a };
     v.push_some("intro", it.intro.map(span));
     v.push_some("credits", it.credits.map(span));
     if it.playable() {
@@ -157,20 +157,20 @@ pub(super) fn listing(app: &App, req: &Request, page: &str) -> library::Result<R
         };
         let mut recent: Vec<_> = movies.iter().chain(&shows).collect();
         recent.sort_by(|a, b| b.n("added").total_cmp(&a.n("added")));
-        let recent = recent.into_iter().take(20).cloned().collect();
+        let recent: Vec<Value> = recent.into_iter().take(20).cloned().collect();
         return Ok(json(
             200,
-            &map(vec![
-                ("continue", Value::Arr(cont)),
-                ("recent", Value::Arr(recent)),
-                ("movies", Value::Arr(movies)),
-                ("shows", Value::Arr(shows)),
-                ("downloading", Value::Null),
-            ]),
+            &crate::jobj! {
+                "continue" => cont,
+                "downloading" => Value::Null,
+                "movies" => movies,
+                "recent" => recent,
+                "shows" => shows,
+            },
         ));
     }
     movies.extend(shows);
-    Ok(json(200, &map(vec![("items", Value::Arr(movies))])))
+    Ok(json(200, &crate::jobj! { "items" => movies }))
 }
 
 fn legacy_thumbs(app: &App, v: &mut Value) {
@@ -211,10 +211,7 @@ pub(super) fn item(core: &Handle, req: &Request, id: &str) -> Response {
             let enriched = tb_client.enrich_for(&tb);
             return json(
                 200,
-                &map(vec![(
-                    "item",
-                    tb.to_api_json(&watch_for(app, req), false, &enriched, false),
-                )]),
+                &crate::jobj! { "item" => tb.to_api_json(&watch_for(app, req), false, &enriched, false) },
             );
         }
     }
@@ -245,7 +242,7 @@ fn library_item(core: &Handle, req: &Request, id: &str) -> Option<Response> {
     }
     let mut item = lib.v1_item(p, id).ok().flatten()?;
     legacy_thumbs(app, &mut item);
-    let mut out = vec![("item", item)];
+    let mut out = crate::jobj! { "item" => item };
     let mut play: Option<String> = None;
     let item_of = |t: &library::Title| -> Option<Value> {
         let v1 = lib.v1_id_of(p, &t.id).ok()?;
@@ -258,9 +255,7 @@ fn library_item(core: &Handle, req: &Request, id: &str) -> Option<Response> {
         TitleKind::Episode => {
             play = Some(id.to_string());
             if let Some(n) = lib.episode_after(&r.title.id).ok().flatten() {
-                if let Some(v) = item_of(&n) {
-                    out.push(("next", v));
-                }
+                out.push_some("next", item_of(&n));
             }
         }
         TitleKind::Show | TitleKind::Season => {
@@ -274,18 +269,16 @@ fn library_item(core: &Handle, req: &Request, id: &str) -> Option<Response> {
                 .episode_pick(p.unwrap_or_default(), &show, season, true)
                 .ok()
                 .flatten();
-            if let Some(e) = pick {
-                if let Some(v) = item_of(&e) {
-                    play = Some(v.s("id").to_string());
-                    out.push(("up_next", v));
-                }
+            if let Some(v) = pick.and_then(|e| item_of(&e)) {
+                play = Some(v.s("id").to_string());
+                out.push("up_next", v);
             }
         }
     }
     if let Some(v1) = play {
         core.prewarm(&v1);
     }
-    Some(json(200, &map(out)))
+    Some(json(200, &out))
 }
 
 pub(super) fn progress(core: &Handle, req: &Request) -> Response {
@@ -396,7 +389,7 @@ pub(super) fn watched(core: &Handle, req: &Request) -> Response {
     match lib.v1_item(Some(&profile), id) {
         Ok(Some(mut item)) => {
             legacy_thumbs(app, &mut item);
-            json(200, &map(vec![("ok", true.into()), ("item", item)]))
+            json(200, &crate::jobj! { "item" => item, "ok" => true })
         }
         Ok(None) => not_found(),
         Err(e) => library_err(&e),
@@ -534,10 +527,10 @@ pub(super) fn editions(app: &App, req: &Request, action: &str) -> Response {
     let profile = app.profile_id(selected_profile(req));
     match res {
         Ok(Some(title)) => match app.title_v2_json(&title, profile.as_deref()) {
-            Ok(v) => json(200, &map(vec![("ok", true.into()), ("title", v)])),
+            Ok(v) => json(200, &crate::jobj! { "ok" => true, "title" => v }),
             Err(e) => library_err(&e),
         },
-        Ok(None) => json(200, &map(vec![("ok", true.into())])),
+        Ok(None) => ok(),
         Err(e) => library_err(&e),
     }
 }
@@ -557,7 +550,7 @@ pub(super) fn forget_title(core: &Handle, req: &Request) -> Response {
         return err(400, "title_id is required");
     }
     match app.library.forget_title(id) {
-        Ok(_) => json(200, &map(vec![("ok", true.into())])),
+        Ok(_) => ok(),
         Err(e) => err(500, &e.to_string()),
     }
 }
@@ -618,7 +611,7 @@ pub(super) fn remove_local_copy(core: &Handle, req: &Request) -> Response {
         Ok(()) => {
             core.prune_cache();
             app.refresh(true);
-            json(200, &map(vec![("ok", true.into())]))
+            ok()
         }
         Err((s, m)) => err(s, &m),
     }
@@ -657,16 +650,13 @@ pub(super) fn admin_library(core: &Handle, req: &Request) -> Value {
             let list: Vec<Value> = gaps
                 .iter()
                 .map(|(s, eps)| {
-                    map(vec![
-                        ("season", (*s).into()),
-                        (
-                            "episodes",
-                            Value::Arr(eps.iter().map(|&e| e.into()).collect()),
-                        ),
-                    ])
+                    crate::jobj! {
+                        "episodes" => eps.iter().map(|&e| Value::from(e)).collect::<Vec<_>>(),
+                        "season" => *s,
+                    }
                 })
                 .collect();
-            v.push("missing", Value::Arr(list));
+            v.push("missing", list);
             v.push("missing_count", n as i64);
         }
         v
@@ -678,13 +668,8 @@ pub(super) fn admin_library(core: &Handle, req: &Request) -> Value {
             movies.push(t.to_api_json(&w, true, &enriched, true));
         }
     }
-    map(vec![
-        ("movies", Value::Arr(movies)),
-        (
-            "shows",
-            Value::Arr(c.shows.iter().map(|&i| one(i)).collect()),
-        ),
-    ])
+    let shows: Vec<Value> = c.shows.iter().map(|&i| one(i)).collect();
+    crate::jobj! { "movies" => movies, "shows" => shows }
 }
 
 /// `{id, tmdb}`: matches a film or show to the TMDB title a person picked.
@@ -718,7 +703,7 @@ pub(super) fn library_match(core: &Handle, req: &Request) -> Response {
         .index(&id)
         .map(|i| item_json(&c, &w, &thumb_index(app), i, false))
         .unwrap_or(Value::Null);
-    json(200, &map(vec![("ok", true.into()), ("item", item)]))
+    json(200, &crate::jobj! { "item" => item, "ok" => true })
 }
 
 pub(super) fn library_delete(core: &Handle, req: &Request) -> Response {
@@ -734,7 +719,7 @@ pub(super) fn library_delete(core: &Handle, req: &Request) -> Response {
             core.prune_cache();
             app.markers.remove(id);
             app.refresh(true);
-            json(200, &map(vec![("ok", true.into())]))
+            ok()
         }
         Err((s, m)) => err(s, &m),
     }
