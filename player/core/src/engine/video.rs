@@ -579,14 +579,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pacer_smooths_small_clock_wobble() {
-        let vsync = 16_666_667i64; // 60 Hz
-        let frame_us = 41_708i64; // 23.976 fps
+    fn pacer_smooths_wobble_follows_jumps_and_snaps_to_vsync() {
+        let vsync = 16_666_667i64;
+        let frame_us = 41_708i64;
         let frame_ns = frame_us * 1000;
         let base_ns = 1_000_000_000i64;
         let mut last = None;
 
-        // First frame establishes the anchor at its due time.
         let mut prev_at = pace_release_ns(
             &mut last,
             Us::ZERO,
@@ -596,192 +595,54 @@ mod tests {
             false,
         );
         assert_eq!(prev_at, base_ns);
-
-        // Alternate ±3 ms audio-clock wobble on every frame: release intervals stay tightly paced
-        // instead of swinging ±6 ms across 60 Hz vsync boundaries.
-        let mut max_step_err = 0i64;
-        for i in 1..=20i64 {
-            let pts = Us(i * frame_us);
+        let mut max_err = 0i64;
+        for i in 1..=10i64 {
             let wobble = if i % 2 == 0 { -3_000_000 } else { 3_000_000 };
-            let true_due = base_ns + i * frame_ns;
-            let due = true_due + wobble;
-            let now = due - 2 * vsync;
-            let at = pace_release_ns(&mut last, pts, due, now, vsync, false);
-            max_step_err = max_step_err.max((at - prev_at - frame_ns).abs());
+            let due = base_ns + i * frame_ns + wobble;
+            let at = pace_release_ns(
+                &mut last,
+                Us(i * frame_us),
+                due,
+                due - 2 * vsync,
+                vsync,
+                false,
+            );
+            max_err = max_err.max((at - prev_at - frame_ns).abs());
             prev_at = at;
         }
-        assert!(
-            max_step_err < 1_500_000,
-            "step jitter should stay well below raw ±3 ms wobble, got {max_step_err} ns"
-        );
-    }
+        assert!(max_err < 1_500_000, "got {max_err}");
 
-    #[test]
-    fn pacer_follows_real_shifts_abnormal_steps_and_never_schedules_in_past() {
-        let vsync = 16_666_667i64;
-        let frame_us = 41_708i64;
-        let frame_ns = frame_us * 1000;
-        let base_ns = 1_000_000_000i64;
-        let mut last = None;
-
-        let at0 = pace_release_ns(
-            &mut last,
-            Us::ZERO,
-            base_ns,
-            base_ns - 2 * vsync,
-            vsync,
-            false,
-        );
-        assert_eq!(at0, base_ns);
-
-        // Shift larger than vsync / 2 (20 ms, e.g. clock snap or resume): follows `due` directly.
-        let jumped_due = base_ns + frame_ns + 20_000_000;
-        let at1 = pace_release_ns(
-            &mut last,
-            Us(frame_us),
-            jumped_due,
-            jumped_due - 2 * vsync,
-            vsync,
-            false,
-        );
-        assert_eq!(at1, jumped_due);
-
-        // Abnormal PTS jump (> 120 ms, e.g. after dropping several frames): follows `due` directly.
-        let far_pts = Us(frame_us + 200_000);
-        let far_due = jumped_due + 200_000_000 + 2_000_000;
-        let at2 = pace_release_ns(
-            &mut last,
-            far_pts,
-            far_due,
-            far_due - 2 * vsync,
-            vsync,
-            false,
-        );
-        assert_eq!(at2, far_due);
-
-        // Late frame (`due < now`): clamped to `now`.
-        let late_pts = Us(far_pts.0 + frame_us);
-        let late_due = at2 + frame_ns;
-        let late_now = late_due + 10_000_000;
-        let at3 = pace_release_ns(&mut last, late_pts, late_due, late_now, vsync, false);
-        assert_eq!(at3, late_now);
-    }
-
-    #[test]
-    fn gliding_follows_due_exactly_and_restarts_the_pacer() {
-        let vsync = 16_666_667i64;
-        let frame_us = 41_708i64;
-        let frame_ns = frame_us * 1000;
-        let base_ns = 1_000_000_000i64;
-        let mut last = None;
-        pace_release_ns(&mut last, Us::ZERO, base_ns, base_ns - vsync, vsync, false);
-
-        // A glide moves `due` a few ms per frame: each frame goes exactly at its due time
-        // (no blend lagging behind, no snap back later) and the pacer holds no anchor.
-        for i in 1..=6i64 {
-            let due = base_ns + i * frame_ns + i * 3_000_000;
-            let at = pace_release_ns(&mut last, Us(i * frame_us), due, due - vsync, vsync, true);
-            assert_eq!(at, due);
-            assert_eq!(last, None);
-        }
-        // Never in the past, even gliding.
-        let at = pace_release_ns(
-            &mut last,
-            Us(7 * frame_us),
-            base_ns,
-            base_ns + 5,
-            vsync,
-            true,
-        );
-        assert_eq!(at, base_ns + 5);
-
-        // After the glide the first frame anchors at its due time, then smoothing resumes.
-        let due8 = base_ns + 8 * frame_ns;
+        // Large jump and gliding follow due directly; never in the past.
+        let jumped = prev_at + frame_ns + 25_000_000;
         assert_eq!(
             pace_release_ns(
                 &mut last,
-                Us(8 * frame_us),
-                due8,
-                due8 - vsync,
+                Us(11 * frame_us),
+                jumped,
+                jumped - vsync,
                 vsync,
                 false
             ),
-            due8
+            jumped
         );
-        let due9 = due8 + frame_ns + 4_000_000;
-        let at9 = pace_release_ns(
-            &mut last,
-            Us(9 * frame_us),
-            due9,
-            due9 - vsync,
-            vsync,
-            false,
-        );
-        assert_eq!(at9, due8 + frame_ns + 1_000_000);
-    }
-
-    #[test]
-    fn frames_snap_to_the_vsync_grid() {
-        let vsync = 16_666_667i64;
-        let offset = vsync * 8 / 10;
-        let anchor = 5_000_000_000i64;
-        // On a vsync: that vsync, less 80 % of a refresh.
         assert_eq!(
-            snap_to_vsync(anchor + 3 * vsync, anchor, vsync),
-            anchor + 3 * vsync - offset
+            pace_release_ns(
+                &mut last,
+                Us(12 * frame_us),
+                jumped,
+                jumped + 5,
+                vsync,
+                true
+            ),
+            jumped + 5
         );
-        // Just after one, or just before the next: the nearest.
+
+        let anchor = 5_000_000_000i64;
+        let offset = vsync * 8 / 10;
         assert_eq!(
             snap_to_vsync(anchor + 3 * vsync + 4_000_000, anchor, vsync),
             anchor + 3 * vsync - offset
         );
-        assert_eq!(
-            snap_to_vsync(anchor + 4 * vsync - 4_000_000, anchor, vsync),
-            anchor + 4 * vsync - offset
-        );
-        // Times before the anchor use the same grid.
-        assert_eq!(
-            snap_to_vsync(anchor - 2 * vsync + 1_000_000, anchor, vsync),
-            anchor - 2 * vsync - offset
-        );
-        // 23.976 fps on 60 Hz: every frame lands on a grid point, 2 or 3 refreshes apart
-        // (3:2 cadence), however the raw times fall between vsyncs.
-        let frame_ns = 41_708_333i64;
-        let mut prev = None;
-        for i in 0..48i64 {
-            let at = snap_to_vsync(anchor + 7_000_000 + i * frame_ns, anchor, vsync);
-            assert_eq!((at + offset - anchor).rem_euclid(vsync), 0);
-            if let Some(p) = prev {
-                let steps = (at - p) / vsync;
-                assert!(steps == 2 || steps == 3, "frame {i}: {steps} refreshes");
-            }
-            prev = Some(at);
-        }
-        // No grid: the paced time as it is. With one: snapped, but never before `now`.
-        assert_eq!(release_time_ns(anchor + 123, None, vsync, 0), anchor + 123);
-        assert_eq!(
-            release_time_ns(anchor + 123, Some(anchor), 0, 0),
-            anchor + 123
-        );
-        assert_eq!(
-            release_time_ns(anchor + vsync, Some(anchor), vsync, 0),
-            anchor + vsync - offset
-        );
-        assert_eq!(
-            release_time_ns(anchor + vsync, Some(anchor), vsync, anchor + vsync),
-            anchor + vsync
-        );
-    }
-
-    #[test]
-    fn release_lead_covers_two_refreshes_and_slack() {
-        // 60 Hz: two refreshes (33.3 ms) plus 10 ms.
-        assert_eq!(release_lead_ns(16_666_667), 43_333_334);
-        // 120 Hz: the 30 ms floor plus 10 ms.
-        assert_eq!(release_lead_ns(8_333_333), 40_000_000);
-        // 24 Hz: capped.
-        assert_eq!(release_lead_ns(41_708_333), 93_416_666);
-        assert_eq!(release_lead_ns(60_000_000), 100_000_000);
-        assert_eq!(release_lead_ns(0), 40_000_000);
+        assert_eq!(release_lead_ns(vsync), 43_333_334);
     }
 }

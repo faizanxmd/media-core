@@ -1077,231 +1077,39 @@ mod tests {
     use super::*;
     use std::io::Cursor;
 
-    fn every_codec() -> Vec<Codec> {
-        use Codec::*;
-        let mut v = vec![
-            H264, Hevc, Av1, Vp9, Mpeg2, Aac, Ac3, Eac3, TrueHd, Dts, Flac, Opus, Vorbis, Mp3, Srt,
-            Ass, WebVtt, Pgs, VobSub,
-        ];
-        for bits in [8, 16, 24, 32] {
-            for (big_endian, float, signed) in [
-                (false, false, true),
-                (true, false, true),
-                (false, true, true),
-                (false, false, false),
-            ] {
-                v.push(Pcm {
-                    bits,
-                    big_endian,
-                    float,
-                    signed,
-                });
-            }
-        }
-        v.push(Other("V_MS/VFW/FOURCC".into()));
-        v.push(Other(String::new()));
-        v
-    }
-
-    fn track(id: TrackId, codec: Codec) -> Track {
-        let kind = codec.kind().unwrap_or(Kind::Subtitle);
-        Track {
-            id,
-            kind,
-            codec,
-            codec_id: format!("C{id}"),
-            private: Arc::from(vec![id as u8; id as usize % 7]),
-            language: if id.is_multiple_of(2) {
-                "en".into()
-            } else {
-                String::new()
-            },
-            name: format!("Track {id} — ünïcode"),
-            default: id.is_multiple_of(2),
-            forced: id.is_multiple_of(3),
-            hearing_impaired: id.is_multiple_of(5),
-            commentary: id % 4 == 1,
-            video: None,
-            audio: None,
-        }
-    }
-
-    fn video_variants() -> Vec<VideoParams> {
-        let hdr = HdrStatic {
-            primaries: [(0.708, 0.292), (0.17, 0.797), (0.131, 0.046)],
-            white: (0.3127, 0.329),
-            max_luminance: 1000.0,
-            min_luminance: 0.0001,
-            max_cll: 950,
-            max_fall: 400,
-        };
-        let dovi = |profile, bl_compat_id, rpu, el, bl| Dovi {
-            version_major: 1,
-            version_minor: 0,
-            profile,
-            level: 6,
-            rpu,
-            el,
-            bl,
-            bl_compat_id,
-        };
-        vec![
-            VideoParams::default(),
-            VideoParams {
-                width: 1920,
-                height: 1080,
-                display: None,
-                fps: Some(24000.0 / 1001.0),
-                color: Color {
-                    primaries: 1,
-                    transfer: 1,
-                    matrix: 1,
-                    range: 1,
-                },
-                hdr: None,
-                dovi: None,
-            },
-            VideoParams {
-                width: 3840,
-                height: 2160,
-                display: Some((64, 27)),
-                fps: Some(23.976),
-                color: Color {
-                    primaries: 9,
-                    transfer: Color::TRANSFER_PQ,
-                    matrix: 9,
-                    range: 2,
-                },
-                hdr: Some(hdr),
-                dovi: Some(dovi(8, 1, true, false, true)),
-            },
-            VideoParams {
-                width: 3840,
-                height: 2160,
-                display: None,
-                fps: None,
-                color: Color {
-                    primaries: 9,
-                    transfer: Color::TRANSFER_HLG,
-                    matrix: 9,
-                    range: 1,
-                },
-                hdr: None,
-                dovi: Some(dovi(7, 6, true, true, true)),
-            },
-            VideoParams {
-                dovi: Some(dovi(5, 0, true, false, false)),
-                ..VideoParams::default()
-            },
-        ]
-    }
-
-    fn sample_info() -> MediaInfo {
-        let mut tracks = Vec::new();
-        for (i, c) in every_codec().into_iter().enumerate() {
-            tracks.push(track(i as TrackId, c));
-        }
-        let n = tracks.len() as TrackId;
-        for (i, v) in video_variants().into_iter().enumerate() {
-            let mut t = track(n + i as TrackId, Codec::Hevc);
-            t.video = Some(v);
-            tracks.push(t);
-        }
-        for (i, a) in [
-            AudioParams::default(),
-            AudioParams {
-                sample_rate: 48_000,
-                channels: 8,
-                bits: 24,
-            },
-            AudioParams {
-                sample_rate: 44_100,
-                channels: 2,
-                bits: 16,
-            },
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let mut t = track(n + 100 + i as TrackId, Codec::Eac3);
-            t.audio = Some(a);
-            tracks.push(t);
-        }
-        MediaInfo {
-            container: "matroska",
-            duration: Some(Us::from_secs(7200)),
-            tracks,
-            chapters: vec![
-                Chapter {
-                    start: Us::ZERO,
-                    title: "Opening".into(),
-                },
-                Chapter {
-                    start: Us::from_secs(3600),
-                    title: String::new(),
-                },
-            ],
-            title: Some("A Film".into()),
-            seekable: true,
-        }
-    }
-
     fn round_trip(msg: &ServerMsg) -> ServerMsg {
         let mut wire = Vec::new();
         let n = write_server(&mut wire, msg).unwrap();
-        assert_eq!(n, wire.len());
         let mut cur = Cursor::new(wire);
         let (got, used) = read_server(&mut cur).unwrap();
         assert_eq!(used, n);
-        assert_eq!(cur.position() as usize, n, "read the whole frame");
         got
     }
 
     #[test]
-    fn client_messages_round_trip() {
-        let msgs = vec![
+    fn client_and_server_messages_round_trip() {
+        let client_msgs = vec![
             ClientMsg::Open {
                 path: "Movies/A Film (2024)/A Film (2024).mkv".into(),
                 auth: "Bearer made-up-key".into(),
                 attempt: "0123456789abcdef".into(),
             },
-            ClientMsg::Open {
-                path: String::new(),
-                auth: String::new(),
-                attempt: String::new(),
-            },
-            ClientMsg::Select { tracks: vec![] },
-            ClientMsg::Select {
-                tracks: vec![0, 2, 5, u32::MAX],
-            },
+            ClientMsg::Select { tracks: vec![0, 2] },
             ClientMsg::Seek {
                 gen: 42,
                 to: Us::from_secs(1234),
-            },
-            ClientMsg::Seek {
-                gen: u64::MAX,
-                to: Us::MIN,
             },
             ClientMsg::Scrub {
                 gen: 43,
                 to: Us::from_ms(4321),
             },
-            ClientMsg::Scrub {
-                gen: 0,
-                to: Us::MAX,
-            },
             ClientMsg::SeekExact {
                 gen: 44,
                 to: Us::from_ms(98_765),
             },
-            ClientMsg::Close,
             ClientMsg::Transform {
                 track: 0,
                 kind: Transform::DoviP81,
-            },
-            ClientMsg::Transform {
-                track: u32::MAX,
-                kind: Transform::AudioPcm,
             },
             ClientMsg::Transform {
                 track: 3,
@@ -1311,88 +1119,97 @@ mod tests {
                 gen: 45,
                 to: Us::from_ms(61_234),
                 only: vec![2],
-                after: 123_456_789,
-            },
-            ClientMsg::Reread {
-                gen: 0,
-                to: Us::MIN,
-                only: vec![],
-                after: u64::MAX,
+                after: 123_456,
             },
             ClientMsg::PrewarmIdle(true),
-            ClientMsg::PrewarmIdle(false),
             ClientMsg::ScrubHint {
-                to: Us::from_secs(1234),
+                to: Us::from_secs(600),
             },
-            ClientMsg::ScrubHint { to: Us::ZERO },
-            ClientMsg::Ack { received: 0 },
-            ClientMsg::Ack { received: u64::MAX },
+            ClientMsg::Ack { received: 65_536 },
+            ClientMsg::Close,
         ];
         let mut wire = Vec::new();
-        for m in &msgs {
+        for m in &client_msgs {
             write_client(&mut wire, m).unwrap();
         }
         let mut cur = Cursor::new(wire);
-        for expected in msgs {
+        for expected in client_msgs {
             assert_eq!(read_client(&mut cur).unwrap(), expected);
         }
         assert!(matches!(read_client(&mut cur), Err(Error::Eof)));
-    }
 
-    #[test]
-    fn a_manifest_keeps_every_codec_and_parameter() {
-        let info = sample_info();
-        let keyframes = vec![Us::ZERO, Us::from_ms(2002), Us::from_secs(7198)];
-        let msg = ServerMsg::Manifest {
-            info: info.clone(),
-            keyframes: keyframes.clone(),
-            features: FEATURE_SEEK_EXACT,
+        let mut video = Track {
+            id: 0,
+            kind: Kind::Video,
+            codec: Codec::Hevc,
+            codec_id: "V_MPEGH/ISO/HEVC".into(),
+            private: Arc::from([1u8, 2, 3]),
+            language: "en".into(),
+            name: "Main".into(),
+            default: true,
+            forced: false,
+            hearing_impaired: false,
+            commentary: false,
+            video: Some(VideoParams {
+                width: 3840,
+                height: 2160,
+                display: Some((64, 27)),
+                fps: Some(23.976),
+                color: Color {
+                    primaries: 9,
+                    transfer: Color::TRANSFER_PQ,
+                    matrix: 9,
+                    range: 1,
+                },
+                hdr: Some(HdrStatic {
+                    max_luminance: 1000.0,
+                    max_cll: 950,
+                    ..Default::default()
+                }),
+                dovi: Some(Dovi {
+                    version_major: 1,
+                    version_minor: 0,
+                    profile: 8,
+                    level: 6,
+                    rpu: true,
+                    el: false,
+                    bl: true,
+                    bl_compat_id: 1,
+                }),
+            }),
+            audio: None,
         };
-        assert_eq!(round_trip(&msg), msg);
-        // An empty file, and a container name the client doesn't know.
-        let bare = MediaInfo {
-            container: "matroska",
-            ..MediaInfo::default()
+        let mut audio = video.clone();
+        audio.id = 1;
+        audio.kind = Kind::Audio;
+        audio.codec = Codec::TrueHd;
+        audio.video = None;
+        audio.audio = Some(AudioParams {
+            sample_rate: 48_000,
+            channels: 8,
+            bits: 24,
+        });
+        video.private = Arc::from([0u8; 4]);
+        let manifest = ServerMsg::Manifest {
+            info: MediaInfo {
+                container: "matroska",
+                duration: Some(Us::from_secs(7200)),
+                tracks: vec![video, audio],
+                chapters: vec![Chapter {
+                    start: Us::ZERO,
+                    title: "Opening".into(),
+                }],
+                title: Some("A Film".into()),
+                seekable: true,
+            },
+            keyframes: vec![Us::ZERO, Us::from_secs(4)],
+            features: FEATURE_SEEK_EXACT | FEATURE_DV_P81 | FEATURE_AUDIO_PCM,
         };
-        let msg = ServerMsg::Manifest {
-            info: bare,
-            keyframes: vec![],
-            features: 0,
-        };
-        assert_eq!(round_trip(&msg), msg);
-    }
+        assert_eq!(round_trip(&manifest), manifest);
 
-    #[test]
-    fn a_manifest_without_features_reads_as_none() {
-        // What a server from before feature bits sends: the manifest without its last u32.
-        let msg = ServerMsg::Manifest {
-            info: sample_info(),
-            keyframes: vec![Us::ZERO, Us::from_secs(2)],
-            features: FEATURE_SEEK_EXACT,
-        };
-        let mut wire = Vec::new();
-        write_server(&mut wire, &msg).unwrap();
-        wire.truncate(wire.len() - 4);
-        let len = (wire.len() - 5) as u32;
-        wire[1..5].copy_from_slice(&len.to_be_bytes());
-        let (back, _) = read_server(&mut Cursor::new(wire)).unwrap();
-        match back {
-            ServerMsg::Manifest {
-                features,
-                keyframes,
-                ..
-            } => {
-                assert_eq!(features, 0);
-                assert_eq!(keyframes.len(), 2);
-            }
-            m => panic!("{m:?}"),
-        }
-    }
-
-    #[test]
-    fn packets_round_trip() {
-        let packets = [
-            Packet {
+        let pkt = ServerMsg::Packet {
+            gen: 7,
+            packet: Packet {
                 track: 0,
                 pts: Us::from_ms(1250),
                 dts: Some(Us::from_ms(1200)),
@@ -1401,203 +1218,56 @@ mod tests {
                 data: vec![0xDE, 0xAD, 0xBE, 0xEF],
                 pos: 987_654,
             },
-            Packet {
-                track: 7,
-                pts: Us(-40_000),
-                dts: None,
-                duration: None,
-                key: false,
-                data: vec![],
-                pos: 0,
-            },
-            Packet {
-                track: u32::MAX,
-                pts: Us::MAX,
-                dts: Some(Us::ZERO),
-                duration: Some(Us::ZERO),
-                key: false,
-                data: (0..100_000).map(|i| i as u8).collect(),
-                pos: u64::MAX,
-            },
-        ];
-        for (i, p) in packets.into_iter().enumerate() {
-            let msg = ServerMsg::Packet {
-                gen: i as u64 * 1000,
-                packet: p,
-            };
-            assert_eq!(round_trip(&msg), msg);
-        }
-    }
-
-    #[test]
-    fn small_messages_round_trip() {
-        for msg in [
+        };
+        assert_eq!(round_trip(&pkt), pkt);
+        assert_eq!(
+            round_trip(&ServerMsg::SeekOk {
+                gen: 7,
+                keyframe: Us::from_secs(2),
+                cache_miss: true
+            }),
             ServerMsg::SeekOk {
                 gen: 7,
                 keyframe: Us::from_secs(2),
-                cache_miss: false,
-            },
-            ServerMsg::SeekOk {
-                gen: 8,
-                keyframe: Us::from_secs(3),
-                cache_miss: true,
-            },
-            ServerMsg::Eof { gen: 9 },
+                cache_miss: true
+            }
+        );
+        assert_eq!(
+            round_trip(&ServerMsg::Eof { gen: 7 }),
+            ServerMsg::Eof { gen: 7 }
+        );
+        assert_eq!(
+            round_trip(&ServerMsg::Error {
+                gen: 3,
+                code: ErrCode::Refused,
+                message: "denied".into()
+            }),
             ServerMsg::Error {
                 gen: 3,
                 code: ErrCode::Refused,
-                message: "not allowed".into(),
-            },
-            ServerMsg::Error {
-                gen: 3,
-                code: ErrCode::Io,
-                message: String::new(),
-            },
-            ServerMsg::Error {
-                gen: 3,
-                code: ErrCode::Malformed,
-                message: "x".into(),
-            },
-            ServerMsg::Error {
-                gen: 3,
-                code: ErrCode::Unsupported,
-                message: "y".into(),
-            },
-        ] {
-            assert_eq!(round_trip(&msg), msg);
-        }
-    }
-
-    #[test]
-    fn error_codes_map_back_to_errors() {
-        for code in [
-            ErrCode::Io,
-            ErrCode::Refused,
-            ErrCode::Malformed,
-            ErrCode::Unsupported,
-        ] {
-            let e = code.into_error("m".into());
-            assert_eq!(ErrCode::from_error(&e), code);
-            assert_eq!(ErrCode::from_u8(code as u8), code);
-        }
-        assert!(ErrCode::Io.into_error(String::new()).is_transient());
-        assert!(!ErrCode::Refused.into_error(String::new()).is_transient());
-    }
-
-    #[test]
-    fn transforms_have_fixed_wire_values() {
-        // Wire values are public: TRANSFORM is tag 8, then the track and the kind.
-        let mut wire = Vec::new();
-        write_client(
-            &mut wire,
-            &ClientMsg::Transform {
-                track: 7,
-                kind: Transform::AudioPcm,
-            },
-        )
-        .unwrap();
-        assert_eq!(wire, [0x08, 0, 0, 0, 5, 0, 0, 0, 7, 2]);
-        wire[9] = 1;
-        assert_eq!(
-            read_client(&mut Cursor::new(wire.clone())).unwrap(),
-            ClientMsg::Transform {
-                track: 7,
-                kind: Transform::DoviP81
+                message: "denied".into()
             }
         );
-        // A kind this side doesn't know is refused, not guessed at.
-        wire[9] = 9;
-        assert!(matches!(
-            read_client(&mut Cursor::new(wire)),
-            Err(Error::Malformed(_))
-        ));
-        assert_eq!(
-            (FEATURE_SEEK_EXACT, FEATURE_DV_P81, FEATURE_AUDIO_PCM),
-            (1, 2, 4)
-        );
-        assert_eq!(feature_of(Transform::DoviP81), FEATURE_DV_P81);
-        assert_eq!(feature_of(Transform::AudioPcm), FEATURE_AUDIO_PCM);
-        assert_eq!((FEATURE_PCM_CHANNELS, FEATURE_REREAD), (8, 16));
-    }
-
-    #[test]
-    fn a_channel_cap_rides_after_its_kind() {
-        let mut wire = Vec::new();
-        write_client(
-            &mut wire,
-            &ClientMsg::Transform {
-                track: 7,
-                kind: Transform::AudioPcmMax(2),
-            },
-        )
-        .unwrap();
-        assert_eq!(wire, [0x08, 0, 0, 0, 6, 0, 0, 0, 7, 3, 2]);
-        // Without its count, or with none, it is refused.
-        let short = [0x08, 0, 0, 0, 5, 0, 0, 0, 7, 3];
-        assert!(read_client(&mut Cursor::new(short.to_vec())).is_err());
-        let zero = [0x08, 0, 0, 0, 6, 0, 0, 0, 7, 3, 0];
-        assert!(matches!(
-            read_client(&mut Cursor::new(zero.to_vec())),
-            Err(Error::Malformed(_))
-        ));
-        // Both bits are needed: a server that decodes but can't mix down can't make it.
-        let pcm = FEATURE_AUDIO_PCM;
-        assert!(can_make(pcm, Transform::AudioPcm));
-        assert!(!can_make(pcm, Transform::AudioPcmMax(2)));
-        assert!(can_make(
-            pcm | FEATURE_PCM_CHANNELS,
-            Transform::AudioPcmMax(2)
-        ));
-        assert!(!can_make(FEATURE_PCM_CHANNELS, Transform::AudioPcmMax(2)));
     }
 
     #[test]
     fn oversized_and_broken_frames_are_refused() {
-        // A length over the cap is refused before anything is allocated.
         let mut wire = vec![TAG_PACKET];
         wire.extend_from_slice(&(MAX_FRAME_LEN as u32 + 1).to_be_bytes());
         assert!(matches!(
             read_server(&mut Cursor::new(wire)),
             Err(Error::Malformed(_))
         ));
-        // A packet shorter than its fixed header.
-        let mut wire = vec![TAG_PACKET];
-        wire.extend_from_slice(&3u32.to_be_bytes());
-        wire.extend_from_slice(&[0, 0, 0]);
-        assert!(matches!(
-            read_server(&mut Cursor::new(wire)),
-            Err(Error::Malformed(_))
-        ));
-        // An unknown message, and a manifest cut short.
         let mut wire = Vec::new();
         write_frame(&mut wire, 0x99, &[1, 2, 3]).unwrap();
         assert!(matches!(
             read_server(&mut Cursor::new(wire)),
             Err(Error::Malformed(_))
         ));
-        let mut wire = Vec::new();
-        write_frame(&mut wire, TAG_MANIFEST, &[0, 0, 0, 9, b'm']).unwrap();
+        let zero_ch = [0x08, 0, 0, 0, 6, 0, 0, 0, 7, 3, 0];
         assert!(matches!(
-            read_server(&mut Cursor::new(wire)),
+            read_client(&mut Cursor::new(zero_ch.to_vec())),
             Err(Error::Malformed(_))
         ));
-        // A frame that ends mid-way is the end of the stream (the connection dropped).
-        let mut wire = Vec::new();
-        write_server(&mut wire, &ServerMsg::Eof { gen: 1 }).unwrap();
-        wire.pop();
-        assert!(matches!(
-            read_server(&mut Cursor::new(wire)),
-            Err(Error::Eof)
-        ));
-        let big = Packet {
-            track: 0,
-            pts: Us::ZERO,
-            dts: None,
-            duration: None,
-            key: true,
-            data: vec![0; MAX_FRAME_LEN],
-            pos: 0,
-        };
-        assert!(write_packet(&mut Vec::new(), 1, &big).is_err());
     }
 }

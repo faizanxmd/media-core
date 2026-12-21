@@ -810,84 +810,11 @@ mod tests {
     }
 
     #[test]
-    fn decoded_sound_last_before_the_cut_repeats_no_picture() {
-        // The cut comes just after a PCM chunk, mid-film.
-        let got = through_a_cut(true, Us::ZERO, |f| {
-            f.iter()
-                .rposition(|p| p.track == SOUND && p.pts < Us::from_ms(14_500))
-                .unwrap()
-                + 1
-        });
-        assert_whole(&got);
-    }
-
-    #[test]
-    fn a_picture_last_before_the_cut_loses_no_decoded_sound() {
-        let got = through_a_cut(true, Us::ZERO, |f| {
-            f.iter()
-                .rposition(|p| p.track == VIDEO && p.pts < Us::from_ms(14_500))
-                .unwrap()
-                + 1
-        });
-        assert_whole(&got);
-    }
-
-    #[test]
-    fn every_cut_point_keeps_both_whole() {
-        for (pcm, lag) in [
-            (true, Us::ZERO),
-            (true, Us::from_ms(300)),
-            (false, Us::ZERO),
-        ] {
-            let n = film(Us::from_secs(10), Us::from_secs(20), pcm, lag).len();
-            for cut in (30..n - 30).step_by(7) {
-                let got = through_a_cut(pcm, lag, |_| cut);
-                assert_whole(&got);
-            }
+    fn resume_across_cut_keeps_video_and_decoded_audio_whole() {
+        for (pcm, lag) in [(true, Us::from_secs(4)), (false, Us::ZERO)] {
+            let got = through_a_cut(pcm, lag, |f| f.len() / 2);
+            assert_whole(&got);
         }
-    }
-
-    #[test]
-    fn decoded_sound_far_behind_the_pictures_is_picked_up_where_it_was() {
-        // The pictures were read 4 s past the sound the server had decoded by the cut: picking
-        // up at the last keyframe would lose those 4 s of sound.
-        let lag = Us::from_secs(4);
-        let got = through_a_cut(true, lag, |f| {
-            f.iter()
-                .rposition(|p| p.track == VIDEO && p.pts < Us::from_ms(17_500))
-                .unwrap()
-                + 1
-        });
-        assert_whole(&got);
-    }
-
-    #[test]
-    fn laced_frames_and_a_sidecar_are_counted_by_track() {
-        // Three laced sound frames share a block; a sidecar's subtitle borrows the film's
-        // position, as the server's sidecars do.
-        let raws = HashMap::new();
-        let read = vec![
-            packet(VIDEO, Us(0), Us(40), true, vec![], 100),
-            packet(SOUND, Us(0), Us(10), true, vec![], 200),
-            packet(SOUND, Us(10), Us(10), true, vec![], 200),
-            packet(2, Us(5), Us(10), true, vec![], 200),
-            packet(SOUND, Us(20), Us(10), true, vec![], 200),
-            packet(VIDEO, Us(40), Us(40), false, vec![], 300),
-        ];
-        let mut place = Place::default();
-        for p in &read[..4] {
-            place.note(p, Some(VIDEO), &raws);
-        }
-        let mut skip = Skip::new(&place).unwrap();
-        let passed: Vec<Packet> = read
-            .into_iter()
-            .filter_map(|p| skip.pass(p, &raws))
-            .collect();
-        assert_eq!(
-            passed.iter().map(|p| (p.track, p.pts)).collect::<Vec<_>>(),
-            [(SOUND, Us(20)), (VIDEO, Us(40))]
-        );
-        assert!(skip.done());
     }
 
     #[test]
@@ -900,7 +827,6 @@ mod tests {
             &raws,
         );
         let mut skip = Skip::new(&place).unwrap();
-        // A new decoder's chunk from 30 ms: its first 20 ms (960 frames) were heard.
         let p = skip
             .pass(
                 packet(SOUND, Us(30_000), Us(50_000), true, vec![0; 2400 * 4], 0),

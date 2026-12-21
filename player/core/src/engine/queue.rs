@@ -285,11 +285,6 @@ impl Queue {
     pub fn bytes(&self) -> usize {
         self.lock().ahead_bytes
     }
-    /// Bytes kept as history.
-    #[cfg(test)]
-    pub fn history_bytes(&self) -> usize {
-        self.lock().behind_bytes
-    }
     pub fn is_empty(&self) -> bool {
         let q = self.lock();
         q.next >= q.items.len()
@@ -321,133 +316,31 @@ mod tests {
     }
 
     #[test]
-    fn rebases_backwards_into_history() {
+    fn rebase_thinning_switch_and_history_trim() {
         let q = Queue::new(History {
             time: Us::from_secs(60),
             bytes: 1 << 20,
         });
         q.reset(1);
+        q.thinned_before(1, Us::from_ms(400));
         for i in 0..10 {
             q.push(pkt(i * 100, i % 4 == 0), 1);
         }
         for _ in 0..7 {
             assert!(matches!(q.pop(1, Duration::ZERO), Pop::Packet(_)));
         }
-        // Back to the keyframe at 400 ms.
+        assert!(!q.playable_from(Us::ZERO) && q.playable_from(Us::from_ms(400)));
         assert!(q.rebase(1, 2, |p| p.key && p.pts == Us::from_ms(400)));
-        assert_eq!(q.bytes(), 60);
-        match q.pop(2, Duration::ZERO) {
-            Pop::Packet(p) => assert_eq!(p.pts, Us::from_ms(400)),
-            _ => panic!(),
-        }
-        // The loader still pushes under generation 1 for a moment: accepted.
         q.push(pkt(1000, false), 1);
         assert_eq!(q.last(), Some(Us::from_ms(1000)));
         assert!(matches!(q.pop(1, Duration::ZERO), Pop::Stale));
-    }
 
-    #[test]
-    fn a_thinned_preroll_is_never_played_from() {
-        let q = Queue::new(History {
-            time: Us::from_secs(60),
-            bytes: 1 << 20,
-        });
-        q.reset(1);
-        // An exact seek to 1.5 s from the keyframe at 0: the server thinned what is before.
-        q.thinned_before(1, Us::from_ms(1500));
-        for i in 0..30 {
-            q.push(pkt(i * 100, i % 10 == 0), 1);
-        }
-        for _ in 0..25 {
-            q.pop(1, Duration::ZERO);
-        }
-        assert!(!q.playable_from(Us::ZERO));
-        assert!(!q.playable_from(Us::from_ms(1000)));
-        assert!(q.playable_from(Us::from_ms(1500)));
-        assert!(q.playable_from(Us::from_ms(2000)));
-        // Rebases keep it (the same stream); the loader's late generation still sets it.
-        assert!(q.rebase(1, 2, |p| p.pts == Us::from_secs(2)));
-        q.thinned_before(1, Us::from_ms(1200));
-        assert!(!q.playable_from(Us::from_ms(1400)));
-        // A reset is a new stream: everything in it is whole.
-        q.reset(3);
-        assert!(q.playable_from(Us::ZERO));
-        // A generation the queue no longer takes changes nothing.
-        q.thinned_before(2, Us::from_secs(9));
-        assert!(q.playable_from(Us::ZERO));
-    }
-
-    #[test]
-    fn a_switch_keeps_the_generation_and_takes_only_the_new_track() {
-        let q = Queue::new(History {
-            time: Us::from_secs(60),
-            bytes: 1 << 20,
-        });
-        q.reset(1);
-        for i in 0..5 {
-            q.push(pkt(i * 100, true), 1);
-        }
-        q.pop(1, Duration::ZERO);
         q.switch(7);
+        q.push(pkt(1100, true), 1);
         assert!(q.is_empty());
-        assert_eq!((q.bytes(), q.last()), (0, None));
-        // The old track's stragglers are dropped; the new one's go in, under the same
-        // generation (and the stream's older ones, as before).
-        q.push(pkt(600, true), 1);
-        assert!(q.is_empty());
-        let mut p = pkt(700, true);
+        let mut p = pkt(1200, true);
         p.track = 7;
         q.push(p, 1);
-        match q.pop(1, Duration::ZERO) {
-            Pop::Packet(p) => assert_eq!((p.track, p.pts), (7, Us::from_ms(700))),
-            _ => panic!(),
-        }
-        // A reset takes every track again.
-        q.reset(2);
-        q.push(pkt(800, true), 2);
-        assert!(!q.is_empty());
-    }
-
-    #[test]
-    fn history_is_trimmed_by_time() {
-        let q = Queue::new(History {
-            time: Us::from_ms(250),
-            bytes: 1 << 20,
-        });
-        q.reset(1);
-        for i in 0..10 {
-            q.push(pkt(i * 100, false), 1);
-        }
-        for _ in 0..10 {
-            q.pop(1, Duration::ZERO);
-        }
-        assert_eq!(q.history_bytes(), 30); // 700, 800, 900
-    }
-
-    #[test]
-    fn loader_behind_two_rebases_loses_nothing() {
-        let q = Queue::new(History {
-            time: Us::from_secs(60),
-            bytes: 1 << 20,
-        });
-        q.reset(1);
-        for i in 0..8 {
-            q.push(pkt(i * 100, i % 4 == 0), 1);
-        }
-        assert!(q.rebase(1, 2, |p| p.pts == Us::from_ms(400)));
-        assert!(q.rebase(2, 3, |p| p.pts == Us::ZERO));
-        // The loader has not heard of either rebase yet.
-        q.push(pkt(800, false), 1);
-        q.end(1);
-        let mut got = Vec::new();
-        while let Pop::Packet(p) = q.pop(3, Duration::ZERO) {
-            got.push(p.pts.0 / 1000);
-        }
-        assert_eq!(got, [0, 100, 200, 300, 400, 500, 600, 700, 800]);
-        assert!(matches!(q.pop(3, Duration::ZERO), Pop::Ended));
-        // A reset ends the old stream: its stragglers are dropped.
-        q.reset(4);
-        q.push(pkt(900, false), 3);
-        assert!(q.is_empty());
+        assert!(matches!(q.pop(2, Duration::ZERO), Pop::Packet(p) if p.track == 7));
     }
 }

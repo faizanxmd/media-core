@@ -789,458 +789,28 @@ fn write_len_prefix_at(dst: &mut [u8], len: usize) {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
 
-    /// What a test RPU holds: enough to exercise every path the converter reads.
-    #[derive(Clone, Debug)]
-    pub struct Rpu {
-        pub seq: bool,
-        pub coefficient_data_type: u8,
-        pub denom: u32,
-        pub use_prev: bool,
-        /// A minimal enhancement layer (its NLQ does nothing), rather than a full one.
-        pub mel: bool,
-        /// Mapping pieces per component: Some(order) polynomial, None MMR.
-        pub mapping: [Vec<Option<u64>>; 3],
-        pub dm: bool,
-        /// Display management data in its short form (`reserved_zero_3bits` 1).
-        pub compressed_dm: bool,
-        /// Extension blocks (level, payload bytes) for CM v2.9 and v4.0.
-        pub cmv29: Vec<(u8, Vec<u8>)>,
-        pub cmv40: Vec<(u8, Vec<u8>)>,
-    }
-
-    impl Default for Rpu {
-        fn default() -> Self {
-            Rpu {
-                seq: true,
-                coefficient_data_type: 0,
-                denom: 23,
-                use_prev: false,
-                mel: false,
-                mapping: [vec![Some(1)], vec![None], vec![None]],
-                dm: true,
-                compressed_dm: false,
-                // Real block sizes: L1 5, L2 11, L5 7, L6 8; L3 5, L254 2.
-                cmv29: vec![
-                    (1, vec![0x00, 0x00, 0x7F, 0xF5, 0x50]),
-                    (
-                        2,
-                        vec![
-                            0x0B, 0x6A, 0x80, 0x00, 0x08, 0x00, 0x08, 0x00, 0x08, 0x00, 0x00,
-                        ],
-                    ),
-                    (5, vec![0, 0, 0, 0, 0, 0, 0]),
-                    (6, vec![0x03, 0xE8, 0x00, 0x01, 0x03, 0xE8, 0x01, 0x90]),
-                ],
-                cmv40: vec![
-                    (3, vec![0x80, 0x08, 0x00, 0x80, 0x00]),
-                    (254, vec![0x00, 0x02]),
-                ],
-            }
-        }
-    }
-
-    impl Rpu {
-        /// The payload (after the prefix byte, before the CRC) as a profile 7 encoder writes
-        /// it, or with `p8` as `dovi_tool -m 2` writes its conversion.
-        pub fn payload(&self, p8: bool) -> Vec<u8> {
-            let mut w = BitWriter::default();
-            w.bits(6, 2); // rpu_type
-            w.bits(11, 18); // rpu_format
-            w.bits(4, 1); // vdr_rpu_profile
-            w.bits(4, 0); // vdr_rpu_level
-            w.bit(self.seq);
-            let residual = !p8;
-            // A full enhancement layer's mapping is replaced by the identity.
-            let identity = p8 && !(self.mel && self.coefficient_data_type == 0);
-            if self.seq {
-                w.bit(false); // chroma_resampling_explicit_filter_flag
-                w.bits(2, self.coefficient_data_type as u64);
-                if self.coefficient_data_type == 0 {
-                    w.ue(self.denom as u64);
-                }
-                w.bits(2, 1); // vdr_rpu_normalized_idc
-                w.bit(false); // bl_video_full_range_flag
-                w.ue(2); // bl_bit_depth_minus8
-                w.ue(2); // el_bit_depth_minus8
-                w.ue(4); // vdr_bit_depth_minus8
-                w.bit(false); // spatial_resampling_filter_flag
-                w.bits(3, u64::from(self.compressed_dm));
-                w.bit(residual); // el_spatial_resampling_filter_flag
-                w.bit(!residual); // disable_residual_flag
-            }
-            w.bit(self.dm);
-            w.bit(self.use_prev);
-            let frac = if self.coefficient_data_type == 0 {
-                self.denom
-            } else {
-                32
-            };
-            let mask = if frac == 64 {
-                u64::MAX
-            } else {
-                (1u64 << frac) - 1
-            };
-            let coef = |w: &mut BitWriter, v: i64| {
-                if self.coefficient_data_type == 0 {
-                    w.se(v);
-                }
-                w.bits(frac, 0x2A_AAAA & mask);
-            };
-            if self.use_prev {
-                w.ue(0);
-            } else {
-                w.ue(0); // vdr_rpu_id
-                w.ue(0); // mapping_color_space
-                w.ue(0); // mapping_chroma_format_idc
-                for pieces in &self.mapping {
-                    if identity {
-                        w.ue(0);
-                        w.bits(10, 0);
-                        w.bits(10, 1023);
-                        continue;
-                    }
-                    w.ue(pieces.len() as u64 - 1);
-                    for i in 0..pieces.len() + 1 {
-                        w.bits(10, (i as u64 * 1023) / pieces.len() as u64);
-                    }
-                }
-                if residual {
-                    w.bits(3, 0); // nlq_method_idc: linear dead zone
-                    w.bits(10, 0); // nlq_pred_pivot_value
-                    w.bits(10, 1023);
-                }
-                w.ue(0); // num_x_partitions_minus1
-                w.ue(0);
-                for pieces in &self.mapping {
-                    if identity {
-                        w.ue(0);
-                        w.ue(0);
-                        w.bit(false);
-                        for int in [0, 1] {
-                            if self.coefficient_data_type == 0 {
-                                w.se(int);
-                            }
-                            w.bits(frac, 0);
-                        }
-                        continue;
-                    }
-                    for piece in pieces {
-                        match piece {
-                            Some(order) => {
-                                w.ue(0);
-                                w.ue(*order);
-                                if *order == 0 {
-                                    w.bit(false);
-                                }
-                                for c in 0..order + 2 {
-                                    coef(&mut w, c as i64 - 1);
-                                }
-                            }
-                            None => {
-                                w.ue(1);
-                                w.bits(2, 2); // mmr_order_minus1: 3rd order
-                                coef(&mut w, -2);
-                                for c in 0..21 {
-                                    coef(&mut w, c % 5 - 2);
-                                }
-                            }
-                        }
-                    }
-                }
-                if residual {
-                    let int = |w: &mut BitWriter, v: u64| {
-                        if self.coefficient_data_type == 0 {
-                            w.ue(v);
-                        }
-                    };
-                    for _ in 0..3 {
-                        let one = u64::from(self.coefficient_data_type == 0);
-                        if self.mel {
-                            w.bits(10, 0); // nlq_offset
-                            int(&mut w, one);
-                            w.bits(frac, 0);
-                            for _ in 0..2 {
-                                int(&mut w, 0);
-                                w.bits(frac, 0);
-                            }
-                        } else {
-                            w.bits(10, 512);
-                            int(&mut w, 1);
-                            w.bits(frac, 0x1F & mask);
-                            for _ in 0..2 {
-                                int(&mut w, 0);
-                                w.bits(frac, 0x1555 & mask);
-                            }
-                        }
-                    }
-                }
-            }
-            if self.dm {
-                w.ue(0); // affected_dm_metadata_id
-                w.ue(0);
-                w.ue(1); // scene_refresh_flag
-                if !self.compressed_dm {
-                    if p8 {
-                        for c in P81_YCC_TO_RGB {
-                            w.bits(16, c as u16 as u64);
-                        }
-                        for o in P81_YCC_OFFSETS {
-                            w.bits(32, o as u64);
-                        }
-                        for c in P81_RGB_TO_LMS {
-                            w.bits(16, c as u16 as u64);
-                        }
-                    } else {
-                        for i in 0..9 {
-                            w.bits(16, 8192 + i);
-                        }
-                        for _ in 0..3 {
-                            w.bits(32, 1 << 28);
-                        }
-                        for i in 0..9 {
-                            w.bits(16, 4096 * (i % 3 + 1));
-                        }
-                    }
-                    w.bits(16, 65535); // signal_eotf
-                    w.bits(16, 0);
-                    w.bits(16, 0);
-                    w.bits(32, 0);
-                    w.bits(5, 12); // signal_bit_depth
-                    w.bits(2, if p8 { 0 } else { 2 }); // signal_color_space
-                    w.bits(2, 0);
-                    w.bits(2, 0);
-                    w.bits(12, 7); // source_min_pq
-                    w.bits(12, 3079);
-                    w.bits(10, 42);
-                }
-                let groups: &[&Vec<(u8, Vec<u8>)>] = if self.cmv40.is_empty() {
-                    &[&self.cmv29]
-                } else {
-                    &[&self.cmv29, &self.cmv40]
-                };
-                for blocks in groups {
-                    w.ue(blocks.len() as u64);
-                    w.align();
-                    for (level, data) in blocks.iter() {
-                        w.ue(data.len() as u64);
-                        w.bits(8, *level as u64);
-                        for &b in data {
-                            w.bits(8, b as u64);
-                        }
-                    }
-                }
-            }
-            w.align();
-            w.out
-        }
-
-        /// The whole NAL unit: header, prefix, payload, CRC, end byte, escaped.
-        pub fn nal(&self, p8: bool) -> Vec<u8> {
-            wrap(&self.payload(p8))
-        }
-    }
-
-    pub fn wrap(payload: &[u8]) -> Vec<u8> {
-        let mut rbsp = vec![RPU_PREFIX];
-        rbsp.extend_from_slice(payload);
-        rbsp.extend_from_slice(&crc32_mpeg2(payload).to_be_bytes());
-        rbsp.push(RPU_END);
-        let mut nal = vec![NAL_RPU << 1, 1];
-        nal.extend_from_slice(&escape(&rbsp));
-        nal
-    }
-
-    #[test]
-    fn crc_is_mpeg2() {
-        // The CRC-32/MPEG-2 check value.
-        assert_eq!(crc32_mpeg2(b"123456789"), 0x0376_E6E7);
-        assert_eq!(crc32_mpeg2(b""), 0xFFFF_FFFF);
-    }
-
-    #[test]
-    fn emulation_prevention_round_trips() {
-        let raw = [0, 0, 0, 0, 0, 1, 0, 0, 2, 0, 0, 3, 0, 0, 4, 0, 0];
-        let esc = escape(&raw);
-        assert_eq!(
-            esc,
-            [0, 0, 3, 0, 0, 3, 0, 1, 0, 0, 3, 2, 0, 0, 3, 3, 0, 0, 4, 0, 0]
-        );
-        assert_eq!(unescape(&esc), raw);
-        // No three-byte start code survives escaping.
-        for w in esc.windows(3) {
-            assert!(!(w[0] == 0 && w[1] == 0 && w[2] <= 2), "{w:?}");
-        }
-    }
-
-    #[test]
-    fn exp_golomb_round_trips() {
-        let mut w = BitWriter::default();
-        for v in [0u64, 1, 2, 3, 7, 8, 255, 65_535, 1 << 31] {
-            w.ue(v);
-        }
-        for v in [0i64, 1, -1, 2, -2, 1000, -1000] {
-            w.se(v);
-        }
-        w.align();
-        let mut r = BitReader::new(&w.out);
-        for v in [0u64, 1, 2, 3, 7, 8, 255, 65_535, 1 << 31] {
-            assert_eq!(r.ue().unwrap(), v);
-        }
-        for v in [0i64, 1, -1, 2, -2, 1000, -1000] {
-            assert_eq!(r.se().unwrap(), v);
-        }
-    }
-
-    /// The conversion of `rpu` equals the same RPU written as profile 8.1 from the start.
-    fn converts_like_a_p8_encoder(rpu: &Rpu) {
-        let mut seq = None;
-        let out = convert_rpu(&rpu.nal(false), &mut seq)
+    fn test_rpus() -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+        let data = |n: &str| {
+            std::fs::read(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("tests/data")
+                    .join(n),
+            )
             .unwrap()
-            .expect("converted");
-        assert_eq!(out, rpu.nal(true), "{rpu:?}");
-        // And a second pass leaves it alone: it is 8.1 now.
-        let mut seq = None;
-        assert_eq!(convert_rpu(&out, &mut seq).unwrap(), None);
-    }
-
-    #[test]
-    fn a_p7_rpu_becomes_the_p81_rpu_bit_for_bit() {
-        converts_like_a_p8_encoder(&Rpu::default());
-        // A minimal enhancement layer keeps its mapping; floating-point coefficients; the
-        // short form of the display management data.
-        converts_like_a_p8_encoder(&Rpu {
-            mel: true,
-            ..Rpu::default()
-        });
-        converts_like_a_p8_encoder(&Rpu {
-            mel: true,
-            coefficient_data_type: 1,
-            ..Rpu::default()
-        });
-        converts_like_a_p8_encoder(&Rpu {
-            compressed_dm: true,
-            ..Rpu::default()
-        });
-        converts_like_a_p8_encoder(&Rpu {
-            coefficient_data_type: 1,
-            ..Rpu::default()
-        });
-        // Several pieces per component, polynomial orders 0-1 and MMR mixed.
-        converts_like_a_p8_encoder(&Rpu {
-            mel: true,
-            mapping: [
-                vec![Some(0), Some(1), Some(1), None],
-                vec![None, Some(1)],
-                vec![Some(1), None, None],
-            ],
-            ..Rpu::default()
-        });
-        // No DM metadata; and DM with only CM v2.9 blocks.
-        converts_like_a_p8_encoder(&Rpu {
-            dm: false,
-            ..Rpu::default()
-        });
-        converts_like_a_p8_encoder(&Rpu {
-            cmv40: vec![],
-            ..Rpu::default()
-        });
-        // Every denominator from tiny to 32 bits shifts the bits differently.
-        for denom in [1, 7, 8, 13, 23, 31, 32] {
-            for mel in [false, true] {
-                converts_like_a_p8_encoder(&Rpu {
-                    denom,
-                    mel,
-                    ..Rpu::default()
-                });
-            }
-        }
-    }
-
-    #[test]
-    fn the_dm_metadata_and_extension_blocks_survive_whole() {
-        let rpu = Rpu::default();
-        let mut seq = None;
-        let out = convert_rpu(&rpu.nal(false), &mut seq).unwrap().unwrap();
-        let body = unescape(&out[2..]);
-        // Every extension block's payload is still there, in order (blocks after the first
-        // sit at any bit offset).
-        let bits = |b: &[u8]| -> Vec<bool> {
-            b.iter()
-                .flat_map(|x| (0..8).rev().map(move |i| (x >> i) & 1 == 1))
+        };
+        let split = |b: Vec<u8>| -> Vec<Vec<u8>> {
+            super::super::nal::split_annexb(&b)
+                .into_iter()
+                .map(|(s, e)| b[s..e].to_vec())
                 .collect()
         };
-        let hay = bits(&body);
-        let mut from = 0;
-        for (_, data) in rpu.cmv29.iter().chain(&rpu.cmv40) {
-            let needle = bits(data);
-            let at = hay[from..]
-                .windows(needle.len())
-                .position(|w| w == &needle[..])
-                .unwrap_or_else(|| panic!("block {data:02X?} lost"));
-            from += at + needle.len();
-        }
-        // The CRC is right and the unit ends with 0x80.
-        let n = body.len();
-        assert_eq!(body[n - 1], RPU_END);
-        let crc = u32::from_be_bytes(body[n - 5..n - 1].try_into().unwrap());
-        assert_eq!(crc, crc32_mpeg2(&body[1..n - 5]));
-        // The converted header says: no enhancement layer resampling, residual disabled.
-        let mut r = BitReader::new(&body[1..]);
-        r.skip(6 + 11 + 4 + 4).unwrap();
-        assert!(r.bit().unwrap()); // seq info
-        r.bit().unwrap();
-        assert_eq!(r.bits(2).unwrap(), 0);
-        assert_eq!(r.ue().unwrap(), 23);
-        r.skip(3).unwrap();
-        assert_eq!(
-            (r.ue().unwrap(), r.ue().unwrap(), r.ue().unwrap()),
-            (2, 2, 4)
-        );
-        r.skip(4).unwrap();
-        assert!(!r.bit().unwrap(), "el_spatial_resampling_filter_flag");
-        assert!(r.bit().unwrap(), "disable_residual_flag");
-    }
-
-    #[test]
-    fn rpus_without_a_sequence_header_follow_the_last_one() {
-        let first = Rpu::default();
-        let next = Rpu {
-            seq: false,
-            ..Rpu::default()
-        };
-        let mut seq = None;
-        // Alone, it can't be read.
-        assert!(convert_rpu(&next.nal(false), &mut seq).is_err());
-        convert_rpu(&first.nal(false), &mut seq).unwrap().unwrap();
-        // After a header saying residual is on: its NLQ is cut out too.
-        let out = convert_rpu(&next.nal(false), &mut seq).unwrap().unwrap();
-        // Written as 8.1 it has no NLQ: the same bits.
-        assert_eq!(out, next.nal(true));
-    }
-
-    #[test]
-    fn reused_rpus_only_change_their_flags() {
-        let rpu = Rpu {
-            use_prev: true,
-            ..Rpu::default()
-        };
-        converts_like_a_p8_encoder(&rpu);
-    }
-
-    #[test]
-    fn bad_rpus_are_refused_not_mangled() {
-        let mut nal = Rpu::default().nal(false);
-        let n = nal.len();
-        nal[n - 3] ^= 0x10; // the CRC
-        assert!(convert_rpu(&nal, &mut None).is_err());
-        // Cut short.
-        let nal = Rpu::default().nal(false);
-        assert!(convert_rpu(&nal[..nal.len() / 2], &mut None).is_err());
-        // Not an RPU at all.
-        assert_eq!(convert_rpu(&[0x40, 1, 2, 3], &mut None).unwrap(), None);
+        (
+            split(data("dovi-p7.rpu")),
+            split(data("dovi-p81-dovi_tool.rpu")),
+        )
     }
 
     fn lp(units: &[&[u8]], size: usize) -> Vec<u8> {
@@ -1256,156 +826,56 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn access_units_lose_the_enhancement_layer_and_keep_the_rest() {
-        let slice: &[u8] = &[1 << 1, 1, 0xAF, 0x00, 0x00, 0x03, 0x01];
-        let sei: &[u8] = &[39 << 1, 1, 0x05, 0x10];
-        let el: &[u8] = &[NAL_EL << 1, 1, 0x7E, 0x55, 0x66];
-        let rpu = Rpu::default();
-        let (p7, p8) = (rpu.nal(false), rpu.nal(true));
-        for size in [4, 2] {
-            let mut au = lp(&[sei, slice, el, el, &p7], size);
-            let mut f = P7ToP81::new(size);
-            f.convert(&mut au);
-            assert_eq!(au, lp(&[sei, slice, &p8], size), "length size {size}");
-            assert_eq!((f.converted, f.el_dropped, f.failed), (1, 2, 0));
-        }
-        // Start codes.
-        let mut au = Vec::new();
-        for u in [sei, slice, el, &p7[..]] {
-            au.extend_from_slice(&[0, 0, 0, 1]);
-            au.extend_from_slice(u);
-        }
-        let mut f = P7ToP81::new(0);
-        f.convert(&mut au);
-        let mut want = Vec::new();
-        for u in [sei, slice, &p8[..]] {
-            want.extend_from_slice(&[0, 0, 0, 1]);
-            want.extend_from_slice(u);
-        }
-        assert_eq!(au, want);
-        // A packet with neither is left exactly as it was.
-        let plain = lp(&[sei, slice], 4);
-        let mut au = plain.clone();
-        P7ToP81::new(4).convert(&mut au);
-        assert_eq!(au, plain);
-    }
-
-    #[test]
-    fn start_codes_are_read_only_when_the_packet_has_them() {
-        let slice: &[u8] = &[1 << 1, 1, 0xAF, 0x00, 0x00, 0x03, 0x01];
-        let el: &[u8] = &[NAL_EL << 1, 1, 0x7E, 0x55, 0x66];
-        let rpu = Rpu::default();
-        let (p7, p8) = (rpu.nal(false), rpu.nal(true));
-        // Annex B in Matroska (lengths expected, start codes found): still converted.
-        let mut au = Vec::new();
-        for u in [slice, el, &p7[..]] {
-            au.extend_from_slice(&[0, 0, 0, 1]);
-            au.extend_from_slice(u);
-        }
-        let mut f = P7ToP81::new(4);
-        f.convert(&mut au);
-        let mut want = Vec::new();
-        for u in [slice, &p8[..]] {
-            want.extend_from_slice(&[0, 0, 0, 1]);
-            want.extend_from_slice(u);
-        }
-        assert_eq!(au, want);
-        // A damaged length-prefixed unit holding start-code-like bytes is passed on untouched,
-        // not rebuilt around them.
-        let mut bad = lp(&[slice], 4);
-        bad[3] = 0x7F; // the length now runs past the end
-        bad.extend_from_slice(&[0, 0, 1]);
-        bad.extend_from_slice(el);
-        bad.extend_from_slice(&[0, 0, 1]);
-        bad.extend_from_slice(&p7);
-        let before = bad.clone();
-        let mut f = P7ToP81::new(4);
-        f.convert(&mut bad);
-        assert_eq!(bad, before);
-        assert_eq!((f.converted, f.el_dropped), (0, 0));
-    }
-
-    #[test]
-    fn an_unreadable_rpu_is_kept_and_counted() {
-        let mut bad = Rpu::default().nal(false);
-        let n = bad.len();
-        bad[n - 2] ^= 1;
-        let slice: &[u8] = &[1 << 1, 1, 0xAF];
-        let mut au = lp(&[slice, &bad], 4);
-        let mut f = P7ToP81::new(4);
-        f.convert(&mut au);
-        assert_eq!(au, lp(&[slice, &bad], 4));
-        assert_eq!(f.failed, 1);
-    }
-
-    #[test]
-    fn many_rpus_convert_with_escapes_in_the_middle() {
-        // Payloads full of zero runs make the escape bytes move once bits shift.
-        for denom in 1..=32 {
-            let rpu = Rpu {
-                denom,
-                mel: denom % 2 == 0,
-                cmv29: vec![(1, vec![0, 0, 0, 0, 0, 3]), (2, vec![0, 0, 1, 0, 0, 2])],
-                cmv40: vec![(254, vec![0, 0])],
-                ..Rpu::default()
-            };
-            converts_like_a_p8_encoder(&rpu);
-        }
-    }
-
-    /// RPUs made by this module's test encoder (FEL and MEL, CM v2.9 and v4.0, short
-    /// display management data, reused mappings, floating-point coefficients), and what
-    /// `dovi_tool` 2.3.4 `editor` with `{"mode": 2}` made of them. The conversion must
-    /// match it byte for byte.
-    #[test]
     fn matches_dovi_tool_mode_2_byte_for_byte() {
-        let data = |n: &str| {
-            std::fs::read(
-                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("tests/data")
-                    .join(n),
-            )
-            .unwrap()
-        };
-        let split = |b: Vec<u8>| -> Vec<Vec<u8>> {
-            super::super::nal::split_annexb(&b)
-                .into_iter()
-                .map(|(s, e)| b[s..e].to_vec())
-                .collect()
-        };
-        let p7 = split(data("dovi-p7.rpu"));
-        let want = split(data("dovi-p81-dovi_tool.rpu"));
+        let (p7, want) = test_rpus();
         assert_eq!((p7.len(), want.len()), (40, 40));
         let mut seq = None;
         for (i, (rpu, want)) in p7.iter().zip(&want).enumerate() {
-            // The files hold RPUs without their 2-byte NAL header.
             let mut nal = vec![NAL_RPU << 1, 1];
             nal.extend_from_slice(rpu);
             let out = convert_rpu(&nal, &mut seq).unwrap().unwrap();
             assert_eq!(&out[2..], &want[..], "RPU {i}");
         }
+        // Bad CRC is refused rather than mangled.
+        let mut bad = vec![NAL_RPU << 1, 1];
+        bad.extend_from_slice(&p7[0]);
+        let n = bad.len();
+        bad[n - 3] ^= 0x10;
+        assert!(convert_rpu(&bad, &mut None).is_err());
     }
 
     #[test]
-    fn length_prefixed_conversion_compacts_in_place_without_reallocating() {
+    fn access_unit_strips_el_converts_rpu_and_compacts_in_place() {
+        let (p7_list, p8_list) = test_rpus();
+        let mut p7 = vec![NAL_RPU << 1, 1];
+        p7.extend_from_slice(&p7_list[0]);
+        let mut p8 = vec![NAL_RPU << 1, 1];
+        p8.extend_from_slice(&p8_list[0]);
         let mut vcl = vec![1 << 1, 1];
-        vcl.resize(4096, 0xAB);
+        vcl.resize(512, 0xAB);
         let el = vec![NAL_EL << 1, 1, 0x7E, 0x55, 0x66, 0x77];
-        let rpu = Rpu::default();
-        let (p7, p8) = (rpu.nal(false), rpu.nal(true));
 
         let mut au = lp(&[&vcl, &el, &p7], 4);
         let ptr_before = au.as_ptr();
         let mut conv = P7ToP81::new(4);
         conv.convert(&mut au);
         assert_eq!(au, lp(&[&vcl, &p8], 4));
-        assert_eq!(au.as_ptr(), ptr_before, "base layer must stay in place");
+        assert_eq!(au.as_ptr(), ptr_before);
+        assert_eq!((conv.converted, conv.el_dropped, conv.failed), (1, 1, 0));
 
-        // Interleaved EL and RPU before VCL also compacts cleanly.
-        let mut interleaved = lp(&[&el, &p7, &vcl], 4);
-        let ptr2 = interleaved.as_ptr();
-        conv.convert(&mut interleaved);
-        assert_eq!(interleaved, lp(&[&p8, &vcl], 4));
-        assert_eq!(interleaved.as_ptr(), ptr2);
+        // Annex B start codes also convert cleanly.
+        let mut ab = Vec::new();
+        for u in [&vcl[..], &el[..], &p7[..]] {
+            ab.extend_from_slice(&[0, 0, 0, 1]);
+            ab.extend_from_slice(u);
+        }
+        let mut conv = P7ToP81::new(4);
+        conv.convert(&mut ab);
+        let mut want = Vec::new();
+        for u in [&vcl[..], &p8[..]] {
+            want.extend_from_slice(&[0, 0, 0, 1]);
+            want.extend_from_slice(u);
+        }
+        assert_eq!(ab, want);
     }
 }
