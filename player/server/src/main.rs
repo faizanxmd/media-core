@@ -224,6 +224,13 @@ fn main() {
                     if busy() {
                         continue;
                     }
+                    let w = bg.app().warm_cloud_heads(&busy);
+                    if w > 0 {
+                        eprintln!("core-engine: warmed opening/resume cache for {w} cloud file(s)");
+                    }
+                    if busy() {
+                        continue;
+                    }
                     let n = bg.app().generate_thumbs_v2(&busy);
                     if n > 0 {
                         eprintln!("core-engine: generated scrub thumbs for {n} file(s)");

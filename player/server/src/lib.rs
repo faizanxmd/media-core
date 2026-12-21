@@ -1180,6 +1180,7 @@ fn serve(shared: &Arc<Shared>, conn_id: u64, sock: &TcpStream) -> Result<()> {
         shared.app.diag.engine_cache_after(conn_id, cov);
         let held = cov.cached_bytes as i64;
         let _ = app.library.upsert_sparse_cache(&file_id, &cache_key, held);
+        app.markers.nudge();
     } else if let Some(cf) = &tracker.cached {
         shared.app.diag.engine_cache_after(conn_id, cf.coverage());
     }

@@ -1013,3 +1013,57 @@ fn concurrent_callers_share_one_connection() {
         assert_eq!(s.pos_ms, 124_000);
     }
 }
+
+#[test]
+fn cloud_warm_targets_orders_in_progress_then_new_and_skips_local_and_watched() {
+    let lib = Library::open_in_memory().unwrap();
+    let ts = vec![
+        torrent(
+            601,
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "Alpha Film (2024)",
+            &[(0, "Alpha.Film.2024.2160p.mkv", 10 * GB)],
+        ),
+        torrent(
+            602,
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "Beta Film (2024)",
+            &[(0, "Beta.Film.2024.2160p.mkv", 10 * GB)],
+        ),
+        torrent(
+            603,
+            "cccccccccccccccccccccccccccccccccccccccc",
+            "Gamma Film (2024)",
+            &[(0, "Gamma.Film.2024.2160p.mkv", 10 * GB)],
+        ),
+    ];
+    lib.sync_torbox_torrents(&ts, &HashMap::new()).unwrap();
+    let mut movies = lib.titles(TitleKind::Movie).unwrap();
+    movies.sort_by(|a, b| a.title.cmp(&b.title));
+    assert_eq!(movies.len(), 3);
+    let ed_of = |i: usize| lib.editions(&movies[i].id).unwrap().remove(0).id;
+    let file_of = |i: usize| lib.files(&ed_of(i)).unwrap().remove(0).id;
+
+    // Alpha: watched (should be excluded).
+    let now = watch_now();
+    lib.report_progress(
+        "pat",
+        &ed_of(0),
+        &Report {
+            ended: true,
+            ..progress(0, 7_000_000, now - 100.0)
+        },
+    )
+    .unwrap();
+    // Beta: in-progress at 20 minutes (should come first with resume_ms = 1_200_000).
+    lib.report_progress("pat", &ed_of(1), &progress(1_200_000, 7_000_000, now))
+        .unwrap();
+    // Gamma: unwatched cloud-only (should come second with resume_ms = 0).
+
+    let jobs = lib.cloud_warm_targets(6).unwrap();
+    assert_eq!(jobs.len(), 2, "{jobs:?}");
+    assert_eq!(jobs[0].file_id, file_of(1));
+    assert_eq!(jobs[0].resume_ms, 1_200_000);
+    assert_eq!(jobs[1].file_id, file_of(2));
+    assert_eq!(jobs[1].resume_ms, 0);
+}

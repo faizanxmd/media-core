@@ -23,7 +23,9 @@ use crate::thumbs::Thumbs;
 use crate::tmdb::Tmdb;
 use crate::torbox::TorBox;
 use crate::watch::{WState, Watch};
-use coreplayer::io::{CacheConfig, CacheManager, FileSource, ReadTier, Source};
+use coreplayer::io::{
+    ByteSource, CacheConfig, CacheManager, CachedFile, FileSource, ReadTier, Source,
+};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -249,6 +251,8 @@ pub struct App {
     thumbs_v2_lock: Mutex<()>,
     /// Files whose v2 strip can't (or needn't) be made, so a pass doesn't try them again.
     thumbs_v2_skip: Mutex<HashMap<String, Instant>>,
+    /// Cloud files recently warmed or temporarily skipped, keyed by file_id -> (resume_ms, until).
+    cloud_warm_skip: Mutex<HashMap<String, (i64, Instant)>>,
     /// Bounded diagnostic state for background thumbnail jobs.
     thumbs_v2_diag: Mutex<HashMap<String, ThumbJobDiag>>,
     /// Scrub pictures saved from the keyframes cloud playback already reads.
@@ -377,6 +381,7 @@ impl App {
             aspect_lock: Mutex::new(()),
             thumbs_v2_lock: Mutex::new(()),
             thumbs_v2_skip: Mutex::new(HashMap::new()),
+            cloud_warm_skip: Mutex::new(HashMap::new()),
             thumbs_v2_diag: Mutex::new(HashMap::new()),
             thumb_capture,
             torbox_synced: Mutex::new(None),
@@ -960,6 +965,230 @@ impl App {
         );
         crate::unix_now() + secs as i64
     }
+
+    /// Quietly warms the opening or saved resume window (128 MiB) of up to 6 in-progress or
+    /// recently added cloud-only files into the disk cache while idle. Yields immediately when
+    /// `busy()` flips, skips files already warm on disk, and stops before pushing out watched
+    /// cache entries. Returns how many files received fresh warm bytes.
+    pub fn warm_cloud_heads(&self, busy: &dyn Fn() -> bool) -> usize {
+        const IDLE_WARM_FILES: usize = 6;
+        const IDLE_WARM_BYTES: u64 = 128 << 20;
+        const WARM_RETRY_SECS: u64 = 600;
+        const WARM_DONE_RECHECK_SECS: u64 = 1800;
+
+        let (Some(tb), Some(cache)) = (&self.torbox, &self.cache) else {
+            return 0;
+        };
+        if !cache.disk_ok() || busy() {
+            return 0;
+        }
+        let max_bytes = cache.config().max_bytes;
+        if max_bytes == 0 {
+            return 0;
+        }
+        let jobs = match self.library.cloud_warm_targets(IDLE_WARM_FILES) {
+            Ok(j) => j,
+            Err(_) => return 0,
+        };
+        let now = Instant::now();
+        {
+            let mut skips = self
+                .cloud_warm_skip
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            skips.retain(|_, (_, until)| *until > now);
+        }
+        let mut warmed = 0usize;
+        for job in jobs {
+            if busy() {
+                break;
+            }
+            {
+                let skips = self
+                    .cloud_warm_skip
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                if skips
+                    .get(&job.file_id)
+                    .is_some_and(|&(ms, until)| ms == job.resume_ms && until > Instant::now())
+                {
+                    continue;
+                }
+            }
+            // Never push watched movies out of the cache just to speculatively warm.
+            let ceiling = if job.resume_ms > 0 {
+                max_bytes * 7 / 8
+            } else {
+                max_bytes * 3 / 4
+            };
+            if cache.disk_usage().saturating_add(IDLE_WARM_BYTES) > ceiling {
+                continue;
+            }
+            let (tid, fid) = job.torbox;
+            let (probe_src, Some(cf), cache_key) = (match tb.open_cached_or_direct_source(
+                Some(cache),
+                tid,
+                fid,
+                ReadTier::ProbeOrThumb,
+            ) {
+                Ok(v) => v,
+                Err(_) => {
+                    self.cloud_warm_skip
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .insert(
+                            job.file_id.clone(),
+                            (
+                                job.resume_ms,
+                                Instant::now() + Duration::from_secs(WARM_RETRY_SECS),
+                            ),
+                        );
+                    continue;
+                }
+            }) else {
+                continue;
+            };
+            // Parse once on ProbeOrThumb so headers and seek index land on disk too.
+            let start_offset = if job.resume_ms > 0 {
+                match resolve_resume_offset(probe_src, job.resume_ms) {
+                    Ok(Some(off)) => {
+                        cf.set_resume_pos(Some(off));
+                        off
+                    }
+                    Ok(None) => {
+                        self.cloud_warm_skip
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .insert(
+                                job.file_id.clone(),
+                                (
+                                    job.resume_ms,
+                                    Instant::now() + Duration::from_secs(WARM_DONE_RECHECK_SECS),
+                                ),
+                            );
+                        continue;
+                    }
+                    Err(_) => {
+                        self.cloud_warm_skip
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .insert(
+                                job.file_id.clone(),
+                                (
+                                    job.resume_ms,
+                                    Instant::now() + Duration::from_secs(WARM_RETRY_SECS),
+                                ),
+                            );
+                        continue;
+                    }
+                }
+            } else {
+                if cf.missing_bytes_in(0, 4 << 20) > 0 {
+                    let _ = coreplayer::container::open_with_chunk(
+                        probe_src,
+                        crate::thumbs_v2::OPEN_CHUNK,
+                    );
+                }
+                0
+            };
+            if busy() {
+                break;
+            }
+            match warm_cached_window(&cf, start_offset, IDLE_WARM_BYTES, busy) {
+                Ok(did_work) => {
+                    if did_work {
+                        warmed += 1;
+                        if let Some(ck) = &cache_key {
+                            let held = cf.coverage().cached_bytes as i64;
+                            let _ = self.library.upsert_sparse_cache(&job.file_id, ck, held);
+                        }
+                    }
+                    if !busy() {
+                        self.cloud_warm_skip
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .insert(
+                                job.file_id.clone(),
+                                (
+                                    job.resume_ms,
+                                    Instant::now() + Duration::from_secs(WARM_DONE_RECHECK_SECS),
+                                ),
+                            );
+                    }
+                }
+                Err(_) => {
+                    self.cloud_warm_skip
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .insert(
+                            job.file_id.clone(),
+                            (
+                                job.resume_ms,
+                                Instant::now() + Duration::from_secs(WARM_RETRY_SECS),
+                            ),
+                        );
+                }
+            }
+        }
+        warmed
+    }
+}
+
+/// Finds the byte offset of the keyframe at `resume_ms` using the container's index.
+/// Returns `Ok(None)` if the container lacks a keyframe index.
+fn resolve_resume_offset(src: Source, resume_ms: i64) -> coreplayer::Result<Option<u64>> {
+    let mut demux = coreplayer::container::open_with_chunk(src, crate::thumbs_v2::OPEN_CHUNK)?;
+    if demux.keyframes().is_empty() {
+        return Ok(None);
+    }
+    demux.seek(coreplayer::Us::from_ms(resume_ms))?;
+    match demux.read() {
+        Ok(p) => Ok(Some(p.pos)),
+        Err(coreplayer::Error::Eof) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Sequentially warms `[start_offset, start_offset + bytes)` of `cf` onto disk at low
+/// `ReadAhead` priority, yielding immediately if `busy()` flips. Returns `Ok(true)` if fresh
+/// bytes were fetched and flushed, `Ok(false)` if already warm or preempted.
+fn warm_cached_window(
+    cf: &Arc<CachedFile>,
+    start_offset: u64,
+    bytes: u64,
+    busy: &dyn Fn() -> bool,
+) -> coreplayer::Result<bool> {
+    let end = start_offset.saturating_add(bytes).min(cf.len());
+    if start_offset >= end || cf.coverage().disk_degraded {
+        return Ok(false);
+    }
+    let window = end - start_offset;
+    if cf.missing_bytes_in(start_offset, window) <= window / 10 {
+        return Ok(false);
+    }
+    let warm = cf.open_source(ReadTier::ReadAhead);
+    warm.will_read(start_offset);
+    let mut pos = start_offset;
+    let mut buf = vec![0u8; 256 << 10];
+    let mut fetched = false;
+    while pos < end {
+        if busy() || cf.coverage().disk_degraded {
+            warm.cancel();
+            return Ok(false);
+        }
+        let want = (end - pos).min(buf.len() as u64) as usize;
+        let n = warm.read_at(pos, &mut buf[..want])?;
+        if n == 0 {
+            break;
+        }
+        fetched = true;
+        pos += n as u64;
+    }
+    drop(warm);
+    if fetched {
+        let _ = cf.flush(Duration::from_secs(10));
+    }
+    Ok(fetched)
 }
 
 /// Playback's thumbnail capture, writing beside the idle run's strips; it records the strips
@@ -1299,5 +1528,94 @@ mod tests {
         assert_eq!(s.min_free_bytes, 20 * GIB);
         // No state folder and no folder named: nowhere to cache.
         assert!(CacheSettings::default().manager(None).is_none());
+    }
+
+    #[test]
+    fn warm_cached_window_warms_bounded_range_skips_warm_and_yields_on_busy() {
+        use coreplayer::io::CacheKey;
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicUsize;
+
+        let data: Arc<Vec<u8>> = Arc::new((0..(4 << 20)).map(|i| (i % 251) as u8).collect());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/film.mkv", listener.local_addr().unwrap());
+        let hits = Arc::new(AtomicUsize::new(0));
+        let (d2, h2) = (data.clone(), hits.clone());
+        std::thread::spawn(move || {
+            for s in listener.incoming().flatten() {
+                let (d, h) = (d2.clone(), h2.clone());
+                std::thread::spawn(move || {
+                    let mut r = BufReader::new(s.try_clone().unwrap());
+                    let mut w = s;
+                    loop {
+                        let mut line = String::new();
+                        if r.read_line(&mut line).unwrap_or(0) == 0 {
+                            return;
+                        }
+                        let (mut from, mut to) = (0usize, None);
+                        loop {
+                            let mut hdr = String::new();
+                            if r.read_line(&mut hdr).unwrap_or(0) == 0 {
+                                return;
+                            }
+                            let low = hdr.trim_end().to_ascii_lowercase();
+                            if low.is_empty() {
+                                break;
+                            }
+                            if let Some(v) = low.strip_prefix("range: bytes=") {
+                                let (a, b) = v.split_once('-').unwrap();
+                                from = a.parse().unwrap();
+                                to = b.parse().ok();
+                            }
+                        }
+                        h.fetch_add(1, Ordering::SeqCst);
+                        let end = to.unwrap_or(d.len() - 1).min(d.len() - 1);
+                        let head = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {from}-{end}/{}\r\nAccept-Ranges: bytes\r\n\r\n",
+                            end - from + 1,
+                            d.len()
+                        );
+                        if w.write_all(head.as_bytes()).is_err()
+                            || w.write_all(&d[from..=end]).is_err()
+                        {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("app-warm-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg = CacheConfig::new(&dir);
+        cfg.chunk_size = 16 << 10;
+        cfg.min_free_bytes = 0;
+        cfg.read_ahead_bytes = 2 << 20;
+        let mgr = CacheManager::new(cfg);
+        let cf = mgr
+            .open(CacheKey::new("warm-film", data.len() as u64), &url)
+            .unwrap();
+
+        // Warm 512 KiB starting at 512 KiB: lands on disk and does not overshoot the whole file.
+        assert!(warm_cached_window(&cf, 512 << 10, 512 << 10, &|| false).unwrap());
+        assert_eq!(cf.missing_bytes_in(512 << 10, 512 << 10), 0);
+        assert!(
+            cf.coverage().cached_bytes <= (1 << 20),
+            "background warming overshot: {:?}",
+            cf.coverage()
+        );
+
+        // Already warm: zero extra HTTP requests.
+        let before = hits.load(Ordering::SeqCst);
+        assert!(!warm_cached_window(&cf, 512 << 10, 512 << 10, &|| false).unwrap());
+        assert_eq!(hits.load(Ordering::SeqCst), before);
+
+        // Busy immediately yields without fetching a cold region.
+        assert!(!warm_cached_window(&cf, 2 << 20, 512 << 10, &|| true).unwrap());
+        assert_eq!(hits.load(Ordering::SeqCst), before);
+        assert_eq!(cf.missing_bytes_in(2 << 20, 512 << 10), 512 << 10);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

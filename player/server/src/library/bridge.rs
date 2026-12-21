@@ -33,6 +33,15 @@ pub struct CloudFile {
     pub label: String,
 }
 
+/// A cloud-only file whose opening or saved resume window should be warmed while idle.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CloudWarmJob {
+    pub file_id: String,
+    pub torbox: (u64, u64),
+    /// Saved resume position in milliseconds (0 = warm the opening).
+    pub resume_ms: i64,
+}
+
 impl Library {
     /// A profile's progress keyed by every v1 id shown for it: each file's ids get its
     /// edition's state, so `/api/v1` code written for `watch.json` reads the library as is.
@@ -205,6 +214,60 @@ impl Library {
             out.push(job);
         }
         Ok(out)
+    }
+
+    /// Up to `limit` cloud-only files to warm on disk while idle: in-progress items first
+    /// (most recently watched, with their resume position), then recently added unwatched
+    /// items (opening window). Files with a local permanent copy or already marked watched
+    /// without active progress are excluded.
+    pub fn cloud_warm_targets(&self, limit: usize) -> Result<Vec<CloudWarmJob>> {
+        let c = self.lock();
+        let mut st = c.prepare_cached(
+            "SELECT f.id, l.torbox_torrent_id, l.torbox_file_id,
+                    COALESCE((
+                        SELECT w.pos_ms FROM watch_state w
+                         WHERE w.edition_id = f.edition_id
+                           AND w.watched = 0 AND w.pos_ms > 0
+                           AND (w.last_file_id IS NULL OR w.last_file_id = f.id)
+                         ORDER BY w.updated_at DESC LIMIT 1
+                    ), 0) AS resume_ms,
+                    COALESCE((
+                        SELECT MAX(w.updated_at) FROM watch_state w
+                         WHERE w.edition_id = f.edition_id
+                           AND w.watched = 0 AND w.pos_ms > 0
+                           AND (w.last_file_id IS NULL OR w.last_file_id = f.id)
+                    ), 0.0) AS resume_at
+               FROM files f
+               JOIN storage_locations l ON l.file_id = f.id
+                 AND l.kind = 'torbox_remote' AND l.available = 1
+                 AND l.torbox_torrent_id IS NOT NULL AND l.torbox_file_id IS NOT NULL
+              WHERE NOT EXISTS (
+                    SELECT 1 FROM storage_locations lp
+                     WHERE lp.file_id = f.id AND lp.kind = 'local_permanent' AND lp.available = 1
+                )
+                AND (
+                    EXISTS (
+                        SELECT 1 FROM watch_state w
+                         WHERE w.edition_id = f.edition_id AND w.watched = 0 AND w.pos_ms > 0
+                           AND (w.last_file_id IS NULL OR w.last_file_id = f.id)
+                    )
+                    OR NOT EXISTS (
+                        SELECT 1 FROM watch_state w
+                         WHERE w.edition_id = f.edition_id AND w.watched = 1
+                    )
+                )
+              GROUP BY f.id
+              ORDER BY (resume_ms > 0) DESC, resume_at DESC, f.added_at DESC
+              LIMIT ?1",
+        )?;
+        let rows = st.query_map([limit as i64], |r| {
+            Ok(CloudWarmJob {
+                file_id: r.get(0)?,
+                torbox: (r.get::<_, i64>(1)? as u64, r.get::<_, i64>(2)? as u64),
+                resume_ms: r.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// The file a TorBox `(torrent id, file id)` currently holds.

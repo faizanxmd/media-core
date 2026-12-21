@@ -832,6 +832,27 @@ impl CachedFile {
         sparse::missing_ranges(&s.disk_map, self.core.cs, self.core.len)
     }
 
+    /// Bytes within `[offset, offset + len)` that are not yet on disk.
+    pub fn missing_bytes_in(&self, offset: u64, len: u64) -> u64 {
+        let end = offset.saturating_add(len).min(self.core.len);
+        if offset >= end {
+            return 0;
+        }
+        let s = self.core.lock();
+        let cs = self.core.cs;
+        let first = offset / cs;
+        let last = (end - 1) / cs;
+        let mut missing = 0u64;
+        for idx in first..=last {
+            if s.disk_map.get(idx as usize).copied().unwrap_or(0) == 0 {
+                let c_start = (idx * cs).max(offset);
+                let c_end = ((idx + 1) * cs).min(end);
+                missing += c_end.saturating_sub(c_start);
+            }
+        }
+        missing
+    }
+
     /// The tier chunk `idx` is kept on disk at, if it is there.
     pub fn chunk_tier(&self, idx: u64) -> Option<ChunkTier> {
         let s = self.core.lock();
@@ -1865,7 +1886,12 @@ impl Core {
     /// reader or resting prewarm remains, read-ahead stops.
     fn ahead(&self, s: &St) -> u64 {
         let cap = self.ahead_cap(s);
-        if s.owner.is_some() {
+        if let Some((_, tier)) = s.owner {
+            if tier != ReadTier::Playback {
+                // Background warming (`ReadAhead`) streams sequentially without
+                // overshooting far past what the warmer explicitly reads.
+                return (self.cs * 16).min(cap);
+            }
             let start = (self.cs * 4).min(cap);
             let consumed = s.read_pos.saturating_sub(s.run_from);
             return start.saturating_add(consumed.saturating_mul(8)).min(cap);
