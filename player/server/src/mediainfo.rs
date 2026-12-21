@@ -215,11 +215,7 @@ fn from_media_info_with(
                     .map(|n| (n.start.0 as f64 / 1_000_000.0 * 1000.0).round() / 1000.0)
                     .or_else(|| dur.map(|d| (d * 1000.0).round() / 1000.0))
                     .unwrap_or(start);
-                let mut o = Value::obj();
-                o.push("start", start);
-                o.push("end", end);
-                o.push("title", c.title.as_str());
-                o
+                crate::jobj! { "start" => start, "end" => end, "title" => c.title.as_str() }
             })
             .collect();
         out.push("chapters", Value::Arr(chs));
@@ -336,8 +332,8 @@ fn h264_sps_bit_depth(nal: &[u8]) -> Option<u8> {
     if nal.len() < 4 || (nal[0] & 0x80) != 0 || (nal[0] & 0x1F) != 7 {
         return None;
     }
-    let data = unescape_rbsp(&nal[1..]);
-    let mut r = Bits::new(&data);
+    let data = nal::rbsp(&nal[1..]);
+    let mut r = nal::BitReader::new(&data);
     let profile = r.bits(8)?;
     r.bits(16)?; // constraint flags, level_idc
     r.ue()?; // seq_parameter_set_id
@@ -383,54 +379,6 @@ fn vp9_bit_depth(c: &[u8]) -> Option<u8> {
         i += 2 + len;
     }
     None
-}
-
-/// Drops H.264/HEVC emulation prevention bytes (`00 00 03` → `00 00`).
-fn unescape_rbsp(b: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(b.len());
-    let mut zeros = 0;
-    for &x in b {
-        if zeros >= 2 && x == 3 {
-            zeros = 0;
-            continue;
-        }
-        zeros = if x == 0 { zeros + 1 } else { 0 };
-        out.push(x);
-    }
-    out
-}
-
-/// A big-endian bit reader with Exp-Golomb codes.
-struct Bits<'a> {
-    d: &'a [u8],
-    at: usize,
-}
-
-impl<'a> Bits<'a> {
-    fn new(d: &'a [u8]) -> Bits<'a> {
-        Bits { d, at: 0 }
-    }
-
-    fn bits(&mut self, n: u32) -> Option<u32> {
-        let mut v = 0u32;
-        for _ in 0..n {
-            let byte = *self.d.get(self.at / 8)?;
-            v = (v << 1) | u32::from((byte >> (7 - self.at % 8)) & 1);
-            self.at += 1;
-        }
-        Some(v)
-    }
-
-    fn ue(&mut self) -> Option<u32> {
-        let mut zeros = 0;
-        while self.bits(1)? == 0 {
-            zeros += 1;
-            if zeros > 31 {
-                return None;
-            }
-        }
-        Some((1u32 << zeros) - 1 + self.bits(zeros)?)
-    }
 }
 
 fn has_word(haystack: &str, word: &str) -> bool {

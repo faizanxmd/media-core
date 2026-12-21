@@ -159,10 +159,7 @@ fn pick_file(c: &Connection, v1_id: &str, file: &MediaFile) -> Result<Option<Pic
 }
 
 fn span(start: f64, end: f64) -> Value {
-    let mut o = Value::obj();
-    o.push("start", start);
-    o.push("end", end);
-    o
+    crate::jobj! { "start" => start, "end" => end }
 }
 
 /// v1 options: `deep` nests a show's seasons and a season's episodes; `slim` drops the cast
@@ -182,22 +179,16 @@ fn playable_json(
     shape: Shape,
     parent_show: Option<(&str, &Title)>,
 ) -> Result<Value> {
-    let mut v = Value::obj();
-    v.push("id", p.v1_id.as_str());
-    v.push("type", t.kind.as_str());
     let local = p
         .storage
         .as_ref()
         .is_some_and(|s| s.primary.kind == StorageKind::LocalPermanent);
-    v.push(
-        "source",
-        if local || p.storage.is_none() {
-            "local"
-        } else {
-            "torbox"
-        },
-    );
-    v.push("title", t.title.as_str());
+    let mut v = crate::jobj! {
+        "id" => p.v1_id.as_str(),
+        "type" => t.kind.as_str(),
+        "source" => if local || p.storage.is_none() { "local" } else { "torbox" },
+        "title" => t.title.as_str(),
+    };
     if t.year != 0 {
         v.push("year", t.year);
     }
@@ -348,11 +339,12 @@ fn group_json(
         }
     }
     let my_v1_id = title_v1_id(c, &t.id)?;
-    let mut v = Value::obj();
-    v.push("id", my_v1_id.as_str());
-    v.push("type", t.kind.as_str());
-    v.push("source", if local { "local" } else { "torbox" });
-    v.push("title", t.title.as_str());
+    let mut v = crate::jobj! {
+        "id" => my_v1_id.as_str(),
+        "type" => t.kind.as_str(),
+        "source" => if local { "local" } else { "torbox" },
+        "title" => t.title.as_str(),
+    };
     if t.year != 0 {
         v.push("year", t.year);
     }

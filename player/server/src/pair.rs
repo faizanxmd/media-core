@@ -155,13 +155,13 @@ impl Pairing {
         g.by_code.insert(code.clone(), pp);
 
         let host_clean = if host.is_empty() { "localhost" } else { host };
-        let mut out = Value::obj();
-        out.push("code", show_code(&code));
-        out.push("poll", poll);
-        out.push("expires_in", PAIR_TTL.as_secs() as i64);
-        out.push("interval", 2i64);
-        out.push("url", format!("http://{host_clean}/#/pair/{code}"));
-        Ok(out)
+        Ok(jobj! {
+            "code" => show_code(&code),
+            "poll" => poll,
+            "expires_in" => PAIR_TTL.as_secs() as i64,
+            "interval" => 2i64,
+            "url" => format!("http://{host_clean}/#/pair/{code}"),
+        })
     }
 
     /// `POST /api/v1/pair/poll`.
@@ -336,10 +336,7 @@ impl Pairing {
         g.lock_until.clear();
         g.wrong_at.clear();
 
-        let mut out = Value::obj();
-        out.push("ok", true);
-        out.push("device", dev.to_public_json());
-        out.push("token", tok.as_str());
+        let out = jobj! { "ok" => true, "device" => dev.to_public_json(), "token" => tok.as_str() };
         Ok((tok, out))
     }
 }
@@ -350,9 +347,7 @@ pub fn create_setup_code(path: &Path) -> std::io::Result<String> {
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64)
         + 24 * 3600;
-    let mut obj = Value::obj();
-    obj.push("hash", hash_token(&code));
-    obj.push("expires", expires);
+    let obj = jobj! { "hash" => hash_token(&code), "expires" => expires };
     write_atomic_private(path, obj.to_json().as_bytes())?;
     Ok(show_code(&code))
 }

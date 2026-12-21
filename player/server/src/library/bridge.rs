@@ -321,16 +321,15 @@ impl Library {
         let mut out = Vec::new();
         for kind in [TitleKind::Movie, TitleKind::Show] {
             for t in titles_of_kind(&c, kind)? {
-                let mut v = Value::obj();
-                v.push("id", t.id.as_str());
-                v.push("kind", t.kind.as_str());
-                v.push("title", t.title.as_str());
+                let mut v = crate::jobj! {
+                    "id" => t.id.as_str(),
+                    "kind" => t.kind.as_str(),
+                    "title" => t.title.as_str(),
+                };
                 if t.year != 0 {
                     v.push("year", t.year);
                 }
-                if let Some(id) = t.tmdb_id {
-                    v.push("tmdb_id", id);
-                }
+                v.push_some("tmdb_id", t.tmdb_id);
                 v.push("added_at", t.added_at);
                 // The ids the v1 API and the admin library list show this title under.
                 let mut st = c.prepare_cached(
@@ -395,18 +394,14 @@ impl Library {
                     v.push("episodes", playable.len());
                 }
                 v.push("editions", editions);
-                let mut storage = Value::obj();
-                storage.push("files", files);
-                storage.push("bytes", bytes);
+                let mut storage = crate::jobj! { "files" => files, "bytes" => bytes };
                 let mut by_kind: Vec<(&str, usize)> = kinds.into_iter().collect();
                 by_kind.sort();
                 for (k, n) in by_kind {
                     storage.push(k, n);
                 }
                 v.push("storage", storage);
-                if let Some(q) = quality.to_json() {
-                    v.push("quality", q);
-                }
+                v.push_some("quality", quality.to_json());
                 v.push("available", super::store::title_available(&c, &t.id)?);
                 if let Some(p) = profile_id {
                     v.push("watch", title_summary(&c, p, &t)?.to_json());
@@ -455,17 +450,10 @@ impl QualitySummary {
 
     fn to_json(&self) -> Option<Value> {
         let (res, hdr, audio, ar) = self.first.as_ref()?;
-        let mut o = Value::obj();
-        o.push("res", res.as_str());
-        if !hdr.is_empty() {
-            o.push("hdr", hdr.as_str());
-        }
-        if !audio.is_empty() {
-            o.push("audio", audio.as_str());
-        }
-        if let Some(a) = ar {
-            o.push("ar", *a);
-        }
+        let mut o = crate::jobj! { "res" => res.as_str() };
+        o.push_nonempty("hdr", hdr);
+        o.push_nonempty("audio", audio);
+        o.push_some("ar", *ar);
         if self.mixed {
             o.push("mixed", true);
         }

@@ -76,27 +76,26 @@ pub fn probe(url: &str) -> Result<Value, (u16, String)> {
         head.name.clone()
     };
 
-    let mut out = Value::obj();
-    out.push("url", url);
-    out.push("name", name.as_str());
-    if let Some(s) = head.size {
-        out.push("size", s as i64);
-    }
+    let mut out = crate::jobj! {
+        "url" => url,
+        "name" => name.as_str(),
+    };
+    out.push_some("size", head.size.map(|s| s as i64));
     out.push("resumes", head.ranges);
-    if !head.content_type.is_empty() {
-        out.push("type", head.content_type.as_str());
-    }
-    if let Some(why) = short_lived(url).or_else(|| short_lived(&head.url)) {
-        out.push("expires", why);
-    }
+    out.push_nonempty("type", &head.content_type);
+    out.push_some(
+        "expires",
+        short_lived(url).or_else(|| short_lived(&head.url)),
+    );
     let lower = name.to_ascii_lowercase();
-    if [".zip", ".rar", ".7z"].iter().any(|e| lower.ends_with(e)) {
+    let is_archive = [".zip", ".rar", ".7z"].iter().any(|e| lower.ends_with(e));
+    if is_archive {
         out.push("archive", true);
     }
     out.push("guess", guess_json(&name));
 
     // What's inside: only worth the requests when the file is a video we can read.
-    if !lower.ends_with(".zip") && !lower.ends_with(".rar") && !lower.ends_with(".7z") {
+    if !is_archive {
         let path = Path::new(&name);
         match container::open(src.clone()) {
             Ok(demux) => {
@@ -121,19 +120,20 @@ fn magnet(url: &str) -> Value {
         .find_map(|kv| kv.strip_prefix("dn="))
         .map(pct_decode)
         .unwrap_or_default();
-    let mut out = Value::obj();
-    out.push("url", url);
-    out.push("magnet", true);
-    out.push("name", name.as_str());
-    out.push("guess", guess_json(&name));
-    out
+    crate::jobj! {
+        "url" => url,
+        "magnet" => true,
+        "name" => name.as_str(),
+        "guess" => guess_json(&name),
+    }
 }
 
 fn guess_json(name: &str) -> Value {
     let g = guess_release(name);
-    let mut o = Value::obj();
-    o.push("kind", if g.show { "show" } else { "movie" });
-    o.push("title", g.title.as_str());
+    let mut o = crate::jobj! {
+        "kind" => if g.show { "show" } else { "movie" },
+        "title" => g.title.as_str(),
+    };
     if g.year > 0 {
         o.push("year", g.year as i64);
     }
