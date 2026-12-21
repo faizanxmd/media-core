@@ -109,15 +109,26 @@ impl Snapshot {
 // Errors and event text can include a remote link or a filesystem path.
 fn redact(v: &mut Value) {
     match v {
-        Value::Str(s)
-            if s.contains("://") || s.contains('/') || s.contains('\\') || s.contains('?') =>
-        {
+        Value::Str(s) if looks_like_link_or_path(s) => {
             *s = "[redacted]".into();
         }
         Value::Arr(a) => a.iter_mut().for_each(redact),
         Value::Obj(o) => o.iter_mut().for_each(|(_, v)| redact(v)),
         _ => {}
     }
+}
+
+/// A link, a query string, a Windows path, or a `/` that isn't just a ratio of two numbers
+/// (the engine's cache figures read `cov=611717760/48904671872` and must survive).
+fn looks_like_link_or_path(s: &str) -> bool {
+    if s.contains("://") || s.contains('\\') || s.contains('?') {
+        return true;
+    }
+    let b = s.as_bytes();
+    b.iter().enumerate().any(|(i, &c)| {
+        c == b'/'
+            && !(i > 0 && b[i - 1].is_ascii_digit() && b.get(i + 1).is_some_and(u8::is_ascii_digit))
+    })
 }
 
 impl Diag {
@@ -270,4 +281,22 @@ pub(super) fn combine(
     v.push("recent", recent);
     v.push("engine_only", unclaimed);
     v
+}
+
+#[cfg(test)]
+mod redact_tests {
+    use super::looks_like_link_or_path as hide;
+
+    #[test]
+    fn keeps_cache_ratios_and_hides_links_and_paths() {
+        assert!(!hide("to_ms=65649 cache=hit cov=611717760/48904671872"));
+        assert!(!hide("open_ms=1134 warmth=cold cache_b=0/48904671872"));
+        assert!(!hide("read failed: Broken pipe (os error 32)"));
+        assert!(hide("https://cdn.example/f.mkv"));
+        assert!(hide("/srv/data/media/Movies/X (2001)/X.mkv"));
+        assert!(hide("Movies/X.mkv"));
+        assert!(hide("C:\\films\\x.mkv"));
+        assert!(hide("token?k=1"));
+        assert!(hide("cov=1/2 at /srv/x"));
+    }
 }
