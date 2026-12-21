@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- Engine and player: fix N+1 thumbnail queries on `/api/library`, fix duplicate JSON keys on AI-curated releases, simplify cloud cache memory-ring eviction to a single pass, unify Android and macOS player event/stats JSON and NAL bitstream helpers, and split monolithic engine/cache modules (`api`, `io/cached`, `session`, `releases`, `telemetry`, `diag`, `torbox`, `app`, `fetch`) into focused submodules.
 - Engine: eliminate per-packet heap allocations and unnecessary clock syscalls on the `core://` direct-play path, skip N+1 per-item disk/SQLite thumbnail lookups on library grid pages (`/api/v1/home`, `/api/v1/movies`, `/api/v1/search`), gate test hardware simulation out of release binaries, and remove dead v1 thumbnail generation and speculative shadow-mode trials.
 - Engine: cut disk-cache checkpoint fsyncs by 4x (64 MB / 10 s instead of 16 MB / 2 s) and skip mutex/condvar churn during uncontested cloud read-ahead for smoother HDD streaming on low-power servers.
 - Engine: while idle, quietly warm up to 128 MB at the opening (for newly added cloud files) or saved resume point (for in-progress cloud files) of up to 6 recent cloud-only titles, yielding immediately when playback starts and staying well below the cache budget so watched films are never evicted.
