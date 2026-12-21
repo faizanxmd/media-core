@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- Core Player and engine: enable TCP keepalive on `core://` streams (60 s idle / 15 s probes) so long pauses survive router NAT timeouts and dropped devices release server playback guards cleanly instead of hanging.
 - Engine: hung short-range cloud reads (thumbnails, probes, far index reads) now time out after 7 s and retry on a fresh connection instead of hanging 20 s without retrying; idle cloud thumbnail generation parses each file once, retries transient cloud read timeouts, checkpoints partial batches before pausing, and retries transient failures in 2 minutes instead of 1 hour.
 - Cloud films build their scrub previews from the keyframes playback already downloads, so watched parts need no second download and the background worker only fills in the rest.
 - New local and cloud files wake the background preview worker. TV and phone refresh partial previews on later plays and check for newly available pictures on the first scrub.

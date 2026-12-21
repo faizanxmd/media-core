@@ -933,6 +933,7 @@ fn connection(shared: Arc<Shared>, sock: TcpStream) {
 
 fn serve(shared: &Arc<Shared>, conn_id: u64, sock: &TcpStream) -> Result<()> {
     sock.set_nodelay(true)?;
+    coreplayer::stream::set_keepalive(sock);
     sock.set_read_timeout(Some(HELLO_TIMEOUT))?;
     let mut r = BufReader::new(sock.try_clone()?);
     let mut w = BufWriter::with_capacity(WRITE_BUFFER, sock.try_clone()?);
