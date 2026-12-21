@@ -478,10 +478,18 @@ mod tests {
         }
         let d = PcmDecoder::start(&ac3_track(), 8, Us::ZERO, Arc::new(|| {})).unwrap();
         let pid = d.pid();
-        assert!(std::path::Path::new(&format!("/proc/{pid}")).exists());
+        let exists = || {
+            std::process::Command::new("ps")
+                .args(["-p", &pid.to_string(), "-o", "pid="])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        };
+        assert!(exists());
         drop(d);
         // Killed and waited for: not even a zombie is left.
-        assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
+        assert!(!exists());
     }
 
     #[test]

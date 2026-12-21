@@ -3,6 +3,7 @@
 //! match from two similar paths or from connection numbers reused after a restart.
 
 use super::*;
+use crate::json::JsonExt;
 use crate::telemetry::Telemetry;
 use std::collections::{HashMap, HashSet};
 
@@ -52,7 +53,7 @@ impl Snapshot {
         let item = path.strip_prefix("api/v1/stream/").unwrap_or(path);
         if crate::app::is_item_id(item.strip_prefix("cloud_").unwrap_or(item)) {
             let item = item.to_string();
-            o.set("path", item);
+            o.push("path", item);
         } else {
             o.remove("path");
         }
@@ -67,13 +68,13 @@ impl Snapshot {
                     !event
                         .arr()
                         .get(1)
-                        .and_then(Value::str)
+                        .and_then(Value::as_str)
                         .is_some_and(|kind| kind.starts_with("choice_"))
                 })
                 .cloned()
                 .collect();
-            client.set("events", events);
-            o.set("client", client);
+            client.push("events", events);
+            o.push("client", client);
         }
         redact(o);
         store.snapshot(self);
@@ -85,19 +86,19 @@ impl Snapshot {
         o.push("saved_at", self.saved);
         let age = (now - self.saved).max(0);
         for key in ["began_s_ago", "heard_s_ago", "opened_s_ago"] {
-            if let Some(n) = o.get(key).and_then(Value::num) {
-                o.set(key, n + age as f64);
+            if let Some(n) = o.get(key).and_then(Value::as_f64) {
+                o.push(key, n + age as f64);
             }
         }
-        if o.get("open").and_then(Value::bool) == Some(true) {
-            o.set("open", false);
-            o.set("end", "unfinished");
+        if o.get("open").and_then(Value::as_bool) == Some(true) {
+            o.push("open", false);
+            o.push("end", "unfinished");
         }
         if let Some(mut c) = o.get("client").cloned() {
             if running(c.s("outcome")) {
-                c.set("outcome", "unfinished");
-                c.set("playing", false);
-                o.set("client", c);
+                c.push("outcome", "unfinished");
+                c.push("playing", false);
+                o.push("client", c);
             }
         }
     }
@@ -106,11 +107,11 @@ impl Snapshot {
 // Errors and event text can include a remote link or a filesystem path.
 fn redact(v: &mut Value) {
     match v {
-        Value::Str(s) if looks_like_link_or_path(s) => {
+        Value::String(s) if looks_like_link_or_path(s) => {
             *s = "[redacted]".into();
         }
-        Value::Arr(a) => a.iter_mut().for_each(redact),
-        Value::Obj(o) => o.iter_mut().for_each(|(_, v)| redact(v)),
+        Value::Array(a) => a.iter_mut().for_each(redact),
+        Value::Object(o) => o.iter_mut().for_each(|(_, v)| redact(v)),
         _ => {}
     }
 }

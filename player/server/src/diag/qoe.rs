@@ -1,5 +1,6 @@
 //! Deterministic Quality-of-Experience (QoE) rollup from client events and engine records.
 
+use crate::json::JsonExt;
 use crate::json::Value;
 
 const SUSTAINED_WINDOW_MS: i64 = 30_000;
@@ -102,40 +103,40 @@ pub(super) fn qoe_summary(client: &Value, engines: &[Value]) -> Value {
     let events = client.get("events").map(Value::arr).unwrap_or_default();
     let age_ms = client
         .get("age_ms")
-        .and_then(Value::num)
+        .and_then(Value::as_f64)
         .map(|n| n.max(0.0) as i64);
     let first_frame_ms = client
         .get("first_frame_ms")
-        .and_then(Value::num)
+        .and_then(Value::as_f64)
         .map(|n| n.max(0.0) as i64);
     let dropped_events = client
         .get("dropped_events")
-        .and_then(Value::num)
+        .and_then(Value::as_f64)
         .map(|n| n.max(0.0) as i64)
         .unwrap_or(0);
     let end_ms = age_ms.unwrap_or_else(|| {
         events
             .last()
-            .and_then(|e| e.arr().first()?.num())
+            .and_then(|e| e.arr().first()?.as_f64())
             .map_or(0, |n| n.max(0.0) as i64)
     });
 
     let mut ui_reported = client
         .get("ui_telemetry")
-        .and_then(Value::bool)
+        .and_then(Value::as_bool)
         .unwrap_or(false);
     let mut st = QoeState::default();
 
     for ev in events {
         let a = ev.arr();
         let (Some(ms_f), Some(kind)) = (
-            a.first().and_then(Value::num),
-            a.get(1).and_then(Value::str),
+            a.first().and_then(Value::as_f64),
+            a.get(1).and_then(Value::as_str),
         ) else {
             continue;
         };
         let ms = ms_f.max(0.0) as i64;
-        let detail = a.get(2).and_then(Value::str).unwrap_or("");
+        let detail = a.get(2).and_then(Value::as_str).unwrap_or("");
         let phase_name = detail.split_whitespace().next().unwrap_or("");
 
         match kind {
@@ -222,7 +223,7 @@ pub(super) fn qoe_summary(client: &Value, engines: &[Value]) -> Value {
     let merged_nav = merge_intervals(st.nav.spans);
     let reported_stall_ms = client
         .get("stall_ms")
-        .and_then(Value::num)
+        .and_then(Value::as_f64)
         .map(|n| n.max(0.0) as i64);
     let interruption_ms = if !merged_interruptions.is_empty() {
         let ev_ms = intervals_total(&merged_interruptions);
@@ -239,7 +240,7 @@ pub(super) fn qoe_summary(client: &Value, engines: &[Value]) -> Value {
         "viewing_stalls",
         client
             .get("stalls")
-            .and_then(Value::num)
+            .and_then(Value::as_f64)
             .map_or(st.viewing_stalls, |n| {
                 (n.max(0.0) as i64).max(st.viewing_stalls)
             }),
@@ -315,16 +316,16 @@ pub(super) fn qoe_summary(client: &Value, engines: &[Value]) -> Value {
 
     let net_trouble = client
         .get("network_trouble")
-        .and_then(Value::num)
+        .and_then(Value::as_f64)
         .map(|n| (n.max(0.0) as i64).max(st.confirmed_net_events))
         .unwrap_or(st.confirmed_net_events);
     q.push("confirmed_network_trouble", net_trouble);
-    if let Some(vs) = client.get("video_stalls").and_then(Value::num) {
+    if let Some(vs) = client.get("video_stalls").and_then(Value::as_f64) {
         q.push("decoder_stalls", vs.max(0.0) as i64);
     }
     if let (Some(shown), Some(dropped)) = (
-        client.get("frames_shown").and_then(Value::num),
-        client.get("frames_dropped").and_then(Value::num),
+        client.get("frames_shown").and_then(Value::as_f64),
+        client.get("frames_dropped").and_then(Value::as_f64),
     ) {
         q.push("frames_shown", shown.max(0.0) as i64);
         q.push("frames_dropped", dropped.max(0.0) as i64);
@@ -353,7 +354,7 @@ pub(super) fn qoe_summary(client: &Value, engines: &[Value]) -> Value {
         q.push("omitted_events", dropped_events);
         q.push("incomplete", true);
     }
-    if let Some(pw) = client.get("prewarmed").and_then(Value::bool) {
+    if let Some(pw) = client.get("prewarmed").and_then(Value::as_bool) {
         q.push("prewarmed", pw);
     }
     if let Some(e) = engines.first() {

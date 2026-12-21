@@ -26,10 +26,8 @@ fn play_pressed_mid_load_takes_over_at_once() {
     let lib = Library::new();
     lib.add("clip.mkv", FILM);
     let srv = lib.serve();
-    let slow = proxy(srv.addr(), |_| Leg {
-        trickle: Some((1_000, Duration::from_millis(40))),
-        ..Leg::default()
-    });
+    let slow = slow_link(srv.addr());
+
     let dev = sim();
     let pw = Prewarm::start(&slow.url(&srv, FILM), dev.clone(), Options::default());
     until(5.0, "loading", || pw.state() == PrewarmState::Loading);

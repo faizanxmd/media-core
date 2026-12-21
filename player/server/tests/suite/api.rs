@@ -2,6 +2,7 @@
 //! files with byte ranges, discovery, and item ids on `core://`.
 
 use crate::util;
+use core_engine::json::JsonExt;
 
 use core_engine::api::{open_route, ROUTES};
 use core_engine::catalog::path_id;
@@ -43,7 +44,7 @@ fn film_id() -> String {
 }
 
 #[test]
-fn every_protected_route_needs_a_key() {
+fn every_protected_route_enforces_pairing_and_roles() {
     let (_lib, _core, http) = setup(|_| {});
     let a = http.addr();
     for (method, pattern) in ROUTES {
@@ -57,14 +58,22 @@ fn every_protected_route_needs_a_key() {
         if open_route(&path) {
             continue;
         }
-        for key in [None, Some("mc_wrong"), Some("not-a-key")] {
-            let r = if *method == "POST" {
+        let call = |key| {
+            if *method == "POST" {
                 post_json(a, &path, key, "{}")
             } else {
                 get(a, &path, key)
-            };
+            }
+        };
+        for key in [None, Some("mc_wrong"), Some("not-a-key")] {
+            let r = call(key);
             assert_eq!(r.status, 401, "{method} {path} with {key:?}");
             assert_eq!(r.json().s("error"), "pair");
+        }
+        if !path.starts_with("/api/v1/") {
+            let r = call(Some(KEY));
+            assert_eq!(r.status, 403, "{method} {path} must reject player key");
+            assert_eq!(r.json().s("error"), "admin", "{method} {path}");
         }
     }
     // Unknown paths under /api/ are behind the key too.
@@ -143,7 +152,7 @@ fn hello_and_prove() {
     assert_eq!(h.s("name"), "Test Library");
     assert_eq!(h.n("api"), 1.0);
     assert_eq!(h.n("core_port") as u16, core.addr().port());
-    assert_eq!(h.get("pair").and_then(|p| p.bool()), Some(true));
+    assert_eq!(h.get("pair").and_then(|p| p.as_bool()), Some(true));
     assert!(h.get("lan").is_some());
 
     // The app checks the server knows its key's hash, without sending the key.
@@ -232,7 +241,7 @@ fn progress_and_watched() {
     let body = format!(r#"{{"id":"{id}","pos":120000,"dur":19000000}}"#);
     let s = post_json(a, "/api/v1/progress", Some(KEY), &body).json();
     assert_eq!(
-        (s.n("pos"), s.get("watched").unwrap().bool()),
+        (s.n("pos"), s.get("watched").unwrap().as_bool()),
         (120000.0, Some(false))
     );
     let home = get(a, "/api/v1/home", Some(KEY)).json();
@@ -284,7 +293,7 @@ fn progress_and_watched() {
         &format!(r#"{{"id":"{show}","watched":true}}"#),
     );
     let v = r.json();
-    assert_eq!(v.get("ok").unwrap().bool(), Some(true));
+    assert_eq!(v.get("ok").unwrap().as_bool(), Some(true));
     assert!(v.get("item").unwrap().get("unseen").is_none());
     let ep = get(a, &format!("/api/v1/item/{}", path_id(EP2)), Some(KEY)).json();
     assert_eq!(
@@ -294,7 +303,7 @@ fn progress_and_watched() {
             .unwrap()
             .get("watched")
             .unwrap()
-            .bool(),
+            .as_bool(),
         Some(true)
     );
 
@@ -471,31 +480,6 @@ fn new_files_show_up() {
 }
 
 /// Every non-open `/api/*` route outside `/api/v1/*` requires an admin key (403 for a player key).
-#[test]
-fn every_admin_route_rejects_player_key() {
-    let (_lib, _core, http) = setup(|_| {});
-    let a = http.addr();
-    for (method, pattern) in ROUTES {
-        let path = pattern
-            .replace("{id}", &film_id())
-            .replace("{n}", "0")
-            .replace("{size}", "w500")
-            .replace("{file}", "abcdef.jpg")
-            .replace("{code}", "ABCDEF")
-            .replace("{action}", "pause");
-        if open_route(&path) || path.starts_with("/api/v1/") {
-            continue;
-        }
-        let r = if *method == "POST" {
-            post_json(a, &path, Some(KEY), "{}")
-        } else {
-            get(a, &path, Some(KEY))
-        };
-        assert_eq!(r.status, 403, "{method} {path} must reject player key");
-        assert_eq!(r.json().s("error"), "admin", "{method} {path}");
-    }
-}
-
 /// Every `["api", ...]` match arm in `api::handle()` must be registered in `api::ROUTES`,
 /// so no route can silently bypass the auth and admin-role checks above.
 #[test]
@@ -603,7 +587,7 @@ fn out_of_order_reports_preserve_finishes_rewinds_and_rewatches() {
             .json()
             .get("watched")
             .unwrap()
-            .bool(),
+            .as_bool(),
         Some(true)
     );
     assert_eq!(send("phone", 1, 70000, false).json().n("pos"), 70000.);

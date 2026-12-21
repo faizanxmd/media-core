@@ -62,11 +62,6 @@ impl Job {
         json::to_value(self)
     }
 
-    fn from_json(v: &Value) -> Option<Job> {
-        let j: Job = json::from_value(v).ok()?;
-        (!j.id.is_empty()).then_some(j)
-    }
-
     pub fn is_active(&self) -> bool {
         matches!(
             self.state.as_str(),
@@ -168,22 +163,21 @@ impl Ingest {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
             Err(e) => return Err(e.to_string()),
         };
-        let root = json::parse(&text).map_err(|e| e.to_string())?;
-        let Some(Value::Arr(entries)) = root.get("jobs") else {
-            return Err("expected a jobs array".into());
-        };
-        let mut jobs = Vec::new();
+        #[derive(serde::Deserialize)]
+        struct Saved {
+            jobs: Vec<Job>,
+        }
+        let Saved { jobs } = serde_json::from_str(&text).map_err(|e| e.to_string())?;
         let mut ids = HashSet::new();
-        for entry in entries {
-            let job = Job::from_json(entry).ok_or("invalid job")?;
-            if !ids.insert(job.id.clone())
+        for job in &jobs {
+            if job.id.is_empty()
+                || !ids.insert(&job.id)
                 || !(job.is_finished()
                     || job.pollable()
                     || matches!(job.state.as_str(), "placing" | "unpacking"))
             {
                 return Err(format!("invalid or duplicate job {}", job.id));
             }
-            jobs.push(job);
         }
         Ok(jobs)
     }
@@ -586,9 +580,11 @@ impl Ingest {
 }
 
 fn serialize_jobs(jobs: &[Job]) -> Vec<u8> {
-    let mut root = Value::obj();
-    root.push("jobs", Value::Arr(jobs.iter().map(Job::to_json).collect()));
-    root.to_json().into_bytes()
+    #[derive(serde::Serialize)]
+    struct Saved<'a> {
+        jobs: &'a [Job],
+    }
+    json::encode(&Saved { jobs }).into_bytes()
 }
 
 /// Unpacks any archive in `incoming` with `7z`, then atomically moves video + sidecar

@@ -2,6 +2,7 @@
 
 use super::Release;
 use crate::catalog::{ext, VIDEO_EXT};
+use crate::json::JsonExt;
 use crate::json::{self, Value};
 use std::process::{Command, Stdio};
 

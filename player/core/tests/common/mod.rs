@@ -199,43 +199,27 @@ impl Body for Vec<u8> {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-pub enum Mood {
-    Good,
-    KeepAlive,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct Asked {
-    pub from: u64,
-    pub key: bool,
-}
-
 pub struct Server {
     pub url: String,
-    pub connections: Arc<Mutex<usize>>,
-    pub asked: Arc<Mutex<Vec<Asked>>>,
+    pub requests: Arc<std::sync::atomic::AtomicUsize>,
 }
 
-pub fn serve(body: Arc<dyn Body>, mood: Mood) -> Server {
+pub fn serve(body: Arc<dyn Body>) -> Server {
     use std::io::{BufRead, BufReader, Write};
     use std::net::{TcpListener, TcpStream};
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/clip", l.local_addr().unwrap());
-    let connections = Arc::new(Mutex::new(0));
-    let asked: Arc<Mutex<Vec<Asked>>> = Arc::default();
-    let (count, log) = (connections.clone(), asked.clone());
+    let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let log = requests.clone();
     std::thread::spawn(move || {
         for s in l.incoming().flatten() {
-            *count.lock().unwrap() += 1;
             let (b, log) = (body.clone(), log.clone());
             std::thread::spawn(move || {
-                let keep = matches!(mood, Mood::KeepAlive);
                 let answer = |s: &TcpStream| -> bool {
                     let _ = s.set_nodelay(true);
                     let len = b.len();
                     let mut r = BufReader::new(s);
-                    let (mut range, mut key, mut close) = (None, false, false);
+                    let (mut range, mut close) = (None, false);
                     loop {
                         let mut line = String::new();
                         if r.read_line(&mut line).unwrap_or(0) == 0 {
@@ -245,7 +229,6 @@ pub fn serve(body: Arc<dyn Body>, mood: Mood) -> Server {
                         if l.is_empty() {
                             break;
                         }
-                        key |= l.starts_with("authorization:");
                         close |= l == "connection: close";
                         if let Some(v) = l.strip_prefix("range: bytes=") {
                             let (a, end) = v.split_once('-').unwrap();
@@ -254,10 +237,7 @@ pub fn serve(body: Arc<dyn Body>, mood: Mood) -> Server {
                             range = Some((a, end));
                         }
                     }
-                    log.lock().unwrap().push(Asked {
-                        from: range.map_or(0, |r| r.0),
-                        key,
-                    });
+                    log.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let (a, end) = range.unwrap_or((0, len - 1));
                     let mut w = s;
                     let head = if range.is_some() {
@@ -283,14 +263,10 @@ pub fn serve(body: Arc<dyn Body>, mood: Mood) -> Server {
                     }
                     !close
                 };
-                while answer(&s) && keep {}
+                while answer(&s) {}
                 let _ = s.shutdown(std::net::Shutdown::Both);
             });
         }
     });
-    Server {
-        url,
-        connections,
-        asked,
-    }
+    Server { url, requests }
 }

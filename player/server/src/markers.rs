@@ -14,6 +14,7 @@
 
 use crate::audio_decode;
 use crate::catalog::{write_atomic_private, Catalog, Item, Kind};
+use crate::json::JsonExt;
 use crate::json::{self, Value};
 use crate::thumbs::{polite_ffmpeg, run_preemptible, RunOutcome};
 use std::collections::HashMap;
@@ -355,7 +356,7 @@ impl Entry {
 
 fn span_value(s: Option<Span>) -> Value {
     match s {
-        Some((a, b)) => Value::Arr(vec![round3(a).into(), round3(b).into()]),
+        Some((a, b)) => Value::Array(vec![round3(a).into(), round3(b).into()]),
         None => Value::Null,
     }
 }
@@ -366,13 +367,13 @@ fn round3(x: f64) -> f64 {
 
 fn span_of(v: Option<&Value>) -> Option<Span> {
     let a = v?.arr();
-    let (s, e) = (a.first()?.num()?, a.get(1)?.num()?);
+    let (s, e) = (a.first()?.as_f64()?, a.get(1)?.as_f64()?);
     (e > s && s >= 0.0).then_some((s, e))
 }
 
 /// Reads `<state>/markers.json`: path → entry (entries of another version are left out).
 pub fn load(state: &Path) -> HashMap<String, Entry> {
-    let Some(Value::Obj(m)) = std::fs::read_to_string(state.join("markers.json"))
+    let Some(Value::Object(m)) = std::fs::read_to_string(state.join("markers.json"))
         .ok()
         .and_then(|s| json::parse(&s).ok())
     else {
@@ -395,7 +396,7 @@ pub fn load(state: &Path) -> HashMap<String, Entry> {
 
 /// Writes `entries` to `<state>/markers.json`, leaving out files that are gone.
 pub fn save(state: &Path, entries: &HashMap<String, Entry>) -> std::io::Result<()> {
-    let mut pairs: Vec<(String, Value)> = entries
+    let pairs: std::collections::BTreeMap<_, _> = entries
         .iter()
         .filter(|(k, _)| Path::new(k).exists())
         .map(|(k, e)| {
@@ -406,13 +407,12 @@ pub fn save(state: &Path, entries: &HashMap<String, Entry>) -> std::io::Result<(
             o.push("intro", span_value(e.intro));
             o.push("credits", span_value(e.credits));
             o.push("v", VERSION);
-            (k.clone(), o)
+            (k, o)
         })
         .collect();
-    pairs.sort_by(|a, b| a.0.cmp(&b.0));
     write_atomic_private(
         &state.join("markers.json"),
-        Value::Obj(pairs).to_json().as_bytes(),
+        crate::json::encode(&pairs).as_bytes(),
     )
 }
 

@@ -4,93 +4,16 @@
 //! TMDB, the release index, TorBox and DeepSeek are stand-ins on loopback.
 
 use crate::util;
+use core_engine::json::JsonExt;
 
 use core_engine::json::Value;
 use core_engine::Config;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpListener};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::net::SocketAddr;
+use std::sync::Arc;
 use util::*;
 
 const PLAYER: &str = "mc_made-up-player-key-0011";
 const ADMIN: &str = "mc_made-up-admin-key-0012";
-
-type Answer = dyn Fn(&str, &str, &str) -> Option<String> + Send + Sync;
-
-/// A stand-in server: `answer(method, path, body)` gives a 200 body or `None` (404).
-/// Every request is recorded as `METHOD path body`.
-struct Fake {
-    addr: SocketAddr,
-    seen: Arc<Mutex<Vec<String>>>,
-    stop: Arc<AtomicBool>,
-}
-
-impl Fake {
-    fn start(answer: Arc<Answer>) -> Fake {
-        let ln = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = ln.local_addr().unwrap();
-        let stop = Arc::new(AtomicBool::new(false));
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let (stop_bg, seen_bg) = (stop.clone(), seen.clone());
-        std::thread::spawn(move || {
-            ln.set_nonblocking(true).unwrap();
-            while !stop_bg.load(Ordering::Relaxed) {
-                let Ok((mut s, _)) = ln.accept() else {
-                    std::thread::sleep(Duration::from_millis(5));
-                    continue;
-                };
-                s.set_nonblocking(false).unwrap();
-                let mut r = BufReader::new(s.try_clone().unwrap());
-                let mut line = String::new();
-                if r.read_line(&mut line).unwrap_or(0) == 0 {
-                    continue;
-                }
-                let mut parts = line.split_whitespace();
-                let method = parts.next().unwrap_or("GET").to_string();
-                let path = parts.next().unwrap_or("/").to_string();
-                let mut len = 0usize;
-                loop {
-                    let mut l = String::new();
-                    if r.read_line(&mut l).unwrap_or(0) == 0 || l == "\r\n" {
-                        break;
-                    }
-                    if let Some(v) = l.to_ascii_lowercase().strip_prefix("content-length:") {
-                        len = v.trim().parse().unwrap_or(0);
-                    }
-                }
-                let mut body = vec![0u8; len];
-                let _ = r.read_exact(&mut body);
-                let body = String::from_utf8_lossy(&body).to_string();
-                seen_bg
-                    .lock()
-                    .unwrap()
-                    .push(format!("{method} {path} {body}"));
-                let (status, out) = match answer(&method, &path, &body) {
-                    Some(b) => ("200 OK", b),
-                    None => ("404 Not Found", "{}".to_string()),
-                };
-                let _ = write!(
-                    s,
-                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}",
-                    out.len()
-                );
-            }
-        });
-        Fake { addr, seen, stop }
-    }
-
-    fn seen(&self) -> Vec<String> {
-        self.seen.lock().unwrap().clone()
-    }
-}
-
-impl Drop for Fake {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-    }
-}
 
 const H_REMUX: &str = "1111111111111111111111111111111111111111";
 const H_IMAX: &str = "2222222222222222222222222222222222222222";
@@ -187,7 +110,7 @@ fn deepseek(_: &str, path: &str, input: &str) -> Option<String> {
     let mut choice = Value::obj();
     choice.push("message", msg);
     let mut root = Value::obj();
-    root.push("choices", Value::Arr(vec![choice]));
+    root.push("choices", Value::Array(vec![choice]));
     Some(root.to_json())
 }
 
@@ -268,7 +191,7 @@ fn hash_of(found: &Value, i: usize) -> String {
 }
 
 fn recommended(found: &Value) -> Option<String> {
-    let i = found.get("recommended").and_then(Value::num)? as usize;
+    let i = found.get("recommended").and_then(Value::as_f64)? as usize;
     Some(hash_of(found, i))
 }
 
@@ -315,7 +238,7 @@ fn releases_rank_by_quality_then_size_and_follow_title_requirements() {
         .unwrap()
         .arr()
         .iter()
-        .any(|k| k.str() == Some("movie:329865")));
+        .any(|k| k.as_str() == Some("movie:329865")));
     let found = find(a, movie);
     assert_eq!(recommended(&found).as_deref(), Some(H_IMAX));
     let french = found
@@ -327,8 +250,8 @@ fn releases_rank_by_quality_then_size_and_follow_title_requirements() {
         .unwrap()
         .clone();
     // The French copy names only a dub: not recommended until its file is read, and last.
-    assert_eq!(french.get("eligible").and_then(Value::bool), Some(false));
-    assert_eq!(french.get("excluded").and_then(Value::bool), Some(false));
+    assert_eq!(french.get("eligible").and_then(Value::as_bool), Some(false));
+    assert_eq!(french.get("excluded").and_then(Value::as_bool), Some(false));
     assert!(french.to_json().contains("Labelled French only"));
     assert_eq!(hash_of(&found, 3), H_FRENCH);
     // IMAX is only ever "by label" without reading the file.

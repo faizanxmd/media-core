@@ -1,9 +1,10 @@
 //! Library, catalog, watch progress, editions, artwork, subtitles, and thumbnails endpoints.
 
-use super::{err, inside_root, json, json_body, library_err, not_found, ok, selected_profile};
+use super::{err, inside_root, json, library_err, not_found, ok, selected_profile};
 use crate::app::App;
 use crate::catalog::{Catalog, Kind};
 use crate::http::{serve_file, Request, Response};
+use crate::json::JsonExt;
 use crate::json::Value;
 use crate::library::{self, StorageKind, TitleKind};
 use crate::names::norm_title;
@@ -16,7 +17,7 @@ const IMG_SIZES: &[&str] = &[
     "w92", "w154", "w185", "w300", "w342", "w500", "w780", "w1280", "original",
 ];
 
-fn watch_for(app: &App, req: &Request) -> std::sync::Arc<Watch> {
+fn watch_for(app: &App, req: &Request) -> Watch {
     app.watch_for(selected_profile(req))
 }
 
@@ -70,7 +71,7 @@ fn item_json(c: &Catalog, w: &Watch, thumbs: &ThumbIndex, i: usize, slim: bool) 
     }
     let mut v = crate::jobj! {
         "id" => it.id.as_str(),
-        "type" => it.kind.name(),
+        "type" => it.kind.as_str(),
         "source" => "local",
         "title" => it.title.as_str(),
     };
@@ -91,21 +92,7 @@ fn item_json(c: &Catalog, w: &Watch, thumbs: &ThumbIndex, i: usize, slim: bool) 
     }
     v.push_some("info", info);
     if !it.subs.is_empty() {
-        let subs: Vec<Value> = it
-            .subs
-            .iter()
-            .map(|s| {
-                let mut o = Value::obj();
-                o.push_nonempty("lang", &s.lang);
-                o.push("label", s.label.as_str());
-                o.push("mime", s.mime);
-                if s.forced {
-                    o.push("forced", true);
-                }
-                o
-            })
-            .collect();
-        v.push("subs", subs);
+        v.push("subs", crate::json::to_value(&it.subs));
     }
     let span = |(a, b): (f64, f64)| crate::jobj! { "end" => b, "start" => a };
     v.push_some("intro", it.intro.map(span));
@@ -135,7 +122,12 @@ fn item_json(c: &Catalog, w: &Watch, thumbs: &ThumbIndex, i: usize, slim: bool) 
 }
 
 /// Select files and episodes exactly once, in the library.
-pub(super) fn listing(app: &App, req: &Request, page: &str) -> library::Result<Response> {
+pub(super) fn listing(
+    app: &App,
+    req: &Request,
+    page: &str,
+    viewer: bool,
+) -> library::Result<Response> {
     let lib = &app.library;
     let profile = app.profile_id(selected_profile(req));
     let p = profile.as_deref();
@@ -169,6 +161,16 @@ pub(super) fn listing(app: &App, req: &Request, page: &str) -> library::Result<R
             },
         ));
     }
+    if viewer && page == "search" {
+        if let Some(profile) = p {
+            app.telemetry.browse(
+                profile,
+                "search",
+                "",
+                !movies.is_empty() || !shows.is_empty(),
+            );
+        }
+    }
     movies.extend(shows);
     Ok(json(200, &crate::jobj! { "items" => movies }))
 }
@@ -186,10 +188,10 @@ fn legacy_thumbs(app: &App, v: &mut Value) {
             }
         }
     }
-    if let Value::Obj(fields) = v {
+    if let Value::Object(fields) = v {
         for (key, val) in fields {
             if matches!(key.as_str(), "seasons" | "episodes") {
-                if let Value::Arr(items) = val {
+                if let Value::Array(items) = val {
                     for item in items {
                         legacy_thumbs(app, item);
                     }
@@ -286,24 +288,20 @@ pub(super) fn progress(core: &Handle, req: &Request) -> Response {
     if app.storage_failed() {
         return err(503, "Library storage unavailable. Retry later.");
     }
-    let b = match json_body(req) {
-        Ok(b) => b,
-        Err(r) => return r,
-    };
+    let b = body!(req);
     let id = b.s("id");
-    let ended = b.get("ended").and_then(Value::bool).unwrap_or(false);
+    let ended = b.get("ended").and_then(Value::as_bool).unwrap_or(false);
     let Some(profile) = app.profile_id(selected_profile(req)) else {
         return err(409, "Profile no longer exists. Choose a profile.");
     };
-    let order = match (b.get("session"), b.get("seq")) {
-        (None, None) => None,
-        (Some(Value::Str(session)), Some(Value::Num(seq)))
+    let order = match (b.get("session"), b.get("seq").and_then(Value::as_f64)) {
+        (None, None) if b.get("seq").is_none() => None,
+        (Some(Value::String(session)), Some(seq))
             if (1..=64).contains(&session.len())
-                && *seq >= 1.0
-                && *seq <= 9_007_199_254_740_991.0
+                && (1.0..=9_007_199_254_740_991.0).contains(&seq)
                 && seq.fract() == 0.0 =>
         {
-            Some((session.as_str(), *seq as i64))
+            Some((session.as_str(), seq as i64))
         }
         _ => return err(400, "invalid progress sequence"),
     };
@@ -356,13 +354,10 @@ pub(super) fn watched(core: &Handle, req: &Request) -> Response {
     if app.storage_failed() {
         return err(503, "Library storage unavailable. Retry later.");
     }
-    let b = match json_body(req) {
-        Ok(b) => b,
-        Err(r) => return r,
-    };
+    let b = body!(req);
     let c = app.catalog();
     let id = b.s("id");
-    let on = b.get("watched").and_then(Value::bool).unwrap_or(false);
+    let on = b.get("watched").and_then(Value::as_bool).unwrap_or(false);
     let Some(profile) = app.profile_id(selected_profile(req)) else {
         return err(409, "Profile no longer exists. Choose a profile.");
     };
@@ -475,10 +470,7 @@ pub(super) fn editions(app: &App, req: &Request, action: &str) -> Response {
     if app.storage_failed() {
         return err(503, "Library storage unavailable. Retry later.");
     }
-    let b = match json_body(req) {
-        Ok(b) => b,
-        Err(r) => return r,
-    };
+    let b = body!(req);
     let lib = &app.library;
     let need = |k: &str| -> Result<&str, Response> {
         match b.s(k).trim() {
@@ -541,10 +533,7 @@ pub(super) fn forget_title(core: &Handle, req: &Request) -> Response {
     if app.storage_failed() {
         return err(503, "Library storage unavailable. Retry later.");
     }
-    let b = match json_body(req) {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
+    let b = body!(req);
     let id = b.s("title_id").trim();
     if id.is_empty() {
         return err(400, "title_id is required");
@@ -561,10 +550,7 @@ pub(super) fn remove_local_copy(core: &Handle, req: &Request) -> Response {
     if app.storage_failed() {
         return err(503, "Library storage unavailable. Retry later.");
     }
-    let b = match json_body(req) {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
+    let b = body!(req);
     let lib = &app.library;
     let file = match lib.get_file(b.s("file_id").trim()) {
         Ok(Some(f)) => f,
@@ -584,7 +570,7 @@ pub(super) fn remove_local_copy(core: &Handle, req: &Request) -> Response {
     let in_cloud = locs
         .iter()
         .any(|l| l.kind == StorageKind::TorBoxRemote && l.available);
-    if !in_cloud && b.get("last").and_then(Value::bool) != Some(true) {
+    if !in_cloud && b.get("last").and_then(Value::as_bool) != Some(true) {
         return err(
             409,
             "This is the only copy of this file. Confirm to delete it for good.",
@@ -674,10 +660,7 @@ pub(super) fn admin_library(core: &Handle, req: &Request) -> Value {
 
 /// `{id, tmdb}`: matches a film or show to the TMDB title a person picked.
 pub(super) fn library_match(core: &Handle, req: &Request) -> Response {
-    let b = match json_body(req) {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
+    let b = body!(req);
     let app = core.app();
     let Some(tmdb) = app.tmdb.as_ref().filter(|t| t.configured()) else {
         return err(503, "TMDB has no key");
@@ -707,10 +690,7 @@ pub(super) fn library_match(core: &Handle, req: &Request) -> Response {
 }
 
 pub(super) fn library_delete(core: &Handle, req: &Request) -> Response {
-    let b = match json_body(req) {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
+    let b = body!(req);
     let id = b.s("id");
     let app = core.app();
     let cat = app.catalog();

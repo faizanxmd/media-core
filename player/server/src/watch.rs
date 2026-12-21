@@ -45,17 +45,13 @@ pub struct Watch {
 }
 
 impl Watch {
-    pub fn memory() -> Watch {
-        Watch::default()
-    }
-
     /// Reads a legacy `watch.json` file for one-time migration into the v2 library.
     pub fn load(path: &Path) -> Watch {
-        let mut w = Watch::memory();
+        let mut w = Watch::default();
         let Ok(s) = std::fs::read_to_string(path) else {
             return w;
         };
-        let Ok(Value::Obj(entries)) = json::parse(&s) else {
+        let Ok(Value::Object(entries)) = json::parse(&s) else {
             eprintln!(
                 "core-engine: {} is damaged; ignoring legacy watch file",
                 path.display()
@@ -63,14 +59,14 @@ impl Watch {
             return w;
         };
         for (id, v) in entries {
-            if !matches!(v, Value::Obj(_)) {
+            if !matches!(v, Value::Object(_)) {
                 continue;
             }
-            if let Some(Value::Obj(seqs)) = v.get("sequences") {
+            if let Some(Value::Object(seqs)) = v.get("sequences") {
                 let recent = seqs
                     .iter()
                     .filter_map(|(session, n)| match n {
-                        Value::Num(n) => Some((session.clone(), *n as i64)),
+                        Value::Number(n) => Some((session.clone(), n.as_f64()? as i64)),
                         _ => None,
                     })
                     .collect();
@@ -89,12 +85,15 @@ impl Watch {
         self.m.get(id).copied()
     }
 
-    pub(crate) fn sequences(&self, id: &str) -> Vec<(String, i64)> {
-        self.sequences.get(id).cloned().unwrap_or_default()
+    pub(crate) fn sequences(&self, id: &str) -> &[(String, i64)] {
+        self.sequences
+            .get(id)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
     }
 
-    pub fn entries(&self) -> Vec<(String, WState)> {
-        self.m.iter().map(|(k, v)| (k.clone(), *v)).collect()
+    pub(crate) fn entries(&self) -> impl Iterator<Item = (&String, &WState)> {
+        self.m.iter()
     }
 
     pub fn view(states: impl IntoIterator<Item = (String, WState)>) -> Watch {

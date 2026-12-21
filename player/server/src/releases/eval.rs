@@ -1,13 +1,15 @@
 //! Evidence-based release evaluation, scoring, ranking, and recommendation.
 
 use super::{cap, Prefs, Rule, CRITERIA, PROBE_MAX, REASON_MAX};
+use crate::json::JsonExt;
 use crate::json::Value;
 use crate::torbox::Release;
 
 // ---------- Evidence ----------
 
 /// What a criterion's evidence says about one release.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum State {
     /// The file itself shows it.
     Confirmed,
@@ -23,17 +25,9 @@ impl State {
     fn ok(self) -> bool {
         matches!(self, State::Confirmed | State::Labelled)
     }
-    fn as_str(self) -> &'static str {
-        match self {
-            State::Confirmed => "confirmed",
-            State::Labelled => "labelled",
-            State::Unmet => "unmet",
-            State::Unknown => "unknown",
-        }
-    }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub struct Check {
     pub key: &'static str,
     pub label: String,
@@ -171,7 +165,7 @@ fn media_languages(m: &Value) -> Option<Vec<String>> {
     }
     let langs: Vec<String> = tracks
         .iter()
-        .filter_map(|t| t.str()?.rsplit_once(" · ").map(|(_, l)| l.to_string()))
+        .filter_map(|t| t.as_str()?.rsplit_once(" · ").map(|(_, l)| l.to_string()))
         .collect();
     (!langs.is_empty()).then_some(langs)
 }
@@ -181,7 +175,7 @@ fn media_tracks(m: &Value) -> Vec<String> {
         .map(Value::arr)
         .unwrap_or_default()
         .iter()
-        .filter_map(|t| t.str().map(str::to_ascii_lowercase))
+        .filter_map(|t| t.as_str().map(str::to_ascii_lowercase))
         .chain(std::iter::once(m.s("audio").to_ascii_lowercase()).filter(|s| !s.is_empty()))
         .collect()
 }
@@ -598,6 +592,11 @@ impl Eval {
     }
 
     pub fn to_json(&self) -> Value {
+        self.with_labels(None)
+    }
+
+    /// Merge model suggestions before serialization. File probes take precedence.
+    pub fn with_labels(&self, meta: Option<&super::AiReleaseMeta>) -> Value {
         let mut o = self.candidate.release.to_json();
         let f = &self.facts;
         let mut fx = Value::obj();
@@ -613,13 +612,7 @@ impl Eval {
             fx.push("h", h as i64);
         }
         if !f.languages.is_empty() {
-            fx.push(
-                "languages",
-                f.languages
-                    .iter()
-                    .map(|l| Value::from(l.as_str()))
-                    .collect::<Vec<_>>(),
-            );
+            fx.push("languages", crate::json::to_value(&f.languages));
         }
         if let Some(m) = &self.candidate.media {
             for k in ["audio", "vcodec", "fps", "dur", "tracks", "subs"] {
@@ -637,25 +630,40 @@ impl Eval {
             fx.push("dub", true);
         }
         fx.push("starved", starved(f));
+        let excluded = self.excluded() || meta.is_some_and(|m| m.exclude);
+        if let Some(m) = meta {
+            o.push_nonempty("pick", &m.pick);
+            o.push_nonempty("summary", &m.summary);
+            o.push_nonempty("warn", &m.warn);
+            if !m.diff.is_empty() {
+                o.push("diff", crate::json::to_value(&m.diff));
+            }
+            if m.imax {
+                o.push("imax", true);
+            }
+            if !f.probed || f.source.is_empty() {
+                fx.push_nonempty("source", &m.source);
+            }
+            if !f.probed {
+                fx.push_nonempty("hdr", &m.hdr);
+                fx.push_nonempty("audio", &m.audio);
+                if !m.languages.is_empty() {
+                    fx.push("languages", crate::json::to_value(&m.languages));
+                }
+                if m.dub {
+                    fx.push("dub", true);
+                }
+            }
+        }
         o.push("facts", fx);
+        o.push("checks", crate::json::to_value(&self.checks));
         o.push(
-            "checks",
-            self.checks
-                .iter()
-                .map(|c| {
-                    crate::jobj! {
-                        "key" => c.key,
-                        "label" => c.label.as_str(),
-                        "required" => c.required,
-                        "state" => c.state.as_str(),
-                        "note" => c.note.as_str(),
-                    }
-                })
-                .collect::<Vec<_>>(),
+            "label",
+            meta.filter(|m| !m.label.is_empty())
+                .map_or_else(|| self.describe(), |m| m.label.clone()),
         );
-        o.push("label", self.describe());
-        o.push("eligible", self.eligible());
-        o.push("excluded", self.excluded());
+        o.push("eligible", !excluded && self.eligible());
+        o.push("excluded", excluded);
         o
     }
 }

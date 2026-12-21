@@ -1,6 +1,7 @@
 //! TorBox data types, JSON serialization, stream keys, and API response parsing.
 
 use crate::catalog::{ext, VIDEO_EXT};
+use crate::json::JsonExt;
 use crate::json::{self, Value};
 use crate::watch::Watch;
 
@@ -153,8 +154,8 @@ impl LibraryItem {
             "id" => self.id.as_str(),
             "type" => "movie",
             "source" => "torbox",
-            "torrent_id" => self.torrent_id as i64,
-            "file_id" => self.file_id as i64,
+            "torrent_id" => self.torrent_id,
+            "file_id" => self.file_id,
             "title" => clean_title,
         };
         if clean_year > 0 {
@@ -226,13 +227,13 @@ pub fn parse_stream_path(path: &str) -> Option<(u64, u64)> {
 }
 
 pub(super) fn parse_torrent(v: &Value) -> Option<Torrent> {
-    let id = v.n("id") as u64;
+    let id = v["id"].as_u64().unwrap_or_default();
     if id == 0 {
         return None;
     }
     let name = v.s("name").to_string();
     let hash = v.s("hash").to_string();
-    let size = v.n("size").max(0.0) as u64;
+    let size = v["size"].as_u64().unwrap_or_default();
     let progress = v.n("progress").clamp(0.0, 1.0);
     let state = v.s("download_state").to_string();
     let cached = bool_field(v, "cached");
@@ -241,7 +242,7 @@ pub(super) fn parse_torrent(v: &Value) -> Option<Torrent> {
     let mut files = Vec::new();
     if let Some(arr) = v.get("files") {
         for f in arr.arr() {
-            let fid = f.n("id") as u64;
+            let fid = f["id"].as_u64().unwrap_or_default();
             let fname = f.s("name").to_string();
             let short = f.s("short_name");
             let short_name = if short.is_empty() {
@@ -253,7 +254,7 @@ pub(super) fn parse_torrent(v: &Value) -> Option<Torrent> {
             } else {
                 short.to_string()
             };
-            let fsize = f.n("size").max(0.0) as u64;
+            let fsize = f["size"].as_u64().unwrap_or_default();
             let is_video = VIDEO_EXT.contains(&ext(&short_name).as_str());
             files.push(TorrentFile {
                 id: fid,
@@ -284,7 +285,7 @@ pub(super) fn parse_torrent(v: &Value) -> Option<Torrent> {
 }
 
 pub(super) fn bool_field(v: &Value, k: &str) -> bool {
-    v.get(k).and_then(Value::bool).unwrap_or(false)
+    v.get(k).and_then(Value::as_bool).unwrap_or(false)
 }
 
 pub(super) fn parse_api_json(bytes: &[u8]) -> Result<Value, String> {

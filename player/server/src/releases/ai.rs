@@ -3,6 +3,7 @@
 use super::{
     cap, language_name, valid_param, Eval, Prefs, Rule, TitleFacts, CRITERIA, NOTE_MAX, REASON_MAX,
 };
+use crate::json::JsonExt;
 use crate::json::{self, Value};
 use std::collections::HashMap;
 
@@ -217,7 +218,7 @@ pub fn parse_ai(content: &str, text: &str) -> Result<Interpretation, String> {
         let Ok(param) = valid_param(key, &value, r.s("param")) else {
             continue;
         };
-        let required = r.get("required").and_then(Value::bool) == Some(true);
+        let required = r.get("required").and_then(Value::as_bool) == Some(true);
         set(&mut p, key, &value, required, &param);
     }
     p.note = cap(text, NOTE_MAX);
@@ -226,7 +227,7 @@ pub fn parse_ai(content: &str, text: &str) -> Result<Interpretation, String> {
         .map(Value::arr)
         .unwrap_or_default()
         .iter()
-        .filter_map(Value::str)
+        .filter_map(Value::as_str)
         .map(|s| cap(s, 60))
         .filter(|s| !s.is_empty())
         .take(3)
@@ -494,7 +495,7 @@ pub fn analyze_with_ai(
             .map(Value::arr)
             .unwrap_or_default()
             .iter()
-            .filter_map(Value::str)
+            .filter_map(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string)
@@ -504,7 +505,7 @@ pub fn analyze_with_ai(
             .map(Value::arr)
             .unwrap_or_default()
             .iter()
-            .filter_map(Value::str)
+            .filter_map(Value::as_str)
             .map(|s| cap(s, 28))
             .filter(|s| !s.is_empty())
             .take(3)
@@ -521,9 +522,9 @@ pub fn analyze_with_ai(
                 hdr: cap(it.s("hdr"), 32),
                 audio: cap(it.s("audio"), 40),
                 languages: langs,
-                dub: it.get("dub").and_then(Value::bool).unwrap_or(false),
-                imax: it.get("imax").and_then(Value::bool).unwrap_or(false),
-                exclude: it.get("exclude").and_then(Value::bool).unwrap_or(false),
+                dub: it.get("dub").and_then(Value::as_bool).unwrap_or(false),
+                imax: it.get("imax").and_then(Value::as_bool).unwrap_or(false),
+                exclude: it.get("exclude").and_then(Value::as_bool).unwrap_or(false),
             },
         );
         order.push(orig_idx);
@@ -536,12 +537,15 @@ pub fn analyze_with_ai(
             order.push(idx);
         }
     }
-    let keep_current = v.get("keep_current").and_then(Value::bool).unwrap_or(false);
+    let keep_current = v
+        .get("keep_current")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let recommended = if keep_current {
         None
     } else {
         v.get("recommended")
-            .and_then(Value::num)
+            .and_then(Value::as_f64)
             .map(|n| n as isize)
             .filter(|&p| p >= 0 && (p as usize) < indices.len())
             .map(|p| indices[p as usize])
@@ -554,65 +558,4 @@ pub fn analyze_with_ai(
         keep_current,
         reason,
     })
-}
-
-/// Applies AI-parsed labels/flags to an `Eval`'s JSON representation while keeping real
-/// probed file headers authoritative.
-pub fn apply_ai_to_json(eval: &Eval, meta: Option<&AiReleaseMeta>) -> Value {
-    let mut o = eval.to_json();
-    let Some(m) = meta else {
-        return o;
-    };
-    o.push_nonempty("label", &m.label);
-    o.push_nonempty("pick", &m.pick);
-    o.push_nonempty("summary", &m.summary);
-    if !m.diff.is_empty() {
-        o.push(
-            "diff",
-            m.diff
-                .iter()
-                .map(|s| Value::from(s.as_str()))
-                .collect::<Vec<_>>(),
-        );
-    }
-    o.push_nonempty("warn", &m.warn);
-    if m.imax {
-        o.push("imax", true);
-    }
-    let excluded = eval.excluded() || m.exclude;
-    o.set("excluded", excluded);
-    if excluded {
-        o.set("eligible", false);
-    }
-    if let Value::Obj(ref mut pairs) = o {
-        if let Some((_, fx)) = pairs.iter_mut().find(|(k, _)| k == "facts") {
-            let has_source = fx.get("source").is_some_and(|fv| {
-                !matches!(fv, Value::Null) && fv.str().is_none_or(|s| !s.is_empty())
-            });
-            if !m.source.is_empty() && (!eval.facts.probed || !has_source) {
-                fx.set("source", m.source.as_str());
-            }
-            if !eval.facts.probed {
-                if !m.hdr.is_empty() {
-                    fx.set("hdr", m.hdr.as_str());
-                }
-                if !m.audio.is_empty() {
-                    fx.set("audio", m.audio.as_str());
-                }
-                if !m.languages.is_empty() {
-                    fx.set(
-                        "languages",
-                        m.languages
-                            .iter()
-                            .map(|l| Value::from(l.as_str()))
-                            .collect::<Vec<_>>(),
-                    );
-                }
-                if m.dub {
-                    fx.set("dub", true);
-                }
-            }
-        }
-    }
-    o
 }

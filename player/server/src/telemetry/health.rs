@@ -1,7 +1,9 @@
 //! Playback health rollups, version regression comparison, and alert generation.
 
+use crate::json::JsonExt;
 use crate::json::Value;
 use rusqlite::Connection;
+use std::collections::BTreeMap;
 
 pub(super) struct HealthRow {
     pub(super) day: i64,
@@ -64,7 +66,7 @@ pub(super) fn health_rows(c: &Connection) -> Vec<HealthRow> {
 #[derive(Debug, Default, PartialEq)]
 pub(super) struct GroupStats {
     attempts: usize,
-    outcomes: Vec<(String, usize)>,
+    outcomes: BTreeMap<String, usize>,
     starts: Vec<i64>,
     seeks: Vec<i64>,
     opens: Vec<i64>,
@@ -75,7 +77,7 @@ pub(super) struct GroupStats {
     buffers: Vec<i64>,
     /// Frames shown and dropped, over attempts that reported both.
     frames: (i64, i64),
-    engines: Vec<(String, usize)>,
+    engines: BTreeMap<String, usize>,
     /// Cloud origin waits for headers, and attempts that gave up an open-ended request,
     /// over attempts whose upstream figures are known.
     first_bytes: Vec<i64>,
@@ -83,54 +85,46 @@ pub(super) struct GroupStats {
 }
 
 impl GroupStats {
-    pub(super) fn of(rs: &[&HealthRow]) -> GroupStats {
-        let mut names: Vec<&str> = rs.iter().map(|r| r.outcome.as_str()).collect();
-        names.sort_unstable();
-        names.dedup();
-        let sorted = |f: &dyn Fn(&HealthRow) -> Option<i64>| {
-            let mut v: Vec<i64> = rs.iter().filter_map(|r| f(r)).collect();
-            v.sort_unstable();
-            v
+    pub(super) fn record(&mut self, r: &HealthRow) {
+        self.attempts += 1;
+        *self.outcomes.entry(r.outcome.clone()).or_default() += 1;
+        let engine = if r.engine_version.is_empty() {
+            "unknown"
+        } else {
+            &r.engine_version
         };
-        GroupStats {
-            attempts: rs.len(),
-            outcomes: names
-                .iter()
-                .map(|o| (o.to_string(), rs.iter().filter(|r| r.outcome == *o).count()))
-                .collect(),
-            starts: sorted(&|r| r.startup_ms),
-            seeks: sorted(&|r| r.seek_ms),
-            opens: sorted(&|r| r.open_ms),
-            stalls: rs.iter().map(|r| r.stalls).sum(),
-            stall_ms: rs.iter().map(|r| r.stall_ms).sum(),
-            played_ms: rs.iter().filter_map(|r| r.played_ms).sum(),
-            rates: sorted(&|r| r.network_rate),
-            buffers: sorted(&|r| r.buffer_ahead_ms),
-            frames: rs
-                .iter()
-                .filter_map(|r| Some((r.frames_shown?, r.frames_dropped?)))
-                .fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1)),
-            first_bytes: sorted(&|r| r.upstream_first_byte_ms),
-            fallbacks: rs
-                .iter()
-                .filter_map(|r| r.upstream_fallbacks)
-                .map(|n| (n > 0) as i64)
-                .reduce(|a, b| a + b),
-            engines: {
-                let mut e: std::collections::BTreeMap<&str, usize> = Default::default();
-                for r in rs {
-                    *e.entry(r.engine_version.as_str()).or_default() += 1;
-                }
-                e.into_iter().map(|(k, n)| (k.to_string(), n)).collect()
-            },
+        *self.engines.entry(engine.to_string()).or_default() += 1;
+        self.stalls += r.stalls;
+        self.stall_ms += r.stall_ms;
+        self.played_ms += r.played_ms.unwrap_or_default();
+        self.starts.extend(r.startup_ms);
+        self.seeks.extend(r.seek_ms);
+        self.opens.extend(r.open_ms);
+        self.rates.extend(r.network_rate);
+        self.buffers.extend(r.buffer_ahead_ms);
+        self.first_bytes.extend(r.upstream_first_byte_ms);
+        if let (Some(shown), Some(dropped)) = (r.frames_shown, r.frames_dropped) {
+            self.frames.0 += shown;
+            self.frames.1 += dropped;
+        }
+        if let Some(n) = r.upstream_fallbacks {
+            *self.fallbacks.get_or_insert(0) += i64::from(n > 0);
         }
     }
-
+    pub(super) fn finish(&mut self) {
+        for samples in [
+            &mut self.starts,
+            &mut self.seeks,
+            &mut self.opens,
+            &mut self.rates,
+            &mut self.buffers,
+            &mut self.first_bytes,
+        ] {
+            samples.sort_unstable();
+        }
+    }
     fn count(&self, outcome: &str) -> usize {
-        self.outcomes
-            .iter()
-            .find(|(o, _)| o == outcome)
-            .map_or(0, |(_, n)| *n)
+        self.outcomes.get(outcome).copied().unwrap_or_default()
     }
 
     /// Attempts that failed before a picture, of all.
@@ -139,16 +133,12 @@ impl GroupStats {
     }
 
     pub(super) fn to_json(&self, ver: &str, plat: &str, src: &str) -> Value {
-        let mut outcomes = Value::obj();
-        for (o, n) in &self.outcomes {
-            outcomes.push(o, *n as i64);
-        }
         let mut g = crate::jobj! {
             "app_version" => ver,
             "platform" => plat,
             "source" => src,
             "attempts" => self.attempts as i64,
-            "outcomes" => outcomes,
+            "outcomes" => crate::json::to_value(&self.outcomes),
         };
         for (name, v) in [
             ("startup", &self.starts),
@@ -178,12 +168,7 @@ impl GroupStats {
             let r = dropped as f64 / (shown + dropped) as f64;
             g.push("dropped_frame_ratio", (r * 10_000.0).round() / 10_000.0);
         }
-        // Rows from before the engine version was kept show as "unknown".
-        let mut e = Value::obj();
-        for (v, n) in &self.engines {
-            e.push(if v.is_empty() { "unknown" } else { v }, *n as i64);
-        }
-        g.push("engine_versions", e);
+        g.push("engine_versions", crate::json::to_value(&self.engines));
         g
     }
 }
@@ -239,7 +224,7 @@ pub(super) fn alerts(
             format!("{failed} telemetry rows not saved (the database refused them)"),
         ));
     }
-    Value::Arr(out)
+    Value::Array(out)
 }
 
 fn alert(level: &str, message: String) -> Value {
@@ -262,14 +247,11 @@ fn version_key(v: &str) -> Vec<(u64, String)> {
 /// For each platform and source, the newest version against the one before: worse startup
 /// (median up by a quarter and at least 300 ms) or more failed starts (5 points more). Too
 /// few attempts on either side says so instead of guessing.
-pub(super) fn regressions(stats: &[(String, String, String, GroupStats)]) -> Value {
+pub(super) fn regressions(stats: &BTreeMap<(&str, &str, &str), GroupStats>) -> Value {
     let mut pairs: std::collections::BTreeMap<(&str, &str), Vec<(&str, &GroupStats)>> =
         Default::default();
-    for (ver, plat, src, st) in stats {
-        pairs
-            .entry((plat.as_str(), src.as_str()))
-            .or_default()
-            .push((ver.as_str(), st));
+    for (&(ver, plat, src), st) in stats {
+        pairs.entry((plat, src)).or_default().push((ver, st));
     }
     let mut out = Vec::new();
     for ((plat, src), mut vs) in pairs {
@@ -309,7 +291,7 @@ pub(super) fn regressions(stats: &[(String, String, String, GroupStats)]) -> Val
         o.push("findings", found);
         out.push(o);
     }
-    Value::Arr(out)
+    Value::Array(out)
 }
 
 pub(super) fn pct(sorted: &[i64], p: usize) -> i64 {

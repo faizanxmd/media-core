@@ -149,7 +149,7 @@ class PlayerState {
 
 data class Offer(val kind: String, val title: String, val detail: String, val still: String?)
 data class PlayError(val title: String, val message: String, val detail: String)
-class TrackOption(val title: String, val detail: String, val selected: Boolean, val image: String? = null, val pick: () -> Unit)
+typealias TrackOption = app.mediacore.player.TrackOption
 
 interface PlayerActions {
     fun loadingVisible(visible: Boolean, hasNote: Boolean)

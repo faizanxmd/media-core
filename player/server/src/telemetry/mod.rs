@@ -18,13 +18,14 @@
 //! database refused are counted too, with the last error. Old rows go after `keep_*_days`;
 //! deleting waits for the database and says whether it worked.
 
+use crate::json::JsonExt;
 use crate::json::{self, Value};
 use rusqlite::{params, Connection};
 mod health;
 mod viewing;
 mod writer;
 
-use health::{alerts, health_rows, regressions, GroupStats, HealthRow};
+use health::{alerts, health_rows, regressions, GroupStats};
 pub use health::{ALERT_MIN, COMPARE_MIN};
 use viewing::{browsing, choices, heatmap};
 pub use viewing::{Observed, ViewEvent, Viewing};
@@ -76,17 +77,20 @@ impl Settings {
         let d = Settings::default();
         let days = |k: &str, def: u32| {
             v.get(k)
-                .and_then(Value::num)
+                .and_then(Value::as_f64)
                 .map_or(def, |n| n.clamp(1.0, 3650.0) as u32)
         };
         Settings {
-            diagnostics: v.get("diagnostics").and_then(Value::bool).unwrap_or(true),
+            diagnostics: v
+                .get("diagnostics")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
             viewing_profiles: v
                 .get("viewing_profiles")
                 .map(Value::arr)
                 .unwrap_or_default()
                 .iter()
-                .filter_map(|p| p.str().map(str::to_string))
+                .filter_map(|p| p.as_str().map(str::to_string))
                 .collect(),
             keep_diagnostics_days: days("keep_diagnostics_days", d.keep_diagnostics_days),
             keep_viewing_days: days("keep_viewing_days", d.keep_viewing_days),
@@ -520,10 +524,10 @@ impl Telemetry {
     /// Changes settings from an admin's request; answers the new settings.
     pub fn update(&self, b: &Value) -> Result<Settings, String> {
         let mut s = lock(&self.settings).clone();
-        if let Some(d) = b.get("diagnostics").and_then(Value::bool) {
+        if let Some(d) = b.get("diagnostics").and_then(Value::as_bool) {
             s.diagnostics = d;
         }
-        if let (p, Some(on)) = (b.s("profile"), b.get("viewing").and_then(Value::bool)) {
+        if let (p, Some(on)) = (b.s("profile"), b.get("viewing").and_then(Value::as_bool)) {
             if p.is_empty() {
                 return Err("profile is needed with viewing".into());
             }
@@ -536,7 +540,7 @@ impl Telemetry {
             ("keep_diagnostics_days", &mut s.keep_diagnostics_days),
             ("keep_viewing_days", &mut s.keep_viewing_days),
         ] {
-            if let Some(n) = b.get(k).and_then(Value::num) {
+            if let Some(n) = b.get(k).and_then(Value::as_f64) {
                 if !(1.0..=3650.0).contains(&n) {
                     return Err(format!("{k} must be 1-3650"));
                 }
@@ -620,20 +624,21 @@ impl Telemetry {
         };
         v.push_nonempty("last_write_error", &lock(&self.writes.last));
         let rows = self.read().map(|c| health_rows(&c)).unwrap_or_default();
-        let mut by: std::collections::BTreeMap<(String, String, String), Vec<&HealthRow>> =
+        let mut stats: std::collections::BTreeMap<(&str, &str, &str), GroupStats> =
             Default::default();
         for r in &rows {
-            by.entry((r.version.clone(), r.platform.clone(), r.source.clone()))
+            stats
+                .entry((&r.version, &r.platform, &r.source))
                 .or_default()
-                .push(r);
+                .record(r);
         }
-        let mut groups: Vec<Value> = Vec::new();
-        let mut stats: Vec<(String, String, String, GroupStats)> = Vec::new();
-        for ((ver, plat, src), rs) in by {
-            let st = GroupStats::of(&rs);
-            groups.push(st.to_json(&ver, &plat, &src));
-            stats.push((ver, plat, src, st));
-        }
+        let groups: Vec<_> = stats
+            .iter_mut()
+            .map(|(&(ver, plat, src), st)| {
+                st.finish();
+                st.to_json(ver, plat, src)
+            })
+            .collect();
         let regs = regressions(&stats);
         v.push("groups", groups);
         v.push("alerts", alerts(&rows, &regs, dropped, failed, day_now()));
@@ -904,7 +909,7 @@ mod tests {
         assert_eq!((row.n("watched_ms"), row.n("complete")), (600_000.0, 1.0));
         let heat = v.get("heatmap").unwrap().arr();
         assert_eq!(heat.len(), 50);
-        assert!(heat.iter().all(|c| c.num() == Some(1.0)), "{heat:?}");
+        assert!(heat.iter().all(|c| c.as_f64() == Some(1.0)), "{heat:?}");
         assert!(t
             .viewing("p2", None)
             .get("titles")

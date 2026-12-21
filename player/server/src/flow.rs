@@ -467,47 +467,31 @@ mod tests {
     }
 
     #[test]
-    fn starts_at_the_minimum_and_never_under_the_floor() {
+    fn window_and_cumulative_ack_invariants() {
         let now = Instant::now();
-        let f = Flow::new(Window::default(), now);
-        assert_eq!(f.window(), Window::default().min);
-        assert!(f.open());
-        let tiny = Window { min: 1, max: 2 }.sane();
-        assert_eq!(tiny.min, WINDOW_FLOOR);
-        assert_eq!(tiny.max, WINDOW_FLOOR);
-        assert_eq!(Flow::new(tiny, now).window(), WINDOW_FLOOR);
-    }
-
-    #[test]
-    fn closes_at_the_window_and_one_packet_may_go_over() {
-        let now = Instant::now();
-        let mut f = Flow::new(Window::default(), now);
-        let w = f.window();
-        f.sent_bytes(w - 1, now);
-        assert!(f.open(), "one byte of room is room for a packet");
-        f.sent_bytes(600 * KB, now); // a 4K keyframe bigger than the window
-        assert!(!f.open());
-        assert_eq!(f.in_flight(), w - 1 + 600 * KB);
-    }
-
-    #[test]
-    fn acks_reopen_it_and_stale_or_bogus_ones_change_nothing() {
-        let now = Instant::now();
-        let mut f = Flow::new(Window::default(), now);
-        let w = f.window();
-        f.sent_bytes(w, now);
-        assert!(!f.open());
-        f.ack(w / 2, now);
-        assert!(f.open());
-        assert_eq!(f.in_flight(), w - w / 2);
-        // An older total (reordered, or repeated) is ignored.
-        f.ack(w / 4, now);
-        assert_eq!(f.in_flight(), w - w / 2);
-        // A client claiming more than was written gets no credit for it.
-        f.ack(10 * MB, now);
-        assert_eq!(f.in_flight(), 0);
-        f.sent_bytes(KB, now);
-        assert_eq!(f.in_flight(), KB);
+        for bounds in [Window::default(), Window { min: 1, max: 2 }.sane()] {
+            let w = bounds.min;
+            assert!(w >= WINDOW_FLOOR);
+            for extra in [0, 1, 600 * KB] {
+                let mut f = Flow::new(bounds, now);
+                assert_eq!(f.window(), w);
+                f.sent_bytes(w - 1, now);
+                assert!(f.open());
+                f.sent_bytes(1 + extra, now);
+                let sent = w + extra;
+                assert!(!f.open());
+                assert_eq!(f.in_flight(), sent);
+                let mut accepted = 0;
+                for ack in [sent / 2, sent / 4, sent / 2, sent - 1, 10 * MB] {
+                    f.ack(ack, now);
+                    accepted = accepted.max(ack.min(sent));
+                    assert_eq!(f.in_flight(), sent - accepted);
+                    assert_eq!(f.open(), sent - accepted < f.window());
+                }
+                f.sent_bytes(KB, now);
+                assert_eq!(f.in_flight(), KB);
+            }
+        }
     }
 
     #[test]

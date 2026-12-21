@@ -1,15 +1,13 @@
-//! Lightweight household profiles: each profile owns its own `Watch` progress file
-//! (`watch-<id>.json`), while the built-in `"default"` profile shares the existing
-//! `watch.json` so every existing installation and client keeps its history untouched.
+//! Household profiles. SQLite owns all progress after startup migration.
 
+use crate::json::JsonExt;
 use crate::json::{self, Value};
 use crate::watch::{write_atomic, Watch};
 use serde::Serialize;
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-/// Built-in primary profile id (backed by `<state>/watch.json`).
+/// The primary profile inherits legacy progress from `watch.json`.
 pub const DEFAULT_ID: &str = "default";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -25,36 +23,27 @@ impl Profile {
     }
 }
 
-struct Inner {
-    list: Vec<Profile>,
-    watches: BTreeMap<String, Arc<Watch>>,
-}
-
 pub struct Profiles {
     state: Option<PathBuf>,
     readonly: bool,
-    inner: Mutex<Inner>,
-    /// The v2 library, where progress lives once the server has opened it: `watch_for`
-    /// reads from it.
-    library: std::sync::OnceLock<Arc<crate::library::Library>>,
+    inner: Mutex<Vec<Profile>>,
+    library: Arc<crate::library::Library>,
 }
 
 impl Profiles {
-    pub fn load(state: Option<&Path>, default_watch: Arc<Watch>) -> Profiles {
+    pub fn load(state: Option<&Path>, library: Arc<crate::library::Library>) -> Profiles {
         let mut list = vec![Profile {
             id: DEFAULT_ID.into(),
             name: "Default".into(),
             default: true,
         }];
-        let mut watches = BTreeMap::new();
-        watches.insert(DEFAULT_ID.into(), default_watch.clone());
         let mut readonly = false;
 
         if let Some(dir) = state {
             let path = dir.join("profiles.json");
             match std::fs::read_to_string(&path) {
                 Ok(text) => match json::parse(&text) {
-                    Ok(Value::Arr(items)) => {
+                    Ok(Value::Array(items)) => {
                         list.clear();
                         for it in items {
                             let id = it.s("id").trim().to_string();
@@ -68,11 +57,6 @@ impl Profiles {
                                 continue;
                             }
                             let is_def = id == DEFAULT_ID;
-                            if !is_def {
-                                let w =
-                                    Arc::new(Watch::load(&dir.join(format!("watch-{id}.json"))));
-                                watches.insert(id.clone(), w);
-                            }
                             list.push(Profile {
                                 id,
                                 name,
@@ -112,50 +96,20 @@ impl Profiles {
         Profiles {
             state: state.map(Path::to_path_buf),
             readonly,
-            inner: Mutex::new(Inner { list, watches }),
-            library: std::sync::OnceLock::new(),
+            inner: Mutex::new(list),
+            library,
         }
-    }
-
-    /// From now on progress is read from the v2 library (`watch_for`); the v1 files stay as
-    /// they were loaded.
-    pub fn attach_library(&self, library: Arc<crate::library::Library>) {
-        let _ = self.library.set(library);
     }
 
     pub fn list(&self) -> Vec<Profile> {
-        self.inner
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .list
-            .clone()
+        self.inner.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
-    /// A profile's progress (an unknown profile reads as the default one): from the v2
-    /// library once attached, keyed by v1 id and read only; else the v1 store.
-    /// Mutations must resolve the exact viewer.
-    pub fn watch_for(&self, id: Option<&str>) -> Arc<Watch> {
-        if let Some(lib) = self.library.get() {
-            let id = self
-                .resolve_id(id)
-                .unwrap_or_else(|| DEFAULT_ID.to_string());
-            return Arc::new(Watch::view(lib.v1_watch_states(&id).unwrap_or_default()));
-        }
-        self.resolve(id)
-            .unwrap_or_else(|| self.resolve(None).unwrap())
-    }
-
-    pub fn resolve(&self, id: Option<&str>) -> Option<Arc<Watch>> {
-        let id = id
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(DEFAULT_ID);
-        self.inner
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .watches
-            .get(id)
-            .cloned()
+    pub fn watch_for(&self, id: Option<&str>) -> Watch {
+        let id = self
+            .resolve_id(id)
+            .unwrap_or_else(|| DEFAULT_ID.to_string());
+        Watch::view(self.library.v1_watch_states(&id).unwrap_or_default())
     }
 
     /// The id of the profile a request names (none: the default one), if it still exists.
@@ -167,64 +121,49 @@ impl Profiles {
         self.inner
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .watches
-            .contains_key(id)
-            .then(|| id.to_string())
-    }
-
-    /// Every profile's id and its v1 progress (as loaded from `watch.json` / `watch-<id>.json`).
-    pub fn v1_watches(&self) -> Vec<(String, Arc<Watch>)> {
-        self.inner
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .watches
             .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect()
+            .any(|p| p.id == id)
+            .then(|| id.to_string())
     }
 
     pub fn create(&self, name: &str) -> Result<Profile, (u16, String)> {
         let name = clean_name(name).map_err(|e| (400, e))?;
         let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        if g.list.len() >= 12 {
+        if g.len() >= 12 {
             return Err((400, "too many profiles".into()));
         }
         // Names can be reused. A late upload must never follow a reused name.
         let id = format!("p-{}", crate::auth::rand_hex(16));
         let profile = Profile {
-            id: id.clone(),
+            id,
             name,
             default: false,
         };
-        let mut list = g.list.clone();
+        let mut list = g.clone();
         list.push(profile.clone());
         self.save(&list)?;
-        let w = self.state.as_ref().map_or_else(Watch::memory, |dir| {
-            Watch::load(&dir.join(format!("watch-{id}.json")))
-        });
-        g.watches.insert(id, Arc::new(w));
-        g.list = list;
+        *g = list;
         Ok(profile)
     }
 
     pub fn rename(&self, id: &str, name: &str) -> Result<Profile, (u16, String)> {
         let name = clean_name(name).map_err(|e| (400, e))?;
         let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let mut list = g.list.clone();
+        let mut list = g.clone();
         let Some(p) = list.iter_mut().find(|p| p.id == id) else {
             return Err((404, "profile not found".into()));
         };
         p.name = name;
         let out = p.clone();
         self.save(&list)?;
-        g.list = list;
+        *g = list;
         Ok(out)
     }
 
     /// Keep deletion serialized with the actual database write, including retries.
     pub(crate) fn with_viewer<T>(&self, id: &str, write: impl FnOnce() -> T) -> Option<T> {
         let g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        g.watches.contains_key(id).then(write)
+        g.iter().any(|p| p.id == id).then(write)
     }
 
     pub fn delete(&self, id: &str) -> Result<(), (u16, String)> {
@@ -232,28 +171,17 @@ impl Profiles {
             return Err((400, "cannot delete the default profile".into()));
         }
         let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let mut list = g.list.clone();
+        let mut list = g.clone();
         list.retain(|p| p.id != id);
-        if list.len() == g.list.len() {
+        if list.len() == g.len() {
             return Err((404, "profile not found".into()));
         }
-        if let Some(lib) = self.library.get() {
-            if self.state.is_some() && lib.path().is_none() {
-                return Err((503, "Library storage unavailable".into()));
-            }
-            lib.delete_profile_history(id, || self.save(&list))?;
-        } else {
-            self.save(&list)?;
+        if self.state.is_some() && self.library.path().is_none() {
+            return Err((503, "Library storage unavailable".into()));
         }
-        g.list = list;
-        g.watches.remove(id);
-        if let Some(dir) = self.state.as_ref().filter(|_| self.library.get().is_none()) {
-            if let Err(e) = std::fs::remove_file(dir.join(format!("watch-{id}.json"))) {
-                if e.kind() != std::io::ErrorKind::NotFound {
-                    eprintln!("core-engine: cleaning up deleted profile {id}: {e}");
-                }
-            }
-        }
+        self.library
+            .delete_profile_history(id, || self.save(&list))?;
+        *g = list;
         Ok(())
     }
 
@@ -267,7 +195,7 @@ impl Profiles {
         let Some(dir) = &self.state else {
             return Ok(());
         };
-        let arr = Value::Arr(list.iter().map(Profile::to_json).collect());
+        let arr = Value::Array(list.iter().map(Profile::to_json).collect());
         write_atomic(&dir.join("profiles.json"), arr.to_json().as_bytes())
             .map_err(|e| (500, format!("Cannot save profiles: {e}")))
     }
@@ -301,7 +229,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
-        let load = || Profiles::load(Some(&dir), Arc::new(Watch::memory()));
+        let load = || {
+            Profiles::load(
+                Some(&dir),
+                Arc::new(crate::library::Library::open(&dir).unwrap()),
+            )
+        };
         let ps = load();
         assert_eq!(ps.list().len(), 1);
         assert_eq!(ps.list()[0].id, DEFAULT_ID);

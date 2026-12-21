@@ -8,6 +8,7 @@
 use crate::auth::{hash_token, rand_bytes, rand_hex, same_secret, Auth};
 use crate::catalog::write_atomic_private;
 use crate::jobj;
+use crate::json::JsonExt;
 use crate::json::{self, Value};
 use std::collections::HashMap;
 use std::net::IpAddr;

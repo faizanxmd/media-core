@@ -15,6 +15,7 @@ use super::store::{
 };
 use super::watch::{available_titles, display_edition, watched_titles, Report, WatchState};
 use super::{Error, Library, Result};
+use crate::json::JsonExt;
 use crate::json::Value;
 use rusqlite::{Connection, OptionalExtension};
 use std::collections::HashSet;
@@ -258,11 +259,11 @@ fn playable_json(
             let m = meta.get_or_insert_with(Value::obj);
             for key in ["poster", "backdrop", "cert", "logo"] {
                 if m.s(key).is_empty() && !show_meta.s(key).is_empty() {
-                    m.set(key, show_meta.s(key));
+                    m.push(key, show_meta.s(key));
                 }
             }
             if !show_meta.s("title").is_empty() {
-                v.set("show", show_meta.s("title"));
+                v.push("show", show_meta.s("title"));
             }
         }
     }
@@ -452,26 +453,6 @@ impl Library {
         resolve(&self.lock(), v1_id)
     }
 
-    /// Every v1 id given to a title or its files.
-    pub fn v1_aliases_of(&self, title_id: &str) -> Result<Vec<V1Alias>> {
-        let c = self.lock();
-        let mut st = c.prepare_cached(
-            "SELECT v1_id, kind, title_id, edition_id, file_id, rel_path FROM v1_aliases \
-             WHERE title_id = ?1 ORDER BY rowid",
-        )?;
-        let rows = st.query_map([title_id], |r| {
-            Ok(V1Alias {
-                v1_id: r.get(0)?,
-                kind: r.get(1)?,
-                title_id: r.get(2)?,
-                edition_id: r.get(3)?,
-                file_id: r.get(4)?,
-                rel_path: r.get(5)?,
-            })
-        })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
-    }
-
     /// The v1 id a title is shown under.
     pub fn v1_id_of(&self, profile_id: Option<&str>, title_id: &str) -> Result<String> {
         let c = self.lock();
@@ -487,11 +468,6 @@ impl Library {
     /// Films the server can play, as v1 grid items (sorted by title).
     pub fn v1_movies(&self, profile_id: Option<&str>) -> Result<Vec<Value>> {
         self.v1_list(profile_id, TitleKind::Movie, None)
-    }
-
-    /// Shows with an episode the server can play, as v1 grid items (sorted by title).
-    pub fn v1_shows(&self, profile_id: Option<&str>) -> Result<Vec<Value>> {
-        self.v1_list(profile_id, TitleKind::Show, None)
     }
 
     pub(crate) fn v1_list(

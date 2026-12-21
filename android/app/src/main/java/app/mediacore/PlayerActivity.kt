@@ -8,7 +8,6 @@ import android.media.session.MediaSession
 import android.media.session.PlaybackState
 import android.graphics.Color
 import android.graphics.Typeface
-import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -34,7 +33,6 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
-import androidx.media3.common.TrackSelectionParameters
 import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.AspectRatioFrameLayout
@@ -42,24 +40,18 @@ import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
 import androidx.media3.ui.SubtitleView
 import app.mediacore.player.CorePlayer
-import app.mediacore.player.CorePrewarm
+import app.mediacore.player.PlaybackSession
 import app.mediacore.player.PlayerHelpers
 import app.mediacore.core.Api
 import app.mediacore.core.authHeaderLines
 import app.mediacore.core.itemTitles
 import app.mediacore.core.langKey
 import app.mediacore.core.langName
-import app.mediacore.core.startPosMs
-import app.mediacore.core.PlaybackReports
-import app.mediacore.core.Viewer
 import app.mediacore.core.Item
 import app.mediacore.core.Offline
 import app.mediacore.core.ThumbStore
-import app.mediacore.core.mins
-import app.mediacore.core.objects
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.cancel
-import app.mediacore.core.MissingDownload
 import app.mediacore.core.PlaybackQueue
 import androidx.lifecycle.withStarted
 import kotlinx.coroutines.launch
@@ -86,13 +78,11 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
     private val ease = android.view.animation.PathInterpolator(0.2f, 0f, 0f, 1f)
     private val st = PlayerState()
     private var tv = false
-    private val queue = mutableListOf<JSONObject>()
+    private lateinit var session: PlaybackSession
+    private val queue get() = session.queue
     private val ui = Handler(Looper.getMainLooper())
-    private var currentId = ""
-    private var finishedCurrent = false
+    private val currentId get() = session.currentId
     private var released = false
-    private lateinit var reports: PlaybackReports
-    private val localIds = mutableSetOf<String>() // playing a downloaded copy
     private var dismissedNext = "" // Back on the next-episode card: let the credits run
     private var nextLeftMs = 0L
     private var lastTick = 0L
@@ -121,7 +111,6 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
     private var uiWarningSince = 0L // when a TV warning note became visible (0 when hidden)
     private var uiWarningKind: String? = null
     private var uiFreezeSince = 0L // when silentFreeze became active (0 when not frozen)
-    private var warmedNext: String? = null // the next episode's address, made ready near the end (CorePrewarm)
     private val retryRun = Runnable {
         if (released || st.error != null) return@Runnable
         val pos = player.currentPosition.coerceAtLeast(0L)
@@ -147,7 +136,7 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
     private var scrubbedLive = false // a scrub is showing: the next landing ends it
     private var lastLiveMs = -1L
 
-    private val current get() = queue.firstOrNull { it.optString("id") == currentId }
+    private val current get() = session.current
 
     private val report10s = object : Runnable {
         override fun run() {
@@ -300,38 +289,8 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         }
         st.nextLeft = if (st.offer?.kind == "next") nextLeftMs.coerceIn(0, 10_000) else 0
         lastTick = now
-        warmNext(rawPos, dur)
+        if (st.firstFrame && st.error == null && current?.optString("type") == "episode") session.warmNext(player, rawPos, dur)
         syncMediaSession(shownPos, dur)
-    }
-
-    /**
-     * In an episode's last minute, the next one is made ready in the background (connected, opened, its first
-     * seconds loaded), so Next or the countdown brings its picture up at once: the player takes that session over.
-     * Moving back out of the last stretch lets it go, as does leaving the player.
-     */
-    private fun warmNext(pos: Long, dur: Long) {
-        if (dur <= 0 || !st.firstFrame || st.error != null) return
-        val left = dur - pos
-        warmedNext?.let {
-            if (left > NEXT_WARM_MS + 30_000L) { CorePrewarm.cancel(it); warmedNext = null }
-            return
-        }
-        if (left > NEXT_WARM_MS || !player.hasNextMediaItem()) return
-        if (current?.optString("type") != "episode") return
-        // the very item the player will open next, so it finds this session by its address
-        val media = player.getMediaItemAt(player.nextMediaItemIndex)
-        val uri = media.localConfiguration?.uri ?: return
-        if (uri.scheme == "file" || !CorePlayer.canOpen(uri)) return // a downloaded copy needs no warming
-        warmedNext = uri.toString()
-        // the next episode opens with these same choices (CorePlayer clears only the per-track overrides)
-        CorePrewarm.warm(this, uri.toString(), 0, { authHeaderLines(uri) }, CorePlayer.prefLines(player.trackSelectionParameters), CorePlayer.sidecarLines(media))
-    }
-
-    /** Lets the next episode's session go, unless [keep] is the address now playing (the player took it over). */
-    private fun dropWarmNext(keep: String? = null) {
-        val w = warmedNext ?: return
-        warmedNext = null
-        if (w != keep) CorePrewarm.cancel(w)
     }
 
     /** Skip Intro inside the intro; the next-episode card in the credits / last 40 s of an episode. */
@@ -384,7 +343,6 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
             }
         }
     }
-
 
     override fun togglePlay() {
         clearTapOrigin()
@@ -629,8 +587,7 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         when (st.offer?.kind) {
             "intro" -> current?.optJSONObject("intro")?.let { seekSync((it.optDouble("end") * 1000).toLong()) }
             "next" -> {
-                send(currentId, 0, 0, ended = true)
-                finishedCurrent = true
+                session.complete()
                 player.seekToNextMediaItem()
             }
         }
@@ -722,21 +679,13 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
 
     /** The queue as a list to jump around in (episodes of the show). */
     private fun buildEpisodes() {
-        st.episodes = if (queue.size < 2) emptyList() else queue.mapIndexed { i, j ->
-            val dur = j.optJSONObject("info")?.optDouble("dur", 0.0) ?: 0.0
-            TrackOption(
-                "${j.optInt("episode")}. ${j.optString("title")}",
-                dur.takeIf { it > 0 }?.let { mins((it * 1000).toLong()) } ?: "",
-                j.optString("id") == currentId,
-                Api.img(j.optJSONObject("meta")?.optString("still")?.ifEmpty { null }, "w500"),
-            ) {
-                st.sheet = null
-                if (j.optString("id") != currentId) {
-                    report(false)
-                    player.seekTo(i, 0)
-                }
-                st.mode = Mode.Hidden
+        st.episodes = session.episodes { index, changed ->
+            st.sheet = null
+            if (changed) {
+                report(false)
+                player.seekTo(index, 0)
             }
+            st.mode = Mode.Hidden
         }
     }
 
@@ -758,52 +707,24 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         }
 
         Api.init(this)
-        val viewer = Api.viewer()
-        reports = PlaybackReports(Viewer(
-            intent.getStringExtra("serverScope") ?: viewer.server,
-            intent.getStringExtra("viewer") ?: viewer.profile,
-        ))
+        session = PlaybackSession(this, savedInstanceState)
         Px.init(this)
         Offline.init(this, overMetered = true)
-        resumeIndex = savedInstanceState?.getInt("index") ?: intent.getIntExtra("index", 0)
-        resumePosition = savedInstanceState?.getLong("pos") ?: intent.getLongExtra("pos", 0L)
-        resumePlaying = savedInstanceState?.getBoolean("playing", true) ?: true
         scope.launch {
-            val result = PlaybackQueue.prepare(this@PlayerActivity, intent, Companion::itemFor)
-            val prepared = result.getOrNull()
-            lifecycle.withStarted {
-                if (isFinishing) return@withStarted
-                if (prepared == null || resumeIndex !in prepared.entries.indices) {
-                    val message = if (result.exceptionOrNull() is MissingDownload)
-                        "Offline copy unavailable. Download it again." else "Reopen this title to play it."
-                    android.widget.Toast.makeText(this@PlayerActivity, message, android.widget.Toast.LENGTH_LONG).show()
-                    finish()
-                } else {
-                    queue.addAll(prepared.entries)
-                    localIds.addAll(prepared.localIds)
-                    initializePlayer(resumeIndex, resumePosition, prepared.items)
-                }
-            }
+            val result = session.prepare()
+            lifecycle.withStarted { session.start(result, ::initializePlayer) }
         }
     }
 
-    private var resumeIndex = 0
-    private var resumePosition = 0L
-    private var resumePlaying = true
-
     private fun rememberPlayback() {
         if (!::player.isInitialized || released) return
-        resumeIndex = player.currentMediaItemIndex
-        resumePosition = if (st.mode == Mode.Scrub) holdOrigin else player.currentPosition.coerceAtLeast(0L)
-        resumePlaying = player.playWhenReady
+        session.remember(player, if (st.mode == Mode.Scrub) holdOrigin else player.currentPosition, player.playWhenReady)
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         rememberPlayback()
-        outState.putInt("index", resumeIndex)
-        outState.putLong("pos", resumePosition)
-        outState.putBoolean("playing", resumePlaying)
+        session.save(outState)
     }
 
     private fun initializePlayer(index: Int, startPos: Long, items: List<MediaItem>) {
@@ -816,7 +737,6 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         player = newPlayer()
         setupMediaSession()
         buildViews()
-        currentId = queue[index].optString("id")
         showTitle(queue[index])
         loadThumbs(queue[index])
         buildEpisodes()
@@ -860,7 +780,7 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         applyLanguagePrefs(queue[index])
         player.setMediaItems(items, index, pos)
         player.prepare()
-        player.playWhenReady = resumePlaying
+        player.playWhenReady = session.playing
     }
 
     // ---------- per-show audio/subtitle language memory ----------
@@ -874,39 +794,9 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
     // ---------- the audio & subtitles menu ----------
 
     private fun buildTrackOptions(tracks: Tracks) {
-        val audio = mutableListOf<TrackOption>()
-        val text = mutableListOf<TrackOption>()
-        var anyText = false
-        for (g in tracks.groups) {
-            for (i in 0 until g.length) {
-                if (!g.isTrackSupported(i)) continue
-                val f = g.getTrackFormat(i)
-                val sel = g.isTrackSelected(i)
-                when (g.type) {
-                    C.TRACK_TYPE_AUDIO -> audio += TrackOption(langName(f.language, f.label), PlayerHelpers.audioDetail(f), sel) { pickAudio(g, i) }
-                    C.TRACK_TYPE_TEXT -> {
-                        if (sel) anyText = true
-                        text += TrackOption(langName(f.language, f.label), textDetail(f), sel) { pickText(g, i) }
-                    }
-                }
-            }
-        }
-        // two rows still alike ("English", "English"): number them, so each one can be told apart and picked
-        val dupes = text.groupingBy { it.title to it.detail }.eachCount().filterValues { it > 1 }.keys
-        if (dupes.isNotEmpty()) {
-            val seen = mutableMapOf<Pair<String, String>, Int>()
-            for (k in text.indices) {
-                val o = text[k]
-                val key = o.title to o.detail
-                if (key !in dupes) continue
-                val n = (seen[key] ?: 0) + 1
-                seen[key] = n
-                text[k] = TrackOption(o.title, listOf(o.detail, "Track $n").filter { it.isNotEmpty() }.joinToString(" · "), o.selected, o.image, o.pick)
-            }
-        }
-        if (text.isNotEmpty()) text.add(0, TrackOption("Off", "", !anyText) { pickText(null, 0) })
-        st.audio = audio
-        st.text = text
+        val menu = session.tracks(tracks, ::textDetail, ::pickAudio, ::pickText)
+        st.audio = menu.audio
+        st.text = menu.text
         st.combos = combos(tracks)
     }
 
@@ -1105,16 +995,11 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
 
     private val listener = object : Player.Listener {
         override fun onMediaItemTransition(item: MediaItem?, reason: Int) {
-            if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO && currentId.isNotEmpty()) {
-                send(currentId, 0, 0, ended = true) // the previous episode played to the end
-            }
-            val changed = item?.mediaId != currentId
-            currentId = item?.mediaId ?: ""
-            finishedCurrent = false
+            val changed = session.transition(item, reason)
             current?.let { showTitle(it); loadThumbs(it) }
             buildEpisodes()
             if (changed) {
-                dropWarmNext(keep = item?.localConfiguration?.uri?.toString())
+                session.dropWarmNext(keep = item?.localConfiguration?.uri?.toString())
                 navigatedAt = 0L
                 bufferSince = 0L
                 uiSpinnerSince = 0L
@@ -1158,8 +1043,7 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         override fun onPlaybackStateChanged(state: Int) {
             refresh()
             if (state == Player.STATE_ENDED) {
-                finishedCurrent = true
-                send(currentId, 0, 0, ended = true)
+                session.complete()
                 finish()
             }
         }
@@ -1224,15 +1108,7 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
     }
 
     private fun report(ended: Boolean) {
-        if (currentId.isEmpty() || finishedCurrent || released) return
-        val dur = player.duration.takeIf { it != C.TIME_UNSET && it > 0 } ?: 0
-        // while the picture strip is up the film sits at a preview, not where you are: report where you were
-        val pos = if (st.mode == Mode.Scrub) holdOrigin else player.currentPosition
-        send(currentId, pos, dur, ended)
-    }
-
-    private fun send(id: String, pos: Long, dur: Long, ended: Boolean) {
-        Offline.report(reports.owner, reports.next(id, pos, dur, ended), id in localIds)
+        if (!released) session.report(if (st.mode == Mode.Scrub) holdOrigin else player.currentPosition, player.duration, ended)
     }
 
     // ---------- remote control ----------
@@ -1449,7 +1325,7 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         mediaSession?.isActive = false
         mediaSession?.release()
         mediaSession = null
-        dropWarmNext() // leaving before the next episode: its connection and thread go now
+        session.dropWarmNext() // leaving before the next episode: its connection and thread go now
         st.thumbs?.release()
         scope.cancel()
         ui.removeCallbacksAndMessages(null)
@@ -1461,56 +1337,13 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         /** After a seek or skip: this long with no sign of loading, then a spinner alone until [NAV_NOTE_MS]. */
         private const val NAV_QUIET_MS = 1_500L
         private const val NAV_NOTE_MS = 4_000L
-        /** The next episode is made ready this long before the current one ends. */
-        private const val NEXT_WARM_MS = 60_000L
-
-
-        /** What the player opens for an item: a downloaded copy, else the server's stream (core:// when it offers it). */
-        private fun itemFor(j: JSONObject, local: java.io.File?): MediaItem {
-            val id = j.optString("id")
-            val subs = j.optJSONArray("subs").objects().mapIndexed { n, s ->
-                val subUri = if (local != null) Offline.localSub(id, n)?.let { Uri.fromFile(it) } else null
-                MediaItem.SubtitleConfiguration.Builder(subUri ?: Uri.parse(Api.sub(id, n)))
-                    .setMimeType(PlayerHelpers.subMimeType(s.optString("mime")))
-                    .setLanguage(s.optString("lang").ifEmpty { null })
-                    .setLabel(s.optString("label"))
-                    .setSelectionFlags(if (s.optBoolean("forced")) C.SELECTION_FLAG_FORCED else 0)
-                    .build()
-            }
-            val (title, sub) = itemTitles(j)
-            val uri = local?.let { Uri.fromFile(it) } ?: Uri.parse(Api.playbackUrl(id))
-            return PlayerHelpers.mediaItem(id, uri, title, sub, subs)
-        }
-
-        /**
-         * Instant start: makes [item] ready to play from where Play would start it, in the background, so pressing
-         * Play brings the picture up at once (the player takes this session over). Returns the address warmed, for
-         * [CorePrewarm.cancel] when the page closes without Play; null when there's nothing to warm (a downloaded copy).
-         */
-        suspend fun prewarm(ctx: Context, item: Item, fromStart: Boolean = false): String? {
-            if (Api.base.isEmpty() || kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { Offline.localVideo(item.id) != null }) return null
-            val media = itemFor(item.raw, null)
-            val uri = media.localConfiguration?.uri ?: return null
-            if (!CorePlayer.canOpen(uri)) return null
-            val params = PlayerHelpers.languageParams(ctx, langKey(item.raw), TrackSelectionParameters.getDefaults(ctx))
-            CorePrewarm.warm(ctx, uri.toString(), startPosMs(item, fromStart), { authHeaderLines(uri) }, CorePlayer.prefLines(params), CorePlayer.sidecarLines(media))
-            return uri.toString()
-        }
+        suspend fun prewarm(ctx: Context, item: Item, fromStart: Boolean = false) =
+            PlaybackSession.prewarm(ctx, item, fromStart)
 
         suspend fun play(ctx: Context, queue: List<Item>, index: Int, fromStart: Boolean = false, logo: String? = null) {
-            val start = queue.getOrNull(index) ?: return
-            val pos = startPosMs(start, fromStart)
-            val viewer = Api.viewer()
-            val launched = PlaybackQueue.launch(
-                ctx, Intent(ctx, PlayerActivity::class.java)
-                    .putExtra("serverScope", viewer.server)
-                    .putExtra("viewer", viewer.profile)
-                    .putExtra("index", index)
-                    .putExtra("pos", pos)
-                    .putExtra("logo", logo),
-                queue,
-            )
-            check(launched) // Home restores the screen if launch failed during its fade.
+            if (index !in queue.indices) return
+            val intent = Intent(ctx, PlayerActivity::class.java).putExtra("logo", logo)
+            check(PlaybackSession.launch(ctx, intent, queue, index, fromStart))
         }
     }
 }

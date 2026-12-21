@@ -1,9 +1,8 @@
 //! TorBox cloud-torrent client: the account's files, links to stream them, and release search.
 //!
-//! API calls go through `curl` with `--config -` on stdin so API keys never appear in process
-//! listings, matching `probe.rs` and `tmdb.rs`. Playing a file is Core Player's own network
-//! reader (`coreplayer::io::HttpSource`) on the link TorBox hands out, renewed when it expires.
-
+//! API calls use the server HTTP pool. Playback uses Core Player's renewable HTTP source.
+use crate::fetch::{api, has_control_char, url_encode as percent_encode, Body};
+use crate::json::JsonExt;
 mod torrentio;
 mod types;
 
@@ -32,9 +31,9 @@ const DEFAULT_BASE: &str = "https://api.torbox.app";
 const TORRENTIO_BASE: &str = "https://torrentio.strem.fun";
 const DEEPSEEK_CHAT_URL: &str = "https://api.deepseek.com/chat/completions";
 const DEEPSEEK_MODEL: &str = "deepseek-flash";
-const API_TIMEOUT_SECS: &str = "25";
+const API_TIMEOUT_SECS: u64 = 25;
 /// How long one instruction may take to read before the manager falls back to basic matching.
-const DEEPSEEK_TIMEOUT_SECS: &str = "20";
+const DEEPSEEK_TIMEOUT_SECS: u64 = 20;
 /// One stream's blocks: the size the engine's demuxers read in.
 const STREAM_BLOCK: usize = 256 << 10;
 /// Bytes one stream keeps in memory: read-ahead plus what was just played.
@@ -385,7 +384,7 @@ impl TorBox {
     ) -> Option<(String, i32)> {
         let sys = "Extract the clean official English movie title and 4-digit release year from a torrent filename (translate foreign titles like Russian/Japanese/French/Hindi into their official English TMDB title). Return ONLY JSON: {\"title\":\"English Title\",\"year\":2016}";
         let usr = format!("Filename: {file_name}\nGuessed: {guessed}");
-        let raw = self.ask_deepseek_json(sys, &usr, 256, "20").ok()?;
+        let raw = self.ask_deepseek_json(sys, &usr, 256, 20).ok()?;
         let content = raw.trim();
         let clean = content
             .strip_prefix("```json")
@@ -421,7 +420,7 @@ impl TorBox {
             system,
             user,
             512,
-            if search { "6" } else { DEEPSEEK_TIMEOUT_SECS },
+            if search { 6 } else { DEEPSEEK_TIMEOUT_SECS },
         )
     }
 
@@ -431,7 +430,7 @@ impl TorBox {
         system: &str,
         user: &str,
         max_tokens: i64,
-        timeout_secs: &str,
+        timeout_secs: u64,
     ) -> Result<String, String> {
         let key = self
             .deepseek_key
@@ -450,12 +449,10 @@ impl TorBox {
                 crate::jobj! { "role" => "user", "content" => user },
             ],
         };
-        let raw = curl_request_timeout(
+        let raw = api(
             &self.deepseek_url,
-            "POST",
             Some(&key),
-            None,
-            Some(&body.to_json()),
+            Body::Json(&body.to_json()),
             timeout_secs,
         )
         .map_err(|_| "DeepSeek could not be reached".to_string())?;
@@ -563,7 +560,7 @@ impl TorBox {
             {
                 if let Ok(val) = json::parse(&text) {
                     let mut cache = tb.enrich_cache.lock().unwrap_or_else(|p| p.into_inner());
-                    for (k, v) in val.members() {
+                    for (k, v) in val.as_object().into_iter().flatten() {
                         cache.insert(k.clone(), EnrichedMeta::from_json(v));
                     }
                 }
@@ -575,14 +572,6 @@ impl TorBox {
 
     /// `load` against other API addresses (offline tests): TorBox, the release index and the
     /// DeepSeek chat endpoint.
-    pub fn load_with_base(
-        explicit: Option<String>,
-        state: Option<&Path>,
-        base: Option<String>,
-    ) -> Option<Arc<TorBox>> {
-        TorBox::load_with_upstreams(explicit, state, base, None, None)
-    }
-
     pub fn load_with_upstreams(
         explicit: Option<String>,
         state: Option<&Path>,
@@ -710,9 +699,9 @@ impl TorBox {
     /// Lists all torrents on the TorBox account, newest first, with video files flagged.
     pub fn my_list(&self) -> Result<Vec<Torrent>, String> {
         let url = format!("{}/v1/api/torrents/mylist?bypass_cache=true", self.base);
-        let body = curl_request(&url, "GET", Some(&self.api_key), None, None)?;
+        let body = api(&url, Some(&self.api_key), Body::Get, API_TIMEOUT_SECS)?;
         let root = parse_api_json(&body)?;
-        let Some(Value::Arr(items)) = root.get("data") else {
+        let Some(Value::Array(items)) = root.get("data") else {
             return Err("missing torrent list".into());
         };
         let mut out = Vec::with_capacity(items.len());
@@ -725,9 +714,9 @@ impl TorBox {
                     || torrent.files.is_empty()
                     || item.get("files").is_some_and(|files| {
                         files.arr().iter().any(|f| {
-                            f.get("id").and_then(Value::num).is_none()
+                            f.get("id").and_then(Value::as_f64).is_none()
                                 || (f.s("name").is_empty() && f.s("short_name").is_empty())
-                                || f.get("size").and_then(Value::num).is_none()
+                                || f.get("size").and_then(Value::as_f64).is_none()
                         })
                     }))
             {
@@ -827,16 +816,6 @@ impl TorBox {
             .find(|it| it.torrent_id == tid && it.file_id == fid)
     }
 
-    /// Looks up cached file size without making a blocking `get_torrent` API round-trip.
-    pub fn cached_file_size(self: &Arc<TorBox>, torrent_id: u64, file_id: u64) -> Option<u64> {
-        self.list_cached()
-            .into_iter()
-            .find(|t| t.id == torrent_id)
-            .and_then(|t| t.files.into_iter().find(|f| f.id == file_id))
-            .map(|f| f.size)
-            .filter(|&n| n > 0)
-    }
-
     /// Requests a direct HTTPS CDN link for `(torrent_id, file_id)`, optionally bypassing the
     /// in-memory cache and resolving any TorBox redirect once so seeks hit the final CDN directly.
     pub fn request_dl_resolved(
@@ -858,11 +837,11 @@ impl TorBox {
             self.base,
             percent_encode(&self.api_key)
         );
-        let body = curl_request(&url, "GET", None, None, None)?;
+        let body = api(&url, None, Body::Get, API_TIMEOUT_SECS)?;
         let root = parse_api_json(&body)?;
         let raw_link = root
             .get("data")
-            .and_then(Value::str)
+            .and_then(Value::as_str)
             .unwrap_or("")
             .trim()
             .to_string();
@@ -909,7 +888,7 @@ impl TorBox {
             "{}/v1/api/torrents/mylist?id={torrent_id}&bypass_cache=true",
             self.base
         );
-        let body = curl_request(&url, "GET", Some(&self.api_key), None, None)?;
+        let body = api(&url, Some(&self.api_key), Body::Get, API_TIMEOUT_SECS)?;
         let root = parse_api_json(&body)?;
         let Some(data) = root.get("data") else {
             return Ok(None);
@@ -947,14 +926,15 @@ impl TorBox {
         if only_if_cached {
             form.push(("add_only_if_cached".to_string(), "true".to_string()));
         }
-        let body = curl_request(&url, "POST", Some(&self.api_key), Some(&form), None)?;
+        let body = api(
+            &url,
+            Some(&self.api_key),
+            Body::Form(&form),
+            API_TIMEOUT_SECS,
+        )?;
         let root = parse_api_json(&body)?;
         let data = root.get("data");
-        let torrent_id = data
-            .map(|d| d.n("torrent_id"))
-            .filter(|&n| n > 0.0)
-            .map(|n| n as u64)
-            .unwrap_or(0);
+        let torrent_id = data.and_then(|d| d["torrent_id"].as_u64()).unwrap_or(0);
         let hash = data.map(|d| d.s("hash").to_string()).unwrap_or_default();
         let detail = root.s("detail").to_string();
         self.invalidate_list();
@@ -973,13 +953,12 @@ impl TorBox {
     /// Deletes a torrent from the TorBox account to free up cloud slots.
     pub fn delete_torrent(&self, torrent_id: u64) -> Result<(), String> {
         let url = format!("{}/v1/api/torrents/controltorrent", self.base);
-        let payload = crate::jobj! { "torrent_id" => torrent_id as i64, "operation" => "delete" };
-        let body = curl_request(
+        let payload = crate::jobj! { "torrent_id" => torrent_id, "operation" => "delete" };
+        let body = api(
             &url,
-            "POST",
             Some(&self.api_key),
-            None,
-            Some(&payload.to_json()),
+            Body::Json(&payload.to_json()),
+            API_TIMEOUT_SECS,
         )?;
         let _ = parse_api_json(&body)?;
         self.dl_cache
@@ -1005,7 +984,7 @@ impl TorBox {
             "{}/v1/api/torrents/checkcached?hash={joined}&format=list",
             self.base
         );
-        let body = curl_request(&url, "GET", Some(&self.api_key), None, None)?;
+        let body = api(&url, Some(&self.api_key), Body::Get, API_TIMEOUT_SECS)?;
         let root = parse_api_json(&body)?;
         let mut cached = Vec::new();
         if let Some(data) = root.get("data") {
@@ -1056,7 +1035,7 @@ impl TorBox {
         } else {
             format!("{}/stream/movie/{imdb}.json", self.torrentio_base)
         };
-        let body = curl_request(&url, "GET", None, None, None)?;
+        let body = api(&url, None, Body::Get, API_TIMEOUT_SECS)?;
         let mut releases = parse_torrentio_streams(&body)?;
         let hashes: Vec<String> = releases.iter().map(|r| r.hash.clone()).collect();
         if !hashes.is_empty() {
@@ -1154,20 +1133,6 @@ fn pick_video_file<'a>(t: &'a Torrent, preferred: &str) -> Option<&'a TorrentFil
         .or_else(|| t.files.iter().find(|f| f.is_video))
 }
 
-use crate::fetch::{
-    curl_request as curl_request_timeout, has_control_char, url_encode as percent_encode,
-};
-
-fn curl_request(
-    url: &str,
-    method: &str,
-    bearer: Option<&str>,
-    form: Option<&[(String, String)]>,
-    json_body: Option<&str>,
-) -> Result<Vec<u8>, String> {
-    curl_request_timeout(url, method, bearer, form, json_body, API_TIMEOUT_SECS)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1199,7 +1164,7 @@ mod tests {
 
     #[test]
     fn my_list_parses_and_sorts_video_files() {
-        let body = r#"{"success":true,"data":[{"id":10,"name":"Example.2024","hash":"abc","size":5000,"progress":1.0,"download_state":"cached","cached":true,"download_present":true,"files":[{"id":1,"name":"Example/readme.txt","short_name":"readme.txt","size":100},{"id":2,"name":"Example/Example.2024.mkv","short_name":"Example.2024.mkv","size":4900}]}]}"#;
+        let body = r#"{"success":true,"data":[{"id":9007199254740993,"name":"Example.2024","hash":"abc","size":5000,"progress":1.0,"download_state":"cached","cached":true,"download_present":true,"files":[{"id":1,"name":"Example/readme.txt","short_name":"readme.txt","size":100},{"id":2,"name":"Example/Example.2024.mkv","short_name":"Example.2024.mkv","size":4900}]}]}"#;
         let reply = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
@@ -1208,7 +1173,7 @@ mod tests {
         let tb = TorBox::with_base(base, "test-key".into());
         let list = tb.my_list().unwrap();
         assert_eq!(list.len(), 1);
-        assert_eq!(list[0].id, 10);
+        assert_eq!(list[0].id, 9_007_199_254_740_993);
         assert!(list[0].cached);
         assert!(list[0].ready);
         assert_eq!(list[0].files[0].id, 2);

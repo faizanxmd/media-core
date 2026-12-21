@@ -1,6 +1,7 @@
 //! Idle background workers: v2 scrub thumbnail generation, diagnostics, and cloud head/resume warming.
 
 use super::App;
+use crate::json::JsonExt;
 use crate::library::Library;
 use coreplayer::io::{ByteSource, CachedFile, FileSource, ReadTier, Source};
 use std::collections::HashMap;

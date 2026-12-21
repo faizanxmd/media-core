@@ -7,6 +7,7 @@
 //! film's active (letterboxed) aspect ratio needs decoded pictures; the background worker
 //! finds it later with [`detect_active_aspect`] and keeps it beside the entry (`arv`).
 
+use crate::json::JsonExt;
 use crate::json::Value;
 use crate::thumbs::{polite_ffmpeg, run_preemptible, RunOutcome};
 use coreplayer::codec::{audio, nal};
@@ -153,14 +154,14 @@ fn from_media_info_with(
                 }
             })
             .collect();
-        out.push("tracks", Value::Arr(tracks));
+        out.push("tracks", Value::Array(tracks));
 
         if audios.iter().any(|t| !t.name.is_empty()) {
             let titles: Vec<Value> = audios
                 .iter()
                 .map(|t| Value::from(t.name.as_str()))
                 .collect();
-            out.push("track_titles", Value::Arr(titles));
+            out.push("track_titles", Value::Array(titles));
         }
     }
 
@@ -179,7 +180,7 @@ fn from_media_info_with(
         if !langs.is_empty() {
             out.push(
                 "subs",
-                Value::Arr(langs.into_iter().map(Value::from).collect()),
+                Value::Array(langs.into_iter().map(Value::from).collect()),
             );
         }
     }
@@ -218,7 +219,7 @@ fn from_media_info_with(
                 crate::jobj! { "start" => start, "end" => end, "title" => c.title.as_str() }
             })
             .collect();
-        out.push("chapters", Value::Arr(chs));
+        out.push("chapters", Value::Array(chs));
     }
 
     let container_ext = path
@@ -236,7 +237,7 @@ fn from_media_info_with(
             .iter()
             .map(|t| Value::from(codec_short(&t.codec)))
             .collect();
-        out.push("acodecs", Value::Arr(acodecs));
+        out.push("acodecs", Value::Array(acodecs));
     }
 
     if subs
@@ -757,7 +758,7 @@ pub fn fill_missing(
         } else {
             match entry
                 .and_then(|e| e.get("info"))
-                .filter(|v| matches!(v, Value::Obj(_)))
+                .filter(|v| matches!(v, Value::Object(_)))
             {
                 Some(v) => v.clone(),
                 None => match probe_file(file, it.size) {
@@ -800,7 +801,7 @@ pub fn fill_missing(
                 break;
             }
             Aspect::Ratio(ar) => {
-                info.set("ar", ar);
+                info.push("ar", ar);
                 crate::catalog::save_mediainfo_entries(
                     state,
                     &[(key.to_string(), it.size, it.added, info, Some(AR_VERSION))],
@@ -1016,7 +1017,7 @@ mod tests {
         assert_eq!(v.s("audio"), "DTS-HD MA 5.1");
         assert_eq!(v.s("acodec"), "dts");
         assert_eq!(v.s("container"), "mkv");
-        assert_eq!(v.get("pgs").and_then(Value::bool), Some(true));
+        assert_eq!(v.get("pgs").and_then(Value::as_bool), Some(true));
         assert_eq!(v.n("w") as i64, 3840);
         assert_eq!(v.n("h") as i64, 2160);
         assert_eq!(v.n("mbps"), 20.0);
@@ -1027,7 +1028,7 @@ mod tests {
             .unwrap()
             .arr()
             .iter()
-            .filter_map(Value::str)
+            .filter_map(Value::as_str)
             .collect();
         assert_eq!(
             tracks,
@@ -1046,7 +1047,7 @@ mod tests {
             .unwrap()
             .arr()
             .iter()
-            .filter_map(Value::str)
+            .filter_map(Value::as_str)
             .collect();
         assert_eq!(subs, vec!["English", "Hindi"]);
     }

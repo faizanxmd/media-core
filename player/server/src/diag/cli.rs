@@ -1,5 +1,6 @@
 //! Human-readable summary, replayable scenario exporter, and local HTTP fetch for `core-engine diag`.
 
+use crate::json::JsonExt;
 use crate::json::Value;
 use std::time::Duration;
 
@@ -42,7 +43,7 @@ pub fn summary(v: &Value) -> String {
                 },
                 c.s("outcome")
             );
-            if c.get("first_frame_ms").and_then(Value::num).is_some() {
+            if c.get("first_frame_ms").and_then(Value::as_f64).is_some() {
                 line += &format!(" start={:.1}s", c.n("first_frame_ms") / 1000.0);
             }
             for k in ["seeks", "stalls", "errors"] {
@@ -91,7 +92,7 @@ pub fn summary(v: &Value) -> String {
                 "" => "local",
                 d => d,
             },
-            e.get("open").and_then(Value::bool).unwrap_or(false),
+            e.get("open").and_then(Value::as_bool).unwrap_or(false),
             mb(e.n("media_bytes_sent")),
             upstream_text(e),
             match e.s("end") {
@@ -139,12 +140,12 @@ pub fn scenario(v: &Value, id: &str) -> Option<String> {
     for e in c.get("events").map(Value::arr).unwrap_or_default() {
         let f = e.arr();
         let (Some(ms), Some(kind)) = (
-            f.first().and_then(Value::num),
-            f.get(1).and_then(Value::str),
+            f.first().and_then(Value::as_f64),
+            f.get(1).and_then(Value::as_str),
         ) else {
             continue;
         };
-        let detail = f.get(2).and_then(Value::str).unwrap_or("");
+        let detail = f.get(2).and_then(Value::as_str).unwrap_or("");
         if COMMANDS.contains(&kind) {
             let arg = detail
                 .split_once('=')
@@ -161,25 +162,23 @@ pub fn scenario(v: &Value, id: &str) -> Option<String> {
 
 /// Asks the engine on this computer (`addr`, its HTTP API) for `/api/v2/diag`.
 pub fn fetch_local(addr: &str, token: Option<&str>) -> Result<Value, String> {
-    use std::io::{Read, Write};
-    let mut s = std::net::TcpStream::connect(addr).map_err(|e| format!("{addr}: {e}"))?;
-    let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
-    let auth = token.map_or(String::new(), |t| format!("Authorization: Bearer {t}\r\n"));
-    write!(
-        s,
-        "GET /api/v2/diag HTTP/1.1\r\nHost: localhost\r\n{auth}Connection: close\r\n\r\n"
-    )
-    .map_err(|e| e.to_string())?;
-    let mut resp = String::new();
-    s.read_to_string(&mut resp).map_err(|e| e.to_string())?;
-    let (head, body) = resp.split_once("\r\n\r\n").ok_or("no answer")?;
-    let status = head.split(' ').nth(1).unwrap_or("");
-    if status != "200" {
+    use crate::fetch;
+    let mut req = fetch::local()
+        .get(format!("http://{addr}/api/v2/diag"))
+        .header("Host", "localhost")
+        .timeout(Duration::from_secs(10));
+    if let Some(t) = token {
+        req = req.bearer_auth(t);
+    }
+    let response = fetch::send(req).map_err(|e| e.to_string())?;
+    let status = response.status().as_u16();
+    let raw = fetch::bytes(response, 16 << 20).map_err(|e| e.to_string())?;
+    let body = std::str::from_utf8(&raw).map_err(|e| e.to_string())?;
+    if status != 200 {
         return Err(format!(
             "HTTP {status}: {} (run on the server; give CORE_ENGINE_TOKEN or start it with --open)",
             body.trim()
         ));
     }
-    // A chunked body never comes from this server's API: one JSON document.
     crate::json::parse(body.trim()).map_err(|e| e.to_string())
 }

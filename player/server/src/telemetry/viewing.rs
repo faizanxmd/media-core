@@ -209,7 +209,7 @@ pub(super) fn choices(c: &Connection, profile: &str) -> Value {
             .collect()
         })
         .unwrap_or_default();
-    Value::Arr(
+    Value::Array(
         rows.into_iter()
             .map(|(k, val, picked, auto)| {
                 crate::jobj! { "kind" => k, "value" => val, "picked" => picked, "auto" => auto }
@@ -253,7 +253,7 @@ pub(super) fn heatmap(c: &Connection, profile: &str, title: &str) -> Value {
         .unwrap_or_default();
     let dur = spans.iter().map(|s| s.2.max(s.1)).max().unwrap_or(0);
     if dur <= 0 {
-        return Value::Arr(Vec::new());
+        return Value::Array(Vec::new());
     }
     let step = dur as f64 / STEPS as f64;
     let mut cells = vec![0f64; STEPS];
@@ -267,10 +267,10 @@ pub(super) fn heatmap(c: &Connection, profile: &str, title: &str) -> Value {
             }
         }
     }
-    Value::Arr(
+    Value::Array(
         cells
             .into_iter()
-            .map(|c| Value::Num((c * 100.0).round() / 100.0))
+            .map(|c| Value::from((c * 100.0).round() / 100.0))
             .collect(),
     )
 }

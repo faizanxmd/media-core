@@ -1,6 +1,7 @@
 //! Background SQLite writer, schema migration, batching, deletion, and retention pruning.
 
 use super::{day_now, lock, AttemptRow, Settings, ViewEvent, ATTEMPT_COLUMNS, PRUNE_EVERY};
+use crate::json::JsonExt;
 use rusqlite::{params, Connection};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};

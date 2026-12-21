@@ -1,6 +1,7 @@
 //! The library's rows as Rust values, how they are read from SQLite, and their `/api/v2`
 //! JSON.
 
+use crate::json::JsonExt;
 use crate::json::{self, Value};
 use rusqlite::Row;
 use serde::Serialize;

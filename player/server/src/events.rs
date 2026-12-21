@@ -3,6 +3,7 @@
 
 use crate::catalog::write_atomic_private;
 use crate::jobj;
+use crate::json::JsonExt;
 use crate::json::{self, Value};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;

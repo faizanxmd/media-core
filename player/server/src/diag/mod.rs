@@ -9,6 +9,7 @@
 //! time. The bytes the engine sent are shown as sent, never as watched: what the viewer saw
 //! is the app's playhead.
 
+use crate::json::JsonExt;
 mod cli;
 mod history;
 mod qoe;
@@ -586,22 +587,22 @@ impl Diag {
         if !valid_id(id) {
             return Err("attempt must be 8-64 letters, digits, - or _".into());
         }
-        let Some(rep) = body.get("report").filter(|r| matches!(r, Value::Obj(_))) else {
+        let Some(rep) = body.get("report").filter(|r| matches!(r, Value::Object(_))) else {
             return Err("report must be an object".into());
         };
         let mut kept = Value::obj();
         for k in NUMBERS {
-            if let Some(n) = rep.get(k).and_then(Value::num) {
+            if let Some(n) = rep.get(k).and_then(Value::as_f64) {
                 kept.push(k, n);
             }
         }
         for (k, n) in STRINGS {
-            if let Some(s) = rep.get(k).and_then(Value::str) {
+            if let Some(s) = rep.get(k).and_then(Value::as_str) {
                 kept.push(k, short(s, *n));
             }
         }
         for k in BOOLS {
-            if let Some(b) = rep.get(k).and_then(Value::bool) {
+            if let Some(b) = rep.get(k).and_then(Value::as_bool) {
                 kept.push(k, b);
             }
         }
@@ -615,10 +616,10 @@ impl Diag {
             .rev()
             .filter_map(|e| {
                 let a = e.arr();
-                let ms = a.first()?.num()?;
-                let kind = short(a.get(1)?.str()?, 24);
-                let detail = short(a.get(2).and_then(Value::str).unwrap_or(""), 200);
-                Some(Value::Arr(vec![ms.into(), kind.into(), detail.into()]))
+                let ms = a.first()?.as_f64()?;
+                let kind = short(a.get(1)?.as_str()?, 24);
+                let detail = short(a.get(2).and_then(Value::as_str).unwrap_or(""), 200);
+                Some(Value::Array(vec![ms.into(), kind.into(), detail.into()]))
             })
             .collect();
         kept.push("events", events);
@@ -824,8 +825,8 @@ fn reported(g: &mut Inner, i: usize) -> Reported {
     for e in a.report.get("events").map(Value::arr).unwrap_or_default() {
         let f = e.arr();
         let (Some(ms), Some(kind)) = (
-            f.first().and_then(Value::num),
-            f.get(1).and_then(Value::str),
+            f.first().and_then(Value::as_f64),
+            f.get(1).and_then(Value::as_str),
         ) else {
             continue;
         };
@@ -836,7 +837,7 @@ fn reported(g: &mut Inner, i: usize) -> Reported {
             continue;
         }
         upto = upto.max(ms);
-        let detail = f.get(2).and_then(Value::str).unwrap_or("");
+        let detail = f.get(2).and_then(Value::as_str).unwrap_or("");
         let (what, how) = detail.rsplit_once('|').unwrap_or((detail, "auto"));
         choices.push((which.to_string(), what.to_string(), how == "picked"));
     }
@@ -895,7 +896,7 @@ fn health_row(
         None => "unknown",
     };
     let r = &a.report;
-    let num = |k: &str| r.get(k).and_then(Value::num).map(|n| n as i64);
+    let num = |k: &str| r.get(k).and_then(Value::as_f64).map(|n| n as i64);
     let n = |k: &str| num(k).unwrap_or(0);
     crate::telemetry::AttemptRow {
         attempt: a.id.clone(),
@@ -997,7 +998,7 @@ fn engine_json(e: &EngineRec, now: Instant) -> Value {
         evs.sort_by_key(|(ms, _, _)| *ms);
         let arr: Vec<Value> = evs
             .into_iter()
-            .map(|(ms, k, d)| Value::Arr(vec![(ms as i64).into(), k.into(), d.into()]))
+            .map(|(ms, k, d)| Value::Array(vec![(ms as i64).into(), k.into(), d.into()]))
             .collect();
         o.push("events", arr);
     }

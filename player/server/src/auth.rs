@@ -7,6 +7,7 @@
 
 use crate::catalog::write_atomic_private;
 use crate::hash::{hex, hmac_sha256, sha256};
+use crate::json::JsonExt;
 use crate::json::{self, Value};
 use std::io::Read;
 use std::net::IpAddr;
@@ -382,7 +383,7 @@ impl Auth {
         root.push("v", 1i64);
         root.push(
             "devices",
-            Value::Arr(g.devices.iter().map(Device::to_stored_json).collect()),
+            Value::Array(g.devices.iter().map(Device::to_stored_json).collect()),
         );
         write_atomic_private(path, root.to_json().as_bytes())?;
         g.stamp = std::fs::metadata(path)

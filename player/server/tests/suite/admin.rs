@@ -3,82 +3,19 @@
 //! TMDB and GitHub are stand-ins on loopback; nothing leaves the machine.
 
 use crate::util;
+use core_engine::json::JsonExt;
 
 use core_engine::json::Value;
 use core_engine::Config;
 use coreplayer::container::Demuxer;
 use coreplayer::io::HttpOptions;
 use coreplayer::stream::CoreStreamDemuxer;
-use std::io::{BufRead, BufReader, Write};
-use std::net::{SocketAddr, TcpListener};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use util::*;
 
 const KEY: &str = "mc_made-up-test-key-0002";
 const ADMIN: &str = "mc_made-up-admin-key-0003";
-
-/// A stand-in web server: `answer(path)` gives the body (200) or `None` (404).
-struct Mock {
-    addr: SocketAddr,
-    stop: Arc<AtomicBool>,
-    thread: Option<std::thread::JoinHandle<()>>,
-}
-
-impl Mock {
-    fn start(answer: fn(&str) -> Option<String>) -> Mock {
-        let ln = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = ln.local_addr().unwrap();
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_bg = stop.clone();
-        let thread = std::thread::spawn(move || {
-            ln.set_nonblocking(true).unwrap();
-            while !stop_bg.load(Ordering::Relaxed) {
-                let Ok((mut s, _)) = ln.accept() else {
-                    std::thread::sleep(Duration::from_millis(5));
-                    continue;
-                };
-                s.set_nonblocking(false).unwrap();
-                let mut r = BufReader::new(s.try_clone().unwrap());
-                let mut line = String::new();
-                if r.read_line(&mut line).unwrap_or(0) == 0 {
-                    continue;
-                }
-                let path = line.split_whitespace().nth(1).unwrap_or("/").to_string();
-                loop {
-                    let mut l = String::new();
-                    if r.read_line(&mut l).unwrap_or(0) == 0 || l == "\r\n" {
-                        break;
-                    }
-                }
-                let (status, body) = match answer(&path) {
-                    Some(b) => ("200 OK", b),
-                    None => ("404 Not Found", "{}".to_string()),
-                };
-                let _ = write!(
-                    s,
-                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-            }
-        });
-        Mock {
-            addr,
-            stop,
-            thread: Some(thread),
-        }
-    }
-}
-
-impl Drop for Mock {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
-    }
-}
 
 /// TMDB as far as these tests go: "Arrival" (2016) and "Dark" exist; anything else finds
 /// only an unrelated film. Dark has two seasons: three episodes aired in the first, one of
@@ -119,12 +56,12 @@ struct Setup {
     _lib: Library,
     core: core_engine::Handle,
     http: core_engine::http::HttpHandle,
-    _mocks: Vec<Mock>,
+    _mocks: Vec<Fake>,
 }
 
 fn setup() -> Setup {
-    let tm = Mock::start(tmdb);
-    let gh = Mock::start(github);
+    let tm = Fake::start(Arc::new(|_, path, _| tmdb(path)));
+    let gh = Fake::start(Arc::new(|_, path, _| github(path)));
     let lib = Library::new();
     lib.add("clip.mkv", "Movies/Arrival (2016)/Arrival (2016).mkv");
     lib.add("clip.mkv", "Movies/ghost.of.the.thing/ghost.mkv");
@@ -247,7 +184,7 @@ fn playing_problems_machine_and_release() {
     };
     let up = sys.get("update").unwrap();
     assert_eq!(
-        (up.s("latest"), up.get("available").and_then(Value::bool)),
+        (up.s("latest"), up.get("available").and_then(Value::as_bool)),
         ("99.0.0", Some(true))
     );
     assert_eq!((sys.n("movies"), sys.n("shows")), (2.0, 1.0));
@@ -398,7 +335,7 @@ fn cache_evict_requires_confirm_refuses_active_and_preserves_watch_progress() {
     );
     assert_eq!(resp.status, 200, "{}", resp.text());
     let v = resp.json();
-    assert_eq!(v.get("evicted").and_then(Value::bool), Some(true));
+    assert_eq!(v.get("evicted").and_then(Value::as_bool), Some(true));
     assert!(!data_file.exists() && !map_file.exists());
     let prog = lib.watch_state("default", &edition.id).unwrap().unwrap();
     assert_eq!(prog.pos_ms, 1_234_000, "watch progress must be preserved");
@@ -452,7 +389,10 @@ fn diag_exposes_paused_thumb_checkpoint_and_thumbs_endpoint_serves_partial_strip
         (j.n("done"), j.n("total"), j.n("frames")),
         (64.0, 690.0, 64.0)
     );
-    assert_eq!(j.get("partial_available").and_then(Value::bool), Some(true));
+    assert_eq!(
+        j.get("partial_available").and_then(Value::as_bool),
+        Some(true)
+    );
 
     // /api/v1/thumbs/{v1_id}?v=2 serves a valid partial MCT2 strip with X-Thumbs-Partial: 1.
     let thumb_resp = get(a, &format!("/api/v1/thumbs/{v1_id}?v=2"), Some(KEY));

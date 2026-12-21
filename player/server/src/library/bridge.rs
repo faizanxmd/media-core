@@ -8,6 +8,7 @@ use super::store::{
 };
 use super::watch::title_summary;
 use super::{Library, Result};
+use crate::json::JsonExt;
 use crate::json::Value;
 use crate::watch::WState;
 use rusqlite::{params, OptionalExtension};
@@ -69,6 +70,29 @@ impl Library {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Resolve the one playing file without materializing every viewer's history.
+    pub(crate) fn latest_watch(&self, id: &str) -> Result<Option<WState>> {
+        Ok(self
+            .lock()
+            .query_row(
+                "SELECT w.pos_ms,w.dur_ms,w.watched,w.plays,w.updated_at
+             FROM v1_aliases a JOIN files f ON f.id=a.file_id
+             JOIN watch_state w ON w.edition_id=f.edition_id
+             WHERE a.v1_id=?1 ORDER BY w.updated_at DESC LIMIT 1",
+                [id],
+                |r| {
+                    Ok(WState {
+                        pos: r.get(0)?,
+                        dur: r.get(1)?,
+                        watched: r.get(2)?,
+                        plays: r.get(3)?,
+                        at: r.get(4)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
     /// Brings a profile's v1 progress (`watch.json`) in. Each v1 id lands on its file's
     /// edition when the library has no state there yet or an older one, so running it again
     /// (every start) changes nothing and never undoes newer v2 progress. Returns how many
@@ -77,64 +101,53 @@ impl Library {
         let mut c = self.lock();
         let tx = c.transaction()?;
         let mut n = 0;
-        for (v1_id, s) in &watch.entries() {
-            let file_id: Option<String> = tx
-                .query_row(
-                    "SELECT file_id FROM v1_aliases WHERE v1_id = ?1 AND file_id IS NOT NULL",
-                    [v1_id],
-                    |r| r.get(0),
-                )
+        for (v1_id, s) in watch.entries() {
+            let target = tx
+                .prepare_cached(
+                    "SELECT f.id,f.edition_id,e.title_id
+                   FROM v1_aliases a JOIN files f ON f.id=a.file_id
+                   JOIN editions e ON e.id=f.edition_id
+                  WHERE a.v1_id=?1 AND f.identity_key NOT GLOB 'local-revision:*'",
+                )?
+                .query_row([v1_id], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })
                 .optional()?;
-            let Some(id) = file_id else { continue };
-            let Some(file) = get_file(&tx, &id)? else {
+            let Some((file_id, edition_id, title_id)) = target else {
                 continue;
             };
-            if file.identity_key.starts_with("local-revision:") {
-                continue;
-            }
-            let title_id: String = tx.query_row(
-                "SELECT title_id FROM editions WHERE id = ?1",
-                [&file.edition_id],
-                |r| r.get(0),
-            )?;
-            let existing: Option<f64> = tx
-                .query_row(
-                    "SELECT updated_at FROM watch_state WHERE profile_id = ?1 AND edition_id = ?2",
-                    params![profile_id, file.edition_id],
-                    |r| r.get(0),
-                )
-                .optional()?;
             for (session, seq) in watch.sequences(v1_id) {
                 tx.execute("INSERT INTO watch_sequences(profile_id,edition_id,session_id,last_seq,updated_at)
                     VALUES(?1,?2,?3,?4,?5) ON CONFLICT(profile_id,edition_id,session_id)
-                    DO UPDATE SET last_seq=MAX(last_seq,excluded.last_seq)", params![profile_id,file.edition_id,session,seq,s.at])?;
-            }
-            if existing.is_some_and(|at| at >= s.at) {
-                continue;
+                    DO UPDATE SET last_seq=MAX(last_seq,excluded.last_seq)", params![profile_id,edition_id,session,seq,s.at])?;
             }
             // Never finished and part-way at once (`watch.json` repairs this on load too).
             let watched = s.watched && s.pos <= 0;
-            tx.execute(
+            n += tx.execute(
                 "INSERT INTO watch_state (profile_id, edition_id, title_id, pos_ms, dur_ms,
                      watched, plays, last_file_id, updated_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
                  ON CONFLICT (profile_id, edition_id) DO UPDATE SET
                      pos_ms = excluded.pos_ms, dur_ms = excluded.dur_ms,
                      watched = excluded.watched, plays = MAX(plays, excluded.plays),
-                     last_file_id = excluded.last_file_id, updated_at = excluded.updated_at",
+                     last_file_id = excluded.last_file_id, updated_at = excluded.updated_at
+                 WHERE watch_state.updated_at < excluded.updated_at",
                 params![
                     profile_id,
-                    file.edition_id,
+                    edition_id,
                     title_id,
                     if watched { 0 } else { s.pos.max(0) },
                     s.dur.max(0),
                     watched,
                     s.plays.max(0),
-                    file.id,
+                    file_id,
                     s.at,
                 ],
             )?;
-            n += 1;
         }
         tx.commit()?;
         Ok(n)
@@ -341,7 +354,7 @@ impl Library {
                 if !v1.is_empty() {
                     v.push(
                         "v1_ids",
-                        Value::Arr(v1.iter().map(|s| Value::from(s.as_str())).collect()),
+                        Value::Array(v1.iter().map(|s| Value::from(s.as_str())).collect()),
                     );
                 }
                 if let Some(p) = t.metadata.as_ref().map(|m| m.s("poster")) {
@@ -429,7 +442,7 @@ impl QualitySummary {
         if res.is_empty() {
             return;
         }
-        let ar = i.get("ar").and_then(Value::num).filter(|a| *a > 0.5);
+        let ar = i.get("ar").and_then(Value::as_f64).filter(|a| *a > 0.5);
         let this = (res, i.s("hdr").to_string(), i.s("audio").to_string(), ar);
         match &self.first {
             None => {

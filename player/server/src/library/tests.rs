@@ -1,5 +1,6 @@
 use super::*;
 use crate::catalog::{path_id, Catalog};
+use crate::json::JsonExt;
 use crate::json::Value;
 use crate::torbox::{Torrent, TorrentFile};
 use std::collections::HashMap;

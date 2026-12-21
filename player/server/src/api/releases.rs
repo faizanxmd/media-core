@@ -1,9 +1,10 @@
 //! TMDB search/details and release preference/ranking endpoints.
 
-use super::{err, json, json_body};
+use super::{err, json};
 use crate::app::App;
 use crate::catalog::Kind;
 use crate::http::{Request, Response};
+use crate::json::JsonExt;
 use crate::json::Value;
 use crate::Handle;
 
@@ -80,7 +81,7 @@ pub(super) fn tmdb_search(core: &Handle, req: &Request) -> Response {
     match tmdb.search(kind, &q, year) {
         Some(results) => json(
             200,
-            &crate::jobj! { "kind" => kind.name(), "query" => q.as_str(), "results" => results },
+            &crate::jobj! { "kind" => kind.as_str(), "query" => q.as_str(), "results" => results },
         ),
         None => err(502, "TMDB didn't answer; try again"),
     }
@@ -128,10 +129,7 @@ pub(super) fn release_prefs_json(app: &App, key: Option<&str>) -> Value {
 
 pub(super) fn release_prefs_save(core: &Handle, req: &Request) -> Response {
     let app = core.app();
-    let b = match json_body(req) {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
+    let b = body!(req);
     let store = &app.release_prefs;
     if let Some(d) = b.get("defaults") {
         let p = match crate::releases::Prefs::from_json(d) {
@@ -160,7 +158,7 @@ pub(super) fn release_prefs_save(core: &Handle, req: &Request) -> Response {
             }
         }
     }
-    if let Some(on) = b.get("ai").and_then(Value::bool) {
+    if let Some(on) = b.get("ai").and_then(Value::as_bool) {
         if let Err(e) = store.set_ai(on) {
             return err(500, &e);
         }
@@ -173,10 +171,7 @@ pub(super) fn release_prefs_save(core: &Handle, req: &Request) -> Response {
 
 pub(super) fn releases_interpret(core: &Handle, req: &Request) -> Response {
     let app = core.app();
-    let b = match json_body(req) {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
+    let b = body!(req);
     let tb = app
         .torbox
         .as_ref()
@@ -223,10 +218,7 @@ pub(super) fn releases_find(core: &Handle, req: &Request) -> Response {
     let Some(tb) = app.torbox.as_ref() else {
         return err(503, "TorBox is not set up");
     };
-    let b = match json_body(req) {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
+    let b = body!(req);
     let show = b.s("kind") == "show";
     let tmdb_id = b.n("tmdb") as i64;
     let season = (b.n("season") as i32).max(1);
@@ -279,7 +271,7 @@ pub(super) fn releases_find(core: &Handle, req: &Request) -> Response {
     let ask_note = Some(b.s("note").trim()).filter(|s| !s.is_empty());
     let mut ranked = releases_from(app, &list, &prefs, &title);
     let use_ai = app.release_prefs.ai_allowed() && tb.has_deepseek();
-    let ai_ask = |sys: &str, user: &str| tb.ask_deepseek_json(sys, user, 4096, "20");
+    let ai_ask = |sys: &str, user: &str| tb.ask_deepseek_json(sys, user, 4096, 20);
 
     let mut ai_choice = if use_ai {
         let idxs = rel::select_for_ai(&ranked, 16);
@@ -307,7 +299,7 @@ pub(super) fn releases_find(core: &Handle, req: &Request) -> Response {
         rel::probe_plan(&ranked, &|h| app.probes.get(h).is_some())
     };
 
-    let do_probe = b.get("probe").and_then(Value::bool).unwrap_or(true);
+    let do_probe = b.get("probe").and_then(Value::as_bool).unwrap_or(true);
     let mut probed = 0usize;
     if do_probe && !plan.is_empty() {
         let owned: std::collections::HashSet<String> = tb
@@ -369,7 +361,7 @@ pub(super) fn releases_find(core: &Handle, req: &Request) -> Response {
                 if ai.recommended == Some(idx) {
                     rec_out = Some(ordered.len());
                 }
-                ordered.push(rel::apply_ai_to_json(&ranked[idx], ai.items.get(&idx)));
+                ordered.push(ranked[idx].with_labels(ai.items.get(&idx)));
             }
         }
         for (idx, eval) in ranked.iter().enumerate() {
@@ -403,7 +395,7 @@ pub(super) fn releases_find(core: &Handle, req: &Request) -> Response {
         o.push("ai_analyzed", true);
         o.push("probed", probed as i64);
         o.push("total", ranked.len() as i64);
-        o.push("releases", Value::Arr(ordered));
+        o.push("releases", Value::Array(ordered));
     } else {
         let (pick, reason) = rel::recommend(&ranked);
         o.push(
@@ -416,7 +408,7 @@ pub(super) fn releases_find(core: &Handle, req: &Request) -> Response {
         o.push("total", ranked.len() as i64);
         o.push(
             "releases",
-            Value::Arr(ranked.iter().take(60).map(rel::Eval::to_json).collect()),
+            Value::Array(ranked.iter().take(60).map(rel::Eval::to_json).collect()),
         );
     }
     json(200, &o)

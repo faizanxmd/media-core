@@ -2,6 +2,7 @@
 
 use super::{cap, language_name, CRITERIA, NOTE_MAX};
 use crate::catalog::write_atomic_private;
+use crate::json::JsonExt;
 use crate::json::{self, Value};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -69,7 +70,8 @@ impl Prefs {
                 return Err(format!("Unknown {key} choice: {value}"));
             }
             let param = valid_param(key, &value, r.s("param"))?;
-            let required = value != "any" && r.get("required").and_then(Value::bool) == Some(true);
+            let required =
+                value != "any" && r.get("required").and_then(Value::as_bool) == Some(true);
             p.rules.insert(
                 key.to_string(),
                 Rule {
@@ -174,12 +176,17 @@ impl Store {
             if let Some(d) = v.get("defaults").and_then(|d| Prefs::from_json(d).ok()) {
                 saved.defaults = d;
             }
-            for (k, p) in v.get("titles").map(Value::members).unwrap_or_default() {
+            for (k, p) in v
+                .get("titles")
+                .and_then(Value::as_object)
+                .into_iter()
+                .flatten()
+            {
                 if let (true, Ok(p)) = (valid_key(k), Prefs::from_json(p)) {
                     saved.titles.insert(k.clone(), p);
                 }
             }
-            if let Some(ai) = v.get("ai").and_then(Value::bool) {
+            if let Some(ai) = v.get("ai").and_then(Value::as_bool) {
                 saved.ai = ai;
             }
         }
@@ -223,38 +230,31 @@ impl Store {
         self.lock().ai
     }
 
-    pub fn set_defaults(&self, p: Prefs) -> Result<(), String> {
-        let mut s = self.lock();
-        let mut next = s.clone();
-        next.defaults = p;
+    fn update(&self, change: impl FnOnce(&mut Saved)) -> Result<(), String> {
+        let mut saved = self.lock();
+        let mut next = saved.clone();
+        change(&mut next);
         self.save(&next)?;
-        *s = next;
+        *saved = next;
         Ok(())
     }
-
-    /// Sets (or with `None`, removes) a title's overrides.
+    pub fn set_defaults(&self, p: Prefs) -> Result<(), String> {
+        self.update(|s| s.defaults = p)
+    }
     pub fn set_title(&self, key: &str, p: Option<Prefs>) -> Result<(), String> {
         if !valid_key(key) {
             return Err("Unknown title".into());
         }
-        let mut s = self.lock();
-        let mut next = s.clone();
-        match p.filter(|p| !p.is_empty()) {
-            Some(p) => next.titles.insert(key.to_string(), p),
-            None => next.titles.remove(key),
-        };
-        self.save(&next)?;
-        *s = next;
-        Ok(())
+        self.update(|s| {
+            if let Some(p) = p.filter(|p| !p.is_empty()) {
+                s.titles.insert(key.to_owned(), p);
+            } else {
+                s.titles.remove(key);
+            }
+        })
     }
-
     pub fn set_ai(&self, on: bool) -> Result<(), String> {
-        let mut s = self.lock();
-        let mut next = s.clone();
-        next.ai = on;
-        self.save(&next)?;
-        *s = next;
-        Ok(())
+        self.update(|s| s.ai = on)
     }
 
     pub fn overridden(&self) -> Vec<String> {

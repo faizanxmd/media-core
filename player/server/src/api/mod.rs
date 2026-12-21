@@ -4,6 +4,17 @@
 //! the home network. Opening an item's page parses its film ahead on the `core://` side, so
 //! Play starts on a film already in memory.
 
+use crate::json::JsonExt;
+
+// All object-body endpoints return the same validation response.
+macro_rules! body {
+    ($req:expr) => {
+        match $crate::api::json_body($req) {
+            Ok(value) => value,
+            Err(response) => return response,
+        }
+    };
+}
 mod library;
 mod playback;
 mod releases;
@@ -197,7 +208,7 @@ pub(super) fn library_err(e: &lib::Error) -> Response {
 pub(super) fn json_body(req: &Request) -> Result<Value, Response> {
     let s = std::str::from_utf8(&req.body).map_err(|_| err(400, "bad JSON: not UTF-8"))?;
     match json::parse(s) {
-        Ok(v @ Value::Obj(_)) => Ok(v),
+        Ok(v @ Value::Object(_)) => Ok(v),
         Ok(_) => Err(err(400, "bad JSON: expected an object")),
         Err(e) => Err(err(400, &format!("bad JSON: {e}"))),
     }
@@ -322,6 +333,10 @@ pub fn handle(core: &Handle, local: SocketAddr, req: &Request) -> Response {
         };
     }
     macro_rules! admin {
+        ($method:literal) => {
+            only!($method);
+            admin!();
+        };
         () => {
             if !who.as_ref().is_some_and(Who::is_admin) {
                 return err(403, "admin");
@@ -397,8 +412,7 @@ pub fn handle(core: &Handle, local: SocketAddr, req: &Request) -> Response {
             setup_claim(core, req)
         }
         ["api", "devices"] => {
-            only!("GET");
-            admin!();
+            admin!("GET");
             let devs: Vec<Value> = app
                 .auth
                 .list_devices()
@@ -412,18 +426,15 @@ pub fn handle(core: &Handle, local: SocketAddr, req: &Request) -> Response {
             )
         }
         ["api", "pair", "approve"] => {
-            only!("POST");
-            admin!();
+            admin!("POST");
             pair_approve(core, req)
         }
         ["api", "pair", "deny"] => {
-            only!("POST");
-            admin!();
+            admin!("POST");
             pair_deny(core, req)
         }
         ["api", "pair", code] => {
-            only!("GET");
-            admin!();
+            admin!("GET");
             match app.pairing.info(code) {
                 Some(pp) => json(200, &pp.to_json()),
                 None => err(
@@ -433,8 +444,7 @@ pub fn handle(core: &Handle, local: SocketAddr, req: &Request) -> Response {
             }
         }
         ["api", "devices", id, "revoke"] => {
-            only!("POST");
-            admin!();
+            admin!("POST");
             match app.auth.revoke_device(id) {
                 Ok(true) => {
                     core.disconnect_device(id);
@@ -445,20 +455,15 @@ pub fn handle(core: &Handle, local: SocketAddr, req: &Request) -> Response {
             }
         }
         ["api", "tmdb", "sync"] => {
-            only!("POST");
-            admin!();
+            admin!("POST");
             json(
                 200,
                 &crate::jobj! { "ok" => true, "updated" => app.sync_tmdb() as i64 },
             )
         }
         ["api", "probe"] => {
-            only!("POST");
-            admin!();
-            let b = match json_body(req) {
-                Ok(v) => v,
-                Err(r) => return r,
-            };
+            admin!("POST");
+            let b = body!(req);
             match crate::probe::probe(b.s("url")) {
                 Ok(v) => json(200, &v),
                 Err((s, m)) => err(s, &m),
@@ -479,8 +484,7 @@ pub fn handle(core: &Handle, local: SocketAddr, req: &Request) -> Response {
             }
         }
         ["api", "jobs", id, action] => {
-            only!("POST");
-            admin!();
+            admin!("POST");
             let done = if action == "retry" {
                 torbox::retry_job(core, id)
             } else {
@@ -492,26 +496,22 @@ pub fn handle(core: &Handle, local: SocketAddr, req: &Request) -> Response {
             }
         }
         ["api", "clear"] => {
-            only!("POST");
-            admin!();
+            admin!("POST");
             match app.ingest.clear_finished() {
                 Ok(n) => json(200, &crate::jobj! { "cleared" => n as i64, "ok" => true }),
                 Err((s, m)) => err(s, &m),
             }
         }
         ["api", "torbox"] => {
-            only!("GET");
-            admin!();
+            admin!("GET");
             torbox::torbox_list(core)
         }
         ["api", "torbox", "discover"] => {
-            only!("GET");
-            admin!();
+            admin!("GET");
             torbox::torbox_discover(core, req)
         }
         ["api", "tmdb", "details"] => {
-            only!("GET");
-            admin!();
+            admin!("GET");
             releases::tmdb_details(core, req)
         }
         ["api", "releases", "prefs"] => {
@@ -523,85 +523,69 @@ pub fn handle(core: &Handle, local: SocketAddr, req: &Request) -> Response {
             }
         }
         ["api", "releases", "interpret"] => {
-            only!("POST");
-            admin!();
+            admin!("POST");
             releases::releases_interpret(core, req)
         }
         ["api", "releases", "find"] => {
-            only!("POST");
-            admin!();
+            admin!("POST");
             releases::releases_find(core, req)
         }
         ["api", "v2", "files", "remove-local"] => {
-            only!("POST");
-            admin!();
+            admin!("POST");
             library::remove_local_copy(core, req)
         }
         ["api", "v2", "titles", "forget"] => {
-            only!("POST");
-            admin!();
+            admin!("POST");
             library::forget_title(core, req)
         }
         ["api", "torbox", "grab"] => {
-            only!("POST");
-            admin!();
+            admin!("POST");
             torbox::torbox_grab(core, req)
         }
         ["api", "torbox", "add"] => {
-            only!("POST");
-            admin!();
+            admin!("POST");
             torbox::torbox_add(core, req)
         }
         ["api", "torbox", "download"] => {
-            only!("POST");
-            admin!();
+            admin!("POST");
             torbox::torbox_download(core, req)
         }
         ["api", "torbox", "delete"] => {
-            only!("POST");
-            admin!();
+            admin!("POST");
             torbox::torbox_delete(core, req)
         }
         ["api", "library"] => {
-            only!("GET");
-            admin!();
+            admin!("GET");
             json(200, &library::admin_library(core, req))
         }
         ["api", "library", "match"] => {
-            only!("POST");
-            admin!();
+            admin!("POST");
             library::library_match(core, req)
         }
         ["api", "tmdb", "search"] => {
-            only!("GET");
-            admin!();
+            admin!("GET");
             releases::tmdb_search(core, req)
         }
         ["api", "playing"] => {
-            only!("GET");
-            admin!();
+            admin!("GET");
             json(200, &crate::jobj! { "playing" => playback::playing(core) })
         }
         ["api", "events"] => {
-            only!("GET");
-            admin!();
+            admin!("GET");
             let evs: Vec<Value> = app.events.list().iter().map(|e| e.to_json()).collect();
             json(200, &crate::jobj! { "events" => evs })
         }
         ["api", "events", "clear"] => {
-            only!("POST");
-            admin!();
+            admin!("POST");
             app.events.clear();
             ok()
         }
         ["api", "library", "delete"] => {
-            only!("POST");
-            admin!();
+            admin!("POST");
             library::library_delete(core, req)
         }
         ["api", "library", "rescan"] => {
-            only!("POST");
-            admin!();
+            admin!("POST");
             core.prune_cache();
             app.refresh(true);
             json(
@@ -610,42 +594,31 @@ pub fn handle(core: &Handle, local: SocketAddr, req: &Request) -> Response {
             )
         }
         ["api", "system"] => {
-            only!("GET");
-            admin!();
+            admin!("GET");
             system_info(core)
         }
         ["api", "tools"] => {
-            only!("GET");
-            admin!();
+            admin!("GET");
             tools_info()
         }
         ["api", "profiles"] => {
-            only!("POST");
-            admin!();
-            let b = match json_body(req) {
-                Ok(v) => v,
-                Err(r) => return r,
-            };
+            admin!("POST");
+            let b = body!(req);
             match app.profiles.create(b.s("name")) {
                 Ok(p) => json(200, &p.to_json()),
                 Err((s, e)) => err(s, &e),
             }
         }
         ["api", "profiles", id, "rename"] => {
-            only!("POST");
-            admin!();
-            let b = match json_body(req) {
-                Ok(v) => v,
-                Err(r) => return r,
-            };
+            admin!("POST");
+            let b = body!(req);
             match app.profiles.rename(id, b.s("name")) {
                 Ok(p) => json(200, &p.to_json()),
                 Err((s, e)) => err(s, &e),
             }
         }
         ["api", "profiles", id, "delete"] => {
-            only!("POST");
-            admin!();
+            admin!("POST");
             profile_delete(app, id)
         }
         ["api", "v1", "me"] => {
@@ -664,25 +637,8 @@ pub fn handle(core: &Handle, local: SocketAddr, req: &Request) -> Response {
             only!("GET");
             app.catalog();
             app.sync_torbox_if_due();
-            let r = library::listing(app, req, parts[2]).unwrap_or_else(|e| library_err(&e));
-            if parts[2] == "search" && r.status == 200 && from_viewer_app(req, who.as_ref()) {
-                if let Some(p) = app.profile_id(selected_profile(req)) {
-                    let found = match &r.body {
-                        crate::http::Body::Bytes(b) => std::str::from_utf8(b)
-                            .ok()
-                            .and_then(|s| json::parse(s.trim()).ok())
-                            .is_some_and(|v| {
-                                !v.get("items")
-                                    .map(Value::arr)
-                                    .unwrap_or_default()
-                                    .is_empty()
-                            }),
-                        _ => false,
-                    };
-                    app.telemetry.browse(&p, "search", "", found);
-                }
-            }
-            r
+            library::listing(app, req, parts[2], from_viewer_app(req, who.as_ref()))
+                .unwrap_or_else(|e| library_err(&e))
         }
         ["api", "v1", "item", id] => {
             only!("GET");
@@ -723,8 +679,7 @@ pub fn handle(core: &Handle, local: SocketAddr, req: &Request) -> Response {
             library::img(app, req, size, file)
         }
         ["api", "v2", "library"] => {
-            only!("GET");
-            admin!();
+            admin!("GET");
             let profile = app.profile_id(selected_profile(req));
             match app.library.library_v2_json(profile.as_deref()) {
                 Ok(list) => json(200, &crate::jobj! { "titles" => list }),
@@ -732,8 +687,7 @@ pub fn handle(core: &Handle, local: SocketAddr, req: &Request) -> Response {
             }
         }
         ["api", "v2", "title", id] => {
-            only!("GET");
-            admin!();
+            admin!("GET");
             let profile = app.profile_id(selected_profile(req));
             match app.title_v2_json(id, profile.as_deref()) {
                 Ok(v) => json(200, &crate::jobj! { "title" => v }),
@@ -741,58 +695,47 @@ pub fn handle(core: &Handle, local: SocketAddr, req: &Request) -> Response {
             }
         }
         ["api", "v2", "cache"] => {
-            only!("GET");
-            admin!();
+            admin!("GET");
             json(200, &playback::cache_status(app))
         }
         ["api", "v2", "cache", "evict"] => {
-            only!("POST");
-            admin!();
+            admin!("POST");
             playback::evict_file_cache(app, req)
         }
         ["api", "v2", "diag"] => {
-            only!("GET");
-            admin!();
+            admin!("GET");
             playback::diag_list(app)
         }
         ["api", "v2", "telemetry"] => {
-            only!("GET");
-            admin!();
+            admin!("GET");
             playback::telemetry_health(app)
         }
         ["api", "v2", "telemetry", "attempts"] => {
-            only!("GET");
-            admin!();
+            admin!("GET");
             playback::telemetry_attempts(app, req)
         }
         ["api", "v2", "telemetry", "settings"] => {
-            only!("POST");
-            admin!();
+            admin!("POST");
             playback::telemetry_settings(app, req)
         }
         ["api", "v2", "telemetry", "delete"] => {
-            only!("POST");
-            admin!();
+            admin!("POST");
             playback::telemetry_delete(app, req)
         }
         ["api", "v2", "telemetry", "viewing"] => {
-            only!("GET");
-            admin!();
+            admin!("GET");
             playback::telemetry_viewing(app, req)
         }
         ["api", "v2", "editions", "merge"] => {
-            only!("POST");
-            admin!();
+            admin!("POST");
             library::editions(app, req, "merge")
         }
         ["api", "v2", "editions", "split"] => {
-            only!("POST");
-            admin!();
+            admin!("POST");
             library::editions(app, req, "split")
         }
         ["api", "v2", "editions", "default"] => {
-            only!("POST");
-            admin!();
+            admin!("POST");
             library::editions(app, req, "default")
         }
         _ => not_found(),
@@ -896,10 +839,7 @@ fn session_cookie_header(tok: &str) -> String {
 }
 
 fn pair_start(core: &Handle, req: &Request) -> Response {
-    let b = match json_body(req) {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
+    let b = body!(req);
     let host = req.header("host").unwrap_or("localhost");
     match core
         .app()
@@ -912,10 +852,7 @@ fn pair_start(core: &Handle, req: &Request) -> Response {
 }
 
 fn pair_poll(core: &Handle, req: &Request) -> Response {
-    let b = match json_body(req) {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
+    let b = body!(req);
     let app = core.app();
     match app.pairing.poll(b.s("poll"), &app.auth) {
         Ok(PollResult::Pending) => json(200, &crate::jobj! { "state" => "pending" }),
@@ -940,10 +877,7 @@ fn pair_poll(core: &Handle, req: &Request) -> Response {
 }
 
 fn pair_approve(core: &Handle, req: &Request) -> Response {
-    let b = match json_body(req) {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
+    let b = body!(req);
     match core
         .app()
         .pairing
@@ -958,10 +892,7 @@ fn pair_approve(core: &Handle, req: &Request) -> Response {
 }
 
 fn pair_deny(core: &Handle, req: &Request) -> Response {
-    let b = match json_body(req) {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
+    let b = body!(req);
     if core.app().pairing.deny(b.s("code")) {
         ok()
     } else {
@@ -983,10 +914,7 @@ fn setup_state(core: &Handle, req: &Request) -> Response {
 }
 
 fn setup_claim(core: &Handle, req: &Request) -> Response {
-    let b = match json_body(req) {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
+    let b = body!(req);
     let app = core.app();
     match app
         .pairing

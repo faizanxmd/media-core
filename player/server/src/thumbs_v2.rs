@@ -751,11 +751,8 @@ fn run_ffmpeg(
 #[derive(Debug)]
 enum Framer {
     /// Parameter sets (start codes) and the NAL length size.
-    H264 {
-        params: Vec<u8>,
-        length_size: usize,
-    },
-    Hevc {
+    AnnexB {
+        hevc: bool,
         params: Vec<u8>,
         length_size: usize,
     },
@@ -767,9 +764,7 @@ enum Framer {
         av1_config: Option<Vec<u8>>,
     },
     /// The sequence header from the container, put before a picture that lacks one.
-    Mpeg2 {
-        seq: Vec<u8>,
-    },
+    Mpeg2 { seq: Vec<u8> },
 }
 
 impl Framer {
@@ -780,17 +775,23 @@ impl Framer {
             .map(|v| (clamp16(v.width), clamp16(v.height)))
             .unwrap_or((0, 0));
         Ok(match t.codec {
-            Codec::H264 => {
-                let (nals, length_size) = h264_param_sets(&t.private)?;
-                Framer::H264 {
-                    params: nal::annexb(&nals),
-                    length_size,
-                }
-            }
-            Codec::Hevc => {
-                let (nals, length_size) = hevc_param_sets(&t.private)?;
-                Framer::Hevc {
-                    params: nal::annexb(&nals),
+            Codec::H264 | Codec::Hevc => {
+                let hevc = matches!(t.codec, Codec::Hevc);
+                let private = &t.private;
+                let (params, length_size) =
+                    if private.is_empty() || nal::starts_with_start_code(private) {
+                        (private.to_vec(), 4)
+                    } else if hevc {
+                        let h = nal::parse_hvcc(private).map_err(|e| e.to_string())?;
+                        (nal::annexb(&h.nals), h.length_size)
+                    } else {
+                        let mut a = nal::parse_avcc(private).map_err(|e| e.to_string())?;
+                        a.sps.extend(a.pps);
+                        (nal::annexb(&a.sps), a.length_size)
+                    };
+                Framer::AnnexB {
+                    hevc,
+                    params,
                     length_size,
                 }
             }
@@ -816,8 +817,10 @@ impl Framer {
     /// ffmpeg's options for reading the stream from its stdin.
     fn input_args(&self) -> &'static [&'static str] {
         match self {
-            Framer::H264 { .. } => &["-flags", "low_delay", "-flags2", "+showall", "-f", "h264"],
-            Framer::Hevc { .. } => &["-f", "hevc"],
+            Framer::AnnexB { hevc: false, .. } => {
+                &["-flags", "low_delay", "-flags2", "+showall", "-f", "h264"]
+            }
+            Framer::AnnexB { hevc: true, .. } => &["-f", "hevc"],
             Framer::Ivf { .. } => &["-f", "ivf"],
             Framer::Mpeg2 { .. } => &["-f", "mpegvideo"],
         }
@@ -826,14 +829,11 @@ impl Framer {
     /// A keyframe packet as the stream carries it; None when it doesn't parse.
     fn access_unit(&self, pkt: &[u8]) -> Option<Vec<u8>> {
         match self {
-            Framer::H264 {
+            Framer::AnnexB {
+                hevc,
                 params,
                 length_size,
-            } => h264_access_unit(params, pkt, *length_size),
-            Framer::Hevc {
-                params,
-                length_size,
-            } => hevc_access_unit(params, pkt, *length_size),
+            } => annexb_picture(params, pkt, *length_size, *hevc),
             Framer::Ivf {
                 av1_config: Some(cfg),
                 ..
@@ -871,104 +871,39 @@ fn clamp16(v: u32) -> u16 {
     u16::try_from(v).unwrap_or(u16::MAX)
 }
 
-/// The NAL units of a packet: by `length_size`-byte lengths when they cover it exactly, else
-/// by start codes.
-fn split_nals(pkt: &[u8], length_size: usize) -> Option<Vec<&[u8]>> {
+/// Assemble an independently decodable picture directly in the output buffer.
+/// For HEVC, discard leading RASL pictures and turn CRA into BLA_W_LP so the
+/// decoder expects no preceding pictures.
+fn annexb_picture(params: &[u8], pkt: &[u8], length_size: usize, hevc: bool) -> Option<Vec<u8>> {
+    const RASL_N: u8 = 8;
+    const RASL_R: u8 = 9;
+    const CRA: u8 = 21;
+    const BLA_W_LP: u8 = 16;
     let ranges = match nal::split_length_prefixed(pkt, length_size) {
         Some(r) => r,
         None if nal::starts_with_start_code(pkt) => nal::split_annexb(pkt),
         None => return None,
     };
-    let nals: Vec<&[u8]> = ranges
-        .into_iter()
-        .map(|(s, e)| &pkt[s..e])
-        .filter(|n| !n.is_empty())
-        .collect();
-    (!nals.is_empty()).then_some(nals)
-}
-
-fn join_annexb(params: &[u8], nals: &[&[u8]]) -> Vec<u8> {
-    let mut out =
-        Vec::with_capacity(params.len() + nals.iter().map(|n| n.len() + 4).sum::<usize>());
+    let mut out = Vec::with_capacity(params.len() + pkt.len() + ranges.len() * 4);
     out.extend_from_slice(params);
-    for n in nals {
-        out.extend_from_slice(&[0, 0, 0, 1]);
-        out.extend_from_slice(n);
-    }
-    out
-}
-
-/// SPS/PPS and the NAL length size from an H.264 track's setup bytes: an avcC record, or
-/// start-code NAL units (length size 4 assumed for the packets, which may be either).
-fn h264_param_sets(private: &[u8]) -> Result<(Vec<Vec<u8>>, usize), String> {
-    if private.is_empty() {
-        return Ok((Vec::new(), 4));
-    }
-    if nal::starts_with_start_code(private) {
-        return Ok((annexb_nals(private), 4));
-    }
-    let avc = nal::parse_avcc(private).map_err(|e| e.to_string())?;
-    let mut nals = avc.sps;
-    nals.extend(avc.pps);
-    Ok((nals, avc.length_size))
-}
-
-/// VPS/SPS/PPS (and prefix SEI) and the NAL length size from an HEVC track's setup bytes.
-fn hevc_param_sets(private: &[u8]) -> Result<(Vec<Vec<u8>>, usize), String> {
-    if private.is_empty() {
-        return Ok((Vec::new(), 4));
-    }
-    if nal::starts_with_start_code(private) {
-        return Ok((annexb_nals(private), 4));
-    }
-    let hvc = nal::parse_hvcc(private).map_err(|e| e.to_string())?;
-    Ok((hvc.nals, hvc.length_size))
-}
-
-fn annexb_nals(b: &[u8]) -> Vec<Vec<u8>> {
-    nal::split_annexb(b)
-        .into_iter()
-        .filter(|(s, e)| e > s)
-        .map(|(s, e)| b[s..e].to_vec())
-        .collect()
-}
-
-/// An H.264 keyframe in start codes, its parameter sets first.
-fn h264_access_unit(params: &[u8], pkt: &[u8], length_size: usize) -> Option<Vec<u8>> {
-    Some(join_annexb(params, &split_nals(pkt, length_size)?))
-}
-
-const HEVC_RASL_N: u8 = 8;
-const HEVC_RASL_R: u8 = 9;
-const HEVC_BLA_W_LP: u8 = 16;
-const HEVC_CRA: u8 = 21;
-
-fn hevc_type(nal: &[u8]) -> u8 {
-    (nal[0] >> 1) & 0x3F
-}
-
-/// An HEVC keyframe in start codes, its parameter sets first, made to decode alone: a CRA
-/// becomes BLA_W_LP (same slice syntax; the decoder then expects nothing before it) and RASL
-/// pictures go.
-fn hevc_access_unit(params: &[u8], pkt: &[u8], length_size: usize) -> Option<Vec<u8>> {
-    let nals = split_nals(pkt, length_size)?;
-    let mut owned: Vec<Vec<u8>> = Vec::with_capacity(nals.len());
-    for n in nals {
-        if n.len() < 2 {
+    for (start, end) in ranges {
+        let unit = &pkt[start..end];
+        if unit.is_empty() || (hevc && unit.len() < 2) {
             continue;
         }
-        match hevc_type(n) {
-            HEVC_RASL_N | HEVC_RASL_R => continue,
-            HEVC_CRA => {
-                let mut v = n.to_vec();
-                v[0] = (v[0] & 0x81) | (HEVC_BLA_W_LP << 1);
-                owned.push(v);
-            }
-            _ => owned.push(n.to_vec()),
+        let kind = (unit[0] >> 1) & 0x3f;
+        if hevc && matches!(kind, RASL_N | RASL_R) {
+            continue;
+        }
+        out.extend_from_slice(&[0, 0, 0, 1]);
+        if hevc && kind == CRA {
+            out.push((unit[0] & 0x81) | (BLA_W_LP << 1));
+            out.extend_from_slice(&unit[1..]);
+        } else {
+            out.extend_from_slice(unit);
         }
     }
-    let refs: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
-    (!refs.is_empty()).then(|| join_annexb(params, &refs))
+    (out.len() > params.len()).then_some(out)
 }
 
 const OBU_SEQUENCE_HEADER: u8 = 1;

@@ -1,5 +1,7 @@
 //! Release preferences, evidence-based ranking, and AI curation.
 
+#[cfg(test)]
+use crate::json::JsonExt;
 mod ai;
 mod eval;
 mod prefs;
@@ -146,7 +148,10 @@ mod tests {
 
         let p = prefs(r#"{"language":{"value":"english","required":true}}"#);
         let mut media = Value::obj();
-        media.push("tracks", Value::Arr(vec![Value::from("DD+ 5.1 · Russian")]));
+        media.push(
+            "tracks",
+            Value::Array(vec![Value::from("DD+ 5.1 · Russian")]),
+        );
         let e = run(
             vec![Candidate {
                 media: Some(media),

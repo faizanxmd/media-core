@@ -2,11 +2,9 @@
 //! `engine/tmdb.go` (`<state>/tmdb/{matches,movies,shows,seasons}.json` and
 //! `<state>/tmdb/img/{size}_{file}`).
 //!
-//! Zero external HTTP/TLS crates: `http://` (used by offline tests) runs over stdlib
-//! `TcpStream`, and `https://` shells out to `curl` with a 20 s timeout.
-
 use crate::catalog::{write_atomic_private, Catalog, Kind};
 use crate::fetch::{fetch_bytes, url_encode};
+use crate::json::JsonExt;
 use crate::json::{self, Value};
 use crate::names::norm_title;
 use std::collections::HashMap;
@@ -392,7 +390,7 @@ impl Tmdb {
             .find(|r| norm_title(r.s("title")) == expected)
             .or_else(|| rows.iter().find(|r| same_title(r.s("title"), title)))?
             .clone();
-        row.push("kind", kind.name());
+        row.push("kind", kind.as_str());
         Some(row)
     }
 
@@ -465,7 +463,7 @@ impl Tmdb {
         let runtime = if show {
             v.get("episode_run_time")
                 .and_then(|r| r.arr().first())
-                .and_then(Value::num)
+                .and_then(Value::as_f64)
                 .unwrap_or(0.0) as i64
         } else {
             v.n("runtime") as i64
@@ -475,7 +473,7 @@ impl Tmdb {
         }
         let genres = names_of(v.get("genres"));
         if !genres.is_empty() {
-            m.push("genres", Value::Arr(genres));
+            m.push("genres", Value::Array(genres));
         }
         if let Some(credits) = v.get("credits") {
             let cast: Vec<Value> = extract_cast(credits)
@@ -484,16 +482,16 @@ impl Tmdb {
                 .map(|c| Value::from(c.s("name")))
                 .collect();
             if !cast.is_empty() {
-                m.push("cast", Value::Arr(cast));
+                m.push("cast", Value::Array(cast));
             }
             let dirs = extract_crew(credits, "Director");
             if !dirs.is_empty() {
-                m.push("director", Value::Arr(dirs));
+                m.push("director", Value::Array(dirs));
             }
         }
         let creators = names_of(v.get("created_by"));
         if !creators.is_empty() {
-            m.push("creator", Value::Arr(creators));
+            m.push("creator", Value::Array(creators));
         }
         m.push_nonempty(
             "language",
@@ -524,7 +522,7 @@ impl Tmdb {
                     o
                 })
                 .collect();
-            m.push("seasons", Value::Arr(seasons));
+            m.push("seasons", Value::Array(seasons));
         }
         let mut c = self.details_cache.lock().unwrap_or_else(|p| p.into_inner());
         if c.len() > 200 {
@@ -659,7 +657,7 @@ impl Tmdb {
         read_map(&self.dir.join("matches.json"))
             .into_iter()
             .map(|(k, v)| {
-                let pinned = v.get("pinned").and_then(Value::bool).unwrap_or(false);
+                let pinned = v.get("pinned").and_then(Value::as_bool).unwrap_or(false);
                 (k, (v.n("id") as i64, pinned))
             })
             .collect()
@@ -701,9 +699,9 @@ impl Tmdb {
                 let aired: Vec<i32> = match seasons
                     .get(&format!("{tid}/{n}"))
                     .and_then(|sm| sm.get("episodes"))
-                    .filter(|e| matches!(e, Value::Obj(_)))
+                    .filter(|e| matches!(e, Value::Object(_)))
                 {
-                    Some(Value::Obj(eps)) => eps
+                    Some(Value::Object(eps)) => eps
                         .iter()
                         .filter(|(_, em)| {
                             let d = em.s("date");
@@ -785,7 +783,7 @@ impl Tmdb {
         }
         if let Some(l) = v
             .get("last_episode_to_air")
-            .filter(|l| matches!(l, Value::Obj(_)))
+            .filter(|l| matches!(l, Value::Object(_)))
         {
             m.push(
                 "last_aired",
@@ -883,7 +881,7 @@ fn build_tmeta(id: i64, v: &Value, is_show: bool) -> Value {
     let runtime = if is_show {
         v.get("episode_run_time")
             .and_then(|r| r.arr().first())
-            .and_then(Value::num)
+            .and_then(Value::as_f64)
             .map_or(0, |n| n as i64)
     } else {
         v.n("runtime") as i64
@@ -1047,7 +1045,7 @@ fn extract_crew(credits: &Value, job: &str) -> Vec<Value> {
     for c in credits.get("crew").map(Value::arr).unwrap_or_default() {
         if c.s("job") == job {
             let name = c.s("name");
-            if !name.is_empty() && !out.iter().any(|v: &Value| v.str() == Some(name)) {
+            if !name.is_empty() && !out.iter().any(|v: &Value| v.as_str() == Some(name)) {
                 out.push(Value::from(name));
             }
         }
@@ -1103,15 +1101,13 @@ fn read_map(path: &Path) -> HashMap<String, Value> {
         return HashMap::new();
     };
     match json::parse(&raw) {
-        Ok(Value::Obj(m)) => m.into_iter().collect(),
+        Ok(Value::Object(m)) => m.into_iter().collect(),
         _ => HashMap::new(),
     }
 }
 
 fn save_map(path: &Path, map: &HashMap<String, Value>) {
-    let mut pairs: Vec<(String, Value)> = map.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-    pairs.sort_by(|a, b| a.0.cmp(&b.0));
-    let raw = Value::Obj(pairs).to_json();
+    let raw = crate::json::encode(&map.iter().collect::<std::collections::BTreeMap<_, _>>());
     let _ = write_atomic_private(path, raw.as_bytes());
 }
 

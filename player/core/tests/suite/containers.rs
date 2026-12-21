@@ -124,3 +124,54 @@ fn a_fork_reads_nothing_to_start_and_streams_independently() {
         assert_eq!(f.read().unwrap(), first);
     }
 }
+
+/// Measure real demux work separately from device-dependent decoding.
+#[test]
+fn media_corpus() {
+    use std::time::Instant;
+    let dir = std::path::Path::new(MKV).parent().unwrap();
+    let mut paths: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            matches!(
+                p.extension().and_then(|e| e.to_str()),
+                Some("mp4" | "mov" | "mkv")
+            )
+        })
+        .collect();
+    paths.sort();
+    assert!(!paths.is_empty());
+    for path in paths {
+        let name = path.file_name().unwrap().to_string_lossy();
+        let src = coreplayer::io::FileSource::open(path.to_str().unwrap()).unwrap();
+        let start = Instant::now();
+        let mut d = container::open(Arc::new(src)).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let first = d.read().unwrap();
+        let first_us = start.elapsed().as_micros();
+        let mut starts = std::collections::HashMap::from([(first.track, first.pts)]);
+        let mut packets = 1;
+        loop {
+            match d.read() {
+                Ok(p) => {
+                    starts.entry(p.track).or_insert(p.pts);
+                    packets += 1;
+                    assert!(packets < 1_000_000, "{name}: no EOF")
+                }
+                Err(Error::Eof) => break,
+                Err(e) => panic!("{name}: {e}"),
+            }
+        }
+        let read_us = start.elapsed().as_micros();
+        let seek = Instant::now();
+        d.seek(Us::ZERO).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let replay = d.read().unwrap();
+        // A seek can skip another track's preroll, e.g. the Dolby Vision fixture.
+        assert_eq!(replay.pts, starts[&replay.track], "{name}");
+        eprintln!(
+            "media {name} packets={packets} first_us={first_us} scan_us={read_us} seek_us={}",
+            seek.elapsed().as_micros()
+        );
+    }
+}

@@ -421,18 +421,23 @@ mod tests {
         let gate = ActivityGate::new();
         assert!(!gate.is_playing());
         assert!(!gate.should_yield_background());
+        let other = gate.clone();
+        let flag = gate.subscribe_yield_flag();
+        assert!(Arc::ptr_eq(&flag, &other.subscribe_yield_flag()));
         for kind in [
             StreamKind::LocalCore,
             StreamKind::CloudCore,
             StreamKind::HttpStream,
         ] {
-            let g = gate.register(kind, "Movies/A (2020)/A (2020).mkv", "A", None);
+            let g = other.register(kind, "Movies/A (2020)/A (2020).mkv", "A", None);
+            assert!(flag.load(Ordering::SeqCst));
             assert!(gate.is_playing(), "{kind:?}");
             assert!(gate.should_yield_background(), "{kind:?}");
             assert_eq!(gate.is_cloud_playing(), kind == StreamKind::CloudCore);
             assert_eq!(gate.active_sessions().len(), 1);
             assert_eq!(gate.active_sessions()[0].kind, kind);
             drop(g);
+            assert!(!flag.load(Ordering::SeqCst));
             assert!(!gate.is_playing(), "{kind:?}");
             assert!(!gate.is_cloud_playing());
             assert!(gate.active_sessions().is_empty());
@@ -450,19 +455,6 @@ mod tests {
         assert!(!gate.is_cloud_playing() && gate.is_playing());
         drop(local);
         assert!(!gate.is_playing());
-    }
-
-    #[test]
-    fn clones_share_one_gate() {
-        let gate = ActivityGate::new();
-        let other = gate.clone();
-        let g = other.register(StreamKind::CloudCore, "tb-1", "X", None);
-        assert!(gate.is_playing());
-        let flag = gate.subscribe_yield_flag();
-        assert!(flag.load(Ordering::SeqCst));
-        assert!(Arc::ptr_eq(&flag, &other.subscribe_yield_flag()));
-        drop(g);
-        assert!(!flag.load(Ordering::SeqCst));
     }
 
     #[test]

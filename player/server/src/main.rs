@@ -12,6 +12,7 @@
 
 use core_engine::discover::Discover;
 use core_engine::http::Http;
+use core_engine::json::JsonExt;
 use core_engine::{Config, Server};
 use std::path::PathBuf;
 use std::process::exit;

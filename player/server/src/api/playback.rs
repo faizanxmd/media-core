@@ -1,11 +1,12 @@
 //! Streaming, active sessions, cache status/eviction, diagnostics, telemetry, and app downloads.
 
-use super::{err, inside_root, json, json_body, library_err, not_found, ok, selected_profile};
+use super::{err, inside_root, json, library_err, not_found, ok, selected_profile};
 use crate::activity::StreamKind;
 use crate::app::App;
 use crate::auth::Who;
 use crate::catalog::Kind;
 use crate::http::{serve_file, serve_source, Request, Response};
+use crate::json::JsonExt;
 use crate::json::Value;
 use crate::library::{self, StorageKind};
 use crate::Handle;
@@ -280,7 +281,7 @@ pub(super) fn playing(core: &Handle) -> Value {
             match by_rel.get(p.rel.as_str()).map(|&i| c.item(i)) {
                 Some(it) => {
                     v.push("id", it.id.as_str());
-                    v.push("type", it.kind.name());
+                    v.push("type", it.kind.as_str());
                     v.push("title", it.title.as_str());
                     if it.kind == Kind::Episode {
                         let show = c
@@ -297,7 +298,7 @@ pub(super) fn playing(core: &Handle) -> Value {
                         .map(|m| m.s("title"))
                         .filter(|t| !t.is_empty())
                     {
-                        v.set("title", t);
+                        v.push("title", t);
                     }
                     if let Some(w) = app.latest_watch(&it.id) {
                         v.push("pos", w.pos);
@@ -319,7 +320,7 @@ pub(super) fn playing(core: &Handle) -> Value {
             v
         })
         .collect();
-    Value::Arr(out)
+    Value::Array(out)
 }
 
 /// `/api/v2/cache`: the cloud cache, and the streams open now.
@@ -371,11 +372,8 @@ pub(super) fn cache_status(app: &App) -> Value {
 
 /// `POST /api/v2/cache/evict`: clears the local cloud sparse cache for one inactive file.
 pub(super) fn evict_file_cache(app: &App, req: &Request) -> Response {
-    let b = match json_body(req) {
-        Ok(b) => b,
-        Err(r) => return r,
-    };
-    if b.get("confirm").and_then(Value::bool) != Some(true) {
+    let b = body!(req);
+    if b.get("confirm").and_then(Value::as_bool) != Some(true) {
         return err(400, "confirm: true is required");
     }
     let file_id = b.s("file_id").trim();
@@ -474,10 +472,7 @@ pub(super) fn diag_report(app: &App, req: &Request, who: Option<&Who>) -> Respon
     if req.body.len() > 64 << 10 {
         return err(413, "report too large");
     }
-    let b = match json_body(req) {
-        Ok(b) => b,
-        Err(r) => return r,
-    };
+    let b = body!(req);
     let device = match who {
         Some(Who::Device(d)) => Some(d.id.clone()),
         _ => None,
@@ -529,10 +524,7 @@ pub(super) fn telemetry_attempts(app: &App, req: &Request) -> Response {
 }
 
 pub(super) fn telemetry_settings(app: &App, req: &Request) -> Response {
-    let b = match json_body(req) {
-        Ok(b) => b,
-        Err(r) => return r,
-    };
+    let b = body!(req);
     let p = b.s("profile");
     if !p.is_empty() && app.profile_id(Some(p)).as_deref() != Some(p) {
         return err(404, "no such profile");
@@ -544,10 +536,7 @@ pub(super) fn telemetry_settings(app: &App, req: &Request) -> Response {
 }
 
 pub(super) fn telemetry_delete(app: &App, req: &Request) -> Response {
-    let b = match json_body(req) {
-        Ok(b) => b,
-        Err(r) => return r,
-    };
+    let b = body!(req);
     let (diagnostics, viewing) = match b.s("what") {
         "diagnostics" => (true, false),
         "viewing" => (false, true),

@@ -217,7 +217,6 @@ pub struct App {
     pub tmdb: Option<Arc<Tmdb>>,
     pub torbox: Option<Arc<TorBox>>,
     pub ingest: Ingest,
-    pub watch: Arc<Watch>,
     pub profiles: Profiles,
     pub thumbs: Thumbs,
     /// Intros and credits found by listening.
@@ -285,12 +284,6 @@ impl App {
         }
         let sig = signature(root, state.as_deref());
         let catalog = Catalog::scan_v2(root, state.as_deref());
-        // Read once, to bring v1 progress into the library; never written by v2.
-        let watch = Arc::new(match &state {
-            Some(s) => Watch::load(&s.join("watch.json")),
-            None => Watch::memory(),
-        });
-        let profiles = Profiles::load(state.as_deref(), watch.clone());
         let thumbs = Thumbs::new(state.as_deref());
         let markers = Arc::new(Markers::new(
             state.as_ref().map(|s| s.join("v2")).as_deref(),
@@ -306,14 +299,24 @@ impl App {
                 .unwrap_or_default(),
         );
         sync_local(&library, &catalog, &events, &markers);
-        profiles.attach_library(library.clone());
+        let profiles = Profiles::load(state.as_deref(), library.clone());
         let thumb_capture = thumb_capture(state.as_deref(), &library);
-        for (profile, w) in profiles.v1_watches() {
-            if let Err(e) = library.import_v1_watch(&profile, &w) {
-                events.add(
-                    "library",
-                    format!("Couldn't bring v1 watch progress in for profile {profile}: {e}"),
-                );
+        // Drop each legacy snapshot immediately after importing it.
+        if let Some(dir) = &state {
+            for p in profiles.list() {
+                let profile = p.id;
+                let file = if p.default {
+                    "watch.json".into()
+                } else {
+                    format!("watch-{profile}.json")
+                };
+                let w = Watch::load(&dir.join(file));
+                if let Err(e) = library.import_v1_watch(&profile, &w) {
+                    events.add(
+                        "library",
+                        format!("Couldn't bring v1 watch progress in for profile {profile}: {e}"),
+                    );
+                }
             }
         }
         let ingest = Ingest::new(root.to_path_buf(), state.as_deref(), aria, events.clone());
@@ -326,7 +329,6 @@ impl App {
             tmdb,
             torbox,
             ingest,
-            watch,
             profiles,
             thumbs,
             markers: markers.clone(),
@@ -479,26 +481,9 @@ impl App {
         self.profiles.resolve_id(asked)
     }
 
-    /// A profile's v2 progress as a v1 `Watch` keyed by v1 id (read only): what the v1
-    /// listing code reads. An unknown profile reads as the default one.
-    pub fn watch_view(&self, profile: Option<&str>) -> Arc<Watch> {
-        self.profiles.watch_for(profile)
-    }
-
     /// The most recent progress any profile has for a v1 id (admin Now Playing).
     pub fn latest_watch(&self, v1_id: &str) -> Option<WState> {
-        self.profiles
-            .list()
-            .iter()
-            .filter_map(|p| {
-                self.library
-                    .v1_watch_states(&p.id)
-                    .ok()?
-                    .into_iter()
-                    .find(|(id, _)| id == v1_id)
-                    .map(|(_, s)| s)
-            })
-            .max_by(|a, b| a.at.total_cmp(&b.at))
+        self.library.latest_watch(v1_id).ok().flatten()
     }
 }
 
@@ -590,9 +575,9 @@ impl App {
     }
 
     /// Watch progress for the requested profile id (defaulting to the primary profile), read
-    /// from the v2 library (`watch_view`).
-    pub fn watch_for(&self, profile: Option<&str>) -> Arc<Watch> {
-        self.watch_view(profile)
+    /// from the v2 library.
+    pub fn watch_for(&self, profile: Option<&str>) -> Watch {
+        self.profiles.watch_for(profile)
     }
 
     /// Looks for intros and credits in files not looked at yet (for up to `budget`, never

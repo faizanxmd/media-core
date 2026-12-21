@@ -1,5 +1,6 @@
 //! Restore the actual backup without starting a server.
 use crate::util::Library;
+use core_engine::json::JsonExt;
 use core_engine::{auth::Auth, catalog::path_id, json::Value, library::Report, App};
 use rusqlite::Connection;
 use std::{fs, path::Path, process::Command};

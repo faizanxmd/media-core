@@ -848,4 +848,23 @@ pub(super) mod tests {
         fs::write(&map, &bad).unwrap();
         assert_eq!(SparseFile::open(&dir.0, &key, cs).unwrap().present(), 0);
     }
+
+    // Exhaust all presence patterns and partial final chunks, using a byte-level oracle.
+    #[test]
+    fn sparse_map_preserves_exact_missing_bytes() {
+        for mask in 0..256 {
+            let states: Vec<u8> = (0..8)
+                .map(|i| if mask & (1 << i) == 0 { 0 } else { 1 + i % 3 })
+                .collect();
+            for size in 50..=56 {
+                let map = encode_map(&states, size, 7);
+                let decoded = parse_map(&map, size, 7, 8).unwrap();
+                assert_eq!(decoded, states);
+                let missing = missing_ranges(&decoded, 7, size);
+                let actual: Vec<_> = missing.iter().flat_map(|&(at, len)| at..at + len).collect();
+                let expected: Vec<_> = (0..size).filter(|i| states[*i as usize / 7] == 0).collect();
+                assert_eq!(actual, expected, "mask={mask} size={size}");
+            }
+        }
+    }
 }

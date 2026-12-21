@@ -10,6 +10,7 @@ use super::model::{
     Title, TitleKind,
 };
 use super::{now_secs, opaque_id, Error, Library, Result};
+use crate::json::JsonExt;
 use crate::json::Value;
 use crate::names::{norm_title, sort_key};
 use rusqlite::{params, Connection, OptionalExtension};

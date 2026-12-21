@@ -1,9 +1,10 @@
 //! TorBox cloud library and download/ingest job endpoints.
 
-use super::{err, json, json_body, ok};
+use super::{err, json, ok};
 use crate::app::App;
 use crate::catalog::Kind;
 use crate::http::{Request, Response};
+use crate::json::JsonExt;
 use crate::json::Value;
 use crate::Handle;
 
@@ -29,10 +30,7 @@ fn job_from_body(
 }
 
 pub(super) fn jobs_add(core: &Handle, req: &Request) -> Response {
-    let b = match json_body(req) {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
+    let b = body!(req);
     let new_job = job_from_body(&b, b.s("url").to_string(), "", String::new());
     match core.app().ingest.add_job(new_job) {
         Ok(job) => json(200, &crate::jobj! { "job" => job.to_json(), "ok" => true }),
@@ -110,10 +108,7 @@ pub(super) fn torbox_add(core: &Handle, req: &Request) -> Response {
     let Some(tb) = core.app().torbox.as_ref() else {
         return err(503, "TorBox is not configured (set TORBOX_KEY)");
     };
-    let b = match json_body(req) {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
+    let b = body!(req);
     match tb.create_torrent(b.s("magnet")) {
         Ok(created) => json(
             200,
@@ -127,12 +122,9 @@ pub(super) fn torbox_download(core: &Handle, req: &Request) -> Response {
     let Some(tb) = core.app().torbox.as_ref() else {
         return err(503, "TorBox is not configured (set TORBOX_KEY)");
     };
-    let b = match json_body(req) {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
-    let tid = b.n("torrent_id") as u64;
-    let fid = b.n("file_id") as u64;
+    let b = body!(req);
+    let tid = b["torrent_id"].as_u64().unwrap_or_default();
+    let fid = b["file_id"].as_u64().unwrap_or_default();
     if tid == 0 {
         return err(400, "torrent_id is required");
     }
@@ -151,11 +143,8 @@ pub(super) fn torbox_delete(core: &Handle, req: &Request) -> Response {
     let Some(tb) = core.app().torbox.as_ref() else {
         return err(503, "TorBox is not configured (set TORBOX_KEY)");
     };
-    let b = match json_body(req) {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
-    let tid = b.n("torrent_id") as u64;
+    let b = body!(req);
+    let tid = b["torrent_id"].as_u64().unwrap_or_default();
     if tid == 0 {
         return err(400, "torrent_id is required");
     }
@@ -235,10 +224,7 @@ pub(super) fn torbox_grab(core: &Handle, req: &Request) -> Response {
     let Some(tb) = app.torbox.as_ref() else {
         return err(503, "TorBox is not configured (set TORBOX_KEY)");
     };
-    let b = match json_body(req) {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
+    let b = body!(req);
     let hash = b.s("hash");
     let filename = b.s("filename");
     let mode = b.s("mode");
