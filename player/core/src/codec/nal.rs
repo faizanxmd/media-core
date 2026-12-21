@@ -291,7 +291,7 @@ pub fn split_annexb(data: &[u8]) -> Vec<(usize, usize)> {
 }
 
 /// Strips H.264/HEVC emulation prevention bytes (`00 00 03` -> `00 00`).
-fn rbsp(data: &[u8]) -> Vec<u8> {
+pub fn rbsp(data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len());
     let mut zeros = 0u32;
     for &b in data {
@@ -309,13 +309,13 @@ fn rbsp(data: &[u8]) -> Vec<u8> {
     out
 }
 
-struct BitReader<'a> {
+pub struct BitReader<'a> {
     data: &'a [u8],
     pos: usize,
 }
 
 impl<'a> BitReader<'a> {
-    fn new(data: &'a [u8]) -> Self {
+    pub fn new(data: &'a [u8]) -> Self {
         Self { data, pos: 0 }
     }
 
@@ -323,7 +323,7 @@ impl<'a> BitReader<'a> {
         self.data.len().saturating_mul(8)
     }
 
-    fn bit(&mut self) -> Option<u8> {
+    pub fn bit(&mut self) -> Option<u8> {
         if self.pos >= self.total_bits() {
             return None;
         }
@@ -333,7 +333,7 @@ impl<'a> BitReader<'a> {
         Some((byte >> shift) & 1)
     }
 
-    fn bits(&mut self, n: u32) -> Option<u32> {
+    pub fn bits(&mut self, n: u32) -> Option<u32> {
         if n > 32 {
             return None;
         }
@@ -344,7 +344,7 @@ impl<'a> BitReader<'a> {
         Some(v)
     }
 
-    fn skip(&mut self, n: usize) -> Option<()> {
+    pub fn skip(&mut self, n: usize) -> Option<()> {
         let end = self.pos.checked_add(n)?;
         if end > self.total_bits() {
             return None;
@@ -353,7 +353,7 @@ impl<'a> BitReader<'a> {
         Some(())
     }
 
-    fn ue(&mut self) -> Option<u32> {
+    pub fn ue(&mut self) -> Option<u32> {
         let mut zeros = 0u32;
         while self.bit()? == 0 {
             zeros += 1;
@@ -369,7 +369,7 @@ impl<'a> BitReader<'a> {
         u32::try_from(val).ok()
     }
 
-    fn se(&mut self) -> Option<i32> {
+    pub fn se(&mut self) -> Option<i32> {
         let k = self.ue()? as u64;
         if k & 1 != 0 {
             i32::try_from(k.div_ceil(2)).ok()
@@ -414,7 +414,7 @@ fn parse_vui_color(r: &mut BitReader) -> Option<Color> {
 }
 
 /// ITU-T H.265 7.3.3 `profile_tier_level(1, max_sub_layers_minus1)`.
-fn skip_hevc_ptl(r: &mut BitReader, max_sub_layers_minus1: usize) -> Option<()> {
+pub fn skip_hevc_ptl(r: &mut BitReader, max_sub_layers_minus1: usize) -> Option<()> {
     // general_profile_space(2) + general_tier_flag(1) + general_profile_idc(5)
     // + general_profile_compatibility_flag[32](32) + constraint/reserved flags(48)
     // + general_level_idc(8) = 96 bits.

@@ -16,7 +16,6 @@
 mod annexb;
 mod caps;
 mod device;
-pub mod events;
 mod ffi;
 mod options;
 mod ring;
@@ -26,4 +25,5 @@ mod slots;
 #[cfg(target_os = "macos")]
 mod mac;
 
+pub use coreplayer::engine::json as events;
 pub use ffi::*;

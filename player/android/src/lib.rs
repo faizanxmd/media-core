@@ -13,7 +13,7 @@ mod caps;
 mod codec;
 mod decoders;
 mod format;
-pub mod json;
+pub use coreplayer::engine::json;
 
 // The Android side: NDK, JNI and the Java audio output.
 #[cfg(target_os = "android")]
