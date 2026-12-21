@@ -14,29 +14,23 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.semantics
 import app.mediacore.core.Api
+import app.mediacore.core.rememberPairing
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.EncodeHintType
 import com.google.zxing.qrcode.QRCodeWriter
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.delay
 
 /**
  * The server wants this TV to pair. It shows a code and a QR code for the approval page; someone signed in to the
@@ -45,32 +39,7 @@ import kotlinx.coroutines.delay
  */
 @Composable
 fun PairScreen(onPaired: () -> Unit) {
-    val ctx = LocalContext.current
-    var code by remember { mutableStateOf<Api.PairCode?>(null) }
-    var note by remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(Unit) {
-        while (true) {
-            val c = try {
-                Api.pairStart("tv", Api.deviceName(ctx))
-            } catch (e: Exception) {
-                if (e is CancellationException) throw e
-                code = null
-                note = e.message ?: Api.unreachable
-                delay(5000)
-                continue
-            }
-            code = c
-            note = null
-            val end = System.currentTimeMillis() + c.expiresIn * 1000L
-            var state = "pending"
-            while (state == "pending" && System.currentTimeMillis() < end) {
-                delay(c.interval * 1000L)
-                state = Api.pairPoll(c.poll)
-            }
-            if (state == "approved") { onPaired(); return@LaunchedEffect }
-            if (state == "denied") note = "That code was turned down. Here's a new one."
-        }
-    }
+    val (code, note) = rememberPairing("tv", onPaired)
 
     Box(Modifier.fillMaxSize().background(Pal.Base).padding(horizontal = EDGE.px, vertical = TOP.px)) {
         Wordmark(Modifier.align(Alignment.TopStart))

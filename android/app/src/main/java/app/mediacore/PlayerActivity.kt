@@ -31,8 +31,6 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.media3.common.C
 import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
-import androidx.media3.common.MediaMetadata
-import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
@@ -45,7 +43,13 @@ import androidx.media3.ui.PlayerView
 import androidx.media3.ui.SubtitleView
 import app.mediacore.player.CorePlayer
 import app.mediacore.player.CorePrewarm
+import app.mediacore.player.PlayerHelpers
 import app.mediacore.core.Api
+import app.mediacore.core.authHeaderLines
+import app.mediacore.core.itemTitles
+import app.mediacore.core.langKey
+import app.mediacore.core.langName
+import app.mediacore.core.startPosMs
 import app.mediacore.core.PlaybackReports
 import app.mediacore.core.Viewer
 import app.mediacore.core.Item
@@ -320,7 +324,7 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         if (uri.scheme == "file" || !CorePlayer.canOpen(uri)) return // a downloaded copy needs no warming
         warmedNext = uri.toString()
         // the next episode opens with these same choices (CorePlayer clears only the per-track overrides)
-        CorePrewarm.warm(this, uri.toString(), 0, { authLines(uri) }, CorePlayer.prefLines(player.trackSelectionParameters), CorePlayer.sidecarLines(media))
+        CorePrewarm.warm(this, uri.toString(), 0, { authHeaderLines(uri) }, CorePlayer.prefLines(player.trackSelectionParameters), CorePlayer.sidecarLines(media))
     }
 
     /** Lets the next episode's session go, unless [keep] is the address now playing (the player took it over). */
@@ -845,7 +849,7 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
 
     /** Core Player, the only player: anything it can't play ends in an error that says so. */
     private fun newPlayer(): CorePlayer {
-        val c = CorePlayer(this) { uri -> authLines(uri) }
+        val c = CorePlayer(this) { uri -> authHeaderLines(uri) }
         c.uiTelemetryEnabled = true
         c.onDiagnostics = { report -> Api.diag("tv", BuildConfig.VERSION_NAME, report) }
         c.addListener(listener)
@@ -864,7 +868,7 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
     private val langPrefs by lazy { getSharedPreferences("languages", MODE_PRIVATE) }
 
     private fun applyLanguagePrefs(j: JSONObject) {
-        player.trackSelectionParameters = languageParams(this, j, player.trackSelectionParameters)
+        player.trackSelectionParameters = PlayerHelpers.languageParams(this, langKey(j), player.trackSelectionParameters)
     }
 
     // ---------- the audio & subtitles menu ----------
@@ -879,7 +883,7 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
                 val f = g.getTrackFormat(i)
                 val sel = g.isTrackSelected(i)
                 when (g.type) {
-                    C.TRACK_TYPE_AUDIO -> audio += TrackOption(langName(f.language, f.label), audioDetail(f), sel) { pickAudio(g, i) }
+                    C.TRACK_TYPE_AUDIO -> audio += TrackOption(langName(f.language, f.label), PlayerHelpers.audioDetail(f), sel) { pickAudio(g, i) }
                     C.TRACK_TYPE_TEXT -> {
                         if (sel) anyText = true
                         text += TrackOption(langName(f.language, f.label), textDetail(f), sel) { pickText(g, i) }
@@ -960,69 +964,11 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         player.trackSelectionParameters = b.build()
     }
 
-    private fun pickAudio(g: Tracks.Group, i: Int) {
-        val lang = g.getTrackFormat(i).language
-        player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
-            .setOverrideForType(TrackSelectionOverride(g.mediaTrackGroup, i))
-            .apply { if (lang != null) setPreferredAudioLanguage(lang) }
-            .build()
-        current?.let { j -> lang?.let { langPrefs.edit().putString("a:${langKey(j)}", it).apply() } }
-    }
+    private fun pickAudio(g: Tracks.Group, i: Int) =
+        PlayerHelpers.pickAudio(player, langPrefs, current?.let(::langKey), g, i)
 
-    private fun pickText(g: Tracks.Group?, i: Int) {
-        val b = player.trackSelectionParameters.buildUpon()
-        val k = current?.let(::langKey)
-        if (g == null) {
-            b.clearOverridesOfType(C.TRACK_TYPE_TEXT).setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
-            k?.let { langPrefs.edit().putString("t:$it", "off").apply() }
-        } else {
-            val lang = g.getTrackFormat(i).language
-            b.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false).setIgnoredTextSelectionFlags(0)
-                .setOverrideForType(TrackSelectionOverride(g.mediaTrackGroup, i))
-                .setPreferredTextLanguage(lang)
-            if (k != null && lang != null) langPrefs.edit().putString("t:$k", lang).apply()
-        }
-        player.trackSelectionParameters = b.build()
-    }
-
-    /** "English": the language, in the TV's own words. A file's raw track title is only the last resort. */
-    private fun langName(code: String?, label: String?): String {
-        val name = code?.takeIf { it.isNotEmpty() && it != "und" }
-            ?.let { Locale.forLanguageTag(it).getDisplayLanguage(Locale.getDefault()) }
-            ?.takeIf { it.isNotEmpty() && it != code }
-        val clean = Api.cleanTrackLabel(label?.substringBefore('|'))
-        return name ?: clean.takeIf { it.isNotEmpty() } ?: "Unknown"
-    }
-
-    /** "Dolby Digital+ 5.1": what it is, never a file's raw track title. */
-    private fun audioDetail(f: Format): String {
-        val codec = when (f.sampleMimeType) {
-            MimeTypes.AUDIO_E_AC3_JOC -> "Dolby Atmos"
-            MimeTypes.AUDIO_E_AC3 -> "Dolby Digital+"
-            MimeTypes.AUDIO_AC3 -> "Dolby Digital"
-            MimeTypes.AUDIO_TRUEHD -> "TrueHD"
-            MimeTypes.AUDIO_DTS_X -> "DTS:X"
-            MimeTypes.AUDIO_DTS_HD -> "DTS-HD"
-            MimeTypes.AUDIO_DTS, MimeTypes.AUDIO_DTS_EXPRESS -> "DTS"
-            MimeTypes.AUDIO_AAC -> "AAC"
-            MimeTypes.AUDIO_OPUS -> "Opus"
-            MimeTypes.AUDIO_FLAC -> "FLAC"
-            MimeTypes.AUDIO_VORBIS -> "Vorbis"
-            MimeTypes.AUDIO_MPEG -> "MP3"
-            MimeTypes.AUDIO_RAW -> "PCM"
-            else -> ""
-        }
-        val ch = when (f.channelCount) {
-            Format.NO_VALUE -> ""
-            1 -> "Mono"
-            2 -> "Stereo"
-            6 -> "5.1"
-            8 -> "7.1"
-            else -> "${f.channelCount} ch"
-        }
-        val commentary = "Commentary".takeIf { f.label?.contains("commentary", ignoreCase = true) == true }
-        return listOfNotNull(commentary, listOf(codec, ch).filter { it.isNotEmpty() }.joinToString(" ").ifEmpty { null }).joinToString(" · ")
-    }
+    private fun pickText(g: Tracks.Group?, i: Int) =
+        PlayerHelpers.pickText(player, langPrefs, current?.let(::langKey), g, i)
 
     /**
      * "SDH", "Forced": what tells two subtitle tracks apart. A track title saying something else ("Signs & Songs",
@@ -1047,7 +993,7 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
     // ---------- media items ----------
 
     private fun showTitle(j: JSONObject) {
-        val (t, s) = titles(j)
+        val (t, s) = itemTitles(j)
         st.title = t
         st.sub = s
         val m = j.optJSONObject("meta")
@@ -1108,7 +1054,7 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
 
     private fun updateSessionMetadata(j: JSONObject, durMs: Long) {
         val s = mediaSession ?: return
-        val (title, sub) = titles(j)
+        val (title, sub) = itemTitles(j)
         val b = PlatformMediaMetadata.Builder()
             .putString(PlatformMediaMetadata.METADATA_KEY_TITLE, title)
         if (sub.isNotEmpty()) b.putString(PlatformMediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE, sub)
@@ -1237,8 +1183,7 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
                 httpCode == 404 || httpCode == 410 ||
                 msg.contains("server: no such file", ignoreCase = true)
             val refused = authRefused || missing
-            val network = !refused &&
-                error.errorCode in PlaybackException.ERROR_CODE_IO_UNSPECIFIED..PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE
+            val network = !refused && PlayerHelpers.isNetworkError(error.errorCode)
             if (network && autoRetries < 2 && !released) {
                 autoRetries++
                 st.buffering = true
@@ -1249,11 +1194,7 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
                 return
             }
             report(false)
-            val decoder = error.errorCode in listOf(
-                PlaybackException.ERROR_CODE_DECODING_FAILED, PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
-                PlaybackException.ERROR_CODE_DECODER_QUERY_FAILED, PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED,
-                PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES,
-            )
+            val decoder = PlayerHelpers.isDecoderError(error.errorCode)
             val format = error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED
             val hint = when {
                 decoder -> "This TV can't decode this video."
@@ -1524,73 +1465,21 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         private const val NEXT_WARM_MS = 60_000L
 
 
-        /** Where Play starts [item]: resuming part-way backs up 2.5 s so the scene or sentence picks up from its start. */
-        private fun startPos(item: Item, fromStart: Boolean): Long = when {
-            fromStart || item.watched -> 0L
-            item.pos > 5_000L -> (item.pos - 2_500L).coerceAtLeast(0L)
-            else -> item.pos
-        }
-
-        /** The device key for a stream from the server (core:// or http://); nothing for a local file. Not on the main thread. */
-        private fun authLines(uri: Uri): List<String> =
-            if (uri.scheme == "http" || uri.scheme == "core") listOfNotNull(Api.authHeader()?.let { "Authorization: $it" }) else emptyList()
-
-        /** Movies remember per film, episodes per show. */
-        private fun langKey(j: JSONObject) = j.optString("show_id").ifEmpty { j.optString("id") }
-
-        /** [base] with the audio and subtitle languages kept for this film or show. */
-        private fun languageParams(ctx: Context, j: JSONObject, base: TrackSelectionParameters): TrackSelectionParameters {
-            val langPrefs = ctx.getSharedPreferences("languages", MODE_PRIVATE)
-            val k = langKey(j)
-            val audio = langPrefs.getString("a:$k", null)
-            val text = langPrefs.getString("t:$k", null)
-            return base.buildUpon().apply {
-                // prefer saved language, otherwise English (the file's default if absent)
-                setPreferredAudioLanguage(audio ?: "en")
-                when (text) {
-                    null -> {}
-                    // off stays off, as when it was picked: forced or default tracks don't switch it back on
-                    "off" -> setIgnoredTextSelectionFlags(C.SELECTION_FLAG_DEFAULT).setPreferredTextLanguage(null).setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
-                    else -> setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false).setPreferredTextLanguage(text)
-                }
-            }.build()
-        }
-
         /** What the player opens for an item: a downloaded copy, else the server's stream (core:// when it offers it). */
         private fun itemFor(j: JSONObject, local: java.io.File?): MediaItem {
             val id = j.optString("id")
             val subs = j.optJSONArray("subs").objects().mapIndexed { n, s ->
                 val subUri = if (local != null) Offline.localSub(id, n)?.let { Uri.fromFile(it) } else null
                 MediaItem.SubtitleConfiguration.Builder(subUri ?: Uri.parse(Api.sub(id, n)))
-                    .setMimeType(
-                        when (s.optString("mime")) {
-                            "text/x-ssa" -> MimeTypes.TEXT_SSA
-                            "text/vtt" -> MimeTypes.TEXT_VTT
-                            else -> MimeTypes.APPLICATION_SUBRIP
-                        },
-                    )
+                    .setMimeType(PlayerHelpers.subMimeType(s.optString("mime")))
                     .setLanguage(s.optString("lang").ifEmpty { null })
                     .setLabel(s.optString("label"))
                     .setSelectionFlags(if (s.optBoolean("forced")) C.SELECTION_FLAG_FORCED else 0)
                     .build()
             }
-            val (title, sub) = titles(j)
-            return MediaItem.Builder()
-                .setUri(local?.let { Uri.fromFile(it) } ?: Uri.parse(Api.playbackUrl(id)))
-                .setMediaId(id)
-                .setSubtitleConfigurations(subs)
-                .setMediaMetadata(MediaMetadata.Builder().setTitle(title).setSubtitle(sub).build())
-                .build()
-        }
-
-        private fun titles(j: JSONObject): Pair<String, String> {
-            val meta = j.optJSONObject("meta")
-            return if (j.optString("type") == "episode") {
-                j.optString("show") to "S${j.optInt("season")}, E${j.optInt("episode")} · ${j.optString("title")}"
-            } else {
-                (meta?.optString("title")?.ifEmpty { null } ?: j.optString("title")) to
-                    (j.optInt("year").takeIf { it > 0 }?.toString() ?: "")
-            }
+            val (title, sub) = itemTitles(j)
+            val uri = local?.let { Uri.fromFile(it) } ?: Uri.parse(Api.playbackUrl(id))
+            return PlayerHelpers.mediaItem(id, uri, title, sub, subs)
         }
 
         /**
@@ -1603,14 +1492,14 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
             val media = itemFor(item.raw, null)
             val uri = media.localConfiguration?.uri ?: return null
             if (!CorePlayer.canOpen(uri)) return null
-            val params = languageParams(ctx, item.raw, TrackSelectionParameters.getDefaults(ctx))
-            CorePrewarm.warm(ctx, uri.toString(), startPos(item, fromStart), { authLines(uri) }, CorePlayer.prefLines(params), CorePlayer.sidecarLines(media))
+            val params = PlayerHelpers.languageParams(ctx, langKey(item.raw), TrackSelectionParameters.getDefaults(ctx))
+            CorePrewarm.warm(ctx, uri.toString(), startPosMs(item, fromStart), { authHeaderLines(uri) }, CorePlayer.prefLines(params), CorePlayer.sidecarLines(media))
             return uri.toString()
         }
 
         suspend fun play(ctx: Context, queue: List<Item>, index: Int, fromStart: Boolean = false, logo: String? = null) {
             val start = queue.getOrNull(index) ?: return
-            val pos = startPos(start, fromStart)
+            val pos = startPosMs(start, fromStart)
             val viewer = Api.viewer()
             val launched = PlaybackQueue.launch(
                 ctx, Intent(ctx, PlayerActivity::class.java)

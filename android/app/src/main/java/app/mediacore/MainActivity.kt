@@ -35,12 +35,9 @@ import app.mediacore.core.Home
 import app.mediacore.core.Item
 import androidx.compose.animation.core.Animatable
 import app.mediacore.core.Offline
-import kotlinx.coroutines.Dispatchers
+import app.mediacore.core.downloadServerApk
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import okhttp3.Request
-import java.io.File
 
 sealed interface Screen {
     data object Home : Screen
@@ -175,32 +172,20 @@ class MainActivity : ComponentActivity() {
         updating = true
         Toast.makeText(this, "Downloading update…", Toast.LENGTH_SHORT).show()
         scope.launch {
-            try {
-                val f = withContext(Dispatchers.IO) {
-                    val dir = File(cacheDir, "update").apply { mkdirs() }
-                    val out = File(dir, "media-core.apk")
-                    val part = File(dir, "media-core.apk.part")
-                    runCatching {
-                        Api.http.newCall(Request.Builder().url("${Api.base}/api/v1/app.apk").build()).execute().use { r ->
-                            if (!r.isSuccessful) error("HTTP ${r.code}")
-                            part.outputStream().use { r.body!!.byteStream().copyTo(it) }
-                        }
-                        if (!part.renameTo(out)) error("rename failed")
-                        out
-                    }.onFailure { part.delete() }.getOrNull()
-                }
-                if (f == null) {
-                    Toast.makeText(this@MainActivity, "Update download failed", Toast.LENGTH_LONG).show()
-                    return@launch
-                }
-                val uri = FileProvider.getUriForFile(this@MainActivity, "$packageName.files", f)
-                startActivity(
-                    Intent(Intent.ACTION_VIEW).setDataAndType(uri, "application/vnd.android.package-archive")
-                        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK),
-                )
+            val f = try {
+                downloadServerApk(this@MainActivity, "/api/v1/app.apk", "media-core.apk")
             } finally {
                 updating = false
             }
+            if (f == null) {
+                Toast.makeText(this@MainActivity, "Update download failed", Toast.LENGTH_LONG).show()
+                return@launch
+            }
+            val uri = FileProvider.getUriForFile(this@MainActivity, "$packageName.files", f)
+            startActivity(
+                Intent(Intent.ACTION_VIEW).setDataAndType(uri, "application/vnd.android.package-archive")
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK),
+            )
         }
     }
 
