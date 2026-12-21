@@ -7,6 +7,7 @@ use coreplayer::Us;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+pub const GAP: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/gap.mkv");
 pub const MKV: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/clip.mkv");
 pub const MP4: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/clip.mp4");
 pub const DUAL: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/dual.mkv");

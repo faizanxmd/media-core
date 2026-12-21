@@ -7,6 +7,88 @@ use coreplayer::Us;
 use std::time::{Duration, Instant};
 
 #[test]
+fn exact_seek_lands_on_target() {
+    let mut r = start(MKV, Options::default());
+    r.wait(5.0, "ready", |r| r.phase() == Some(Phase::Ready));
+    let to = Us::from_ms(9_500); // mid-GOP: frames from 8 s must be decoded and skipped
+    let before = r.world.lock().unwrap().shown.len();
+    r.p().seek(to, SeekMode::Exact);
+    r.wait(5.0, "frames after the target", |r| r.shown_from(to) >= 12);
+    let first = r.world.lock().unwrap().shown[before..]
+        .iter()
+        .map(|s| s.0)
+        .find(|p| *p > Us::from_secs(5));
+    assert!(
+        first.is_some_and(|p| p >= to - Us::from_ms(42)),
+        "first frame after the seek {first:?}"
+    );
+    assert!(r.errors().is_empty(), "{:?}", r.errors());
+    r.close();
+}
+
+#[test]
+fn exact_seek_past_the_end_ends() {
+    let mut r = start(MKV, Options::default());
+    r.wait(5.0, "ready", |r| r.phase() == Some(Phase::Ready));
+    r.p().seek(Us::from_secs(30), SeekMode::Exact);
+    r.wait(5.0, "ended", |r| r.phase() == Some(Phase::Ended));
+    assert!(r.close() < Duration::from_secs(1));
+}
+
+#[test]
+fn plays_to_the_end() {
+    let mut r = start(
+        MKV,
+        Options {
+            start_at: Us::from_secs(18),
+            ..Default::default()
+        },
+    );
+    r.wait(6.0, "ended", |r| r.phase() == Some(Phase::Ended));
+    assert!(r.shown_from(Us::from_ms(19_800)) >= 1);
+    assert!(r.errors().is_empty(), "{:?}", r.errors());
+    r.close();
+}
+
+#[test]
+fn decoder_frozen_by_a_seek_is_restarted() {
+    let cfg = SimConfig {
+        freeze_after_flush: vec![2], // flush 1 is the start, flush 2 the seek
+        ..Default::default()
+    };
+    let mut r = start_on(MKV, Options::default(), cfg);
+    r.wait(5.0, "ready", |r| r.phase() == Some(Phase::Ready));
+    r.p().seek(Us::from_secs(12), SeekMode::Exact);
+    r.wait(6.0, "frames after the frozen seek", |r| {
+        r.shown_from(Us::from_secs(12)) >= 12
+    });
+    assert_eq!(r.p().snapshot().stats.video_stalls, 1);
+    assert!(r.errors().is_empty(), "{:?}", r.errors());
+    r.close();
+}
+
+#[test]
+fn a_hole_in_the_sound_keeps_sync() {
+    let mut r = start(
+        GAP,
+        Options {
+            start_at: Us::from_secs(2),
+            ..Default::default()
+        },
+    );
+    r.wait(10.0, "past the hole", |r| {
+        r.p().snapshot().position > Us::from_ms(7_500)
+    });
+    let w = r.world.lock().unwrap();
+    let before = worst_sync(&w, Us::from_ms(2_500), Us::from_ms(3_800)).unwrap();
+    let after = worst_sync(&w, Us::from_ms(5_800), Us::from_ms(7_500)).unwrap();
+    drop(w);
+    assert!(before < Us::from_ms(20), "before the hole: {before}");
+    assert!(after < Us::from_ms(20), "after the hole: {after}");
+    r.close();
+}
+
+#[test]
 fn diagnostics_record_a_start_a_seek_and_a_failed_open() {
     let r = start(MKV, Options::default());
     r.wait(5.0, "the first picture", |r| r.first_frame());
