@@ -2,11 +2,10 @@
 //! (name, size, whether it resumes) and, from the first few megabytes, what is inside it
 //! (picture, sound, subtitles, length). Nothing is written to disk.
 //!
-//! Bytes come through the shared HTTP client (TLS, redirects), one ranged request per block, so a probe of a
+//! Bytes come through `curl` (TLS, redirects), one ranged request per block, so a probe of a
 //! Matroska or MP4 file costs a handful of small requests.
 
 use crate::ingest::url_name;
-use crate::json::JsonExt;
 use crate::json::Value;
 use crate::mediainfo;
 use crate::names::guess_release;
@@ -14,9 +13,9 @@ use coreplayer::container;
 use coreplayer::io::ByteSource;
 use coreplayer::{Error as CpError, Result as CpResult};
 use std::collections::HashMap;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::Path;
-
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -41,7 +40,9 @@ pub struct Head {
     pub url: String,
 }
 
-use crate::fetch::{self, has_control_char};
+fn has_control_char(s: &str) -> bool {
+    s.bytes().any(|b| b < 0x20 || b == 0x7F)
+}
 
 /// Checks `url`: an `http(s)://` link is fetched in part; a magnet only has its name read.
 pub fn probe(url: &str) -> Result<Value, (u16, String)> {
@@ -77,26 +78,27 @@ pub fn probe(url: &str) -> Result<Value, (u16, String)> {
         head.name.clone()
     };
 
-    let mut out = crate::jobj! {
-        "url" => url,
-        "name" => name.as_str(),
-    };
-    out.push_some("size", head.size.map(|s| s as i64));
+    let mut out = Value::obj();
+    out.push("url", url);
+    out.push("name", name.as_str());
+    if let Some(s) = head.size {
+        out.push("size", s as i64);
+    }
     out.push("resumes", head.ranges);
-    out.push_nonempty("type", &head.content_type);
-    out.push_some(
-        "expires",
-        short_lived(url).or_else(|| short_lived(&head.url)),
-    );
+    if !head.content_type.is_empty() {
+        out.push("type", head.content_type.as_str());
+    }
+    if let Some(why) = short_lived(url).or_else(|| short_lived(&head.url)) {
+        out.push("expires", why);
+    }
     let lower = name.to_ascii_lowercase();
-    let is_archive = [".zip", ".rar", ".7z"].iter().any(|e| lower.ends_with(e));
-    if is_archive {
+    if [".zip", ".rar", ".7z"].iter().any(|e| lower.ends_with(e)) {
         out.push("archive", true);
     }
     out.push("guess", guess_json(&name));
 
     // What's inside: only worth the requests when the file is a video we can read.
-    if !is_archive {
+    if !lower.ends_with(".zip") && !lower.ends_with(".rar") && !lower.ends_with(".7z") {
         let path = Path::new(&name);
         match container::open(src.clone()) {
             Ok(demux) => {
@@ -121,20 +123,19 @@ fn magnet(url: &str) -> Value {
         .find_map(|kv| kv.strip_prefix("dn="))
         .map(pct_decode)
         .unwrap_or_default();
-    crate::jobj! {
-        "url" => url,
-        "magnet" => true,
-        "name" => name.as_str(),
-        "guess" => guess_json(&name),
-    }
+    let mut out = Value::obj();
+    out.push("url", url);
+    out.push("magnet", true);
+    out.push("name", name.as_str());
+    out.push("guess", guess_json(&name));
+    out
 }
 
 fn guess_json(name: &str) -> Value {
     let g = guess_release(name);
-    let mut o = crate::jobj! {
-        "kind" => if g.show { "show" } else { "movie" },
-        "title" => g.title.as_str(),
-    };
+    let mut o = Value::obj();
+    o.push("kind", if g.show { "show" } else { "movie" });
+    o.push("title", g.title.as_str());
     if g.year > 0 {
         o.push("year", g.year as i64);
     }
@@ -230,6 +231,74 @@ fn pct_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Parses curl's `-D -` output: one header block per response (redirects first).
+pub fn parse_heads(raw: &str, asked_url: &str) -> Head {
+    let mut head = Head {
+        url: asked_url.to_string(),
+        ..Head::default()
+    };
+    for block in raw.split("\r\n\r\n").filter(|b| b.starts_with("HTTP/")) {
+        let mut lines = block.lines();
+        let status: u16 = lines
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        if status == 100 {
+            continue;
+        }
+        let mut h = Head {
+            status,
+            url: head.url.clone(),
+            ..Head::default()
+        };
+        let mut length = None;
+        let mut accepts = false;
+        for l in lines {
+            let Some((k, v)) = l.split_once(':') else {
+                continue;
+            };
+            let v = v.trim();
+            match k.trim().to_ascii_lowercase().as_str() {
+                "content-range" => {
+                    // bytes 0-1048575/4567890123
+                    h.size = v.rsplit('/').next().and_then(|t| t.parse().ok());
+                }
+                "content-length" => length = v.parse().ok(),
+                "content-disposition" => h.name = disposition_name(v),
+                "content-type" => h.content_type = v.to_ascii_lowercase(),
+                "accept-ranges" => accepts = v.eq_ignore_ascii_case("bytes"),
+                "location" => {
+                    h.url = if v.starts_with("http://") || v.starts_with("https://") {
+                        v.to_string()
+                    } else if let Some(rest) = v.strip_prefix('/') {
+                        let origin: String = head
+                            .url
+                            .splitn(4, '/')
+                            .take(3)
+                            .collect::<Vec<_>>()
+                            .join("/");
+                        format!("{origin}/{rest}")
+                    } else {
+                        v.to_string()
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Some CDNs answer a first ranged request whole while saying they take ranges.
+        h.ranges = status == 206 || accepts;
+        if status == 200 {
+            h.size = length;
+        }
+        if h.name.is_empty() && !(300..400).contains(&status) {
+            h.name = url_name(&h.url);
+        }
+        head = h;
+    }
+    head
+}
+
 /// The file name in a `Content-Disposition` header (`filename*=UTF-8''…` wins).
 pub fn disposition_name(v: &str) -> String {
     let mut plain = String::new();
@@ -255,7 +324,7 @@ fn clean_name(n: &str) -> String {
         .to_string()
 }
 
-/// A link read in blocks through the shared HTTP client, kept in memory for the probe's few reads.
+/// A link read in blocks through `curl`, kept in memory for the probe's few reads.
 struct CurlSource {
     url: String,
     started: Instant,
@@ -349,82 +418,123 @@ impl ByteSource for CurlSource {
 /// One ranged GET: the final response's headers and at most `len` bytes of body. A server
 /// that ignores the range is cut off after `len` bytes instead of sending the whole file.
 fn fetch(url: &str, from: u64, len: u64) -> CpResult<(Head, Vec<u8>)> {
-    let req = fetch::request(reqwest::Method::GET, url, None)
-        .map_err(|e| CpError::Http(e.to_string()))?
-        .header("Range", format!("bytes={from}-{}", from + len - 1))
-        .header("Accept-Encoding", "identity")
-        .header("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) media-core");
-    let response = fetch::send(req).map_err(|e| CpError::Http(e.to_string()))?;
-    let status = response.status().as_u16();
-    let header = |key: &str| {
-        response
-            .headers()
-            .get(key)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or_default()
-    };
-    let url = response.url().to_string();
-    let mut name = disposition_name(header("content-disposition"));
-    if name.is_empty() {
-        name = url_name(&url);
+    if has_control_char(url) {
+        return Err(CpError::Http("invalid URL".into()));
     }
-    let head = Head {
-        status,
-        url,
-        name,
-        content_type: header("content-type").to_ascii_lowercase(),
-        size: if status == 200 {
-            header("content-length").parse().ok()
-        } else {
-            header("content-range")
-                .rsplit('/')
-                .next()
-                .and_then(|n| n.parse().ok())
-        },
-        ranges: status == 206 || header("accept-ranges").eq_ignore_ascii_case("bytes"),
+    // The URL goes through stdin (`--config -`): never in `ps`, never read as an option.
+    let cfg = format!(
+        "url = \"{}\"\nrange = \"{}-{}\"\n",
+        url.replace('\\', "\\\\").replace('"', "\\\""),
+        from,
+        from + len - 1
+    );
+    let mut child = Command::new("curl")
+        .args([
+            "-sS",
+            "-L",
+            "--max-redirs",
+            "8",
+            "--connect-timeout",
+            "8",
+            "--max-time",
+            "20",
+            "-A",
+            "Mozilla/5.0 (X11; Linux x86_64) media-core",
+            "-D",
+            "-",
+            "-o",
+            "-",
+            "--config",
+            "-",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(CpError::Io)?;
+    if let Some(mut i) = child.stdin.take() {
+        let _ = i.write_all(cfg.as_bytes());
+    }
+    let mut out = child.stdout.take().expect("piped stdout");
+    // Headers end at the blank line after the last response's header block; the body follows.
+    let mut raw = Vec::new();
+    let mut chunk = [0u8; 64 * 1024];
+    let cap = len as usize;
+    let mut body_at: Option<usize> = None;
+    loop {
+        let k = match out.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(k) => k,
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(CpError::Io(e));
+            }
+        };
+        raw.extend_from_slice(&chunk[..k]);
+        if body_at.is_none() {
+            body_at = headers_end(&raw);
+        }
+        if let Some(b) = body_at {
+            if raw.len() - b >= cap {
+                break;
+            }
+        }
+    }
+    let _ = child.kill();
+    let status = child.wait_with_output().ok();
+    let Some(b) = body_at.or_else(|| headers_end(&raw)) else {
+        let msg = status
+            .map(|o| {
+                String::from_utf8_lossy(&o.stderr)
+                    .trim()
+                    .replace("curl: ", "")
+            })
+            .filter(|m| !m.is_empty())
+            .unwrap_or_else(|| "no answer".into());
+        return Err(CpError::Http(msg));
     };
-    let mut body = Vec::new();
-    response
-        .take(len)
-        .read_to_end(&mut body)
-        .map_err(|e| CpError::Http(e.to_string()))?;
+    let head = parse_heads(&String::from_utf8_lossy(&raw[..b]), url);
+    let mut body = raw.split_off(b);
+    body.truncate(cap);
     Ok((head, body))
+}
+
+/// Where the body starts: after the final header block (redirect and `100` blocks come
+/// first). `None` while that block hasn't fully arrived.
+fn headers_end(raw: &[u8]) -> Option<usize> {
+    let mut at = 0;
+    loop {
+        let rest = &raw[at..];
+        let end = rest.windows(4).position(|w| w == b"\r\n\r\n")? + 4;
+        let status: u16 = String::from_utf8_lossy(&rest[..end])
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        at += end;
+        let interim = status == 100 || (300..400).contains(&status);
+        let next = &raw[at..];
+        if !interim {
+            return Some(at);
+        }
+        if next.len() < 5 && b"HTTP/".starts_with(next) {
+            return None; // the next response hasn't arrived yet
+        }
+        if !next.starts_with(b"HTTP/") {
+            return Some(at); // a redirect curl didn't follow: its body is what we got
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn probe_responses(replies: &[&'static str]) -> (Head, Vec<u8>) {
-        use std::io::{BufRead, BufReader, Write};
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}/d/1", listener.local_addr().unwrap());
-        let replies = replies.to_vec();
-        let server = std::thread::spawn(move || {
-            for reply in replies {
-                let (mut sock, _) = listener.accept().unwrap();
-                let mut reader = BufReader::new(&sock);
-                let mut range = false;
-                for line in (&mut reader).lines() {
-                    let line = line.unwrap();
-                    if line.is_empty() {
-                        break;
-                    }
-                    range |= line.eq_ignore_ascii_case("Range: bytes=0-3");
-                }
-                assert!(range);
-                sock.write_all(reply.as_bytes()).unwrap();
-            }
-        });
-        let result = fetch(&url, 0, 4).unwrap();
-        server.join().unwrap();
-        result
-    }
+
     #[test]
     fn reads_the_final_response_after_redirects() {
-        let(h,body)=probe_responses(&[
-            "HTTP/1.1 302 Found\r\nLocation: /f/Arrival.2016.1080p.mkv?e=1\r\nConnection: close\r\n\r\n",
-            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-3/4500000000\r\nContent-Type: video/x-matroska\r\nContent-Length: 4\r\n\r\nBODY"]);
-        assert_eq!(body, b"BODY");
+        let raw = "HTTP/1.1 302 Found\r\nLocation: https://cdn.example.com/f/Arrival.2016.1080p.mkv?e=1\r\n\r\nHTTP/2 206\r\ncontent-range: bytes 0-1048575/4500000000\r\ncontent-type: video/x-matroska\r\n\r\n";
+        let h = parse_heads(raw, "https://example.com/d/1");
         assert_eq!(h.status, 206);
         assert!(h.ranges);
         assert_eq!(h.size, Some(4_500_000_000));
@@ -434,8 +544,8 @@ mod tests {
 
     #[test]
     fn a_server_without_ranges_still_gives_its_size() {
-        let(h,body)=probe_responses(&["HTTP/1.1 200 OK\r\nContent-Length: 1234\r\nContent-Disposition: attachment; filename=\"Dark S01E01.mkv\"\r\n\r\nabcdef"]);
-        assert_eq!(body, b"abcd");
+        let raw = "HTTP/1.1 200 OK\r\nContent-Length: 1234\r\nContent-Disposition: attachment; filename=\"Dark S01E01.mkv\"\r\n\r\n";
+        let h = parse_heads(raw, "http://10.0.0.5/x");
         assert!(!h.ranges);
         assert_eq!(h.size, Some(1234));
         assert_eq!(h.name, "Dark S01E01.mkv");
@@ -450,6 +560,18 @@ mod tests {
             "Amélie (2001).mkv"
         );
         assert_eq!(disposition_name("inline; filename=../../x.mkv"), "x.mkv");
+    }
+
+    #[test]
+    fn body_starts_after_the_last_header_block() {
+        let raw = b"HTTP/1.1 301 Moved\r\nLocation: /b\r\n\r\nHTTP/1.1 206 Partial\r\n\r\nBODY";
+        let at = headers_end(raw).unwrap();
+        assert_eq!(&raw[at..], b"BODY");
+        // A redirect whose next response hasn't arrived yet isn't the end.
+        assert_eq!(
+            headers_end(b"HTTP/1.1 302 Found\r\nLocation: /b\r\n\r\n"),
+            None
+        );
     }
 
     #[test]
@@ -471,7 +593,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_control_chars_in_urls() {
+    fn rejects_control_chars_to_prevent_curl_config_injection() {
         for bad in [
             "https://example.com/file.mkv\noutput = /tmp/pwn",
             "https://example.com/file.mkv\r\nurl = file:///etc/passwd",

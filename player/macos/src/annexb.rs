@@ -10,7 +10,7 @@
 //! clobber each other), as are access unit delimiters and Dolby Vision's own NAL units, which
 //! it doesn't read.
 
-use coreplayer::codec::nal::{hvcc_bit_depth, rbsp, skip_hevc_ptl, split_annexb, BitReader};
+use coreplayer::codec::nal::{hvcc_bit_depth, split_annexb};
 use coreplayer::codec::DecoderConfig;
 use coreplayer::media::HdrStatic;
 use std::collections::BTreeMap;
@@ -79,6 +79,109 @@ impl Family {
             Family::Hevc => matches!(ty, 35 | 62 | 63),
         }
     }
+}
+
+/// Strips H.264/HEVC emulation prevention bytes (`00 00 03` -> `00 00`).
+fn rbsp(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len());
+    let mut zeros = 0u32;
+    for &b in data {
+        if zeros >= 2 && b == 3 {
+            zeros = 0;
+            continue;
+        }
+        if b == 0 {
+            zeros += 1;
+        } else {
+            zeros = 0;
+        }
+        out.push(b);
+    }
+    out
+}
+
+struct BitReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> BitReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0 }
+    }
+
+    fn total_bits(&self) -> usize {
+        self.data.len().saturating_mul(8)
+    }
+
+    fn bit(&mut self) -> Option<u8> {
+        if self.pos >= self.total_bits() {
+            return None;
+        }
+        let byte = self.data[self.pos >> 3];
+        let shift = 7 - (self.pos & 7);
+        self.pos += 1;
+        Some((byte >> shift) & 1)
+    }
+
+    fn bits(&mut self, n: u32) -> Option<u32> {
+        if n > 32 {
+            return None;
+        }
+        let mut v = 0u32;
+        for _ in 0..n {
+            v = (v << 1) | self.bit()? as u32;
+        }
+        Some(v)
+    }
+
+    fn skip(&mut self, n: usize) -> Option<()> {
+        let end = self.pos.checked_add(n)?;
+        if end > self.total_bits() {
+            return None;
+        }
+        self.pos = end;
+        Some(())
+    }
+
+    fn ue(&mut self) -> Option<u32> {
+        let mut zeros = 0u32;
+        while self.bit()? == 0 {
+            zeros += 1;
+            if zeros > 31 {
+                return None;
+            }
+        }
+        if zeros == 0 {
+            return Some(0);
+        }
+        let suffix = self.bits(zeros)? as u64;
+        let val = ((1u64 << zeros) - 1) + suffix;
+        u32::try_from(val).ok()
+    }
+}
+
+/// ITU-T H.265 7.3.3 `profile_tier_level(1, max_sub_layers_minus1)`.
+fn skip_hevc_ptl(r: &mut BitReader, max_sub_layers_minus1: usize) -> Option<()> {
+    r.skip(96)?;
+    let mut sub_profile = [false; 8];
+    let mut sub_level = [false; 8];
+    for i in 0..max_sub_layers_minus1 {
+        sub_profile[i] = r.bit()? != 0;
+        sub_level[i] = r.bit()? != 0;
+    }
+    if max_sub_layers_minus1 > 0 {
+        r.skip((8 - max_sub_layers_minus1) * 2)?;
+    }
+    for i in 0..max_sub_layers_minus1 {
+        if sub_profile[i] {
+            r.skip(88)?;
+        }
+        if sub_level[i] {
+            r.skip(8)?;
+        }
+    }
+    Some(())
 }
 
 /// Parses `(sps_seq_parameter_set_id, Option<max_bit_depth>)` from an HEVC SPS NAL unit.

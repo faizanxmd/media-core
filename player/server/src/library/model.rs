@@ -1,13 +1,10 @@
 //! The library's rows as Rust values, how they are read from SQLite, and their `/api/v2`
 //! JSON.
 
-use crate::json::JsonExt;
 use crate::json::{self, Value};
 use rusqlite::Row;
-use serde::Serialize;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TitleKind {
     Movie,
     Show,
@@ -42,15 +39,15 @@ impl TitleKind {
 }
 
 /// Where a file's bytes are.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum StorageKind {
-    #[serde(rename = "local_permanent")]
+    /// In the library folder, kept for good.
     LocalPermanent,
-    #[serde(rename = "torbox_remote")]
+    /// In the TorBox account, streamed over HTTPS.
     TorBoxRemote,
-    #[serde(rename = "managed_sparse_cache")]
+    /// Parts of a TorBox file the server has kept on disk (needs `TorBoxRemote` for the rest).
     ManagedSparseCache,
-    #[serde(rename = "device_offline")]
+    /// A copy downloaded to a phone for offline viewing.
     DeviceOffline,
 }
 
@@ -93,26 +90,19 @@ pub(crate) fn json_text(v: Option<&Value>) -> Option<String> {
     v.map(Value::to_json)
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Title {
     pub id: String,
     pub kind: TitleKind,
     pub title: String,
-    #[serde(skip_serializing)]
     pub sort_key: String,
-    #[serde(skip_serializing_if = "crate::json::is_zero_i32")]
     pub year: i32,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub show_id: Option<String>,
-    #[serde(rename = "season", skip_serializing_if = "Option::is_none")]
     pub season_num: Option<i32>,
-    #[serde(rename = "episode", skip_serializing_if = "Option::is_none")]
     pub episode_num: Option<i32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub tmdb_id: Option<i64>,
-    #[serde(rename = "meta", skip_serializing_if = "Option::is_none")]
+    /// TMDB's text and artwork (`TMeta` shape) or what a source knew.
     pub metadata: Option<Value>,
     pub added_at: i64,
     pub updated_at: i64,
@@ -142,28 +132,45 @@ impl Title {
     }
 
     pub fn to_json(&self) -> Value {
-        json::to_value(self)
+        let mut v = Value::obj();
+        v.push("id", self.id.as_str());
+        v.push("kind", self.kind.as_str());
+        v.push("title", self.title.as_str());
+        if self.year != 0 {
+            v.push("year", self.year);
+        }
+        if let Some(p) = &self.parent_id {
+            v.push("parent_id", p.as_str());
+        }
+        if let Some(s) = &self.show_id {
+            v.push("show_id", s.as_str());
+        }
+        if let Some(n) = self.season_num {
+            v.push("season", n);
+        }
+        if let Some(n) = self.episode_num {
+            v.push("episode", n);
+        }
+        if let Some(t) = self.tmdb_id {
+            v.push("tmdb_id", t);
+        }
+        if let Some(m) = &self.metadata {
+            v.push("meta", m.clone());
+        }
+        v.push("added_at", self.added_at);
+        v.push("updated_at", self.updated_at);
+        v
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Edition {
     pub id: String,
     pub title_id: String,
     pub label: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub chapters: Option<Value>,
-    #[serde(
-        skip_serializing_if = "Option::is_none",
-        serialize_with = "ser_opt_span"
-    )]
     pub intro: Option<(f64, f64)>,
-    #[serde(
-        skip_serializing_if = "Option::is_none",
-        serialize_with = "ser_opt_span"
-    )]
     pub credits: Option<(f64, f64)>,
     pub is_default: bool,
     pub created_at: i64,
@@ -175,16 +182,11 @@ fn span(r: &Row, a: usize, b: usize) -> rusqlite::Result<Option<(f64, f64)>> {
     Ok(a.zip(b))
 }
 
-fn ser_opt_span<S: serde::Serializer>(v: &Option<(f64, f64)>, s: S) -> Result<S::Ok, S::Error> {
-    #[derive(Serialize)]
-    struct Span {
-        start: f64,
-        end: f64,
-    }
-    match *v {
-        Some((start, end)) => Span { start, end }.serialize(s),
-        None => s.serialize_none(),
-    }
+fn span_json((start, end): (f64, f64)) -> Value {
+    let mut o = Value::obj();
+    o.push("start", start);
+    o.push("end", end);
+    o
 }
 
 impl Edition {
@@ -203,25 +205,40 @@ impl Edition {
     }
 
     pub fn to_json(&self) -> Value {
-        json::to_value(self)
+        let mut v = Value::obj();
+        v.push("id", self.id.as_str());
+        v.push("title_id", self.title_id.as_str());
+        v.push("label", self.label.as_str());
+        if let Some(d) = self.duration_ms {
+            v.push("duration_ms", d);
+        }
+        if let Some(c) = &self.chapters {
+            v.push("chapters", c.clone());
+        }
+        if let Some(s) = self.intro {
+            v.push("intro", span_json(s));
+        }
+        if let Some(s) = self.credits {
+            v.push("credits", span_json(s));
+        }
+        v.push("is_default", self.is_default);
+        v.push("created_at", self.created_at);
+        v
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct MediaFile {
     pub id: String,
     pub edition_id: String,
     pub identity_key: String,
     pub filename: String,
-    #[serde(rename = "size")]
     pub size_bytes: i64,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<i64>,
-    #[serde(rename = "info", skip_serializing_if = "Option::is_none")]
+    /// Picture and sound details (`MInfo` shape).
     pub mediainfo: Option<Value>,
-    #[serde(skip_serializing)]
+    /// What else belongs with the file: sidecar subtitles (`{"subs": […]}`) and the like.
     pub manifest: Option<Value>,
-    #[serde(rename = "thumbs", skip_serializing_if = "crate::json::is_le_zero_i64")]
     pub thumb_count: i64,
     pub added_at: i64,
 }
@@ -243,34 +260,42 @@ impl MediaFile {
     }
 
     pub fn to_json(&self) -> Value {
-        json::to_value(self)
+        let mut v = Value::obj();
+        v.push("id", self.id.as_str());
+        v.push("edition_id", self.edition_id.as_str());
+        v.push("identity_key", self.identity_key.as_str());
+        v.push("filename", self.filename.as_str());
+        v.push("size", self.size_bytes);
+        if let Some(d) = self.duration_ms {
+            v.push("duration_ms", d);
+        }
+        if let Some(i) = &self.mediainfo {
+            v.push("info", i.clone());
+        }
+        if self.thumb_count > 0 {
+            v.push("thumbs", self.thumb_count);
+        }
+        v.push("added_at", self.added_at);
+        v
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct StorageLocation {
-    #[serde(skip_serializing)]
     pub id: i64,
-    #[serde(skip_serializing)]
     pub file_id: String,
     pub kind: StorageKind,
-    #[serde(skip_serializing)]
     pub local_path: Option<String>,
-    pub available: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub rel_path: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub infohash: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// TorBox's id for the current upload of the torrent: changes when it is re-added.
     pub torbox_torrent_id: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub torbox_file_id: Option<i64>,
-    #[serde(skip_serializing)]
     pub cache_key: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub cached_bytes: Option<i64>,
-    #[serde(skip_serializing_if = "crate::json::is_empty_str")]
+    /// "" except for `DeviceOffline`.
     pub device_id: String,
+    pub available: bool,
     pub updated_at: i64,
 }
 
@@ -294,13 +319,37 @@ impl StorageLocation {
         })
     }
 
+    /// The location as the apps may see it: no absolute server paths.
     pub fn to_json(&self) -> Value {
-        json::to_value(self)
+        let mut v = Value::obj();
+        v.push("kind", self.kind.as_str());
+        v.push("available", self.available);
+        if let Some(r) = &self.rel_path {
+            v.push("rel_path", r.as_str());
+        }
+        if let Some(h) = &self.infohash {
+            v.push("infohash", h.as_str());
+        }
+        if let Some(t) = self.torbox_torrent_id {
+            v.push("torbox_torrent_id", t);
+        }
+        if let Some(f) = self.torbox_file_id {
+            v.push("torbox_file_id", f);
+        }
+        if let Some(b) = self.cached_bytes {
+            v.push("cached_bytes", b);
+        }
+        if !self.device_id.is_empty() {
+            v.push("device_id", self.device_id.as_str());
+        }
+        v.push("updated_at", self.updated_at);
+        v
     }
 }
 
-/// Two editions of one title that run about as long: maybe the same cut.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+/// Two editions of one title that run about as long: maybe the same cut, for someone to
+/// merge by hand. Never acted on automatically.
+#[derive(Clone, Debug, PartialEq)]
 pub struct MergeSuggestion {
     pub title_id: String,
     pub keep_edition_id: String,
@@ -313,7 +362,14 @@ pub struct MergeSuggestion {
 
 impl MergeSuggestion {
     pub fn to_json(&self) -> Value {
-        let mut v = json::to_value(self);
+        let mut v = Value::obj();
+        v.push("title_id", self.title_id.as_str());
+        v.push("keep_edition_id", self.keep_edition_id.as_str());
+        v.push("absorb_edition_id", self.absorb_edition_id.as_str());
+        v.push("keep_label", self.keep_label.as_str());
+        v.push("absorb_label", self.absorb_label.as_str());
+        v.push("keep_duration_ms", self.keep_duration_ms);
+        v.push("absorb_duration_ms", self.absorb_duration_ms);
         v.push(
             "difference_ms",
             (self.keep_duration_ms - self.absorb_duration_ms).abs(),
@@ -322,15 +378,21 @@ impl MergeSuggestion {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+/// Where to read a file from: the best location, and the sparse cache that sits in front of
+/// TorBox when there is one.
+#[derive(Clone, Debug, PartialEq)]
 pub struct StorageChoice {
     pub primary: StorageLocation,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub cache: Option<StorageLocation>,
 }
 
 impl StorageChoice {
     pub fn to_json(&self) -> Value {
-        json::to_value(self)
+        let mut v = Value::obj();
+        v.push("primary", self.primary.to_json());
+        if let Some(c) = &self.cache {
+            v.push("cache", c.to_json());
+        }
+        v
     }
 }

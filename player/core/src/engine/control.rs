@@ -1351,38 +1351,137 @@ mod tests {
     }
 
     #[test]
-    fn skip_targets_recovery_reserve_and_ahead_tracking() {
+    fn skips_snap_to_a_keyframe_in_the_window() {
+        // Keyframes every 4 s.
         let kfs: Vec<Us> = (0..100).map(|i| s(i as f64 * 4.0)).collect();
         let dur = Some(s(400.0));
+        // +10 s from 101 s: target 111, window [107, 115]: 108 and 112 qualify, 112 is closer.
         assert_eq!(
             skip_target(&kfs, s(101.0), s(10.0), dur),
             (s(112.0), SeekMode::Keyframe)
         );
+        // -10 s from 101 s: target 91, window [87, 96]: 88 and 92, 92 is closer.
+        assert_eq!(
+            skip_target(&kfs, s(101.0), s(-10.0), dur),
+            (s(92.0), SeekMode::Keyframe)
+        );
+        // -10 s from a keyframe (100 s, never itself): 88 and 92 are as close to 90, and
+        // the shorter jump wins.
+        assert_eq!(
+            skip_target(&kfs, s(100.0), s(-10.0), dur),
+            (s(92.0), SeekMode::Keyframe)
+        );
+        // A longer skip scales its window.
+        assert_eq!(
+            skip_target(&kfs, s(100.0), s(30.0), dur),
+            (s(128.0), SeekMode::Keyframe)
+        );
+    }
+
+    #[test]
+    fn a_long_group_of_pictures_falls_back_to_exact() {
+        // A 16 s group of pictures: nothing in [+6, +14] or [-14, -5].
+        let kfs = vec![s(0.0), s(16.0), s(32.0), s(48.0)];
+        let dur = Some(s(60.0));
+        // From 17 s: +10 has no keyframe in [23, 31]; the one before the target (16) would
+        // be a skip back. Exact instead.
+        assert_eq!(
+            skip_target(&kfs, s(17.0), s(10.0), dur),
+            (s(27.0), SeekMode::Exact)
+        );
+        // From 47 s: -10 has none in [33, 42] (the one at 32 would be 15 s back).
+        assert_eq!(
+            skip_target(&kfs, s(47.0), s(-10.0), dur),
+            (s(37.0), SeekMode::Exact)
+        );
+        // No index at all.
         assert_eq!(
             skip_target(&[], s(40.0), s(10.0), dur),
             (s(50.0), SeekMode::Exact)
         );
+    }
 
-        let opts = Options::default();
+    #[test]
+    fn skips_stay_inside_the_film() {
+        let kfs: Vec<Us> = (0..20).map(|i| s(i as f64 * 2.0)).collect();
+        let dur = Some(s(39.0));
+        // Near the start: back past 0 lands exactly at 0 (no keyframe in [-11, -2]).
+        assert_eq!(
+            skip_target(&kfs, s(3.0), s(-10.0), dur),
+            (s(0.0), SeekMode::Exact)
+        );
+        // From 8 s: the keyframe at 0 is in [-6, 3], the closest to -2.
+        assert_eq!(
+            skip_target(&kfs, s(8.0), s(-10.0), dur),
+            (s(0.0), SeekMode::Keyframe)
+        );
+        // Near the end: keyframes past duration - 0.5 s don't count; the exact target is
+        // clamped.
+        let (to, mode) = skip_target(&kfs, s(37.0), s(10.0), dur);
+        assert_eq!((to, mode), (s(38.5), SeekMode::Exact));
+    }
+
+    #[test]
+    fn confirmed_misses_and_slow_file_navigation_build_a_recovery_reserve() {
+        let mut opts = Options::default();
+        let slow = Duration::from_millis(500);
         assert_eq!(
             start_need(&opts, StartKind::CacheMiss, Duration::ZERO),
             opts.resume_after
         );
+        assert_eq!(start_need(&opts, StartKind::Normal, slow), opts.start_after);
         assert_eq!(
-            start_need(&opts, StartKind::Normal, Duration::from_secs(1)),
+            start_need(&opts, StartKind::FileNavigation, Duration::from_millis(499)),
             opts.start_after
         );
         assert_eq!(
-            rebuffer_need(3, Us::from_ms(2500), Us::from_secs(40)),
-            Us::from_secs(12)
+            start_need(&opts, StartKind::FileNavigation, slow),
+            opts.resume_after
         );
+        opts.buffer_ahead = Us::from_secs(2);
         assert_eq!(
-            ahead_us(s(10.0), Some(Some(s(15.0))), true, Some(s(10.3))),
-            Us::from_ms(300)
+            start_need(&opts, StartKind::FileNavigation, slow),
+            Us::from_secs(1)
         );
+        opts.buffer_ahead = Us::from_secs(1);
         assert_eq!(
-            ahead_us(s(10.0), Some(Some(s(15.0))), false, Some(s(10.1))),
+            start_need(&opts, StartKind::FileNavigation, slow),
+            opts.start_after
+        );
+    }
+
+    #[test]
+    fn rebuffering_again_soon_waits_for_more() {
+        let (resume, ahead) = (Us::from_ms(2500), Us::from_secs(40));
+        assert_eq!(rebuffer_need(1, resume, ahead), resume);
+        assert_eq!(rebuffer_need(2, resume, ahead), Us::from_secs(6));
+        assert_eq!(rebuffer_need(3, resume, ahead), Us::from_secs(12));
+        assert_eq!(rebuffer_need(9, resume, ahead), Us::from_secs(12));
+        // Never past half the buffer, never below the first wait.
+        assert_eq!(
+            rebuffer_need(3, resume, Us::from_secs(10)),
             Us::from_secs(5)
         );
+        assert_eq!(rebuffer_need(3, resume, Us::from_secs(2)), resume);
+    }
+
+    #[test]
+    fn ahead_tracks_the_shorter_of_video_and_active_audio() {
+        let pos = s(10.0);
+        // Active audio running lower than video is reported so rebuffering starts in time.
+        assert_eq!(
+            ahead_us(pos, Some(Some(s(15.0))), true, Some(s(10.3))),
+            Us::from_ms(300)
+        );
+        assert!(ahead_us(pos, Some(Some(s(15.0))), true, Some(s(10.3))) < UNDERRUN);
+        // Active audio empty yields 0 even when video is well buffered.
+        assert_eq!(ahead_us(pos, Some(Some(s(15.0))), true, None), Us::ZERO);
+        // Inactive audio (absent, ended, loader ended, or switching) falls back to video.
+        assert_eq!(
+            ahead_us(pos, Some(Some(s(15.0))), false, Some(s(10.1))),
+            Us::from_secs(5)
+        );
+        // Audio-only film still reports remaining audio after loader_ended.
+        assert_eq!(ahead_us(pos, None, false, Some(s(12.0))), Us::from_secs(2));
     }
 }

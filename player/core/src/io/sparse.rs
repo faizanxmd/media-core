@@ -801,33 +801,132 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn reopen_corrupt_map_and_strip_closed_work_cleanly() {
-        let dir = TempDir::new("sparse");
-        let key = CacheKey::new("film-a", 16 * 4096);
-        let cs = 4096;
-        let mut f = SparseFile::open(&dir.0, &key, cs).unwrap();
-        f.write_chunk(0, &bytes(cs, 1), ChunkTier::ProbeOrThumb)
+    fn stems_are_safe_and_distinct() {
+        let a = CacheKey::new("../etc/passwd", 10).file_stem();
+        assert!(!a.contains('/') && !a.starts_with('.'), "{a}");
+        let b = CacheKey::new("..\\etc\\passwd", 10).file_stem();
+        assert_ne!(a, b);
+        let c = CacheKey::new("../etc/passwd", 11).file_stem();
+        assert_ne!(a, c);
+        let long = CacheKey::new("x".repeat(500), 1).file_stem();
+        assert!(long.len() <= 64 + 17);
+    }
+
+    #[test]
+    fn map_survives_reopen_and_tracks_missing_ranges() {
+        let dir = TempDir::new("sparse-reopen");
+        let key = CacheKey::new("film-a", 10_000);
+        let mut f = SparseFile::open(&dir.0, &key, 1024).unwrap();
+        assert_eq!(f.chunks(), 10);
+        f.write_chunk(0, &bytes(1024, 1), ChunkTier::Playback)
             .unwrap();
-        f.write_chunk(5, &bytes(cs, 2), ChunkTier::ProbeOrThumb)
+        f.write_chunk(9, &bytes(784, 9), ChunkTier::ProbeOrThumb)
             .unwrap();
-        f.write_chunk(6, &bytes(cs, 3), ChunkTier::Playback)
-            .unwrap();
-        f.write_chunk(15, &bytes(cs, 5), ChunkTier::ProbeOrThumb)
-            .unwrap();
+        assert!(f
+            .write_chunk(9, &bytes(1024, 9), ChunkTier::Playback)
+            .is_err());
+        f.checkpoint().unwrap();
+        drop(f);
+        let f = SparseFile::open(&dir.0, &key, 1024).unwrap();
+        assert_eq!(f.present(), 2);
+        assert_eq!(f.present_bytes(), 1024 + 784);
+        assert_eq!(f.state(9), ChunkState::Present(ChunkTier::ProbeOrThumb));
+        let mut b = vec![0u8; 100];
+        assert_eq!(f.read_chunk(9, 700, &mut b).unwrap(), 84);
+        assert_eq!(&b[..84], &bytes(784, 9)[700..]);
+        assert_eq!(f.missing_ranges(), vec![(1024, 8 * 1024)]);
+    }
+
+    #[test]
+    fn a_bad_map_starts_empty_without_failing() {
+        let dir = TempDir::new("sparse-corrupt");
+        let key = CacheKey::new("film-b", 8192);
+        let mut f = SparseFile::open(&dir.0, &key, 1024).unwrap();
+        for i in 0..8 {
+            f.write_chunk(i, &bytes(1024, i as u8), ChunkTier::Playback)
+                .unwrap();
+        }
         f.checkpoint().unwrap();
         let map = f.map_path().to_path_buf();
         drop(f);
+        let good = fs::read(&map).unwrap();
 
-        // Stripping drops only non-head/tail ProbeOrThumb chunks.
-        let got = strip_closed(
-            &dir.0,
-            &key.file_stem(),
-            cs,
-            ChunkTier::ProbeOrThumb,
-            4096,
-            4096,
-        )
-        .unwrap();
+        // One flipped byte.
+        let mut bad = good.clone();
+        bad[MAP_HEADER + 3] ^= 0x01;
+        fs::write(&map, &bad).unwrap();
+        let f = SparseFile::open(&dir.0, &key, 1024).unwrap();
+        assert_eq!(f.present(), 0);
+        drop(f);
+
+        // Cut short.
+        fs::write(&map, &good[..good.len() / 2]).unwrap();
+        assert_eq!(SparseFile::open(&dir.0, &key, 1024).unwrap().present(), 0);
+
+        // Missing (the open before already deleted the bad one).
+        assert!(!map.exists());
+        assert_eq!(SparseFile::open(&dir.0, &key, 1024).unwrap().present(), 0);
+
+        // For another chunk size.
+        fs::write(&map, &good).unwrap();
+        assert_eq!(SparseFile::open(&dir.0, &key, 2048).unwrap().present(), 0);
+    }
+
+    #[test]
+    fn a_reset_data_file_never_keeps_its_old_map() {
+        let dir = TempDir::new("sparse-reset");
+        let key = CacheKey::new("film-r", 8192);
+        let mut f = SparseFile::open(&dir.0, &key, 1024).unwrap();
+        for i in 0..8 {
+            f.write_chunk(i, &bytes(1024, i as u8), ChunkTier::Playback)
+                .unwrap();
+        }
+        f.checkpoint().unwrap();
+        let (data, map) = (f.data_path().to_path_buf(), f.map_path().to_path_buf());
+        drop(f);
+        // The data file is the wrong length (cut short by a crash, or another tool).
+        OpenOptions::new()
+            .write(true)
+            .open(&data)
+            .unwrap()
+            .set_len(100)
+            .unwrap();
+        let f = SparseFile::open(&dir.0, &key, 1024).unwrap();
+        assert_eq!(f.present(), 0);
+        assert!(!map.exists(), "the old map outlived the reset");
+        // Closed without writing anything: the next open must not trust the old map.
+        drop(f);
+        let f = SparseFile::open(&dir.0, &key, 1024).unwrap();
+        assert_eq!(f.present(), 0);
+        assert_eq!(f.missing_ranges(), vec![(0, 8192)]);
+    }
+
+    #[test]
+    fn stripping_a_closed_entry_keeps_better_tiers_and_never_creates_files() {
+        let dir = TempDir::new("sparse-strip");
+        let key = CacheKey::new("film-strip", 64 << 10);
+        let stem = key.file_stem();
+        let cs = 4096;
+        assert_eq!(
+            strip_closed(&dir.0, &stem, cs, ChunkTier::ProbeOrThumb, 0, 0).unwrap(),
+            None
+        );
+        assert!(fs::read_dir(&dir.0).unwrap().next().is_none());
+        {
+            let mut f = SparseFile::open(&dir.0, &key, cs).unwrap();
+            f.write_chunk(0, &bytes(cs, 1), ChunkTier::ProbeOrThumb)
+                .unwrap();
+            f.write_chunk(5, &bytes(cs, 2), ChunkTier::ProbeOrThumb)
+                .unwrap();
+            f.write_chunk(6, &bytes(cs, 3), ChunkTier::Playback)
+                .unwrap();
+            f.write_chunk(7, &bytes(cs, 4), ChunkTier::ReadAhead)
+                .unwrap();
+            f.write_chunk(15, &bytes(cs, 5), ChunkTier::ProbeOrThumb)
+                .unwrap();
+            f.checkpoint().unwrap();
+        }
+        let got = strip_closed(&dir.0, &stem, cs, ChunkTier::ProbeOrThumb, 4096, 4096).unwrap();
         assert_eq!(
             got,
             Some(Stripped {
@@ -836,35 +935,47 @@ pub(super) mod tests {
             })
         );
         let f = SparseFile::open(&dir.0, &key, cs).unwrap();
-        assert!(f.is_present(0) && !f.is_present(5) && f.is_present(6) && f.is_present(15));
+        assert!(f.is_present(0) && f.is_present(15), "head and tail kept");
+        assert!(!f.is_present(5));
         let mut b = vec![0u8; cs];
         assert_eq!(f.read_chunk(6, 0, &mut b).unwrap(), cs);
         assert_eq!(b, bytes(cs, 3));
-        drop(f);
-
-        // Corrupt map resets cleanly to empty.
-        let mut bad = fs::read(&map).unwrap();
-        bad[MAP_HEADER + 1] ^= 0x01;
-        fs::write(&map, &bad).unwrap();
-        assert_eq!(SparseFile::open(&dir.0, &key, cs).unwrap().present(), 0);
+        assert!(f.is_present(7));
     }
 
-    // Exhaust all presence patterns and partial final chunks, using a byte-level oracle.
     #[test]
-    fn sparse_map_preserves_exact_missing_bytes() {
-        for mask in 0..256 {
-            let states: Vec<u8> = (0..8)
-                .map(|i| if mask & (1 << i) == 0 { 0 } else { 1 + i % 3 })
-                .collect();
-            for size in 50..=56 {
-                let map = encode_map(&states, size, 7);
-                let decoded = parse_map(&map, size, 7, 8).unwrap();
-                assert_eq!(decoded, states);
-                let missing = missing_ranges(&decoded, 7, size);
-                let actual: Vec<_> = missing.iter().flat_map(|&(at, len)| at..at + len).collect();
-                let expected: Vec<_> = (0..size).filter(|i| states[*i as usize / 7] == 0).collect();
-                assert_eq!(actual, expected, "mask={mask} size={size}");
-            }
+    fn punching_frees_blocks_when_supported() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = TempDir::new("sparse-punch");
+        let supported = probe_punch_hole(&dir.0);
+        let key = CacheKey::new("film-c", 64 << 10);
+        let mut f = SparseFile::open(&dir.0, &key, 16 << 10).unwrap();
+        for i in 0..4 {
+            f.write_chunk(i, &bytes(16 << 10, 7), ChunkTier::Playback)
+                .unwrap();
+        }
+        f.checkpoint().unwrap();
+        let before = fs::metadata(f.data_path()).unwrap().blocks();
+        assert_eq!(f.evict(1, supported).unwrap(), 16 << 10);
+        assert_eq!(f.evict(1, supported).unwrap(), 0);
+        assert!(!f.is_present(1));
+        if supported {
+            let after = fs::metadata(f.data_path()).unwrap().blocks();
+            assert!(after < before, "{after} < {before}");
+        }
+        // No probe files left behind.
+        let left: Vec<_> = fs::read_dir(&dir.0)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".punch"))
+            .collect();
+        assert!(left.is_empty());
+    }
+
+    #[test]
+    fn free_space_is_known_on_64_bit() {
+        if cfg!(target_pointer_width = "64") {
+            assert!(free_space(&std::env::temp_dir()).is_some_and(|b| b > 0));
         }
     }
 }

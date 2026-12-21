@@ -2,10 +2,7 @@
 //! wouldn't open, TMDB out of reach. The newest `KEEP` are kept in `<state>/events.json`.
 
 use crate::catalog::write_atomic_private;
-use crate::jobj;
-use crate::json::JsonExt;
 use crate::json::{self, Value};
-use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -15,19 +12,20 @@ const KEEP: usize = 100;
 
 /// One problem: when, what part of the server (`download`, `stream`, `library`, `tmdb`), and
 /// what happened.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Event {
-    #[serde(default)]
     pub at: i64,
-    #[serde(default)]
     pub kind: String,
-    #[serde(default)]
     pub message: String,
 }
 
 impl Event {
     pub fn to_json(&self) -> Value {
-        json::to_value(self)
+        let mut v = Value::obj();
+        v.push("at", self.at);
+        v.push("kind", self.kind.as_str());
+        v.push("message", self.message.as_str());
+        v
     }
 }
 
@@ -81,7 +79,8 @@ impl Events {
         });
         l.truncate(KEEP);
         if let Some(p) = &self.path {
-            let root = jobj! { "events" => l.iter().map(Event::to_json).collect::<Vec<_>>() };
+            let mut root = Value::obj();
+            root.push("events", Value::Arr(l.iter().map(Event::to_json).collect()));
             let _ = write_atomic_private(p, root.to_json().as_bytes());
         }
     }

@@ -12,6 +12,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -23,7 +28,8 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.mediacore.core.Api
-import app.mediacore.core.rememberPairing
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 
 /**
  * The server wants this phone to pair. It shows a code; someone signed in to the server's website as its admin
@@ -33,7 +39,31 @@ import app.mediacore.core.rememberPairing
 @Composable
 fun PairScreen(onPaired: () -> Unit) {
     val ctx = LocalContext.current
-    val (code, note) = rememberPairing("phone", onPaired)
+    var code by remember { mutableStateOf<Api.PairCode?>(null) }
+    var note by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            val c = try {
+                Api.pairStart("phone", Api.deviceName(ctx))
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                code = null
+                note = e.message ?: Api.unreachable
+                delay(5000)
+                continue
+            }
+            code = c
+            note = null
+            val end = System.currentTimeMillis() + c.expiresIn * 1000L
+            var state = "pending"
+            while (state == "pending" && System.currentTimeMillis() < end) {
+                delay(c.interval * 1000L)
+                state = Api.pairPoll(c.poll)
+            }
+            if (state == "approved") { onPaired(); return@LaunchedEffect }
+            if (state == "denied") note = "That code was turned down. Here's a new one."
+        }
+    }
 
     Box(Modifier.fillMaxSize().background(Base).safeDrawingPadding().padding(horizontal = Side), contentAlignment = Alignment.Center) {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {

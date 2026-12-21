@@ -2300,6 +2300,16 @@ function paintAttempts(dg) {
     el.querySelector('.playEvents').scrollTop = expanded.get(el.dataset.attempt);
   }
 }
+/* Rules on trial: what they would have done, scored against what happened. They don't act. */
+function shadowLine(h) {
+  const p = h.shadow_prefetch || {}, ra = h.shadow_read_ahead || {};
+  const pc = x => `${Math.round(x * 100)}%`;
+  const bits = [];
+  if (p.predicted) bits.push(`next-episode prefetch: ${p.predicted} predicted` + (p.precision != null ? `, ${pc(p.precision)} right` : '') + (p.recall != null ? `, caught ${pc(p.recall)} of ${p.continued} binges` : '') + (p.lead_ms_p50 != null ? `, ${Math.round(p.lead_ms_p50 / 1000)}s ahead` : ''));
+  const ras = Object.entries(ra).map(([k, v]) => `${k} ${v.attempts} (${v.stalled} stalled)`);
+  if (ras.length) bits.push(`read-ahead: ${ras.join(', ')}`);
+  return bits.length ? line('On trial, not acting', `<span class="x">${esc(bits.join(' · '))}</span>`) : '';
+}
 async function paintTelemetry() {
   const current = page;
   const [h, pr] = await Promise.all([api('/api/v2/telemetry'), page.section === 'privacy' ? api('/api/v1/profiles') : {}]);
@@ -2312,7 +2322,7 @@ async function paintTelemetry() {
     const o = g.outcomes || {}, bad = (o.failed_start || 0) + (o.failed || 0);
     const bits = [`${g.attempts} plays`, bad ? `${bad} failed` : '', g.startup_p50_ms != null ? `start ${(g.startup_p50_ms / 1000).toFixed(1)}s (90%: ${(g.startup_p90_ms / 1000).toFixed(1)}s)` : '', g.seek_p50_ms != null ? `seek ${(g.seek_p50_ms / 1000).toFixed(1)}s` : '', g.rebuffer_ratio ? `${(g.rebuffer_ratio * 100).toFixed(1)}% stalled` : ''].filter(Boolean).join(' · ');
     return line(`<strong>${esc(g.platform || '?')} ${esc(g.app_version || '')}</strong><small>${esc(g.source)}</small>`, `<span class="x">${esc(bits)}</span>`);
-  }).join('') + (h.regressions || []).filter(r => r.verdict === 'worse').map(r => line(`<strong>${esc(r.platform)} ${esc(r.version)}</strong><small class="err">Worse than ${esc(r.against)}</small>`, `<span class="x">${esc((r.findings || []).join(' · '))}</span>`)).join('') : '<p class="faint">Nothing yet</p>');
+  }).join('') + (h.regressions || []).filter(r => r.verdict === 'worse').map(r => line(`<strong>${esc(r.platform)} ${esc(r.version)}</strong><small class="err">Worse than ${esc(r.against)}</small>`, `<span class="x">${esc((r.findings || []).join(' · '))}</span>`)).join('') + shadowLine(h) : '<p class="faint">Nothing yet</p>');
   const on = new Set(h.settings.viewing_profiles || []);
   setHtml($('viewing'), (pr.profiles || []).map(p => line(`<strong>${esc(p.name)}</strong>`,
     `<span class="buttons"><label class="switch"><input type="checkbox" data-vp="${esc(p.id)}" data-change="viewing" ${on.has(p.id) ? 'checked' : ''}> Keep</label>${btn('Show', 'viewing:show', 'minor', '', `data-profile="${esc(p.id)}" data-name="${esc(p.name)}"`)}${btn('Delete', 'viewing:delete', 'minor', '', `data-profile="${esc(p.id)}"`)}</span>`)).join(''));

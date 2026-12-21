@@ -9,7 +9,6 @@
 //! and sound details (`mediainfo.json`) and TMDB's artwork and text (`tmdb/*.json`).
 
 use crate::hash::{hex, sha1};
-use crate::json::JsonExt;
 use crate::json::{self, Value};
 use crate::names::{clean, ep_parts, lang_name, season_dir, sort_key, split_title_year};
 use std::collections::HashMap;
@@ -23,18 +22,32 @@ static MEDIAINFO_LOCK: Mutex<()> = Mutex::new(());
 
 pub const VIDEO_EXT: &[&str] = &["mkv", "mp4", "m4v", "avi", "mov", "ts", "m2ts", "webm"];
 
-pub use crate::library::TitleKind as Kind;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Movie,
+    Show,
+    Season,
+    Episode,
+}
+
+impl Kind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::Movie => "movie",
+            Kind::Show => "show",
+            Kind::Season => "season",
+            Kind::Episode => "episode",
+        }
+    }
+}
 
 /// A subtitle file beside a video (`Film.en.forced.srt`).
-#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Sub {
-    #[serde(skip_serializing_if = "String::is_empty")]
     pub lang: String,
     pub label: String,
     pub mime: &'static str,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub forced: bool,
-    #[serde(skip)]
     pub file: PathBuf,
 }
 
@@ -248,10 +261,10 @@ fn as_struct(v: &Value, fields: &[&str]) -> Value {
     let empty = |x: &Value| match x {
         Value::Null => true,
         Value::Bool(b) => !b,
-        Value::Number(n) => n.as_f64() == Some(0.0),
-        Value::String(s) => s.is_empty(),
-        Value::Array(a) => a.is_empty(),
-        Value::Object(_) => false,
+        Value::Num(n) => *n == 0.0,
+        Value::Str(s) => s.is_empty(),
+        Value::Arr(a) => a.is_empty(),
+        Value::Obj(_) => false,
     };
     let mut out = Value::obj();
     for f in fields {
@@ -286,7 +299,7 @@ fn read_json(p: &Path) -> Option<Value> {
 
 fn as_map(v: Option<Value>) -> HashMap<String, Value> {
     match v {
-        Some(Value::Object(m)) => m.into_iter().collect(),
+        Some(Value::Obj(m)) => m.into_iter().collect(),
         _ => HashMap::new(),
     }
 }
@@ -294,7 +307,7 @@ fn as_map(v: Option<Value>) -> HashMap<String, Value> {
 fn tmetas(v: Option<Value>) -> HashMap<String, Value> {
     as_map(v)
         .into_iter()
-        .filter(|(_, m)| matches!(m, Value::Object(_)))
+        .filter(|(_, m)| matches!(m, Value::Obj(_)))
         .map(|(k, m)| (k, as_struct(&m, TMETA)))
         .collect()
 }
@@ -312,7 +325,7 @@ impl Saved {
                 if v != crate::mediainfo::MI_VERSION && v != crate::mediainfo::MI_LEGACY {
                     return None;
                 }
-                let info = e.get("info").filter(|i| matches!(i, Value::Object(_)))?;
+                let info = e.get("info").filter(|i| matches!(i, Value::Obj(_)))?;
                 let mut info = as_struct(info, MINFO);
                 if (e.n("arv") as i64) != crate::mediainfo::AR_VERSION {
                     info.remove("ar");
@@ -623,14 +636,14 @@ impl Catalog {
                 saved
                     .seasons
                     .get(&format!("{tid}/{n}"))
-                    .filter(|v| matches!(v, Value::Object(_)))
+                    .filter(|v| matches!(v, Value::Obj(_)))
             };
             let mut meta = saved.shows.get(&tid.to_string()).cloned();
             // TMDB's show poster is the newest season's: with one season here, show its own.
             if let (Some(m), [only]) = (meta.as_mut(), &seasons[..]) {
                 let poster = season_meta(self.items[*only].season).map(|s| s.s("poster"));
                 if let Some(p) = poster.filter(|p| !p.is_empty()) {
-                    m.push("poster", p);
+                    m.set("poster", p);
                 }
             }
             self.items[si].meta = meta;
@@ -644,7 +657,7 @@ impl Catalog {
                     let n = self.items[ep].episode.to_string();
                     if let Some(em) = eps_meta
                         .and_then(|e| e.get(&n))
-                        .filter(|v| matches!(v, Value::Object(_)))
+                        .filter(|v| matches!(v, Value::Obj(_)))
                     {
                         let t = em.s("title");
                         if !t.is_empty() {
@@ -696,6 +709,14 @@ impl Catalog {
                     .collect()
             }
         }
+    }
+
+    /// What plays after an episode (autoplay).
+    pub fn next_episode(&self, i: usize) -> Option<usize> {
+        let show = self.index(&self.items[i].show_id)?;
+        let eps = self.episodes_of(show);
+        let at = eps.iter().position(|&e| e == i)?;
+        eps.get(at + 1).copied()
     }
 }
 
@@ -834,7 +855,9 @@ pub(crate) fn save_mediainfo_entries(
         }
         map.insert(k.clone(), e);
     }
-    let raw = crate::json::encode(&map.iter().collect::<std::collections::BTreeMap<_, _>>());
+    let mut pairs: Vec<(String, Value)> = map.into_iter().collect();
+    pairs.sort_by(|a, b| a.0.cmp(&b.0));
+    let raw = Value::Obj(pairs).to_json();
     let _ = write_atomic_private(&path, raw.as_bytes());
 }
 

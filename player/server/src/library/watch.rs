@@ -17,7 +17,6 @@ use super::store::{
     editions_of, episodes_of_show, get_file, need_edition, need_title, title_available,
 };
 use super::{now_f64, Error, Library, Result};
-use crate::json::JsonExt;
 use crate::json::Value;
 use crate::watch::WState;
 use rusqlite::{params, Connection, OptionalExtension, Row};
@@ -147,6 +146,19 @@ pub struct TitleWatch {
 }
 
 impl TitleWatch {
+    /// The title in the three-state v1 shape: the most recent activity decides (a rewatch
+    /// under way is part-way), plays add up. `None` when nothing was ever played.
+    pub fn v1_state(&self) -> Option<WState> {
+        let last = self.last.as_ref()?;
+        Some(WState {
+            pos: if last.part_way() { last.pos_ms } else { 0 },
+            dur: last.dur_ms,
+            watched: !last.part_way() && (last.watched || self.watched),
+            plays: self.plays,
+            at: last.updated_at,
+        })
+    }
+
     pub fn to_json(&self) -> Value {
         let mut v = Value::obj();
         v.push("watched", self.watched);
@@ -541,6 +553,13 @@ impl Library {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// A title's progress rolled up over its editions (or episodes).
+    pub fn title_watch_summary(&self, profile_id: &str, title_id: &str) -> Result<TitleWatch> {
+        let c = self.lock();
+        let t = need_title(&c, title_id)?;
+        title_summary(&c, profile_id, &t)
     }
 
     /// The edition a profile should see and play for a title.

@@ -7,8 +7,6 @@
 
 use crate::auth::{hash_token, rand_bytes, rand_hex, same_secret, Auth};
 use crate::catalog::write_atomic_private;
-use crate::jobj;
-use crate::json::JsonExt;
 use crate::json::{self, Value};
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -49,13 +47,13 @@ pub struct PendingPair {
 
 impl PendingPair {
     pub fn to_json(&self) -> Value {
-        jobj! {
-            "code" => show_code(&self.code),
-            "name" => self.name.as_str(),
-            "kind" => self.kind.as_str(),
-            "address" => self.ip.as_str(),
-            "age_s" => self.created.elapsed().as_secs() as i64,
-        }
+        let mut v = Value::obj();
+        v.push("code", show_code(&self.code));
+        v.push("name", self.name.as_str());
+        v.push("kind", self.kind.as_str());
+        v.push("address", self.ip.as_str());
+        v.push("age_s", self.created.elapsed().as_secs() as i64);
+        v
     }
 }
 
@@ -156,13 +154,13 @@ impl Pairing {
         g.by_code.insert(code.clone(), pp);
 
         let host_clean = if host.is_empty() { "localhost" } else { host };
-        Ok(jobj! {
-            "code" => show_code(&code),
-            "poll" => poll,
-            "expires_in" => PAIR_TTL.as_secs() as i64,
-            "interval" => 2i64,
-            "url" => format!("http://{host_clean}/#/pair/{code}"),
-        })
+        let mut out = Value::obj();
+        out.push("code", show_code(&code));
+        out.push("poll", poll);
+        out.push("expires_in", PAIR_TTL.as_secs() as i64);
+        out.push("interval", 2i64);
+        out.push("url", format!("http://{host_clean}/#/pair/{code}"));
+        Ok(out)
     }
 
     /// `POST /api/v1/pair/poll`.
@@ -337,7 +335,10 @@ impl Pairing {
         g.lock_until.clear();
         g.wrong_at.clear();
 
-        let out = jobj! { "ok" => true, "device" => dev.to_public_json(), "token" => tok.as_str() };
+        let mut out = Value::obj();
+        out.push("ok", true);
+        out.push("device", dev.to_public_json());
+        out.push("token", tok.as_str());
         Ok((tok, out))
     }
 }
@@ -348,7 +349,9 @@ pub fn create_setup_code(path: &Path) -> std::io::Result<String> {
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64)
         + 24 * 3600;
-    let obj = jobj! { "hash" => hash_token(&code), "expires" => expires };
+    let mut obj = Value::obj();
+    obj.push("hash", hash_token(&code));
+    obj.push("expires", expires);
     write_atomic_private(path, obj.to_json().as_bytes())?;
     Ok(show_code(&code))
 }

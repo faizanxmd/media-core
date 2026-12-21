@@ -21,23 +21,27 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: player
-      - name: Exercise the real media corpus and generated inputs
+      - name: Install media and download tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends aria2 ffmpeg
+      # Keep the timing-sensitive simulations on their own runner. Preserve
+      # failure status through tee, including when another test target passes.
+      - name: Run extended server and player tests
         working-directory: player
         shell: bash
-        env:
-          MEDIA_TEST_SEED: ${{ github.run_id }}
-          MEDIA_TEST_CASES: '65536'
         run: |
-          cargo test --locked -p coreplayer --release --test mutations --test integration -- --test-threads=1 --nocapture 2>&1 | tee "$RUNNER_TEMP/extended.log"
-          grep -q 'media clip.mkv packets=' "$RUNNER_TEMP/extended.log"
-          grep -q 'parser mutations seed=' "$RUNNER_TEMP/extended.log"
-      - name: Report demux timings and replay seed
+          cargo test --locked --no-fail-fast -- --ignored --test-threads=3 --show-output 2>&1 | tee "$RUNNER_TEMP/extended.log"
+      - name: Report suite timings and simulated playback startup
         if: always()
         shell: bash
         run: |
-          {
-            echo '### Media corpus and parser mutations'
-            echo '```'
-            grep -E 'media .*packets=|parser mutations seed=|test result:' "$RUNNER_TEMP/extended.log" || true
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
+          log="$RUNNER_TEMP/extended.log"
+          if [[ -f "$log" ]]; then
+            {
+              echo '### Extended tests and simulated playback'
+              echo '```'
+              sed -n -E '/^test result: .* [1-9][0-9]* passed|^test result: FAILED|Play to first picture|^test .* \.\.\. FAILED$/p' "$log"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi

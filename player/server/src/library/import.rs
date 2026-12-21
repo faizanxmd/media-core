@@ -16,8 +16,7 @@ use super::store::{
     LocationUpsert, NewTitle, Timeline,
 };
 use super::{Library, Result};
-use crate::catalog::{Catalog, Item};
-use crate::json::JsonExt;
+use crate::catalog::{Catalog, Kind};
 use crate::json::Value;
 use crate::names::{ep_parts, guess_release};
 use crate::torbox::Torrent;
@@ -27,23 +26,151 @@ use std::collections::{HashMap, HashSet};
 /// TorBox files smaller than this are samples, not films or episodes (as `torbox.rs`).
 const MIN_TORBOX_VIDEO_BYTES: u64 = 50 * 1024 * 1024;
 
-impl Item {
+/// One film, show, season or episode of the library folder, as the catalog read it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LocalEntry {
+    /// The v1 id: `path_id(rel)` for a video, of the folder for a show, `folder#sN` a season.
+    pub v1_id: String,
+    pub kind: TitleKind,
+    pub title: String,
+    pub year: i32,
+    /// Seasons and episodes: their show's and season's v1 ids.
+    pub show_v1_id: String,
+    pub season_v1_id: String,
+    pub season: i32,
+    pub episode: i32,
+    /// Unix seconds: the file's time.
+    pub added: i64,
+    pub size: i64,
+    /// Picture and sound details (`MInfo`).
+    pub info: Option<Value>,
+    /// Sidecar subtitles: `{lang, label, mime, forced, file}`.
+    pub subs: Vec<Value>,
+    pub intro: Option<(f64, f64)>,
+    pub credits: Option<(f64, f64)>,
+    /// TMDB's text and artwork (`TMeta`).
+    pub meta: Option<Value>,
+    /// The video's absolute path and its path inside the library (films and episodes); a
+    /// show's folder; a season's `<show folder>#s<n>`.
+    pub local_path: String,
+    revision: Option<String>,
+    pub rel: String,
+}
+
+impl LocalEntry {
+    fn blank(v1_id: &str, kind: TitleKind, title: &str) -> LocalEntry {
+        LocalEntry {
+            v1_id: v1_id.to_string(),
+            kind,
+            title: title.to_string(),
+            year: 0,
+            show_v1_id: String::new(),
+            season_v1_id: String::new(),
+            season: 0,
+            episode: 0,
+            added: 0,
+            size: 0,
+            info: None,
+            subs: Vec::new(),
+            intro: None,
+            credits: None,
+            meta: None,
+            local_path: String::new(),
+            revision: None,
+            rel: String::new(),
+        }
+    }
+
+    fn from_item(it: &crate::catalog::Item, kind: TitleKind) -> LocalEntry {
+        let mut e = LocalEntry::blank(&it.id, kind, &it.title);
+        e.year = it.year;
+        e.show_v1_id = it.show_id.clone();
+        e.season = it.season;
+        e.episode = it.episode;
+        e.added = it.added;
+        e.size = it.size;
+        e.info = it.info.clone();
+        e.intro = it.intro;
+        e.credits = it.credits;
+        e.meta = it.meta.clone();
+        e.rel = if it.playable() {
+            it.rel.clone()
+        } else {
+            it.folder().to_string()
+        };
+        e.local_path = it
+            .file
+            .as_ref()
+            .and_then(|p| p.to_str())
+            .unwrap_or_default()
+            .to_string();
+        // Gather filesystem facts before taking the database lock. An atomic
+        // replacement may preserve both length and modification time.
+        #[cfg(unix)]
+        if let Some(m) = it.file.as_ref().and_then(|p| p.metadata().ok()) {
+            use std::os::unix::fs::MetadataExt;
+            e.revision = Some(format!(
+                "{}:{}:{}:{}",
+                m.dev(),
+                m.ino(),
+                m.mtime(),
+                m.mtime_nsec()
+            ));
+        }
+        e.subs = it
+            .subs
+            .iter()
+            .map(|s| {
+                let mut o = Value::obj();
+                if !s.lang.is_empty() {
+                    o.push("lang", s.lang.as_str());
+                }
+                o.push("label", s.label.as_str());
+                o.push("mime", s.mime);
+                if s.forced {
+                    o.push("forced", true);
+                }
+                o.push("file", s.file.to_string_lossy().as_ref());
+                o
+            })
+            .collect();
+        e
+    }
+
+    /// The catalog flattened: films, then each show followed by its seasons, each followed
+    /// by its episodes.
+    pub fn from_catalog(cat: &Catalog) -> Vec<LocalEntry> {
+        let mut out = Vec::with_capacity(cat.len());
+        for &m in &cat.movies {
+            out.push(LocalEntry::from_item(cat.item(m), TitleKind::Movie));
+        }
+        for &s in &cat.shows {
+            let show = cat.item(s);
+            out.push(LocalEntry::from_item(show, TitleKind::Show));
+            for &sn in &show.seasons {
+                let season = cat.item(sn);
+                let mut se = LocalEntry::from_item(season, TitleKind::Season);
+                se.show_v1_id = show.id.clone();
+                // What its v1 id is the `path_id` of.
+                se.rel = format!("{}#s{}", show.folder(), season.season);
+                out.push(se);
+                for &ep in &season.eps {
+                    let it = cat.item(ep);
+                    debug_assert_eq!(it.kind, Kind::Episode);
+                    let mut ee = LocalEntry::from_item(it, TitleKind::Episode);
+                    ee.season_v1_id = season.id.clone();
+                    out.push(ee);
+                }
+            }
+        }
+        out
+    }
+
     fn tmdb_id(&self) -> Option<i64> {
         self.meta
             .as_ref()
             .map(|m| m.n("tmdb") as i64)
             .filter(|&t| t > 0)
-    }
-
-    fn find_or_insert(&self, c: &Connection) -> Result<Title> {
-        if let Some(t) = find_title(c, self.kind, &self.title, self.year, self.tmdb_id())? {
-            return Ok(t);
-        }
-        let mut title = NewTitle::new(self.kind, &self.title, self.year);
-        title.tmdb_id = self.tmdb_id();
-        title.metadata = self.meta.clone();
-        title.added_at = self.added;
-        insert_title(c, &title)
     }
 
     fn timeline(&self) -> Timeline {
@@ -163,35 +290,19 @@ pub(super) fn cloud_v1_id(seed: &str) -> String {
 }
 
 impl Library {
-    /// Borrow catalog rows in parent-first order. Gather filesystem facts before
-    /// locking SQLite, including inode changes with identical timestamps and sizes.
+    /// Brings the library folder's films and shows into the library (see `sync_local_entries`).
     pub fn sync_local_catalog(&self, cat: &Catalog) -> Result<SyncReport> {
-        let mut entries = Vec::with_capacity(cat.len());
-        for &i in &cat.movies {
-            entries.push((cat.item(i), None));
-        }
-        for &i in &cat.shows {
-            let show = cat.item(i);
-            entries.push((show, None));
-            for &n in &show.seasons {
-                let season = cat.item(n);
-                entries.push((season, Some(show)));
-                entries.extend(season.eps.iter().map(|&ep| (cat.item(ep), Some(season))));
-            }
-        }
-        let entries: Vec<_> = entries
-            .into_iter()
-            .map(|(item, parent)| {
-                #[cfg(unix)]
-                let revision = item.file.as_ref().and_then(|p| p.metadata().ok()).map(|m| {
-                    use std::os::unix::fs::MetadataExt;
-                    format!("{}:{}:{}:{}", m.dev(), m.ino(), m.mtime(), m.mtime_nsec())
-                });
-                #[cfg(not(unix))]
-                let revision: Option<String> = None;
-                (item, parent, revision)
-            })
-            .collect();
+        self.sync_local_entries(&LocalEntry::from_catalog(cat))
+    }
+
+    /// Records every film, show, season and episode of the library folder, each video as a
+    /// `LocalPermanent` file with the exact v1 id it had (`path_id(rel)`). Videos no longer
+    /// there keep their titles, editions and watch history, and their library location is
+    /// marked unavailable; TorBox locations are untouched.
+    ///
+    /// `entries` must list a show before its seasons and a season before its episodes
+    /// (`LocalEntry::from_catalog` does).
+    pub fn sync_local_entries(&self, entries: &[LocalEntry]) -> Result<SyncReport> {
         let mut c = self.lock();
         let tx = c.transaction()?;
         let before = (
@@ -202,12 +313,27 @@ impl Library {
         let mut report = SyncReport::default();
         let mut seen: HashSet<String> = HashSet::new();
         let mut parents: HashMap<String, Title> = HashMap::new();
-        for (en, parent, revision) in entries {
+        for en in entries {
             match en.kind {
                 TitleKind::Show => {
-                    let t = match aliased_title(&tx, &en.id)? {
+                    let t = match aliased_title(&tx, &en.v1_id)? {
                         Some(t) => t,
-                        None => en.find_or_insert(&tx)?,
+                        None => match find_title(
+                            &tx,
+                            TitleKind::Show,
+                            &en.title,
+                            en.year,
+                            en.tmdb_id(),
+                        )? {
+                            Some(t) => t,
+                            None => {
+                                let mut nt = NewTitle::new(TitleKind::Show, &en.title, en.year);
+                                nt.tmdb_id = en.tmdb_id();
+                                nt.metadata = en.meta.clone();
+                                nt.added_at = en.added;
+                                insert_title(&tx, &nt)?
+                            }
+                        },
                     };
                     update_title_text(
                         &tx,
@@ -217,34 +343,23 @@ impl Library {
                         en.tmdb_id(),
                         en.meta.as_ref(),
                     )?;
-                    set_alias(&tx, &en.id, &t.id, None, "show", Some(en.folder()))?;
-                    parents.insert(en.id.clone(), t);
+                    set_alias(&tx, &en.v1_id, &t.id, None, "show", Some(&en.rel))?;
+                    parents.insert(en.v1_id.clone(), t);
                 }
                 TitleKind::Season => {
-                    let Some(show) = parents.get(&en.show_id).cloned() else {
+                    let Some(show) = parents.get(&en.show_v1_id).cloned() else {
                         report.skipped += 1;
                         continue;
                     };
-                    let t = match aliased_title(&tx, &en.id)? {
+                    let t = match aliased_title(&tx, &en.v1_id)? {
                         Some(t) if t.kind == TitleKind::Season => t,
                         _ => ensure_season(&tx, &show, en.season)?,
                     };
                     if en.meta.is_some() {
                         update_title_text(&tx, &t.id, &t.title, t.year, None, en.meta.as_ref())?;
                     }
-                    set_alias(
-                        &tx,
-                        &en.id,
-                        &t.id,
-                        None,
-                        "season",
-                        Some(&format!(
-                            "{}#s{}",
-                            parent.expect("season has show").folder(),
-                            en.season
-                        )),
-                    )?;
-                    parents.insert(en.id.clone(), t);
+                    set_alias(&tx, &en.v1_id, &t.id, None, "season", Some(&en.rel))?;
+                    parents.insert(en.v1_id.clone(), t);
                 }
                 TitleKind::Movie | TitleKind::Episode => {
                     if en.rel.is_empty() {
@@ -262,7 +377,7 @@ impl Library {
                     if let Some(old) = &known {
                         let prior = old.manifest.as_ref().map(|m| m.s("revision")).unwrap_or("");
                         let changed = old.size_bytes != en.size
-                            || match &revision {
+                            || match &en.revision {
                                 Some(now) if !prior.is_empty() => now != prior,
                                 _ => {
                                     old.identity_key.starts_with("local")
@@ -276,7 +391,7 @@ impl Library {
                                 "local-revision:{}:{}:{}:{}",
                                 en.size,
                                 en.added,
-                                revision.as_deref().unwrap_or(""),
+                                en.revision.as_deref().unwrap_or(""),
                                 en.rel
                             );
                             known = file_by_identity(&tx, &identity)?;
@@ -284,12 +399,27 @@ impl Library {
                     }
                     let title = match &known {
                         Some(f) => title_of_file(&tx, &f.edition_id)?,
-                        None if en.kind == TitleKind::Movie => en.find_or_insert(&tx)?,
+                        None if en.kind == TitleKind::Movie => {
+                            match find_title(
+                                &tx,
+                                TitleKind::Movie,
+                                &en.title,
+                                en.year,
+                                en.tmdb_id(),
+                            )? {
+                                Some(t) => t,
+                                None => {
+                                    let mut nt =
+                                        NewTitle::new(TitleKind::Movie, &en.title, en.year);
+                                    nt.tmdb_id = en.tmdb_id();
+                                    nt.metadata = en.meta.clone();
+                                    nt.added_at = en.added;
+                                    insert_title(&tx, &nt)?
+                                }
+                            }
+                        }
                         None => {
-                            let Some(season) = parents
-                                .get(&parent.expect("episode has season").id)
-                                .cloned()
-                            else {
+                            let Some(season) = parents.get(&en.season_v1_id).cloned() else {
                                 report.skipped += 1;
                                 continue;
                             };
@@ -304,21 +434,12 @@ impl Library {
                         en.tmdb_id(),
                         en.meta.as_ref(),
                     )?;
-                    let manifest = (revision.is_some() || !en.subs.is_empty()).then(|| {
+                    let manifest = (en.revision.is_some() || !en.subs.is_empty()).then(|| {
                         let mut m = Value::obj();
-                        if let Some(stamp) = &revision {
+                        if let Some(stamp) = &en.revision {
                             m.push("revision", stamp.as_str());
                         }
-                        let subs: Vec<_> = en
-                            .subs
-                            .iter()
-                            .map(|sub| {
-                                let mut row = crate::json::to_value(sub);
-                                row.push("file", sub.file.to_string_lossy().as_ref());
-                                row
-                            })
-                            .collect();
-                        m.push("subs", subs);
+                        m.push("subs", en.subs.clone());
                         m
                     });
                     let facts = FileFacts {
@@ -344,13 +465,7 @@ impl Library {
                         }
                     };
                     let loc = LocationUpsert {
-                        local_path: Some(
-                            en.file
-                                .as_deref()
-                                .and_then(|p| p.to_str())
-                                .unwrap_or_default()
-                                .to_owned(),
-                        ),
+                        local_path: Some(en.local_path.clone()),
                         rel_path: Some(en.rel.clone()),
                         available: true,
                         ..LocationUpsert::default()
@@ -358,7 +473,7 @@ impl Library {
                     upsert_location(&tx, &file.id, StorageKind::LocalPermanent, &loc)?;
                     set_alias(
                         &tx,
-                        &en.id,
+                        &en.v1_id,
                         &title.id,
                         Some((&file.id, &file.edition_id)),
                         en.kind.as_str(),

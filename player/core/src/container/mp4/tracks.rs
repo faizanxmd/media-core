@@ -476,18 +476,195 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mp4_audio_descriptors_parse() {
+    fn esds_aac() {
+        // full box header, ES_Descriptor(3) > DecoderConfig(4, oti 0x40) > DSI(5, 2 bytes).
         let b = [
             0, 0, 0, 0, 0x03, 0x19, 0, 1, 0, 0x04, 0x11, 0x40, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
             0, 0x05, 0x02, 0x11, 0x90,
         ];
         assert_eq!(esds(&b), Some((0x40, vec![0x11, 0x90])));
-        assert_eq!(ac3_channels(&[0x10, 0x3C, 0x00], false), Some(6));
+    }
+
+    #[test]
+    fn dac3_and_dec3_channels() {
+        // AC-3 5.1: fscod 0, bsid 8, bsmod 0, acmod 7, lfe 1 → 00 01000 000 111 1 00000 00000.
+        let dac3 = [0x10, 0x3C, 0x00];
+        assert_eq!(ac3_channels(&dac3, false), Some(6));
+        // E-AC-3 5.1: data_rate/num_ind_sub, then fscod 0 bsid 16 r0 asvc0 bsmod0 acmod 7 lfe 1.
+        let dec3 = [0x02, 0x00, 0b0010_0000, 0b0000_1111, 0];
+        assert_eq!(ac3_channels(&dec3, true), Some(6));
+    }
+
+    #[test]
+    fn opus_head_from_dops() {
+        let d = [0, 2, 0x01, 0x38, 0, 0, 0xBB, 0x80, 0, 0, 0];
+        let h = opus_head(&d);
+        assert_eq!(&h[..8], b"OpusHead");
+        assert_eq!(h[9], 2);
+        assert_eq!(u16::from_le_bytes([h[10], h[11]]), 312);
+        assert_eq!(u32::from_le_bytes([h[12], h[13], h[14], h[15]]), 48_000);
+    }
+
+    #[test]
+    fn hevc_video_entry_falls_back_to_hvcc_color_and_hdr() {
+        let mk_box = |kind: &[u8; 4], body: &[u8]| -> Vec<u8> {
+            let mut out = ((body.len() + 8) as u32).to_be_bytes().to_vec();
+            out.extend_from_slice(kind);
+            out.extend_from_slice(body);
+            out
+        };
+        // Minimal HEVC SPS with BT.2020 + PQ + limited range.
+        let mut bits = Vec::<u8>::new();
+        let push = |bits: &mut Vec<u8>, val: u32, n: u32| {
+            for i in (0..n).rev() {
+                bits.push(((val >> i) & 1) as u8);
+            }
+        };
+        let push_ue = |bits: &mut Vec<u8>, v: u32| {
+            let cn = v as u64 + 1;
+            let len = 64 - cn.leading_zeros();
+            for _ in 0..len - 1 {
+                bits.push(0);
+            }
+            for i in (0..len).rev() {
+                bits.push(((cn >> i) & 1) as u8);
+            }
+        };
+        push(&mut bits, 0, 4);
+        push(&mut bits, 0, 3);
+        push(&mut bits, 1, 1);
+        bits.extend(std::iter::repeat_n(0u8, 96));
+        push_ue(&mut bits, 0);
+        push_ue(&mut bits, 1);
+        push_ue(&mut bits, 3840);
+        push_ue(&mut bits, 2160);
+        bits.push(0);
+        push_ue(&mut bits, 2);
+        push_ue(&mut bits, 2);
+        push_ue(&mut bits, 4);
+        bits.push(0);
+        for _ in 0..9 {
+            push_ue(&mut bits, 0);
+        }
+        bits.extend([0, 0, 0, 0]);
+        push_ue(&mut bits, 0);
+        bits.extend([0, 0, 0, 1, 0, 0, 1]); // lt=0, mvp=0, smooth=0, vui=1, ar=0, os=0, vst=1
+        push(&mut bits, 5, 3);
+        bits.extend([0, 1]); // full=0 (limited), colour_desc=1
+        push(&mut bits, 9, 8);
+        push(&mut bits, 16, 8);
+        push(&mut bits, 9, 8);
+        bits.push(1);
+        while !bits.len().is_multiple_of(8) {
+            bits.push(0);
+        }
+        let rbsp: Vec<u8> = bits
+            .chunks(8)
+            .map(|c| c.iter().fold(0u8, |a, &b| (a << 1) | b))
+            .collect();
+        let mut sps = vec![33 << 1, 1];
+        let mut zeros = 0u32;
+        for b in rbsp {
+            if zeros >= 2 && b <= 3 {
+                sps.push(3);
+                zeros = 0;
+            }
+            sps.push(b);
+            zeros = if b == 0 { zeros + 1 } else { 0 };
+        }
+        let sei = vec![39 << 1, 1, 144, 4, 0x03, 0xE8, 0x01, 0x90, 0x80];
+        let mut hvcc = vec![0u8; 23];
+        hvcc[0] = 1;
+        hvcc[1] = 2;
+        hvcc[17] = 0xFA;
+        hvcc[21] = 0x0F;
+        hvcc[22] = 2;
+        for (k, n) in [(33u8, sps), (39u8, sei)] {
+            hvcc.push(0x80 | k);
+            hvcc.extend_from_slice(&1u16.to_be_bytes());
+            hvcc.extend_from_slice(&(n.len() as u16).to_be_bytes());
+            hvcc.extend_from_slice(&n);
+        }
+
+        // Visual sample entry: 78 fixed bytes + hvcC box (no colr/clli).
+        let mut entry = vec![0u8; 78];
+        entry[24..26].copy_from_slice(&3840u16.to_be_bytes());
+        entry[26..28].copy_from_slice(&2160u16.to_be_bytes());
+        entry.extend_from_slice(&mk_box(b"hvcC", &hvcc));
+
+        let mut track = Track {
+            id: 0,
+            kind: Kind::Video,
+            codec: Codec::Other(String::new()),
+            codec_id: "hvc1".into(),
+            private: Arc::from(&[][..]),
+            language: String::new(),
+            name: String::new(),
+            default: true,
+            forced: false,
+            hearing_impaired: false,
+            commentary: false,
+            video: None,
+            audio: None,
+        };
+        video(
+            Bx {
+                kind: *b"hvc1",
+                body: &entry,
+            },
+            &mut track,
+        )
+        .unwrap();
+        let v = track.video.unwrap();
         assert_eq!(
-            ac3_channels(&[0x02, 0x00, 0b0010_0000, 0b0000_1111, 0], true),
-            Some(6)
+            v.color,
+            Color {
+                primaries: 9,
+                transfer: 16,
+                matrix: 9,
+                range: 1,
+            }
         );
-        let h = opus_head(&[0, 2, 0x01, 0x38, 0, 0, 0xBB, 0x80, 0, 0, 0]);
-        assert_eq!((&h[..8], h[9]), (&b"OpusHead"[..], 2));
+        assert_eq!(v.hdr.map(|h| (h.max_cll, h.max_fall)), Some((1000, 400)));
+
+        // Explicit colr box wins over hvcC.
+        let mut colr = b"nclx".to_vec();
+        colr.extend_from_slice(&1u16.to_be_bytes());
+        colr.extend_from_slice(&1u16.to_be_bytes());
+        colr.extend_from_slice(&1u16.to_be_bytes());
+        colr.push(0x80); // full range
+        entry.extend_from_slice(&mk_box(b"colr", &colr));
+        let mut track2 = Track {
+            id: 0,
+            kind: Kind::Video,
+            codec: Codec::Other(String::new()),
+            codec_id: "hvc1".into(),
+            private: Arc::from(&[][..]),
+            language: String::new(),
+            name: String::new(),
+            default: true,
+            forced: false,
+            hearing_impaired: false,
+            commentary: false,
+            video: None,
+            audio: None,
+        };
+        video(
+            Bx {
+                kind: *b"hvc1",
+                body: &entry,
+            },
+            &mut track2,
+        )
+        .unwrap();
+        assert_eq!(
+            track2.video.unwrap().color,
+            Color {
+                primaries: 1,
+                transfer: 1,
+                matrix: 1,
+                range: 2,
+            }
+        );
     }
 }

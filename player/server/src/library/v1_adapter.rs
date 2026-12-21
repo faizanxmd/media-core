@@ -15,7 +15,6 @@ use super::store::{
 };
 use super::watch::{available_titles, display_edition, watched_titles, Report, WatchState};
 use super::{Error, Library, Result};
-use crate::json::JsonExt;
 use crate::json::Value;
 use rusqlite::{Connection, OptionalExtension};
 use std::collections::HashSet;
@@ -160,7 +159,10 @@ fn pick_file(c: &Connection, v1_id: &str, file: &MediaFile) -> Result<Option<Pic
 }
 
 fn span(start: f64, end: f64) -> Value {
-    crate::jobj! { "start" => start, "end" => end }
+    let mut o = Value::obj();
+    o.push("start", start);
+    o.push("end", end);
+    o
 }
 
 /// v1 options: `deep` nests a show's seasons and a season's episodes; `slim` drops the cast
@@ -180,16 +182,22 @@ fn playable_json(
     shape: Shape,
     parent_show: Option<(&str, &Title)>,
 ) -> Result<Value> {
+    let mut v = Value::obj();
+    v.push("id", p.v1_id.as_str());
+    v.push("type", t.kind.as_str());
     let local = p
         .storage
         .as_ref()
         .is_some_and(|s| s.primary.kind == StorageKind::LocalPermanent);
-    let mut v = crate::jobj! {
-        "id" => p.v1_id.as_str(),
-        "type" => t.kind.as_str(),
-        "source" => if local || p.storage.is_none() { "local" } else { "torbox" },
-        "title" => t.title.as_str(),
-    };
+    v.push(
+        "source",
+        if local || p.storage.is_none() {
+            "local"
+        } else {
+            "torbox"
+        },
+    );
+    v.push("title", t.title.as_str());
     if t.year != 0 {
         v.push("year", t.year);
     }
@@ -259,11 +267,11 @@ fn playable_json(
             let m = meta.get_or_insert_with(Value::obj);
             for key in ["poster", "backdrop", "cert", "logo"] {
                 if m.s(key).is_empty() && !show_meta.s(key).is_empty() {
-                    m.push(key, show_meta.s(key));
+                    m.set(key, show_meta.s(key));
                 }
             }
             if !show_meta.s("title").is_empty() {
-                v.push("show", show_meta.s("title"));
+                v.set("show", show_meta.s("title"));
             }
         }
     }
@@ -340,12 +348,11 @@ fn group_json(
         }
     }
     let my_v1_id = title_v1_id(c, &t.id)?;
-    let mut v = crate::jobj! {
-        "id" => my_v1_id.as_str(),
-        "type" => t.kind.as_str(),
-        "source" => if local { "local" } else { "torbox" },
-        "title" => t.title.as_str(),
-    };
+    let mut v = Value::obj();
+    v.push("id", my_v1_id.as_str());
+    v.push("type", t.kind.as_str());
+    v.push("source", if local { "local" } else { "torbox" });
+    v.push("title", t.title.as_str());
     if t.year != 0 {
         v.push("year", t.year);
     }
@@ -453,6 +460,26 @@ impl Library {
         resolve(&self.lock(), v1_id)
     }
 
+    /// Every v1 id given to a title or its files.
+    pub fn v1_aliases_of(&self, title_id: &str) -> Result<Vec<V1Alias>> {
+        let c = self.lock();
+        let mut st = c.prepare_cached(
+            "SELECT v1_id, kind, title_id, edition_id, file_id, rel_path FROM v1_aliases \
+             WHERE title_id = ?1 ORDER BY rowid",
+        )?;
+        let rows = st.query_map([title_id], |r| {
+            Ok(V1Alias {
+                v1_id: r.get(0)?,
+                kind: r.get(1)?,
+                title_id: r.get(2)?,
+                edition_id: r.get(3)?,
+                file_id: r.get(4)?,
+                rel_path: r.get(5)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// The v1 id a title is shown under.
     pub fn v1_id_of(&self, profile_id: Option<&str>, title_id: &str) -> Result<String> {
         let c = self.lock();
@@ -468,6 +495,11 @@ impl Library {
     /// Films the server can play, as v1 grid items (sorted by title).
     pub fn v1_movies(&self, profile_id: Option<&str>) -> Result<Vec<Value>> {
         self.v1_list(profile_id, TitleKind::Movie, None)
+    }
+
+    /// Shows with an episode the server can play, as v1 grid items (sorted by title).
+    pub fn v1_shows(&self, profile_id: Option<&str>) -> Result<Vec<Value>> {
+        self.v1_list(profile_id, TitleKind::Show, None)
     }
 
     pub(crate) fn v1_list(

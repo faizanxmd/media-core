@@ -1,11 +1,12 @@
 //! A throwaway library folder with the player's test clips in it, and a server over it.
+#![allow(dead_code)]
 
 use core_engine::{Config, Handle, Server};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 pub fn data(name: &str) -> PathBuf {
@@ -67,123 +68,100 @@ impl Drop for Library {
 
 pub const FILM: &str = "Movies/A Film (2024)/A Film (2024).mkv";
 
-pub type Answer = dyn Fn(&str, &str, &str) -> Option<String> + Send + Sync;
+/// How the proxy treats one connection: the server's bytes wait `delay` before they start
+/// coming, and stop (the connection cut) after `cut` of them; with `trickle`, at most so many
+/// bytes go each so often (a slow link).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Leg {
+    pub delay: Duration,
+    pub cut: Option<usize>,
+    pub trickle: Option<(usize, Duration)>,
+}
 
-/// A stand-in server: `answer(method, path, body)` gives a 200 body or `None` (404).
-/// Every request is recorded as `METHOD path body`.
-pub struct Fake {
+/// A TCP proxy in front of a server, slow or broken on purpose.
+pub struct Proxy {
     pub addr: SocketAddr,
-    seen: Arc<Mutex<Vec<String>>>,
-    stop: Arc<AtomicBool>,
-    worker: Option<std::thread::JoinHandle<()>>,
+    pub connections: Arc<AtomicUsize>,
 }
 
-impl Fake {
-    pub fn start(answer: Arc<Answer>) -> Fake {
-        let ln = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = ln.local_addr().unwrap();
-        let stop = Arc::new(AtomicBool::new(false));
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let (stop_bg, seen_bg) = (stop.clone(), seen.clone());
-        let worker = std::thread::spawn(move || {
-            for mut s in ln.incoming().flatten() {
-                if stop_bg.load(Ordering::Relaxed) {
-                    break;
-                }
-                s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-                let mut r = BufReader::new(s.try_clone().unwrap());
-                let mut line = String::new();
-                if r.read_line(&mut line).unwrap_or(0) == 0 {
-                    continue;
-                }
-                let mut parts = line.split_whitespace();
-                let method = parts.next().unwrap_or("GET").to_string();
-                let path = parts.next().unwrap_or("/").to_string();
-                let mut len = 0usize;
-                loop {
-                    let mut l = String::new();
-                    if r.read_line(&mut l).unwrap_or(0) == 0 || l == "\r\n" {
-                        break;
-                    }
-                    if let Some(v) = l.to_ascii_lowercase().strip_prefix("content-length:") {
-                        len = v.trim().parse().unwrap_or(0);
-                    }
-                }
-                let mut body = vec![0u8; len];
-                let _ = r.read_exact(&mut body);
-                let body = String::from_utf8_lossy(&body).to_string();
-                seen_bg
-                    .lock()
-                    .unwrap()
-                    .push(format!("{method} {path} {body}"));
-                let (status, out) = match answer(&method, &path, &body) {
-                    Some(b) => ("200 OK", b),
-                    None => ("404 Not Found", "{}".to_string()),
-                };
-                let _ = write!(
-                    s,
-                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}",
-                    out.len()
-                );
-            }
-        });
-        Fake {
-            addr,
-            seen,
-            stop,
-            worker: Some(worker),
-        }
-    }
-
-    pub fn seen(&self) -> Vec<String> {
-        self.seen.lock().unwrap().clone()
-    }
-}
-
-impl Drop for Fake {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        let _ = TcpStream::connect(self.addr);
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
-    }
-}
-
-/// Delay the server's bytes to ensure Play interrupts a pending prewarm.
-pub struct Proxy(SocketAddr);
 impl Proxy {
+    /// `url` (the server's) through the proxy instead.
     pub fn url(&self, srv: &Handle, path: &str) -> String {
         srv.url(path)
-            .replace(&srv.addr().to_string(), &self.0.to_string())
+            .replace(&srv.addr().to_string(), &self.addr.to_string())
     }
 }
-pub fn slow_link(to: SocketAddr) -> Proxy {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
+
+/// Proxies to `to`, the `n`th connection as `leg(n)` says.
+pub fn proxy(to: SocketAddr, leg: impl Fn(usize) -> Leg + Send + 'static) -> Proxy {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    let connections = Arc::new(AtomicUsize::new(0));
+    let count = connections.clone();
     std::thread::spawn(move || {
-        if let Ok((mut client, _)) = listener.accept() {
-            let mut upstream = TcpStream::connect(to).unwrap();
-            let mut reader = client.try_clone().unwrap();
-            let mut writer = upstream.try_clone().unwrap();
+        for c in l.incoming().flatten() {
+            let n = count.fetch_add(1, Ordering::SeqCst);
+            let Ok(up) = TcpStream::connect(to) else {
+                continue;
+            };
+            let how = leg(n);
+            let (c2, up2) = (c.try_clone().unwrap(), up.try_clone().unwrap());
+            // Player to server, as it comes; either end closing closes both.
             std::thread::spawn(move || {
-                let _ = std::io::copy(&mut reader, &mut writer);
-                let _ = writer.shutdown(Shutdown::Both);
+                pipe(c2, up2, Leg::default());
             });
-            let mut chunk = [0; 1000];
-            while let Ok(n) = upstream.read(&mut chunk) {
-                if n == 0 {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(40));
-                if client.write_all(&chunk[..n]).is_err() {
-                    break;
-                }
-            }
-            let _ = client.shutdown(Shutdown::Both);
+            std::thread::spawn(move || pipe(up, c, how));
         }
     });
-    Proxy(addr)
+    Proxy { addr, connections }
+}
+
+fn pipe(mut from: TcpStream, mut to: TcpStream, how: Leg) {
+    let mut buf = vec![0u8; 64 << 10];
+    let mut moved = 0usize;
+    let mut first = true;
+    loop {
+        let n = match from.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        if std::mem::take(&mut first) && !how.delay.is_zero() {
+            std::thread::sleep(how.delay);
+        }
+        let n = match how.cut {
+            Some(c) => n.min(c - moved),
+            None => n,
+        };
+        let sent = match how.trickle {
+            Some((step, every)) => buf[..n].chunks(step.max(1)).all(|c| {
+                std::thread::sleep(every);
+                to.write_all(c).is_ok()
+            }),
+            None => to.write_all(&buf[..n]).is_ok(),
+        };
+        if !sent {
+            break;
+        }
+        moved += n;
+        if how.cut.is_some_and(|c| moved >= c) {
+            break;
+        }
+    }
+    let _ = from.shutdown(Shutdown::Both);
+    let _ = to.shutdown(Shutdown::Both);
+}
+
+/// Threads of this process whose name starts with `prefix` (Linux; 0 elsewhere).
+pub fn threads_named(prefix: &str) -> usize {
+    let Ok(dir) = std::fs::read_dir("/proc/self/task") else {
+        return 0;
+    };
+    dir.flatten()
+        .filter(|t| {
+            std::fs::read_to_string(t.path().join("comm"))
+                .is_ok_and(|c| c.trim_end().starts_with(prefix))
+        })
+        .count()
 }
 
 /// Writes `bytes` to `rel` under `root`, making its folders.

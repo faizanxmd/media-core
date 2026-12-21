@@ -27,7 +27,6 @@ mod clock;
 mod control;
 mod core;
 pub mod diag;
-pub mod json;
 mod loader;
 mod prewarm;
 mod queue;

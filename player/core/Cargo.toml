@@ -9,11 +9,6 @@ license.workspace = true
 # HTTPS for network sources, through rustls (pure Rust, the `ring` crypto). The engine turns
 # it on for TorBox; the apps leave it off and stay small.
 tls = ["dep:rustls", "dep:webpki-roots"]
-# Simulated hardware platform for tests; omitted from production binaries.
-sim = []
-
-[dev-dependencies]
-coreplayer = { path = ".", features = ["sim"] }
 
 [dependencies]
 miniz_oxide = "0.8"

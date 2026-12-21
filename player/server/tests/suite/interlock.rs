@@ -5,7 +5,6 @@
 
 use crate::common;
 use crate::util;
-use core_engine::json::JsonExt;
 
 use common::*;
 use core_engine::catalog::path_id;
@@ -98,7 +97,7 @@ fn item_page_warms_play_scrub_report_and_continue_watching() {
         duration.ms()
     );
     let w = post_json(api, "/api/v1/progress", Some(KEY), &body).json();
-    assert_eq!(w.get("watched").unwrap().as_bool(), Some(true), "{body}");
+    assert_eq!(w.get("watched").unwrap().bool(), Some(true), "{body}");
 
     // Continue Watching now offers the next episode, and the show's Play button starts it.
     let home = get(api, "/api/v1/home", Some(KEY)).json();

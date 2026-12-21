@@ -5,7 +5,6 @@
 
 use crate::common;
 use crate::util;
-use core_engine::json::JsonExt;
 
 use core_engine::catalog::path_id;
 use core_engine::json::Value;
@@ -13,9 +12,10 @@ use core_engine::{CacheSettings, Config, Handle};
 use coreplayer::container::Demuxer;
 use coreplayer::io::HttpOptions;
 use coreplayer::stream::CoreStreamDemuxer;
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use util::*;
@@ -54,6 +54,55 @@ impl Padded {
 
 /// TorBox's API as far as these tests go: two ready torrents, each one video, and links to
 /// the CDN stand-in.
+struct TorBoxMock {
+    addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+}
+
+impl TorBoxMock {
+    fn start(cdn: String) -> TorBoxMock {
+        let ln = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = ln.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        std::thread::spawn(move || {
+            ln.set_nonblocking(true).unwrap();
+            while !stop_bg.load(Ordering::Relaxed) {
+                let Ok((mut s, _)) = ln.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let mut line = String::new();
+                if r.read_line(&mut line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let path = line.split_whitespace().nth(1).unwrap_or("/").to_string();
+                loop {
+                    let mut l = String::new();
+                    if r.read_line(&mut l).unwrap_or(0) == 0 || l == "\r\n" {
+                        break;
+                    }
+                }
+                let body = answer(&path, &cdn);
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        TorBoxMock { addr, stop }
+    }
+}
+
+impl Drop for TorBoxMock {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
 fn answer(path: &str, cdn: &str) -> String {
     let torrent = |id: u64, hash: &str, name: &str| {
         format!(
@@ -84,7 +133,7 @@ struct Setup {
     state: PathBuf,
     padded: Arc<Padded>,
     _cdn: common::Server,
-    _torbox: Fake,
+    _torbox: TorBoxMock,
 }
 
 impl Setup {
@@ -95,9 +144,8 @@ impl Setup {
 
 fn setup(cache: bool, before: impl FnOnce(&std::path::Path)) -> Setup {
     let padded = Arc::new(Padded(std::fs::read(data("clip.mkv")).unwrap()));
-    let cdn = common::serve(padded.clone());
-    let url = cdn.url.clone();
-    let tb = Fake::start(Arc::new(move |_, path, _| Some(answer(path, &url))));
+    let cdn = common::serve(padded.clone(), common::Mood::KeepAlive);
+    let tb = TorBoxMock::start(cdn.url.clone());
     let lib = Library::new();
     lib.add("clip.mkv", LOCAL);
     let state = lib.dir.join("state");
@@ -232,7 +280,7 @@ fn torbox_progress_lands_in_the_v2_library_and_never_in_watch_json() {
         Some(KEY),
         &format!(r#"{{"id":"{film}","pos":0,"dur":6000000,"ended":true}}"#),
     );
-    assert_eq!(r.json().get("watched").unwrap().as_bool(), Some(true));
+    assert_eq!(r.json().get("watched").unwrap().bool(), Some(true));
     let r = post_json(
         a,
         "/api/v1/watched",
@@ -242,7 +290,7 @@ fn torbox_progress_lands_in_the_v2_library_and_never_in_watch_json() {
     assert_eq!(r.status, 200, "{}", r.text());
     let w = r.json();
     let w = w.get("item").unwrap().get("watch").unwrap();
-    assert_eq!(w.get("watched").unwrap().as_bool(), Some(true));
+    assert_eq!(w.get("watched").unwrap().bool(), Some(true));
 
     s.core.shutdown();
     // All of it is in the v2 library...
@@ -257,11 +305,7 @@ fn torbox_progress_lands_in_the_v2_library_and_never_in_watch_json() {
         std::fs::read_to_string(s.state.join("watch.json")).unwrap(),
         v1
     );
-    assert!(!s
-        .state
-        .join("thumbs")
-        .read_dir()
-        .is_ok_and(|mut d| d.next().is_some()));
+    assert!(!s.state.join("thumbs").read_dir().unwrap().any(|_| true));
     drop(s.lib);
 }
 
@@ -461,11 +505,11 @@ fn v2_title_cache_and_edition_merge() {
 
     // The cache: on, under the v2 folder, nothing playing.
     let c = get(a, "/api/v2/cache", Some(ADMIN)).json();
-    assert_eq!(c.get("enabled").unwrap().as_bool(), Some(true));
+    assert_eq!(c.get("enabled").unwrap().bool(), Some(true));
     assert_eq!(c.n("max_bytes"), (40u64 << 30) as f64);
     assert_eq!(c.n("min_free_bytes"), (20u64 << 30) as f64);
     assert!(c.get("disk_ok").is_some() && c.get("punch_hole_supported").is_some());
-    assert_eq!(c.get("playing").unwrap().as_bool(), Some(false));
+    assert_eq!(c.get("playing").unwrap().bool(), Some(false));
     assert!(c.get("sessions").unwrap().arr().is_empty());
     drop(s.lib);
 }
@@ -475,7 +519,7 @@ fn cache_switched_off_still_plays_straight_from_torbox() {
     let s = setup(false, |_| {});
     assert!(s.core.app().cache.is_none());
     let c = get(s.api(), "/api/v2/cache", Some(ADMIN)).json();
-    assert_eq!(c.get("enabled").unwrap().as_bool(), Some(false));
+    assert_eq!(c.get("enabled").unwrap().bool(), Some(false));
     let cloud = cloud_film(&s).s("id").to_string();
 
     // core:// plays.
@@ -547,12 +591,502 @@ fn v2_scrub_strips_for_library_and_cloud_files() {
     // Done once: the next pass has nothing to do.
     assert_eq!(app.generate_thumbs_v2(&|| false), 0);
     // v1's strip folder is untouched.
-    assert!(!s
-        .state
-        .join("thumbs")
-        .read_dir()
-        .is_ok_and(|mut d| d.next().is_some()));
+    assert!(!s.state.join("thumbs").read_dir().unwrap().any(|_| true));
     drop(s.lib);
+}
+fn audit_post(s: &Setup, id: &str, pos: i64) -> Value {
+    let body = format!(r#"{{"id":"{id}","pos":{pos},"dur":6000000,"session":"audit","seq":1}}"#);
+    let r = post_json(s.api(), "/api/v1/progress", Some(KEY), &body);
+    assert_eq!(r.status, 200);
+    r.json()
+}
+
+#[test]
+fn audit_edition_resume() {
+    let s = setup(true, |_| {});
+    let _ = cloud_film(&s);
+    let db = &s.core.app().library;
+    let l = db.resolve_v1_id(&path_id(LOCAL)).unwrap().unwrap();
+    let t = db.resolve_v1_id("tb_8_3").unwrap().unwrap();
+    assert_eq!(l.title.id, t.title.id);
+    assert_ne!(l.edition, t.edition);
+    audit_post(&s, &path_id(LOCAL), 600000);
+    let v = get(s.api(), "/api/v1/item/tb_8_3", Some(KEY)).json();
+    assert!(db
+        .watch_state("default", &t.edition.unwrap().id)
+        .unwrap()
+        .is_none());
+    let item = v.get("item").unwrap();
+    assert_eq!(
+        item.get("watch").map_or(0., |w| w.n("pos")),
+        0.,
+        "other cut inherited local resume, item={}",
+        item.to_json()
+    );
+}
+
+#[test]
+fn audit_edition_default() {
+    let s = setup(true, |_| {});
+    let _ = cloud_film(&s);
+    let db = &s.core.app().library;
+    let t = db.resolve_v1_id("tb_8_3").unwrap().unwrap();
+    db.set_default_edition(&t.edition.unwrap().id).unwrap();
+    let expected = db.v1_id_of(Some("default"), &t.title.id).unwrap();
+    assert!(expected.starts_with("cloud_"));
+    let grid = get(s.api(), "/api/v1/movies", Some(KEY)).json();
+    let item = grid
+        .get("items")
+        .unwrap()
+        .arr()
+        .iter()
+        .find(|v| v.s("title") == "A Film")
+        .unwrap();
+    assert_eq!(item.s("id"), expected, "grid ignored admin default");
+}
+
+#[test]
+fn audit_delete_profile() {
+    let s = setup(true, |_| {});
+    let app = s.core.app();
+    let id = app.profiles.create("Morgan").unwrap().id;
+    let file = s.state.join(format!("watch-{id}.json"));
+    std::fs::write(&file, b"{}").unwrap();
+    app.library
+        .report_progress_v1(
+            &id,
+            &path_id(LOCAL),
+            &core_engine::library::Report {
+                pos_ms: 90000,
+                dur_ms: 600000,
+                order: Some(("sess".to_string(), 5)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    app.profiles.delete(&id).unwrap();
+    let db = rusqlite::Connection::open(s.state.join("v2/library.db")).unwrap();
+    let count = |table: &str| {
+        db.query_row(
+            &format!("select count(*) from {table} where profile_id=?1"),
+            [&id],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        (
+            file.exists(),
+            count("watch_state"),
+            count("watch_sequences")
+        ),
+        (true, 0, 0),
+        "v1 preserved, v2 states, v2 sequences"
+    );
+}
+
+#[test]
+fn audit_v1_replay() {
+    let id = path_id(LOCAL);
+    let v1 = format!(
+        r#"{{"{id}":{{"pos":900000,"dur":6000000,"watched":false,"at":1700000000,"sequences":{{"audit":5}}}}}}"#
+    );
+    let s = setup(true, |state| touch(state, "watch.json", v1.as_bytes()));
+    assert_eq!(s.core.app().watch_for(None).get(&id).unwrap().pos, 900000);
+    assert_eq!(
+        audit_post(&s, &id, 300000).n("pos"),
+        900000.,
+        "older sequence accepted after migration"
+    );
+}
+
+#[test]
+fn replacement_keeps_progress_only_after_confirming_the_cut() {
+    let s = setup(true, |_| {});
+    let a = s.api();
+    let app = s.core.app();
+    let id = path_id(LOCAL);
+    let item = || get(a, &format!("/api/v1/item/{id}"), Some(KEY)).json();
+    let report = |session: &str, at: i64, pos: i64| {
+        let body = format!(
+            r#"{{"id":"{id}","pos":{pos},"dur":6000000,"session":"{session}","seq":1,"at":{at}}}"#
+        );
+        let r = post_json(a, "/api/v1/progress", Some(KEY), &body);
+        assert_eq!(r.status, 200, "{}", r.text());
+    };
+    let other = app.profiles.create("Morgan").unwrap().id;
+    app.library
+        .report_progress_v1(
+            &other,
+            &id,
+            &core_engine::library::Report {
+                ended: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    report("mac", 100, 600000);
+    let old = item();
+    let old = old.get("item").unwrap();
+    s.lib.add("dual.mkv", LOCAL);
+    app.refresh(true);
+    let new = item();
+    let new = new.get("item").unwrap();
+    assert_eq!(old.s("title_id"), new.s("title_id"));
+    assert_ne!(old.s("edition_id"), new.s("edition_id"));
+    assert!(new.get("watch").is_none());
+
+    let body = format!(
+        r#"{{"keep_edition_id":"{}","absorb_edition_id":"{}"}}"#,
+        new.s("edition_id"),
+        old.s("edition_id")
+    );
+    let r = post_json(a, "/api/v2/editions/merge", Some(ADMIN), &body);
+    assert_eq!(r.status, 200, "{}", r.text());
+    let position = || item().get("item").unwrap().get("watch").unwrap().n("pos");
+    assert_eq!(position(), 600000.0);
+    report("tv", 300, 300000);
+    report("offline", 200, 900000);
+    assert_eq!(position(), 300000.0, "an older retry undid a TV rewind");
+    let watched = app.library.v1_item(Some(&other), &id).unwrap().unwrap();
+    assert_eq!(
+        watched.get("watch").unwrap().get("watched").unwrap().bool(),
+        Some(true)
+    );
+}
+
+#[test]
+fn audit_replaced_file() {
+    let s = setup(true, |_| {});
+    let app = s.core.app();
+    let id = path_id(LOCAL);
+    let file = || {
+        app.library
+            .resolve_v1_id(&id)
+            .unwrap()
+            .unwrap()
+            .file
+            .unwrap()
+    };
+    let old = file();
+    let saved = core_engine::thumbs_v2::strip_path(&s.state.join("v2"), &old.id);
+    std::fs::create_dir_all(saved.parent().unwrap()).unwrap();
+    std::fs::write(&saved, b"old strip marker").unwrap();
+    app.library.set_thumb_count(&old.id, 123).unwrap();
+    s.lib.add("dual.mkv", LOCAL);
+    app.refresh(true);
+    let new = file();
+    assert_ne!(old.size_bytes, new.size_bytes);
+    let r = get(s.api(), &format!("/api/v1/thumbs/{id}?v=2"), Some(KEY));
+    assert!(
+        !(r.status == 200 && r.body == b"old strip marker"),
+        "old strip served, file id unchanged={}, thumb count={}, sizes {} -> {}",
+        old.id == new.id,
+        new.thumb_count,
+        old.size_bytes,
+        new.size_bytes
+    );
+}
+
+#[test]
+fn audit_unwritable_db() {
+    let s = setup(true, |state| {
+        touch(state, "v2/library.db", b"unreadable database")
+    });
+    let id = path_id(LOCAL);
+    let r = post_json(
+        s.api(),
+        "/api/v1/progress",
+        Some(KEY),
+        &format!(r#"{{"id":"{id}","pos":600000,"dur":6000000}}"#),
+    );
+    assert_eq!(
+        r.status,
+        503,
+        "memory-only progress acknowledged as saved: {}",
+        r.text()
+    );
+}
+
+fn audit_show(s: &Setup, local: bool) -> Value {
+    if local {
+        s.lib.add(
+            "clip.mkv",
+            "TV Shows/Moss Garden (2019)/Season 01/Moss Garden - S01E01.mkv",
+        );
+        s.core.app().refresh(true);
+    }
+    let _ = cloud_film(s);
+    let t = core_engine::torbox::Torrent {
+        id: 22,
+        hash: "aa4455".into(),
+        name: "Moss.Garden.S01.1080p".into(),
+        size: CLOUD_SIZE,
+        progress: 1.,
+        state: "cached".into(),
+        cached: true,
+        ready: true,
+        files: vec![core_engine::torbox::TorrentFile {
+            id: 4,
+            name: "Moss.Garden.S01E02.mkv".into(),
+            short_name: "Moss.Garden.S01E02.mkv".into(),
+            size: CLOUD_SIZE,
+            is_video: true,
+        }],
+    };
+    let db = &s.core.app().library;
+    db.sync_torbox_torrents(&[t], &Default::default()).unwrap();
+    let shows = db.v1_shows(Some("default")).unwrap();
+    assert_eq!(shows.len(), 1);
+    assert_eq!(shows[0].n("count"), if local { 2. } else { 1. });
+    let grid = get(s.api(), "/api/v1/shows", Some(KEY)).json();
+    let items = grid.get("items").unwrap().arr();
+    assert_eq!(items.len(), 1);
+    items[0].clone()
+}
+#[test]
+fn audit_mixed_show() {
+    let s = setup(true, |_| {});
+    let show = audit_show(&s, true);
+    assert_eq!(show.n("count"), 2., "{}", show.to_json());
+    let search = get(s.api(), "/api/v1/search?q=moss", Some(KEY)).json();
+    assert_eq!(
+        search.get("items").unwrap().arr(),
+        std::slice::from_ref(&show)
+    );
+    let details = |id: &str| get(s.api(), &format!("/api/v1/item/{id}"), Some(KEY)).json();
+    let page = details(show.s("id"));
+    let seasons = page.get("item").unwrap().get("seasons").unwrap().arr();
+    let episodes = seasons[0].get("episodes").unwrap().arr();
+    assert_eq!(episodes.len(), 2);
+    assert_eq!(episodes[0].s("source"), "local");
+    assert_eq!(episodes[1].s("source"), "torbox");
+    let season = details(seasons[0].s("id"));
+    assert_eq!(season.get("up_next").unwrap().s("id"), episodes[0].s("id"));
+    let next = details(episodes[0].s("id"));
+    assert_eq!(next.get("next").unwrap().s("id"), episodes[1].s("id"));
+}
+#[test]
+fn audit_cloud_show() {
+    let s = setup(true, |_| {});
+    let show = audit_show(&s, false);
+    assert_eq!(show.s("source"), "torbox", "{}", show.to_json());
+}
+
+#[test]
+fn audit_cache_ownership() {
+    use coreplayer::io::{ByteSource, CacheConfig, CacheKey, CacheManager, ReadTier};
+    let lib = Library::new();
+    let dir = lib.dir.join("shared");
+    touch(&dir, "notes.map", b"user map");
+    touch(&dir, "archive.data", &vec![42; 524288]);
+    let mut cfg = CacheConfig::new(&dir);
+    cfg.max_bytes = 524288;
+    cfg.min_free_bytes = 0;
+    let m = CacheManager::new(cfg);
+    let cdn = common::serve(Arc::new(vec![9u8; 524288]), common::Mood::Good);
+    let file = m.open(CacheKey::new("audit", 524288), &cdn.url).unwrap();
+    let src = file.open_source(ReadTier::ProbeOrThumb);
+    assert!(src.read_at(0, &mut [0u8; 1024]).unwrap() > 0);
+    file.flush(Duration::from_secs(3));
+    assert_eq!(
+        (
+            dir.join("notes.map").exists(),
+            dir.join("archive.data").exists()
+        ),
+        (true, true),
+        "unrelated .map and .data survival"
+    );
+}
+
+#[test]
+fn audit_cache_throughput() {
+    use coreplayer::io::{ByteSource, CacheConfig, CacheKey, CacheManager, ReadTier};
+    let lib = Library::new();
+    let cfg = CacheConfig::new(lib.dir.join("speed"));
+    let m = CacheManager::new(cfg);
+    let pattern = Arc::new(common::pattern(48 << 20));
+    let cdn = common::serve(pattern.clone(), common::Mood::Trickles(9_000_000));
+    let key = CacheKey::new("speed", pattern.len() as u64);
+    let file = m.open(key.clone(), &cdn.url).unwrap();
+    let src = file.open_source(ReadTier::Playback);
+    let start = Instant::now();
+    let mut off = 0;
+    let mut block = vec![0u8; 65536];
+    src.will_read(0);
+    while off < 32 << 20 {
+        let n = src.read_at(off as u64, &mut block).unwrap();
+        assert!(n > 0);
+        assert_eq!(&block[..n], &pattern[off..off + n]);
+        off += n;
+    }
+    eprintln!(
+        "32 MiB sequential, rate {:.2} Mbit/s, requests {}",
+        (off as f64) * 8. / start.elapsed().as_secs_f64() / 1e6,
+        cdn.asked.lock().unwrap().len()
+    );
+    assert!(file.flush(Duration::from_secs(5)));
+    drop(src);
+    drop(file);
+    assert!(m.wait_closed(&key, Duration::from_secs(5)));
+    let count = cdn.asked.lock().unwrap().len();
+    let file = m.open(key, &cdn.url).unwrap();
+    let src = file.open_source(ReadTier::ProbeOrThumb);
+    let start = Instant::now();
+    for mib in [22usize, 4, 30, 8, 2, 21, 17, 26] {
+        let x = mib << 20;
+        let n = src.read_at(x as u64, &mut block).unwrap();
+        assert_eq!(n, 65536);
+        assert_eq!(&block[..n], &pattern[x..x + n]);
+    }
+    eprintln!(
+        "Reopened, 8 x 64 KiB random disk reads {:?}, additional requests {}",
+        start.elapsed(),
+        cdn.asked.lock().unwrap().len() - count
+    );
+    assert_eq!(cdn.asked.lock().unwrap().len(), count);
+}
+
+#[test]
+fn audit_split_sequence() {
+    let s = setup(true, |_| {});
+    let _ = cloud_film(&s);
+    let db = &s.core.app().library;
+    let a = db.resolve_v1_id(&path_id(LOCAL)).unwrap().unwrap();
+    let b = db.resolve_v1_id("tb_8_3").unwrap().unwrap();
+    db.merge_editions(&a.edition.unwrap().id, &b.edition.unwrap().id)
+        .unwrap();
+    let report = |pos_ms, seq| {
+        db.report_progress_v1(
+            "default",
+            "tb_8_3",
+            &core_engine::library::Report {
+                pos_ms,
+                dur_ms: 6000000,
+                order: Some(("audit".into(), seq)),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .pos_ms
+    };
+    assert_eq!(report(900000, 5), 900000);
+    db.split_file_to_new_edition(&b.file.unwrap().id, "Different cut")
+        .unwrap();
+    assert_eq!(
+        report(300000, 1),
+        900000,
+        "stale sequence after splitting an edition"
+    );
+}
+
+#[test]
+fn audit_first_refresh_outage() {
+    let s = setup(true, |_| {});
+    let cloud = cloud_film(&s);
+    let title = cloud.s("title_id");
+    s.core.shutdown();
+    let core = s.lib.serve_with(|cfg| {
+        cfg.state = Some(s.state.clone());
+        cfg.torbox_key = Some("made-up-test-key".into());
+        let unused = TcpListener::bind("127.0.0.1:0").unwrap();
+        cfg.torbox_api_base = Some(format!("http://{}", unused.local_addr().unwrap()));
+    });
+    let db = &core.app().library;
+    assert!(db.is_available(title).unwrap());
+    let report = core.app().sync_torbox_library();
+    assert!(
+        db.is_available(title).unwrap(),
+        "outage committed as an empty library: {report:?}"
+    );
+}
+
+#[test]
+fn audit_duplicate_continue() {
+    let s = setup(true, |_| {});
+    let _ = cloud_film(&s);
+    audit_post(&s, &path_id(LOCAL), 300000);
+    std::thread::sleep(Duration::from_millis(10));
+    audit_post(&s, "tb_8_3", 600000);
+    let home = get(s.api(), "/api/v1/home", Some(KEY)).json();
+    let row = home.get("continue").unwrap().arr();
+    assert_eq!(
+        row.iter().filter(|i| i.s("title") == "A Film").count(),
+        1,
+        "{}",
+        home.get("continue").unwrap().to_json()
+    );
+}
+
+#[test]
+fn audit_real_strip_replacement() {
+    let _lock = util::ffmpeg_lock();
+    let s = setup(false, |_| {});
+    let app = s.core.app();
+    assert_eq!(app.generate_thumbs_v2(&|| false), 1);
+    let id = path_id(LOCAL);
+    let strip = || get(s.api(), &format!("/api/v1/thumbs/{id}?v=2"), Some(KEY)).body;
+    let orig = strip();
+    assert_eq!(&orig[..4], b"MCT2");
+    s.lib.add("gap.mkv", LOCAL);
+    app.refresh(true);
+    let n = app.generate_thumbs_v2(&|| false);
+    assert_eq!(n, 1);
+    let replacement = strip();
+    assert!(replacement.starts_with(b"MCT2"));
+    assert!(
+        replacement != orig,
+        "actual MCT2 unchanged ({} bytes) after different clip replaced original, {n} regenerated",
+        orig.len()
+    );
+}
+
+#[test]
+fn playback_defers_automatic_cloud_probes() {
+    let s = setup(true, |_| {});
+    let app = s.core.app();
+    let playing = app.activity.register(
+        core_engine::activity::StreamKind::LocalCore,
+        LOCAL,
+        "test",
+        None,
+    );
+    let _ = cloud_film(&s);
+    assert!(s._cdn.asked.lock().unwrap().is_empty());
+    drop(playing);
+    app.sync_torbox_library().unwrap();
+    wait_until("idle cloud probe", 5, || {
+        !s._cdn.asked.lock().unwrap().is_empty()
+    });
+}
+
+#[test]
+fn stale_cache_snapshot_is_not_shown_as_available() {
+    let s = setup(false, |_| {});
+    let item = cloud_film(&s);
+    let app = s.core.app();
+    let resolved = app.library.resolve_v1_id(item.s("id")).unwrap().unwrap();
+    let file = resolved.file.unwrap();
+    app.library
+        .upsert_sparse_cache(&file.id, "gone", file.size_bytes)
+        .unwrap();
+    let page = get(
+        s.api(),
+        &format!("/api/v2/title/{}", resolved.title.id),
+        Some(ADMIN),
+    )
+    .json();
+    let edition = &page.get("title").unwrap().get("editions").unwrap().arr()[0];
+    let file = &edition.get("files").unwrap().arr()[0];
+    assert_eq!(file.get("cache_coverage").and_then(Value::num), Some(0.0));
+    let cached = file
+        .get("locations")
+        .unwrap()
+        .arr()
+        .iter()
+        .find(|v| v.get("cached_bytes").is_some())
+        .unwrap();
+    assert_eq!(cached.get("available").and_then(Value::bool), Some(false));
 }
 
 #[test]
@@ -595,13 +1129,13 @@ fn a_players_report_joins_the_engines_record_in_diagnostics() {
     let eng = live[0].get("engine").unwrap().arr();
     assert_eq!(eng.len(), 1, "{}", d.to_json());
     assert_eq!(
-        (eng[0].s("kind"), eng[0].get("open").unwrap().as_bool()),
+        (eng[0].s("kind"), eng[0].get("open").unwrap().bool()),
         ("cloud_core", Some(true))
     );
     assert!(eng[0].n("media_bytes_sent") > 0.0);
     assert!(eng[0].get("cached").is_some() && eng[0].get("source_ms").is_some());
     // Read through the disk cache: the origin's side, apart from the app's reconnects.
-    assert_eq!(eng[0].get("cached").and_then(Value::as_bool), Some(true));
+    assert_eq!(eng[0].get("cached").and_then(Value::bool), Some(true));
     let up = eng[0].get("upstream").expect("upstream figures");
     assert!(up.n("requests") >= 1.0, "{}", d.to_json());
     assert!(up.get("first_byte_ms").is_some(), "{}", d.to_json());
@@ -629,7 +1163,7 @@ fn a_players_report_joins_the_engines_record_in_diagnostics() {
             && recent[0].get("engine").unwrap().arr()[0]
                 .get("open")
                 .unwrap()
-                .as_bool()
+                .bool()
                 == Some(false)
     });
     drop(s.lib);
@@ -645,13 +1179,13 @@ fn telemetry_is_admin_only_opt_in_for_viewing_and_deletes_at_once() {
         assert_eq!(get(a, path, Some(KEY)).status, 403, "{path}");
     }
     let h = get(a, "/api/v2/telemetry", Some(ADMIN)).json();
-    assert_eq!(h.get("enabled").unwrap().as_bool(), Some(true));
+    assert_eq!(h.get("enabled").unwrap().bool(), Some(true));
     assert_eq!(
         h.get("settings")
             .unwrap()
             .get("diagnostics")
             .unwrap()
-            .as_bool(),
+            .bool(),
         Some(true)
     );
     assert!(h
@@ -695,7 +1229,7 @@ fn telemetry_is_admin_only_opt_in_for_viewing_and_deletes_at_once() {
     assert_eq!(r.status, 404);
     finish("s2");
     let v = viewing();
-    assert_eq!(v.get("collecting").unwrap().as_bool(), Some(true));
+    assert_eq!(v.get("collecting").unwrap().bool(), Some(true));
     let t = &v.get("titles").unwrap().arr()[0];
     assert_eq!((t.s("title"), t.n("complete")), (id.as_str(), 1.0));
 
@@ -810,7 +1344,7 @@ fn an_attempt_that_went_quiet_is_kept_once_and_its_late_final_report_replaces_it
         (r.s("outcome"), r.s("attempt")),
         ("closed", "attempt-late-0001")
     );
-    assert_eq!(r.get("final_report").unwrap().as_bool(), Some(true));
+    assert_eq!(r.get("final_report").unwrap().bool(), Some(true));
     assert_eq!(r.s("engine_version"), core_engine::VERSION);
     assert_eq!(
         (
@@ -858,14 +1392,11 @@ fn a_played_cloud_film_gets_its_scrub_strip_without_another_download() {
     }
     drop(d);
     wait_until("the cloud stream let go", 5, || !app.activity.is_playing());
-    let asked = s._cdn.requests.load(std::sync::atomic::Ordering::Relaxed);
+    let asked = s._cdn.asked.lock().unwrap().len();
 
     // The keyframes it read become the strip; nothing more is asked of the CDN.
     assert!(app.thumb_capture.flush(Duration::from_secs(60)));
-    assert_eq!(
-        s._cdn.requests.load(std::sync::atomic::Ordering::Relaxed),
-        asked
-    );
+    assert_eq!(s._cdn.asked.lock().unwrap().len(), asked);
     let bin = std::fs::read(&strip).expect("a strip from playback");
     let src: coreplayer::io::Source =
         Arc::new(coreplayer::io::FileSource::open(data("clip.mkv").to_str().unwrap()).unwrap());

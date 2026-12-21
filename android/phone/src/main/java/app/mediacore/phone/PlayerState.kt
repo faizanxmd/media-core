@@ -46,7 +46,7 @@ class PlayerState {
 
 data class Offer(val kind: String, val title: String, val detail: String, val still: String?)
 data class PlayError(val title: String, val message: String, val detail: String)
-typealias TrackOption = app.mediacore.player.TrackOption
+class TrackOption(val title: String, val detail: String, val selected: Boolean, val image: String? = null, val pick: () -> Unit)
 
 interface PlayerActions {
     fun togglePlay()

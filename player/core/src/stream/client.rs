@@ -405,7 +405,6 @@ impl CoreStreamDemuxer {
             }
         };
         sock.set_nodelay(true)?;
-        super::set_keepalive(&sock);
         {
             // From here `cancel` can cut it off.
             let mut st = self.src.lock();

@@ -31,8 +31,8 @@ mod store;
 mod v1_adapter;
 mod watch;
 
-pub use bridge::{CloudFile, CloudWarmJob, ThumbJob};
-pub use import::{SyncReport, TitleHint};
+pub use bridge::{CloudFile, ThumbJob};
+pub use import::{LocalEntry, SyncReport, TitleHint};
 pub use model::{
     Edition, MediaFile, MergeSuggestion, StorageChoice, StorageKind, StorageLocation, Title,
     TitleKind,

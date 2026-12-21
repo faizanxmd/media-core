@@ -12,7 +12,6 @@
 
 use core_engine::discover::Discover;
 use core_engine::http::Http;
-use core_engine::json::JsonExt;
 use core_engine::{Config, Server};
 use std::path::PathBuf;
 use std::process::exit;
@@ -221,13 +220,6 @@ fn main() {
                             "core-engine: updated mediainfo/aspect for {} item(s)",
                             ar_pass.done
                         );
-                    }
-                    if busy() {
-                        continue;
-                    }
-                    let w = bg.app().warm_cloud_heads(&busy);
-                    if w > 0 {
-                        eprintln!("core-engine: warmed opening/resume cache for {w} cloud file(s)");
                     }
                     if busy() {
                         continue;

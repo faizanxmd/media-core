@@ -373,30 +373,46 @@ mod tests {
     }
 
     #[test]
-    fn flush_replays_config_once_before_any_picture() {
-        for slots in [1, 3] {
-            let mut v = Video::new(Fake::new(true), &cfg(true));
-            v.flush().unwrap();
-            assert_eq!(v.codec.flushes, 0);
-            v.queue(&[0], Us(0), true).unwrap();
-            drain(&mut v);
-            v.flush().unwrap();
-            v.flush().unwrap();
-            assert_eq!(v.codec.flushes, 1);
-            v.codec.inputs = 0;
-            assert!(!v.queue(&[0], Us(1), true).unwrap());
-            v.codec.inputs = slots;
-            let queued = v.queue(&[0], Us(1), true).unwrap();
-            assert_eq!(queued, slots > 1);
-            if !queued {
-                drain(&mut v);
-                assert!(v.queue(&[0], Us(1), true).unwrap());
-            }
-            assert_eq!(frames(&drain(&mut v)), [1]);
-            assert_eq!(v.codec.swallowed, 0);
-            let flags: Vec<_> = v.codec.log.iter().rev().take(2).map(|e| e.0).collect();
-            assert_eq!(flags, [0, BUFFER_FLAG_CODEC_CONFIG]);
-        }
+    fn after_a_flush_the_setup_bytes_go_in_again_first() {
+        let mut v = Video::new(Fake::new(true), &cfg(true));
+        v.queue(&[0], Us(0), true).unwrap();
+        drain(&mut v);
+        v.flush().unwrap();
+        v.queue(&[0], Us(5_000_000), true).unwrap();
+        assert_eq!(frames(&drain(&mut v)), [5_000_000]);
+        assert_eq!(v.codec.swallowed, 0);
+        let last: Vec<u32> = v.codec.log.iter().rev().take(2).map(|e| e.0).collect();
+        assert_eq!(last, [0, BUFFER_FLAG_CODEC_CONFIG]);
+    }
+
+    #[test]
+    fn a_flush_with_nothing_fed_since_is_skipped() {
+        let mut v = Video::new(Fake::new(true), &cfg(true));
+        v.flush().unwrap();
+        v.flush().unwrap();
+        assert_eq!(v.codec.flushes, 0);
+        v.queue(&[0], Us(0), true).unwrap();
+        v.flush().unwrap();
+        v.flush().unwrap();
+        assert_eq!(v.codec.flushes, 1);
+    }
+
+    #[test]
+    fn setup_bytes_wait_for_a_free_input_and_keep_their_place() {
+        let mut fake = Fake::new(true);
+        fake.inputs = 1;
+        let mut v = Video::new(fake, &cfg(true));
+        v.queue(&[0], Us(0), true).unwrap();
+        drain(&mut v);
+        v.flush().unwrap();
+        v.codec.inputs = 0;
+        assert!(!v.queue(&[0], Us(1), true).unwrap());
+        v.codec.inputs = 1;
+        // The setup bytes take the one free input; the picture waits.
+        assert!(!v.queue(&[0], Us(1), true).unwrap());
+        drain(&mut v);
+        assert!(v.queue(&[0], Us(1), true).unwrap());
+        assert_eq!(frames(&drain(&mut v)), [1]);
     }
 
     #[test]

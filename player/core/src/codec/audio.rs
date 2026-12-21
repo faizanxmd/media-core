@@ -533,28 +533,163 @@ mod tests {
     use super::*;
 
     #[test]
-    fn audio_configs_durations_and_dts_routing() {
-        assert_eq!(aac_config(2, 48_000, 48_000, 2), vec![0x11, 0x90]);
+    fn aac_lc_stereo_48k() {
+        let a = crate::media::AudioParams {
+            sample_rate: 48000,
+            channels: 2,
+            bits: 0,
+        };
+        assert_eq!(
+            aac_config(2, a.sample_rate, a.sample_rate, a.channels),
+            vec![0x11, 0x90]
+        );
+    }
+
+    #[test]
+    fn he_aac_says_both_rates() {
+        // SBR (5), core 24 kHz (6), stereo, output 48 kHz (3), then LC (2): 0x2B 0x11 0x88 0x00.
         assert_eq!(
             aac_config(2, 24_000, 48_000, 2),
             vec![0x2B, 0x11, 0x88, 0x00]
         );
+    }
+
+    #[test]
+    fn frame_durations() {
+        // AC-3 48 kHz (bsid 8).
         assert_eq!(
             frame_duration(&[0x0B, 0x77, 0, 0, 0x00, 8 << 3]),
             Some(Us(32_000))
         );
+        // E-AC-3 48 kHz, 6 blocks / 1 block (bsid 16).
         assert_eq!(
             frame_duration(&[0x0B, 0x77, 0, 0, 0x30, 16 << 3]),
             Some(Us(32_000))
         );
         assert_eq!(
-            frame_duration(&[0x50, 0, 0, 0, 0xF8, 0x72, 0x6F, 0xBA, 0]),
-            Some(Us(833))
+            frame_duration(&[0x0B, 0x77, 0, 0, 0x00, 16 << 3]),
+            Some(Us(5_333))
         );
-        assert!(!eac3_atmos(&[0x0B, 0x77, 0]));
-        let mut hd = vec![0x7F, 0xFE, 0x80, 0x01, 0, 0, 0, 0];
-        assert!(!dts_exss(&hd));
+        // DTS core, 16 blocks of 32 at 48 kHz: 512 samples.
+        let nblks = 15u8;
+        let dts = [
+            0x7F,
+            0xFE,
+            0x80,
+            0x01,
+            0xFC | (nblks >> 6),
+            (nblks & 63) << 2,
+            0,
+            0,
+            13 << 2,
+        ];
+        assert_eq!(frame_duration(&dts), Some(Us(10_666)));
+        assert_eq!(frame_duration(&[1, 2, 3]), None);
+        // TrueHD major sync at 48, 96 and 44.1 kHz.
+        let truehd = |code: u8| [0x50, 0x00, 0, 0, 0xF8, 0x72, 0x6F, 0xBA, code << 4];
+        assert_eq!(frame_duration(&truehd(0)), Some(Us(833)));
+        assert_eq!(frame_duration(&truehd(1)), Some(Us(833)));
+        assert_eq!(frame_duration(&truehd(2)), Some(Us(833)));
+        assert_eq!(frame_duration(&truehd(8)), Some(Us(907)));
+    }
+
+    fn dts_track(codec_id: &str, channels: u16) -> Track {
+        Track {
+            id: 0,
+            kind: crate::media::Kind::Audio,
+            codec: Codec::Dts,
+            codec_id: codec_id.into(),
+            private: std::sync::Arc::from(Vec::new()),
+            language: String::new(),
+            name: String::new(),
+            default: false,
+            forced: false,
+            hearing_impaired: false,
+            commentary: false,
+            video: None,
+            audio: Some(crate::media::AudioParams {
+                sample_rate: 48_000,
+                channels,
+                bits: 16,
+            }),
+        }
+    }
+
+    fn first_passthrough(t: &Track) -> i32 {
+        match audio_options(t).unwrap().first() {
+            Some(AudioOption::Passthrough { encoding, .. }) => *encoding,
+            o => panic!("{o:?}"),
+        }
+    }
+
+    #[test]
+    fn plain_dts_goes_as_dts_and_dts_hd_as_dts_hd() {
+        assert_eq!(first_passthrough(&dts_track("A_DTS", 6)), encoding::DTS);
+        assert_eq!(first_passthrough(&dts_track("dtsc", 2)), encoding::DTS);
+        assert_eq!(first_passthrough(&dts_track("dtsl", 6)), encoding::DTS_HD);
+        assert_eq!(
+            first_passthrough(&dts_track("A_DTS/LOSSLESS", 6)),
+            encoding::DTS_HD
+        );
+        assert_eq!(first_passthrough(&dts_track("A_DTS", 8)), encoding::DTS_HD);
+        // Either way the other one is still there to fall back on.
+        assert_eq!(audio_options(&dts_track("A_DTS", 6)).unwrap().len(), 4);
+        let core = [0x7F, 0xFE, 0x80, 0x01, 0, 0, 0, 0];
+        assert!(!dts_exss(&core));
+        let mut hd = core.to_vec();
         hd.extend_from_slice(&[0x64, 0x58, 0x20, 0x25, 0, 0]);
         assert!(dts_exss(&hd));
+    }
+
+    /// Writes bits big-endian, for building headers.
+    fn bits(fields: &[(u32, usize)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut at = 0;
+        for &(v, n) in fields {
+            for i in (0..n).rev() {
+                if at % 8 == 0 {
+                    out.push(0);
+                }
+                let bit = (v >> i) & 1;
+                *out.last_mut().unwrap() |= (bit as u8) << (7 - at % 8);
+                at += 1;
+            }
+        }
+        out.resize(out.len() + 8, 0);
+        out
+    }
+
+    #[test]
+    fn finds_atmos_in_eac3() {
+        // 5.1, 6 blocks, no metadata, then addbsi = [1]: the Atmos (JOC) flag.
+        let head = |addbsie: u32| {
+            let mut f = vec![0x0B, 0x77];
+            f.extend(bits(&[
+                (0, 2),    // strmtyp
+                (0, 3),    // substreamid
+                (100, 11), // frmsiz
+                (0, 2),    // fscod 48 kHz
+                (3, 2),    // numblkscod: 6 blocks
+                (7, 3),    // acmod 3/2
+                (1, 1),    // lfeon
+                (16, 5),   // bsid
+                (31, 5),   // dialnorm
+                (0, 1),    // compre
+                (0, 1),    // mixmdate
+                (0, 1),    // infomdate
+                (addbsie, 1),
+                (0, 6), // addbsil: one byte
+                (1, 8), // flag_ec3_extension_type_a
+            ]));
+            f
+        };
+        assert!(eac3_atmos(&head(1)));
+        assert!(!eac3_atmos(&head(0)));
+        // A real DD+ frame from ffmpeg's encoder: no Atmos.
+        let plain = [
+            0x0B, 0x77, 0x01, 0x7F, 0x34, 0x87, 0xC0, 0x00, 0x20, 0x84, 0, 0, 0, 0, 0, 0,
+        ];
+        assert!(!eac3_atmos(&plain));
+        assert!(!eac3_atmos(&[0x0B, 0x77, 0]));
     }
 }

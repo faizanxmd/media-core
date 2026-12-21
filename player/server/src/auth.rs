@@ -7,7 +7,6 @@
 
 use crate::catalog::write_atomic_private;
 use crate::hash::{hex, hmac_sha256, sha256};
-use crate::json::JsonExt;
 use crate::json::{self, Value};
 use std::io::Read;
 use std::net::IpAddr;
@@ -84,23 +83,31 @@ pub fn home_host(host: &str) -> bool {
         .any(|x| x.trim_end_matches('.').eq_ignore_ascii_case(&h))
 }
 
-#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Device {
     pub id: String,
     pub name: String,
     pub kind: String,
     pub role: String,
-    #[serde(skip_serializing)]
     pub hash: String,
-    #[serde(skip_serializing_if = "crate::json::is_le_zero_i64")]
     pub created: i64,
-    #[serde(rename = "seen", skip_serializing_if = "crate::json::is_le_zero_i64")]
     pub last_seen: i64,
 }
 
 impl Device {
     pub fn to_public_json(&self) -> Value {
-        crate::json::to_value(self)
+        let mut v = Value::obj();
+        v.push("id", self.id.as_str());
+        v.push("name", self.name.as_str());
+        v.push("kind", self.kind.as_str());
+        v.push("role", self.role.as_str());
+        if self.created > 0 {
+            v.push("created", self.created);
+        }
+        if self.last_seen > 0 {
+            v.push("seen", self.last_seen);
+        }
+        v
     }
 
     fn to_stored_json(&self) -> Value {
@@ -144,7 +151,12 @@ impl Who {
             Who::Token => ("token", "Token", "admin", "cli"),
             Who::Local => ("local", "This computer", "admin", "cli"),
         };
-        crate::jobj! { "id" => id, "name" => name, "role" => role, "kind" => kind }
+        let mut v = Value::obj();
+        v.push("id", id);
+        v.push("name", name);
+        v.push("role", role);
+        v.push("kind", kind);
+        v
     }
 }
 
@@ -383,7 +395,7 @@ impl Auth {
         root.push("v", 1i64);
         root.push(
             "devices",
-            Value::Array(g.devices.iter().map(Device::to_stored_json).collect()),
+            Value::Arr(g.devices.iter().map(Device::to_stored_json).collect()),
         );
         write_atomic_private(path, root.to_json().as_bytes())?;
         g.stamp = std::fs::metadata(path)

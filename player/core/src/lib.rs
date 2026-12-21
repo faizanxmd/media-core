@@ -23,7 +23,6 @@ pub mod error;
 pub mod io;
 pub mod media;
 pub mod platform;
-#[cfg(any(test, feature = "sim"))]
 pub mod sim;
 pub mod stream;
 pub mod subtitle;

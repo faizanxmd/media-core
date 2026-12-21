@@ -200,18 +200,13 @@ impl Flow {
         (self.min_rtt, self.max_bw())
     }
 
-    /// Whether recording the next `sent_bytes` call needs a timestamp for RTT sampling.
-    pub fn needs_mark(&self) -> bool {
-        self.marks.len() < MARKS
-    }
-
-    /// `n` more bytes written; `now` is only needed when `needs_mark()` is true.
-    pub fn sent_bytes_opt(&mut self, n: u64, now: Option<Instant>) {
+    /// `n` more bytes written.
+    pub fn sent_bytes(&mut self, n: u64, now: Instant) {
         self.sent += n;
-        if let Some(at) = now.filter(|_| self.marks.len() < MARKS) {
+        if self.marks.len() < MARKS {
             self.marks.push_back(Mark {
                 end: self.sent,
-                at,
+                at: now,
                 acked: self.acked,
                 acked_at: self.acked_at,
             });
@@ -219,11 +214,6 @@ impl Flow {
         if self.in_flight() >= self.window {
             self.round.limited = true;
         }
-    }
-
-    /// `n` more bytes written.
-    pub fn sent_bytes(&mut self, n: u64, now: Instant) {
-        self.sent_bytes_opt(n, Some(now));
     }
 
     /// The client has received `received` bytes in all, as of `now`.
@@ -466,32 +456,56 @@ mod tests {
         }
     }
 
-    #[test]
-    fn window_and_cumulative_ack_invariants() {
-        let now = Instant::now();
-        for bounds in [Window::default(), Window { min: 1, max: 2 }.sane()] {
-            let w = bounds.min;
-            assert!(w >= WINDOW_FLOOR);
-            for extra in [0, 1, 600 * KB] {
-                let mut f = Flow::new(bounds, now);
-                assert_eq!(f.window(), w);
-                f.sent_bytes(w - 1, now);
-                assert!(f.open());
-                f.sent_bytes(1 + extra, now);
-                let sent = w + extra;
-                assert!(!f.open());
-                assert_eq!(f.in_flight(), sent);
-                let mut accepted = 0;
-                for ack in [sent / 2, sent / 4, sent / 2, sent - 1, 10 * MB] {
-                    f.ack(ack, now);
-                    accepted = accepted.max(ack.min(sent));
-                    assert_eq!(f.in_flight(), sent - accepted);
-                    assert_eq!(f.open(), sent - accepted < f.window());
-                }
-                f.sent_bytes(KB, now);
-                assert_eq!(f.in_flight(), KB);
-            }
+    /// The old 256 KiB floor, to test the sizing itself rather than the floor.
+    fn low_floor() -> Window {
+        Window {
+            min: 256 * KB,
+            max: 16 * MB,
         }
+    }
+
+    #[test]
+    fn starts_at_the_minimum_and_never_under_the_floor() {
+        let now = Instant::now();
+        let f = Flow::new(Window::default(), now);
+        assert_eq!(f.window(), Window::default().min);
+        assert!(f.open());
+        let tiny = Window { min: 1, max: 2 }.sane();
+        assert_eq!(tiny.min, WINDOW_FLOOR);
+        assert_eq!(tiny.max, WINDOW_FLOOR);
+        assert_eq!(Flow::new(tiny, now).window(), WINDOW_FLOOR);
+    }
+
+    #[test]
+    fn closes_at_the_window_and_one_packet_may_go_over() {
+        let now = Instant::now();
+        let mut f = Flow::new(Window::default(), now);
+        let w = f.window();
+        f.sent_bytes(w - 1, now);
+        assert!(f.open(), "one byte of room is room for a packet");
+        f.sent_bytes(600 * KB, now); // a 4K keyframe bigger than the window
+        assert!(!f.open());
+        assert_eq!(f.in_flight(), w - 1 + 600 * KB);
+    }
+
+    #[test]
+    fn acks_reopen_it_and_stale_or_bogus_ones_change_nothing() {
+        let now = Instant::now();
+        let mut f = Flow::new(Window::default(), now);
+        let w = f.window();
+        f.sent_bytes(w, now);
+        assert!(!f.open());
+        f.ack(w / 2, now);
+        assert!(f.open());
+        assert_eq!(f.in_flight(), w - w / 2);
+        // An older total (reordered, or repeated) is ignored.
+        f.ack(w / 4, now);
+        assert_eq!(f.in_flight(), w - w / 2);
+        // A client claiming more than was written gets no credit for it.
+        f.ack(10 * MB, now);
+        assert_eq!(f.in_flight(), 0);
+        f.sent_bytes(KB, now);
+        assert_eq!(f.in_flight(), KB);
     }
 
     #[test]
@@ -529,6 +543,47 @@ mod tests {
     }
 
     #[test]
+    fn a_slow_near_path_keeps_little_in_flight() {
+        // 50 Mbit/s over 12 ms: what's in flight at a seek drains in tens of milliseconds.
+        let rate = 50e6 / 8.0;
+        let (f, got) = simulate(low_floor(), rate, Duration::from_millis(12), 32 * KB, 3.0);
+        let drain = f.window() as f64 / rate;
+        assert!(
+            drain < 0.1,
+            "a seek would wait {drain:.3} s behind the window"
+        );
+        assert!(got as f64 > 0.9 * 3.0 * rate, "link underused: {got}");
+    }
+
+    #[test]
+    fn a_busy_link_does_not_talk_the_window_up() {
+        // Minutes of a saturated 50 Mbit/s, 12 ms path: the standing queue the window keeps
+        // must not be mistaken for a longer path, or the window grows without end.
+        let rate = 50e6 / 8.0;
+        let (f, _) = simulate(low_floor(), rate, Duration::from_millis(12), 64 * KB, 40.0);
+        let drain = f.window() as f64 / rate;
+        assert!(drain < 0.1, "window {} after 40 s", f.window());
+        let (rtt, _) = f.estimate();
+        assert!(rtt.unwrap() < Duration::from_millis(40), "{rtt:?}");
+        // Probes on a full link never pay, so the jitter term never gets room to grow.
+        assert_eq!(f.proven, low_floor().min);
+        // With the default floor the window just sits there.
+        let (f, _) = simulate(
+            Window::default(),
+            rate,
+            Duration::from_millis(12),
+            64 * KB,
+            40.0,
+        );
+        assert_eq!(f.window(), Window::default().min);
+    }
+
+    #[test]
+    fn the_default_floor_is_a_mebibyte() {
+        assert_eq!(Window::default().min, MB);
+    }
+
+    #[test]
     fn loaded_wifi_round_trips_do_not_trap_the_window_at_the_floor() {
         // 400 Mbit/s Wi-Fi: 3 ms idle, 25–35 ms loaded. At the floor, 1 MiB per ~30 ms is
         // only ~280 Mbit/s; the window has to climb past it to fill the link.
@@ -550,5 +605,93 @@ mod tests {
             "window {}",
             f.window()
         );
+    }
+
+    #[test]
+    fn loaded_wifi_sustains_80_mbit_even_from_the_old_floor() {
+        // 100 Mbit/s Wi-Fi from a 256 KiB floor: 2 × bandwidth × 3 ms says 75 KB, and 256 KiB
+        // per 30 ms is ~70 Mbit/s. The jitter term and the probes must lift it.
+        let rate = 100e6 / 8.0;
+        let secs = 6.0;
+        let (f, got) = simulate_path(low_floor(), rate, 32 * KB, secs, wifi());
+        assert!(f.window() > low_floor().min, "window {}", f.window());
+        let mbit = got as f64 * 8.0 / secs / 1e6;
+        assert!(mbit > 80.0, "only {mbit:.0} Mbit/s over a 100 Mbit/s link");
+    }
+
+    #[test]
+    fn a_probe_that_pays_is_kept_and_one_that_does_not_is_dropped() {
+        // Driven by hand: a 2 ms idle round trip that stretches to 20 ms under load, so
+        // 2 × bw × min_rtt stays below the floor and only probes can lift the window.
+        let t0 = Instant::now();
+        let mut f = Flow::new(low_floor(), t0);
+        let mut t = t0;
+        // One small idle packet establishes min_rtt = 2 ms without filling the window.
+        f.sent_bytes(16 * KB, t);
+        t += Duration::from_millis(2);
+        f.ack(f.sent(), t);
+        assert_eq!(f.estimate().0, Some(Duration::from_millis(2)));
+
+        let round = |f: &mut Flow, t: &mut Instant, rtt: Duration| {
+            let w = f.window();
+            f.sent_bytes(w, *t);
+            *t += rtt;
+            f.ack(f.sent(), *t);
+        };
+        for _ in 0..PROBE_AFTER {
+            round(&mut f, &mut t, Duration::from_millis(20));
+        }
+        let probing = f.probe.active.expect("a probe after window-limited rounds");
+        let raised = (low_floor().min as f64 * PROBE_GAIN) as u64;
+        assert_eq!(probing.0, raised);
+        assert_eq!(f.window(), raised);
+        // Two rounds at the raised window, still 20 ms: delivery rate rose 25% -> kept.
+        round(&mut f, &mut t, Duration::from_millis(20));
+        round(&mut f, &mut t, Duration::from_millis(20));
+        assert!(f.probe.active.is_none());
+        assert_eq!(f.proven, raised);
+        assert_eq!(f.window(), raised);
+        assert_eq!(f.probe.after, PROBE_AFTER);
+
+        // Next probe: now the link is full, so sending 1.25× takes 1.25× as long (25 ms)
+        // and the delivery rate does not rise -> dropped and backed off.
+        for _ in 0..PROBE_AFTER {
+            round(&mut f, &mut t, Duration::from_millis(20));
+        }
+        let second = f.probe.active.expect("a second probe");
+        assert_eq!(second.0, (raised as f64 * PROBE_GAIN) as u64);
+        round(&mut f, &mut t, Duration::from_millis(25));
+        round(&mut f, &mut t, Duration::from_millis(25));
+        assert!(f.probe.active.is_none());
+        assert_eq!(f.proven, raised);
+        assert_eq!(f.window(), raised);
+        assert_eq!(f.probe.after, PROBE_AFTER * 2);
+    }
+
+    #[test]
+    fn the_window_never_leaves_its_bounds() {
+        let b = Window {
+            min: 200 * KB,
+            max: 300 * KB,
+        };
+        let (f, _) = simulate(b, 100e6, Duration::from_millis(50), 16 * KB, 1.0);
+        assert_eq!(f.window(), 300 * KB);
+        // Long enough for an unproductive probe on a slow link to finish and drop back.
+        let (f, _) = simulate(b, 1e6, Duration::from_millis(1), 16 * KB, 2.0);
+        assert_eq!(f.window(), 200 * KB);
+        assert_eq!(f.proven, 200 * KB);
+    }
+
+    #[test]
+    fn marks_stay_bounded() {
+        let now = Instant::now();
+        let mut f = Flow::new(Window::default(), now);
+        for _ in 0..(MARKS + 100) {
+            f.sent_bytes(1, now);
+        }
+        assert_eq!(f.marks.len(), MARKS);
+        f.ack(f.sent(), now + Duration::from_millis(5));
+        assert!(f.marks.is_empty());
+        assert_eq!(f.in_flight(), 0);
     }
 }

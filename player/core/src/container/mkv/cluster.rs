@@ -362,17 +362,27 @@ mod tests {
     }
 
     #[test]
-    fn lacing_accounts_for_every_payload_byte() {
-        for (mode, header, sizes) in [
-            (1, vec![2, 255, 45, 2], vec![300, 2, 4]),
-            (2, vec![1], vec![2, 2]),
-            (3, vec![2, 0x8a, 0xbd], vec![10, 8, 5]),
-        ] {
-            let mut raw = header.clone();
-            raw.resize(header.len() + sizes.iter().sum::<usize>(), 0);
-            let lace = lace_sizes(&raw, mode).unwrap();
-            assert_eq!(lace.header, header.len() - 1);
-            assert_eq!(lace.sizes, sizes);
-        }
+    fn xiph_lacing() {
+        // 3 frames: sizes 300 (255+45), 2, and the rest (4).
+        let mut raw = vec![2u8, 255, 45, 2];
+        raw.extend(vec![0u8; 300 + 2 + 4]);
+        let l = lace_sizes(&raw, 1).unwrap();
+        assert_eq!(l.sizes, vec![300, 2, 4]);
+        assert_eq!(l.header, 3);
+    }
+
+    #[test]
+    fn ebml_lacing() {
+        // 3 frames: 10, 10 + (-2) = 8, rest.
+        let mut raw = vec![2u8, 0x8A, 0xBD];
+        raw.extend(vec![0u8; 10 + 8 + 5]);
+        let l = lace_sizes(&raw, 3).unwrap();
+        assert_eq!(l.sizes, vec![10, 8, 5]);
+    }
+
+    #[test]
+    fn fixed_lacing() {
+        let raw = [1u8, 1, 2, 3, 4];
+        assert_eq!(lace_sizes(&raw, 2).unwrap().sizes, vec![2, 2]);
     }
 }

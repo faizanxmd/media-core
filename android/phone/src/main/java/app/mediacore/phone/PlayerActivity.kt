@@ -7,6 +7,7 @@ import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
+import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -26,8 +27,12 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.media3.common.C
 import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
+import androidx.media3.common.MediaMetadata
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.TrackSelectionOverride
+import androidx.media3.common.TrackSelectionParameters
 import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.AspectRatioFrameLayout
@@ -35,17 +40,18 @@ import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
 import androidx.media3.ui.SubtitleView
 import app.mediacore.core.Api
-import app.mediacore.core.authHeaderLines
-import app.mediacore.core.itemTitles
-import app.mediacore.core.langKey
+import app.mediacore.core.PlaybackReports
+import app.mediacore.core.Viewer
 import app.mediacore.core.Item
 import app.mediacore.core.Offline
 import app.mediacore.core.ThumbStore
+import app.mediacore.core.mins
+import app.mediacore.core.objects
 import app.mediacore.player.CorePlayer
-import app.mediacore.player.PlaybackSession
-import app.mediacore.player.PlayerHelpers
+import app.mediacore.player.CorePrewarm
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.cancel
+import app.mediacore.core.MissingDownload
 import app.mediacore.core.PlaybackQueue
 import androidx.lifecycle.withStarted
 import kotlinx.coroutines.launch
@@ -63,19 +69,22 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
     private lateinit var player: CorePlayer
     private lateinit var view: PlayerView
     private val st = PlayerState()
-    private lateinit var session: PlaybackSession
-    private val queue get() = session.queue
+    private val queue = mutableListOf<JSONObject>()
     private val ui = Handler(Looper.getMainLooper())
-    private val currentId get() = session.currentId
+    private var currentId = ""
+    private var finishedCurrent = false
     private var released = false
+    private lateinit var reports: PlaybackReports
+    private val localIds = mutableSetOf<String>() // playing a downloaded copy
     private var dismissedNext = "" // Back on the next-episode card: let the credits run
     private var nextLeftMs = 0L
     private var lastTick = 0L
+    private var warmedNext: String? = null
     private var scrubbedLive = false
     private var lastLiveMs = -1L
     private val scope = MainScope()
 
-    private val current get() = session.current
+    private val current get() = queue.firstOrNull { it.optString("id") == currentId }
 
     private val report10s = object : Runnable {
         override fun run() {
@@ -129,7 +138,7 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         st.playing = player.isPlaying
         st.buffering = player.playbackState == Player.STATE_BUFFERING
         st.hasNext = player.hasNextMediaItem()
-        if (st.firstFrame && st.error == null) session.warmNext(player, rawPos, dur)
+        maybeWarmNext(rawPos, dur)
         val o = offer()
         if (o?.kind == "next" && st.offer?.kind != "next") nextLeftMs = 10_000
         st.offer = o
@@ -145,6 +154,38 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         }
         st.countdown = if (st.offer?.kind == "next") ((nextLeftMs + 999) / 1000).toInt().coerceIn(0, 10) else 0
         lastTick = now
+    }
+
+    /** Warms the next episode in the last 60 s so advancing starts at once. */
+    private fun maybeWarmNext(posMs: Long, durMs: Long) {
+        if (!player.hasNextMediaItem() || durMs <= 0L) return
+        val left = durMs - posMs
+        warmedNext?.let {
+            if (left > NEXT_WARM_MS + 30_000L) {
+                CorePrewarm.cancel(it)
+                warmedNext = null
+            }
+            return
+        }
+        if (left > NEXT_WARM_MS || !st.firstFrame || st.error != null) return
+        val media = player.getMediaItemAt(player.nextMediaItemIndex)
+        val uri = media.localConfiguration?.uri ?: return
+        if (uri.scheme == "file" || !CorePlayer.canOpen(uri)) return
+        warmedNext = uri.toString()
+        CorePrewarm.warm(
+            this,
+            uri.toString(),
+            0,
+            { authLines(uri) },
+            CorePlayer.prefLines(player.trackSelectionParameters),
+            CorePlayer.sidecarLines(media),
+        )
+    }
+
+    private fun dropWarmedNext(keep: String? = null) {
+        val w = warmedNext ?: return
+        warmedNext = null
+        if (w != keep) CorePrewarm.cancel(w)
     }
 
     /** Skip Intro inside the intro; the next-episode card in the credits / last 40 s of an episode. */
@@ -302,7 +343,8 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         when (st.offer?.kind) {
             "intro" -> current?.optJSONObject("intro")?.let { player.seekTo((it.optDouble("end") * 1000).toLong()) }
             "next" -> {
-                session.complete()
+                send(currentId, 0, 0, ended = true)
+                finishedCurrent = true
                 player.seekToNextMediaItem()
             }
         }
@@ -360,13 +402,21 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
 
     /** The queue as a list to jump around in (episodes of the show). */
     private fun buildEpisodes() {
-        st.episodes = session.episodes { index, changed ->
-            st.sheet = null
-            if (changed) {
-                report(false)
-                player.seekTo(index, 0)
+        st.episodes = if (queue.size < 2) emptyList() else queue.mapIndexed { i, j ->
+            val dur = j.optJSONObject("info")?.optDouble("dur", 0.0) ?: 0.0
+            TrackOption(
+                "${j.optInt("episode")}. ${j.optString("title")}",
+                dur.takeIf { it > 0 }?.let { mins((it * 1000).toLong()) } ?: "",
+                j.optString("id") == currentId,
+                Api.img(j.optJSONObject("meta")?.optString("still")?.ifEmpty { null }, "w500"),
+            ) {
+                st.sheet = null
+                if (j.optString("id") != currentId) {
+                    report(false)
+                    player.seekTo(i, 0)
+                }
+                st.mode = Mode.Hidden
             }
-            st.mode = Mode.Hidden
         }
     }
 
@@ -405,26 +455,53 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         hideSystemBars()
 
         Api.init(this)
-        session = PlaybackSession(this, savedInstanceState)
+        val viewer = Api.viewer()
+        reports = PlaybackReports(Viewer(
+            intent.getStringExtra("serverScope") ?: viewer.server,
+            intent.getStringExtra("viewer") ?: viewer.profile,
+        ))
         Offline.init(this)
+        resumeIndex = savedInstanceState?.getInt("index") ?: intent.getIntExtra("index", 0)
+        resumePosition = savedInstanceState?.getLong("pos") ?: intent.getLongExtra("pos", 0L)
+        resumePlaying = savedInstanceState?.getBoolean("playing", true) ?: true
         scope.launch {
-            val result = session.prepare()
-            lifecycle.withStarted { session.start(result, ::initializePlayer) }
+            val result = PlaybackQueue.prepare(this@PlayerActivity, intent, Companion::itemFor)
+            val prepared = result.getOrNull()
+            lifecycle.withStarted {
+                if (isFinishing) return@withStarted
+                if (prepared == null || resumeIndex !in prepared.entries.indices) {
+                    val message = if (result.exceptionOrNull() is MissingDownload)
+                        "Offline copy unavailable. Download it again." else "Reopen this title to play it."
+                    android.widget.Toast.makeText(this@PlayerActivity, message, android.widget.Toast.LENGTH_LONG).show()
+                    finish()
+                } else {
+                    queue.addAll(prepared.entries)
+                    localIds.addAll(prepared.localIds)
+                    initializePlayer(resumeIndex, resumePosition, prepared.items)
+                }
+            }
         }
     }
 
+    private var resumeIndex = 0
+    private var resumePosition = 0L
+    private var resumePlaying = true
     private var stopped = false
 
     private fun rememberPlayback() {
         if (!::player.isInitialized || released) return
-        session.remember(player, committedPosition(), committedPlaying())
+        resumeIndex = player.currentMediaItemIndex
+        resumePosition = committedPosition().coerceAtLeast(0L)
+        resumePlaying = committedPlaying()
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         // After onStop (Android 9 and later) what onStop remembered stands.
         if (!stopped) rememberPlayback()
-        session.save(outState)
+        outState.putInt("index", resumeIndex)
+        outState.putLong("pos", resumePosition)
+        outState.putBoolean("playing", resumePlaying)
     }
 
     /**
@@ -446,6 +523,7 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         st.thumbs = ThumbStore(this, scope)
         player = newPlayer()
         buildViews()
+        currentId = queue[index].optString("id")
         applyColorMode(queue[index])
         showTitle(queue[index])
         loadThumbs(queue[index])
@@ -467,7 +545,7 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
     }
 
     private fun newPlayer(): CorePlayer {
-        val c = CorePlayer(this) { uri -> authHeaderLines(uri) }
+        val c = CorePlayer(this) { uri -> authLines(uri) }
         c.onDiagnostics = { report -> Api.diag("phone", BuildConfig.VERSION_NAME, report) }
         c.addListener(listener)
         return c
@@ -477,7 +555,7 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         applyLanguagePrefs(queue[index])
         player.setMediaItems(items, index, pos)
         player.prepare()
-        player.playWhenReady = session.playing
+        player.playWhenReady = resumePlaying
     }
 
     // ---------- per-show audio/subtitle language memory ----------
@@ -485,23 +563,96 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
     private val langPrefs by lazy { getSharedPreferences("languages", MODE_PRIVATE) }
 
     private fun applyLanguagePrefs(j: JSONObject) {
-        player.trackSelectionParameters = PlayerHelpers.languageParams(this, langKey(j), player.trackSelectionParameters)
+        player.trackSelectionParameters = languageParams(this, j, player.trackSelectionParameters)
     }
 
     // ---------- the audio & subtitles menu ----------
 
     private fun buildTrackOptions(tracks: Tracks) {
-        val menu = session.tracks(tracks, ::textDetail, ::pickAudio, ::pickText)
-        st.audio = menu.audio
-        st.text = menu.text
-        st.subsActive = menu.subsActive
+        val audio = mutableListOf<TrackOption>()
+        val text = mutableListOf<TrackOption>()
+        var anyText = false
+        for (g in tracks.groups) {
+            for (i in 0 until g.length) {
+                if (!g.isTrackSupported(i)) continue
+                val f = g.getTrackFormat(i)
+                val sel = g.isTrackSelected(i)
+                when (g.type) {
+                    C.TRACK_TYPE_AUDIO -> audio += TrackOption(langName(f.language, f.label), audioDetail(f), sel) { pickAudio(g, i) }
+                    C.TRACK_TYPE_TEXT -> {
+                        if (sel) anyText = true
+                        text += TrackOption(langName(f.language, f.label), textDetail(f), sel) { pickText(g, i) }
+                    }
+                }
+            }
+        }
+        if (text.isNotEmpty()) text.add(0, TrackOption("Off", "", !anyText) { pickText(null, 0) })
+        st.subsActive = anyText
+        st.audio = audio
+        st.text = text
     }
 
-    private fun pickAudio(g: Tracks.Group, i: Int) =
-        PlayerHelpers.pickAudio(player, langPrefs, current?.let(::langKey), g, i)
+    private fun pickAudio(g: Tracks.Group, i: Int) {
+        val lang = g.getTrackFormat(i).language
+        player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+            .setOverrideForType(TrackSelectionOverride(g.mediaTrackGroup, i))
+            .apply { if (lang != null) setPreferredAudioLanguage(lang) }
+            .build()
+        current?.let { j -> lang?.let { langPrefs.edit().putString("a:${langKey(j)}", it).apply() } }
+    }
 
-    private fun pickText(g: Tracks.Group?, i: Int) =
-        PlayerHelpers.pickText(player, langPrefs, current?.let(::langKey), g, i)
+    private fun pickText(g: Tracks.Group?, i: Int) {
+        val b = player.trackSelectionParameters.buildUpon()
+        val k = current?.let(::langKey)
+        if (g == null) {
+            b.clearOverridesOfType(C.TRACK_TYPE_TEXT).setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+            k?.let { langPrefs.edit().putString("t:$it", "off").apply() }
+        } else {
+            val lang = g.getTrackFormat(i).language
+            b.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false).setIgnoredTextSelectionFlags(0)
+                .setOverrideForType(TrackSelectionOverride(g.mediaTrackGroup, i))
+                .setPreferredTextLanguage(lang)
+            if (k != null && lang != null) langPrefs.edit().putString("t:$k", lang).apply()
+        }
+        player.trackSelectionParameters = b.build()
+    }
+
+    private fun langName(code: String?, label: String?): String {
+        val name = code?.takeIf { it.isNotEmpty() && it != "und" }
+            ?.let { Locale.forLanguageTag(it).getDisplayLanguage(Locale.getDefault()) }
+            ?.takeIf { it.isNotEmpty() && it != code }
+        val clean = Api.cleanTrackLabel(label?.substringBefore('|'))
+        return name ?: clean.takeIf { it.isNotEmpty() } ?: "Unknown"
+    }
+
+    private fun audioDetail(f: Format): String {
+        val codec = when (f.sampleMimeType) {
+            MimeTypes.AUDIO_E_AC3_JOC -> "Dolby Atmos"
+            MimeTypes.AUDIO_E_AC3 -> "Dolby Digital+"
+            MimeTypes.AUDIO_AC3 -> "Dolby Digital"
+            MimeTypes.AUDIO_TRUEHD -> "TrueHD"
+            MimeTypes.AUDIO_DTS_X -> "DTS:X"
+            MimeTypes.AUDIO_DTS_HD -> "DTS-HD"
+            MimeTypes.AUDIO_DTS, MimeTypes.AUDIO_DTS_EXPRESS -> "DTS"
+            MimeTypes.AUDIO_AAC -> "AAC"
+            MimeTypes.AUDIO_OPUS -> "Opus"
+            MimeTypes.AUDIO_FLAC -> "FLAC"
+            MimeTypes.AUDIO_VORBIS -> "Vorbis"
+            MimeTypes.AUDIO_MPEG -> "MP3"
+            MimeTypes.AUDIO_RAW -> "PCM"
+            else -> ""
+        }
+        val ch = when (f.channelCount) {
+            Format.NO_VALUE -> ""
+            1 -> "Mono"
+            2 -> "Stereo"
+            6 -> "5.1"
+            8 -> "7.1"
+            else -> "${f.channelCount} ch"
+        }
+        val commentary = "Commentary".takeIf { f.label?.contains("commentary", ignoreCase = true) == true }
+        return listOfNotNull(commentary, listOf(codec, ch).filter { it.isNotEmpty() }.joinToString(" ").ifEmpty { null }).joinToString(" · ")
+    }
 
     private fun textDetail(f: Format): String {
         val label = Api.cleanTrackLabel(f.label)
@@ -524,7 +675,7 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
     }
 
     private fun showTitle(j: JSONObject) {
-        val (t, s) = itemTitles(j)
+        val (t, s) = titles(j)
         st.title = t
         st.sub = s
         val m = j.optJSONObject("meta")
@@ -534,8 +685,13 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
 
     private val listener = object : Player.Listener {
         override fun onMediaItemTransition(item: MediaItem?, reason: Int) {
-            val changed = session.transition(item, reason)
-            session.dropWarmNext(keep = item?.localConfiguration?.uri?.toString())
+            if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO && currentId.isNotEmpty()) {
+                send(currentId, 0, 0, ended = true)
+            }
+            val changed = item?.mediaId != currentId
+            dropWarmedNext(keep = item?.localConfiguration?.uri?.toString())
+            currentId = item?.mediaId ?: ""
+            finishedCurrent = false
             current?.let { showTitle(it); loadThumbs(it) }
             buildEpisodes()
             if (changed) {
@@ -572,7 +728,8 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         override fun onPlaybackStateChanged(state: Int) {
             refresh()
             if (state == Player.STATE_ENDED) {
-                session.complete()
+                finishedCurrent = true
+                send(currentId, 0, 0, ended = true)
                 finish()
             }
         }
@@ -591,8 +748,12 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
 
         override fun onPlayerError(error: PlaybackException) {
             report(false)
-            val decoder = PlayerHelpers.isDecoderError(error.errorCode)
-            val network = PlayerHelpers.isNetworkError(error.errorCode)
+            val decoder = error.errorCode in listOf(
+                PlaybackException.ERROR_CODE_DECODING_FAILED, PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
+                PlaybackException.ERROR_CODE_DECODER_QUERY_FAILED, PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED,
+                PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES,
+            )
+            val network = error.errorCode in PlaybackException.ERROR_CODE_IO_UNSPECIFIED..PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE
             val hint = when {
                 decoder -> "This phone can't decode this video."
                 network -> "Lost the connection to ${Api.name}. Check that you're on the home Wi-Fi."
@@ -608,10 +769,14 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         }
     }
 
-    /** Leaving can come before there is a player: the queue still loading, or an offline copy that is gone. */
     private fun report(ended: Boolean) {
-        if (released || !::player.isInitialized) return
-        session.report(committedPosition(), player.duration, ended)
+        if (currentId.isEmpty() || finishedCurrent || released) return
+        val dur = player.duration.takeIf { it != C.TIME_UNSET && it > 0 } ?: 0
+        send(currentId, committedPosition(), dur, ended)
+    }
+
+    private fun send(id: String, pos: Long, dur: Long, ended: Boolean) {
+        Offline.report(reports.owner, reports.next(id, pos, dur, ended), id in localIds)
     }
 
     // ---------- headset buttons ----------
@@ -757,7 +922,7 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
     private fun release() {
         if (released || !::player.isInitialized) return
         released = true
-        session.dropWarmNext()
+        dropWarmedNext()
         st.thumbs?.release()
         scope.cancel()
         ui.removeCallbacksAndMessages(null)
@@ -766,13 +931,93 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
     }
 
     companion object {
-        suspend fun prewarm(ctx: Context, item: Item, fromStart: Boolean = false) =
-            PlaybackSession.prewarm(ctx, item, fromStart)
+        private const val NEXT_WARM_MS = 60_000L
+
+        private fun startPos(item: Item, fromStart: Boolean): Long = when {
+            fromStart || item.watched -> 0L
+            item.pos > 5_000L -> (item.pos - 2_500L).coerceAtLeast(0L)
+            else -> item.pos
+        }
+
+        private fun authLines(uri: Uri): List<String> =
+            if (uri.scheme == "http" || uri.scheme == "core") listOfNotNull(Api.authHeader()?.let { "Authorization: $it" }) else emptyList()
+
+        private fun langKey(j: JSONObject) = j.optString("show_id").ifEmpty { j.optString("id") }
+
+        private fun languageParams(ctx: Context, j: JSONObject, base: TrackSelectionParameters): TrackSelectionParameters {
+            val langPrefs = ctx.getSharedPreferences("languages", MODE_PRIVATE)
+            val k = langKey(j)
+            val audio = langPrefs.getString("a:$k", null)
+            val text = langPrefs.getString("t:$k", null)
+            return base.buildUpon().apply {
+                setPreferredAudioLanguage(audio ?: "en")
+                when (text) {
+                    null -> {}
+                    "off" -> setIgnoredTextSelectionFlags(C.SELECTION_FLAG_DEFAULT).setPreferredTextLanguage(null).setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+                    else -> setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false).setPreferredTextLanguage(text)
+                }
+            }.build()
+        }
+
+        private fun itemFor(j: JSONObject, local: java.io.File?): MediaItem {
+            val id = j.optString("id")
+            val subs = j.optJSONArray("subs").objects().mapIndexed { n, s ->
+                val subUri = if (local != null) Offline.localSub(id, n)?.let { Uri.fromFile(it) } else null
+                MediaItem.SubtitleConfiguration.Builder(subUri ?: Uri.parse(Api.sub(id, n)))
+                    .setMimeType(
+                        when (s.optString("mime")) {
+                            "text/x-ssa" -> MimeTypes.TEXT_SSA
+                            "text/vtt" -> MimeTypes.TEXT_VTT
+                            else -> MimeTypes.APPLICATION_SUBRIP
+                        },
+                    )
+                    .setLanguage(s.optString("lang").ifEmpty { null })
+                    .setLabel(s.optString("label"))
+                    .setSelectionFlags(if (s.optBoolean("forced")) C.SELECTION_FLAG_FORCED else 0)
+                    .build()
+            }
+            val (title, sub) = titles(j)
+            return MediaItem.Builder()
+                .setUri(local?.let { Uri.fromFile(it) } ?: Uri.parse(Api.playbackUrl(id)))
+                .setMediaId(id)
+                .setSubtitleConfigurations(subs)
+                .setMediaMetadata(MediaMetadata.Builder().setTitle(title).setSubtitle(sub).build())
+                .build()
+        }
+
+        private fun titles(j: JSONObject): Pair<String, String> {
+            val meta = j.optJSONObject("meta")
+            return if (j.optString("type") == "episode") {
+                j.optString("show") to "S${j.optInt("season")}, E${j.optInt("episode")} · ${j.optString("title")}"
+            } else {
+                (meta?.optString("title")?.ifEmpty { null } ?: j.optString("title")) to
+                    (j.optInt("year").takeIf { it > 0 }?.toString() ?: "")
+            }
+        }
+
+        /** Warms [item] in the background while its title page is open so Play starts immediately. */
+        suspend fun prewarm(ctx: Context, item: Item, fromStart: Boolean = false): String? {
+            if (Api.base.isEmpty() || kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { Offline.localVideo(item.id) != null }) return null
+            val media = itemFor(item.raw, null)
+            val uri = media.localConfiguration?.uri ?: return null
+            if (!CorePlayer.canOpen(uri)) return null
+            val params = languageParams(ctx, item.raw, TrackSelectionParameters.getDefaults(ctx))
+            CorePrewarm.warm(ctx, uri.toString(), startPos(item, fromStart), { authLines(uri) }, CorePlayer.prefLines(params), CorePlayer.sidecarLines(media))
+            return uri.toString()
+        }
 
         suspend fun play(ctx: Context, queue: List<Item>, index: Int, fromStart: Boolean = false) {
-            if (index !in queue.indices) return
-            val intent = Intent(ctx, PlayerActivity::class.java)
-            PlaybackSession.launch(ctx, intent, queue, index, fromStart)
+            val start = queue.getOrNull(index) ?: return
+            val pos = startPos(start, fromStart)
+            val viewer = Api.viewer()
+            PlaybackQueue.launch(
+                ctx, Intent(ctx, PlayerActivity::class.java)
+                    .putExtra("serverScope", viewer.server)
+                    .putExtra("viewer", viewer.profile)
+                    .putExtra("index", index)
+                    .putExtra("pos", pos),
+                queue,
+            )
         }
     }
 }

@@ -612,6 +612,11 @@ impl Log {
             ",\"network_bytes\":{},\"network_rate\":{},\"reconnects\":{},\"frames_shown\":{},\"frames_dropped\":{},\"prewarmed\":{},\"ui_telemetry\":{}",
             s.network_bytes, s.network_rate, s.reconnects, s.frames_shown, s.frames_dropped, s.prewarmed, st.ui_telemetry
         );
+        let _ = write!(
+            o,
+            ",\"shadow_read_ahead\":\"{}\"",
+            shadow_read_ahead(s.network_rate, s.network_bytes, snap.position.0 / 1000)
+        );
         o.push_str(",\"video_decoder\":");
         quote(&mut o, &s.video_decoder);
         o.push_str(",\"audio_path\":");
@@ -683,6 +688,27 @@ pub fn replay_step(p: &super::Player, step: &Step, clip_ms: i64) {
     }
 }
 
+/// Shadow mode: what an adaptive read-ahead would choose, recorded and never acted on.
+/// `raise` when the source delivers less than 1.3 times what the film uses (a dip would
+/// drain the buffer), `keep` with three times or more, else `hold`; `unknown` before there
+/// is enough to tell (10 s played). The film's rate is estimated as bytes read per second of
+/// playhead, which overstates it while the buffer fills: an unvalidated rule, kept beside
+/// the stalls it should predict so it can be judged before it is ever used.
+pub fn shadow_read_ahead(network_rate: u64, network_bytes: u64, position_ms: i64) -> &'static str {
+    if position_ms < 10_000 || network_rate == 0 || network_bytes == 0 {
+        return "unknown";
+    }
+    let media_rate = network_bytes as f64 * 1000.0 / position_ms as f64;
+    let headroom = network_rate as f64 / media_rate;
+    if headroom < 1.3 {
+        "raise"
+    } else if headroom >= 3.0 {
+        "keep"
+    } else {
+        "hold"
+    }
+}
+
 fn outcome(st: &State) -> Outcome {
     let started = st.first_frame_ms.is_some();
     match st.phase {
@@ -739,39 +765,197 @@ fn quote(o: &mut String, s: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Us;
+
+    fn kinds(log: &Log) -> Vec<&'static str> {
+        log.lock().events.iter().map(|e| e.kind).collect()
+    }
 
     #[test]
-    fn log_tracks_stalls_seeks_redacts_secrets_and_stays_bounded() {
-        let log = Log::for_uri("core://10.0.0.2:8791/id1?token=secret");
+    fn a_start_a_stall_and_a_seek() {
+        let log = Log::new();
         log.event(&Event::Phase(Phase::Buffering));
+        assert_eq!(log.outcome(), Outcome::Starting);
         log.audio_ready();
         log.event(&Event::FirstFrame);
         log.event(&Event::Phase(Phase::Ready));
+        assert_eq!(log.outcome(), Outcome::Playing);
+        // Running dry while playing: a stall.
         log.event(&Event::Phase(Phase::Buffering));
         log.event(&Event::Phase(Phase::Ready));
+        // A seek's loading isn't one.
         log.command(Command::Seek, Some(60_000_000));
         log.event(&Event::Phase(Phase::Buffering));
         log.event(&Event::FirstFrame);
         log.event(&Event::Phase(Phase::Ready));
+        log.closed();
+        let st = log.lock();
+        assert_eq!((st.stalls, st.seeks), (1, 1));
+        drop(st);
+        assert_eq!(log.outcome(), Outcome::Closed);
+        assert_eq!(
+            kinds(&log),
+            [
+                "phase",
+                "first_audio",
+                "first_frame",
+                "phase",
+                "stall",
+                "phase",
+                "seek",
+                "phase",
+                "seek_frame",
+                "phase",
+                "close"
+            ]
+        );
+        let j = log.to_json(&Snapshot::default());
+        assert!(j.contains("\"outcome\":\"closed\""), "{j}");
+        assert!(j.contains("\"stalls\":1"), "{j}");
+        assert!(
+            j.contains("[\"seek\",\"to_ms=60000\"]") || j.contains(",\"seek\",\"to_ms=60000\"]"),
+            "{j}"
+        );
+    }
+
+    #[test]
+    fn a_failed_start_names_its_cause_without_guessing_wifi() {
+        let log = Log::new();
         log.event(&Event::Error {
             kind: "io",
-            message: "connection reset http://10.0.0.2/x?token=abc".into(),
+            message: "read failed: connection reset http://10.0.0.2/x?token=abc".into(),
         });
-        log.closed();
+        log.event(&Event::Phase(Phase::Failed));
+        assert_eq!(log.outcome(), Outcome::FailedStart);
         let j = log.to_json(&Snapshot::default());
-        assert!(j.contains("\"outcome\":\"closed\""));
-        assert!(j.contains("\"stalls\":1"));
-        assert!(j.contains("\"path\":\"id1\""));
-        assert!(!j.contains("secret") && !j.contains("token"));
+        assert!(j.contains("\"cause\":\"connection\""), "{j}");
+        assert!(!j.contains("token"), "{j}");
+        assert!(!j.to_lowercase().contains("wi-fi") && !j.contains("wifi"));
+        assert_eq!(cause("something new"), "unknown");
+    }
 
-        let s = parse_scenario("900 seek 60000\n100 pause\n").unwrap();
-        assert_eq!(s.len(), 2);
-        assert_eq!(s[0].command, Command::Pause);
+    #[test]
+    fn scenarios_parse_in_time_order_and_reject_junk() {
+        let s = parse_scenario(
+            "# from a report\n900 seek 60000\n100 pause\n\n500 skip -10000 # back\n",
+        )
+        .unwrap();
+        assert_eq!(
+            s.iter()
+                .map(|s| (s.at_ms, s.command, s.arg_ms))
+                .collect::<Vec<_>>(),
+            [
+                (100, Command::Pause, None),
+                (500, Command::Skip, Some(-10_000)),
+                (900, Command::Seek, Some(60_000))
+            ]
+        );
         assert!(parse_scenario("10 dance").is_err());
+        assert!(parse_scenario("x seek 1").is_err());
+        assert!(parse_scenario("1 seek soon").is_err());
+    }
 
-        for _ in 0..(MAX_EVENTS + 10) {
+    #[test]
+    fn the_shadow_read_ahead_rule() {
+        // 10 MB/s film (100 MB over 10 s of playhead).
+        assert_eq!(shadow_read_ahead(12_000_000, 100_000_000, 10_000), "raise");
+        assert_eq!(shadow_read_ahead(20_000_000, 100_000_000, 10_000), "hold");
+        assert_eq!(shadow_read_ahead(30_000_000, 100_000_000, 10_000), "keep");
+        assert_eq!(shadow_read_ahead(30_000_000, 100_000_000, 5_000), "unknown");
+        assert_eq!(shadow_read_ahead(0, 100_000_000, 60_000), "unknown");
+    }
+
+    #[test]
+    fn the_path_never_carries_a_query() {
+        assert_eq!(
+            uri_path("core://10.0.0.2:8791/Movies/A%20B.mkv"),
+            "Movies/A B.mkv"
+        );
+        assert_eq!(
+            uri_path("http://10.0.0.2:8790/api/v1/stream/x?token=k"),
+            "/api/v1/stream/x"
+        );
+        assert_eq!(uri_path("/srv/media/film.mkv"), "/srv/media/film.mkv");
+        let j = Log::for_uri("core://h/id1?k=v").to_json(&Snapshot::default());
+        assert!(j.contains("\"path\":\"id1\""), "{j}");
+    }
+
+    #[test]
+    fn device_failures_name_the_part() {
+        let fail = |hint: Option<&'static str>, msg: &str| {
+            let log = Log::new();
+            if let Some(h) = hint {
+                log.fault(h);
+            }
+            log.event(&Event::Error {
+                kind: "platform",
+                message: msg.into(),
+            });
+            log.event(&Event::Phase(Phase::Failed));
+            log.to_json(&Snapshot::default())
+        };
+        assert!(fail(Some("audio_output"), "device: write failed")
+            .contains("\"cause\":\"audio_output\""));
+        assert!(fail(None, "device: no video decoder").contains("\"cause\":\"video_decoder\""));
+        assert!(fail(None, "device: no audio decoder").contains("\"cause\":\"audio_decoder\""));
+        assert!(fail(None, "device: something else").contains("\"cause\":\"device\""));
+        // A hint is used once.
+        let log = Log::new();
+        log.fault("video_decoder");
+        for _ in 0..2 {
+            log.event(&Event::Error {
+                kind: "platform",
+                message: "x".into(),
+            });
+        }
+        assert!(log
+            .to_json(&Snapshot::default())
+            .contains("\"cause\":\"device\""));
+    }
+
+    #[test]
+    fn closing_before_the_first_picture_is_an_abandoned_start() {
+        let log = Log::new();
+        log.event(&Event::Phase(Phase::Opening));
+        log.closed();
+        log.closed();
+        assert_eq!(log.outcome(), Outcome::AbandonedStart);
+        assert_eq!(kinds(&log).iter().filter(|k| **k == "close").count(), 1);
+    }
+
+    #[test]
+    fn the_log_stays_bounded_and_scrub_drags_are_one_event() {
+        let log = Log::new();
+        for i in 0..50 {
+            log.command(Command::Scrub, Some(i * 1_000_000));
+        }
+        assert_eq!(kinds(&log), ["scrub"]);
+        for _ in 0..(MAX_EVENTS + 25) {
             log.command(Command::Play, None);
         }
-        assert_eq!(log.lock().events.len(), MAX_EVENTS);
+        let st = log.lock();
+        assert_eq!(st.events.len(), MAX_EVENTS);
+        assert_eq!(st.dropped, 26);
+    }
+
+    #[test]
+    fn json_is_escaped_and_carries_the_snapshot() {
+        let log = Log::new();
+        log.event(&Event::Error {
+            kind: "platform",
+            message: "decoder \"c2.x\" said\nno".into(),
+        });
+        let mut snap = Snapshot {
+            position: Us::from_secs(5),
+            ..Default::default()
+        };
+        snap.stats.video_decoder = "c2.\"hw\"".into();
+        let j = log.to_json(&snap);
+        assert!(j.contains("\\\"c2.x\\\" said\\nno"), "{j}");
+        assert!(j.contains("\"position_ms\":5000"), "{j}");
+        assert!(j.contains("\"cause\":\"device\""), "{j}");
+        assert!(j.starts_with('{') && j.ends_with('}'));
+        assert_eq!(log.id().len(), 16);
+        assert_ne!(log.id(), Log::new().id());
     }
 }

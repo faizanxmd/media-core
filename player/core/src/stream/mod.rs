@@ -18,7 +18,6 @@ pub use client::{CoreStreamDemuxer, CoreStreamSource};
 use crate::container::{self, Demuxer};
 use crate::error::Result;
 use crate::io::{self, HttpOptions, Source};
-use std::net::TcpStream;
 use std::sync::Arc;
 
 pub const SCHEME: &str = "core://";
@@ -88,70 +87,6 @@ fn unescape(s: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-/// Enables TCP keepalive on a `core://` stream socket (60 s idle, 15 s interval, 4 probes).
-/// Keeps home-router/NAT state alive across long pauses and detects dead peers in ~2 minutes
-/// instead of letting paused clients hang or leak server playback guards forever. Best-effort.
-pub fn set_keepalive(sock: &TcpStream) {
-    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
-    {
-        use std::os::fd::AsRawFd;
-
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        const SOL_SOCKET: i32 = 1;
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        const SO_KEEPALIVE: i32 = 9;
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        const TCP_KEEPIDLE: i32 = 4;
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        const TCP_KEEPINTVL: i32 = 5;
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        const TCP_KEEPCNT: i32 = 6;
-
-        #[cfg(target_os = "macos")]
-        const SOL_SOCKET: i32 = 0xffff;
-        #[cfg(target_os = "macos")]
-        const SO_KEEPALIVE: i32 = 0x0008;
-        #[cfg(target_os = "macos")]
-        const TCP_KEEPIDLE: i32 = 0x10;
-        #[cfg(target_os = "macos")]
-        const TCP_KEEPINTVL: i32 = 0x101;
-        #[cfg(target_os = "macos")]
-        const TCP_KEEPCNT: i32 = 0x102;
-
-        const IPPROTO_TCP: i32 = 6;
-
-        extern "C" {
-            fn setsockopt(
-                fd: i32,
-                level: i32,
-                name: i32,
-                value: *const std::ffi::c_void,
-                len: u32,
-            ) -> i32;
-        }
-
-        let fd = sock.as_raw_fd();
-        let set = |level: i32, opt: i32, val: i32| {
-            // SAFETY: `fd` is a valid open socket and `val` is a valid 4-byte `c_int`.
-            unsafe {
-                setsockopt(
-                    fd,
-                    level,
-                    opt,
-                    (&val as *const i32).cast(),
-                    std::mem::size_of::<i32>() as u32,
-                );
-            }
-        };
-        set(SOL_SOCKET, SO_KEEPALIVE, 1);
-        set(IPPROTO_TCP, TCP_KEEPIDLE, 60);
-        set(IPPROTO_TCP, TCP_KEEPINTVL, 15);
-        set(IPPROTO_TCP, TCP_KEEPCNT, 4);
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
-    let _ = sock;
-}
-
 /// The source handle as the engine keeps it.
 impl CoreStreamDemuxer {
     pub fn source(&self) -> Source {
@@ -162,55 +97,6 @@ impl CoreStreamDemuxer {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn set_keepalive_enables_so_keepalive() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let client = TcpStream::connect(addr).unwrap();
-        let (server, _) = listener.accept().unwrap();
-        set_keepalive(&client);
-        set_keepalive(&server);
-
-        #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
-        {
-            use std::os::fd::AsRawFd;
-            #[cfg(any(target_os = "linux", target_os = "android"))]
-            const SOL_SOCKET: i32 = 1;
-            #[cfg(any(target_os = "linux", target_os = "android"))]
-            const SO_KEEPALIVE: i32 = 9;
-            #[cfg(target_os = "macos")]
-            const SOL_SOCKET: i32 = 0xffff;
-            #[cfg(target_os = "macos")]
-            const SO_KEEPALIVE: i32 = 0x0008;
-
-            extern "C" {
-                fn getsockopt(
-                    fd: i32,
-                    level: i32,
-                    name: i32,
-                    value: *mut std::ffi::c_void,
-                    len: *mut u32,
-                ) -> i32;
-            }
-            for s in [&client, &server] {
-                let mut val: i32 = 0;
-                let mut len: u32 = std::mem::size_of::<i32>() as u32;
-                // SAFETY: `s` is a valid open socket and `val`/`len` are valid buffers.
-                let rc = unsafe {
-                    getsockopt(
-                        s.as_raw_fd(),
-                        SOL_SOCKET,
-                        SO_KEEPALIVE,
-                        (&mut val as *mut i32).cast(),
-                        &mut len,
-                    )
-                };
-                assert_eq!(rc, 0);
-                assert_ne!(val, 0, "SO_KEEPALIVE not enabled");
-            }
-        }
-    }
 
     #[test]
     fn parses_addresses() {

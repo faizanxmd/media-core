@@ -1,11 +1,10 @@
-//! Shared JSON formatting for player events, subtitle cues, and stats used by both the Android
-//! JNI binding and the macOS C binding so both apps receive identical schemas.
+//! Events to Kotlin as small JSON strings (Kotlin parses them with org.json). Written by hand:
+//! a few event shapes don't justify a serialisation framework in the binary.
 
-use super::{Event, Opened, Phase, Snapshot, TrackInfo};
-use crate::media::Kind;
-use crate::subtitle::{Body, Cue};
+use coreplayer::engine::{Event, Opened, Phase, Snapshot, TrackInfo};
+use coreplayer::media::Kind;
+use coreplayer::subtitle::{Body, Cue};
 
-/// `s` as a quoted JSON string.
 pub fn esc(s: &str) -> String {
     let mut o = String::with_capacity(s.len() + 2);
     o.push('"');
@@ -24,6 +23,7 @@ pub fn esc(s: &str) -> String {
     o
 }
 
+/// A float as JSON, which has no NaN or infinity: those become 0.
 fn num(f: f32) -> String {
     if f.is_finite() {
         f.to_string()
@@ -101,18 +101,7 @@ pub fn phase(p: Phase) -> &'static str {
     }
 }
 
-/// Numeric phase code shared by FFI snapshots (`0..=4`).
-pub fn phase_code(p: Option<Phase>) -> i32 {
-    match p {
-        Some(Phase::Opening) | None => 0,
-        Some(Phase::Buffering) => 1,
-        Some(Phase::Ready) => 2,
-        Some(Phase::Ended) => 3,
-        Some(Phase::Failed) => 4,
-    }
-}
-
-/// `(kind code, JSON)` for an event other than cues.
+/// (kind code, JSON) for an event other than cues.
 pub fn event(e: &Event) -> Option<(i32, String)> {
     Some(match e {
         Event::Opened(o) => (1, opened(o)),
@@ -129,6 +118,7 @@ pub fn event(e: &Event) -> Option<(i32, String)> {
             ),
         ),
         Event::FirstFrame => (4, "{}".into()),
+        // The network is failing under the player (it keeps trying), or came back.
         Event::Network { trouble } => (6, format!("{{\"trouble\":{trouble}}}")),
         Event::Error { kind, message } => (
             7,
@@ -142,7 +132,7 @@ pub fn event(e: &Event) -> Option<(i32, String)> {
     })
 }
 
-/// Cues as JSON; bitmaps refer by index to the pixel arrays sent alongside, in order.
+/// Cues as JSON; bitmaps refer by index to the pixel arrays sent alongside.
 pub fn cues(c: &[Cue]) -> String {
     let mut bitmap = 0;
     let items: Vec<String> = c
@@ -165,7 +155,7 @@ pub fn cues(c: &[Cue]) -> String {
 pub fn stats(s: &Snapshot) -> String {
     let t = &s.stats;
     format!(
-        "{{\"decoder\":{},\"video\":{},\"audio\":{},\"width\":{},\"height\":{},\"shown\":{},\"dropped\":{},\"skipped\":{},\"lateMs\":{},\"driftMs\":{},\"bufferBytes\":{},\"aheadMs\":{},\"rate\":{},\"reconnects\":{},\"startupMs\":{},\"seekMs\":{},\"stalls\":{},\"prewarmed\":{},\"scrubFrames\":{},\"lastScrubMs\":{}}}",
+        "{{\"decoder\":{},\"video\":{},\"audio\":{},\"width\":{},\"height\":{},\"shown\":{},\"dropped\":{},\"skipped\":{},\"lateMs\":{},\"driftMs\":{},\"bufferBytes\":{},\"aheadMs\":{},\"rate\":{},\"reconnects\":{},\"startupMs\":{},\"seekMs\":{},\"stalls\":{}}}",
         esc(&t.video_decoder),
         esc(&t.video_codec),
         esc(&t.audio_path),
@@ -182,43 +172,31 @@ pub fn stats(s: &Snapshot) -> String {
         t.reconnects,
         t.startup_ms,
         t.last_seek_ms,
-        t.video_stalls,
-        t.prewarmed,
-        t.scrub_frames,
-        t.last_scrub_ms
+        t.video_stalls
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::subtitle::Bitmap;
-    use crate::Us;
 
     #[test]
-    fn events_cues_and_stats_format_cleanly() {
-        assert_eq!(esc("a\"b\\c\nd\u{1}"), "\"a\\\"b\\\\c\\nd\\u0001\"");
-        assert_eq!(
-            event(&Event::Network { trouble: true }).unwrap(),
-            (6, "{\"trouble\":true}".into())
-        );
-        assert_eq!(
-            event(&Event::VideoSize {
-                width: 3840,
-                height: 2160,
-                aspect: f32::NAN,
-            })
-            .unwrap(),
-            (3, "{\"width\":3840,\"height\":2160,\"aspect\":0}".into())
-        );
-        assert_eq!(phase_code(None), 0);
-        assert_eq!(phase_code(Some(Phase::Failed)), 4);
-        assert!(event(&Event::Cues(Vec::new())).is_none());
+    fn network_trouble_reaches_the_app() {
+        let (k, j) = event(&Event::Network { trouble: true }).unwrap();
+        assert_eq!((k, j.as_str()), (6, "{\"trouble\":true}"));
+        let (_, j) = event(&Event::Network { trouble: false }).unwrap();
+        assert_eq!(j, "{\"trouble\":false}");
+    }
 
+    #[test]
+    fn escapes() {
+        assert_eq!(esc("a\"b\\c\nd"), "\"a\\\"b\\\\c\\nd\"");
+    }
+
+    #[test]
+    fn opened_includes_video_fps_and_null_otherwise() {
         let o = Opened {
-            duration: Some(Us::from_secs(60)),
             video: Some(0),
-            audio: Some(1),
             tracks: vec![
                 TrackInfo {
                     id: 0,
@@ -241,7 +219,7 @@ mod tests {
                     id: 1,
                     kind: Kind::Audio,
                     language: "en".into(),
-                    name: "Main".into(),
+                    name: String::new(),
                     codec: "DD+ 5.1".into(),
                     mime: "audio/eac3",
                     channels: 6,
@@ -263,37 +241,5 @@ mod tests {
         assert!(j.contains("\"width\":0,\"height\":0,\"fps\":null,"));
         assert_eq!(opt_f64(Some(f64::NAN)), "null");
         assert_eq!(opt_f64(Some(0.0)), "null");
-
-        let bmp = |x| Cue {
-            start: Us::ZERO,
-            end: Us::from_secs(1),
-            body: Body::Bitmap(
-                Bitmap {
-                    x,
-                    y: 900,
-                    width: 2,
-                    height: 1,
-                    canvas_width: 1920,
-                    canvas_height: 1080,
-                    argb: vec![0xff00_0000, 0xffff_ffff],
-                }
-                .into(),
-            ),
-        };
-        let text = Cue {
-            start: Us::ZERO,
-            end: Us::from_secs(1),
-            body: Body::Text {
-                text: "<i>Hi</i>".into(),
-                top: false,
-            },
-        };
-        assert_eq!(
-            cues(&[bmp(10), text, bmp(20)]),
-            "[{\"bitmap\":0,\"x\":10,\"y\":900,\"w\":2,\"h\":1,\"cw\":1920,\"ch\":1080},{\"text\":\"<i>Hi</i>\",\"top\":false},{\"bitmap\":1,\"x\":20,\"y\":900,\"w\":2,\"h\":1,\"cw\":1920,\"ch\":1080}]"
-        );
-        let st = stats(&Snapshot::default());
-        assert!(st.starts_with("{\"decoder\":\"\""));
-        assert!(st.ends_with("\"lastScrubMs\":0}"));
     }
 }

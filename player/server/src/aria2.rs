@@ -1,11 +1,12 @@
-//! aria2c JSON-RPC client.
+//! Minimal `aria2c` JSON-RPC 2.0 client over stdlib `TcpStream` (no HTTP crate needed).
 //! Talks to a running `aria2c` daemon (e.g. `http://127.0.0.1:6800/jsonrpc`) for
 //! multi-connection HTTP and torrent/magnet downloads.
 
-use crate::fetch;
-use crate::json::JsonExt;
 use crate::json::{self, Value};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 const STATUS_KEYS: &[&str] = &[
     "gid",
@@ -68,6 +69,10 @@ impl Aria2 {
         Ok(v.s("version").to_string())
     }
 
+    pub fn add_uri(&self, uri: &str, dir: &Path, out: Option<&str>) -> Result<String, String> {
+        self.submit(uri, dir, out, None)
+    }
+
     pub(crate) fn submit(
         &self,
         uri: &str,
@@ -83,14 +88,14 @@ impl Aria2 {
         if let Some(name) = out.filter(|s| !s.is_empty()) {
             opts.push("out", name);
         }
-        let v = self.call("addUri", vec![Value::Array(vec![Value::from(uri)]), opts])?;
-        v.as_str()
+        let v = self.call("addUri", vec![Value::Arr(vec![Value::from(uri)]), opts])?;
+        v.str()
             .map(str::to_string)
             .ok_or_else(|| "aria2 addUri returned non-string gid".to_string())
     }
 
     pub fn tell_status(&self, gid: &str) -> Result<AriaStatus, String> {
-        let keys = Value::Array(STATUS_KEYS.iter().copied().map(Value::from).collect());
+        let keys = Value::Arr(STATUS_KEYS.iter().copied().map(Value::from).collect());
         let v = self.call("tellStatus", vec![Value::from(gid), keys])?;
         Ok(parse_status(&v))
     }
@@ -113,28 +118,20 @@ impl Aria2 {
     }
 
     fn call(&self, method: &str, mut params: Vec<Value>) -> Result<Value, String> {
+        let mut all_params = Vec::with_capacity(params.len() + 1);
         if !self.secret.is_empty() {
-            params.insert(0, Value::from(format!("token:{}", self.secret)));
+            all_params.push(Value::from(format!("token:{}", self.secret)));
         }
-        let req = crate::jobj! {"jsonrpc"=>"2.0","id"=>"mc","method"=>format!("aria2.{method}"),"params"=>params};
-        let rest = self
-            .endpoint
-            .strip_prefix("http://")
-            .ok_or("aria2 endpoint must be http://")?;
-        let mut url = self.endpoint.clone();
-        if !rest.contains('/') {
-            url.push_str("/jsonrpc");
-        }
-        let request = fetch::local()
-            .post(url)
-            .header("Content-Type", "application/json")
-            .body(req.to_json());
-        let response = fetch::send(request).map_err(|e| e.to_string())?;
-        let status = response.status();
-        if !status.is_success() && !matches!(status.as_u16(), 400 | 500) {
-            return Err(format!("aria2 HTTP {status}"));
-        }
-        let raw = fetch::bytes(response, 8 << 20).map_err(|e| e.to_string())?;
+        all_params.append(&mut params);
+
+        let mut req = Value::obj();
+        req.push("jsonrpc", "2.0");
+        req.push("id", "mc");
+        req.push("method", format!("aria2.{method}"));
+        req.push("params", Value::Arr(all_params));
+
+        let body = req.to_json();
+        let raw = post_json(&self.endpoint, body.as_bytes()).map_err(|e| e.to_string())?;
         let text = std::str::from_utf8(&raw).map_err(|_| "invalid utf-8 from aria2".to_string())?;
         let resp = json::parse(text).map_err(|e| format!("bad aria2 json: {e}"))?;
         if let Some(err) = resp.get("error") {
@@ -171,6 +168,73 @@ fn parse_status(v: &Value) -> AriaStatus {
         error_message: v.s("errorMessage").to_string(),
         files,
     }
+}
+
+fn post_json(endpoint: &str, body: &[u8]) -> std::io::Result<Vec<u8>> {
+    const MAX_RESP: usize = 8 << 20;
+    let rest = endpoint
+        .strip_prefix("http://")
+        .ok_or_else(|| std::io::Error::other("aria2 endpoint must be http://"))?;
+    let (hostport, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/jsonrpc"),
+    };
+    let addr_str = if hostport.contains(':') {
+        hostport.to_string()
+    } else {
+        format!("{hostport}:80")
+    };
+    let sock_addr = addr_str
+        .to_socket_addrs()?
+        .next()
+        .ok_or_else(|| std::io::Error::other("cannot resolve aria2 host"))?;
+    let mut sock = TcpStream::connect_timeout(&sock_addr, Duration::from_secs(2))?;
+    sock.set_read_timeout(Some(Duration::from_secs(5)))?;
+    sock.set_write_timeout(Some(Duration::from_secs(5)))?;
+
+    let req = format!(
+        "POST {path} HTTP/1.0\r\nHost: {hostport}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    sock.write_all(req.as_bytes())?;
+    sock.write_all(body)?;
+
+    let mut reader = BufReader::new(sock);
+    let mut status_line = String::new();
+    reader.read_line(&mut status_line)?;
+    let code: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    if !(200..300).contains(&code) && code != 400 && code != 500 {
+        return Err(std::io::Error::other(format!("aria2 HTTP {code}")));
+    }
+    let mut content_len: Option<usize> = None;
+    loop {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line)?;
+        if n == 0 || line == "\r\n" || line == "\n" {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                content_len = v.trim().parse().ok();
+            }
+        }
+    }
+    let mut out = Vec::new();
+    match content_len {
+        Some(n) if n <= MAX_RESP => {
+            out.resize(n, 0);
+            reader.read_exact(&mut out)?;
+        }
+        Some(_) => return Err(std::io::Error::other("aria2 response too large")),
+        None => {
+            reader.take(MAX_RESP as u64).read_to_end(&mut out)?;
+        }
+    }
+    Ok(out)
 }
 
 /// Checks whether a command exists on `PATH` (for `/api/tools`).

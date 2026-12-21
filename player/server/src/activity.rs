@@ -364,6 +364,13 @@ impl PlaybackGuard {
     pub fn media_bytes(&self) -> Arc<AtomicU64> {
         self.media_bytes.clone()
     }
+
+    /// Changes the label shown for the stream (a title learnt after opening).
+    pub fn set_label(&self, label: impl Into<String>) {
+        if let Some(e) = self.gate.sessions().get_mut(&self.session_id) {
+            e.session.label = label.into();
+        }
+    }
 }
 
 impl std::fmt::Debug for PlaybackGuard {
@@ -414,23 +421,18 @@ mod tests {
         let gate = ActivityGate::new();
         assert!(!gate.is_playing());
         assert!(!gate.should_yield_background());
-        let other = gate.clone();
-        let flag = gate.subscribe_yield_flag();
-        assert!(Arc::ptr_eq(&flag, &other.subscribe_yield_flag()));
         for kind in [
             StreamKind::LocalCore,
             StreamKind::CloudCore,
             StreamKind::HttpStream,
         ] {
-            let g = other.register(kind, "Movies/A (2020)/A (2020).mkv", "A", None);
-            assert!(flag.load(Ordering::SeqCst));
+            let g = gate.register(kind, "Movies/A (2020)/A (2020).mkv", "A", None);
             assert!(gate.is_playing(), "{kind:?}");
             assert!(gate.should_yield_background(), "{kind:?}");
             assert_eq!(gate.is_cloud_playing(), kind == StreamKind::CloudCore);
             assert_eq!(gate.active_sessions().len(), 1);
             assert_eq!(gate.active_sessions()[0].kind, kind);
             drop(g);
-            assert!(!flag.load(Ordering::SeqCst));
             assert!(!gate.is_playing(), "{kind:?}");
             assert!(!gate.is_cloud_playing());
             assert!(gate.active_sessions().is_empty());
@@ -451,6 +453,19 @@ mod tests {
     }
 
     #[test]
+    fn clones_share_one_gate() {
+        let gate = ActivityGate::new();
+        let other = gate.clone();
+        let g = other.register(StreamKind::CloudCore, "tb-1", "X", None);
+        assert!(gate.is_playing());
+        let flag = gate.subscribe_yield_flag();
+        assert!(flag.load(Ordering::SeqCst));
+        assert!(Arc::ptr_eq(&flag, &other.subscribe_yield_flag()));
+        drop(g);
+        assert!(!flag.load(Ordering::SeqCst));
+    }
+
+    #[test]
     fn the_cooldown_holds_background_work_back_a_little_longer() {
         let gate = ActivityGate::with_cooldown(Duration::from_millis(150));
         // Nothing ever played: no reason to wait.
@@ -467,5 +482,132 @@ mod tests {
         std::thread::sleep(Duration::from_millis(200));
         assert!(!gate.should_yield_background(), "after the cooldown");
         assert!(!check());
+    }
+
+    #[test]
+    fn sessions_list_oldest_first_one_per_device_and_file() {
+        let gate = ActivityGate::new();
+        let tv = Some("tv-1".to_string());
+        let phone = Some("phone-1".to_string());
+        let a = gate.register(StreamKind::LocalCore, "f1", "Film One", tv.clone());
+        std::thread::sleep(Duration::from_millis(2));
+        // The same TV opens a second connection to the same film: listed once.
+        let a2 = gate.register(StreamKind::LocalCore, "f1", "Film One", tv.clone());
+        let b = gate.register(StreamKind::CloudCore, "f2", "Film Two", phone.clone());
+        let c = gate.register(StreamKind::HttpStream, "f1", "Film One", phone.clone());
+        let list = gate.active_sessions();
+        assert_eq!(
+            list.iter()
+                .map(|s| (s.device.clone(), s.file_key.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                (tv.clone(), "f1"),
+                (phone.clone(), "f2"),
+                (phone.clone(), "f1")
+            ]
+        );
+        assert_eq!(list[0].session_id, a.session_id());
+        assert_eq!(gate.all_sessions().len(), 4);
+        drop(a);
+        // The other connection now stands for the TV.
+        let list = gate.active_sessions();
+        assert_eq!(list[0].session_id, a2.session_id());
+        drop((a2, b, c));
+        assert!(gate.active_sessions().is_empty());
+    }
+
+    #[test]
+    fn the_earliest_viewer_of_a_file_pins_the_cache() {
+        let gate = ActivityGate::new();
+        assert_eq!(gate.min_play_offset_for_file("f1"), None);
+        let tv = gate.register(StreamKind::CloudCore, "f1", "F", Some("tv".into()));
+        let phone = gate.register(StreamKind::CloudCore, "f1", "F", Some("phone".into()));
+        let other = gate.register(StreamKind::CloudCore, "f2", "G", Some("mac".into()));
+        // Positions not known yet.
+        assert_eq!(gate.min_play_offset_for_file("f1"), None);
+        tv.update_position(Some(600_000), Some(900_000_000));
+        assert_eq!(gate.min_play_offset_for_file("f1"), Some(900_000_000));
+        phone.update_position(Some(60_000), Some(80_000_000));
+        other.update_position(None, Some(1_000));
+        assert_eq!(gate.min_play_offset_for_file("f1"), Some(80_000_000));
+        assert_eq!(gate.min_play_offset_for_file("f2"), Some(1_000));
+        // A partial update keeps the other field.
+        phone.update_position(Some(61_000), None);
+        let s = gate
+            .all_sessions()
+            .into_iter()
+            .find(|s| s.session_id == phone.session_id())
+            .unwrap();
+        assert_eq!(
+            (s.play_pos_ms, s.play_byte_offset),
+            (Some(61_000), Some(80_000_000))
+        );
+        drop(phone);
+        assert_eq!(gate.min_play_offset_for_file("f1"), Some(900_000_000));
+        drop(tv);
+        assert_eq!(gate.min_play_offset_for_file("f1"), None);
+        drop(other);
+    }
+
+    #[test]
+    fn a_panicking_stream_still_unregisters() {
+        let gate = ActivityGate::new();
+        let g2 = gate.clone();
+        let res = std::thread::spawn(move || {
+            let _guard = g2.register(StreamKind::CloudCore, "f1", "F", None);
+            assert!(g2.is_playing());
+            panic!("the connection thread died");
+        })
+        .join();
+        assert!(res.is_err());
+        assert!(!gate.is_playing());
+        assert!(!gate.is_cloud_playing());
+        assert!(gate.active_sessions().is_empty());
+
+        // Also when the panic happens while the session lock is poisoned by someone else.
+        let keep = gate.register(StreamKind::LocalCore, "f2", "G", None);
+        let g3 = gate.clone();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _held = g3.sessions();
+            panic!("poison the lock");
+        }));
+        drop(keep);
+        assert!(!gate.is_playing());
+        let again = gate.register(StreamKind::HttpStream, "f3", "H", None);
+        assert!(gate.is_playing());
+        drop(again);
+        assert!(!gate.is_playing());
+    }
+
+    #[test]
+    fn many_threads_register_and_drop_without_losing_count() {
+        let gate = ActivityGate::new();
+        let threads: Vec<_> = (0..8)
+            .map(|i| {
+                let g = gate.clone();
+                std::thread::spawn(move || {
+                    for j in 0..200 {
+                        let guard = g.register(
+                            if j % 2 == 0 {
+                                StreamKind::CloudCore
+                            } else {
+                                StreamKind::LocalCore
+                            },
+                            format!("f{i}"),
+                            "x",
+                            None,
+                        );
+                        guard.update_position(Some(j), Some(j as u64));
+                        assert!(g.is_playing());
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert!(!gate.is_playing());
+        assert!(!gate.is_cloud_playing());
+        assert!(!gate.subscribe_yield_flag().load(Ordering::SeqCst));
     }
 }

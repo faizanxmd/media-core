@@ -7,7 +7,6 @@
 //! film's active (letterboxed) aspect ratio needs decoded pictures; the background worker
 //! finds it later with [`detect_active_aspect`] and keeps it beside the entry (`arv`).
 
-use crate::json::JsonExt;
 use crate::json::Value;
 use crate::thumbs::{polite_ffmpeg, run_preemptible, RunOutcome};
 use coreplayer::codec::{audio, nal};
@@ -154,14 +153,14 @@ fn from_media_info_with(
                 }
             })
             .collect();
-        out.push("tracks", Value::Array(tracks));
+        out.push("tracks", Value::Arr(tracks));
 
         if audios.iter().any(|t| !t.name.is_empty()) {
             let titles: Vec<Value> = audios
                 .iter()
                 .map(|t| Value::from(t.name.as_str()))
                 .collect();
-            out.push("track_titles", Value::Array(titles));
+            out.push("track_titles", Value::Arr(titles));
         }
     }
 
@@ -180,7 +179,7 @@ fn from_media_info_with(
         if !langs.is_empty() {
             out.push(
                 "subs",
-                Value::Array(langs.into_iter().map(Value::from).collect()),
+                Value::Arr(langs.into_iter().map(Value::from).collect()),
             );
         }
     }
@@ -216,10 +215,14 @@ fn from_media_info_with(
                     .map(|n| (n.start.0 as f64 / 1_000_000.0 * 1000.0).round() / 1000.0)
                     .or_else(|| dur.map(|d| (d * 1000.0).round() / 1000.0))
                     .unwrap_or(start);
-                crate::jobj! { "start" => start, "end" => end, "title" => c.title.as_str() }
+                let mut o = Value::obj();
+                o.push("start", start);
+                o.push("end", end);
+                o.push("title", c.title.as_str());
+                o
             })
             .collect();
-        out.push("chapters", Value::Array(chs));
+        out.push("chapters", Value::Arr(chs));
     }
 
     let container_ext = path
@@ -237,7 +240,7 @@ fn from_media_info_with(
             .iter()
             .map(|t| Value::from(codec_short(&t.codec)))
             .collect();
-        out.push("acodecs", Value::Array(acodecs));
+        out.push("acodecs", Value::Arr(acodecs));
     }
 
     if subs
@@ -333,8 +336,8 @@ fn h264_sps_bit_depth(nal: &[u8]) -> Option<u8> {
     if nal.len() < 4 || (nal[0] & 0x80) != 0 || (nal[0] & 0x1F) != 7 {
         return None;
     }
-    let data = nal::rbsp(&nal[1..]);
-    let mut r = nal::BitReader::new(&data);
+    let data = unescape_rbsp(&nal[1..]);
+    let mut r = Bits::new(&data);
     let profile = r.bits(8)?;
     r.bits(16)?; // constraint flags, level_idc
     r.ue()?; // seq_parameter_set_id
@@ -380,6 +383,54 @@ fn vp9_bit_depth(c: &[u8]) -> Option<u8> {
         i += 2 + len;
     }
     None
+}
+
+/// Drops H.264/HEVC emulation prevention bytes (`00 00 03` → `00 00`).
+fn unescape_rbsp(b: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(b.len());
+    let mut zeros = 0;
+    for &x in b {
+        if zeros >= 2 && x == 3 {
+            zeros = 0;
+            continue;
+        }
+        zeros = if x == 0 { zeros + 1 } else { 0 };
+        out.push(x);
+    }
+    out
+}
+
+/// A big-endian bit reader with Exp-Golomb codes.
+struct Bits<'a> {
+    d: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Bits<'a> {
+    fn new(d: &'a [u8]) -> Bits<'a> {
+        Bits { d, at: 0 }
+    }
+
+    fn bits(&mut self, n: u32) -> Option<u32> {
+        let mut v = 0u32;
+        for _ in 0..n {
+            let byte = *self.d.get(self.at / 8)?;
+            v = (v << 1) | u32::from((byte >> (7 - self.at % 8)) & 1);
+            self.at += 1;
+        }
+        Some(v)
+    }
+
+    fn ue(&mut self) -> Option<u32> {
+        let mut zeros = 0;
+        while self.bits(1)? == 0 {
+            zeros += 1;
+            if zeros > 31 {
+                return None;
+            }
+        }
+        Some((1u32 << zeros) - 1 + self.bits(zeros)?)
+    }
 }
 
 fn has_word(haystack: &str, word: &str) -> bool {
@@ -758,7 +809,7 @@ pub fn fill_missing(
         } else {
             match entry
                 .and_then(|e| e.get("info"))
-                .filter(|v| matches!(v, Value::Object(_)))
+                .filter(|v| matches!(v, Value::Obj(_)))
             {
                 Some(v) => v.clone(),
                 None => match probe_file(file, it.size) {
@@ -801,7 +852,7 @@ pub fn fill_missing(
                 break;
             }
             Aspect::Ratio(ar) => {
-                info.push("ar", ar);
+                info.set("ar", ar);
                 crate::catalog::save_mediainfo_entries(
                     state,
                     &[(key.to_string(), it.size, it.added, info, Some(AR_VERSION))],
@@ -860,6 +911,10 @@ mod tests {
         b[17] = 0xF8 | (luma_minus8 & 0x07);
         b[21] = 0xFF;
         Arc::from(b)
+    }
+
+    fn avcc_with_profile(profile: u8) -> Arc<[u8]> {
+        Arc::from([1u8, profile, 0, 41, 0xFF, 0xE0, 0])
     }
 
     fn audio_track(
@@ -1017,7 +1072,7 @@ mod tests {
         assert_eq!(v.s("audio"), "DTS-HD MA 5.1");
         assert_eq!(v.s("acodec"), "dts");
         assert_eq!(v.s("container"), "mkv");
-        assert_eq!(v.get("pgs").and_then(Value::as_bool), Some(true));
+        assert_eq!(v.get("pgs").and_then(Value::bool), Some(true));
         assert_eq!(v.n("w") as i64, 3840);
         assert_eq!(v.n("h") as i64, 2160);
         assert_eq!(v.n("mbps"), 20.0);
@@ -1028,7 +1083,7 @@ mod tests {
             .unwrap()
             .arr()
             .iter()
-            .filter_map(Value::as_str)
+            .filter_map(Value::str)
             .collect();
         assert_eq!(
             tracks,
@@ -1047,9 +1102,66 @@ mod tests {
             .unwrap()
             .arr()
             .iter()
-            .filter_map(Value::as_str)
+            .filter_map(Value::str)
             .collect();
         assert_eq!(subs, vec!["English", "Hindi"]);
+    }
+
+    #[test]
+    fn video_bit_depth_and_hdr_labels() {
+        let mut t = Track {
+            id: 0,
+            kind: Kind::Video,
+            codec: Codec::Hevc,
+            codec_id: "V_MPEGH/ISO/HEVC".into(),
+            private: hvcc_with_profile(1, 0),
+            language: String::new(),
+            name: String::new(),
+            default: true,
+            forced: false,
+            hearing_impaired: false,
+            commentary: false,
+            video: Some(VideoParams {
+                width: 1920,
+                height: 1080,
+                display: None,
+                fps: Some(24.0),
+                color: Color {
+                    primaries: 9,
+                    transfer: Color::TRANSFER_PQ,
+                    matrix: 9,
+                    range: 1,
+                },
+                hdr: None,
+                dovi: None,
+            }),
+            audio: None,
+        };
+        assert_eq!(video_codec_and_bits(&t), ("HEVC".into(), Some(8)));
+        t.private = hvcc_with_profile(2, 2);
+        assert_eq!(video_codec_and_bits(&t), ("HEVC Main 10".into(), Some(10)));
+        t.codec = Codec::H264;
+        t.private = avcc_with_profile(100);
+        assert_eq!(video_codec_and_bits(&t), ("H.264".into(), Some(8)));
+        t.private = avcc_with_profile(110);
+        assert_eq!(video_codec_and_bits(&t), ("H.264 High 10".into(), Some(10)));
+
+        let pq = Color {
+            transfer: Color::TRANSFER_PQ,
+            ..Color::default()
+        };
+        let hlg = Color {
+            transfer: Color::TRANSFER_HLG,
+            ..Color::default()
+        };
+        assert_eq!(hdr_label(pq, None, false).as_deref(), Some("HDR10"));
+        assert_eq!(hdr_label(pq, None, true).as_deref(), Some("HDR10+"));
+        assert_eq!(hdr_label(hlg, None, false).as_deref(), Some("HLG"));
+        assert_eq!(hdr_label(Color::default(), None, false), None);
+        assert_eq!(
+            hdr_label(pq, Some("8.1".into()), true).as_deref(),
+            Some("Dolby Vision 8.1")
+        );
     }
 
     #[test]
@@ -1089,5 +1201,303 @@ mod tests {
             (0, 1919, 140, 1079),
         ];
         assert_eq!(active_aspect_from_boxes(&asym, 1920, 1080), None);
+    }
+
+    #[test]
+    fn imax_and_full_frame_samples_keep_the_container_ratio() {
+        let scope = (0, 3839, 276, 1883);
+        let dark = (0, 3839, 320, 1840);
+        // A scope film: every sample letterboxed; a dark one crops tighter.
+        let all_scope = [scope, scope, dark, scope, scope, scope, scope, scope, scope];
+        assert_eq!(aspect_verdict(&all_scope, 3840, 2160), Some(2.39));
+        // IMAX: some scenes open up to 1.90:1 (70 px bars) or full 16:9.
+        let mut imax = all_scope;
+        imax[4] = (0, 3839, 70, 2089);
+        assert_eq!(aspect_verdict(&imax, 3840, 2160), None);
+        imax[4] = (0, 3839, 0, 2159);
+        assert_eq!(aspect_verdict(&imax, 3840, 2160), None);
+        // A 16:9 film with one dark scene that looks letterboxed: still the container's.
+        let mut flat = [(0, 3839, 0, 2159); 9];
+        flat[2] = scope;
+        assert_eq!(aspect_verdict(&flat, 3840, 2160), None);
+        // Too few samples, or all full frame: no ratio.
+        assert_eq!(aspect_verdict(&all_scope[..4], 3840, 2160), None);
+        assert_eq!(aspect_verdict(&[(0, 3839, 0, 2159); 9], 3840, 2160), None);
+        // Samples spread over 12%..88% of the film.
+        let ts = aspect_sample_times(1000.0);
+        assert_eq!(ts.len(), ASPECT_SAMPLES);
+        assert!((ts[0] - 120.0).abs() < 1e-9 && (ts[ASPECT_SAMPLES - 1] - 880.0).abs() < 1e-9);
+        assert!(aspect_worth_checking(3840, 2160, 7200.0));
+        assert!(!aspect_worth_checking(3840, 1608, 7200.0));
+        assert!(!aspect_worth_checking(1280, 720, 30.0));
+    }
+
+    #[test]
+    fn h264_av1_and_vp9_bit_depths() {
+        // An SPS of High 4:2:2 (122): chroma_format_idc 2 (ue "011"), luma depth 10 (ue
+        // bit_depth_luma_minus8 = 2: "011").
+        // profile 122, flags 0, level 40, then bits: sps_id ue(0)="1", chroma ue(2)="011",
+        // luma ue(2)="011", pad.
+        let sps = [0x67, 122, 0x00, 40, 0b1011_0110, 0b1000_0000];
+        assert_eq!(h264_sps_bit_depth(&sps), Some(10));
+        // Main profile (77) can't be anything but 8-bit.
+        assert_eq!(h264_sps_bit_depth(&[0x67, 77, 0, 40, 0x80]), Some(8));
+        let avcc = |profile: u8, sps: &[u8]| -> Arc<[u8]> {
+            let mut b = vec![1u8, profile, 0, 40, 0xFF, 0xE1];
+            b.extend_from_slice(&(sps.len() as u16).to_be_bytes());
+            b.extend_from_slice(sps);
+            b.push(0);
+            Arc::from(b)
+        };
+        let mut t = Track {
+            id: 0,
+            kind: Kind::Video,
+            codec: Codec::H264,
+            codec_id: "V_MPEG4/ISO/AVC".into(),
+            private: avcc(122, &sps),
+            language: String::new(),
+            name: String::new(),
+            default: true,
+            forced: false,
+            hearing_impaired: false,
+            commentary: false,
+            video: None,
+            audio: None,
+        };
+        assert_eq!(
+            video_codec_and_bits(&t),
+            ("H.264 High 4:2:2".into(), Some(10))
+        );
+        // 4:4:4 without an SPS to read: the profile says 10.
+        t.private = avcc_with_profile(244);
+        assert_eq!(
+            video_codec_and_bits(&t),
+            ("H.264 High 4:4:4".into(), Some(10))
+        );
+        // AV1: high_bitdepth, then twelve_bit.
+        t.codec = Codec::Av1;
+        t.private = Arc::from([0x81u8, 0x08, 0x40, 0x00]);
+        assert_eq!(video_codec_and_bits(&t).1, Some(10));
+        t.private = Arc::from([0x81u8, 0x48, 0x60, 0x00]);
+        assert_eq!(video_codec_and_bits(&t).1, Some(12));
+        t.private = Arc::from([0x81u8, 0x08, 0x00, 0x00]);
+        assert_eq!(video_codec_and_bits(&t).1, Some(8));
+        // VP9: MP4 vpcC, then Matroska's feature list.
+        t.codec = Codec::Vp9;
+        t.private = Arc::from([1u8, 0, 0, 0, 2, 31, 0xA2, 0x02, 0x02, 0x02, 0, 0]);
+        assert_eq!(video_codec_and_bits(&t).1, Some(10));
+        t.private = Arc::from([1u8, 1, 2, 2, 1, 31, 3, 1, 12]);
+        assert_eq!(video_codec_and_bits(&t).1, Some(12));
+        t.private = Arc::from([]);
+        assert_eq!(video_codec_and_bits(&t).1, None);
+    }
+
+    #[test]
+    fn hdr10_plus_is_found_in_a_t35_message() {
+        // HEVC prefix SEI (type 39), payload 4 (T.35), Samsung ST 2094-40.
+        let sei = [
+            0x00, 0x00, 0x00, 0x10, 0x4E, 0x01, 0x04, 0x40, 0xB5, 0x00, 0x3C, 0x00, 0x01, 0x04,
+            0x01, 0x40,
+        ];
+        assert!(hdr10_plus(&sei));
+        // Another T.35 provider (e.g. Dolby's 0x003B) is not HDR10+.
+        assert!(!hdr10_plus(&[0xB5, 0x00, 0x3B, 0x00, 0x00, 0x08, 0x00]));
+    }
+
+    #[test]
+    fn sound_is_told_apart_by_its_first_packet() {
+        let t = |codec: Codec, id: &str, ch: u16| audio_track(1, codec, id, "en", "", ch);
+        // TrueHD: access unit header, major sync, 4 substreams → Atmos.
+        let mut au = vec![0u8; 32];
+        au[4..8].copy_from_slice(&[0xF8, 0x72, 0x6F, 0xBA]);
+        au[12..14].copy_from_slice(&[0xB7, 0x52]);
+        au[20] = 0x30; // three substreams: plain TrueHD
+        let thd = t(Codec::TrueHd, "A_TRUEHD", 8);
+        assert_eq!(audio_summary(&thd, Some(&au)), "TrueHD 7.1");
+        au[20] = 0x40;
+        assert_eq!(audio_summary(&thd, Some(&au)), "TrueHD Atmos 7.1");
+        au[20] = 0x30;
+        au[21] = 0x80;
+        assert!(truehd_atmos(&au));
+
+        let dts = |parts: &[[u8; 4]]| -> Vec<u8> {
+            let mut f = vec![0x7F, 0xFE, 0x80, 0x01, 0, 0, 0, 0];
+            for p in parts {
+                f.extend_from_slice(&[9, 9, 9, 9]);
+                f.extend_from_slice(p);
+            }
+            f
+        };
+        const EXSS: [u8; 4] = [0x64, 0x58, 0x20, 0x25];
+        const XLL: [u8; 4] = [0x41, 0xA2, 0x95, 0x47];
+        let d6 = t(Codec::Dts, "A_DTS", 6);
+        let d8 = t(Codec::Dts, "A_DTS", 8);
+        let d7 = t(Codec::Dts, "A_DTS", 7);
+        assert_eq!(
+            audio_summary(&d8, Some(&dts(&[EXSS, XLL]))),
+            "DTS-HD MA 7.1"
+        );
+        assert_eq!(
+            audio_summary(&d8, Some(&dts(&[EXSS, XLL, [0x02, 0x00, 0x08, 0x50]]))),
+            "DTS:X 7.1"
+        );
+        assert_eq!(
+            audio_summary(&d6, Some(&dts(&[EXSS, [0x65, 0x5E, 0x31, 0x5E]]))),
+            "DTS-HD HRA 5.1"
+        );
+        // DTS-ES 6.1 (XCh, no DTS-HD substream) is not DTS-HD MA, packet or not.
+        assert_eq!(
+            audio_summary(&d7, Some(&dts(&[[0x5A, 0x5A, 0x5A, 0x5A]]))),
+            "DTS-ES 6.1"
+        );
+        assert_eq!(audio_summary(&d7, None), "DTS-ES 6.1");
+        assert_eq!(audio_summary(&d6, Some(&dts(&[]))), "DTS 5.1");
+        // A core-only stream titled "MA" is still plain DTS.
+        let titled = audio_track(1, Codec::Dts, "A_DTS", "en", "DTS-HD MA", 6);
+        assert_eq!(audio_summary(&titled, Some(&dts(&[]))), "DTS 5.1");
+        assert_eq!(audio_summary(&titled, None), "DTS-HD MA 5.1");
+        // Not a DTS frame: the container's word counts.
+        assert_eq!(dts_kind(&[1, 2, 3, 4]), None);
+        assert_eq!(
+            audio_summary(&t(Codec::Dts, "dtsl", 6), None),
+            "DTS-HD MA 5.1"
+        );
+    }
+
+    #[test]
+    fn probe_file_runs_no_ffmpeg_and_the_worker_finds_the_letterbox() {
+        if !crate::audio_decode::available() {
+            eprintln!("no ffmpeg: skipped");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("mediainfo-ar-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("scope.mkv");
+        let ok = std::process::Command::new(crate::audio_decode::ffmpeg())
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=black:s=1280x720:r=1:d=65,drawbox=x=0:y=92:w=1280:h=536:color=gray:t=fill",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-g",
+                "5",
+            ])
+            .arg(&file)
+            .stdin(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !ok {
+            let _ = std::fs::remove_dir_all(&dir);
+            eprintln!("ffmpeg lacks libx264: skipped");
+            return;
+        }
+        let size = std::fs::metadata(&file).unwrap().len() as i64;
+        let info = probe_file(&file, size).expect("probed letterboxed mkv");
+        assert_eq!(info.n("w") as i64, 1280);
+        assert_eq!(info.n("h") as i64, 720);
+        assert_eq!(info.s("vcodec"), "H.264");
+        assert_eq!(info.n("vbits") as i64, 8);
+        // The scan never looks at pictures: no `ar` from probing.
+        assert!(info.get("ar").is_none());
+        let dur = info.n("dur");
+        assert_eq!(
+            detect_active_aspect(&file, 1280, 720, dur, &|| false),
+            Aspect::Ratio(2.39)
+        );
+        assert_eq!(
+            detect_active_aspect(&file, 1280, 720, dur, &|| true),
+            Aspect::Preempted
+        );
+
+        // Background worker: checks movies only, upgrades v7 entries, sets arv so a second
+        // pass is a no-op, and never aspect-scans TV episodes.
+        let root = dir.join("lib");
+        let state = dir.join("state");
+        let movie = root.join("Movies/Scope Film (2024)/Scope Film (2024).mkv");
+        let episode = root.join("TV Shows/Some Show/Season 01/Some Show - S01E01.mkv");
+        std::fs::create_dir_all(movie.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(episode.parent().unwrap()).unwrap();
+        std::fs::copy(&file, &movie).unwrap();
+        std::fs::copy(&file, &episode).unwrap();
+
+        let cat = crate::catalog::Catalog::scan(&root, Some(&state));
+        // Scan never runs ffmpeg: neither movie nor episode has `ar`.
+        let movie_id = crate::catalog::path_id("Movies/Scope Film (2024)/Scope Film (2024).mkv");
+        let ep_id = crate::catalog::path_id("TV Shows/Some Show/Season 01/Some Show - S01E01.mkv");
+        assert!(cat
+            .get(&movie_id)
+            .unwrap()
+            .info
+            .as_ref()
+            .unwrap()
+            .get("ar")
+            .is_none());
+        assert!(cat
+            .get(&ep_id)
+            .unwrap()
+            .info
+            .as_ref()
+            .unwrap()
+            .get("ar")
+            .is_none());
+
+        // Busy: yields immediately with more=true.
+        let busy_pass = fill_missing(&state, &cat, &|| true, &|| {});
+        assert_eq!(
+            busy_pass,
+            AspectPass {
+                done: 0,
+                more: true
+            }
+        );
+
+        // Idle: detects movie's 2.39 letterbox and ignores the TV episode.
+        let updates = std::sync::atomic::AtomicUsize::new(0);
+        let pass = fill_missing(&state, &cat, &|| false, &|| {
+            updates.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        });
+        assert_eq!(
+            pass,
+            AspectPass {
+                done: 1,
+                more: false
+            }
+        );
+        assert_eq!(updates.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+        let cat2 = crate::catalog::Catalog::scan(&root, Some(&state));
+        assert_eq!(
+            cat2.get(&movie_id).unwrap().info.as_ref().unwrap().n("ar"),
+            2.39
+        );
+        assert!(cat2
+            .get(&ep_id)
+            .unwrap()
+            .info
+            .as_ref()
+            .unwrap()
+            .get("ar")
+            .is_none());
+
+        // Second pass: arv is already AR_VERSION, so zero work is repeated.
+        let again = fill_missing(&state, &cat2, &|| false, &|| {});
+        assert_eq!(
+            again,
+            AspectPass {
+                done: 0,
+                more: false
+            }
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

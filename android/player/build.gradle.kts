@@ -36,8 +36,6 @@ val buildRust by tasks.registering(Exec::class) {
 tasks.named("preBuild") { dependsOn(buildRust) }
 
 dependencies {
-    implementation(project(":core"))
-    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0")
     val media3 = "1.8.0"
     api("androidx.media3:media3-common:$media3")
 }

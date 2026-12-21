@@ -230,6 +230,14 @@ fn ass(text: &str) -> Vec<Cue> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn srt_blocks_split_on_lines_with_spaces() {
+        let cues = blocks(
+            "1\n00:00:01,000 --> 00:00:02,000\nOne\n \n2\n00:00:03,000 --> 00:00:04,000\nTwo\n",
+        );
+        assert_eq!(cues.len(), 2);
+    }
+
     fn texts(c: &[Cue]) -> Vec<(i64, i64, String, bool)> {
         c.iter()
             .map(|c| match &c.body {
@@ -240,36 +248,53 @@ mod tests {
     }
 
     #[test]
-    fn sidecar_golden_cues() {
-        // Compare the same public output across formats and imperfect separators.
-        let srt = "1\n00:00:01,000 --> 00:00:02,000\nOne\n";
-        for gap in ["", "\n", " \n"] {
-            let input = format!("{srt}{gap}2\n00:00:03,000 --> 00:00:04,000\nTwo\nlines\n");
-            assert_eq!(
-                texts(&parse(input.as_bytes(), &Codec::Srt)),
-                [
-                    (1000, 2000, "One".into(), false),
-                    (3000, 4000, "Two\nlines".into(), false)
-                ]
-            );
-        }
-        for (codec,src,want) in [
-            (Codec::Srt,"\u{feff}1\r\n00:00:01,500 --> 00:00:03,000\r\n<i>Hello</i>\r\nthere\r\n\r\n2\r\n00:01:00,000 --> 00:01:02,250\r\n{\\an8}Top\r\n",vec![(1500,3000,"<i>Hello</i>\nthere".into(),false),(60000,62250,"Top".into(),true)]),
-            (Codec::WebVtt,"WEBVTT\n\nNOTE made up\n\nintro\n00:01.000 --> 00:02.500 line:0\nHi &amp; bye\n\n01:00:00.000 --> 01:00:01.000\n<00:02.000><c>Late</c>\n",vec![(1000,2500,"Hi & bye".into(),true),(3600000,3601000,"Late".into(),false)]),
-            (Codec::Ass,"[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:02.00,0:00:04.50,Default,,0,0,0,,{\\i1}One, two{\\i0}\\Nthree\n",vec![(2000,4500,"<i>One, two</i>\nthree".into(),false)])
-        ]{assert_eq!(texts(&parse(src.as_bytes(),&codec)),want,"{codec:?}");}
+    fn srt() {
+        let f = "\u{feff}1\r\n00:00:01,500 --> 00:00:03,000\r\n<i>Hello</i>\r\nthere\r\n\r\n2\r\n00:01:00,000 --> 00:01:02,250\r\n{\\an8}Top\r\n\r\n";
+        assert_eq!(
+            texts(&parse(f.as_bytes(), &Codec::Srt)),
+            vec![
+                (1500, 3000, "<i>Hello</i>\nthere".into(), false),
+                (60000, 62250, "Top".into(), true)
+            ]
+        );
     }
 
     #[test]
-    fn subtitle_encodings() {
+    fn webvtt() {
+        let f = "WEBVTT\n\nNOTE made up\n\nintro\n00:01.000 --> 00:02.500 line:0\nHi &amp; bye\n\n01:00:00.000 --> 01:00:01.000\nLate\n";
         assert_eq!(
-            texts(&parse(
-                b"1\n00:00:01,000 --> 00:00:02,000\nCaf\xe9\n",
-                &Codec::Srt
-            ))[0]
-                .2,
-            "Café"
+            texts(&parse(f.as_bytes(), &Codec::WebVtt)),
+            vec![
+                (1000, 2500, "Hi & bye".into(), true),
+                (3_600_000, 3_601_000, "Late".into(), false)
+            ]
         );
+    }
+
+    #[test]
+    fn ass_events() {
+        let f = "[Script Info]\nTitle: x\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:02.00,0:00:04.50,Default,,0,0,0,,{\\i1}One, two{\\i0}\\Nthree\n";
+        assert_eq!(
+            texts(&parse(f.as_bytes(), &Codec::Ass)),
+            vec![(2000, 4500, "<i>One, two</i>\nthree".into(), false)]
+        );
+    }
+
+    #[test]
+    fn srt_without_blank_lines_between_cues() {
+        let f =
+            "1\n00:00:01,000 --> 00:00:02,000\nOne\n2\n00:00:03,000 --> 00:00:04,000\nTwo\nlines\n";
+        assert_eq!(
+            texts(&parse(f.as_bytes(), &Codec::Srt)),
+            vec![
+                (1000, 2000, "One".into(), false),
+                (3000, 4000, "Two\nlines".into(), false)
+            ]
+        );
+    }
+
+    #[test]
+    fn utf16_srt() {
         let f = "1\r\n00:00:01,000 --> 00:00:02,000\r\nCafé ♪\r\n";
         let le: Vec<u8> = f.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
         let be: Vec<u8> = f.encode_utf16().flat_map(|u| u.to_be_bytes()).collect();
@@ -284,9 +309,25 @@ mod tests {
     }
 
     #[test]
+    fn webvtt_inline_times_are_not_text() {
+        let f =
+            "WEBVTT\n\n00:01.000 --> 00:04.000\nNever <00:02.000>gonna <00:03.000><c>give</c>\n";
+        assert_eq!(
+            texts(&parse(f.as_bytes(), &Codec::WebVtt))[0].2,
+            "Never gonna give"
+        );
+    }
+
+    #[test]
     fn huge_times_are_no_times() {
         assert_eq!(clock("9999999999999999:00:00,000"), None);
         assert_eq!(clock("00:00:9223372036854775807"), None);
         assert_eq!(clock("01:02:03,456"), Some(Us(3_723_456_000)));
+    }
+
+    #[test]
+    fn latin1() {
+        let f = b"1\n00:00:01,000 --> 00:00:02,000\nCaf\xe9\n";
+        assert_eq!(texts(&parse(f, &Codec::Srt))[0].2, "Café");
     }
 }

@@ -8,7 +8,6 @@ use super::store::{
 };
 use super::watch::title_summary;
 use super::{Library, Result};
-use crate::json::JsonExt;
 use crate::json::Value;
 use crate::watch::WState;
 use rusqlite::{params, OptionalExtension};
@@ -32,15 +31,6 @@ pub struct CloudFile {
     pub file_id: String,
     pub identity_key: String,
     pub label: String,
-}
-
-/// A cloud-only file whose opening or saved resume window should be warmed while idle.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CloudWarmJob {
-    pub file_id: String,
-    pub torbox: (u64, u64),
-    /// Saved resume position in milliseconds (0 = warm the opening).
-    pub resume_ms: i64,
 }
 
 impl Library {
@@ -70,29 +60,6 @@ impl Library {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Resolve the one playing file without materializing every viewer's history.
-    pub(crate) fn latest_watch(&self, id: &str) -> Result<Option<WState>> {
-        Ok(self
-            .lock()
-            .query_row(
-                "SELECT w.pos_ms,w.dur_ms,w.watched,w.plays,w.updated_at
-             FROM v1_aliases a JOIN files f ON f.id=a.file_id
-             JOIN watch_state w ON w.edition_id=f.edition_id
-             WHERE a.v1_id=?1 ORDER BY w.updated_at DESC LIMIT 1",
-                [id],
-                |r| {
-                    Ok(WState {
-                        pos: r.get(0)?,
-                        dur: r.get(1)?,
-                        watched: r.get(2)?,
-                        plays: r.get(3)?,
-                        at: r.get(4)?,
-                    })
-                },
-            )
-            .optional()?)
-    }
-
     /// Brings a profile's v1 progress (`watch.json`) in. Each v1 id lands on its file's
     /// edition when the library has no state there yet or an older one, so running it again
     /// (every start) changes nothing and never undoes newer v2 progress. Returns how many
@@ -101,53 +68,64 @@ impl Library {
         let mut c = self.lock();
         let tx = c.transaction()?;
         let mut n = 0;
-        for (v1_id, s) in watch.entries() {
-            let target = tx
-                .prepare_cached(
-                    "SELECT f.id,f.edition_id,e.title_id
-                   FROM v1_aliases a JOIN files f ON f.id=a.file_id
-                   JOIN editions e ON e.id=f.edition_id
-                  WHERE a.v1_id=?1 AND f.identity_key NOT GLOB 'local-revision:*'",
-                )?
-                .query_row([v1_id], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                    ))
-                })
+        for (v1_id, s) in &watch.entries() {
+            let file_id: Option<String> = tx
+                .query_row(
+                    "SELECT file_id FROM v1_aliases WHERE v1_id = ?1 AND file_id IS NOT NULL",
+                    [v1_id],
+                    |r| r.get(0),
+                )
                 .optional()?;
-            let Some((file_id, edition_id, title_id)) = target else {
+            let Some(id) = file_id else { continue };
+            let Some(file) = get_file(&tx, &id)? else {
                 continue;
             };
+            if file.identity_key.starts_with("local-revision:") {
+                continue;
+            }
+            let title_id: String = tx.query_row(
+                "SELECT title_id FROM editions WHERE id = ?1",
+                [&file.edition_id],
+                |r| r.get(0),
+            )?;
+            let existing: Option<f64> = tx
+                .query_row(
+                    "SELECT updated_at FROM watch_state WHERE profile_id = ?1 AND edition_id = ?2",
+                    params![profile_id, file.edition_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
             for (session, seq) in watch.sequences(v1_id) {
                 tx.execute("INSERT INTO watch_sequences(profile_id,edition_id,session_id,last_seq,updated_at)
                     VALUES(?1,?2,?3,?4,?5) ON CONFLICT(profile_id,edition_id,session_id)
-                    DO UPDATE SET last_seq=MAX(last_seq,excluded.last_seq)", params![profile_id,edition_id,session,seq,s.at])?;
+                    DO UPDATE SET last_seq=MAX(last_seq,excluded.last_seq)", params![profile_id,file.edition_id,session,seq,s.at])?;
+            }
+            if existing.is_some_and(|at| at >= s.at) {
+                continue;
             }
             // Never finished and part-way at once (`watch.json` repairs this on load too).
             let watched = s.watched && s.pos <= 0;
-            n += tx.execute(
+            tx.execute(
                 "INSERT INTO watch_state (profile_id, edition_id, title_id, pos_ms, dur_ms,
                      watched, plays, last_file_id, updated_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
                  ON CONFLICT (profile_id, edition_id) DO UPDATE SET
                      pos_ms = excluded.pos_ms, dur_ms = excluded.dur_ms,
                      watched = excluded.watched, plays = MAX(plays, excluded.plays),
-                     last_file_id = excluded.last_file_id, updated_at = excluded.updated_at
-                 WHERE watch_state.updated_at < excluded.updated_at",
+                     last_file_id = excluded.last_file_id, updated_at = excluded.updated_at",
                 params![
                     profile_id,
-                    edition_id,
+                    file.edition_id,
                     title_id,
                     if watched { 0 } else { s.pos.max(0) },
                     s.dur.max(0),
                     watched,
                     s.plays.max(0),
-                    file_id,
+                    file.id,
                     s.at,
                 ],
             )?;
+            n += 1;
         }
         tx.commit()?;
         Ok(n)
@@ -229,60 +207,6 @@ impl Library {
         Ok(out)
     }
 
-    /// Up to `limit` cloud-only files to warm on disk while idle: in-progress items first
-    /// (most recently watched, with their resume position), then recently added unwatched
-    /// items (opening window). Files with a local permanent copy or already marked watched
-    /// without active progress are excluded.
-    pub fn cloud_warm_targets(&self, limit: usize) -> Result<Vec<CloudWarmJob>> {
-        let c = self.lock();
-        let mut st = c.prepare_cached(
-            "SELECT f.id, l.torbox_torrent_id, l.torbox_file_id,
-                    COALESCE((
-                        SELECT w.pos_ms FROM watch_state w
-                         WHERE w.edition_id = f.edition_id
-                           AND w.watched = 0 AND w.pos_ms > 0
-                           AND (w.last_file_id IS NULL OR w.last_file_id = f.id)
-                         ORDER BY w.updated_at DESC LIMIT 1
-                    ), 0) AS resume_ms,
-                    COALESCE((
-                        SELECT MAX(w.updated_at) FROM watch_state w
-                         WHERE w.edition_id = f.edition_id
-                           AND w.watched = 0 AND w.pos_ms > 0
-                           AND (w.last_file_id IS NULL OR w.last_file_id = f.id)
-                    ), 0.0) AS resume_at
-               FROM files f
-               JOIN storage_locations l ON l.file_id = f.id
-                 AND l.kind = 'torbox_remote' AND l.available = 1
-                 AND l.torbox_torrent_id IS NOT NULL AND l.torbox_file_id IS NOT NULL
-              WHERE NOT EXISTS (
-                    SELECT 1 FROM storage_locations lp
-                     WHERE lp.file_id = f.id AND lp.kind = 'local_permanent' AND lp.available = 1
-                )
-                AND (
-                    EXISTS (
-                        SELECT 1 FROM watch_state w
-                         WHERE w.edition_id = f.edition_id AND w.watched = 0 AND w.pos_ms > 0
-                           AND (w.last_file_id IS NULL OR w.last_file_id = f.id)
-                    )
-                    OR NOT EXISTS (
-                        SELECT 1 FROM watch_state w
-                         WHERE w.edition_id = f.edition_id AND w.watched = 1
-                    )
-                )
-              GROUP BY f.id
-              ORDER BY (resume_ms > 0) DESC, resume_at DESC, f.added_at DESC
-              LIMIT ?1",
-        )?;
-        let rows = st.query_map([limit as i64], |r| {
-            Ok(CloudWarmJob {
-                file_id: r.get(0)?,
-                torbox: (r.get::<_, i64>(1)? as u64, r.get::<_, i64>(2)? as u64),
-                resume_ms: r.get(3)?,
-            })
-        })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
-    }
-
     /// The file a TorBox `(torrent id, file id)` currently holds.
     pub fn cloud_file(&self, torrent_id: u64, file_id: u64) -> Result<Option<CloudFile>> {
         let c = self.lock();
@@ -334,15 +258,16 @@ impl Library {
         let mut out = Vec::new();
         for kind in [TitleKind::Movie, TitleKind::Show] {
             for t in titles_of_kind(&c, kind)? {
-                let mut v = crate::jobj! {
-                    "id" => t.id.as_str(),
-                    "kind" => t.kind.as_str(),
-                    "title" => t.title.as_str(),
-                };
+                let mut v = Value::obj();
+                v.push("id", t.id.as_str());
+                v.push("kind", t.kind.as_str());
+                v.push("title", t.title.as_str());
                 if t.year != 0 {
                     v.push("year", t.year);
                 }
-                v.push_some("tmdb_id", t.tmdb_id);
+                if let Some(id) = t.tmdb_id {
+                    v.push("tmdb_id", id);
+                }
                 v.push("added_at", t.added_at);
                 // The ids the v1 API and the admin library list show this title under.
                 let mut st = c.prepare_cached(
@@ -354,7 +279,7 @@ impl Library {
                 if !v1.is_empty() {
                     v.push(
                         "v1_ids",
-                        Value::Array(v1.iter().map(|s| Value::from(s.as_str())).collect()),
+                        Value::Arr(v1.iter().map(|s| Value::from(s.as_str())).collect()),
                     );
                 }
                 if let Some(p) = t.metadata.as_ref().map(|m| m.s("poster")) {
@@ -407,14 +332,18 @@ impl Library {
                     v.push("episodes", playable.len());
                 }
                 v.push("editions", editions);
-                let mut storage = crate::jobj! { "files" => files, "bytes" => bytes };
+                let mut storage = Value::obj();
+                storage.push("files", files);
+                storage.push("bytes", bytes);
                 let mut by_kind: Vec<(&str, usize)> = kinds.into_iter().collect();
                 by_kind.sort();
                 for (k, n) in by_kind {
                     storage.push(k, n);
                 }
                 v.push("storage", storage);
-                v.push_some("quality", quality.to_json());
+                if let Some(q) = quality.to_json() {
+                    v.push("quality", q);
+                }
                 v.push("available", super::store::title_available(&c, &t.id)?);
                 if let Some(p) = profile_id {
                     v.push("watch", title_summary(&c, p, &t)?.to_json());
@@ -442,7 +371,7 @@ impl QualitySummary {
         if res.is_empty() {
             return;
         }
-        let ar = i.get("ar").and_then(Value::as_f64).filter(|a| *a > 0.5);
+        let ar = i.get("ar").and_then(Value::num).filter(|a| *a > 0.5);
         let this = (res, i.s("hdr").to_string(), i.s("audio").to_string(), ar);
         match &self.first {
             None => {
@@ -463,10 +392,17 @@ impl QualitySummary {
 
     fn to_json(&self) -> Option<Value> {
         let (res, hdr, audio, ar) = self.first.as_ref()?;
-        let mut o = crate::jobj! { "res" => res.as_str() };
-        o.push_nonempty("hdr", hdr);
-        o.push_nonempty("audio", audio);
-        o.push_some("ar", *ar);
+        let mut o = Value::obj();
+        o.push("res", res.as_str());
+        if !hdr.is_empty() {
+            o.push("hdr", hdr.as_str());
+        }
+        if !audio.is_empty() {
+            o.push("audio", audio.as_str());
+        }
+        if let Some(a) = ar {
+            o.push("ar", *a);
+        }
         if self.mixed {
             o.push("mixed", true);
         }

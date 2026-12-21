@@ -4,7 +4,6 @@
 //! Linux numbers come from `/proc`; the disk from `df -Pk` (POSIX, so macOS too). Anything
 //! that can't be read is left out rather than guessed.
 
-use crate::json::JsonExt;
 use crate::json::{self, Value};
 use std::path::Path;
 use std::process::Command;
@@ -167,7 +166,7 @@ impl Updates {
 
     /// Looks now (blocking).
     pub fn check(&self) {
-        let found = crate::fetch::fetch_bytes(&self.url, None)
+        let found = crate::tmdb::fetch_bytes(&self.url, None)
             .ok()
             .and_then(|b| String::from_utf8(b).ok())
             .and_then(|t| json::parse(&t).ok())
@@ -217,17 +216,23 @@ pub fn newer(latest: &str, current: &str) -> bool {
 pub fn machine(root: &Path, cpu: &Cpu) -> Value {
     let mut v = Value::obj();
     if let Some((total, free)) = disk(root) {
-        v.push(
-            "disk",
-            crate::jobj! { "total" => total as i64, "free" => free as i64 },
-        );
+        let mut d = Value::obj();
+        d.push("total", total as i64);
+        d.push("free", free as i64);
+        v.push("disk", d);
     }
     if let Some((total, avail)) = memory() {
-        let mut m = crate::jobj! { "total" => total as i64, "available" => avail as i64 };
-        m.push_some("engine", own_memory().map(|own| own as i64));
+        let mut m = Value::obj();
+        m.push("total", total as i64);
+        m.push("available", avail as i64);
+        if let Some(own) = own_memory() {
+            m.push("engine", own as i64);
+        }
         v.push("memory", m);
     }
-    v.push_some("cpu", cpu.percent().map(|p| (p * 10.0).round() / 10.0));
+    if let Some(p) = cpu.percent() {
+        v.push("cpu", (p * 10.0).round() / 10.0);
+    }
     if let Some((l, n)) = load() {
         v.push("load", (l * 100.0).round() / 100.0);
         v.push("cpus", n as i64);

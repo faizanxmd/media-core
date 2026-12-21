@@ -3,19 +3,82 @@
 //! TMDB and GitHub are stand-ins on loopback; nothing leaves the machine.
 
 use crate::util;
-use core_engine::json::JsonExt;
 
 use core_engine::json::Value;
 use core_engine::Config;
 use coreplayer::container::Demuxer;
 use coreplayer::io::HttpOptions;
 use coreplayer::stream::CoreStreamDemuxer;
+use std::io::{BufRead, BufReader, Write};
+use std::net::{SocketAddr, TcpListener};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use util::*;
 
 const KEY: &str = "mc_made-up-test-key-0002";
 const ADMIN: &str = "mc_made-up-admin-key-0003";
+
+/// A stand-in web server: `answer(path)` gives the body (200) or `None` (404).
+struct Mock {
+    addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Mock {
+    fn start(answer: fn(&str) -> Option<String>) -> Mock {
+        let ln = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = ln.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        let thread = std::thread::spawn(move || {
+            ln.set_nonblocking(true).unwrap();
+            while !stop_bg.load(Ordering::Relaxed) {
+                let Ok((mut s, _)) = ln.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let mut line = String::new();
+                if r.read_line(&mut line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let path = line.split_whitespace().nth(1).unwrap_or("/").to_string();
+                loop {
+                    let mut l = String::new();
+                    if r.read_line(&mut l).unwrap_or(0) == 0 || l == "\r\n" {
+                        break;
+                    }
+                }
+                let (status, body) = match answer(&path) {
+                    Some(b) => ("200 OK", b),
+                    None => ("404 Not Found", "{}".to_string()),
+                };
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        Mock {
+            addr,
+            stop,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for Mock {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
 
 /// TMDB as far as these tests go: "Arrival" (2016) and "Dark" exist; anything else finds
 /// only an unrelated film. Dark has two seasons: three episodes aired in the first, one of
@@ -53,15 +116,15 @@ fn github(path: &str) -> Option<String> {
 }
 
 struct Setup {
-    _lib: Library,
+    lib: Library,
     core: core_engine::Handle,
     http: core_engine::http::HttpHandle,
-    _mocks: Vec<Fake>,
+    _mocks: Vec<Mock>,
 }
 
 fn setup() -> Setup {
-    let tm = Fake::start(Arc::new(|_, path, _| tmdb(path)));
-    let gh = Fake::start(Arc::new(|_, path, _| github(path)));
+    let tm = Mock::start(tmdb);
+    let gh = Mock::start(github);
     let lib = Library::new();
     lib.add("clip.mkv", "Movies/Arrival (2016)/Arrival (2016).mkv");
     lib.add("clip.mkv", "Movies/ghost.of.the.thing/ghost.mkv");
@@ -89,11 +152,127 @@ fn setup() -> Setup {
     });
     let http = serve_http(&core);
     Setup {
-        _lib: lib,
+        lib,
         core,
         http,
         _mocks: vec![tm, gh],
     }
+}
+
+fn find<'a>(list: &'a Value, title: &str) -> &'a Value {
+    list.arr()
+        .iter()
+        .find(|v| v.s("title") == title)
+        .unwrap_or_else(|| panic!("{title} not in {}", list.to_json()))
+}
+
+#[test]
+fn matching_strict_by_itself_by_hand_when_asked_and_missing_episodes() {
+    let s = setup();
+    let a = s.http.addr();
+
+    // Before the first lookup everything is pending.
+    let lib = get(a, "/api/library", Some(ADMIN)).json();
+    assert_eq!(
+        find(lib.get("movies").unwrap(), "Arrival").s("match"),
+        "pending"
+    );
+
+    assert_eq!(
+        post_json(a, "/api/tmdb/sync", Some(ADMIN), "{}").status,
+        200
+    );
+    let lib = get(a, "/api/library", Some(ADMIN)).json();
+    let movies = lib.get("movies").unwrap();
+    assert_eq!(find(movies, "Arrival").s("match"), "ok");
+    // The file name alone, never the folders above it.
+    assert_eq!(find(movies, "Arrival").s("file"), "Arrival (2016).mkv");
+    // TMDB's first answer for a home video is an unrelated film: left for a person.
+    let ghost = find(movies, "ghost.of.the.thing");
+    assert_eq!(ghost.s("match"), "none");
+    assert!(ghost.get("meta").is_none());
+
+    // Missing episodes: S1E2-3 (aired, not here) and S2E1 (S2E2 hasn't aired; S3 is to come).
+    let dark = find(lib.get("shows").unwrap(), "Dark");
+    assert_eq!(dark.s("match"), "ok");
+    assert_eq!(dark.n("missing_count"), 3.0);
+    let gaps: Vec<(f64, Vec<f64>)> = dark
+        .get("missing")
+        .unwrap()
+        .arr()
+        .iter()
+        .map(|g| {
+            let eps = g
+                .get("episodes")
+                .unwrap()
+                .arr()
+                .iter()
+                .map(|e| e.num().unwrap())
+                .collect();
+            (g.n("season"), eps)
+        })
+        .collect();
+    assert_eq!(gaps, vec![(1.0, vec![2.0, 3.0]), (2.0, vec![1.0])]);
+
+    // Search: candidates for a person, by an item's own title or a typed one.
+    let ghost_id = ghost.s("id").to_string();
+    let r = get(a, &format!("/api/tmdb/search?id={ghost_id}"), Some(ADMIN)).json();
+    assert_eq!(r.s("kind"), "movie");
+    assert_eq!(r.get("results").unwrap().arr().len(), 2);
+    let r = get(a, "/api/tmdb/search?q=Arrival&kind=movie", Some(ADMIN)).json();
+    let first = &r.get("results").unwrap().arr()[0];
+    assert_eq!(
+        (
+            first.n("tmdb"),
+            first.s("title"),
+            first.n("year"),
+            first.s("poster")
+        ),
+        (329865.0, "Arrival", 2016.0, "/arr.jpg")
+    );
+    assert_eq!(
+        get(a, "/api/tmdb/search?kind=movie", Some(ADMIN)).status,
+        400
+    );
+
+    // Picking one: the details arrive at once and stay through later syncs.
+    let r = post_json(
+        a,
+        "/api/library/match",
+        Some(ADMIN),
+        &format!(r#"{{"id":"{ghost_id}","tmdb":11}}"#),
+    );
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(
+        r.json()
+            .get("item")
+            .unwrap()
+            .get("meta")
+            .unwrap()
+            .s("title"),
+        "Star Wars"
+    );
+    assert_eq!(
+        post_json(a, "/api/tmdb/sync", Some(ADMIN), "{}").status,
+        200
+    );
+    let lib = get(a, "/api/library", Some(ADMIN)).json();
+    let ghost = find(lib.get("movies").unwrap(), "ghost.of.the.thing");
+    assert_eq!(
+        (ghost.s("match"), ghost.get("pinned").and_then(Value::bool)),
+        ("ok", Some(true))
+    );
+    assert_eq!(ghost.get("meta").unwrap().s("title"), "Star Wars");
+
+    // Only films and shows, and only known items.
+    let r = post_json(
+        a,
+        "/api/library/match",
+        Some(ADMIN),
+        r#"{"id":"000000000000","tmdb":11}"#,
+    );
+    assert_eq!(r.status, 404);
+    drop(s.lib);
 }
 
 #[test]
@@ -184,7 +363,7 @@ fn playing_problems_machine_and_release() {
     };
     let up = sys.get("update").unwrap();
     assert_eq!(
-        (up.s("latest"), up.get("available").and_then(Value::as_bool)),
+        (up.s("latest"), up.get("available").and_then(Value::bool)),
         ("99.0.0", Some(true))
     );
     assert_eq!((sys.n("movies"), sys.n("shows")), (2.0, 1.0));
@@ -216,6 +395,252 @@ fn playing_problems_machine_and_release() {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert_eq!(s.core.app().http_streams(), 0);
+}
+
+#[test]
+fn deleting_or_unlinking_a_warm_film_evicts_it_from_cache() {
+    let s = setup();
+    let a = s.http.addr();
+
+    let lib = get(a, "/api/library", Some(ADMIN)).json();
+    let arrival_id = find(lib.get("movies").unwrap(), "Arrival")
+        .s("id")
+        .to_string();
+    let ghost_id = find(lib.get("movies").unwrap(), "ghost.of.the.thing")
+        .s("id")
+        .to_string();
+
+    s.core.warm(&arrival_id).unwrap();
+    s.core.warm(&ghost_id).unwrap();
+    assert_eq!(s.core.cached_films(), 2);
+
+    // Deleting through the API evicts the file from the warm cache right away.
+    let del = post_json(
+        a,
+        "/api/library/delete",
+        Some(ADMIN),
+        &format!(r#"{{"id":"{arrival_id}"}}"#),
+    );
+    assert_eq!(del.status, 200, "{}", del.text());
+    assert_eq!(s.core.cached_films(), 1);
+
+    // Unlinking a file outside the app is also pruned when checking /api/system.
+    std::fs::remove_file(s.lib.root.join("Movies/ghost.of.the.thing/ghost.mkv")).unwrap();
+    let sys = get(a, "/api/system", Some(ADMIN)).json();
+    assert_eq!(sys.n("cached_films"), 0.0);
+    assert_eq!(s.core.cached_films(), 0);
+}
+
+/// A file server on loopback that answers `Range` requests, as download hosts do.
+fn range_server(body: Vec<u8>, name: &'static str) -> Mock {
+    let ln = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = ln.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = stop.clone();
+    let thread = std::thread::spawn(move || {
+        ln.set_nonblocking(true).unwrap();
+        while !stop_bg.load(Ordering::Relaxed) {
+            let Ok((mut s, _)) = ln.accept() else {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            s.set_nonblocking(false).unwrap();
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            let mut range = None;
+            loop {
+                let mut l = String::new();
+                if r.read_line(&mut l).unwrap_or(0) == 0 || l == "\r\n" {
+                    break;
+                }
+                if let Some(v) = l.to_ascii_lowercase().strip_prefix("range: bytes=") {
+                    let (a, b) = v.trim().split_once('-').unwrap();
+                    range = Some((
+                        a.parse::<usize>().unwrap(),
+                        if b.is_empty() {
+                            body.len() - 1
+                        } else {
+                            b.parse::<usize>().unwrap()
+                        },
+                    ));
+                }
+            }
+            let (a, b) = range.unwrap_or((0, body.len() - 1));
+            let b = b.min(body.len() - 1);
+            let head = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {a}-{b}/{}\r\nContent-Length: {}\r\nContent-Type: video/x-matroska\r\nContent-Disposition: attachment; filename=\"{name}\"\r\nConnection: close\r\n\r\n",
+                body.len(),
+                b + 1 - a
+            );
+            let _ = s.write_all(head.as_bytes());
+            let _ = s.write_all(&body[a..=b]);
+        }
+    });
+    Mock {
+        addr,
+        stop,
+        thread: Some(thread),
+    }
+}
+
+#[test]
+fn checking_a_link_reads_its_details_without_downloading() {
+    let s = setup();
+    let a = s.http.addr();
+    let clip = std::fs::read(data("clip.mkv")).unwrap();
+    let size = clip.len();
+    let srv = range_server(clip, "Arrival.2016.1080p.WEB-DL.mkv");
+    let body = format!(r#"{{"url":"http://{}/dl/123"}}"#, srv.addr);
+
+    // Only admins may make the engine fetch links.
+    assert_eq!(post_json(a, "/api/probe", Some(KEY), &body).status, 403);
+
+    let r = post_json(a, "/api/probe", Some(ADMIN), &body);
+    assert_eq!(r.status, 200, "{}", r.text());
+    let v = r.json();
+    assert_eq!(v.s("name"), "Arrival.2016.1080p.WEB-DL.mkv");
+    assert_eq!(v.n("size"), size as f64);
+    assert_eq!(v.get("resumes").and_then(Value::bool), Some(true));
+    let g = v.get("guess").unwrap();
+    assert_eq!(
+        (g.s("kind"), g.s("title"), g.n("year")),
+        ("movie", "Arrival", 2016.0)
+    );
+    let m = v.get("media").expect("details from the start of the file");
+    assert!(m.n("dur") > 0.0, "{}", v.to_json());
+    assert!(!m.s("vcodec").is_empty());
+    // Nothing queued.
+    let jobs = get(a, "/api/jobs", Some(ADMIN)).json();
+    assert!(jobs.get("jobs").unwrap().arr().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn cache_rejects_replacement_with_preserved_size_and_mtime() {
+    use core_engine::media::{Cache, Key};
+    use std::fs;
+    let s = setup();
+    let film = s.lib.root.join("Movies/ghost.of.the.thing/ghost.mkv");
+    let cache = Cache::new(4, 1);
+    cache.warm(&film).unwrap();
+    let (active, _) = cache.take(&film).unwrap();
+    let m = fs::metadata(&film).unwrap();
+    let new = film.with_extension("tmp");
+    fs::write(&new, vec![0; m.len() as usize]).unwrap();
+    fs::File::open(&new)
+        .unwrap()
+        .set_modified(m.modified().unwrap())
+        .unwrap();
+    fs::rename(new, &film).unwrap();
+    assert!(!cache.has(&film));
+    assert_eq!(cache.prune_missing(), 1);
+    cache.give_back(active);
+    assert!(cache.take(&film).is_err());
+
+    let side = film.with_extension("mc.audio.m4a");
+    fs::write(&side, b"old").unwrap();
+    let stamp = fs::metadata(&side).unwrap().modified().unwrap();
+    let key = || Key::of(&film, std::slice::from_ref(&side)).unwrap();
+    let before = key();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    fs::write(&side, b"new").unwrap();
+    fs::File::open(&side).unwrap().set_modified(stamp).unwrap();
+    assert_ne!(before, key());
+    let before = key();
+    fs::write(&side, b"longer").unwrap();
+    assert_ne!(before, key());
+}
+
+/// Keep the downloader alive while the engine reopens its persisted queue.
+#[test]
+#[ignore = "requires aria2c"]
+fn real_download_survives_queue_reload_and_imports_once() {
+    use core_engine::catalog::path_id;
+    use core_engine::ingest::NewJob;
+    use std::process::{Child, Command};
+
+    struct Downloader(Child);
+    impl Drop for Downloader {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let lib = Library::new();
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let secret = core_engine::auth::rand_hex(16);
+    let mut daemon = Downloader(
+        Command::new("aria2c")
+            .current_dir(&lib.dir)
+            .env_clear()
+            .env("HOME", &lib.dir)
+            .args([
+                "--no-conf",
+                "--enable-rpc",
+                "--rpc-listen-all=false",
+                "--disable-ipv6",
+                "--enable-dht=false",
+                "--enable-dht6=false",
+                "--console-log-level=warn",
+            ])
+            .arg(format!("--rpc-listen-port={port}"))
+            .arg(format!("--rpc-secret={secret}"))
+            .spawn()
+            .expect("install aria2 to run this integration test"),
+    );
+    let open = || {
+        lib.serve_with(|cfg| {
+            cfg.state = Some(lib.dir.join("state"));
+            cfg.aria2_url = Some(format!("http://127.0.0.1:{port}/jsonrpc"));
+            cfg.aria2_secret = Some(secret.clone());
+        })
+    };
+    let core = open();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !core.app().ingest.aria2_ok() {
+        assert!(daemon.0.try_wait().unwrap().is_none(), "aria2c exited");
+        assert!(Instant::now() < deadline, "aria2c did not become ready");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let clip = std::fs::read(data("clip.mkv")).unwrap();
+    let source = range_server(clip.clone(), "clip.mkv");
+    let request = || NewJob {
+        url: format!("http://{}/clip.mkv", source.addr),
+        kind: "movie".into(),
+        title: "A Film".into(),
+        year: 2024,
+        season: 0,
+        episode: 0,
+        source: String::new(),
+    };
+    let job = core.app().ingest.add_job(request()).unwrap();
+    drop(core);
+    let core = open();
+    let retry = core.app().ingest.add_job(request()).unwrap();
+    assert_eq!(retry.id, job.id);
+    assert_eq!(retry.gid, job.gid);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !core.app().poll_ingest() {
+        let jobs = core.app().ingest.list();
+        assert!(jobs[0].is_active() && Instant::now() < deadline, "{jobs:?}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(core.app().catalog().get(&path_id(FILM)).is_some());
+    assert!(
+        std::fs::read(lib.root.join(FILM)).unwrap() == clip,
+        "import changed the clip"
+    );
+    assert!(!lib.root.join(".incoming").join(&job.id).exists());
+    drop(core);
+    let jobs = open().app().ingest.list();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].state, "done");
+    assert_eq!(jobs[0].placed, [FILM]);
 }
 
 #[test]
@@ -335,7 +760,7 @@ fn cache_evict_requires_confirm_refuses_active_and_preserves_watch_progress() {
     );
     assert_eq!(resp.status, 200, "{}", resp.text());
     let v = resp.json();
-    assert_eq!(v.get("evicted").and_then(Value::as_bool), Some(true));
+    assert_eq!(v.get("evicted").and_then(Value::bool), Some(true));
     assert!(!data_file.exists() && !map_file.exists());
     let prog = lib.watch_state("default", &edition.id).unwrap().unwrap();
     assert_eq!(prog.pos_ms, 1_234_000, "watch progress must be preserved");
@@ -389,10 +814,7 @@ fn diag_exposes_paused_thumb_checkpoint_and_thumbs_endpoint_serves_partial_strip
         (j.n("done"), j.n("total"), j.n("frames")),
         (64.0, 690.0, 64.0)
     );
-    assert_eq!(
-        j.get("partial_available").and_then(Value::as_bool),
-        Some(true)
-    );
+    assert_eq!(j.get("partial_available").and_then(Value::bool), Some(true));
 
     // /api/v1/thumbs/{v1_id}?v=2 serves a valid partial MCT2 strip with X-Thumbs-Partial: 1.
     let thumb_resp = get(a, &format!("/api/v1/thumbs/{v1_id}?v=2"), Some(KEY));

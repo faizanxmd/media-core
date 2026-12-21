@@ -4,16 +4,93 @@
 //! TMDB, the release index, TorBox and DeepSeek are stand-ins on loopback.
 
 use crate::util;
-use core_engine::json::JsonExt;
 
 use core_engine::json::Value;
 use core_engine::Config;
-use std::net::SocketAddr;
-use std::sync::Arc;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use util::*;
 
 const PLAYER: &str = "mc_made-up-player-key-0011";
 const ADMIN: &str = "mc_made-up-admin-key-0012";
+
+type Answer = dyn Fn(&str, &str, &str) -> Option<String> + Send + Sync;
+
+/// A stand-in server: `answer(method, path, body)` gives a 200 body or `None` (404).
+/// Every request is recorded as `METHOD path body`.
+struct Fake {
+    addr: SocketAddr,
+    seen: Arc<Mutex<Vec<String>>>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Fake {
+    fn start(answer: Arc<Answer>) -> Fake {
+        let ln = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = ln.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (stop_bg, seen_bg) = (stop.clone(), seen.clone());
+        std::thread::spawn(move || {
+            ln.set_nonblocking(true).unwrap();
+            while !stop_bg.load(Ordering::Relaxed) {
+                let Ok((mut s, _)) = ln.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let mut line = String::new();
+                if r.read_line(&mut line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let mut parts = line.split_whitespace();
+                let method = parts.next().unwrap_or("GET").to_string();
+                let path = parts.next().unwrap_or("/").to_string();
+                let mut len = 0usize;
+                loop {
+                    let mut l = String::new();
+                    if r.read_line(&mut l).unwrap_or(0) == 0 || l == "\r\n" {
+                        break;
+                    }
+                    if let Some(v) = l.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; len];
+                let _ = r.read_exact(&mut body);
+                let body = String::from_utf8_lossy(&body).to_string();
+                seen_bg
+                    .lock()
+                    .unwrap()
+                    .push(format!("{method} {path} {body}"));
+                let (status, out) = match answer(&method, &path, &body) {
+                    Some(b) => ("200 OK", b),
+                    None => ("404 Not Found", "{}".to_string()),
+                };
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}",
+                    out.len()
+                );
+            }
+        });
+        Fake { addr, seen, stop }
+    }
+
+    fn seen(&self) -> Vec<String> {
+        self.seen.lock().unwrap().clone()
+    }
+}
+
+impl Drop for Fake {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
 
 const H_REMUX: &str = "1111111111111111111111111111111111111111";
 const H_IMAX: &str = "2222222222222222222222222222222222222222";
@@ -110,13 +187,13 @@ fn deepseek(_: &str, path: &str, input: &str) -> Option<String> {
     let mut choice = Value::obj();
     choice.push("message", msg);
     let mut root = Value::obj();
-    root.push("choices", Value::Array(vec![choice]));
+    root.push("choices", Value::Arr(vec![choice]));
     Some(root.to_json())
 }
 
 struct Setup {
     lib: Library,
-    _core: core_engine::Handle,
+    core: core_engine::Handle,
     http: core_engine::http::HttpHandle,
     ai: Fake,
     _fakes: Vec<Fake>,
@@ -167,7 +244,7 @@ fn setup_full(ai_answer: Arc<Answer>, torbox_answer: Arc<Answer>) -> Setup {
     let http = serve_http(&core);
     Setup {
         lib,
-        _core: core,
+        core,
         http,
         ai,
         _fakes: vec![tb, tm, ti],
@@ -191,7 +268,7 @@ fn hash_of(found: &Value, i: usize) -> String {
 }
 
 fn recommended(found: &Value) -> Option<String> {
-    let i = found.get("recommended").and_then(Value::as_f64)? as usize;
+    let i = found.get("recommended").and_then(Value::num)? as usize;
     Some(hash_of(found, i))
 }
 
@@ -238,7 +315,7 @@ fn releases_rank_by_quality_then_size_and_follow_title_requirements() {
         .unwrap()
         .arr()
         .iter()
-        .any(|k| k.as_str() == Some("movie:329865")));
+        .any(|k| k.str() == Some("movie:329865")));
     let found = find(a, movie);
     assert_eq!(recommended(&found).as_deref(), Some(H_IMAX));
     let french = found
@@ -250,8 +327,8 @@ fn releases_rank_by_quality_then_size_and_follow_title_requirements() {
         .unwrap()
         .clone();
     // The French copy names only a dub: not recommended until its file is read, and last.
-    assert_eq!(french.get("eligible").and_then(Value::as_bool), Some(false));
-    assert_eq!(french.get("excluded").and_then(Value::as_bool), Some(false));
+    assert_eq!(french.get("eligible").and_then(Value::bool), Some(false));
+    assert_eq!(french.get("excluded").and_then(Value::bool), Some(false));
     assert!(french.to_json().contains("Labelled French only"));
     assert_eq!(hash_of(&found, 3), H_FRENCH);
     // IMAX is only ever "by label" without reading the file.
@@ -300,6 +377,122 @@ fn releases_rank_by_quality_then_size_and_follow_title_requirements() {
         r#"{"defaults":{"framing":{"value":"cinema-scope-deluxe"}}}"#,
     );
     assert_eq!(bad.status, 400);
+}
+
+#[test]
+fn preferences_survive_a_restart() {
+    let s = setup();
+    let a = s.http.addr();
+    let r = post_json(
+        a,
+        "/api/releases/prefs",
+        Some(ADMIN),
+        r#"{"defaults":{"picture":{"value":"4k","required":false},"storage":"server"},"ai":false}"#,
+    );
+    assert_eq!(r.status, 200, "{}", r.text());
+    let state = s.lib.dir.join("state");
+    drop(s.http);
+    drop(s.core);
+    let core = s.lib.serve_with(|c: &mut Config| c.state = Some(state));
+    let http = serve_http(&core);
+    let back = get(http.addr(), "/api/releases/prefs", Some(ADMIN)).json();
+    let d = back.get("defaults").unwrap();
+    assert_eq!(d.get("picture").unwrap().s("value"), "4k");
+    assert_eq!(d.s("storage"), "server");
+    assert_eq!(back.get("ai").and_then(Value::bool), Some(false));
+}
+
+#[test]
+fn instructions_go_to_the_ai_alone_and_fall_back_to_basic_matching() {
+    let s = setup();
+    let a = s.http.addr();
+    let text = "Prefer IMAX and require English audio";
+    let got = post_json(
+        a,
+        "/api/releases/interpret",
+        Some(ADMIN),
+        &format!(r#"{{"text":"{text}"}}"#),
+    );
+    assert_eq!(got.status, 200, "{}", got.text());
+    let got = got.json();
+    assert_eq!(got.s("source"), "ai");
+    let prefs = got.get("prefs").unwrap();
+    assert_eq!(prefs.get("framing").unwrap().s("value"), "imax");
+    assert_eq!(
+        prefs
+            .get("language")
+            .unwrap()
+            .get("required")
+            .and_then(Value::bool),
+        Some(true)
+    );
+    // Unknown keys and values from the model are dropped; long text is capped.
+    assert!(prefs.get("mastering").is_none());
+    assert!(prefs.get("hdr").is_none());
+    for u in got.get("unsupported").unwrap().arr() {
+        assert!(u.str().unwrap().chars().count() <= 60);
+    }
+    // Only the instruction went out: no library titles, keys or file names.
+    let sent = s.ai.seen();
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].contains(text));
+    for private in ["Arrival", "made-up-torbox-key", "made-up-tmdb-key", ".mkv"] {
+        assert!(!sent[0].contains(private), "{private} was sent");
+    }
+
+    // AI switched off: read locally, nothing sent.
+    post_json(a, "/api/releases/prefs", Some(ADMIN), r#"{"ai":false}"#);
+    let got = post_json(
+        a,
+        "/api/releases/interpret",
+        Some(ADMIN),
+        &format!(r#"{{"text":"{text}"}}"#),
+    )
+    .json();
+    assert_eq!(got.s("source"), "basic");
+    assert_eq!(
+        got.get("prefs").unwrap().get("framing").unwrap().s("value"),
+        "imax"
+    );
+    assert_eq!(s.ai.seen().len(), 1);
+}
+
+#[test]
+fn a_failing_ai_is_named_and_basic_matching_still_works() {
+    let s = setup_with(Arc::new(|_: &str, _: &str, _: &str| None));
+    let got = post_json(
+        s.http.addr(),
+        "/api/releases/interpret",
+        Some(ADMIN),
+        r#"{"text":"Require 4K and Dolby Vision, under 30 GB"}"#,
+    )
+    .json();
+    assert_eq!(got.s("source"), "basic");
+    assert!(got.s("notice").contains("couldn't be reached"));
+    let p = got.get("prefs").unwrap();
+    assert_eq!(p.get("picture").unwrap().s("value"), "4k");
+    assert_eq!(p.get("hdr").unwrap().s("value"), "dv");
+    assert_eq!(p.get("size").unwrap().s("param"), "30");
+}
+
+#[test]
+fn title_details_come_from_tmdb_for_titles_not_in_the_library() {
+    let s = setup();
+    let a = s.http.addr();
+    let film = get(a, "/api/tmdb/details?kind=movie&tmdb=329865", Some(ADMIN)).json();
+    assert_eq!(film.s("title"), "Arrival");
+    assert_eq!(film.s("imdb"), "tt2543164");
+    assert_eq!(film.s("language"), "English");
+    assert_eq!(film.n("runtime"), 116.0);
+    let show = get(a, "/api/tmdb/details?kind=show&tmdb=70523", Some(ADMIN)).json();
+    let seasons = show.get("seasons").unwrap().arr();
+    // Specials are left out.
+    assert_eq!(seasons.len(), 2);
+    assert_eq!(seasons[0].n("episodes"), 10.0);
+    assert_eq!(
+        get(a, "/api/tmdb/details?kind=movie&tmdb=1", Some(ADMIN)).status,
+        502
+    );
 }
 
 #[test]
@@ -388,6 +581,130 @@ fn removing_a_server_copy_deletes_that_file_only_and_asks_first_when_it_is_the_l
         .status,
         404
     );
+}
+
+#[test]
+fn the_library_list_carries_quality_and_when_it_was_added() {
+    let s = setup();
+    let arrival = title_named(s.http.addr(), "Arrival");
+    assert!(arrival.n("added_at") > 0.0);
+    // The file's own details, never guessed from a name.
+    assert_eq!(arrival.get("quality").unwrap().s("res"), "64p");
+    assert_eq!(arrival.get("quality").unwrap().s("audio"), "DD stereo");
+}
+
+/// A file server on loopback that answers `Range` requests, as TorBox's download hosts do.
+struct Files {
+    addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+}
+
+impl Files {
+    fn start(body: Vec<u8>) -> Files {
+        let ln = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = ln.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        std::thread::spawn(move || {
+            ln.set_nonblocking(true).unwrap();
+            while !stop_bg.load(Ordering::Relaxed) {
+                let Ok((mut s, _)) = ln.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let mut range = None;
+                loop {
+                    let mut l = String::new();
+                    if r.read_line(&mut l).unwrap_or(0) == 0 || l == "\r\n" {
+                        break;
+                    }
+                    if let Some(v) = l.to_ascii_lowercase().strip_prefix("range: bytes=") {
+                        let (a, b) = v.trim().split_once('-').unwrap();
+                        let end = b.parse::<usize>().unwrap_or(body.len() - 1);
+                        range = Some((a.parse::<usize>().unwrap(), end));
+                    }
+                }
+                let (a, b) = range.unwrap_or((0, body.len() - 1));
+                let b = b.min(body.len() - 1);
+                let head = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {a}-{b}/{}\r\nContent-Length: {}\r\nContent-Type: video/x-matroska\r\nConnection: close\r\n\r\n",
+                    body.len(),
+                    b + 1 - a
+                );
+                let _ = s.write_all(head.as_bytes());
+                let _ = s.write_all(&body[a..=b]);
+            }
+        });
+        Files { addr, stop }
+    }
+}
+
+impl Drop for Files {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+#[test]
+fn probing_reads_the_few_best_instant_releases_once_and_removes_what_it_added() {
+    let clip = Files::start(std::fs::read(data("clip.mkv")).unwrap());
+    let cdn = format!("http://{}/dl/clip.mkv", clip.addr);
+    let s = setup_full(
+        Arc::new(deepseek),
+        Arc::new(move |method: &str, path: &str, _: &str| {
+            let torrent = format!(
+                r#"{{"id":55,"name":"Arrival.2016","hash":"{H_IMAX}","size":264475,"progress":1,"download_state":"cached","cached":true,"download_finished":true,"download_present":true,"files":[{{"id":1,"name":"Arrival.2016/Arrival.2016.mkv","short_name":"Arrival.2016.mkv","size":264475}}]}}"#
+            );
+            if method == "POST" && path.starts_with("/v1/api/torrents/createtorrent") {
+                return Some(r#"{"success":true,"data":{"torrent_id":55,"hash":""}}"#.into());
+            }
+            if method == "POST" && path.starts_with("/v1/api/torrents/controltorrent") {
+                return Some(r#"{"success":true}"#.into());
+            }
+            if path.starts_with("/v1/api/torrents/mylist?id=55") {
+                return Some(format!(r#"{{"success":true,"data":{torrent}}}"#));
+            }
+            if path.starts_with("/v1/api/torrents/requestdl") {
+                return Some(format!(r#"{{"success":true,"data":"{cdn}"}}"#));
+            }
+            torbox(method, path, "")
+        }),
+    );
+    let a = s.http.addr();
+    let found = find(a, r#"{"kind":"movie","tmdb":329865}"#);
+    // Three instantly available releases, read after ranking; the uncached one never is.
+    assert_eq!(found.n("probed"), 3.0);
+    let releases = found.get("releases").unwrap().arr();
+    for r in releases {
+        let probed = r.get("facts").unwrap().get("probed").and_then(Value::bool);
+        assert_eq!(
+            probed == Some(true),
+            r.s("hash") != H_REMUX,
+            "{}",
+            r.to_json()
+        );
+    }
+    // What the file says wins over its name.
+    let read = releases.iter().find(|r| r.s("hash") == H_1080).unwrap();
+    assert_eq!(read.get("facts").unwrap().s("res"), "64p");
+    reason(&found);
+    // Each temporary torrent was removed again.
+    let torbox_log = s._fakes[0].seen();
+    let removed = torbox_log
+        .iter()
+        .filter(|l| l.starts_with("POST /v1/api/torrents/controltorrent"))
+        .count();
+    assert_eq!(removed, 3, "{torbox_log:?}");
+    assert!(torbox_log
+        .iter()
+        .filter(|l| l.contains("createtorrent"))
+        .all(|l| l.contains("add_only_if_cached")));
+
+    // Asked again, the same files aren't read twice.
+    let again = find(a, r#"{"kind":"movie","tmdb":329865}"#);
+    assert_eq!(again.n("probed"), 0.0);
 }
 
 #[test]
