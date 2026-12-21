@@ -14,7 +14,6 @@ use coreplayer::io::{
     CacheKey, CacheManager, CachedFile, HttpOptions, HttpSource, ReadTier, Renew, Source,
 };
 use std::collections::{HashMap, HashSet};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1551,25 +1550,9 @@ fn parse_api_json(bytes: &[u8]) -> Result<Value, String> {
     Ok(val)
 }
 
-fn has_control_char(s: &str) -> bool {
-    s.bytes().any(|b| b < 0x20 || b == 0x7f)
-}
-
-fn escape_curl(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
-}
-
-fn percent_encode(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
-}
+use crate::fetch::{
+    curl_request as curl_request_timeout, has_control_char, url_encode as percent_encode,
+};
 
 fn curl_request(
     url: &str,
@@ -1579,65 +1562,6 @@ fn curl_request(
     json_body: Option<&str>,
 ) -> Result<Vec<u8>, String> {
     curl_request_timeout(url, method, bearer, form, json_body, API_TIMEOUT_SECS)
-}
-
-fn curl_request_timeout(
-    url: &str,
-    method: &str,
-    bearer: Option<&str>,
-    form: Option<&[(String, String)]>,
-    json_body: Option<&str>,
-    timeout_secs: &str,
-) -> Result<Vec<u8>, String> {
-    if has_control_char(url) || bearer.is_some_and(has_control_char) {
-        return Err("control character in request".into());
-    }
-    let mut cfg = format!("url = \"{}\"\n", escape_curl(url));
-    cfg.push_str(&format!("request = \"{method}\"\n"));
-    if let Some(tok) = bearer {
-        cfg.push_str(&format!(
-            "header = \"Authorization: Bearer {}\"\n",
-            escape_curl(tok)
-        ));
-    }
-    if let Some(fields) = form {
-        for (k, v) in fields {
-            if has_control_char(k) || has_control_char(v) {
-                return Err("control character in form field".into());
-            }
-            cfg.push_str(&format!(
-                "form-string = \"{}={}\"\n",
-                escape_curl(k),
-                escape_curl(v)
-            ));
-        }
-    }
-    if let Some(body) = json_body {
-        cfg.push_str("header = \"Content-Type: application/json\"\n");
-        cfg.push_str(&format!("data-raw = \"{}\"\n", escape_curl(body)));
-    }
-    let mut child = Command::new("curl")
-        .args(["-sSL", "--max-time", timeout_secs, "--config", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("failed to run curl: {e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(cfg.as_bytes());
-    }
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("curl failed: {e}"))?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(if err.is_empty() {
-            "TorBox HTTP request failed".into()
-        } else {
-            format!("TorBox HTTP request failed: {err}")
-        });
-    }
-    Ok(out.stdout)
 }
 
 /// Parses Torrentio JSON streams into clean, video-only `Release` records.
@@ -1844,6 +1768,7 @@ fn parse_cropdetect(stderr: &str) -> Option<f64> {
 mod tests {
     use super::*;
     use std::io::Read;
+    use std::io::Write;
     use std::net::TcpListener;
 
     fn spawn_once(reply: String) -> String {

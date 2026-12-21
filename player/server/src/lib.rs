@@ -42,6 +42,7 @@ pub mod catalog;
 pub mod diag;
 pub mod discover;
 pub mod events;
+pub(crate) mod fetch;
 pub mod flow;
 pub mod hash;
 pub mod http;

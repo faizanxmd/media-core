@@ -45,6 +45,20 @@ impl Value {
         }
     }
 
+    /// Adds `k` only when `v` is non-empty.
+    pub fn push_nonempty(&mut self, k: &str, v: &str) {
+        if !v.is_empty() {
+            self.push(k, v);
+        }
+    }
+
+    /// Adds `k` only when `v` is `Some`.
+    pub fn push_some<T: Into<Value>>(&mut self, k: &str, v: Option<T>) {
+        if let Some(x) = v {
+            self.push(k, x);
+        }
+    }
+
     pub fn remove(&mut self, k: &str) {
         if let Value::Obj(m) = self {
             m.retain(|(n, _)| n != k);

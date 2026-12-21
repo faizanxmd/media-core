@@ -40,9 +40,7 @@ pub struct Head {
     pub url: String,
 }
 
-fn has_control_char(s: &str) -> bool {
-    s.bytes().any(|b| b < 0x20 || b == 0x7F)
-}
+use crate::fetch::{escape_curl, has_control_char};
 
 /// Checks `url`: an `http(s)://` link is fetched in part; a magnet only has its name read.
 pub fn probe(url: &str) -> Result<Value, (u16, String)> {
@@ -424,7 +422,7 @@ fn fetch(url: &str, from: u64, len: u64) -> CpResult<(Head, Vec<u8>)> {
     // The URL goes through stdin (`--config -`): never in `ps`, never read as an option.
     let cfg = format!(
         "url = \"{}\"\nrange = \"{}-{}\"\n",
-        url.replace('\\', "\\\\").replace('"', "\\\""),
+        escape_curl(url),
         from,
         from + len - 1
     );

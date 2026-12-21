@@ -166,7 +166,7 @@ impl Updates {
 
     /// Looks now (blocking).
     pub fn check(&self) {
-        let found = crate::tmdb::fetch_bytes(&self.url, None)
+        let found = crate::fetch::fetch_bytes(&self.url, None)
             .ok()
             .and_then(|b| String::from_utf8(b).ok())
             .and_then(|t| json::parse(&t).ok())

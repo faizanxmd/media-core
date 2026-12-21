@@ -6,13 +6,11 @@
 //! `TcpStream`, and `https://` shells out to `curl` with a 20 s timeout.
 
 use crate::catalog::{write_atomic_private, Catalog, Kind};
+use crate::fetch::{fetch_bytes, url_encode};
 use crate::json::{self, Value};
 use crate::names::norm_title;
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -1227,142 +1225,10 @@ fn unix_now() -> i64 {
         .map_or(0, |d| d.as_secs() as i64)
 }
 
-fn url_encode(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
-}
-
-// ---------- lightweight HTTP/HTTPS GET ----------
-
-fn has_control_char(s: &str) -> bool {
-    s.bytes().any(|b| b < 0x20 || b == 0x7F)
-}
-
-pub(crate) fn fetch_bytes(url: &str, bearer: Option<&str>) -> std::io::Result<Vec<u8>> {
-    if has_control_char(url) || bearer.is_some_and(has_control_char) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "control character in URL or header",
-        ));
-    }
-    if let Some(rest) = url.strip_prefix("http://") {
-        fetch_http(rest, bearer)
-    } else if url.starts_with("https://") {
-        fetch_https_curl(url, bearer)
-    } else {
-        Err(std::io::Error::other("unsupported URL scheme"))
-    }
-}
-
-fn fetch_https_curl(url: &str, bearer: Option<&str>) -> std::io::Result<Vec<u8>> {
-    if has_control_char(url) || bearer.is_some_and(has_control_char) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "control character in URL or header",
-        ));
-    }
-    // Pass URL and Authorization via stdin (`--config -`) so the API key never appears in `ps`.
-    let mut cfg = format!(
-        "url = \"{}\"\n",
-        url.replace('\\', "\\\\").replace('"', "\\\"")
-    );
-    if let Some(tok) = bearer {
-        cfg.push_str(&format!(
-            "header = \"Authorization: Bearer {}\"\n",
-            tok.replace('\\', "\\\\").replace('"', "\\\"")
-        ));
-    }
-    let mut child = Command::new("curl")
-        .args(["-fsSL", "--max-time", "20", "--config", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(cfg.as_bytes());
-    }
-    let out = child.wait_with_output()?;
-    if !out.status.success() {
-        return Err(std::io::Error::other("curl request failed"));
-    }
-    Ok(out.stdout)
-}
-
-fn fetch_http(rest: &str, bearer: Option<&str>) -> std::io::Result<Vec<u8>> {
-    const MAX_RESP: usize = 16 << 20;
-    let (hostport, path) = match rest.find('/') {
-        Some(i) => (&rest[..i], &rest[i..]),
-        None => (rest, "/"),
-    };
-    let addr_str = if hostport.contains(':') {
-        hostport.to_string()
-    } else {
-        format!("{hostport}:80")
-    };
-    let sock_addr = addr_str
-        .to_socket_addrs()?
-        .next()
-        .ok_or_else(|| std::io::Error::other("cannot resolve host"))?;
-    let mut sock = TcpStream::connect_timeout(&sock_addr, Duration::from_secs(5))?;
-    sock.set_read_timeout(Some(Duration::from_secs(10)))?;
-    sock.set_write_timeout(Some(Duration::from_secs(10)))?;
-
-    // HTTP/1.0 avoids Transfer-Encoding: chunked on Connection: close responses.
-    let mut req = format!("GET {path} HTTP/1.0\r\nHost: {hostport}\r\nConnection: close\r\n");
-    if let Some(tok) = bearer {
-        req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
-    }
-    req.push_str("\r\n");
-    sock.write_all(req.as_bytes())?;
-
-    let mut reader = BufReader::new(sock);
-    let mut status_line = String::new();
-    reader.read_line(&mut status_line)?;
-    let code: u16 = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
-    if !(200..300).contains(&code) {
-        return Err(std::io::Error::other(format!("HTTP {code}")));
-    }
-    let mut content_len: Option<usize> = None;
-    loop {
-        let mut line = String::new();
-        let n = reader.read_line(&mut line)?;
-        if n == 0 || line == "\r\n" || line == "\n" {
-            break;
-        }
-        if let Some((k, v)) = line.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("content-length") {
-                content_len = v.trim().parse().ok();
-            }
-        }
-    }
-    let mut body = Vec::new();
-    match content_len {
-        Some(n) if n <= MAX_RESP => {
-            body.resize(n, 0);
-            reader.read_exact(&mut body)?;
-        }
-        Some(_) => return Err(std::io::Error::other("response too large")),
-        None => {
-            reader.take(MAX_RESP as u64).read_to_end(&mut body)?;
-        }
-    }
-    Ok(body)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufRead, BufReader, Write};
 
     #[test]
     fn dates() {
