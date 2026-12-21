@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- Engine: a cloud link that is slow to answer (7 to 20 s) opens again instead of failing. A full disk cache no longer makes a film download several times over, and what is already loaded ahead of the viewer is kept after a seek or while another film is cached.
 - Engine: reuse HTTP connections for metadata, cloud requests and link probes, preserve large integer IDs in JSON, and reduce library and watch-history work during scans and startup.
 - Android TV and phone now share playback queue, resume, track selection and prewarming logic. Duplicate subtitle choices are numbered on both devices.
 - Engine and player: fix N+1 thumbnail queries on `/api/library`, fix duplicate JSON keys on AI-curated releases, simplify cloud cache memory-ring eviction to a single pass, unify Android and macOS player event/stats JSON and NAL bitstream helpers, and split monolithic engine/cache modules (`api`, `io/cached`, `session`, `releases`, `telemetry`, `diag`, `torbox`, `app`, `fetch`) into focused submodules.

@@ -33,14 +33,12 @@ blamed on Wi-Fi), and bytes the engine sent are never read as "watched".
 - [x] Failure report → simulator scenario (commands and timing; network conditions are comments only)
 - [x] Release metrics: startup, seek, engine open, rebuffer ratio, failures; version regressions
 - [x] Fast targeted check script (`scripts/check-fast.sh`) and agent evals (`scripts/agent-evals.sh`)
-- [ ] Timing-flaky under full-suite load, pass alone: `io::cached::tests::reopening_a_closing_file_takes_up_its_coordinator` (seen twice), `io::cached::tests::eviction_keeps_the_window_around_the_viewer` (seen once, 5/5 alone)
 
 ## 4. Data-informed playback
 
-Shadow mode first wherever real data is missing; nothing switched on from a guess.
+Nothing is switched on from a guess: measure with playback health first.
 
-- [x] Adaptive read-ahead in shadow mode (`shadow_read_ahead` in reports and health); **unvalidated**, not acting
-- [x] Next-episode prefetch in shadow mode (`shadow_prefetch` in health: precision, recall, lead); **unvalidated**, not acting
+- [x] Cloud read-ahead banks up to 1 GB on disk (replaced the 128 MB adaptive tuner and the shadow-mode trials)
 - [ ] Backward buffer
 - [ ] Source ranking, per-device compatibility, smarter eviction (needs real cache traces; the eviction code is too tied to live playback to shadow safely from synthetic data)
 - [x] Proactive health alerts (failed-start share, worse versions, dropped telemetry)
