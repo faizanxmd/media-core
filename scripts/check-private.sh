@@ -28,6 +28,11 @@ rules=(
 )
 skip='(scripts/check-private\.sh|android/gradle/wrapper/)'
 
+# Print the line numbers on stdin that match a PCRE. Perl, because macOS grep has no -P;
+# a check that cannot run must fail, never pass.
+matching_lines() { RE=$1 perl -ne 'BEGIN { $re = qr/$ENV{RE}/ } print "$.\n" if /$re/'; }
+command -v perl >/dev/null || { echo "check-private.sh needs perl" >&2; exit 2; }
+
 tmp=$(mktemp); trap 'rm -f "$tmp" "$tmp.l"' EXIT
 
 # collect "file:line:content" for whatever the mode covers
@@ -45,12 +50,13 @@ case "$mode" in
       /^\+\+\+ b\//{f=substr($0,7); next}
       /^\+[^+]/{print c "/" f ":" NR ":" substr($0,2)}' ;;
   *) echo "usage: $0 [--staged|--all|--history]" >&2; exit 2 ;;
-esac | grep -vP "^(\w+/)?$skip" > "$tmp"
+esac | SKIP="$skip" perl -ne 'BEGIN { $skip = qr/^(\w+\/)?$ENV{SKIP}/ } print unless /$skip/' > "$tmp" ||
+  { echo "check-private.sh could not read the files to check" >&2; exit 2; }
 
 out=""
 for r in "${rules[@]}"; do
   name=${r%%|*}; re=${r#*|}
-  hits=$(cut -d: -f3- "$tmp" | grep -nP -- "$re" | cut -d: -f1)
+  hits=$(cut -d: -f3- "$tmp" | matching_lines "$re") || { echo "check-private.sh: rule failed: $name" >&2; exit 2; }
   for n in $hits; do out+="private data ($name): $(sed -n "${n}p" "$tmp" | cut -d: -f1,2)"$'\n'; done
 done
 if [ -s "$deny" ]; then
