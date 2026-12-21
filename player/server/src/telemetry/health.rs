@@ -139,16 +139,17 @@ impl GroupStats {
     }
 
     pub(super) fn to_json(&self, ver: &str, plat: &str, src: &str) -> Value {
-        let mut g = Value::obj();
-        g.push("app_version", ver);
-        g.push("platform", plat);
-        g.push("source", src);
-        g.push("attempts", self.attempts as i64);
         let mut outcomes = Value::obj();
         for (o, n) in &self.outcomes {
             outcomes.push(o, *n as i64);
         }
-        g.push("outcomes", outcomes);
+        let mut g = crate::jobj! {
+            "app_version" => ver,
+            "platform" => plat,
+            "source" => src,
+            "attempts" => self.attempts as i64,
+            "outcomes" => outcomes,
+        };
         for (name, v) in [
             ("startup", &self.starts),
             ("seek", &self.seeks),
@@ -171,9 +172,7 @@ impl GroupStats {
             g.push("network_rate_p10", pct(&self.rates, 10));
             g.push("network_rate_p50", pct(&self.rates, 50));
         }
-        if let Some(n) = self.fallbacks {
-            g.push("upstream_fallback_attempts", n);
-        }
+        g.push_some("upstream_fallback_attempts", self.fallbacks);
         let (shown, dropped) = self.frames;
         if shown + dropped > 0 {
             let r = dropped as f64 / (shown + dropped) as f64;
@@ -244,10 +243,7 @@ pub(super) fn alerts(
 }
 
 fn alert(level: &str, message: String) -> Value {
-    let mut o = Value::obj();
-    o.push("level", level);
-    o.push("message", message);
-    o
+    crate::jobj! { "level" => level, "message" => message }
 }
 
 /// Fewest attempts on each side before two versions are compared.
@@ -283,11 +279,12 @@ pub(super) fn regressions(stats: &[(String, String, String, GroupStats)]) -> Val
         vs.sort_by_key(|(v, _)| version_key(v));
         let (new_v, new) = vs[vs.len() - 1];
         let (old_v, old) = vs[vs.len() - 2];
-        let mut o = Value::obj();
-        o.push("platform", plat);
-        o.push("source", src);
-        o.push("version", new_v);
-        o.push("against", old_v);
+        let mut o = crate::jobj! {
+            "platform" => plat,
+            "source" => src,
+            "version" => new_v,
+            "against" => old_v,
+        };
         if new.attempts < COMPARE_MIN || old.attempts < COMPARE_MIN {
             o.push("verdict", "not_enough_data");
             out.push(o);

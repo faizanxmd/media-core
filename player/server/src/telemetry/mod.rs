@@ -610,16 +610,15 @@ impl Telemetry {
     /// startup and seek time (median and 90th percentile, ms), the engine's open time, the
     /// share of playing time spent stalled, and versions that look worse than the one before.
     pub fn health(&self) -> Value {
-        let mut v = Value::obj();
-        v.push("enabled", self.enabled());
-        v.push("settings", self.settings().to_json());
-        v.push("dropped", self.dropped.load(Ordering::Relaxed) as i64);
+        let dropped = self.dropped.load(Ordering::Relaxed);
         let failed = self.writes.rows.load(Ordering::Relaxed);
-        v.push("write_failures", failed as i64);
-        let last = lock(&self.writes.last).clone();
-        if !last.is_empty() {
-            v.push("last_write_error", last);
-        }
+        let mut v = crate::jobj! {
+            "enabled" => self.enabled(),
+            "settings" => self.settings().to_json(),
+            "dropped" => dropped as i64,
+            "write_failures" => failed as i64,
+        };
+        v.push_nonempty("last_write_error", &lock(&self.writes.last));
         let rows = self.read().map(|c| health_rows(&c)).unwrap_or_default();
         let mut by: std::collections::BTreeMap<(String, String, String), Vec<&HealthRow>> =
             Default::default();
@@ -635,18 +634,9 @@ impl Telemetry {
             groups.push(st.to_json(&ver, &plat, &src));
             stats.push((ver, plat, src, st));
         }
-        v.push("groups", groups);
         let regs = regressions(&stats);
-        v.push(
-            "alerts",
-            alerts(
-                &rows,
-                &regs,
-                self.dropped.load(Ordering::Relaxed),
-                failed,
-                day_now(),
-            ),
-        );
+        v.push("groups", groups);
+        v.push("alerts", alerts(&rows, &regs, dropped, failed, day_now()));
         v.push("regressions", regs);
         v.push(
             "unfinished",
@@ -658,10 +648,8 @@ impl Telemetry {
     /// Playback health rows as kept, newest first: the last `days` days, at most `limit`
     /// rows (1-2000). Unknown figures are left out of a row rather than shown as 0.
     pub fn attempts(&self, days: u32, limit: u32) -> Value {
-        let mut v = Value::obj();
         let Some(c) = self.read() else {
-            v.push("attempts", Vec::<Value>::new());
-            return v;
+            return crate::jobj! { "attempts" => Vec::<Value>::new() };
         };
         let since = day_now() - i64::from(days.clamp(1, 3650)) + 1;
         let rows: Vec<Value> = c
@@ -690,22 +678,16 @@ impl Telemetry {
                 .collect()
             })
             .unwrap_or_default();
-        v.push("attempts", rows);
-        v
+        crate::jobj! { "attempts" => rows }
     }
 
     /// One profile's viewing: per title, time watched and what happened; with `title`, also
     /// a 50-step heatmap of how often each part was watched. Only opted-in profiles have any.
     pub fn viewing(&self, profile: &str, title: Option<&str>) -> Value {
-        let mut v = Value::obj();
-        v.push("profile", profile);
-        v.push(
-            "collecting",
-            self.settings()
-                .viewing_profiles
-                .iter()
-                .any(|p| p == profile),
-        );
+        let mut v = crate::jobj! {
+            "profile" => profile,
+            "collecting" => self.settings().viewing_profiles.iter().any(|p| p == profile),
+        };
         let Some(c) = self.read() else {
             v.push("titles", Vec::<Value>::new());
             return v;
@@ -733,10 +715,11 @@ impl Telemetry {
         let mut seen = HashSet::new();
         let mut list = Vec::new();
         let mut row = |t: &str, watched: i64, dur: i64| {
-            let mut o = Value::obj();
-            o.push("title", t);
-            o.push("watched_ms", watched);
-            o.push("duration_ms", dur);
+            let mut o = crate::jobj! {
+                "title" => t,
+                "watched_ms" => watched,
+                "duration_ms" => dur,
+            };
             for k in [
                 "pause",
                 "seek_forward",
@@ -769,9 +752,7 @@ impl Telemetry {
         v.push("titles", list);
         v.push("choices", choices(&c, profile));
         v.push("browsing", browsing(&c, profile));
-        if let Some(t) = title {
-            v.push("heatmap", heatmap(&c, profile, t));
-        }
+        v.push_some("heatmap", title.map(|t| heatmap(&c, profile, t)));
         v
     }
 }

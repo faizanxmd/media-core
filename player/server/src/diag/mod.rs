@@ -140,14 +140,9 @@ impl UpShare {
     }
 
     fn to_json(self) -> Value {
-        let mut o = Value::obj();
-        o.push("requests", self.requests);
-        if let Some(ms) = self.first_byte_ms() {
-            o.push("first_byte_ms", ms);
-        }
-        if let Some(ms) = self.first_byte_ms_last {
-            o.push("first_byte_last_ms", ms);
-        }
+        let mut o = crate::jobj! { "requests" => self.requests };
+        o.push_some("first_byte_ms", self.first_byte_ms());
+        o.push_some("first_byte_last_ms", self.first_byte_ms_last);
         o.push("timeouts", self.timeouts);
         o.push("fallbacks", self.fallbacks);
         o.push("reconnects", self.reconnects);
@@ -937,12 +932,15 @@ fn health_row(
 }
 
 fn coverage_json(c: CacheCoverage) -> Value {
-    let mut o = Value::obj();
-    o.push("cached_bytes", c.cached_bytes as i64);
-    o.push("total_bytes", c.total_bytes as i64);
+    let mut o = crate::jobj! {
+        "cached_bytes" => c.cached_bytes as i64,
+        "total_bytes" => c.total_bytes as i64,
+    };
     if c.total_bytes > 0 {
-        let pct = (c.cached_bytes as f64 / c.total_bytes as f64 * 1000.0).round() / 10.0;
-        o.push("pct", pct);
+        o.push(
+            "pct",
+            (c.cached_bytes as f64 / c.total_bytes as f64 * 1000.0).round() / 10.0,
+        );
     }
     o.push("mem_bytes", c.mem_bytes as i64);
     o.push("disk_degraded", c.disk_degraded);
@@ -950,14 +948,9 @@ fn coverage_json(c: CacheCoverage) -> Value {
 }
 
 fn engine_json(e: &EngineRec, now: Instant) -> Value {
-    let mut o = Value::obj();
-    o.push("conn", e.conn as i64);
-    if let Some(d) = &e.device {
-        o.push("device", d.as_str());
-    }
-    if let Some(aid) = &e.attempt {
-        o.push("attempt_id", aid.as_str());
-    }
+    let mut o = crate::jobj! { "conn" => e.conn as i64 };
+    o.push_some("device", e.device.as_deref());
+    o.push_some("attempt_id", e.attempt.as_deref());
     o.push("path", e.path.as_str());
     o.push(
         "opened_s_ago",
@@ -970,26 +963,16 @@ fn engine_json(e: &EngineRec, now: Instant) -> Value {
             o.push("session_id", s.session as i64);
             o.push("open_ms", s.open_ms as i64);
             o.push("warmth", s.warmth);
-            if let Some(c) = s.cached {
-                o.push("cached", c);
-            }
-            if let Some(ms) = s.source_ms {
-                o.push("source_ms", ms as i64);
-            }
-            if let Some(cov) = s.cache_before {
-                o.push("cache_before", coverage_json(cov));
-            }
-            if let Some(cov) = e.cache_after {
-                o.push("cache_after", coverage_json(cov));
-            }
+            o.push_some("cached", s.cached);
+            o.push_some("source_ms", s.source_ms.map(|ms| ms as i64));
+            o.push_some("cache_before", s.cache_before.map(coverage_json));
+            o.push_some("cache_after", e.cache_after.map(coverage_json));
             if let Some((disk_b, mem_b, net_b)) = e.io_bytes() {
                 o.push("disk_bytes", disk_b as i64);
                 o.push("mem_bytes", mem_b as i64);
                 o.push("net_bytes", net_b as i64);
             }
-            if let Some(u) = e.upstream() {
-                o.push("upstream", u.to_json());
-            }
+            o.push_some("upstream", e.upstream().map(UpShare::to_json));
             if s.kind == "http" {
                 o.push("requests", e.requests as i64);
                 o.push("bytes_asked", e.bytes_asked as i64);

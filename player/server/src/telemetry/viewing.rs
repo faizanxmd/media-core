@@ -212,12 +212,7 @@ pub(super) fn choices(c: &Connection, profile: &str) -> Value {
     Value::Arr(
         rows.into_iter()
             .map(|(k, val, picked, auto)| {
-                let mut o = Value::obj();
-                o.push("kind", k);
-                o.push("value", val);
-                o.push("picked", picked);
-                o.push("auto", auto);
-                o
+                crate::jobj! { "kind" => k, "value" => val, "picked" => picked, "auto" => auto }
             })
             .collect(),
     )
@@ -232,28 +227,16 @@ pub(super) fn browsing(c: &Connection, profile: &str) -> Value {
             .flatten()
             .unwrap_or(0)
     };
-    let mut o = Value::obj();
-    o.push(
-        "pages",
-        one("SELECT COUNT(*) FROM prefs WHERE profile = ?1 AND kind = 'page'"),
-    );
-    o.push(
-        "searches",
-        one("SELECT COUNT(*) FROM prefs WHERE profile = ?1 AND kind = 'search'"),
-    );
-    o.push(
-        "empty_searches",
-        one("SELECT COUNT(*) FROM prefs WHERE profile = ?1 AND kind = 'search' AND flag = 0"),
-    );
-    o.push(
-        "opened_not_played",
-        one(
+    crate::jobj! {
+        "pages" => one("SELECT COUNT(*) FROM prefs WHERE profile = ?1 AND kind = 'page'"),
+        "searches" => one("SELECT COUNT(*) FROM prefs WHERE profile = ?1 AND kind = 'search'"),
+        "empty_searches" => one("SELECT COUNT(*) FROM prefs WHERE profile = ?1 AND kind = 'search' AND flag = 0"),
+        "opened_not_played" => one(
             "SELECT COUNT(DISTINCT title) FROM prefs WHERE profile = ?1 AND kind = 'page'
              AND title NOT IN (SELECT title FROM intervals WHERE profile = ?1)
              AND title NOT IN (SELECT title FROM view_events WHERE profile = ?1)",
         ),
-    );
-    o
+    }
 }
 
 /// How many times each fiftieth of the film was watched (whole passes, by overlap).

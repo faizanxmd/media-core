@@ -105,19 +105,13 @@ impl EnrichedMeta {
     pub(super) fn to_json(&self) -> Value {
         let mut o = Value::obj();
         if let Some(ref t) = self.title {
-            if !t.is_empty() {
-                o.push("title", t.as_str());
-            }
+            o.push_nonempty("title", t);
         }
         if self.year > 0 {
             o.push("year", self.year as i64);
         }
-        if let Some(ref m) = self.tmdb {
-            o.push("tmdb", m.clone());
-        }
-        if let Some(ref info) = self.media {
-            o.push("media", info.clone());
-        }
+        o.push_some("tmdb", self.tmdb.clone());
+        o.push_some("media", self.media.clone());
         o
     }
 
@@ -155,13 +149,14 @@ impl LibraryItem {
         } else {
             self.year
         };
-        let mut v = Value::obj();
-        v.push("id", self.id.as_str());
-        v.push("type", "movie");
-        v.push("source", "torbox");
-        v.push("torrent_id", self.torrent_id as i64);
-        v.push("file_id", self.file_id as i64);
-        v.push("title", clean_title);
+        let mut v = crate::jobj! {
+            "id" => self.id.as_str(),
+            "type" => "movie",
+            "source" => "torbox",
+            "torrent_id" => self.torrent_id as i64,
+            "file_id" => self.file_id as i64,
+            "title" => clean_title,
+        };
         if clean_year > 0 {
             v.push("year", clean_year as i64);
         }
@@ -173,12 +168,8 @@ impl LibraryItem {
             v.push("info", probed_info.clone());
         } else if !self.res.is_empty() || !self.hdr.is_empty() {
             let mut info = Value::obj();
-            if !self.res.is_empty() {
-                info.push("res", self.res.as_str());
-            }
-            if !self.hdr.is_empty() {
-                info.push("hdr", self.hdr.as_str());
-            }
+            info.push_nonempty("res", &self.res);
+            info.push_nonempty("hdr", &self.hdr);
             v.push("info", info);
         }
         let has_tmdb = enriched.tmdb.is_some();
@@ -189,17 +180,16 @@ impl LibraryItem {
                 }
                 m
             }
-            None => {
-                let mut m = Value::obj();
-                m.push("title", clean_title);
-                m.push("overview", format!("TorBox Cloud · {}", self.file_name));
-                m
-            }
+            None => crate::jobj! {
+                "title" => clean_title,
+                "overview" => format!("TorBox Cloud · {}", self.file_name),
+            },
         };
         v.push("meta", meta);
-        if let Some(s) = watch.get(&self.id) {
-            v.push("watch", s.to_json());
-        }
+        v.push_some(
+            "watch",
+            watch.get(&self.id).map(crate::watch::WState::to_json),
+        );
         if admin {
             v.push("file", self.file_name.as_str());
             v.push(
@@ -224,21 +214,15 @@ pub fn stream_key(torrent_id: u64, file_id: u64) -> String {
 /// leading slash) into `(torrent_id, file_id)`.
 pub fn parse_stream_path(path: &str) -> Option<(u64, u64)> {
     let trimmed = path.trim_start_matches('/');
-    if let Some(rest) = trimmed.strip_prefix("torbox/") {
-        let (tid, fid) = rest.split_once('/')?;
-        if fid.contains('/') {
-            return None;
-        }
-        return Some((tid.parse().ok()?, fid.parse().ok()?));
+    let (rest, sep) = trimmed
+        .strip_prefix("torbox/")
+        .map(|r| (r, '/'))
+        .or_else(|| trimmed.strip_prefix("tb_").map(|r| (r, '_')))?;
+    let (tid, fid) = rest.split_once(sep)?;
+    if fid.contains(sep) || fid.contains('/') {
+        return None;
     }
-    if let Some(rest) = trimmed.strip_prefix("tb_") {
-        let (tid, fid) = rest.split_once('_')?;
-        if fid.contains('_') || fid.contains('/') {
-            return None;
-        }
-        return Some((tid.parse().ok()?, fid.parse().ok()?));
-    }
-    None
+    Some((tid.parse().ok()?, fid.parse().ok()?))
 }
 
 pub(super) fn parse_torrent(v: &Value) -> Option<Torrent> {

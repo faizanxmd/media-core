@@ -54,6 +54,46 @@ impl SpanTrack {
     }
 }
 
+#[derive(Default)]
+struct QoeState {
+    stall: SpanTrack,
+    nav: SpanTrack,
+    pause: SpanTrack,
+    warning: SpanTrack,
+    freeze: SpanTrack,
+    spinner_spans: Vec<(i64, i64)>,
+    open_spinner: Option<(i64, bool)>,
+    open_net: Option<i64>,
+    nav_starts: Vec<(i64, Option<i64>, Option<i64>)>,
+    viewing_stalls: i64,
+    warning_count: i64,
+    freeze_count: i64,
+    confirmed_net_events: i64,
+}
+
+impl QoeState {
+    fn close_all(&mut self, ms: i64) {
+        self.stall.end(ms);
+        self.nav.end(ms);
+        self.pause.end(ms);
+        self.warning.end(ms);
+        if let Some(iv) = self.freeze.end(ms) {
+            self.stall.spans.push(iv);
+        }
+        if let Some((s, is_nav)) = self.open_spinner.take() {
+            self.spinner_spans.push((s, ms));
+            if !is_nav {
+                self.stall.spans.push((s, ms));
+            }
+        }
+        if let Some(s) = self.open_net.take() {
+            if self.nav.open.is_none() {
+                self.stall.spans.push((s, ms));
+            }
+        }
+    }
+}
+
 /// Computes a deterministic Quality of Experience summary from an attempt's client report
 /// and linked engine connections. Never invents zeros for unavailable metrics: missing
 /// signals stay omitted / `unknown`.
@@ -84,48 +124,7 @@ pub(super) fn qoe_summary(client: &Value, engines: &[Value]) -> Value {
         .get("ui_telemetry")
         .and_then(Value::bool)
         .unwrap_or(false);
-
-    let (mut stall, mut nav, mut pause) = (
-        SpanTrack::default(),
-        SpanTrack::default(),
-        SpanTrack::default(),
-    );
-    let (mut warning, mut freeze) = (SpanTrack::default(), SpanTrack::default());
-    let mut spinner_spans: Vec<(i64, i64)> = Vec::new();
-    let mut open_spinner: Option<(i64, bool)> = None;
-    let mut open_net: Option<i64> = None;
-    let mut nav_starts: Vec<(i64, Option<i64>, Option<i64>)> = Vec::new();
-    let (mut viewing_stalls, mut warning_count, mut freeze_count, mut confirmed_net_events) =
-        (0i64, 0i64, 0i64, 0i64);
-
-    let close_all = |ms: i64,
-                     stall: &mut SpanTrack,
-                     nav: &mut SpanTrack,
-                     pause: &mut SpanTrack,
-                     warning: &mut SpanTrack,
-                     freeze: &mut SpanTrack,
-                     spinner_spans: &mut Vec<(i64, i64)>,
-                     open_spinner: &mut Option<(i64, bool)>,
-                     open_net: &mut Option<i64>| {
-        stall.end(ms);
-        nav.end(ms);
-        pause.end(ms);
-        warning.end(ms);
-        if let Some(iv) = freeze.end(ms) {
-            stall.spans.push(iv);
-        }
-        if let Some((s, is_nav)) = open_spinner.take() {
-            spinner_spans.push((s, ms));
-            if !is_nav {
-                stall.spans.push((s, ms));
-            }
-        }
-        if let Some(s) = open_net.take() {
-            if nav.open.is_none() {
-                stall.spans.push((s, ms));
-            }
-        }
-    };
+    let mut st = QoeState::default();
 
     for ev in events {
         let a = ev.arr();
@@ -141,56 +140,54 @@ pub(super) fn qoe_summary(client: &Value, engines: &[Value]) -> Value {
 
         match kind {
             "seek" | "skip" | "commit_scrub" => {
-                stall.end(ms);
-                nav.restart(ms);
-                nav_starts.push((ms, None, None));
+                st.stall.end(ms);
+                st.nav.restart(ms);
+                st.nav_starts.push((ms, None, None));
             }
             "seek_frame" => {
-                if let Some(last) = nav_starts.last_mut().filter(|l| l.1.is_none()) {
+                if let Some(last) = st.nav_starts.last_mut().filter(|l| l.1.is_none()) {
                     last.1 = Some(ms);
                 }
             }
             "stall" => {
-                viewing_stalls += 1;
-                stall.start(ms);
+                st.viewing_stalls += 1;
+                st.stall.start(ms);
             }
             "phase" if phase_name == "ready" => {
-                stall.end(ms);
-                nav.end(ms);
-                if let Some(last) = nav_starts.last_mut().filter(|l| l.2.is_none()) {
+                st.stall.end(ms);
+                st.nav.end(ms);
+                if let Some(last) = st.nav_starts.last_mut().filter(|l| l.2.is_none()) {
                     last.2 = Some(ms);
                 }
             }
             "phase" if matches!(phase_name, "ended" | "failed") => {
-                stall.end(ms);
-                nav.end(ms);
+                st.stall.end(ms);
+                st.nav.end(ms);
             }
-            "pause" => pause.start(ms),
+            "pause" => st.pause.start(ms),
             "play" => {
-                pause.end(ms);
+                st.pause.end(ms);
             }
             "network" if phase_name == "trouble" => {
-                confirmed_net_events += 1;
-                if open_net.is_none() {
-                    open_net = Some(ms);
-                }
+                st.confirmed_net_events += 1;
+                st.open_net.get_or_insert(ms);
             }
             "network" if phase_name == "recovered" => {
-                if let Some(s) = open_net.take() {
-                    if nav.open.is_none() {
-                        stall.spans.push((s, ms));
+                if let Some(s) = st.open_net.take() {
+                    if st.nav.open.is_none() {
+                        st.stall.spans.push((s, ms));
                     }
                 }
             }
             "ui_spinner" => {
                 ui_reported = true;
-                if detail.starts_with("shown") && open_spinner.is_none() {
-                    open_spinner = Some((ms, detail.contains("|nav")));
+                if detail.starts_with("shown") && st.open_spinner.is_none() {
+                    st.open_spinner = Some((ms, detail.contains("|nav")));
                 } else if detail.starts_with("hidden") {
-                    if let Some((s, is_nav)) = open_spinner.take() {
-                        spinner_spans.push((s, ms));
+                    if let Some((s, is_nav)) = st.open_spinner.take() {
+                        st.spinner_spans.push((s, ms));
                         if !is_nav {
-                            stall.spans.push((s, ms));
+                            st.stall.spans.push((s, ms));
                         }
                     }
                 }
@@ -198,51 +195,31 @@ pub(super) fn qoe_summary(client: &Value, engines: &[Value]) -> Value {
             "ui_warning" => {
                 ui_reported = true;
                 if detail.starts_with("shown") {
-                    warning_count += 1;
-                    warning.restart(ms);
+                    st.warning_count += 1;
+                    st.warning.restart(ms);
                 } else if detail.starts_with("hidden") {
-                    warning.end(ms);
+                    st.warning.end(ms);
                 }
             }
             "ui_freeze" => {
                 ui_reported = true;
                 if detail.starts_with("started") {
-                    freeze_count += 1;
-                    freeze.start(ms);
+                    st.freeze_count += 1;
+                    st.freeze.start(ms);
                 } else if detail.starts_with("ended") {
-                    if let Some(iv) = freeze.end(ms) {
-                        stall.spans.push(iv);
+                    if let Some(iv) = st.freeze.end(ms) {
+                        st.stall.spans.push(iv);
                     }
                 }
             }
-            "close" => close_all(
-                ms,
-                &mut stall,
-                &mut nav,
-                &mut pause,
-                &mut warning,
-                &mut freeze,
-                &mut spinner_spans,
-                &mut open_spinner,
-                &mut open_net,
-            ),
+            "close" => st.close_all(ms),
             _ => {}
         }
     }
-    close_all(
-        end_ms,
-        &mut stall,
-        &mut nav,
-        &mut pause,
-        &mut warning,
-        &mut freeze,
-        &mut spinner_spans,
-        &mut open_spinner,
-        &mut open_net,
-    );
+    st.close_all(end_ms);
 
-    let merged_interruptions = merge_intervals(stall.spans);
-    let merged_nav = merge_intervals(nav.spans);
+    let merged_interruptions = merge_intervals(st.stall.spans);
+    let merged_nav = merge_intervals(st.nav.spans);
     let reported_stall_ms = client
         .get("stall_ms")
         .and_then(Value::num)
@@ -263,17 +240,20 @@ pub(super) fn qoe_summary(client: &Value, engines: &[Value]) -> Value {
         client
             .get("stalls")
             .and_then(Value::num)
-            .map_or(viewing_stalls, |n| (n.max(0.0) as i64).max(viewing_stalls)),
+            .map_or(st.viewing_stalls, |n| {
+                (n.max(0.0) as i64).max(st.viewing_stalls)
+            }),
     );
-    q.push("navigation_count", nav_starts.len() as i64);
+    q.push("navigation_count", st.nav_starts.len() as i64);
     q.push("navigation_ms", intervals_total(&merged_nav));
 
     let (mut seek_to_frame, mut time_to_sustained) = (Vec::new(), Vec::new());
-    for (idx, &(start, sf, ready)) in nav_starts.iter().enumerate() {
+    for (idx, &(start, sf, ready)) in st.nav_starts.iter().enumerate() {
         if let Some(f) = sf {
             seek_to_frame.push((f - start).max(0));
         }
-        let next_nav = nav_starts
+        let next_nav = st
+            .nav_starts
             .get(idx + 1)
             .map_or(end_ms, |(ns, _, _)| *ns)
             .max(start);
@@ -288,7 +268,13 @@ pub(super) fn qoe_summary(client: &Value, engines: &[Value]) -> Value {
                 candidate = ie.min(next_nav);
             }
             let until = candidate.saturating_add(SUSTAINED_WINDOW_MS);
-            if until <= next_nav && !pause.spans.iter().any(|&(s, e)| s < until && e > candidate) {
+            if until <= next_nav
+                && !st
+                    .pause
+                    .spans
+                    .iter()
+                    .any(|&(s, e)| s < until && e > candidate)
+            {
                 time_to_sustained.push((candidate - start).max(0));
             }
         }
@@ -311,7 +297,7 @@ pub(super) fn qoe_summary(client: &Value, engines: &[Value]) -> Value {
         let mut breaks = Vec::new();
         breaks.extend_from_slice(&merged_interruptions);
         breaks.extend_from_slice(&merged_nav);
-        breaks.extend_from_slice(&pause.spans);
+        breaks.extend_from_slice(&st.pause.spans);
         let (mut cur, mut best) = (ff, 0i64);
         for (bs, be) in merge_intervals(breaks) {
             if be <= ff {
@@ -330,8 +316,8 @@ pub(super) fn qoe_summary(client: &Value, engines: &[Value]) -> Value {
     let net_trouble = client
         .get("network_trouble")
         .and_then(Value::num)
-        .map(|n| (n.max(0.0) as i64).max(confirmed_net_events))
-        .unwrap_or(confirmed_net_events);
+        .map(|n| (n.max(0.0) as i64).max(st.confirmed_net_events))
+        .unwrap_or(st.confirmed_net_events);
     q.push("confirmed_network_trouble", net_trouble);
     if let Some(vs) = client.get("video_stalls").and_then(Value::num) {
         q.push("decoder_stalls", vs.max(0.0) as i64);
@@ -348,17 +334,17 @@ pub(super) fn qoe_summary(client: &Value, engines: &[Value]) -> Value {
         q.push("ui_telemetry", "reported");
         q.push(
             "ui_spinner_ms",
-            intervals_total(&merge_intervals(spinner_spans)),
+            intervals_total(&merge_intervals(st.spinner_spans)),
         );
-        q.push("ui_warning_count", warning_count);
+        q.push("ui_warning_count", st.warning_count);
         q.push(
             "ui_warning_ms",
-            intervals_total(&merge_intervals(warning.spans)),
+            intervals_total(&merge_intervals(st.warning.spans)),
         );
-        q.push("ui_freeze_count", freeze_count);
+        q.push("ui_freeze_count", st.freeze_count);
         q.push(
             "ui_freeze_ms",
-            intervals_total(&merge_intervals(freeze.spans)),
+            intervals_total(&merge_intervals(st.freeze.spans)),
         );
     } else {
         q.push("ui_telemetry", "unknown");

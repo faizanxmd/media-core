@@ -25,11 +25,8 @@ fn attempt_key(a: &Attempt) -> String {
 
 impl Snapshot {
     pub(super) fn attempt(a: &Attempt, now: Instant) -> Self {
-        let mut o = Value::obj();
-        o.push("attempt", a.id.as_str());
-        if let Some(d) = &a.device {
-            o.push("device", d.as_str());
-        }
+        let mut o = crate::jobj! { "attempt" => a.id.as_str() };
+        o.push_some("device", a.device.as_deref());
         o.push("platform", a.platform.as_str());
         o.push("app_version", a.app_version.as_str());
         o.push("path", a.path.as_str());
@@ -276,11 +273,7 @@ pub(super) fn combine(
             recent.push(o);
         }
     }
-    let mut v = Value::obj();
-    v.push("live", live);
-    v.push("recent", recent);
-    v.push("engine_only", unclaimed);
-    v
+    crate::jobj! { "live" => live, "recent" => recent, "engine_only" => unclaimed }
 }
 
 #[cfg(test)]

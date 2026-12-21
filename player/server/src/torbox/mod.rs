@@ -383,43 +383,10 @@ impl TorBox {
         file_name: &str,
         guessed: &str,
     ) -> Option<(String, i32)> {
-        let key = self
-            .deepseek_key
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone()?;
         let sys = "Extract the clean official English movie title and 4-digit release year from a torrent filename (translate foreign titles like Russian/Japanese/French/Hindi into their official English TMDB title). Return ONLY JSON: {\"title\":\"English Title\",\"year\":2016}";
         let usr = format!("Filename: {file_name}\nGuessed: {guessed}");
-        let mut sm = Value::obj();
-        sm.push("role", "system");
-        sm.push("content", sys);
-        let mut um = Value::obj();
-        um.push("role", "user");
-        um.push("content", usr);
-        let mut rf = Value::obj();
-        rf.push("type", "json_object");
-        let mut body = Value::obj();
-        body.push("model", DEEPSEEK_MODEL);
-        body.push("temperature", 0.0);
-        body.push("response_format", rf);
-        body.push("messages", Value::Arr(vec![sm, um]));
-        let raw = curl_request_timeout(
-            &self.deepseek_url,
-            "POST",
-            Some(&key),
-            None,
-            Some(&body.to_json()),
-            "20",
-        )
-        .ok()?;
-        let root = json::parse(std::str::from_utf8(&raw).ok()?).ok()?;
-        let content = root
-            .get("choices")
-            .and_then(|c| c.arr().first())
-            .and_then(|c| c.get("message"))
-            .map(|m| m.s("content"))
-            .unwrap_or("")
-            .trim();
+        let raw = self.ask_deepseek_json(sys, &usr, 256, "20").ok()?;
+        let content = raw.trim();
         let clean = content
             .strip_prefix("```json")
             .or_else(|| content.strip_prefix("```"))
@@ -430,10 +397,7 @@ impl TorBox {
             .trim();
         let parsed = json::parse(clean).ok()?;
         let t = parsed.s("title").trim();
-        if t.is_empty() {
-            return None;
-        }
-        Some((t.to_string(), parsed.n("year") as i32))
+        (!t.is_empty()).then(|| (t.to_string(), parsed.n("year") as i32))
     }
 
     fn save_enrich_disk(&self) {
@@ -475,23 +439,17 @@ impl TorBox {
             .unwrap_or_else(|p| p.into_inner())
             .clone()
             .ok_or_else(|| "DeepSeek is not set up".to_string())?;
-        let mut sm = Value::obj();
-        sm.push("role", "system");
-        sm.push("content", system);
-        let mut um = Value::obj();
-        um.push("role", "user");
-        um.push("content", user);
-        let mut rf = Value::obj();
-        rf.push("type", "json_object");
-        let mut thinking = Value::obj();
-        thinking.push("type", "disabled");
-        let mut body = Value::obj();
-        body.push("model", DEEPSEEK_MODEL);
-        body.push("thinking", thinking);
-        body.push("max_tokens", max_tokens);
-        body.push("temperature", 0.0);
-        body.push("response_format", rf);
-        body.push("messages", Value::Arr(vec![sm, um]));
+        let body = crate::jobj! {
+            "model" => DEEPSEEK_MODEL,
+            "thinking" => crate::jobj! { "type" => "disabled" },
+            "max_tokens" => max_tokens,
+            "temperature" => 0.0,
+            "response_format" => crate::jobj! { "type" => "json_object" },
+            "messages" => vec![
+                crate::jobj! { "role" => "system", "content" => system },
+                crate::jobj! { "role" => "user", "content" => user },
+            ],
+        };
         let raw = curl_request_timeout(
             &self.deepseek_url,
             "POST",
@@ -573,17 +531,7 @@ impl TorBox {
         if !t.ready {
             return None;
         }
-        let pref = r.filename.trim();
-        let file = (!pref.is_empty())
-            .then(|| {
-                t.files.iter().find(|f| {
-                    f.is_video
-                        && (f.short_name.eq_ignore_ascii_case(pref)
-                            || f.name.eq_ignore_ascii_case(pref))
-                })
-            })
-            .flatten()
-            .or_else(|| t.files.iter().find(|f| f.is_video))?;
+        let file = pick_video_file(&t, &r.filename)?;
         let dl_url = self.request_dl_resolved(tid, file.id, true).ok()?;
         let probed = crate::probe::probe(&dl_url).ok()?;
         let media = probed.get("media").cloned()?;
@@ -724,6 +672,14 @@ impl TorBox {
     /// so playback, thumbnails and prewarming fetch each byte once; returns the source, the
     /// cached file and its cache key. Without a cache (`MEDIA_CORE_CACHE=0`) or an identity,
     /// straight from TorBox's link as before.
+    fn renewer(self: &Arc<TorBox>, torrent_id: u64, file_id: u64) -> Renew {
+        let tb = Arc::clone(self);
+        Renew(Arc::new(move || {
+            tb.request_dl_resolved(torrent_id, file_id, true)
+                .map_err(CpError::Refused)
+        }))
+    }
+
     pub fn open_cached_or_direct_source(
         self: &Arc<TorBox>,
         cache: Option<&Arc<CacheManager>>,
@@ -741,13 +697,8 @@ impl TorBox {
         let link = self
             .request_dl_resolved(torrent_id, file_id, false)
             .map_err(CpError::Refused)?;
-        let tb = Arc::clone(self);
-        let renew = Renew(Arc::new(move || {
-            tb.request_dl_resolved(torrent_id, file_id, true)
-                .map_err(CpError::Refused)
-        }));
         let opts = HttpOptions {
-            renew: Some(renew),
+            renew: Some(self.renewer(torrent_id, file_id)),
             ..cache.config().http.clone()
         };
         let key = format!("tb_{hash}_{file_id}");
@@ -938,16 +889,11 @@ impl TorBox {
         let link = self
             .request_dl_resolved(torrent_id, file_id, false)
             .map_err(CpError::Refused)?;
-        let tb = Arc::clone(self);
-        let renew = Renew(Arc::new(move || {
-            tb.request_dl_resolved(torrent_id, file_id, true)
-                .map_err(CpError::Refused)
-        }));
         let opts = HttpOptions {
             block: STREAM_BLOCK,
             cache: STREAM_CACHE_BYTES,
             read_ahead: STREAM_READ_AHEAD,
-            renew: Some(renew),
+            renew: Some(self.renewer(torrent_id, file_id)),
             ..HttpOptions::default()
         };
         HttpSource::open(&link, opts).map(Arc::new)
@@ -1027,9 +973,7 @@ impl TorBox {
     /// Deletes a torrent from the TorBox account to free up cloud slots.
     pub fn delete_torrent(&self, torrent_id: u64) -> Result<(), String> {
         let url = format!("{}/v1/api/torrents/controltorrent", self.base);
-        let mut payload = Value::obj();
-        payload.push("torrent_id", torrent_id as i64);
-        payload.push("operation", "delete");
+        let payload = crate::jobj! { "torrent_id" => torrent_id as i64, "operation" => "delete" };
         let body = curl_request(
             &url,
             "POST",
@@ -1181,18 +1125,7 @@ impl TorBox {
                 download_url: None,
             });
         }
-        let pref = preferred_filename.trim();
-        let chosen = (!pref.is_empty())
-            .then(|| {
-                t.files.iter().find(|f| {
-                    f.is_video
-                        && (f.short_name.eq_ignore_ascii_case(pref)
-                            || f.name.eq_ignore_ascii_case(pref))
-                })
-            })
-            .flatten()
-            .or_else(|| t.files.iter().find(|f| f.is_video))
-            .or_else(|| t.files.first());
+        let chosen = pick_video_file(&t, preferred_filename).or_else(|| t.files.first());
         let Some(file) = chosen else {
             return Err("Torrent has no downloadable files".into());
         };
@@ -1205,6 +1138,20 @@ impl TorBox {
             download_url: Some(url),
         })
     }
+}
+
+fn pick_video_file<'a>(t: &'a Torrent, preferred: &str) -> Option<&'a TorrentFile> {
+    let pref = preferred.trim();
+    (!pref.is_empty())
+        .then(|| {
+            t.files.iter().find(|f| {
+                f.is_video
+                    && (f.short_name.eq_ignore_ascii_case(pref)
+                        || f.name.eq_ignore_ascii_case(pref))
+            })
+        })
+        .flatten()
+        .or_else(|| t.files.iter().find(|f| f.is_video))
 }
 
 use crate::fetch::{
