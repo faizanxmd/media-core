@@ -1317,17 +1317,6 @@ impl App {
         self.watch_view(profile)
     }
 
-    /// Generates missing scrub thumbnail strips for the current catalog.
-    pub fn generate_thumbs(&self) -> usize {
-        self.generate_thumbs_unless(&|| false)
-    }
-
-    /// Generates missing scrub thumbnail strips for the current catalog, yielding
-    /// immediately whenever `busy()` reports active playback.
-    pub fn generate_thumbs_unless(&self, busy: &dyn Fn() -> bool) -> usize {
-        self.thumbs.generate_missing(&self.catalog(), busy)
-    }
-
     /// Looks for intros and credits in files not looked at yet (for up to `budget`, never
     /// while `busy()`), and shows what it found in the catalog.
     pub fn detect_markers(&self, busy: &dyn Fn() -> bool, budget: Duration) -> Pass {

@@ -1753,7 +1753,7 @@ mod tests {
     }
 
     #[test]
-    fn the_same_keyframes_as_thumbs_rs_on_the_test_clip() {
+    fn clip_generates_mct2_strip_for_expected_keyframes() {
         if !ffmpeg_or_skip() {
             return;
         }
@@ -1762,9 +1762,7 @@ mod tests {
             false
         })
         .expect("a strip");
-        let old = thumbs::generate_mct2(&clip).expect("thumbs.rs makes one too");
-        let old_pts = thumbs::decode(&old).unwrap().pts_us.unwrap();
-        check_strip(&g.bin, &old_pts);
+        check_strip(&g.bin, &expected_picks(&clip));
         assert_eq!(g.frames, g.picked);
         assert_eq!((g.batch_runs, g.single_runs), (1, 0), "one batch did it");
     }
