@@ -40,19 +40,6 @@ impl Thumbs {
         }
     }
 
-    /// Removes a legacy thumbnail strip when an item is deleted from the library.
-    pub fn remove(&self, id: &str) {
-        self.counts
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(id);
-        if let Some(dir) = &self.dir {
-            let _ = std::fs::remove_file(dir.join(format!("{id}.bin")));
-            let _ = std::fs::remove_file(dir.join(format!("{id}.v1")));
-            let _ = std::fs::remove_file(dir.join(format!("{id}.part")));
-        }
-    }
-
     /// Path to `<state>/thumbs/<id>.bin` when it exists.
     pub fn file_of(&self, id: &str) -> Option<PathBuf> {
         let p = self.dir.as_ref()?.join(format!("{id}.bin"));

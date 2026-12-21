@@ -246,9 +246,7 @@ impl Profiles {
             self.save(&list)?;
         }
         g.list = list;
-        if let Some(w) = g.watches.remove(id) {
-            w.invalidate();
-        }
+        g.watches.remove(id);
         if let Some(dir) = self.state.as_ref().filter(|_| self.library.get().is_none()) {
             if let Err(e) = std::fs::remove_file(dir.join(format!("watch-{id}.json"))) {
                 if e.kind() != std::io::ErrorKind::NotFound {
@@ -257,36 +255,6 @@ impl Profiles {
             }
         }
         Ok(())
-    }
-
-    pub fn flush_if_due(&self) {
-        for w in self.all_watches() {
-            w.flush_if_due();
-        }
-    }
-
-    pub fn flush_all(&self) {
-        for w in self.all_watches() {
-            w.flush();
-        }
-    }
-
-    /// Most recently updated watch state for `id` across all profiles (for admin Now Playing).
-    pub fn latest_watch(&self, id: &str) -> Option<crate::watch::WState> {
-        self.all_watches()
-            .into_iter()
-            .filter_map(|w| w.get(id))
-            .max_by(|a, b| a.at.total_cmp(&b.at))
-    }
-
-    fn all_watches(&self) -> Vec<Arc<Watch>> {
-        self.inner
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .watches
-            .values()
-            .cloned()
-            .collect()
     }
 
     fn save(&self, list: &[Profile]) -> Result<(), (u16, String)> {
@@ -328,60 +296,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn failed_profile_edits_leave_memory_and_history_intact() {
-        let dir = std::env::temp_dir().join(crate::auth::rand_hex(12));
-        let load = || Profiles::load(Some(&dir), Arc::new(Watch::memory()));
-        let ps = load();
-        let p = ps.create("River").unwrap();
-        let watch = ps.watch_for(Some(&p.id));
-        watch.progress("film", 45000, 100000, false, 0.0);
-        watch.flush();
-        let before = ps.list();
-        std::fs::create_dir(dir.join("profiles.json.tmp")).unwrap();
-        assert!(ps.create("Lake").is_err());
-        assert!(ps.rename(&p.id, "Sky").is_err());
-        assert!(ps.delete(&p.id).is_err());
-        assert_eq!(ps.list(), before);
-        assert_eq!(watch.get("film").unwrap().pos, 45000);
-        let reopened = load();
-        assert_eq!(reopened.list(), before);
-        assert_eq!(
-            reopened.watch_for(Some(&p.id)).get("film").unwrap().pos,
-            45000
-        );
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn profiles_isolate_watch_progress_and_persist() {
+    fn profile_lifecycle_and_failed_save_rollback() {
         let dir = std::env::temp_dir().join(format!("mc-profiles-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
-        let def = Arc::new(Watch::load(&dir.join("watch.json")));
-        let ps = Profiles::load(Some(&dir), def.clone());
+        let load = || Profiles::load(Some(&dir), Arc::new(Watch::memory()));
+        let ps = load();
         assert_eq!(ps.list().len(), 1);
         assert_eq!(ps.list()[0].id, DEFAULT_ID);
 
         let g = ps.create("Grandma").unwrap();
         assert!(valid_id(&g.id));
-        ps.watch_for(None)
-            .progress("item1", 60_000, 300_000, false, 0.0);
-        ps.watch_for(Some(&g.id))
-            .progress("item1", 120_000, 300_000, false, 0.0);
-        ps.watch_for(None).flush();
-        ps.watch_for(Some(&g.id)).flush();
 
-        // Reload from disk: separate watch files stay isolated.
-        let def2 = Arc::new(Watch::load(&dir.join("watch.json")));
-        let ps2 = Profiles::load(Some(&dir), def2);
-        assert_eq!(ps2.list().len(), 2);
-        assert_eq!(ps2.watch_for(None).get("item1").unwrap().pos, 60_000);
-        assert_eq!(
-            ps2.watch_for(Some(&g.id)).get("item1").unwrap().pos,
-            120_000
-        );
+        // Failed atomic write leaves in-memory and on-disk profiles intact.
+        let before = ps.list();
+        std::fs::create_dir(dir.join("profiles.json.tmp")).unwrap();
+        assert!(ps.create("Lake").is_err());
+        assert!(ps.rename(&g.id, "Sky").is_err());
+        assert!(ps.delete(&g.id).is_err());
+        assert_eq!(ps.list(), before);
+        std::fs::remove_dir(dir.join("profiles.json.tmp")).unwrap();
 
+        let ps2 = load();
+        assert_eq!(ps2.list(), before);
         ps2.rename("default", "Main").unwrap();
         assert_eq!(ps2.list()[0].name, "Main");
         assert!(ps2.delete("default").is_err());

@@ -1,6 +1,6 @@
 //! Restore the actual backup without starting a server.
 use crate::util::Library;
-use core_engine::{auth::Auth, catalog::path_id, json::Value, library::Report, watch::Watch, App};
+use core_engine::{auth::Auth, catalog::path_id, json::Value, library::Report, App};
 use rusqlite::Connection;
 use std::{fs, path::Path, process::Command};
 
@@ -25,9 +25,10 @@ fn restore_committed_progress_and_device_access_during_a_write(
     };
 
     // Startup imports V1 progress. A restore must not replay it over newer V2 progress.
-    let legacy = Watch::load(&data.join("watch.json"));
-    legacy.progress(&id, 45_000, 600_000, false, 0.0);
-    legacy.flush();
+    fs::write(
+        data.join("watch.json"),
+        format!(r#"{{"{id}":{{"pos":45000,"dur":600000,"watched":false,"at":1700000000}}}}"#),
+    )?;
     let app = open(&source);
     let lib = &app.library;
     let film = lib.resolve_v1_id(&id)?.unwrap();

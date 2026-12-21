@@ -54,60 +54,31 @@ fn img_name(f: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-/// What a response holds of an item.
-#[derive(Clone, Copy, Default)]
-struct Shape {
-    deep: bool,
-    with_show: bool,
-    slim: bool,
-    no_chapters: bool,
-}
-
-fn item_json(c: &Catalog, w: &Watch, thumbs: &ThumbIndex, i: usize, shape: Shape) -> Value {
+fn item_json(c: &Catalog, w: &Watch, thumbs: &ThumbIndex, i: usize, slim: bool) -> Value {
     let it = c.item(i);
     let mut meta = it.meta.clone();
-    let mut show = it.show.clone();
-    if shape.with_show && it.kind == Kind::Episode {
-        if let Some(sm) = c.get(&it.show_id).and_then(|s| s.meta.as_ref()) {
-            let mut m = meta.take().unwrap_or_else(Value::obj);
-            for k in ["backdrop", "poster", "cert"] {
-                if m.s(k).is_empty() && !sm.s(k).is_empty() {
-                    m.set(k, sm.s(k));
-                }
-            }
-            match sm.s("logo") {
-                "" => m.remove("logo"),
-                l => m.set("logo", l),
-            }
-            meta = Some(crate::catalog::tmeta(&m));
-            show = sm.s("title").to_string();
-        }
-    }
-    if shape.slim {
+    if slim {
         if let Some(m) = meta.as_mut() {
             m.remove("cast");
         }
     }
     let mut info = it.info.clone();
-    if shape.no_chapters {
+    if slim {
         if let Some(i) = info.as_mut() {
             i.remove("chapters");
         }
     }
-    let mut v = Value::obj();
-    v.push("id", it.id.as_str());
-    v.push("type", it.kind.name());
-    v.push("source", "local");
-    v.push("title", it.title.as_str());
+    let mut v = crate::jobj! {
+        "id" => it.id.as_str(),
+        "type" => it.kind.name(),
+        "source" => "local",
+        "title" => it.title.as_str(),
+    };
     if it.year != 0 {
         v.push("year", it.year);
     }
-    if !it.show_id.is_empty() {
-        v.push("show_id", it.show_id.as_str());
-    }
-    if !show.is_empty() {
-        v.push("show", show);
-    }
+    v.push_nonempty("show_id", &it.show_id);
+    v.push_nonempty("show", &it.show);
     if it.season != 0 {
         v.push("season", it.season);
     }
@@ -118,18 +89,14 @@ fn item_json(c: &Catalog, w: &Watch, thumbs: &ThumbIndex, i: usize, shape: Shape
     if it.size != 0 {
         v.push("size", it.size);
     }
-    if let Some(i) = info {
-        v.push("info", i);
-    }
+    v.push_some("info", info);
     if !it.subs.is_empty() {
-        let subs = it
+        let subs: Vec<Value> = it
             .subs
             .iter()
             .map(|s| {
                 let mut o = Value::obj();
-                if !s.lang.is_empty() {
-                    o.push("lang", s.lang.as_str());
-                }
+                o.push_nonempty("lang", &s.lang);
                 o.push("label", s.label.as_str());
                 o.push("mime", s.mime);
                 if s.forced {
@@ -137,16 +104,12 @@ fn item_json(c: &Catalog, w: &Watch, thumbs: &ThumbIndex, i: usize, shape: Shape
                 }
                 o
             })
-            .collect::<Vec<_>>();
+            .collect();
         v.push("subs", subs);
     }
     let span = |(a, b): (f64, f64)| map(vec![("start", a.into()), ("end", b.into())]);
-    if let Some(s) = it.intro {
-        v.push("intro", span(s));
-    }
-    if let Some(s) = it.credits {
-        v.push("credits", span(s));
-    }
+    v.push_some("intro", it.intro.map(span));
+    v.push_some("credits", it.credits.map(span));
     if it.playable() {
         let n = thumbs.count(&it.id);
         if n > 0 {
@@ -156,12 +119,8 @@ fn item_json(c: &Catalog, w: &Watch, thumbs: &ThumbIndex, i: usize, shape: Shape
     if it.count != 0 {
         v.push("count", it.count);
     }
-    if let Some(m) = meta {
-        v.push("meta", m);
-    }
-    if let Some(s) = w.get(&it.id) {
-        v.push("watch", s.to_json());
-    }
+    v.push_some("meta", meta);
+    v.push_some("watch", w.get(&it.id).map(crate::watch::WState::to_json));
     if matches!(it.kind, Kind::Show | Kind::Season) {
         let unseen = c
             .episodes_of(i)
@@ -170,26 +129,6 @@ fn item_json(c: &Catalog, w: &Watch, thumbs: &ThumbIndex, i: usize, shape: Shape
             .count();
         if unseen != 0 {
             v.push("unseen", unseen);
-        }
-        if shape.deep && it.kind == Kind::Show && !it.seasons.is_empty() {
-            let deep = Shape {
-                deep: true,
-                ..Shape::default()
-            };
-            let s: Vec<Value> = it
-                .seasons
-                .iter()
-                .map(|&s| item_json(c, w, thumbs, s, deep))
-                .collect();
-            v.push("seasons", s);
-        }
-        if shape.deep && it.kind == Kind::Season && !it.eps.is_empty() {
-            let e: Vec<Value> = it
-                .eps
-                .iter()
-                .map(|&e| item_json(c, w, thumbs, e, Shape::default()))
-                .collect();
-            v.push("episodes", e);
         }
     }
     v
@@ -695,14 +634,9 @@ pub(super) fn admin_library(core: &Handle, req: &Request) -> Value {
         Some(t) => (Some(t.matches()), t.missing(&c)),
         None => (None, Default::default()),
     };
-    let shape = Shape {
-        slim: true,
-        no_chapters: true,
-        ..Shape::default()
-    };
     let one = |i: usize| {
         let it = c.item(i);
-        let mut v = item_json(&c, &w, &thumbs, i, shape);
+        let mut v = item_json(&c, &w, &thumbs, i, true);
         let (state, pinned) = match &matches {
             None => ("off", false),
             Some(m) => match m.get(it.folder()) {
@@ -782,7 +716,7 @@ pub(super) fn library_match(core: &Handle, req: &Request) -> Response {
     let w = watch_for(app, req);
     let item = c
         .index(&id)
-        .map(|i| item_json(&c, &w, &thumb_index(app), i, Shape::default()))
+        .map(|i| item_json(&c, &w, &thumb_index(app), i, false))
         .unwrap_or(Value::Null);
     json(200, &map(vec![("ok", true.into()), ("item", item)]))
 }
