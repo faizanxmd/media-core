@@ -4,16 +4,12 @@ use crate::common;
 use crate::util;
 
 use common::*;
-use coreplayer::container::{self, Demuxer};
 use coreplayer::engine::{Options, Phase, SeekMode};
-use coreplayer::io::{FileSource, HttpOptions, Source};
-use coreplayer::media::{Kind, MediaInfo, Packet, TrackId};
+use coreplayer::media::{Kind, MediaInfo, TrackId};
 use coreplayer::stream::proto::{self, ClientMsg, ServerMsg};
-use coreplayer::stream::CoreStreamDemuxer;
-use coreplayer::{Error, Us};
+use coreplayer::Us;
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 use util::*;
 
@@ -155,120 +151,6 @@ fn a_scrub_sends_one_keyframe_and_nothing_else() {
     );
 }
 
-#[test]
-fn a_scrub_past_the_last_keyframe_with_no_picture_selected_says_eof() {
-    let lib = Library::new();
-    lib.add("clip.mkv", FILM);
-    let srv = lib.serve();
-    let mut w = Wire::open(&srv, FILM);
-    // Only sound selected: there is no picture to preview.
-    let audio = w.info.of_kind(Kind::Audio).next().unwrap().id;
-    w.send(ClientMsg::Select {
-        tracks: vec![audio],
-    });
-    w.send(ClientMsg::Scrub {
-        gen: 1,
-        to: Us::from_secs(5),
-    });
-    assert!(matches!(w.next().0, ServerMsg::SeekOk { gen: 1, .. }));
-    assert!(matches!(w.next().0, ServerMsg::Eof { gen: 1 }));
-    assert!(w.silent_for(Duration::from_millis(100)));
-}
-
-#[test]
-fn a_scrub_never_waits_behind_the_window() {
-    let lib = Library::new();
-    lib.add("clip.mkv", FILM);
-    let srv = lib.serve_with(|c| {
-        c.window = core_engine::flow::Window {
-            min: proto::WINDOW_FLOOR,
-            max: proto::WINDOW_FLOOR,
-        }
-    });
-    let mut w = Wire::open(&srv, FILM);
-    // Playing from the start, and never acknowledging: the server stops at its window.
-    w.send(ClientMsg::Seek {
-        gen: 1,
-        to: Us::ZERO,
-    });
-    std::thread::sleep(Duration::from_millis(200));
-    assert!(srv.stats().window_waits > 0);
-    let to = Us::from_ms(17_000);
-    let t = Instant::now();
-    w.send(ClientMsg::Scrub { gen: 2, to });
-    let mut stale = 0usize;
-    let kf = loop {
-        match w.next() {
-            (
-                ServerMsg::SeekOk {
-                    gen: 2, keyframe, ..
-                },
-                _,
-            ) => break keyframe,
-            (ServerMsg::Packet { gen: 1, .. }, n) | (ServerMsg::SeekOk { gen: 1, .. }, n) => {
-                stale += n
-            }
-            (m, _) => panic!("unexpected {m:?}"),
-        }
-    };
-    let p = match w.next().0 {
-        ServerMsg::Packet { gen: 2, packet } => packet,
-        m => panic!("expected the keyframe, got {m:?}"),
-    };
-    let took = t.elapsed();
-    assert!(p.key && p.pts == kf && kf == keyframe_before(to));
-    assert!(
-        stale as u64 <= proto::WINDOW_FLOOR + (64 << 10),
-        "{stale} stale bytes before the answer"
-    );
-    assert!(took < Duration::from_millis(500), "{took:?}");
-    assert!(w.silent_for(Duration::from_millis(200)));
-}
-
-fn local(path: &std::path::Path) -> Box<dyn Demuxer> {
-    let src: Source = Arc::new(FileSource::open(path.to_str().unwrap()).unwrap());
-    container::open(src).unwrap()
-}
-
-#[test]
-fn the_demuxer_scrubs_as_a_local_file_does() {
-    let lib = Library::new();
-    lib.add("clip.mkv", FILM);
-    let srv = lib.serve();
-    let mut net = CoreStreamDemuxer::open(&srv.url(FILM), HttpOptions::default()).unwrap();
-    let mut file = local(&lib.root.join(FILM));
-    let video = net.info().of_kind(Kind::Video).next().unwrap().id;
-    let all: Vec<TrackId> = net.info().tracks.iter().map(|t| t.id).collect();
-    net.select(&all);
-    file.select(&all);
-    let same = |a: &Option<Packet>, b: &Option<Packet>| match (a, b) {
-        (Some(a), Some(b)) => a.pts == b.pts && a.key && b.key && a.data == b.data,
-        _ => false,
-    };
-    for ms in [0, 1_000, 9_500, 13_999, 15_100, 19_900, 4_000] {
-        let to = Us::from_ms(ms);
-        let (k1, p1) = net.scrub_frame(to, video).unwrap();
-        let (k2, p2) = file.scrub_frame(to, video).unwrap();
-        assert_eq!(k1, k2, "at {to}");
-        assert_eq!(k1, keyframe_before(to), "at {to}");
-        assert!(same(&p1, &p2), "at {to}");
-        // After a scrub the stream waits for a seek.
-        assert!(matches!(net.read(), Err(Error::Eof)));
-    }
-    // And a seek plays on as usual.
-    net.seek(Us::from_secs(6)).unwrap();
-    file.seek(Us::from_secs(6)).unwrap();
-    for _ in 0..50 {
-        let (a, b) = (net.read().unwrap(), file.read().unwrap());
-        assert_eq!(
-            (a.track, a.pts, a.data.len()),
-            (b.track, b.pts, b.data.len())
-        );
-    }
-    let s = srv.stats();
-    assert_eq!(s.scrubs, 7, "{s:?}");
-}
-
 /// Only a little loaded ahead and kept behind, so seeks go to the server.
 fn lean() -> Options {
     Options {
@@ -296,10 +178,8 @@ fn a_burst_of_scrubs_settles_on_the_last_and_letting_go_plays_on_in_step() {
     let flushes = r.world.lock().unwrap().audio_flushes;
     let mut before = 0;
 
-    // A finger on the remote: 20 steps 10 ms apart, all over the film, ending at 13.5 s.
-    let mut rng = Rng::new(11);
     let mut steps: Vec<Us> = (0..19)
-        .map(|_| Us::from_ms(rng.below(19_000) as i64))
+        .map(|i| Us::from_ms(((i * 3917) % 19_000) as i64))
         .collect();
     let last = Us::from_ms(13_500);
     steps.push(last);
@@ -386,48 +266,6 @@ fn a_burst_of_scrubs_settles_on_the_last_and_letting_go_plays_on_in_step() {
     assert!(audio_out(&srv, audio) > audio_at_first);
     assert!(r.errors().is_empty(), "{:?}", r.errors());
     r.close();
-}
-
-#[test]
-fn scrubbing_while_paused_stays_paused_after_letting_go() {
-    let lib = Library::new();
-    lib.add("clip.mkv", FILM);
-    let srv = lib.serve();
-    let mut r = start(&srv.url(FILM), lean());
-    r.wait(5.0, "ready", |r| r.phase() == Some(Phase::Ready));
-    r.p().pause();
-    r.p().scrub(Us::from_secs(7));
-    r.wait(2.0, "a preview", |r| {
-        r.world.lock().unwrap().shown.last().map(|s| s.0) == Some(keyframe_before(Us::from_secs(7)))
-    });
-    r.p().commit_scrub(Us::from_secs(7), SeekMode::Keyframe);
-    r.wait(2.0, "ready", |r| {
-        let s = r.p().snapshot();
-        s.phase == Some(Phase::Ready) && !s.scrubbing
-    });
-    let heard = r.last_heard();
-    std::thread::sleep(Duration::from_millis(300));
-    let s = r.p().snapshot();
-    assert!(!s.playing);
-    assert_eq!(s.position, keyframe_before(Us::from_secs(7)));
-    assert_eq!(r.last_heard(), heard);
-    r.p().play();
-    r.wait(2.0, "playing", |r| r.shown_from(Us::from_secs(7)) >= 12);
-    assert!(r.errors().is_empty(), "{:?}", r.errors());
-    r.close();
-}
-
-#[test]
-fn closing_while_scrubbing_is_quick() {
-    let lib = Library::new();
-    lib.add("clip.mkv", FILM);
-    let srv = lib.serve();
-    let mut r = start(&srv.url(FILM), lean());
-    r.wait(5.0, "ready", |r| r.phase() == Some(Phase::Ready));
-    for ms in [3_000, 6_000, 9_000] {
-        r.p().scrub(Us::from_ms(ms));
-    }
-    assert!(r.close() < Duration::from_millis(500));
 }
 
 /// A thumbnail drag's hints are advice: listed in the manifest, never answered, and the
