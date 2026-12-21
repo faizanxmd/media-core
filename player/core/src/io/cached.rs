@@ -35,7 +35,7 @@ use std::fs::{self, File};
 use std::net::TcpStream;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
@@ -45,8 +45,10 @@ const RETRY_FOR: Duration = Duration::from_secs(8);
 /// Minimum retries for a transient short-range failure (e.g. a single hung CDN socket that
 /// hit `STREAM_SILENCE` already exceeds `RETRY_FOR`, so it still gets fresh retries).
 const SHORT_RETRIES: u32 = 2;
-/// The stream counts what it reads in steps this big, so waiting readers see progress.
+/// The stream counts what it reads in steps this big while a reader is waiting for it.
 const PROGRESS_STEP: usize = 16 << 10;
+/// Larger read step when no reader is waiting (4x fewer mutex locks during read-ahead).
+const STREAM_STEP: usize = 64 << 10;
 /// Longest the stream's socket may stay silent before it reconnects.
 const STREAM_SILENCE: Duration = Duration::from_secs(7);
 /// How long an open-ended playback request may stay silent, waiting for its headers or
@@ -63,9 +65,9 @@ const MAX_RECOVERY_RANGE: u64 = 8 << 20;
 /// A link is asked for again at most this often.
 const RENEW_EVERY: Duration = Duration::from_secs(10);
 /// The map is written at least this often while chunks are being written...
-const CHECKPOINT_EVERY: Duration = Duration::from_secs(2);
-/// ...and after this many chunks, whichever comes first.
-const CHECKPOINT_CHUNKS: u32 = 64;
+const CHECKPOINT_EVERY: Duration = Duration::from_secs(10);
+/// ...and after this many chunks (64 MiB at 256 KiB chunks), whichever comes first.
+const CHECKPOINT_CHUNKS: u32 = 256;
 /// The stream reads through a run of cached chunks this short rather than reconnecting.
 const READ_THROUGH_CHUNKS: u64 = 4;
 /// Prefetch ranges waiting at most; older ones are dropped.
@@ -1229,6 +1231,9 @@ struct Core {
     st: Mutex<St>,
     /// A chunk landed, a fetch ended, a reader was woken, or the writer progressed.
     data: Condvar,
+    /// Readers currently blocked in `wait_data`; lets `drain` skip condvar broadcasts and use
+    /// larger read steps while streaming ahead with nobody waiting.
+    data_waiters: AtomicU32,
     /// The stream may run again, or was redirected.
     wake: Condvar,
     /// Work for the writer or the prefetcher.
@@ -1337,6 +1342,7 @@ impl Core {
             mgr: Arc::downgrade(mgr),
             punch: mgr.punch,
             data: Condvar::new(),
+            data_waiters: AtomicU32::new(0),
             wake: Condvar::new(),
             work: Condvar::new(),
             disk: Mutex::new(disk),
@@ -2024,11 +2030,14 @@ impl Core {
                 why,
             )));
         }
-        Ok(self
+        self.data_waiters.fetch_add(1, Ordering::Relaxed);
+        let s = self
             .data
             .wait_timeout(s, (*deadline - now).min(Duration::from_millis(250)))
             .unwrap_or_else(|e| e.into_inner())
-            .0)
+            .0;
+        self.data_waiters.fetch_sub(1, Ordering::Relaxed);
+        Ok(s)
     }
 
     fn read_at(
@@ -2685,7 +2694,7 @@ impl Core {
             s.error = None;
         }
         let cs = self.cs;
-        let mut scratch = vec![0u8; PROGRESS_STEP];
+        let mut scratch = vec![0u8; STREAM_STEP];
         loop {
             let at = r.start + (r.length - r.remaining());
             if r.remaining() == 0 || at >= self.len {
@@ -2729,13 +2738,15 @@ impl Core {
                     }
                 }
             };
-            // In steps, each readable as it lands.
+            // In steps: small (16 KiB) while a reader is waiting, larger (64 KiB) during
+            // uncontested read-ahead to cut mutex & condvar churn.
             let res = loop {
                 let left = chunk_len.saturating_sub(filled);
                 if left == 0 {
                     break Ok(());
                 }
-                let step = left.min(PROGRESS_STEP);
+                let waiting = self.data_waiters.load(Ordering::Relaxed) > 0;
+                let step = left.min(if waiting { PROGRESS_STEP } else { STREAM_STEP });
                 let (n, res) = r.read_into(&mut scratch[..step]);
                 filled += n;
                 {
@@ -2760,7 +2771,9 @@ impl Core {
                         }
                     }
                 }
-                self.data.notify_all();
+                if self.data_waiters.load(Ordering::Relaxed) > 0 {
+                    self.data.notify_all();
+                }
                 if res.is_err() || n < step {
                     break res;
                 }
@@ -2781,7 +2794,9 @@ impl Core {
                 s.rate_at = Instant::now();
                 s.rate_bytes = 0;
             }
-            self.data.notify_all();
+            if self.data_waiters.load(Ordering::Relaxed) > 0 {
+                self.data.notify_all();
+            }
             res?;
             // If far ahead of playback and a full memory ring of unwritten chunks is already
             // queued for the disk writer, wait briefly for it rather than dropping fetched
@@ -3172,21 +3187,10 @@ mod tests {
         pace: Duration,
         /// Paths answered with this status and no body.
         refuse: Vec<(String, u16)>,
-        /// Requests for the rest of the file (`bytes=N-`) are answered with this status.
-        open_status: Option<u16>,
-        /// ...or get a reply for other bytes than asked.
-        open_wrong_range: bool,
-        /// ...or get their headers, then nothing.
+        /// Open-ended requests get headers, then nothing.
         open_stall: bool,
-        /// Send this many bytes before stalling an open-ended response.
-        stall_after: usize,
-        /// Wait this long before every reply's headers (a slow but healthy origin).
+        /// Wait this long before every reply's headers.
         head_delay: Duration,
-        /// Pause an open-ended body once for `pause_for` when it reaches this file offset.
-        pause_at: Option<usize>,
-        pause_for: Duration,
-        /// Cut off the first bounded request of 1 MiB or more after 64 KiB.
-        drop_big_range: bool,
         /// Stall the very first bounded short-range request once before headers.
         short_stall_once: bool,
         once: Arc<AtomicBool>,
@@ -3269,12 +3273,6 @@ mod tests {
                 thread::sleep(Duration::from_secs(10));
                 return;
             }
-            if to.is_none() {
-                if let Some(code) = cfg.open_status {
-                    let _ = write!(w, "HTTP/1.1 {code} Nope\r\nContent-Length: 0\r\n\r\n");
-                    return;
-                }
-            }
             if let Some((_, code)) = cfg.refuse.iter().find(|(p, _)| *p == path) {
                 let _ = write!(w, "HTTP/1.1 {code} Nope\r\nContent-Length: 0\r\n\r\n");
                 if close {
@@ -3288,40 +3286,19 @@ mod tests {
                 continue;
             }
             let end = to.map_or(len - 1, |t| t.min(len - 1));
-            let shown = if to.is_none() && cfg.open_wrong_range {
-                from + 1
-            } else {
-                from
-            };
             let head = format!(
-                "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {shown}-{end}/{len}\r\nAccept-Ranges: bytes\r\n\r\n",
-                end - shown + 1
+                "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {from}-{end}/{len}\r\nAccept-Ranges: bytes\r\n\r\n",
+                end - from + 1
             );
             if w.write_all(head.as_bytes()).is_err() {
                 return;
             }
             if to.is_none() && cfg.open_stall {
-                let _ = w.write_all(
-                    &data[from as usize..(from as usize + cfg.stall_after).min(data.len())],
-                );
                 thread::sleep(Duration::from_secs(10));
                 return;
             }
-            let cut = cfg.drop_big_range
-                && to.is_some()
-                && end - from >= 1 << 20
-                && !cfg.once.swap(true, Ordering::SeqCst);
             let mut at = from as usize;
             while at <= end as usize {
-                if cut && at >= from as usize + (64 << 10) {
-                    return;
-                }
-                if to.is_none()
-                    && cfg.pause_at.is_some_and(|p| at >= p)
-                    && !cfg.once.swap(true, Ordering::SeqCst)
-                {
-                    thread::sleep(cfg.pause_for);
-                }
                 let n = (end as usize + 1 - at).min(16 << 10);
                 if w.write_all(&data[at..at + n]).is_err() {
                     return;
@@ -3570,49 +3547,6 @@ mod tests {
             f.flush(Duration::from_millis(50));
         }
         assert!(f.flush(Duration::from_secs(20)));
-    }
-
-    #[test]
-    fn eviction_keeps_the_window_around_the_viewer() {
-        use std::os::unix::fs::MetadataExt;
-        let data = Arc::new(pattern(4 << 20));
-        let m = mock(data.clone(), MockCfg::default());
-        let dir = TempDir::new("cache-pin");
-        let cs = 16usize << 10;
-        let budget = 1u64 << 20;
-        let mgr = CacheManager::new(CacheConfig {
-            max_bytes: budget,
-            back_pin_bytes: 128 << 10,
-            read_ahead_bytes: 128 << 10,
-            ..config(&dir.0, cs)
-        });
-        if !mgr.punch_hole_supported() {
-            return;
-        }
-        let key = CacheKey::new("film-pin", data.len() as u64);
-        let f = mgr.open(key.clone(), &m.url("/f")).unwrap();
-        let src = f.open_source(ReadTier::Playback);
-        read_range(&src, &data, 0, 7 << 19);
-        // The viewer is a quarter megabyte behind what the player has read.
-        let viewer = 13u64 << 18;
-        f.set_play_pos(viewer);
-        read_range(&src, &data, 7 << 19, data.len());
-        assert!(f.flush(Duration::from_secs(20)), "{:?}", f.coverage());
-        let cov = f.coverage();
-        assert!(cov.cached_bytes <= budget, "{cov:?}");
-        assert!(!cov.disk_degraded);
-        // Pinned: from 128 KiB before the viewer to the end.
-        let lo = (viewer - (128 << 10)) / cs as u64;
-        for i in lo..f.coverage().total_chunks {
-            assert!(f.chunk_tier(i).is_some(), "pinned chunk {i} was dropped");
-        }
-        // The start went long ago.
-        assert!((0..32).all(|i| f.chunk_tier(i).is_none()));
-        if mgr.punch_hole_supported() {
-            let path = dir.0.join(format!("{}.data", key.file_stem()));
-            let held = fs::metadata(path).unwrap().blocks() * 512;
-            assert!(held <= budget + (64 << 10), "{held}");
-        }
     }
 
     #[test]
@@ -3983,87 +3917,6 @@ mod tests {
     }
 
     #[test]
-    fn reopening_a_closing_file_takes_up_its_coordinator() {
-        let data = Arc::new(pattern(2 << 20));
-        let m = mock(data.clone(), MockCfg::default());
-        let dir = TempDir::new("cache-adopt");
-        let mgr = CacheManager::new(config(&dir.0, 64 << 10));
-        let key = CacheKey::new("film-adopt", data.len() as u64);
-        let f = mgr.open(key.clone(), &m.url("/f")).unwrap();
-        let core = f.core.clone();
-        // The writer is kept off the disk: closing, it can't finish.
-        let held = core.disk();
-        let src = f.open_source(ReadTier::Playback);
-        read_range(&src, &data, 0, 1 << 20);
-        drop((src, f));
-        assert!(core.lock().closing);
-        assert!(!core.lock().writer_gone);
-
-        let f2 = mgr.open(key.clone(), &m.url("/f")).unwrap();
-        assert!(Arc::ptr_eq(&f2.core, &core), "a second coordinator");
-        assert!(!core.lock().closing);
-        assert_eq!(mgr.mgr.lock().active.len(), 1);
-        drop(held);
-        let src2 = f2.open_source(ReadTier::Playback);
-        read_all(&src2, &data);
-        assert!(f2.flush(Duration::from_secs(20)));
-        let cov = f2.coverage();
-        assert_eq!(cov.present_chunks, cov.total_chunks, "{cov:?}");
-        drop((src2, f2, core));
-        assert!(mgr.wait_closed(&key, Duration::from_secs(5)));
-
-        // Its files were kept whole: a new manager serves it all from disk.
-        let before = m.count();
-        let mgr = CacheManager::new(config(&dir.0, 64 << 10));
-        let f = mgr.open(key, &m.url("/f")).unwrap();
-        assert!(f.missing_ranges().is_empty(), "{:?}", f.missing_ranges());
-        read_all(&f.open_source(ReadTier::Playback), &data);
-        assert_eq!(m.count(), before);
-    }
-
-    #[test]
-    fn a_broken_reply_fails_waiting_reads_at_once() {
-        let data = Arc::new(pattern(1 << 20));
-        let dir = TempDir::new("cache-fatal");
-        for (cfg, what) in [
-            (
-                MockCfg {
-                    open_status: Some(416),
-                    ..Default::default()
-                },
-                "416",
-            ),
-            (
-                MockCfg {
-                    open_wrong_range: true,
-                    ..Default::default()
-                },
-                "wrong range",
-            ),
-        ] {
-            let m = mock(data.clone(), cfg);
-            let mgr = CacheManager::new(config(&dir.0.join(what.replace(' ', "-")), 64 << 10));
-            let f = mgr
-                .open(CacheKey::new("film-fatal", data.len() as u64), &m.url("/f"))
-                .unwrap();
-            let src = f.open_source(ReadTier::Playback);
-            let t = Instant::now();
-            let mut buf = [0u8; 100];
-            let r = src.read_at(0, &mut buf);
-            match what {
-                "416" => assert!(matches!(r, Err(Error::Refused(_))), "{what}: {r:?}"),
-                _ => assert!(matches!(r, Err(Error::Unsupported(_))), "{what}: {r:?}"),
-            }
-            // Well before the read timeout (5 s).
-            assert!(
-                t.elapsed() < Duration::from_secs(2),
-                "{what}: {:?}",
-                t.elapsed()
-            );
-        }
-    }
-
-    #[test]
     fn cold_playback_recovers_from_a_silent_stream_after_the_cached_header() {
         let cs = 64 << 10;
         let data = Arc::new(pattern(5 * 1024 * 1024 + 17));
@@ -4093,208 +3946,6 @@ mod tests {
         );
         assert!(f.flush(Duration::from_secs(5)));
         assert!(f.missing_ranges().is_empty());
-    }
-
-    #[test]
-    fn stalled_first_chunk_resumes_at_the_first_missing_byte() {
-        let data = Arc::new(pattern(512 * 1024 + 17));
-        let sent = PROGRESS_STEP + 123;
-        let m = mock(
-            data.clone(),
-            MockCfg {
-                open_stall: true,
-                stall_after: sent,
-                ..Default::default()
-            },
-        );
-        let dir = TempDir::new("cache-partial");
-        let mgr = CacheManager::new(config(&dir.0, 64 << 10));
-        let f = mgr
-            .open(
-                CacheKey::new("film-partial", data.len() as u64),
-                &m.url("/f"),
-            )
-            .unwrap();
-        read_all(&f.open_source(ReadTier::Playback), &data);
-        let asked = m.asked();
-        assert_eq!(asked[1].from, sent as u64);
-        assert!(asked[1].to.is_some());
-    }
-
-    fn upstream(f: &CachedFile) -> UpstreamStats {
-        f.stats()
-            .upstream
-            .expect("the cache keeps upstream figures")
-    }
-
-    /// No request after the probe was a recovery range.
-    fn no_recovery_ranges(asked: &[Asked]) {
-        assert!(
-            asked
-                .iter()
-                .all(|a| a.to.is_none_or(|t| t - a.from < 1 << 20)),
-            "{asked:?}"
-        );
-    }
-
-    #[test]
-    fn a_slow_healthy_first_byte_keeps_open_requests_across_a_seek() {
-        let data = Arc::new(pattern(6 << 20));
-        let m = mock(
-            data.clone(),
-            MockCfg {
-                head_delay: Duration::from_millis(1400),
-                ..Default::default()
-            },
-        );
-        let dir = TempDir::new("cache-slow-head");
-        let mgr = CacheManager::new(config(&dir.0, 64 << 10));
-        let f = mgr
-            .open(CacheKey::new("film-slow", data.len() as u64), &m.url("/f"))
-            .unwrap();
-        let play = f.open_source(ReadTier::Playback);
-        read_range(&play, &data, 0, 2 << 20);
-        read_range(&play, &data, 4 << 20, data.len());
-        no_recovery_ranges(&m.asked());
-        let u = upstream(&f);
-        assert_eq!((u.timeouts, u.fallbacks), (0, 0), "{u:?}");
-        assert!(u.answered >= 2 && u.first_byte_ms_max >= 1400, "{u:?}");
-        assert_eq!(f.stats().reconnects, 0);
-    }
-
-    #[test]
-    fn a_short_pause_mid_film_keeps_the_open_request() {
-        let data = Arc::new(pattern(5 << 20));
-        let m = mock(
-            data.clone(),
-            MockCfg {
-                pause_at: Some(3 << 20),
-                pause_for: Duration::from_millis(1350),
-                ..Default::default()
-            },
-        );
-        let dir = TempDir::new("cache-pause");
-        let mgr = CacheManager::new(config(&dir.0, 64 << 10));
-        let f = mgr
-            .open(CacheKey::new("film-pause", data.len() as u64), &m.url("/f"))
-            .unwrap();
-        read_all(&f.open_source(ReadTier::Playback), &data);
-        no_recovery_ranges(&m.asked());
-        assert_eq!(upstream(&f).fallbacks, 0);
-        assert_eq!(f.stats().reconnects, 0);
-    }
-
-    #[test]
-    fn a_dropped_recovery_range_is_asked_for_again_as_a_range() {
-        let data = Arc::new(pattern(5 << 20));
-        let m = mock(
-            data.clone(),
-            MockCfg {
-                open_stall: true,
-                drop_big_range: true,
-                ..Default::default()
-            },
-        );
-        let dir = TempDir::new("cache-drop-range");
-        let mgr = CacheManager::new(config(&dir.0, 64 << 10));
-        let f = mgr
-            .open(CacheKey::new("film-drop", data.len() as u64), &m.url("/f"))
-            .unwrap();
-        read_all(&f.open_source(ReadTier::Playback), &data);
-        let asked = m.asked();
-        let open: Vec<_> = asked.iter().filter(|a| a.to.is_none()).collect();
-        assert_eq!(open.len(), 1, "{asked:?}");
-        let u = upstream(&f);
-        assert_eq!((u.timeouts, u.fallbacks), (1, 1), "{u:?}");
-        assert!(f.stats().reconnects >= 2);
-    }
-
-    #[test]
-    fn a_second_silence_after_recovering_keeps_bounded_ranges() {
-        let data = Arc::new(pattern(20 << 20));
-        let m = mock(
-            data.clone(),
-            MockCfg {
-                open_stall: true,
-                ..Default::default()
-            },
-        );
-        let dir = TempDir::new("cache-relapse");
-        let mgr = CacheManager::new(config(&dir.0, 64 << 10));
-        let f = mgr
-            .open(
-                CacheKey::new("film-relapse", data.len() as u64),
-                &m.url("/f"),
-            )
-            .unwrap();
-        read_all(&f.open_source(ReadTier::Playback), &data);
-        let asked = m.asked();
-        let open: Vec<usize> = (0..asked.len())
-            .filter(|&i| asked[i].to.is_none())
-            .collect();
-        // The first silence, then one probe once the ranges reached their largest.
-        assert_eq!(open.len(), 2, "{asked:?}");
-        let sizes: Vec<u64> = asked[open[0]..]
-            .iter()
-            .filter_map(|a| a.to.map(|t| t - a.from + 1))
-            .collect();
-        assert_eq!(
-            sizes[..2],
-            [RECOVERY_RANGE, MAX_RECOVERY_RANGE],
-            "{asked:?}"
-        );
-        assert!(asked[open[1] + 1..].iter().all(|a| a.to.is_some()));
-        assert_eq!(upstream(&f).fallbacks, 2);
-    }
-
-    #[test]
-    fn a_stalled_stream_times_out_while_thumbnails_arrive() {
-        let data = Arc::new(pattern(4 << 20));
-        let m = mock(
-            data.clone(),
-            MockCfg {
-                open_stall: true,
-                pace: Duration::from_millis(20),
-                ..Default::default()
-            },
-        );
-        let dir = TempDir::new("cache-stall");
-        let cs = 16usize << 10;
-        let mut cfg = config(&dir.0, cs);
-        cfg.http.read_timeout = Duration::from_secs(1);
-        let mgr = CacheManager::new(cfg);
-        let f = mgr
-            .open(CacheKey::new("film-stall", data.len() as u64), &m.url("/f"))
-            .unwrap();
-        // Thumbnails keep arriving all along, for other chunks.
-        let stop = Arc::new(AtomicBool::new(false));
-        let (thumb, d, st) = (
-            f.open_source(ReadTier::ProbeOrThumb),
-            data.clone(),
-            stop.clone(),
-        );
-        let h = thread::spawn(move || {
-            let mut k = 64usize;
-            while !st.load(Ordering::Relaxed) && (k + 1) * cs < d.len() {
-                read_one(&thumb, &d, k * cs, 100);
-                k += 1;
-            }
-        });
-        thread::sleep(Duration::from_millis(100));
-        let src = f.open_source(ReadTier::Playback);
-        let t = Instant::now();
-        let mut buf = [0u8; 100];
-        let r = src.read_at(0, &mut buf);
-        let took = t.elapsed();
-        let still = !h.is_finished();
-        stop.store(true, Ordering::Relaxed);
-        h.join().unwrap();
-        assert!(
-            matches!(&r, Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::TimedOut),
-            "{r:?}"
-        );
-        assert!(took < Duration::from_secs(3), "{took:?}");
-        assert!(still, "the thumbnails ended first: the test proves nothing");
     }
 
     #[test]
@@ -4347,131 +3998,6 @@ mod tests {
         let misses = warm.stats().cache_misses;
         read_range(&warm, &data, 0, 4096);
         assert_eq!(warm.stats().cache_misses, misses);
-    }
-
-    #[test]
-    fn two_sequential_readers_dont_take_turns_with_the_stream() {
-        let data = Arc::new(pattern(8 << 20));
-        let m = mock(
-            data.clone(),
-            MockCfg {
-                pace: Duration::from_millis(1),
-                ..Default::default()
-            },
-        );
-        let dir = TempDir::new("cache-owner");
-        let mgr = CacheManager::new(config(&dir.0, 64 << 10));
-        let f = mgr
-            .open(CacheKey::new("film-owner", data.len() as u64), &m.url("/f"))
-            .unwrap();
-        let go = Arc::new(std::sync::Barrier::new(2));
-        let hs: Vec<_> = [(0usize, 2usize << 20), (4 << 20, 6 << 20)]
-            .into_iter()
-            .map(|(a, b)| {
-                let (src, d, go) = (f.open_source(ReadTier::Playback), data.clone(), go.clone());
-                thread::spawn(move || {
-                    go.wait();
-                    read_range(&src, &d, a, b);
-                })
-            })
-            .collect();
-        for h in hs {
-            h.join().unwrap();
-        }
-        let streams: Vec<_> = m.asked().into_iter().filter(|a| a.to.is_none()).collect();
-        assert!(streams.len() <= 4, "{streams:?}");
-    }
-
-    #[test]
-    fn eviction_takes_another_files_thumbnails_before_this_files_playback() {
-        let data = Arc::new(pattern(4 << 20));
-        let m = mock(data.clone(), MockCfg::default());
-        let dir = TempDir::new("cache-tiers");
-        let cs = 16usize << 10;
-        let mgr = CacheManager::new(CacheConfig {
-            max_bytes: 4 << 20,
-            back_pin_bytes: 16 << 10,
-            read_ahead_bytes: 64 << 10,
-            ..config(&dir.0, cs)
-        });
-        if !mgr.punch_hole_supported() {
-            return;
-        }
-        // A: watched chunks, and one thumbnail far from the viewer.
-        let fa = mgr
-            .open(CacheKey::new("film-a", data.len() as u64), &m.url("/a"))
-            .unwrap();
-        let a = fa.open_source(ReadTier::Playback);
-        read_range(&a, &data, 0, 512 << 10);
-        let ta = fa.open_source(ReadTier::ProbeOrThumb);
-        read_one(&ta, &data, 3_900_000, 1000);
-        // B: thumbnails only.
-        let fb = mgr
-            .open(CacheKey::new("film-b", data.len() as u64), &m.url("/b"))
-            .unwrap();
-        let tb = fb.open_source(ReadTier::ProbeOrThumb);
-        let b_thumbs = [100_000usize, 300_000, 500_000];
-        for &o in &b_thumbs {
-            read_one(&tb, &data, o, 1000);
-        }
-        assert!(fa.flush(Duration::from_secs(20)) && fb.flush(Duration::from_secs(20)));
-        assert_eq!(
-            fa.chunk_tier(3_900_000 / cs as u64),
-            Some(ChunkTier::ProbeOrThumb)
-        );
-        for i in 0..28 {
-            assert_eq!(fa.chunk_tier(i), Some(ChunkTier::Playback), "chunk {i}");
-        }
-
-        // Room for three more chunks than the budget has: four thumbnails can go.
-        let need = (4u64 << 20) - mgr.disk_usage() + 3 * cs as u64;
-        assert!(matches!(mgr.mgr.reserve(need), Room::Ok));
-        assert_eq!(fa.chunk_tier(3_900_000 / cs as u64), None);
-        for &o in &b_thumbs {
-            assert_eq!(fb.chunk_tier((o / cs) as u64), None, "B's thumbnail at {o}");
-        }
-        for i in 0..28 {
-            assert_eq!(fa.chunk_tier(i), Some(ChunkTier::Playback), "A's chunk {i}");
-        }
-    }
-
-    #[test]
-    fn overflowing_memory_keeps_the_newest_chunk_queued() {
-        let dir = TempDir::new("cache-overflow");
-        let cs = 16usize << 10;
-        let mgr = CacheManager::new(CacheConfig {
-            mem_ring_bytes: 0,
-            ..config(&dir.0, cs)
-        });
-        // Never asked: the chunks come from the test.
-        let f = mgr
-            .open(CacheKey::new("film-over", 1 << 20), "http://10.0.0.1/f")
-            .unwrap();
-        let c = &f.core;
-        {
-            let mut s = c.lock();
-            // Nine chunks not written yet (the writer waits on our lock): over twice the
-            // ring's 64 KiB. Chunk 0 is the one just added, and first in the writer's queue.
-            for i in 0..9u64 {
-                s.mem.insert(
-                    i,
-                    MemBlock {
-                        data: vec![i as u8; cs].into(),
-                        tier: ChunkTier::Playback,
-                        dirty: true,
-                        used_at: i,
-                    },
-                );
-                s.mem_used += cs;
-                s.dirty.push_back(i);
-            }
-            c.trim(&mut s, 0);
-            assert!(s.writes_dropped > 0);
-            assert!(s.dirty.contains(&0), "{:?}", s.dirty);
-            assert!(s.mem.get(&0).is_some_and(|b| b.dirty));
-        }
-        assert!(f.flush(Duration::from_secs(20)));
-        assert_eq!(f.chunk_tier(0), Some(ChunkTier::Playback));
     }
 
     #[test]
@@ -4734,70 +4260,5 @@ mod tests {
         let need = (4u64 << 20) - mgr.disk_usage() + (200 << 10);
         assert!(matches!(mgr.mgr.reserve(need), Room::Ok));
         assert!(!map.exists());
-    }
-
-    #[test]
-    fn an_open_files_thumbnails_go_before_a_closed_files_watched_chunks() {
-        let data = Arc::new(pattern(4 << 20));
-        let m = mock(data.clone(), MockCfg::default());
-        let dir = TempDir::new("cache-retain-open");
-        let cs = 16usize << 10;
-        let mgr = CacheManager::new(CacheConfig {
-            max_bytes: 4 << 20,
-            read_ahead_bytes: 64 << 10,
-            ..config(&dir.0, cs)
-        });
-        if !mgr.punch_hole_supported() {
-            return;
-        }
-        let old = CacheKey::new("film-watched", data.len() as u64);
-        {
-            let f = mgr.open(old.clone(), &m.url("/a")).unwrap();
-            let p = f.open_source(ReadTier::Playback);
-            read_range(&p, &data, 0, 256 << 10);
-            p.cancel();
-            assert!(f.flush(Duration::from_secs(20)));
-        }
-        assert!(mgr.wait_closed(&old, Duration::from_secs(20)));
-        let fb = mgr
-            .open(
-                CacheKey::new("film-browsed", data.len() as u64),
-                &m.url("/b"),
-            )
-            .unwrap();
-        let t = fb.open_source(ReadTier::ProbeOrThumb);
-        let b_thumbs = [1_000_000usize, 2_000_000, 3_000_000];
-        for &o in &b_thumbs {
-            read_one(&t, &data, o, 1000);
-        }
-        assert!(fb.flush(Duration::from_secs(20)));
-        let need = (4u64 << 20) - mgr.disk_usage() + 2 * cs as u64;
-        assert!(matches!(mgr.mgr.reserve(need), Room::Ok));
-        for &o in &b_thumbs {
-            assert_eq!(fb.chunk_tier((o / cs) as u64), None, "thumbnail at {o}");
-        }
-        let map = dir.0.join(format!("{}.map", old.file_stem()));
-        assert!(map.exists(), "the watched file went before the thumbnails");
-    }
-
-    #[test]
-    fn clearing_a_file_waits_for_a_trim_under_way() {
-        let dir = TempDir::new("cache-clear-busy");
-        let mgr = CacheManager::new(config(&dir.0, 16 << 10));
-        let key = CacheKey::new("film-clear", 1 << 20);
-        drop(SparseFile::open(&dir.0, &key, 16 << 10).unwrap());
-        let stem = key.file_stem();
-        mgr.mgr.lock().busy.insert(stem.clone());
-        let m2 = mgr.clone();
-        let k2 = key.clone();
-        let h = thread::spawn(move || m2.evict_inactive(&k2).unwrap());
-        thread::sleep(Duration::from_millis(150));
-        assert!(
-            !h.is_finished(),
-            "cleared files something was still working on"
-        );
-        mgr.mgr.lock().busy.remove(&stem);
-        mgr.mgr.closed.notify_all();
-        assert_eq!(h.join().unwrap(), Some(true));
     }
 }

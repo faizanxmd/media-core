@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- Engine: cut disk-cache checkpoint fsyncs by 4x (64 MB / 10 s instead of 16 MB / 2 s) and skip mutex/condvar churn during uncontested cloud read-ahead for smoother HDD streaming on low-power servers.
 - Engine: while idle, quietly warm up to 128 MB at the opening (for newly added cloud files) or saved resume point (for in-progress cloud files) of up to 6 recent cloud-only titles, yielding immediately when playback starts and staying well below the cache budget so watched films are never evicted.
 - Core Player and engine: enable TCP keepalive on `core://` streams (60 s idle / 15 s probes) so long pauses survive router NAT timeouts and dropped devices release server playback guards cleanly instead of hanging.
 - Engine: hung short-range cloud reads (thumbnails, probes, far index reads) now time out after 7 s and retry on a fresh connection instead of hanging 20 s without retrying; idle cloud thumbnail generation parses each file once, retries transient cloud read timeouts, checkpoints partial batches before pausing, and retries transient failures in 2 minutes instead of 1 hour.
