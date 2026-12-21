@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- Engine: eliminate per-packet heap allocations and unnecessary clock syscalls on the `core://` direct-play path, skip N+1 per-item disk/SQLite thumbnail lookups on library grid pages (`/api/v1/home`, `/api/v1/movies`, `/api/v1/search`), gate test hardware simulation out of release binaries, and remove dead v1 thumbnail generation and speculative shadow-mode trials.
 - Engine: cut disk-cache checkpoint fsyncs by 4x (64 MB / 10 s instead of 16 MB / 2 s) and skip mutex/condvar churn during uncontested cloud read-ahead for smoother HDD streaming on low-power servers.
 - Engine: while idle, quietly warm up to 128 MB at the opening (for newly added cloud files) or saved resume point (for in-progress cloud files) of up to 6 recent cloud-only titles, yielding immediately when playback starts and staying well below the cache budget so watched films are never evicted.
 - Core Player and engine: enable TCP keepalive on `core://` streams (60 s idle / 15 s probes) so long pauses survive router NAT timeouts and dropped devices release server playback guards cleanly instead of hanging.
@@ -32,13 +33,11 @@
 - Linux installer: keep the existing user service and configuration during upgrades. Run `sh install.sh --rollback` to restore the previous binary.
 - Server: `python3 scripts/backup.py` saves a daily V2 library snapshot with profiles, settings and paired devices.
 - Engine: If a TorBox stream goes silent during cached playback, retry from the first missing byte in smaller ranges so playback can start without reopening the film.
-- Engine: a next-episode prefetch rule runs in shadow mode. Near the end of an episode it notes that it would fetch the next one, and playback health scores that against what viewers did (how often right, how many binges it caught, how far ahead). Counts only, no titles; nothing is fetched. System shows it, with the read-ahead trial, under "On trial, not acting".
 - Viewing history (opt-in per profile) also keeps sound and subtitle choices (whether the viewer picked them or the player did), title pages opened, and searches made and whether they found anything; never what was typed, and nothing from the web manager. System › Viewing history › Show lists them, and Delete clears them with the rest.
 - Web manager: System › Viewing history › Show lists a profile's titles by time watched (finished, left, rewinds, skips) and draws a heatmap of how often each part of a picked title was watched. Only profiles that turned history on have any.
 - Core Player diagnostics tell a failing video decoder, audio decoder and audio output apart (`video_decoder`, `audio_decoder`, `audio_output`) instead of a general `device`.
 - Engine diagnostics: plays over plain HTTP (`/api/v1/stream`) show as one record per film and device, with the number of range requests and the bytes they asked for. Downloads are left out.
 - Engine diagnostics: each engine connection now belongs to at most one playback attempt (a retry no longer claims its predecessor's connections), and connections from players without a device id that could belong to several attempts are marked ambiguous instead of guessed.
-- Core Player: an adaptive read-ahead rule runs in shadow mode only; each attempt records what it would have chosen, and playback health tables that against real stalls. Playback is unchanged.
 - Web manager: playback health warns when a fifth or more of the last two days' plays on one platform failed to start (10 plays or more), when a new version looks worse, or when telemetry rows were dropped.
 - `core-engine diag --scenario <attempt>` turns a reported playback attempt into a replay script; files dropped in `player/core/tests/data/scenarios` are replayed by the player's tests on the test clip.
 - Web manager: playback health also shows seek time and the share of playing time spent stalled per app version, and flags a newer version that starts slower or fails more than the one before (only with at least 20 plays on each side).
