@@ -608,12 +608,6 @@ impl Ingest {
         self.root.join(".incoming").join(id)
     }
 
-    #[cfg(test)]
-    fn save_locked(&self, jobs: &[Job]) -> Result<(), (u16, String)> {
-        let _save = self.save_mu.lock().unwrap_or_else(|p| p.into_inner());
-        self.write_jobs_bytes(&serialize_jobs(jobs))
-    }
-
     fn save_current(&self) -> Result<(), (u16, String)> {
         let _save = self.save_mu.lock().unwrap_or_else(|p| p.into_inner());
         let bytes = serialize_jobs(&self.lock().jobs);

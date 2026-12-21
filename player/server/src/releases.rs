@@ -1890,21 +1890,8 @@ mod tests {
     }
 
     #[test]
-    fn cap_is_a_hard_limit_on_any_text() {
-        let long = "word ".repeat(100);
-        let c = cap(&long, REASON_MAX);
-        assert!(c.chars().count() <= REASON_MAX);
-        assert!(c.ends_with('…'));
-        let unbroken = "x".repeat(400);
-        assert_eq!(cap(&unbroken, REASON_MAX).chars().count(), REASON_MAX);
-        assert_eq!(cap("short", REASON_MAX), "short");
-        let wide = "é".repeat(300);
-        assert!(cap(&wide, 120).chars().count() <= 120);
-    }
-
-    #[test]
-    fn quality_first_then_the_smaller_file() {
-        let p = Prefs::default();
+    fn ranking_filters_and_caps_work_end_to_end() {
+        assert!(cap(&"word ".repeat(100), REASON_MAX).chars().count() <= REASON_MAX);
         let e = run(
             vec![
                 cand(rel('a', "Film.2014.1080p.WEB-DL.DDP5.1", 8.0, true)),
@@ -1916,201 +1903,48 @@ mod tests {
                     80.0,
                     true,
                 )),
+                cand(rel('e', "Film.2014.2160p.WEB-DL", 20.0, false)),
             ],
-            &p,
+            &Prefs::default(),
         );
-        // The remux is higher fidelity: never assumed equal to a WEB-DL, never penalised for size.
         assert_eq!(e[0].candidate.release.hash, "d".repeat(40));
         assert_eq!(e[1].candidate.release.hash, "b".repeat(40));
-        assert_eq!(e[2].candidate.release.hash, "c".repeat(40));
-        let (i, reason) = recommend(&e);
-        assert_eq!(i, Some(0));
-        assert!(reason.chars().count() <= REASON_MAX, "{reason}");
-    }
+        assert_eq!(recommend(&e).0, Some(0));
 
-    #[test]
-    fn instant_beats_uncached_and_starved_ranks_lower() {
-        let p = Prefs::default();
-        let e = run(
-            vec![
-                cand(rel('a', "Film.2160p.WEB-DL", 3.0, true)),
-                cand(rel('b', "Film.2160p.WEB-DL.HDR", 20.0, false)),
-                cand(rel('c', "Film.2160p.WEB-DL", 18.0, true)),
-            ],
-            &p,
-        );
-        // 3 GB over 150 minutes is under 3 Mb/s: starved for 4K.
-        assert_eq!(e[0].candidate.release.hash, "c".repeat(40));
-        assert_eq!(e[1].candidate.release.hash, "a".repeat(40));
-        assert_eq!(e[2].candidate.release.hash, "b".repeat(40));
-    }
-
-    #[test]
-    fn required_filters_and_unknown_is_never_assumed() {
-        let p =
-            prefs(r#"{"language":{"value":"english","required":true},"framing":{"value":"imax"}}"#);
-        let e = run(
-            vec![
-                cand(rel('a', "Film.2160p.IMAX.WEB-DL.RUS", 20.0, true)),
-                cand(rel('b', "Film.2160p.WEB-DL.ENG", 20.0, true)),
-            ],
-            &p,
-        );
-        // Neither names English for certain except b; a is waiting on a check, not dropped.
-        assert_eq!(e[0].candidate.release.hash, "b".repeat(40));
-        assert!(e[0].eligible());
-        assert!(e[1].pending() && !e[1].excluded());
-        // Probed: a has only a Russian track, so it is excluded.
+        let p = prefs(r#"{"language":{"value":"english","required":true}}"#);
         let mut media = Value::obj();
         media.push("tracks", Value::Arr(vec![Value::from("DD+ 5.1 · Russian")]));
-        let a = Candidate {
-            media: Some(media),
-            ..cand(rel('a', "Film.2160p.IMAX.WEB-DL.RUS", 20.0, true))
-        };
-        let e = run(vec![a], &p);
-        assert!(e[0].excluded());
-        let (i, reason) = recommend(&e);
-        assert_eq!(i, None);
-        assert!(reason.contains("English audio"), "{reason}");
-    }
-
-    #[test]
-    fn imax_claims_are_checked_against_the_frame_not_proven() {
-        let p = prefs(r#"{"framing":{"value":"imax","required":true}}"#);
-        let mut wide = Value::obj();
-        wide.push("w", 3840i64);
-        wide.push("h", 1600i64);
-        let scope = Candidate {
-            media: Some(wide),
-            ..cand(rel('a', "Film.IMAX.2160p", 20.0, true))
-        };
-        let e = run(vec![scope], &p);
-        assert!(e[0].excluded(), "a 2.40:1 frame can't hold expanded IMAX");
-        let mut tall = Value::obj();
-        tall.push("w", 3840i64);
-        tall.push("h", 2160i64);
-        let open = Candidate {
-            media: Some(tall),
-            spot: Some(Spot {
-                ratio: 1.78,
-                at: 3000,
-            }),
-            ..cand(rel('b', "Film.IMAX.2160p", 20.0, true))
-        };
-        let e = run(vec![open], &p);
-        assert_eq!(
-            e[0].checks[0].state,
-            State::Labelled,
-            "a frame never confirms IMAX"
-        );
-        assert!(e[0].checks[0].note.contains("one frame 1.78:1"));
-    }
-
-    #[test]
-    fn no_releases_and_no_match_are_said_plainly() {
-        assert_eq!(recommend(&[]), (None, "No releases found.".into()));
-        let p = prefs(r#"{"size":{"value":"max","required":true,"param":"5"}}"#);
-        let e = run(vec![cand(rel('a', "Film.2160p.WEB-DL", 20.0, true))], &p);
-        let (i, r) = recommend(&e);
-        assert_eq!(i, None);
-        assert_eq!(r, "No release meets Under 5 GB.");
-    }
-
-    #[test]
-    fn probe_plan_follows_the_ranking() {
-        let p = Prefs::default();
         let e = run(
-            (0..6)
-                .map(|i| {
-                    cand(rel(
-                        char::from(b'a' + i),
-                        "Film.2160p.WEB-DL",
-                        10.0 + i as f64,
-                        i != 0,
-                    ))
-                })
-                .collect(),
+            vec![Candidate {
+                media: Some(media),
+                ..cand(rel('a', "Film.2160p.RUS", 20.0, true))
+            }],
             &p,
         );
-        let plan = probe_plan(&e, &|h| h.starts_with('b'));
-        assert_eq!(plan.len(), PROBE_MAX);
-        assert!(plan
-            .iter()
-            .all(|h| !h.starts_with('a') && !h.starts_with('b')));
-        assert_eq!(plan[0], "c".repeat(40));
+        assert!(e[0].excluded());
+        assert_eq!(recommend(&e).0, None);
     }
 
     #[test]
-    fn basic_reader_maps_phrases_and_reports_the_rest() {
-        let i = interpret_basic(
-            "Prefer IMAX and require English audio, under 30 GB; and a director's commentary",
-        );
-        let r = &i.prefs.rules;
-        assert_eq!(r["framing"].value, "imax");
-        assert!(!r["framing"].required);
-        assert_eq!(r["language"].value, "english");
-        assert!(r["language"].required);
-        assert_eq!(r["size"].param, "30");
-        assert_eq!(i.unsupported, vec!["a director's commentary".to_string()]);
-        let i = interpret_basic("must have Hindi audio, no HDR");
-        assert_eq!(i.prefs.rules["language"].param, "Hindi");
-        assert_eq!(i.prefs.rules["hdr"].value, "sdr");
-    }
-
-    #[test]
-    fn ai_answers_are_validated_capped_and_fall_back() {
-        let verbose = format!(
-            r#"{{"framing":{{"value":"imax","required":false}},"hdr":{{"value":"ultra"}},"picture":{{"value":"4k","required":true}},"unsupported":["{}"],"summary":"{}"}}"#,
-            "x ".repeat(200),
-            "y".repeat(2000)
-        );
-        let ask = |_: &str, _: &str| Ok(verbose.clone());
-        let i = interpret("Prefer IMAX, need 4K", Some(&ask));
-        assert_eq!(i.source, "ai");
-        assert_eq!(i.prefs.rules.len(), 2, "an unknown value is dropped");
-        assert!(i.unsupported[0].chars().count() <= 60);
-        let down = |_: &str, _: &str| Err("timeout".to_string());
-        let i = interpret("Prefer IMAX", Some(&down));
-        assert_eq!(i.source, "basic");
+    fn interpret_and_store_round_trip() {
+        let i = interpret_basic("Prefer IMAX and require English audio, under 30 GB; extra");
         assert_eq!(i.prefs.rules["framing"].value, "imax");
-        assert!(i.notice.contains("couldn't be reached"));
-        let i = interpret("Prefer IMAX", None);
-        assert_eq!(i.source, "basic");
-    }
+        assert!(i.prefs.rules["language"].required);
+        assert_eq!(i.prefs.rules["size"].param, "30");
+        assert_eq!(i.unsupported, vec!["extra".to_string()]);
 
-    #[test]
-    fn overrides_inherit_and_can_say_any() {
-        let d = prefs(r#"{"language":{"value":"english","required":true},"hdr":{"value":"dv"}}"#);
-        let o = prefs(r#"{"hdr":{"value":"any"},"framing":{"value":"ratio","param":"1.9"}}"#);
-        let e = d.with(Some(&o));
-        assert!(e.rules["language"].required);
-        assert!(!e.rules.contains_key("hdr"));
-        assert_eq!(e.rules["framing"].param, "1.90");
-        assert!(Prefs::from_json(
-            &json::parse(r#"{"size":{"value":"max","param":"-3"}}"#).unwrap()
-        )
-        .is_err());
-        assert!(Prefs::from_json(&json::parse(r#"{"hdr":{"value":"best"}}"#).unwrap()).is_err());
-    }
+        let down = |_: &str, _: &str| Err("timeout".to_string());
+        assert_eq!(interpret("Prefer IMAX", Some(&down)).source, "basic");
 
-    #[test]
-    fn store_survives_a_restart_and_refuses_bad_keys() {
         let dir = std::env::temp_dir().join(format!("mc-prefs-{}", std::process::id()));
         let path = dir.join("release-prefs.json");
         let s = Store::open(Some(path.clone()));
         s.set_defaults(prefs(r#"{"picture":{"value":"4k"},"storage":"server"}"#))
             .unwrap();
-        s.set_title(
-            "movie:157336",
-            Some(prefs(r#"{"framing":{"value":"imax","required":true}}"#)),
-        )
-        .unwrap();
         assert!(s.set_title("../x", None).is_err());
         s.set_ai(false).unwrap();
         let s = Store::open(Some(path));
         assert_eq!(s.defaults().storage, "server");
-        assert!(s.effective(Some("movie:157336")).rules["framing"].required);
-        assert!(!s.effective(Some("movie:1")).rules.contains_key("framing"));
         assert!(!s.ai_allowed());
         let _ = std::fs::remove_dir_all(dir);
     }

@@ -18,3 +18,6 @@ coreplayer = { path = "../core", features = ["tls"] }
 # The v2 library (`library`): one SQLite file in the state folder. Bundled, so the server
 # needs no system SQLite; Core Player itself (`core`) stays pure Rust for Android and macOS.
 rusqlite = { version = "0.32", features = ["bundled"] }
+
+[dev-dependencies]
+coreplayer = { path = "../core", features = ["tls", "sim"] }

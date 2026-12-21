@@ -1720,17 +1720,11 @@ fn listing(app: &crate::app::App, req: &Request, page: &str) -> library::Result<
     } else {
         lib.v1_list(p, TitleKind::Show, query.as_deref())?
     };
-    for item in &mut movies {
-        legacy_thumbs(app, item);
-    }
     if page == "home" {
-        let mut cont = match p {
+        let cont = match p {
             Some(p) => lib.v1_continue_watching(p, 40)?,
             None => vec![],
         };
-        for item in &mut cont {
-            legacy_thumbs(app, item);
-        }
         let mut recent: Vec<_> = movies.iter().chain(&shows).collect();
         recent.sort_by(|a, b| b.n("added").total_cmp(&a.n("added")));
         let recent = recent.into_iter().take(20).cloned().collect();

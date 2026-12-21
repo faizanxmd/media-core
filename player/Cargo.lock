@@ -83,6 +83,7 @@ dependencies = [
 name = "coreplayer"
 version = "0.1.0"
 dependencies = [
+ "coreplayer",
  "miniz_oxide",
  "rustls",
  "webpki-roots",

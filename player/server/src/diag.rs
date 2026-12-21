@@ -1239,6 +1239,30 @@ fn p_sorted(sorted: &[i64], pct: usize) -> i64 {
     sorted[idx]
 }
 
+#[derive(Default)]
+struct SpanTrack {
+    open: Option<i64>,
+    spans: Vec<(i64, i64)>,
+}
+
+impl SpanTrack {
+    fn start(&mut self, ms: i64) {
+        if self.open.is_none() {
+            self.open = Some(ms);
+        }
+    }
+    fn restart(&mut self, ms: i64) {
+        if let Some(s) = self.open.replace(ms) {
+            self.spans.push((s, ms));
+        }
+    }
+    fn end(&mut self, ms: i64) -> Option<(i64, i64)> {
+        let s = self.open.take()?;
+        self.spans.push((s, ms));
+        Some((s, ms))
+    }
+}
+
 /// Computes a deterministic Quality of Experience summary from an attempt's client report
 /// and linked engine connections. Never invents zeros for unavailable metrics: missing
 /// signals stay omitted / `unknown`.
@@ -1270,26 +1294,47 @@ pub(super) fn qoe_summary(client: &Value, engines: &[Value]) -> Value {
         .and_then(Value::bool)
         .unwrap_or(false);
 
-    let mut viewing_interruptions: Vec<(i64, i64)> = Vec::new();
-    let mut nav_intervals: Vec<(i64, i64)> = Vec::new();
-    let mut pause_intervals: Vec<(i64, i64)> = Vec::new();
-    let mut spinner_intervals: Vec<(i64, i64)> = Vec::new();
-    let mut warning_intervals: Vec<(i64, i64)> = Vec::new();
-    let mut freeze_intervals: Vec<(i64, i64)> = Vec::new();
-
-    let mut nav_starts: Vec<(i64, Option<i64>, Option<i64>)> = Vec::new(); // (start, seek_frame, ready)
-    let mut open_stall: Option<i64> = None;
-    let mut open_nav: Option<i64> = None;
-    let mut open_pause: Option<i64> = None;
-    let mut open_spinner: Option<(i64, bool)> = None; // (start, is_nav)
-    let mut open_warning: Option<i64> = None;
-    let mut open_freeze: Option<i64> = None;
+    let (mut stall, mut nav, mut pause) = (
+        SpanTrack::default(),
+        SpanTrack::default(),
+        SpanTrack::default(),
+    );
+    let (mut warning, mut freeze) = (SpanTrack::default(), SpanTrack::default());
+    let mut spinner_spans: Vec<(i64, i64)> = Vec::new();
+    let mut open_spinner: Option<(i64, bool)> = None;
     let mut open_net: Option<i64> = None;
+    let mut nav_starts: Vec<(i64, Option<i64>, Option<i64>)> = Vec::new();
+    let (mut viewing_stalls, mut warning_count, mut freeze_count, mut confirmed_net_events) =
+        (0i64, 0i64, 0i64, 0i64);
 
-    let mut viewing_stalls: i64 = 0;
-    let mut warning_count: i64 = 0;
-    let mut freeze_count: i64 = 0;
-    let mut confirmed_net_events: i64 = 0;
+    let close_all = |ms: i64,
+                     stall: &mut SpanTrack,
+                     nav: &mut SpanTrack,
+                     pause: &mut SpanTrack,
+                     warning: &mut SpanTrack,
+                     freeze: &mut SpanTrack,
+                     spinner_spans: &mut Vec<(i64, i64)>,
+                     open_spinner: &mut Option<(i64, bool)>,
+                     open_net: &mut Option<i64>| {
+        stall.end(ms);
+        nav.end(ms);
+        pause.end(ms);
+        warning.end(ms);
+        if let Some(iv) = freeze.end(ms) {
+            stall.spans.push(iv);
+        }
+        if let Some((s, is_nav)) = open_spinner.take() {
+            spinner_spans.push((s, ms));
+            if !is_nav {
+                stall.spans.push((s, ms));
+            }
+        }
+        if let Some(s) = open_net.take() {
+            if nav.open.is_none() {
+                stall.spans.push((s, ms));
+            }
+        }
+    };
 
     for ev in events {
         let a = ev.arr();
@@ -1305,84 +1350,56 @@ pub(super) fn qoe_summary(client: &Value, engines: &[Value]) -> Value {
 
         match kind {
             "seek" | "skip" | "commit_scrub" => {
-                if let Some(s) = open_stall.take() {
-                    viewing_interruptions.push((s, ms));
-                }
-                if let Some(s) = open_nav.replace(ms) {
-                    nav_intervals.push((s, ms));
-                }
+                stall.end(ms);
+                nav.restart(ms);
                 nav_starts.push((ms, None, None));
             }
             "seek_frame" => {
-                if let Some(last) = nav_starts.last_mut() {
-                    if last.1.is_none() {
-                        last.1 = Some(ms);
-                    }
+                if let Some(last) = nav_starts.last_mut().filter(|l| l.1.is_none()) {
+                    last.1 = Some(ms);
                 }
             }
             "stall" => {
                 viewing_stalls += 1;
-                if open_stall.is_none() {
-                    open_stall = Some(ms);
-                }
+                stall.start(ms);
             }
             "phase" if phase_name == "ready" => {
-                if let Some(s) = open_stall.take() {
-                    viewing_interruptions.push((s, ms));
-                }
-                if let Some(s) = open_nav.take() {
-                    nav_intervals.push((s, ms));
-                }
-                if let Some(last) = nav_starts.last_mut() {
-                    if last.2.is_none() {
-                        last.2 = Some(ms);
-                    }
+                stall.end(ms);
+                nav.end(ms);
+                if let Some(last) = nav_starts.last_mut().filter(|l| l.2.is_none()) {
+                    last.2 = Some(ms);
                 }
             }
             "phase" if matches!(phase_name, "ended" | "failed") => {
-                if let Some(s) = open_stall.take() {
-                    viewing_interruptions.push((s, ms));
-                }
-                if let Some(s) = open_nav.take() {
-                    nav_intervals.push((s, ms));
-                }
+                stall.end(ms);
+                nav.end(ms);
             }
-            "pause" => {
-                if open_pause.is_none() {
-                    open_pause = Some(ms);
-                }
-            }
+            "pause" => pause.start(ms),
             "play" => {
-                if let Some(s) = open_pause.take() {
-                    pause_intervals.push((s, ms));
+                pause.end(ms);
+            }
+            "network" if phase_name == "trouble" => {
+                confirmed_net_events += 1;
+                if open_net.is_none() {
+                    open_net = Some(ms);
                 }
             }
-            "network" => {
-                if phase_name == "trouble" {
-                    confirmed_net_events += 1;
-                    if open_net.is_none() {
-                        open_net = Some(ms);
-                    }
-                } else if phase_name == "recovered" {
-                    if let Some(s) = open_net.take() {
-                        if open_nav.is_none() {
-                            viewing_interruptions.push((s, ms));
-                        }
+            "network" if phase_name == "recovered" => {
+                if let Some(s) = open_net.take() {
+                    if nav.open.is_none() {
+                        stall.spans.push((s, ms));
                     }
                 }
             }
             "ui_spinner" => {
                 ui_reported = true;
-                if detail.starts_with("shown") {
-                    let is_nav = detail.contains("|nav");
-                    if open_spinner.is_none() {
-                        open_spinner = Some((ms, is_nav));
-                    }
+                if detail.starts_with("shown") && open_spinner.is_none() {
+                    open_spinner = Some((ms, detail.contains("|nav")));
                 } else if detail.starts_with("hidden") {
                     if let Some((s, is_nav)) = open_spinner.take() {
-                        spinner_intervals.push((s, ms));
+                        spinner_spans.push((s, ms));
                         if !is_nav {
-                            viewing_interruptions.push((s, ms));
+                            stall.spans.push((s, ms));
                         }
                     }
                 }
@@ -1391,93 +1408,50 @@ pub(super) fn qoe_summary(client: &Value, engines: &[Value]) -> Value {
                 ui_reported = true;
                 if detail.starts_with("shown") {
                     warning_count += 1;
-                    if let Some(prev) = open_warning.replace(ms) {
-                        warning_intervals.push((prev, ms));
-                    }
+                    warning.restart(ms);
                 } else if detail.starts_with("hidden") {
-                    if let Some(s) = open_warning.take() {
-                        warning_intervals.push((s, ms));
-                    }
+                    warning.end(ms);
                 }
             }
             "ui_freeze" => {
                 ui_reported = true;
                 if detail.starts_with("started") {
                     freeze_count += 1;
-                    if open_freeze.is_none() {
-                        open_freeze = Some(ms);
-                    }
+                    freeze.start(ms);
                 } else if detail.starts_with("ended") {
-                    if let Some(s) = open_freeze.take() {
-                        freeze_intervals.push((s, ms));
-                        viewing_interruptions.push((s, ms));
+                    if let Some(iv) = freeze.end(ms) {
+                        stall.spans.push(iv);
                     }
                 }
             }
-            "close" => {
-                if let Some(s) = open_stall.take() {
-                    viewing_interruptions.push((s, ms));
-                }
-                if let Some(s) = open_nav.take() {
-                    nav_intervals.push((s, ms));
-                }
-                if let Some(s) = open_pause.take() {
-                    pause_intervals.push((s, ms));
-                }
-                if let Some((s, is_nav)) = open_spinner.take() {
-                    spinner_intervals.push((s, ms));
-                    if !is_nav {
-                        viewing_interruptions.push((s, ms));
-                    }
-                }
-                if let Some(s) = open_warning.take() {
-                    warning_intervals.push((s, ms));
-                }
-                if let Some(s) = open_freeze.take() {
-                    freeze_intervals.push((s, ms));
-                    viewing_interruptions.push((s, ms));
-                }
-                if let Some(s) = open_net.take() {
-                    if open_nav.is_none() {
-                        viewing_interruptions.push((s, ms));
-                    }
-                }
-            }
+            "close" => close_all(
+                ms,
+                &mut stall,
+                &mut nav,
+                &mut pause,
+                &mut warning,
+                &mut freeze,
+                &mut spinner_spans,
+                &mut open_spinner,
+                &mut open_net,
+            ),
             _ => {}
         }
     }
-    // Close any intervals still open at `end_ms`.
-    if let Some(s) = open_stall.take() {
-        viewing_interruptions.push((s, end_ms));
-    }
-    if let Some(s) = open_nav.take() {
-        nav_intervals.push((s, end_ms));
-    }
-    if let Some(s) = open_pause.take() {
-        pause_intervals.push((s, end_ms));
-    }
-    if let Some((s, is_nav)) = open_spinner.take() {
-        spinner_intervals.push((s, end_ms));
-        if !is_nav {
-            viewing_interruptions.push((s, end_ms));
-        }
-    }
-    if let Some(s) = open_warning.take() {
-        warning_intervals.push((s, end_ms));
-    }
-    if let Some(s) = open_freeze.take() {
-        freeze_intervals.push((s, end_ms));
-        viewing_interruptions.push((s, end_ms));
-    }
+    close_all(
+        end_ms,
+        &mut stall,
+        &mut nav,
+        &mut pause,
+        &mut warning,
+        &mut freeze,
+        &mut spinner_spans,
+        &mut open_spinner,
+        &mut open_net,
+    );
 
-    let merged_interruptions = merge_intervals(viewing_interruptions);
-    let merged_nav = merge_intervals(nav_intervals);
-    let merged_spinner = merge_intervals(spinner_intervals);
-    let merged_warning = merge_intervals(warning_intervals);
-    let merged_freeze = merge_intervals(freeze_intervals);
-
-    // Interruption time without double counting: prefer merged event intervals when events
-    // exist and none were dropped; otherwise fall back to reported `stall_ms` if larger.
+    let merged_interruptions = merge_intervals(stall.spans);
+    let merged_nav = merge_intervals(nav.spans);
     let reported_stall_ms = client
         .get("stall_ms")
         .and_then(Value::num)
@@ -1503,9 +1477,7 @@ pub(super) fn qoe_summary(client: &Value, engines: &[Value]) -> Value {
     q.push("navigation_count", nav_starts.len() as i64);
     q.push("navigation_ms", intervals_total(&merged_nav));
 
-    // Seek-to-frame and time-to-sustained playback after navigation.
-    let mut seek_to_frame: Vec<i64> = Vec::new();
-    let mut time_to_sustained: Vec<i64> = Vec::new();
+    let (mut seek_to_frame, mut time_to_sustained) = (Vec::new(), Vec::new());
     for (idx, &(start, sf, ready)) in nav_starts.iter().enumerate() {
         if let Some(f) = sf {
             seek_to_frame.push((f - start).max(0));
@@ -1514,30 +1486,18 @@ pub(super) fn qoe_summary(client: &Value, engines: &[Value]) -> Value {
             .get(idx + 1)
             .map_or(end_ms, |(ns, _, _)| *ns)
             .max(start);
-        if let Some(r) = ready {
-            let mut candidate = r;
-            // Advance past any viewing interruption that starts within SUSTAINED_WINDOW_MS of
-            // `candidate` before the next navigation or end of attempt.
+        if let Some(mut candidate) = ready {
             for &(is, ie) in &merged_interruptions {
                 if ie <= candidate {
                     continue;
                 }
-                if is >= next_nav {
+                if is >= next_nav || is - candidate >= SUSTAINED_WINDOW_MS {
                     break;
                 }
-                if is - candidate < SUSTAINED_WINDOW_MS {
-                    candidate = ie.min(next_nav);
-                } else {
-                    break;
-                }
+                candidate = ie.min(next_nav);
             }
-            // A short observation or pause cannot prove sustained playback.
             let until = candidate.saturating_add(SUSTAINED_WINDOW_MS);
-            if until <= next_nav
-                && !pause_intervals
-                    .iter()
-                    .any(|&(s, e)| s < until && e > candidate)
-            {
+            if until <= next_nav && !pause.spans.iter().any(|&(s, e)| s < until && e > candidate) {
                 time_to_sustained.push((candidate - start).max(0));
             }
         }
@@ -1556,30 +1516,24 @@ pub(super) fn qoe_summary(client: &Value, engines: &[Value]) -> Value {
         );
     }
 
-    // Longest uninterrupted viewing stretch (from first_frame_ms to end_ms, excluding
-    // viewing interruptions, navigation loading, and pauses). Unknown if first_frame_ms missing.
     if let Some(ff) = first_frame_ms.filter(|&ff| end_ms >= ff && dropped_events == 0) {
         let mut breaks = Vec::new();
         breaks.extend_from_slice(&merged_interruptions);
         breaks.extend_from_slice(&merged_nav);
-        breaks.extend_from_slice(&merge_intervals(pause_intervals));
-        let breaks = merge_intervals(breaks);
-        let mut cur = ff;
-        let mut best = 0i64;
-        for (bs, be) in breaks {
+        breaks.extend_from_slice(&pause.spans);
+        let (mut cur, mut best) = (ff, 0i64);
+        for (bs, be) in merge_intervals(breaks) {
             if be <= ff {
                 continue;
             }
             let s = bs.max(ff);
-            if s > cur {
-                best = best.max(s - cur);
-            }
+            best = best.max(s.saturating_sub(cur));
             cur = cur.max(be.min(end_ms));
         }
-        if end_ms > cur {
-            best = best.max(end_ms - cur);
-        }
-        q.push("longest_uninterrupted_ms", best);
+        q.push(
+            "longest_uninterrupted_ms",
+            best.max(end_ms.saturating_sub(cur)),
+        );
     }
 
     let net_trouble = client
@@ -1588,7 +1542,6 @@ pub(super) fn qoe_summary(client: &Value, engines: &[Value]) -> Value {
         .map(|n| (n.max(0.0) as i64).max(confirmed_net_events))
         .unwrap_or(confirmed_net_events);
     q.push("confirmed_network_trouble", net_trouble);
-
     if let Some(vs) = client.get("video_stalls").and_then(Value::num) {
         q.push("decoder_stalls", vs.max(0.0) as i64);
     }
@@ -1600,24 +1553,29 @@ pub(super) fn qoe_summary(client: &Value, engines: &[Value]) -> Value {
         q.push("frames_dropped", dropped.max(0.0) as i64);
     }
 
-    // UI telemetry: only report counts/durations when the app build actually reports UI events;
-    // otherwise explicitly mark as "unknown" so historical sessions are never misread as 0 warnings.
     if ui_reported {
         q.push("ui_telemetry", "reported");
-        q.push("ui_spinner_ms", intervals_total(&merged_spinner));
+        q.push(
+            "ui_spinner_ms",
+            intervals_total(&merge_intervals(spinner_spans)),
+        );
         q.push("ui_warning_count", warning_count);
-        q.push("ui_warning_ms", intervals_total(&merged_warning));
+        q.push(
+            "ui_warning_ms",
+            intervals_total(&merge_intervals(warning.spans)),
+        );
         q.push("ui_freeze_count", freeze_count);
-        q.push("ui_freeze_ms", intervals_total(&merged_freeze));
+        q.push(
+            "ui_freeze_ms",
+            intervals_total(&merge_intervals(freeze.spans)),
+        );
     } else {
         q.push("ui_telemetry", "unknown");
     }
-
     if dropped_events > 0 {
         q.push("omitted_events", dropped_events);
         q.push("incomplete", true);
     }
-
     if let Some(pw) = client.get("prewarmed").and_then(Value::bool) {
         q.push("prewarmed", pw);
     }
@@ -1625,7 +1583,6 @@ pub(super) fn qoe_summary(client: &Value, engines: &[Value]) -> Value {
         let w = e.s("warmth");
         q.push("index_warmth", if w.is_empty() { "unknown" } else { w });
         if let Some(cb) = e.get("cache_before").filter(|c| c.n("total_bytes") > 0.0) {
-            let pct = cb.n("pct");
             let label = if cb.n("cached_bytes") == 0.0 && cb.n("mem_bytes") == 0.0 {
                 "cold"
             } else if cb.n("cached_bytes") >= cb.n("total_bytes") {
@@ -1634,7 +1591,7 @@ pub(super) fn qoe_summary(client: &Value, engines: &[Value]) -> Value {
                 "partial"
             };
             q.push("cache_warmth", label);
-            q.push("cache_before_pct", pct);
+            q.push("cache_before_pct", cb.n("pct"));
             if let Some(ca) = e.get("cache_after") {
                 q.push("cache_after_pct", ca.n("pct"));
             }
