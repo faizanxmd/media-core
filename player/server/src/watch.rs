@@ -1,7 +1,7 @@
 //! Read-only loader for legacy v1 `watch.json` files (used to migrate history into the v2
 //! library) plus the shared `WState` shape, `now()`, and `write_atomic()`.
 
-use crate::json::{self, Value};
+use crate::json::{self, JsonExt, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -26,7 +26,14 @@ impl WState {
     }
 
     fn from_json(v: &Value) -> WState {
-        json::from_value(v).unwrap_or_default()
+        // Field by field: one odd value must not cost the entry its history.
+        WState {
+            pos: v.n("pos") as i64,
+            dur: v.n("dur") as i64,
+            watched: v["watched"].as_bool().unwrap_or_default(),
+            plays: v.n("plays") as i64,
+            at: v.n("at"),
+        }
     }
 }
 

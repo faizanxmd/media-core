@@ -8,6 +8,10 @@ use std::{
 
 static CLIENT: LazyLock<Client> = LazyLock::new(|| {
     Client::builder()
+        // GitHub and others refuse requests that don't say who is asking.
+        .user_agent(concat!("media-core/", env!("CARGO_PKG_VERSION")))
+        // A signed link must not be handed to the next host it redirects to.
+        .referer(false)
         .connect_timeout(Duration::from_secs(8))
         .timeout(Duration::from_secs(20))
         .redirect(reqwest::redirect::Policy::limited(8))
@@ -50,7 +54,17 @@ pub(crate) fn request(
 }
 
 pub(crate) fn send(req: RequestBuilder) -> io::Result<Response> {
-    req.send().map_err(|e| io::Error::other(e.without_url()))
+    req.send().map_err(|e| {
+        // Outer message alone is only "error sending request": add why (DNS, refused, TLS).
+        let e = e.without_url();
+        let mut why = e.to_string();
+        let mut source = std::error::Error::source(&e);
+        while let Some(s) = source {
+            why.push_str(&format!(": {s}"));
+            source = s.source();
+        }
+        io::Error::other(why)
+    })
 }
 
 pub(crate) fn bytes(response: Response, max: u64) -> io::Result<Vec<u8>> {
