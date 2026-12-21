@@ -1107,8 +1107,10 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         lastSessionPos = -1L
     }
 
+    /** Leaving can come before there is a player: the queue still loading, or an offline copy that is gone. */
     private fun report(ended: Boolean) {
-        if (!released) session.report(if (st.mode == Mode.Scrub) holdOrigin else player.currentPosition, player.duration, ended)
+        if (released || !::player.isInitialized) return
+        session.report(if (st.mode == Mode.Scrub) holdOrigin else player.currentPosition, player.duration, ended)
     }
 
     // ---------- remote control ----------

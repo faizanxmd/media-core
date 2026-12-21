@@ -608,8 +608,10 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         }
     }
 
+    /** Leaving can come before there is a player: the queue still loading, or an offline copy that is gone. */
     private fun report(ended: Boolean) {
-        if (!released) session.report(committedPosition(), player.duration, ended)
+        if (released || !::player.isInitialized) return
+        session.report(committedPosition(), player.duration, ended)
     }
 
     // ---------- headset buttons ----------
