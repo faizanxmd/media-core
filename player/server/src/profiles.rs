@@ -4,6 +4,7 @@
 
 use crate::json::{self, Value};
 use crate::watch::{write_atomic, Watch};
+use serde::Serialize;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -11,7 +12,7 @@ use std::sync::{Arc, Mutex};
 /// Built-in primary profile id (backed by `<state>/watch.json`).
 pub const DEFAULT_ID: &str = "default";
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Profile {
     pub id: String,
     pub name: String,
@@ -20,11 +21,7 @@ pub struct Profile {
 
 impl Profile {
     pub fn to_json(&self) -> Value {
-        let mut v = Value::obj();
-        v.push("id", self.id.as_str());
-        v.push("name", self.name.as_str());
-        v.push("default", self.default);
-        v
+        json::to_value(self)
     }
 }
 

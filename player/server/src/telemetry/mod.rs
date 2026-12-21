@@ -48,7 +48,7 @@ pub(super) const IDLE: Duration = Duration::from_secs(15 * 60);
 /// How often old rows are pruned.
 pub(super) const PRUNE_EVERY: Duration = Duration::from_secs(6 * 3600);
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub struct Settings {
     pub diagnostics: bool,
     pub viewing_profiles: Vec<String>,
@@ -69,18 +69,7 @@ impl Default for Settings {
 
 impl Settings {
     fn to_json(&self) -> Value {
-        let mut v = Value::obj();
-        v.push("diagnostics", self.diagnostics);
-        v.push(
-            "viewing_profiles",
-            self.viewing_profiles
-                .iter()
-                .map(|p| Value::from(p.as_str()))
-                .collect::<Vec<_>>(),
-        );
-        v.push("keep_diagnostics_days", self.keep_diagnostics_days as i64);
-        v.push("keep_viewing_days", self.keep_viewing_days as i64);
-        v
+        json::to_value(self)
     }
 
     fn from_json(v: &Value) -> Settings {

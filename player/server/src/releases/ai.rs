@@ -22,21 +22,12 @@ pub struct Interpretation {
 
 impl Interpretation {
     pub fn to_json(&self) -> Value {
-        let mut o = Value::obj();
-        o.push("prefs", self.prefs.to_json());
-        o.push(
-            "unsupported",
-            Value::Arr(
-                self.unsupported
-                    .iter()
-                    .map(|s| Value::from(s.as_str()))
-                    .collect(),
-            ),
-        );
-        o.push("source", self.source);
-        if !self.notice.is_empty() {
-            o.push("notice", self.notice.as_str());
-        }
+        let mut o = crate::jobj! {
+            "prefs" => self.prefs.to_json(),
+            "unsupported" => self.unsupported.iter().map(|s| Value::from(s.as_str())).collect::<Vec<_>>(),
+            "source" => self.source,
+        };
+        o.push_nonempty("notice", &self.notice);
         o
     }
 }

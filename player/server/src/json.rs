@@ -1,7 +1,8 @@
-//! Just enough JSON for the state files and the apps' API: a value tree, a strict parser and
-//! a compact writer. Objects keep their keys in order, so what goes out reads the way the Go
-//! engine writes it.
+//! JSON value tree backed by `serde_json` for fast spec-compliant parsing and `#[derive(Serialize)]`
+//! support across `core-engine`, while preserving key order and HTML-safe string escaping (`<`, `>`, `&`).
 
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt::Write as _;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -12,6 +13,45 @@ pub enum Value {
     Str(String),
     Arr(Vec<Value>),
     Obj(Vec<(String, Value)>),
+}
+
+/// Builds a `Value::Obj` inline: `jobj! { "ok" => true, "id" => id }`.
+#[macro_export]
+macro_rules! jobj {
+    ($($k:expr => $v:expr),* $(,)?) => {{
+        $crate::json::Value::Obj(vec![$(($k.to_string(), $crate::json::Value::from($v))),*])
+    }};
+}
+
+/// Converts any `serde::Serialize` type into `Value` (preserving field order).
+pub fn to_value<T: Serialize>(v: &T) -> Value {
+    serde_json::to_value(v)
+        .map(Value::from_serde)
+        .unwrap_or(Value::Null)
+}
+
+/// Deserializes any `serde::Deserialize` type from `Value`.
+pub fn from_value<T: DeserializeOwned>(v: &Value) -> Result<T, String> {
+    serde_json::from_value(v.to_serde()).map_err(|e| e.to_string())
+}
+
+pub(crate) fn is_zero_i32(v: &i32) -> bool {
+    *v == 0
+}
+pub(crate) fn is_zero_i64(v: &i64) -> bool {
+    *v == 0
+}
+pub(crate) fn is_le_zero_i32(v: &i32) -> bool {
+    *v <= 0
+}
+pub(crate) fn is_le_zero_i64(v: &i64) -> bool {
+    *v <= 0
+}
+pub(crate) fn is_empty_str(s: &str) -> bool {
+    s.is_empty()
+}
+pub(crate) fn is_empty_vec<T>(v: &[T]) -> bool {
+    v.is_empty()
 }
 
 impl Value {
@@ -115,6 +155,61 @@ impl Value {
         write(&mut out, self);
         out
     }
+
+    fn from_serde(v: serde_json::Value) -> Value {
+        match v {
+            serde_json::Value::Null => Value::Null,
+            serde_json::Value::Bool(b) => Value::Bool(b),
+            serde_json::Value::Number(n) => Value::Num(n.as_f64().unwrap_or(0.0)),
+            serde_json::Value::String(s) => Value::Str(s),
+            serde_json::Value::Array(a) => {
+                Value::Arr(a.into_iter().map(Self::from_serde).collect())
+            }
+            serde_json::Value::Object(m) => Value::Obj(
+                m.into_iter()
+                    .map(|(k, v)| (k, Self::from_serde(v)))
+                    .collect(),
+            ),
+        }
+    }
+
+    fn to_serde(&self) -> serde_json::Value {
+        match self {
+            Value::Null => serde_json::Value::Null,
+            Value::Bool(b) => serde_json::Value::Bool(*b),
+            Value::Num(n) => {
+                if !n.is_finite() {
+                    serde_json::Value::Null
+                } else if n.fract() == 0.0 && *n >= i64::MIN as f64 && *n <= i64::MAX as f64 {
+                    serde_json::Value::from(*n as i64)
+                } else {
+                    serde_json::Number::from_f64(*n)
+                        .map_or(serde_json::Value::Null, serde_json::Value::Number)
+                }
+            }
+            Value::Str(s) => serde_json::Value::String(s.clone()),
+            Value::Arr(a) => serde_json::Value::Array(a.iter().map(Self::to_serde).collect()),
+            Value::Obj(m) => {
+                let mut map = serde_json::Map::with_capacity(m.len());
+                for (k, v) in m {
+                    map.insert(k.clone(), v.to_serde());
+                }
+                serde_json::Value::Object(map)
+            }
+        }
+    }
+}
+
+impl Serialize for Value {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        self.to_serde().serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for Value {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        serde_json::Value::deserialize(d).map(Self::from_serde)
+    }
 }
 
 impl From<&str> for Value {
@@ -142,8 +237,18 @@ impl From<i64> for Value {
         Value::Num(n as f64)
     }
 }
+impl From<u64> for Value {
+    fn from(n: u64) -> Value {
+        Value::Num(n as f64)
+    }
+}
 impl From<i32> for Value {
     fn from(n: i32) -> Value {
+        Value::Num(n as f64)
+    }
+}
+impl From<u32> for Value {
+    fn from(n: u32) -> Value {
         Value::Num(n as f64)
     }
 }
@@ -211,7 +316,7 @@ fn quote(out: &mut String, s: &str) {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            // As Go writes them, so a page can embed the JSON safely.
+            // HTML-safe escapes so a page can embed the JSON directly in `<script>`.
             '<' | '>' | '&' | '\u{2028}' | '\u{2029}' => {
                 let _ = write!(out, "\\u{:04x}", c as u32);
             }
@@ -224,211 +329,11 @@ fn quote(out: &mut String, s: &str) {
     out.push('"');
 }
 
-/// Parses one JSON document (whitespace around it allowed, nothing else).
+/// Parses one JSON document via `serde_json`.
 pub fn parse(s: &str) -> Result<Value, String> {
-    let mut p = Parser {
-        b: s.as_bytes(),
-        i: 0,
-        depth: 0,
-    };
-    let v = p.value()?;
-    p.ws();
-    if p.i != p.b.len() {
-        return Err(format!("unexpected data at {}", p.i));
-    }
-    Ok(v)
-}
-
-struct Parser<'a> {
-    b: &'a [u8],
-    i: usize,
-    depth: usize,
-}
-
-impl Parser<'_> {
-    fn ws(&mut self) {
-        while self.i < self.b.len() && matches!(self.b[self.i], b' ' | b'\t' | b'\n' | b'\r') {
-            self.i += 1;
-        }
-    }
-
-    fn err<T>(&self, what: &str) -> Result<T, String> {
-        Err(format!("{what} at {}", self.i))
-    }
-
-    fn eat(&mut self, lit: &str) -> Result<(), String> {
-        if self.b[self.i..].starts_with(lit.as_bytes()) {
-            self.i += lit.len();
-            Ok(())
-        } else {
-            self.err("bad literal")
-        }
-    }
-
-    fn value(&mut self) -> Result<Value, String> {
-        self.ws();
-        let Some(&c) = self.b.get(self.i) else {
-            return self.err("unexpected end");
-        };
-        match c {
-            b'{' | b'[' => {
-                self.depth += 1;
-                if self.depth > 128 {
-                    return self.err("nested too deep");
-                }
-                let v = if c == b'{' {
-                    self.object()
-                } else {
-                    self.array()
-                };
-                self.depth -= 1;
-                v
-            }
-            b'"' => self.string().map(Value::Str),
-            b't' => self.eat("true").map(|_| Value::Bool(true)),
-            b'f' => self.eat("false").map(|_| Value::Bool(false)),
-            b'n' => self.eat("null").map(|_| Value::Null),
-            b'-' | b'0'..=b'9' => self.number(),
-            _ => self.err("unexpected character"),
-        }
-    }
-
-    fn object(&mut self) -> Result<Value, String> {
-        self.i += 1;
-        let mut m = Vec::new();
-        self.ws();
-        if self.b.get(self.i) == Some(&b'}') {
-            self.i += 1;
-            return Ok(Value::Obj(m));
-        }
-        loop {
-            self.ws();
-            if self.b.get(self.i) != Some(&b'"') {
-                return self.err("expected a key");
-            }
-            let k = self.string()?;
-            self.ws();
-            if self.b.get(self.i) != Some(&b':') {
-                return self.err("expected ':'");
-            }
-            self.i += 1;
-            let v = self.value()?;
-            m.push((k, v));
-            self.ws();
-            match self.b.get(self.i) {
-                Some(b',') => self.i += 1,
-                Some(b'}') => {
-                    self.i += 1;
-                    return Ok(Value::Obj(m));
-                }
-                _ => return self.err("expected ',' or '}'"),
-            }
-        }
-    }
-
-    fn array(&mut self) -> Result<Value, String> {
-        self.i += 1;
-        let mut a = Vec::new();
-        self.ws();
-        if self.b.get(self.i) == Some(&b']') {
-            self.i += 1;
-            return Ok(Value::Arr(a));
-        }
-        loop {
-            a.push(self.value()?);
-            self.ws();
-            match self.b.get(self.i) {
-                Some(b',') => self.i += 1,
-                Some(b']') => {
-                    self.i += 1;
-                    return Ok(Value::Arr(a));
-                }
-                _ => return self.err("expected ',' or ']'"),
-            }
-        }
-    }
-
-    fn number(&mut self) -> Result<Value, String> {
-        let start = self.i;
-        while self.i < self.b.len()
-            && matches!(
-                self.b[self.i],
-                b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9'
-            )
-        {
-            self.i += 1;
-        }
-        let s = std::str::from_utf8(&self.b[start..self.i]).unwrap_or("");
-        match s.parse::<f64>() {
-            Ok(n) if n.is_finite() => Ok(Value::Num(n)),
-            _ => Err(format!("bad number at {start}")),
-        }
-    }
-
-    fn hex4(&mut self) -> Result<u32, String> {
-        let h = self
-            .b
-            .get(self.i..self.i + 4)
-            .and_then(|h| std::str::from_utf8(h).ok())
-            .and_then(|h| u32::from_str_radix(h, 16).ok());
-        match h {
-            Some(v) => {
-                self.i += 4;
-                Ok(v)
-            }
-            None => self.err("bad \\u escape"),
-        }
-    }
-
-    fn string(&mut self) -> Result<String, String> {
-        self.i += 1;
-        let mut out = Vec::new();
-        loop {
-            let Some(&c) = self.b.get(self.i) else {
-                return self.err("unterminated string");
-            };
-            self.i += 1;
-            match c {
-                b'"' => break,
-                b'\\' => {
-                    let Some(&e) = self.b.get(self.i) else {
-                        return self.err("unterminated string");
-                    };
-                    self.i += 1;
-                    let ch = match e {
-                        b'"' => '"',
-                        b'\\' => '\\',
-                        b'/' => '/',
-                        b'b' => '\u{8}',
-                        b'f' => '\u{c}',
-                        b'n' => '\n',
-                        b'r' => '\r',
-                        b't' => '\t',
-                        b'u' => {
-                            let mut u = self.hex4()?;
-                            if (0xd800..0xdc00).contains(&u) && self.b[self.i..].starts_with(b"\\u")
-                            {
-                                self.i += 2;
-                                let lo = self.hex4()?;
-                                if (0xdc00..0xe000).contains(&lo) {
-                                    u = 0x10000 + ((u - 0xd800) << 10) + (lo - 0xdc00);
-                                } else {
-                                    u = 0xfffd;
-                                }
-                            }
-                            char::from_u32(u).unwrap_or('\u{fffd}')
-                        }
-                        _ => return self.err("bad escape"),
-                    };
-                    let mut buf = [0u8; 4];
-                    out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
-                }
-                c if c < 0x20 => return self.err("control character in string"),
-                c => out.push(c),
-            }
-        }
-        String::from_utf8(out).map_err(|_| "string is not UTF-8".to_string())
-    }
+    serde_json::from_str::<serde_json::Value>(s)
+        .map(Value::from_serde)
+        .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

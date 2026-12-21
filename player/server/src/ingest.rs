@@ -20,104 +20,51 @@ const SUB_EXT: &[&str] = &["srt", "vtt", "ass", "ssa"];
 /// Progress-only (bytes/speed) updates are persisted at most this often to avoid 1-Hz fsync storms.
 const PROGRESS_SAVE_EVERY: Duration = Duration::from_secs(30);
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Job {
     pub id: String,
+    #[serde(default)]
     pub url: String,
-    pub kind: String, // "movie" | "show"
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
     pub title: String,
+    #[serde(default, skip_serializing_if = "crate::json::is_le_zero_i32")]
     pub year: i32,
+    #[serde(default, skip_serializing_if = "crate::json::is_le_zero_i32")]
     pub season: i32,
+    #[serde(default, skip_serializing_if = "crate::json::is_le_zero_i32")]
     pub episode: i32,
+    #[serde(default, skip_serializing_if = "crate::json::is_empty_str")]
     pub gid: String,
-    pub state: String, // queued, downloading, paused, unpacking, placing, done, failed, cancelled
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
     pub total_bytes: u64,
+    #[serde(default)]
     pub done_bytes: u64,
+    #[serde(default)]
     pub speed_bps: u64,
+    #[serde(default, skip_serializing_if = "crate::json::is_empty_str")]
     pub error: String,
+    #[serde(default, skip_serializing_if = "crate::json::is_empty_vec")]
     pub placed: Vec<String>,
+    #[serde(default)]
     pub created: i64,
+    #[serde(default)]
     pub updated: i64,
-    /// Where a fresh link can come from when the job is tried again: `torbox:<torrent>:<file>`,
-    /// or "" when the link itself is the source.
+    #[serde(default, skip_serializing_if = "crate::json::is_empty_str")]
     pub source: String,
 }
 
 impl Job {
     pub fn to_json(&self) -> Value {
-        let mut v = Value::obj();
-        v.push("id", self.id.as_str());
-        v.push("url", self.url.as_str());
-        v.push("kind", self.kind.as_str());
-        v.push("title", self.title.as_str());
-        if self.year > 0 {
-            v.push("year", self.year as i64);
-        }
-        if self.season > 0 {
-            v.push("season", self.season as i64);
-        }
-        if self.episode > 0 {
-            v.push("episode", self.episode as i64);
-        }
-        if !self.gid.is_empty() {
-            v.push("gid", self.gid.as_str());
-        }
-        v.push("state", self.state.as_str());
-        v.push("total_bytes", self.total_bytes as i64);
-        v.push("done_bytes", self.done_bytes as i64);
-        v.push("speed_bps", self.speed_bps as i64);
-        if !self.error.is_empty() {
-            v.push("error", self.error.as_str());
-        }
-        if !self.placed.is_empty() {
-            v.push(
-                "placed",
-                Value::Arr(
-                    self.placed
-                        .iter()
-                        .map(|s| Value::from(s.as_str()))
-                        .collect(),
-                ),
-            );
-        }
-        v.push("created", self.created);
-        v.push("updated", self.updated);
-        if !self.source.is_empty() {
-            v.push("source", self.source.as_str());
-        }
-        v
+        json::to_value(self)
     }
 
     fn from_json(v: &Value) -> Option<Job> {
-        let id = v.s("id").to_string();
-        if id.is_empty() {
-            return None;
-        }
-        Some(Job {
-            id,
-            url: v.s("url").to_string(),
-            kind: v.s("kind").to_string(),
-            title: v.s("title").to_string(),
-            year: v.n("year") as i32,
-            season: v.n("season") as i32,
-            episode: v.n("episode") as i32,
-            gid: v.s("gid").to_string(),
-            state: v.s("state").to_string(),
-            total_bytes: v.n("total_bytes") as u64,
-            done_bytes: v.n("done_bytes") as u64,
-            speed_bps: v.n("speed_bps") as u64,
-            error: v.s("error").to_string(),
-            placed: v
-                .get("placed")
-                .map(Value::arr)
-                .unwrap_or_default()
-                .iter()
-                .filter_map(|x| x.str().map(str::to_string))
-                .collect(),
-            created: v.n("created") as i64,
-            updated: v.n("updated") as i64,
-            source: v.s("source").to_string(),
-        })
+        let j: Job = json::from_value(v).ok()?;
+        (!j.id.is_empty()).then_some(j)
     }
 
     pub fn is_active(&self) -> bool {

@@ -4,7 +4,7 @@ use crate::catalog::{ext, VIDEO_EXT};
 use crate::json::{self, Value};
 use crate::watch::Watch;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct TorrentFile {
     pub id: u64,
     pub name: String,
@@ -15,17 +15,11 @@ pub struct TorrentFile {
 
 impl TorrentFile {
     pub fn to_json(&self) -> Value {
-        let mut o = Value::obj();
-        o.push("id", self.id as i64);
-        o.push("name", self.name.as_str());
-        o.push("short_name", self.short_name.as_str());
-        o.push("size", self.size as i64);
-        o.push("is_video", self.is_video);
-        o
+        json::to_value(self)
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub struct Torrent {
     pub id: u64,
     pub name: String,
@@ -40,24 +34,11 @@ pub struct Torrent {
 
 impl Torrent {
     pub fn to_json(&self) -> Value {
-        let mut o = Value::obj();
-        o.push("id", self.id as i64);
-        o.push("name", self.name.as_str());
-        o.push("hash", self.hash.as_str());
-        o.push("size", self.size as i64);
-        o.push("progress", self.progress);
-        o.push("state", self.state.as_str());
-        o.push("cached", self.cached);
-        o.push("ready", self.ready);
-        o.push(
-            "files",
-            Value::Arr(self.files.iter().map(TorrentFile::to_json).collect()),
-        );
-        o
+        json::to_value(self)
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct CreatedTorrent {
     pub torrent_id: u64,
     pub hash: String,
@@ -66,15 +47,11 @@ pub struct CreatedTorrent {
 
 impl CreatedTorrent {
     pub fn to_json(&self) -> Value {
-        let mut o = Value::obj();
-        o.push("torrent_id", self.torrent_id as i64);
-        o.push("hash", self.hash.as_str());
-        o.push("detail", self.detail.as_str());
-        o
+        json::to_value(self)
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct Release {
     pub hash: String,
     pub title: String,
@@ -90,18 +67,7 @@ pub struct Release {
 
 impl Release {
     pub fn to_json(&self) -> Value {
-        let mut o = Value::obj();
-        o.push("hash", self.hash.as_str());
-        o.push("title", self.title.as_str());
-        o.push("filename", self.filename.as_str());
-        o.push("resolution", self.resolution.as_str());
-        o.push("hdr", self.hdr.as_str());
-        o.push("size_text", self.size_text.as_str());
-        o.push("size_bytes", self.size_bytes as i64);
-        o.push("seeders", self.seeders as i64);
-        o.push("source", self.source.as_str());
-        o.push("cached", self.cached);
-        o
+        json::to_value(self)
     }
 }
 

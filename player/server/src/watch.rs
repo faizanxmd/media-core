@@ -17,41 +17,27 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 /// Progress ticks are saved at most this often.
 pub const FLUSH_EVERY: Duration = Duration::from_secs(15);
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct WState {
-    /// Milliseconds; 0 when finished or never started.
+    #[serde(default)]
     pub pos: i64,
-    /// Milliseconds, as the player reported it.
+    #[serde(default, skip_serializing_if = "crate::json::is_zero_i64")]
     pub dur: i64,
+    #[serde(default)]
     pub watched: bool,
+    #[serde(default, skip_serializing_if = "crate::json::is_zero_i64")]
     pub plays: i64,
-    /// Last activity, unix seconds.
+    #[serde(default)]
     pub at: f64,
 }
 
 impl WState {
     pub fn to_json(self) -> Value {
-        let mut v = Value::obj();
-        v.push("pos", self.pos);
-        if self.dur != 0 {
-            v.push("dur", self.dur);
-        }
-        v.push("watched", self.watched);
-        if self.plays != 0 {
-            v.push("plays", self.plays);
-        }
-        v.push("at", self.at);
-        v
+        json::to_value(&self)
     }
 
     fn from_json(v: &Value) -> WState {
-        WState {
-            pos: v.n("pos") as i64,
-            dur: v.n("dur") as i64,
-            watched: v.get("watched").and_then(Value::bool).unwrap_or(false),
-            plays: v.n("plays") as i64,
-            at: v.n("at"),
-        }
+        json::from_value(v).unwrap_or_default()
     }
 
     /// Started and not finished.

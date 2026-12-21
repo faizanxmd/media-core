@@ -7,6 +7,7 @@
 
 use crate::auth::{hash_token, rand_bytes, rand_hex, same_secret, Auth};
 use crate::catalog::write_atomic_private;
+use crate::jobj;
 use crate::json::{self, Value};
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -47,13 +48,13 @@ pub struct PendingPair {
 
 impl PendingPair {
     pub fn to_json(&self) -> Value {
-        let mut v = Value::obj();
-        v.push("code", show_code(&self.code));
-        v.push("name", self.name.as_str());
-        v.push("kind", self.kind.as_str());
-        v.push("address", self.ip.as_str());
-        v.push("age_s", self.created.elapsed().as_secs() as i64);
-        v
+        jobj! {
+            "code" => show_code(&self.code),
+            "name" => self.name.as_str(),
+            "kind" => self.kind.as_str(),
+            "address" => self.ip.as_str(),
+            "age_s" => self.created.elapsed().as_secs() as i64,
+        }
     }
 }
 
