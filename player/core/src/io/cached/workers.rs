@@ -587,12 +587,14 @@ impl Core {
                         Some(m) => m.reserve(data.len() as u64),
                         None => Room::Full,
                     };
+                    let full = matches!(room, Room::Full);
                     let r = match room {
                         Room::Ok => self.write_chunk(idx, &data, tier),
                         Room::Full => Ok(false),
                         Room::Floor => Err(std::io::Error::other("the disk is nearly full")),
                     };
                     let mut s = self.lock();
+                    s.disk_full = full;
                     match r {
                         Ok(written) => {
                             if let Some(b) = s.mem.get_mut(&idx) {

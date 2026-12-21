@@ -3,7 +3,7 @@
 use super::manager::Mgr;
 use super::{
     ahead_cap, copy_error, private_dropped, Core, MemBlock, Pins, ReadTier, Retry, St, Who,
-    NEAR_RUN_MAX, NO_CHUNK, OWNER_IDLE, PROGRESS_STEP, RENEW_EVERY, STREAM_SILENCE,
+    NEAR_RUN_MAX, NO_CHUNK, OWNER_IDLE, PROGRESS_STEP, RENEW_EVERY, SHORT_FIRST_TRY,
 };
 use crate::error::{Error, Result};
 use crate::io::http::{abort, Reply, Request, Response, Url};
@@ -57,6 +57,7 @@ impl Core {
                 disk_epoch: 0,
                 tiers_changed: false,
                 disk_degraded: data_file.is_none(),
+                disk_full: false,
                 writes_dropped: 0,
                 flush_req: 0,
                 flushed: 0,
@@ -440,10 +441,14 @@ impl Core {
     pub(super) fn pins(&self, s: &St) -> Pins {
         let read = s.read_pos;
         let play = s.play_pos.unwrap_or(read);
-        let ahead = self.ahead(s).max(self.cs);
+        // The whole cushion, not `ahead`: that is short after a seek or between owners, and
+        // what is already banked in front of the viewer must outlast it.
+        let ahead = ahead_cap(&self.cfg, self.cs, s.disk_degraded);
+        // Always leave room to write: a small cache cannot keep the full stretch behind.
+        let back = self.cfg.back_pin_bytes.min(self.cfg.max_bytes / 4);
         Pins {
             playing: s.playing && !s.closing,
-            lo: play.min(read).saturating_sub(self.cfg.back_pin_bytes),
+            lo: play.min(read).saturating_sub(back),
             hi: read.saturating_add(ahead).max(play + 1),
             head_end: self.cfg.keep_head_bytes,
             tail_start: self.len.saturating_sub(self.cfg.keep_tail_bytes),
@@ -559,7 +564,7 @@ impl Core {
     }
 
     pub(super) fn ahead_cap(&self, s: &St) -> u64 {
-        ahead_cap(&self.cfg, self.cs, s.disk_degraded)
+        ahead_cap(&self.cfg, self.cs, s.disk_degraded || s.disk_full)
     }
 
     pub(super) fn ahead(&self, s: &St) -> u64 {
@@ -627,6 +632,8 @@ impl Core {
         let near = self.near(s, 0.5, most);
         let at = (first * cs).min(self.len);
         if s.stream_alive && (at == s.stream_at || self.stream_reaches(s, at, near)) {
+            // The run now starts no later than here, so read-ahead grows from this reader.
+            s.run_from = s.run_from.min(offset);
             self.wake.notify_all();
             return Ok(());
         }
@@ -1027,21 +1034,20 @@ impl Core {
             if got == v.len() {
                 break Ok(());
             }
+            let silence = match retry.n {
+                0 => self.opts.read_timeout.min(SHORT_FIRST_TRY),
+                _ => self.opts.read_timeout,
+            };
             let res = self
-                .request(
-                    from + got as u64,
-                    Some(to),
-                    self.opts.read_timeout.min(STREAM_SILENCE),
-                    |sock| {
-                        let mut s = self.lock();
-                        match sock.try_clone() {
-                            Ok(c) if !gone(&s) => {
-                                s.direct.insert(id, (who.id, c));
-                            }
-                            _ => abort(sock),
+                .request(from + got as u64, Some(to), silence, |sock| {
+                    let mut s = self.lock();
+                    match sock.try_clone() {
+                        Ok(c) if !gone(&s) => {
+                            s.direct.insert(id, (who.id, c));
                         }
-                    },
-                )
+                        _ => abort(sock),
+                    }
+                })
                 .map(|(url, mut r)| (url, self.read_counted(&mut r, &mut v[got..], idx, n)));
             self.lock().direct.remove(&id);
             let (url, failed) = match res {

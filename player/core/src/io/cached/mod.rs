@@ -43,11 +43,14 @@ use std::time::{Duration, Instant};
 /// How long a server that fails outright is tried again before the error counts.
 const RETRY_FOR: Duration = Duration::from_secs(8);
 /// Minimum retries for a transient short-range failure.
-const SHORT_RETRIES: u32 = 2;
+const SHORT_RETRIES: u32 = 1;
 /// The stream counts what it reads in steps this big while a reader is waiting for it.
 const PROGRESS_STEP: usize = 16 << 10;
 /// Larger read step when no reader is waiting (4x fewer mutex locks during read-ahead).
 const STREAM_STEP: usize = 64 << 10;
+/// Longest a short fetch's first try may stay silent before it is asked again (a hung
+/// connection). The next try gets the full read timeout, as a cold link can just be slow.
+const SHORT_FIRST_TRY: Duration = Duration::from_millis(if cfg!(test) { 400 } else { 7000 });
 /// Longest the stream's socket may stay silent before it reconnects.
 const STREAM_SILENCE: Duration = Duration::from_secs(7);
 /// How long an open-ended playback request may stay silent before retrying as a bounded range.
@@ -553,6 +556,9 @@ struct St {
     disk_epoch: u64,
     tiers_changed: bool,
     disk_degraded: bool,
+    /// The last chunk found no room (everything else is pinned): bank no further than memory
+    /// holds until one fits again, or the film is fetched, dropped and fetched again.
+    disk_full: bool,
     writes_dropped: u64,
     flush_req: u64,
     flushed: u64,
@@ -619,10 +625,11 @@ impl St {
 }
 
 /// Maximum forward cushion the sequential stream may bank ahead of the reader.
-fn ahead_cap(cfg: &CacheConfig, cs: u64, degraded: bool) -> u64 {
+/// `mem_only`: chunks are not reaching the disk, so the cushion must fit the memory ring.
+fn ahead_cap(cfg: &CacheConfig, cs: u64, mem_only: bool) -> u64 {
     let floor = cs * 2;
     let mut cap = cfg.read_ahead_bytes;
-    if degraded || cfg.max_bytes == 0 {
+    if mem_only || cfg.max_bytes == 0 {
         let ring = (cfg.mem_ring_bytes as u64).max(cs * 4);
         cap = cap.min(ring / 4 * 3);
     } else {

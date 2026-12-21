@@ -696,6 +696,96 @@ fn a_hung_short_fetch_retries_and_succeeds() {
 }
 
 #[test]
+fn a_slow_but_healthy_short_fetch_is_waited_for() {
+    let data = Arc::new(pattern(512 << 10));
+    let m = mock(
+        data.clone(),
+        MockCfg {
+            head_delay: SHORT_FIRST_TRY * 3,
+            ..Default::default()
+        },
+    );
+    let dir = TempDir::new("cache-short-slow");
+    let mgr = CacheManager::new(config(&dir.0, 64 << 10));
+    let f = mgr
+        .open(CacheKey::new("film-slow", data.len() as u64), &m.url("/f"))
+        .unwrap();
+    read_one(&f.open_source(ReadTier::ProbeOrThumb), &data, 200_000, 4096);
+    assert_eq!(m.count(), 2, "{:?}", m.asked());
+}
+
+/// Two films at once in a cache far too small for them: what cannot be kept must not be
+/// fetched far ahead, dropped and fetched again.
+#[test]
+fn a_full_cache_does_not_fetch_a_film_over_and_over() {
+    let data = Arc::new(pattern(4 << 20));
+    let m = mock(data.clone(), MockCfg::default());
+    let dir = TempDir::new("cache-full");
+    let mgr = CacheManager::new(CacheConfig {
+        max_bytes: 1 << 20,
+        mem_ring_bytes: 256 << 10,
+        read_ahead_bytes: 1 << 30,
+        ..config(&dir.0, 16 << 10)
+    });
+    let films = ["film-one", "film-two"].map(|id| {
+        let f = mgr
+            .open(CacheKey::new(id, data.len() as u64), &m.url("/f"))
+            .unwrap();
+        (f.open_source(ReadTier::Playback), f)
+    });
+    films.iter().for_each(|(src, _)| src.will_read(0));
+    let mut buf = vec![0u8; 32 << 10];
+    for at in (0..data.len()).step_by(buf.len()) {
+        for (src, _) in &films {
+            let mut got = 0;
+            while got < buf.len() {
+                got += src.read_at((at + got) as u64, &mut buf[got..]).unwrap();
+            }
+            assert_eq!(buf, data[at..at + buf.len()], "bytes at {at}");
+        }
+        thread::sleep(Duration::from_millis(2)); // a film plays slower than it downloads
+    }
+    for (_, f) in &films {
+        let net = f.stats().net_bytes;
+        assert!(net < data.len() as u64 * 3 / 2, "fetched {net} bytes");
+        assert!(!f.coverage().disk_degraded);
+    }
+}
+
+#[test]
+fn eviction_keeps_the_window_around_the_viewer() {
+    let data = Arc::new(pattern(4 << 20));
+    let m = mock(data.clone(), MockCfg::default());
+    let dir = TempDir::new("cache-pin");
+    let (cs, budget) = (16usize << 10, 1u64 << 20);
+    let mgr = CacheManager::new(CacheConfig {
+        max_bytes: budget,
+        back_pin_bytes: 128 << 10,
+        read_ahead_bytes: 128 << 10,
+        ..config(&dir.0, cs)
+    });
+    if !mgr.punch_hole_supported() {
+        return; // macOS: an open file gives no space back
+    }
+    let f = mgr
+        .open(CacheKey::new("film-pin", data.len() as u64), &m.url("/f"))
+        .unwrap();
+    let src = f.open_source(ReadTier::Playback);
+    read_range(&src, &data, 0, 7 << 19);
+    // The viewer is a quarter megabyte behind what the player has read.
+    let viewer = 13u64 << 18;
+    f.set_play_pos(viewer);
+    read_range(&src, &data, 7 << 19, data.len());
+    assert!(f.flush(Duration::from_secs(20)), "{:?}", f.coverage());
+    let cov = f.coverage();
+    assert!(cov.cached_bytes <= budget && !cov.disk_degraded, "{cov:?}");
+    for i in (viewer - (128 << 10)) / cs as u64..cov.total_chunks {
+        assert!(f.chunk_tier(i).is_some(), "pinned chunk {i} was dropped");
+    }
+    assert!((0..32).all(|i| f.chunk_tier(i).is_none()));
+}
+
+#[test]
 fn idle_prewarm_yields_stream_ownership_without_losing_cached_bytes() {
     let data = Arc::new(pattern(2 << 20));
     let m = mock(data.clone(), MockCfg::default());
