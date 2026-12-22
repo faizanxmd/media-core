@@ -5,6 +5,7 @@
 //! `filing` keeps the list of jobs and asks here how each one is doing.
 
 pub mod aria2;
+pub mod deleting;
 pub mod filing;
 pub mod link_check;
 

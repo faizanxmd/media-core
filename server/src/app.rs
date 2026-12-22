@@ -410,17 +410,9 @@ impl App {
         let mut coverage = HashMap::new();
         for edition in self.library.editions(id)? {
             for file in self.library.files(&edition.id)? {
-                let Some(identity) = file.identity_key.strip_prefix("torbox:") else {
+                let Some(key) = crate::torbox::cache_key(&file.identity_key) else {
                     continue;
                 };
-                let mut parts = identity.split(':');
-                let (Some(hash), Some(fid), Some(size)) =
-                    (parts.next(), parts.next(), parts.next())
-                else {
-                    continue;
-                };
-                let Ok(size) = size.parse() else { continue };
-                let key = streaming::CacheKey::new(format!("tb_{hash}_{fid}"), size);
                 let bytes = self
                     .cache
                     .as_ref()
@@ -488,6 +480,14 @@ impl App {
         if due {
             self.sync_torbox_library();
         }
+    }
+
+    /// Hands attempts that went quiet without a final report to the records; true if any.
+    pub fn record_unfinished(&self) -> bool {
+        let rows = self.diag.sweep_unfinished();
+        let any = !rows.is_empty();
+        rows.into_iter().for_each(|row| self.telemetry.attempt(row));
+        any
     }
 
     pub fn storage_failed(&self) -> bool {

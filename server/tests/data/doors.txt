@@ -184,7 +184,7 @@ POST /api/devices/nobody/revoke {}
 
 GET /api/v1/home
   stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
-  tv: 200 [Cache-Control: no-store] {"continue":[],"downloading":null,"movies":[{"id":"69d7c2a95902","type":"movie","source":"local","title":"Arrival","year":2016,"added":"~","size":264475,"info":{"res":"64p","mbps":0.1,"audio":"DD stereo","vcodec":"H.264","tracks":["DD stereo"],"subs":["English","French"],"dur":20.005,"fps":24,"w":96,"h":64,"container":"mkv","acodec":"ac3","acodecs":["ac3"],"vbits":8},"meta":{"tmdb":329865,"title":"Arrival","year":2016,"overview":"Linguist meets visitors.","poster":"/arr.jpg","genres":["Drama"],"director":["Made Up Director"],"runtime":116,"date":"2016-11-11","v":5},"title_id":"<arrival-0>","edition_id":"e2583d5ac09364381"},{"id":"1ac3856c5e97","type":"movie","source":"local","title":"A Film","year":2024,"added":"~","size":264475,"info":{"res":"64p","mbps":0.1,"audio":"DD stereo","vcodec":"H.264","tracks":["DD stereo"],"subs":["English","French"],"dur":20.005,"fps":24,"w":96,"h":64,"container":"mkv","acodec":"ac3","acodecs":["ac3"],"vbits":8},"subs":[{"lang":"en","label":"English","mime":"application/x-subrip"}],"title_id":"<a-film-0>","edition_id":"e662735e8b7445cdc"},{"id":"cloud_e91b6abfb3a0","type":"movie","source":"torbox","title":"Made Up Film","year":2021,"added":"~","size":67108864,"info":{"res":"64p","mbps":26.8,"audio":"DD stereo","vcodec":"H.264","vbits":8,"tracks":["DD stereo"],"subs":["English","French"],"dur":20.005,"fps":24,"w":96,"h":64,"container":"mkv","acodec":"ac3","acodecs":["ac3"]},"title_id":"<made-up-film-0>","edition_id":"e89031827c4cdf95c","torrent_id":7,"file_id":3},{"id":"2545443d57c1","type":"movie","source":"local","title":"Sicario","year":2015,"added":"~","size":264475,"info":{"res":"64p","mbps":0.1,"audio":"DD stereo","vcodec":"H.264","tracks":["DD stereo"],"subs":["English","French"],"dur":20.005,"fps":24,"w":96,"h":64,"container":"mkv","acodec":"ac3","acodecs":["ac3"],"vbits":8},"title_id":"<sicario-0>","edition_id":"e1e482859fec3edf7"}],"recent":[{"id":"cloud_e91b6abfb3a0","type":"movie","source":"torbox","title":"Made Up Film","year":2021,"added":"~","size":67108864,"info":{"res":"64p","mbps":26.8,"audio":"DD stereo","vcodec":"H.264","vbits":8,"tracks":["DD stereo"],"subs":["English","French"],"dur":20.005,"fps":24,"w":96,"h":64,"container":"mkv","acodec":"ac3","acodecs":["ac3"]},"title_id":"<made-up-film-0>","edition_id":"e89031827c4cdf95c","torrent_id":7,"file_id":3},{"id":"69d7c2a95902","type":"movie","source":"local","title":"Arrival","year":2016,"added":"~","size":264475,"info":{"res":"64p","mbps":0.1,"audio":"DD stereo","vcodec":"H.264","tracks":["DD stereo"],"subs":["English","French"],"dur":20.005,"fps":24,"w":96,"h":64,"container":"mkv","acodec":"ac3","acodecs":["ac3"],"vbits":8},"meta":{"tmdb":329865,"title":"Arrival","year":2016,"overview":"Linguist meets visitors.","poster":"/arr.jpg","genres":["Drama"],"director":["Made Up Director"],"runtime":116,"date":"2016-11-11","v":5},"title_id":"<arrival-0>","edition_id":"e2583d5ac09364381"},{"id":"1ac3856c5e97","type":"movie","source":"local","title":"A Film","year":2024,"added":"~","size":264475,"info":{"res":"64p","mbps":0.1,"audio":"DD stereo","vcodec":"H.264","tracks":["DD stereo"],"subs":["English","French"],"dur":20.005,"fps":24,"w":96,"h":64,"container":"mkv","acodec":"ac3","acodecs":["ac3"],"vbits":8},"subs":[{"lang":"en","label":"English","mime":"application/x-subrip"}],"title_id":"<a-film-0>","edition_id":"e662735e8b7445cdc"},{"id":"2545443d57c1","type":"movie","source":"local","title":"Sicario","year":2015,"added":"~","size":264475,"info":{"res":"64p","mbps":0.1,"audio":"DD stereo","vcodec":"H.264","tracks":["DD stereo"],"subs":["English","French"],"dur":20.005,"fps":24,"w":96,"h":64,"container":"mkv","acodec":"ac3","acodecs":["ac3"],"vbits":8},"title_id":"<sicario-0>","edition_id":"e1e482859fec3edf7"},{"id":"6ef066be83c1","type":"show","source":"local","title":"A Show","added":"~","size":536419,"count":2,"unseen":2,"title_id":"<a-show-0>"}],"shows":[{"id":"6ef066be83c1","type":"show","source":"local","title":"A Show","added":"~","size":536419,"count":2,"unseen":2,"title_id":"<a-show-0>"}]}
+  tv: 200 [Cache-Control: no-store] {"continue":[],"downloading":null,"movies":[{"id":"69d7c2a95902","type":"movie","source":"local","title":"Arrival","year":2016,"added":"~","size":264475,"info":{"res":"64p","mbps":0.1,"audio":"DD stereo","vcodec":"H.264","tracks":["DD stereo"],"subs":["English","French"],"dur":20.005,"fps":24,"w":96,"h":64,"container":"mkv","acodec":"ac3","acodecs":["ac3"],"vbits":8},"meta":{"tmdb":329865,"title":"Arrival","year":2016,"overview":"Linguist meets visitors.","poster":"/arr.jpg","genres":["Drama"],"director":["Made Up Director"],"runtime":116,"date":"2016-11-11","v":5},"title_id":"<arrival-0>","edition_id":"e2583d5ac09364381"},{"id":"1ac3856c5e97","type":"movie","source":"local","title":"A Film","year":2024,"added":"~","size":264475,"info":{"res":"64p","mbps":0.1,"audio":"DD stereo","vcodec":"H.264","tracks":["DD stereo"],"subs":["English","French"],"dur":20.005,"fps":24,"w":96,"h":64,"container":"mkv","acodec":"ac3","acodecs":["ac3"],"vbits":8},"subs":[{"lang":"en","label":"English","mime":"application/x-subrip"}],"title_id":"<a-film-0>","edition_id":"e662735e8b7445cdc"},{"id":"cloud_e91b6abfb3a0","type":"movie","source":"torbox","title":"Made Up Film","year":2021,"added":"~","size":67108864,"info":{"res":"64p","mbps":26.8,"audio":"DD stereo","vcodec":"H.264","vbits":8,"tracks":["DD stereo"],"subs":["English","French"],"dur":20.005,"fps":24,"w":96,"h":64,"container":"mkv","acodec":"ac3","acodecs":["ac3"]},"title_id":"<made-up-film-0>","edition_id":"e89031827c4cdf95c","torrent_id":7,"file_id":3},{"id":"2545443d57c1","type":"movie","source":"local","title":"Sicario","year":2015,"added":"~","size":264475,"info":{"res":"64p","mbps":0.1,"audio":"DD stereo","vcodec":"H.264","tracks":["DD stereo"],"subs":["English","French"],"dur":20.005,"fps":24,"w":96,"h":64,"container":"mkv","acodec":"ac3","acodecs":["ac3"],"vbits":8},"title_id":"<sicario-0>","edition_id":"e1e482859fec3edf7"}],"recent":[{"id":"cloud_e91b6abfb3a0","type":"movie","source":"torbox","title":"Made Up Film","year":2021,"added":"~","size":67108864,"info":{"res":"64p","mbps":26.8,"audio":"DD stereo","vcodec":"H.264","vbits":8,"tracks":["DD stereo"],"subs":["English","French"],"dur":20.005,"fps":24,"w":96,"h":64,"container":"mkv","acodec":"ac3","acodecs":["ac3"]},"title_id":"<made-up-film-0>","edition_id":"e89031827c4cdf95c","torrent_id":7,"file_id":3},{"id":"6ef066be83c1","type":"show","source":"local","title":"A Show","added":"~","size":536419,"count":2,"unseen":2,"title_id":"<a-show-0>"},{"id":"2545443d57c1","type":"movie","source":"local","title":"Sicario","year":2015,"added":"~","size":264475,"info":{"res":"64p","mbps":0.1,"audio":"DD stereo","vcodec":"H.264","tracks":["DD stereo"],"subs":["English","French"],"dur":20.005,"fps":24,"w":96,"h":64,"container":"mkv","acodec":"ac3","acodecs":["ac3"],"vbits":8},"title_id":"<sicario-0>","edition_id":"e1e482859fec3edf7"},{"id":"69d7c2a95902","type":"movie","source":"local","title":"Arrival","year":2016,"added":"~","size":264475,"info":{"res":"64p","mbps":0.1,"audio":"DD stereo","vcodec":"H.264","tracks":["DD stereo"],"subs":["English","French"],"dur":20.005,"fps":24,"w":96,"h":64,"container":"mkv","acodec":"ac3","acodecs":["ac3"],"vbits":8},"meta":{"tmdb":329865,"title":"Arrival","year":2016,"overview":"Linguist meets visitors.","poster":"/arr.jpg","genres":["Drama"],"director":["Made Up Director"],"runtime":116,"date":"2016-11-11","v":5},"title_id":"<arrival-0>","edition_id":"e2583d5ac09364381"},{"id":"1ac3856c5e97","type":"movie","source":"local","title":"A Film","year":2024,"added":"~","size":264475,"info":{"res":"64p","mbps":0.1,"audio":"DD stereo","vcodec":"H.264","tracks":["DD stereo"],"subs":["English","French"],"dur":20.005,"fps":24,"w":96,"h":64,"container":"mkv","acodec":"ac3","acodecs":["ac3"],"vbits":8},"subs":[{"lang":"en","label":"English","mime":"application/x-subrip"}],"title_id":"<a-film-0>","edition_id":"e662735e8b7445cdc"}],"shows":[{"id":"6ef066be83c1","type":"show","source":"local","title":"A Show","added":"~","size":536419,"count":2,"unseen":2,"title_id":"<a-show-0>"}]}
   admin: the same
 
 GET /api/v1/movies
@@ -918,7 +918,7 @@ GET /api/v2/telemetry
 GET /api/v2/telemetry/attempts?days=7
   stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
   tv: 403 [Cache-Control: no-store] {"error":"admin","ok":false}
-  admin: 200 [Cache-Control: no-store] {"attempts":[{"day":"~","source":"unknown","outcome":"closed","startup_ms":900,"stalls":0,"stall_ms":0,"seeks":0,"errors":0,"reconnects":0,"played_ms":8100,"attempt":"a-made-up-attempt","final_report":true,"engine_version":"~","engine_build":"1797949217"}]}
+  admin: 200 [Cache-Control: no-store] {"attempts":[{"day":"~","source":"unknown","outcome":"closed","startup_ms":900,"stalls":0,"stall_ms":0,"seeks":0,"errors":0,"reconnects":0,"played_ms":8100,"attempt":"a-made-up-attempt","final_report":true,"engine_version":"~","engine_build":"~"}]}
 
 GET /api/v2/telemetry/viewing
   stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
@@ -1065,8 +1065,8 @@ GET /nothing
   admin: the same
 
 GET //api/v1/hello
-  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
-  tv: 200 [Cache-Control: no-store] {"api":1,"core_port":"~","lan":"~","name":"Test Library","pair":true,"version":"~"}
+  stranger: 200 [Cache-Control: no-store] {"api":1,"core_port":"~","lan":"~","name":"Test Library","pair":true,"version":"~"}
+  tv: the same
   admin: the same
 
 GET /api/v1/hello/
@@ -1109,6 +1109,26 @@ POST /api/events/clear {} [Content-Type: application/json; charset=utf-8]
   tv: 403 [Cache-Control: no-store] {"error":"admin","ok":false}
   admin: 200 [Cache-Control: no-store] {"ok":true}
 
+POST / {}
+  stranger: 405 [Cache-Control: no-store] [Allow: GET] {"error":"method not allowed","ok":false}
+  tv: the same
+  admin: the same
+
+DELETE /
+  stranger: 405 [Cache-Control: no-store] [Allow: GET] {"error":"method not allowed","ok":false}
+  tv: the same
+  admin: the same
+
+POST /index.html {}
+  stranger: 405 [Cache-Control: no-store] [Allow: GET] {"error":"method not allowed","ok":false}
+  tv: the same
+  admin: the same
+
+DELETE /index.html
+  stranger: 405 [Cache-Control: no-store] [Allow: GET] {"error":"method not allowed","ok":false}
+  tv: the same
+  admin: the same
+
 POST /api/v1/hello {}
   stranger: 405 [Cache-Control: no-store] [Allow: GET] {"error":"method not allowed","ok":false}
   tv: the same
@@ -1127,16 +1147,6 @@ POST /api/v1/prove {}
 DELETE /api/v1/prove
   stranger: 405 [Cache-Control: no-store] [Allow: GET] {"error":"method not allowed","ok":false}
   tv: the same
-  admin: the same
-
-POST /api/v1/speedtest {}
-  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
-  tv: 405 [Cache-Control: no-store] [Allow: GET] {"error":"method not allowed","ok":false}
-  admin: the same
-
-DELETE /api/v1/speedtest
-  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
-  tv: 405 [Cache-Control: no-store] [Allow: GET] {"error":"method not allowed","ok":false}
   admin: the same
 
 POST /api/v1/app {}
@@ -1244,6 +1254,81 @@ DELETE /api/v1/me
   tv: 405 [Cache-Control: no-store] [Allow: GET] {"error":"method not allowed","ok":false}
   admin: the same
 
+POST /api/v1/speedtest {}
+  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
+  tv: 405 [Cache-Control: no-store] [Allow: GET] {"error":"method not allowed","ok":false}
+  admin: the same
+
+DELETE /api/v1/speedtest
+  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
+  tv: 405 [Cache-Control: no-store] [Allow: GET] {"error":"method not allowed","ok":false}
+  admin: the same
+
+POST /api/devices {}
+  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
+  tv: 405 [Cache-Control: no-store] [Allow: GET] {"error":"method not allowed","ok":false}
+  admin: the same
+
+DELETE /api/devices
+  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
+  tv: 405 [Cache-Control: no-store] [Allow: GET] {"error":"method not allowed","ok":false}
+  admin: the same
+
+POST /api/devices/1ac3856c5e97/revoke {not json
+  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
+  tv: 403 [Cache-Control: no-store] {"error":"admin","ok":false}
+  admin: 404 [Cache-Control: no-store] {"error":"device not found","ok":false}
+
+GET /api/devices/1ac3856c5e97/revoke
+  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
+  tv: 405 [Cache-Control: no-store] [Allow: POST] {"error":"method not allowed","ok":false}
+  admin: the same
+
+DELETE /api/devices/1ac3856c5e97/revoke
+  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
+  tv: 405 [Cache-Control: no-store] [Allow: POST] {"error":"method not allowed","ok":false}
+  admin: the same
+
+POST /api/pair/approve {not json
+  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
+  tv: 403 [Cache-Control: no-store] {"error":"admin","ok":false}
+  admin: 400 [Cache-Control: no-store] {"error":"invalid json","ok":false}
+
+GET /api/pair/approve
+  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
+  tv: 405 [Cache-Control: no-store] [Allow: POST] {"error":"method not allowed","ok":false}
+  admin: the same
+
+DELETE /api/pair/approve
+  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
+  tv: 405 [Cache-Control: no-store] [Allow: POST] {"error":"method not allowed","ok":false}
+  admin: the same
+
+POST /api/pair/deny {not json
+  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
+  tv: 403 [Cache-Control: no-store] {"error":"admin","ok":false}
+  admin: 400 [Cache-Control: no-store] {"error":"invalid json","ok":false}
+
+GET /api/pair/deny
+  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
+  tv: 405 [Cache-Control: no-store] [Allow: POST] {"error":"method not allowed","ok":false}
+  admin: the same
+
+DELETE /api/pair/deny
+  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
+  tv: 405 [Cache-Control: no-store] [Allow: POST] {"error":"method not allowed","ok":false}
+  admin: the same
+
+POST /api/pair/ABCDEF {}
+  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
+  tv: 405 [Cache-Control: no-store] [Allow: GET] {"error":"method not allowed","ok":false}
+  admin: the same
+
+DELETE /api/pair/ABCDEF
+  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
+  tv: 405 [Cache-Control: no-store] [Allow: GET] {"error":"method not allowed","ok":false}
+  admin: the same
+
 POST /api/v1/profiles {}
   stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
   tv: 405 [Cache-Control: no-store] [Allow: GET] {"error":"method not allowed","ok":false}
@@ -1252,6 +1337,51 @@ POST /api/v1/profiles {}
 DELETE /api/v1/profiles
   stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
   tv: 405 [Cache-Control: no-store] [Allow: GET] {"error":"method not allowed","ok":false}
+  admin: the same
+
+POST /api/profiles {not json
+  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
+  tv: 403 [Cache-Control: no-store] {"error":"admin","ok":false}
+  admin: 400 [Cache-Control: no-store] {"error":"invalid json","ok":false}
+
+GET /api/profiles
+  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
+  tv: 405 [Cache-Control: no-store] [Allow: POST] {"error":"method not allowed","ok":false}
+  admin: the same
+
+DELETE /api/profiles
+  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
+  tv: 405 [Cache-Control: no-store] [Allow: POST] {"error":"method not allowed","ok":false}
+  admin: the same
+
+POST /api/profiles/1ac3856c5e97/rename {not json
+  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
+  tv: 403 [Cache-Control: no-store] {"error":"admin","ok":false}
+  admin: 400 [Cache-Control: no-store] {"error":"invalid json","ok":false}
+
+GET /api/profiles/1ac3856c5e97/rename
+  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
+  tv: 405 [Cache-Control: no-store] [Allow: POST] {"error":"method not allowed","ok":false}
+  admin: the same
+
+DELETE /api/profiles/1ac3856c5e97/rename
+  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
+  tv: 405 [Cache-Control: no-store] [Allow: POST] {"error":"method not allowed","ok":false}
+  admin: the same
+
+POST /api/profiles/1ac3856c5e97/delete {not json
+  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
+  tv: 403 [Cache-Control: no-store] {"error":"admin","ok":false}
+  admin: 404 [Cache-Control: no-store] {"error":"profile not found","ok":false}
+
+GET /api/profiles/1ac3856c5e97/delete
+  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
+  tv: 405 [Cache-Control: no-store] [Allow: POST] {"error":"method not allowed","ok":false}
+  admin: the same
+
+DELETE /api/profiles/1ac3856c5e97/delete
+  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
+  tv: 405 [Cache-Control: no-store] [Allow: POST] {"error":"method not allowed","ok":false}
   admin: the same
 
 POST /api/v1/home {}
@@ -1359,6 +1489,26 @@ DELETE /api/v1/diag
   tv: 405 [Cache-Control: no-store] [Allow: POST] {"error":"method not allowed","ok":false}
   admin: the same
 
+POST /api/v1/stream/1ac3856c5e97 {}
+  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
+  tv: 405 [Cache-Control: no-store] [Allow: GET] {"error":"method not allowed","ok":false}
+  admin: the same
+
+DELETE /api/v1/stream/1ac3856c5e97
+  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
+  tv: 405 [Cache-Control: no-store] [Allow: GET] {"error":"method not allowed","ok":false}
+  admin: the same
+
+POST /api/v1/stream/1ac3856c5e97/name.mkv {}
+  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
+  tv: 405 [Cache-Control: no-store] [Allow: GET] {"error":"method not allowed","ok":false}
+  admin: the same
+
+DELETE /api/v1/stream/1ac3856c5e97/name.mkv
+  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
+  tv: 405 [Cache-Control: no-store] [Allow: GET] {"error":"method not allowed","ok":false}
+  admin: the same
+
 POST /api/v1/sub/1ac3856c5e97/0 {}
   stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
   tv: 405 [Cache-Control: no-store] [Allow: GET] {"error":"method not allowed","ok":false}
@@ -1379,16 +1529,6 @@ DELETE /api/v1/thumbs/1ac3856c5e97
   tv: 405 [Cache-Control: no-store] [Allow: GET] {"error":"method not allowed","ok":false}
   admin: the same
 
-POST /api/v1/stream/1ac3856c5e97 {}
-  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
-  tv: 405 [Cache-Control: no-store] [Allow: GET] {"error":"method not allowed","ok":false}
-  admin: the same
-
-DELETE /api/v1/stream/1ac3856c5e97
-  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
-  tv: 405 [Cache-Control: no-store] [Allow: GET] {"error":"method not allowed","ok":false}
-  admin: the same
-
 POST /api/v1/img/w500/abcdef.jpg {}
   stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
   tv: 405 [Cache-Control: no-store] [Allow: GET] {"error":"method not allowed","ok":false}
@@ -1399,112 +1539,152 @@ DELETE /api/v1/img/w500/abcdef.jpg
   tv: 405 [Cache-Control: no-store] [Allow: GET] {"error":"method not allowed","ok":false}
   admin: the same
 
-POST /api/profiles {not json
-  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
-  tv: 403 [Cache-Control: no-store] {"error":"admin","ok":false}
-  admin: 400 [Cache-Control: no-store] {"error":"invalid json","ok":false}
-
-GET /api/profiles
-  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
-  tv: 405 [Cache-Control: no-store] [Allow: POST] {"error":"method not allowed","ok":false}
-  admin: the same
-
-DELETE /api/profiles
-  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
-  tv: 405 [Cache-Control: no-store] [Allow: POST] {"error":"method not allowed","ok":false}
-  admin: the same
-
-POST /api/profiles/1ac3856c5e97/rename {not json
-  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
-  tv: 403 [Cache-Control: no-store] {"error":"admin","ok":false}
-  admin: 400 [Cache-Control: no-store] {"error":"invalid json","ok":false}
-
-GET /api/profiles/1ac3856c5e97/rename
-  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
-  tv: 405 [Cache-Control: no-store] [Allow: POST] {"error":"method not allowed","ok":false}
-  admin: the same
-
-DELETE /api/profiles/1ac3856c5e97/rename
-  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
-  tv: 405 [Cache-Control: no-store] [Allow: POST] {"error":"method not allowed","ok":false}
-  admin: the same
-
-POST /api/profiles/1ac3856c5e97/delete {not json
-  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
-  tv: 403 [Cache-Control: no-store] {"error":"admin","ok":false}
-  admin: 404 [Cache-Control: no-store] {"error":"profile not found","ok":false}
-
-GET /api/profiles/1ac3856c5e97/delete
-  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
-  tv: 405 [Cache-Control: no-store] [Allow: POST] {"error":"method not allowed","ok":false}
-  admin: the same
-
-DELETE /api/profiles/1ac3856c5e97/delete
-  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
-  tv: 405 [Cache-Control: no-store] [Allow: POST] {"error":"method not allowed","ok":false}
-  admin: the same
-
-POST /api/devices {}
+POST /api/library {}
   stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
   tv: 405 [Cache-Control: no-store] [Allow: GET] {"error":"method not allowed","ok":false}
   admin: the same
 
-DELETE /api/devices
+DELETE /api/library
   stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
   tv: 405 [Cache-Control: no-store] [Allow: GET] {"error":"method not allowed","ok":false}
   admin: the same
 
-POST /api/pair/ABCDEF {}
-  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
-  tv: 405 [Cache-Control: no-store] [Allow: GET] {"error":"method not allowed","ok":false}
-  admin: the same
-
-DELETE /api/pair/ABCDEF
-  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
-  tv: 405 [Cache-Control: no-store] [Allow: GET] {"error":"method not allowed","ok":false}
-  admin: the same
-
-POST /api/pair/approve {not json
+POST /api/library/match {not json
   stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
   tv: 403 [Cache-Control: no-store] {"error":"admin","ok":false}
   admin: 400 [Cache-Control: no-store] {"error":"invalid json","ok":false}
 
-GET /api/pair/approve
+GET /api/library/match
   stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
   tv: 405 [Cache-Control: no-store] [Allow: POST] {"error":"method not allowed","ok":false}
   admin: the same
 
-DELETE /api/pair/approve
+DELETE /api/library/match
   stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
   tv: 405 [Cache-Control: no-store] [Allow: POST] {"error":"method not allowed","ok":false}
   admin: the same
 
-POST /api/pair/deny {not json
+POST /api/library/delete {not json
   stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
   tv: 403 [Cache-Control: no-store] {"error":"admin","ok":false}
   admin: 400 [Cache-Control: no-store] {"error":"invalid json","ok":false}
 
-GET /api/pair/deny
+GET /api/library/delete
   stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
   tv: 405 [Cache-Control: no-store] [Allow: POST] {"error":"method not allowed","ok":false}
   admin: the same
 
-DELETE /api/pair/deny
+DELETE /api/library/delete
   stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
   tv: 405 [Cache-Control: no-store] [Allow: POST] {"error":"method not allowed","ok":false}
   admin: the same
 
-POST /api/devices/1ac3856c5e97/revoke {not json
+POST /api/library/rescan {not json
   stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
   tv: 403 [Cache-Control: no-store] {"error":"admin","ok":false}
-  admin: 404 [Cache-Control: no-store] {"error":"device not found","ok":false}
+  admin: 200 [Cache-Control: no-store] {"items":5,"ok":true}
 
-GET /api/devices/1ac3856c5e97/revoke
+GET /api/library/rescan
   stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
   tv: 405 [Cache-Control: no-store] [Allow: POST] {"error":"method not allowed","ok":false}
   admin: the same
 
-DELETE /api/devices/1ac3856c5e97/revoke
+DELETE /api/library/rescan
+  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
+  tv: 405 [Cache-Control: no-store] [Allow: POST] {"error":"method not allowed","ok":false}
+  admin: the same
+
+POST /api/v2/library {}
+  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
+  tv: 405 [Cache-Control: no-store] [Allow: GET] {"error":"method not allowed","ok":false}
+  admin: the same
+
+DELETE /api/v2/library
+  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
+  tv: 405 [Cache-Control: no-store] [Allow: GET] {"error":"method not allowed","ok":false}
+  admin: the same
+
+POST /api/v2/title/1ac3856c5e97 {}
+  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
+  tv: 405 [Cache-Control: no-store] [Allow: GET] {"error":"method not allowed","ok":false}
+  admin: the same
+
+DELETE /api/v2/title/1ac3856c5e97
+  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
+  tv: 405 [Cache-Control: no-store] [Allow: GET] {"error":"method not allowed","ok":false}
+  admin: the same
+
+POST /api/v2/titles/forget {not json
+  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
+  tv: 403 [Cache-Control: no-store] {"error":"admin","ok":false}
+  admin: 400 [Cache-Control: no-store] {"error":"invalid json","ok":false}
+
+GET /api/v2/titles/forget
+  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
+  tv: 405 [Cache-Control: no-store] [Allow: POST] {"error":"method not allowed","ok":false}
+  admin: the same
+
+DELETE /api/v2/titles/forget
+  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
+  tv: 405 [Cache-Control: no-store] [Allow: POST] {"error":"method not allowed","ok":false}
+  admin: the same
+
+POST /api/v2/files/remove-local {not json
+  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
+  tv: 403 [Cache-Control: no-store] {"error":"admin","ok":false}
+  admin: 400 [Cache-Control: no-store] {"error":"invalid json","ok":false}
+
+GET /api/v2/files/remove-local
+  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
+  tv: 405 [Cache-Control: no-store] [Allow: POST] {"error":"method not allowed","ok":false}
+  admin: the same
+
+DELETE /api/v2/files/remove-local
+  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
+  tv: 405 [Cache-Control: no-store] [Allow: POST] {"error":"method not allowed","ok":false}
+  admin: the same
+
+POST /api/v2/editions/merge {not json
+  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
+  tv: 403 [Cache-Control: no-store] {"error":"admin","ok":false}
+  admin: 400 [Cache-Control: no-store] {"error":"bad JSON: expected a key at 1","ok":false}
+
+GET /api/v2/editions/merge
+  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
+  tv: 405 [Cache-Control: no-store] [Allow: POST] {"error":"method not allowed","ok":false}
+  admin: the same
+
+DELETE /api/v2/editions/merge
+  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
+  tv: 405 [Cache-Control: no-store] [Allow: POST] {"error":"method not allowed","ok":false}
+  admin: the same
+
+POST /api/v2/editions/split {not json
+  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
+  tv: 403 [Cache-Control: no-store] {"error":"admin","ok":false}
+  admin: 400 [Cache-Control: no-store] {"error":"bad JSON: expected a key at 1","ok":false}
+
+GET /api/v2/editions/split
+  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
+  tv: 405 [Cache-Control: no-store] [Allow: POST] {"error":"method not allowed","ok":false}
+  admin: the same
+
+DELETE /api/v2/editions/split
+  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
+  tv: 405 [Cache-Control: no-store] [Allow: POST] {"error":"method not allowed","ok":false}
+  admin: the same
+
+POST /api/v2/editions/default {not json
+  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
+  tv: 403 [Cache-Control: no-store] {"error":"admin","ok":false}
+  admin: 400 [Cache-Control: no-store] {"error":"bad JSON: expected a key at 1","ok":false}
+
+GET /api/v2/editions/default
+  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
+  tv: 405 [Cache-Control: no-store] [Allow: POST] {"error":"method not allowed","ok":false}
+  admin: the same
+
+DELETE /api/v2/editions/default
   stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
   tv: 405 [Cache-Control: no-store] [Allow: POST] {"error":"method not allowed","ok":false}
   admin: the same
@@ -1544,111 +1724,6 @@ DELETE /api/tmdb/details
   tv: 405 [Cache-Control: no-store] [Allow: GET] {"error":"method not allowed","ok":false}
   admin: the same
 
-POST /api/releases/prefs {}
-  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
-  tv: 403 [Cache-Control: no-store] {"error":"admin","ok":false}
-  admin: 200 [Cache-Control: no-store] {"defaults":{},"effective":{},"ai":true,"ai_ready":true,"overridden":[],"criteria":[{"key":"framing","values":["original","imax","open_matte","ratio"]},{"key":"picture","values":["4k","1080p","disc"]},{"key":"hdr","values":["hdr","dv","hdr10","sdr"]},{"key":"language","values":["english","original","other"]},{"key":"audio","values":["lossless","atmos"]},{"key":"size","values":["max"]}]}
-
-DELETE /api/releases/prefs
-  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
-  tv: 403 [Cache-Control: no-store] {"error":"admin","ok":false}
-  admin: 405 [Cache-Control: no-store] [Allow: GET, POST] {"error":"method not allowed","ok":false}
-
-POST /api/releases/prefs {not json
-  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
-  tv: 403 [Cache-Control: no-store] {"error":"admin","ok":false}
-  admin: 400 [Cache-Control: no-store] {"error":"invalid json","ok":false}
-
-GET /api/releases/prefs
-  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
-  tv: 403 [Cache-Control: no-store] {"error":"admin","ok":false}
-  admin: 200 [Cache-Control: no-store] {"defaults":{},"effective":{},"ai":true,"ai_ready":true,"overridden":[],"criteria":[{"key":"framing","values":["original","imax","open_matte","ratio"]},{"key":"picture","values":["4k","1080p","disc"]},{"key":"hdr","values":["hdr","dv","hdr10","sdr"]},{"key":"language","values":["english","original","other"]},{"key":"audio","values":["lossless","atmos"]},{"key":"size","values":["max"]}]}
-
-DELETE /api/releases/prefs
-  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
-  tv: 403 [Cache-Control: no-store] {"error":"admin","ok":false}
-  admin: 405 [Cache-Control: no-store] [Allow: GET, POST] {"error":"method not allowed","ok":false}
-
-POST /api/releases/interpret {not json
-  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
-  tv: 403 [Cache-Control: no-store] {"error":"admin","ok":false}
-  admin: 400 [Cache-Control: no-store] {"error":"invalid json","ok":false}
-
-GET /api/releases/interpret
-  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
-  tv: 405 [Cache-Control: no-store] [Allow: POST] {"error":"method not allowed","ok":false}
-  admin: the same
-
-DELETE /api/releases/interpret
-  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
-  tv: 405 [Cache-Control: no-store] [Allow: POST] {"error":"method not allowed","ok":false}
-  admin: the same
-
-POST /api/releases/find {not json
-  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
-  tv: 403 [Cache-Control: no-store] {"error":"admin","ok":false}
-  admin: 400 [Cache-Control: no-store] {"error":"invalid json","ok":false}
-
-GET /api/releases/find
-  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
-  tv: 405 [Cache-Control: no-store] [Allow: POST] {"error":"method not allowed","ok":false}
-  admin: the same
-
-DELETE /api/releases/find
-  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
-  tv: 405 [Cache-Control: no-store] [Allow: POST] {"error":"method not allowed","ok":false}
-  admin: the same
-
-POST /api/library/match {not json
-  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
-  tv: 403 [Cache-Control: no-store] {"error":"admin","ok":false}
-  admin: 400 [Cache-Control: no-store] {"error":"invalid json","ok":false}
-
-GET /api/library/match
-  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
-  tv: 405 [Cache-Control: no-store] [Allow: POST] {"error":"method not allowed","ok":false}
-  admin: the same
-
-DELETE /api/library/match
-  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
-  tv: 405 [Cache-Control: no-store] [Allow: POST] {"error":"method not allowed","ok":false}
-  admin: the same
-
-POST /api/playing {}
-  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
-  tv: 405 [Cache-Control: no-store] [Allow: GET] {"error":"method not allowed","ok":false}
-  admin: the same
-
-DELETE /api/playing
-  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
-  tv: 405 [Cache-Control: no-store] [Allow: GET] {"error":"method not allowed","ok":false}
-  admin: the same
-
-POST /api/events {}
-  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
-  tv: 405 [Cache-Control: no-store] [Allow: GET] {"error":"method not allowed","ok":false}
-  admin: the same
-
-DELETE /api/events
-  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
-  tv: 405 [Cache-Control: no-store] [Allow: GET] {"error":"method not allowed","ok":false}
-  admin: the same
-
-POST /api/events/clear {not json
-  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
-  tv: 403 [Cache-Control: no-store] {"error":"admin","ok":false}
-  admin: 200 [Cache-Control: no-store] {"ok":true}
-
-GET /api/events/clear
-  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
-  tv: 405 [Cache-Control: no-store] [Allow: POST] {"error":"method not allowed","ok":false}
-  admin: the same
-
-DELETE /api/events/clear
-  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
-  tv: 405 [Cache-Control: no-store] [Allow: POST] {"error":"method not allowed","ok":false}
-  admin: the same
-
 POST /api/probe {not json
   stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
   tv: 403 [Cache-Control: no-store] {"error":"admin","ok":false}
@@ -1671,8 +1746,8 @@ POST /api/jobs {}
 
 DELETE /api/jobs
   stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
-  tv: 403 [Cache-Control: no-store] {"error":"admin","ok":false}
-  admin: 405 [Cache-Control: no-store] [Allow: GET, POST] {"error":"method not allowed","ok":false}
+  tv: 405 [Cache-Control: no-store] [Allow: GET, POST] {"error":"method not allowed","ok":false}
+  admin: the same
 
 POST /api/jobs {not json
   stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
@@ -1686,8 +1761,8 @@ GET /api/jobs
 
 DELETE /api/jobs
   stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
-  tv: 403 [Cache-Control: no-store] {"error":"admin","ok":false}
-  admin: 405 [Cache-Control: no-store] [Allow: GET, POST] {"error":"method not allowed","ok":false}
+  tv: 405 [Cache-Control: no-store] [Allow: GET, POST] {"error":"method not allowed","ok":false}
+  admin: the same
 
 POST /api/jobs/1ac3856c5e97/pause {not json
   stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
@@ -1799,42 +1874,57 @@ DELETE /api/torbox/delete
   tv: 405 [Cache-Control: no-store] [Allow: POST] {"error":"method not allowed","ok":false}
   admin: the same
 
-POST /api/library {}
+POST /api/releases/prefs {}
   stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
-  tv: 405 [Cache-Control: no-store] [Allow: GET] {"error":"method not allowed","ok":false}
+  tv: 403 [Cache-Control: no-store] {"error":"admin","ok":false}
+  admin: 200 [Cache-Control: no-store] {"defaults":{},"effective":{},"ai":true,"ai_ready":true,"overridden":[],"criteria":[{"key":"framing","values":["original","imax","open_matte","ratio"]},{"key":"picture","values":["4k","1080p","disc"]},{"key":"hdr","values":["hdr","dv","hdr10","sdr"]},{"key":"language","values":["english","original","other"]},{"key":"audio","values":["lossless","atmos"]},{"key":"size","values":["max"]}]}
+
+DELETE /api/releases/prefs
+  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
+  tv: 405 [Cache-Control: no-store] [Allow: GET, POST] {"error":"method not allowed","ok":false}
   admin: the same
 
-DELETE /api/library
-  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
-  tv: 405 [Cache-Control: no-store] [Allow: GET] {"error":"method not allowed","ok":false}
-  admin: the same
-
-POST /api/library/delete {not json
+POST /api/releases/prefs {not json
   stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
   tv: 403 [Cache-Control: no-store] {"error":"admin","ok":false}
   admin: 400 [Cache-Control: no-store] {"error":"invalid json","ok":false}
 
-GET /api/library/delete
-  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
-  tv: 405 [Cache-Control: no-store] [Allow: POST] {"error":"method not allowed","ok":false}
-  admin: the same
-
-DELETE /api/library/delete
-  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
-  tv: 405 [Cache-Control: no-store] [Allow: POST] {"error":"method not allowed","ok":false}
-  admin: the same
-
-POST /api/library/rescan {not json
+GET /api/releases/prefs
   stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
   tv: 403 [Cache-Control: no-store] {"error":"admin","ok":false}
-  admin: 200 [Cache-Control: no-store] {"items":5,"ok":true}
+  admin: 200 [Cache-Control: no-store] {"defaults":{},"effective":{},"ai":true,"ai_ready":true,"overridden":[],"criteria":[{"key":"framing","values":["original","imax","open_matte","ratio"]},{"key":"picture","values":["4k","1080p","disc"]},{"key":"hdr","values":["hdr","dv","hdr10","sdr"]},{"key":"language","values":["english","original","other"]},{"key":"audio","values":["lossless","atmos"]},{"key":"size","values":["max"]}]}
 
-GET /api/library/rescan
+DELETE /api/releases/prefs
+  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
+  tv: 405 [Cache-Control: no-store] [Allow: GET, POST] {"error":"method not allowed","ok":false}
+  admin: the same
+
+POST /api/releases/interpret {not json
+  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
+  tv: 403 [Cache-Control: no-store] {"error":"admin","ok":false}
+  admin: 400 [Cache-Control: no-store] {"error":"invalid json","ok":false}
+
+GET /api/releases/interpret
   stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
   tv: 405 [Cache-Control: no-store] [Allow: POST] {"error":"method not allowed","ok":false}
   admin: the same
 
-DELETE /api/library/rescan
+DELETE /api/releases/interpret
+  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
+  tv: 405 [Cache-Control: no-store] [Allow: POST] {"error":"method not allowed","ok":false}
+  admin: the same
+
+POST /api/releases/find {not json
+  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
+  tv: 403 [Cache-Control: no-store] {"error":"admin","ok":false}
+  admin: 400 [Cache-Control: no-store] {"error":"invalid json","ok":false}
+
+GET /api/releases/find
+  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
+  tv: 405 [Cache-Control: no-store] [Allow: POST] {"error":"method not allowed","ok":false}
+  admin: the same
+
+DELETE /api/releases/find
   stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
   tv: 405 [Cache-Control: no-store] [Allow: POST] {"error":"method not allowed","ok":false}
   admin: the same
@@ -1859,24 +1949,39 @@ DELETE /api/tools
   tv: 405 [Cache-Control: no-store] [Allow: GET] {"error":"method not allowed","ok":false}
   admin: the same
 
-POST /api/v2/library {}
+POST /api/playing {}
   stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
   tv: 405 [Cache-Control: no-store] [Allow: GET] {"error":"method not allowed","ok":false}
   admin: the same
 
-DELETE /api/v2/library
+DELETE /api/playing
   stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
   tv: 405 [Cache-Control: no-store] [Allow: GET] {"error":"method not allowed","ok":false}
   admin: the same
 
-POST /api/v2/title/1ac3856c5e97 {}
+POST /api/events {}
   stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
   tv: 405 [Cache-Control: no-store] [Allow: GET] {"error":"method not allowed","ok":false}
   admin: the same
 
-DELETE /api/v2/title/1ac3856c5e97
+DELETE /api/events
   stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
   tv: 405 [Cache-Control: no-store] [Allow: GET] {"error":"method not allowed","ok":false}
+  admin: the same
+
+POST /api/events/clear {not json
+  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
+  tv: 403 [Cache-Control: no-store] {"error":"admin","ok":false}
+  admin: 200 [Cache-Control: no-store] {"ok":true}
+
+GET /api/events/clear
+  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
+  tv: 405 [Cache-Control: no-store] [Allow: POST] {"error":"method not allowed","ok":false}
+  admin: the same
+
+DELETE /api/events/clear
+  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
+  tv: 405 [Cache-Control: no-store] [Allow: POST] {"error":"method not allowed","ok":false}
   admin: the same
 
 POST /api/v2/cache {}
@@ -1924,6 +2029,26 @@ DELETE /api/v2/telemetry
   tv: 405 [Cache-Control: no-store] [Allow: GET] {"error":"method not allowed","ok":false}
   admin: the same
 
+POST /api/v2/telemetry/attempts {}
+  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
+  tv: 405 [Cache-Control: no-store] [Allow: GET] {"error":"method not allowed","ok":false}
+  admin: the same
+
+DELETE /api/v2/telemetry/attempts
+  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
+  tv: 405 [Cache-Control: no-store] [Allow: GET] {"error":"method not allowed","ok":false}
+  admin: the same
+
+POST /api/v2/telemetry/viewing {}
+  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
+  tv: 405 [Cache-Control: no-store] [Allow: GET] {"error":"method not allowed","ok":false}
+  admin: the same
+
+DELETE /api/v2/telemetry/viewing
+  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
+  tv: 405 [Cache-Control: no-store] [Allow: GET] {"error":"method not allowed","ok":false}
+  admin: the same
+
 POST /api/v2/telemetry/settings {not json
   stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
   tv: 403 [Cache-Control: no-store] {"error":"admin","ok":false}
@@ -1954,105 +2079,11 @@ DELETE /api/v2/telemetry/delete
   tv: 405 [Cache-Control: no-store] [Allow: POST] {"error":"method not allowed","ok":false}
   admin: the same
 
-POST /api/v2/telemetry/viewing {}
-  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
-  tv: 405 [Cache-Control: no-store] [Allow: GET] {"error":"method not allowed","ok":false}
-  admin: the same
-
-DELETE /api/v2/telemetry/viewing
-  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
-  tv: 405 [Cache-Control: no-store] [Allow: GET] {"error":"method not allowed","ok":false}
-  admin: the same
-
-POST /api/v2/telemetry/attempts {}
-  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
-  tv: 405 [Cache-Control: no-store] [Allow: GET] {"error":"method not allowed","ok":false}
-  admin: the same
-
-DELETE /api/v2/telemetry/attempts
-  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
-  tv: 405 [Cache-Control: no-store] [Allow: GET] {"error":"method not allowed","ok":false}
-  admin: the same
-
-POST /api/v2/editions/merge {not json
-  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
-  tv: 403 [Cache-Control: no-store] {"error":"admin","ok":false}
-  admin: 400 [Cache-Control: no-store] {"error":"bad JSON: expected a key at 1","ok":false}
-
-GET /api/v2/editions/merge
-  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
-  tv: 405 [Cache-Control: no-store] [Allow: POST] {"error":"method not allowed","ok":false}
-  admin: the same
-
-DELETE /api/v2/editions/merge
-  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
-  tv: 405 [Cache-Control: no-store] [Allow: POST] {"error":"method not allowed","ok":false}
-  admin: the same
-
-POST /api/v2/editions/split {not json
-  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
-  tv: 403 [Cache-Control: no-store] {"error":"admin","ok":false}
-  admin: 400 [Cache-Control: no-store] {"error":"bad JSON: expected a key at 1","ok":false}
-
-GET /api/v2/editions/split
-  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
-  tv: 405 [Cache-Control: no-store] [Allow: POST] {"error":"method not allowed","ok":false}
-  admin: the same
-
-DELETE /api/v2/editions/split
-  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
-  tv: 405 [Cache-Control: no-store] [Allow: POST] {"error":"method not allowed","ok":false}
-  admin: the same
-
-POST /api/v2/editions/default {not json
-  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
-  tv: 403 [Cache-Control: no-store] {"error":"admin","ok":false}
-  admin: 400 [Cache-Control: no-store] {"error":"bad JSON: expected a key at 1","ok":false}
-
-GET /api/v2/editions/default
-  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
-  tv: 405 [Cache-Control: no-store] [Allow: POST] {"error":"method not allowed","ok":false}
-  admin: the same
-
-DELETE /api/v2/editions/default
-  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
-  tv: 405 [Cache-Control: no-store] [Allow: POST] {"error":"method not allowed","ok":false}
-  admin: the same
-
-POST /api/v2/files/remove-local {not json
-  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
-  tv: 403 [Cache-Control: no-store] {"error":"admin","ok":false}
-  admin: 400 [Cache-Control: no-store] {"error":"invalid json","ok":false}
-
-GET /api/v2/files/remove-local
-  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
-  tv: 405 [Cache-Control: no-store] [Allow: POST] {"error":"method not allowed","ok":false}
-  admin: the same
-
-DELETE /api/v2/files/remove-local
-  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
-  tv: 405 [Cache-Control: no-store] [Allow: POST] {"error":"method not allowed","ok":false}
-  admin: the same
-
-POST /api/v2/titles/forget {not json
-  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
-  tv: 403 [Cache-Control: no-store] {"error":"admin","ok":false}
-  admin: 400 [Cache-Control: no-store] {"error":"invalid json","ok":false}
-
-GET /api/v2/titles/forget
-  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
-  tv: 405 [Cache-Control: no-store] [Allow: POST] {"error":"method not allowed","ok":false}
-  admin: the same
-
-DELETE /api/v2/titles/forget
-  stranger: 401 [Cache-Control: no-store] {"error":"pair","message":"This device isn't paired with the server.","ok":false}
-  tv: 405 [Cache-Control: no-store] [Allow: POST] {"error":"method not allowed","ok":false}
-  admin: the same
-
 Every door, from the internet
+  GET /: 403
+  GET /index.html: 403
   GET /api/v1/hello: 403
   GET /api/v1/prove: 403
-  GET /api/v1/speedtest: 403
   GET /api/v1/app: 403
   GET /api/v1/app.apk: 403
   GET /api/v1/phone-app: 403
@@ -2062,7 +2093,16 @@ Every door, from the internet
   GET /api/setup/state: 403
   POST /api/setup/claim: 403
   GET /api/v1/me: 403
+  GET /api/v1/speedtest: 403
+  GET /api/devices: 403
+  POST /api/devices/1ac3856c5e97/revoke: 403
+  POST /api/pair/approve: 403
+  POST /api/pair/deny: 403
+  GET /api/pair/ABCDEF: 403
   GET /api/v1/profiles: 403
+  POST /api/profiles: 403
+  POST /api/profiles/1ac3856c5e97/rename: 403
+  POST /api/profiles/1ac3856c5e97/delete: 403
   GET /api/v1/home: 403
   GET /api/v1/movies: 403
   GET /api/v1/shows: 403
@@ -2072,29 +2112,25 @@ Every door, from the internet
   POST /api/v1/progress: 403
   POST /api/v1/watched: 403
   POST /api/v1/diag: 403
+  GET /api/v1/stream/1ac3856c5e97: 403
+  GET /api/v1/stream/1ac3856c5e97/name.mkv: 403
   GET /api/v1/sub/1ac3856c5e97/0: 403
   GET /api/v1/thumbs/1ac3856c5e97: 403
-  GET /api/v1/stream/1ac3856c5e97: 403
   GET /api/v1/img/w500/abcdef.jpg: 403
-  POST /api/profiles: 403
-  POST /api/profiles/1ac3856c5e97/rename: 403
-  POST /api/profiles/1ac3856c5e97/delete: 403
-  GET /api/devices: 403
-  GET /api/pair/ABCDEF: 403
-  POST /api/pair/approve: 403
-  POST /api/pair/deny: 403
-  POST /api/devices/1ac3856c5e97/revoke: 403
+  GET /api/library: 403
+  POST /api/library/match: 403
+  POST /api/library/delete: 403
+  POST /api/library/rescan: 403
+  GET /api/v2/library: 403
+  GET /api/v2/title/1ac3856c5e97: 403
+  POST /api/v2/titles/forget: 403
+  POST /api/v2/files/remove-local: 403
+  POST /api/v2/editions/merge: 403
+  POST /api/v2/editions/split: 403
+  POST /api/v2/editions/default: 403
   POST /api/tmdb/sync: 403
   GET /api/tmdb/search: 403
   GET /api/tmdb/details: 403
-  GET /api/releases/prefs: 403
-  POST /api/releases/prefs: 403
-  POST /api/releases/interpret: 403
-  POST /api/releases/find: 403
-  POST /api/library/match: 403
-  GET /api/playing: 403
-  GET /api/events: 403
-  POST /api/events/clear: 403
   POST /api/probe: 403
   GET /api/jobs: 403
   POST /api/jobs: 403
@@ -2106,31 +2142,29 @@ Every door, from the internet
   POST /api/torbox/add: 403
   POST /api/torbox/download: 403
   POST /api/torbox/delete: 403
-  GET /api/library: 403
-  POST /api/library/delete: 403
-  POST /api/library/rescan: 403
+  GET /api/releases/prefs: 403
+  POST /api/releases/prefs: 403
+  POST /api/releases/interpret: 403
+  POST /api/releases/find: 403
   GET /api/system: 403
   GET /api/tools: 403
-  GET /api/v2/library: 403
-  GET /api/v2/title/1ac3856c5e97: 403
+  GET /api/playing: 403
+  GET /api/events: 403
+  POST /api/events/clear: 403
   GET /api/v2/cache: 403
   POST /api/v2/cache/evict: 403
   GET /api/v2/diag: 403
   GET /api/v2/telemetry: 403
+  GET /api/v2/telemetry/attempts: 403
+  GET /api/v2/telemetry/viewing: 403
   POST /api/v2/telemetry/settings: 403
   POST /api/v2/telemetry/delete: 403
-  GET /api/v2/telemetry/viewing: 403
-  GET /api/v2/telemetry/attempts: 403
-  POST /api/v2/editions/merge: 403
-  POST /api/v2/editions/split: 403
-  POST /api/v2/editions/default: 403
-  POST /api/v2/files/remove-local: 403
-  POST /api/v2/titles/forget: 403
 
 Every door, from Tailscale
+  GET /: 403
+  GET /index.html: 403
   GET /api/v1/hello: 403
   GET /api/v1/prove: 403
-  GET /api/v1/speedtest: 403
   GET /api/v1/app: 403
   GET /api/v1/app.apk: 403
   GET /api/v1/phone-app: 403
@@ -2140,7 +2174,16 @@ Every door, from Tailscale
   GET /api/setup/state: 403
   POST /api/setup/claim: 403
   GET /api/v1/me: 403
+  GET /api/v1/speedtest: 403
+  GET /api/devices: 403
+  POST /api/devices/1ac3856c5e97/revoke: 403
+  POST /api/pair/approve: 403
+  POST /api/pair/deny: 403
+  GET /api/pair/ABCDEF: 403
   GET /api/v1/profiles: 403
+  POST /api/profiles: 403
+  POST /api/profiles/1ac3856c5e97/rename: 403
+  POST /api/profiles/1ac3856c5e97/delete: 403
   GET /api/v1/home: 403
   GET /api/v1/movies: 403
   GET /api/v1/shows: 403
@@ -2150,29 +2193,25 @@ Every door, from Tailscale
   POST /api/v1/progress: 403
   POST /api/v1/watched: 403
   POST /api/v1/diag: 403
+  GET /api/v1/stream/1ac3856c5e97: 403
+  GET /api/v1/stream/1ac3856c5e97/name.mkv: 403
   GET /api/v1/sub/1ac3856c5e97/0: 403
   GET /api/v1/thumbs/1ac3856c5e97: 403
-  GET /api/v1/stream/1ac3856c5e97: 403
   GET /api/v1/img/w500/abcdef.jpg: 403
-  POST /api/profiles: 403
-  POST /api/profiles/1ac3856c5e97/rename: 403
-  POST /api/profiles/1ac3856c5e97/delete: 403
-  GET /api/devices: 403
-  GET /api/pair/ABCDEF: 403
-  POST /api/pair/approve: 403
-  POST /api/pair/deny: 403
-  POST /api/devices/1ac3856c5e97/revoke: 403
+  GET /api/library: 403
+  POST /api/library/match: 403
+  POST /api/library/delete: 403
+  POST /api/library/rescan: 403
+  GET /api/v2/library: 403
+  GET /api/v2/title/1ac3856c5e97: 403
+  POST /api/v2/titles/forget: 403
+  POST /api/v2/files/remove-local: 403
+  POST /api/v2/editions/merge: 403
+  POST /api/v2/editions/split: 403
+  POST /api/v2/editions/default: 403
   POST /api/tmdb/sync: 403
   GET /api/tmdb/search: 403
   GET /api/tmdb/details: 403
-  GET /api/releases/prefs: 403
-  POST /api/releases/prefs: 403
-  POST /api/releases/interpret: 403
-  POST /api/releases/find: 403
-  POST /api/library/match: 403
-  GET /api/playing: 403
-  GET /api/events: 403
-  POST /api/events/clear: 403
   POST /api/probe: 403
   GET /api/jobs: 403
   POST /api/jobs: 403
@@ -2184,23 +2223,20 @@ Every door, from Tailscale
   POST /api/torbox/add: 403
   POST /api/torbox/download: 403
   POST /api/torbox/delete: 403
-  GET /api/library: 403
-  POST /api/library/delete: 403
-  POST /api/library/rescan: 403
+  GET /api/releases/prefs: 403
+  POST /api/releases/prefs: 403
+  POST /api/releases/interpret: 403
+  POST /api/releases/find: 403
   GET /api/system: 403
   GET /api/tools: 403
-  GET /api/v2/library: 403
-  GET /api/v2/title/1ac3856c5e97: 403
+  GET /api/playing: 403
+  GET /api/events: 403
+  POST /api/events/clear: 403
   GET /api/v2/cache: 403
   POST /api/v2/cache/evict: 403
   GET /api/v2/diag: 403
   GET /api/v2/telemetry: 403
+  GET /api/v2/telemetry/attempts: 403
+  GET /api/v2/telemetry/viewing: 403
   POST /api/v2/telemetry/settings: 403
   POST /api/v2/telemetry/delete: 403
-  GET /api/v2/telemetry/viewing: 403
-  GET /api/v2/telemetry/attempts: 403
-  POST /api/v2/editions/merge: 403
-  POST /api/v2/editions/split: 403
-  POST /api/v2/editions/default: 403
-  POST /api/v2/files/remove-local: 403
-  POST /api/v2/titles/forget: 403

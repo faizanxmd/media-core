@@ -154,6 +154,22 @@ pub struct NewJob {
     pub source: String,
 }
 
+impl NewJob {
+    /// What the manager asked for (`kind`, `title`, `year`, `season`, `episode`), to be
+    /// fetched from `url`.
+    pub fn asked(b: &Value, url: String, source: String) -> NewJob {
+        NewJob {
+            url,
+            kind: b.s("kind").to_string(),
+            title: b.s("title").to_string(),
+            year: b.n("year") as i32,
+            season: b.n("season") as i32,
+            episode: b.n("episode") as i32,
+            source,
+        }
+    }
+}
+
 struct Queue {
     jobs: Vec<Job>,
     // Commands run without holding the queue lock. A poll must not race

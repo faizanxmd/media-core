@@ -9,7 +9,7 @@
 use crate::common;
 use crate::manager::{self, Fake, H_1080, H_FRENCH, H_IMAX};
 use crate::util::*;
-use server::doors::api::{handle, ROUTES};
+use server::doors::entrance::{handle, DOORS};
 use server::doors::http::{HttpHandle, Request};
 use server::hash::{hex, sha256};
 use server::json::{self, Value};
@@ -112,6 +112,7 @@ fn home() -> Home {
         Fake::start(Arc::new(|_, _, _| Some(r#"{"tag_name":"v99.0.0"}"#.into()))),
     ];
     let lib = Library::new();
+    let mut day = Duration::from_secs(1_700_000_000);
     for (clip, to) in [
         ("clip.mkv", FILM),
         ("clip.mkv", "Movies/Arrival (2016)/Arrival (2016).mkv"),
@@ -120,6 +121,13 @@ fn home() -> Home {
         ("clip.mp4", EP2),
     ] {
         lib.add(clip, to);
+        // Added long ago and a day apart, so "recently added" has one right order.
+        day += Duration::from_secs(86_400);
+        let file = std::fs::File::options()
+            .append(true)
+            .open(lib.root.join(to))
+            .unwrap();
+        file.set_modified(std::time::UNIX_EPOCH + day).unwrap();
     }
     touch(
         &lib.root,
@@ -203,6 +211,7 @@ const VARY: &[&str] = &[
     "created_at",
     "disk_ok",
     "engine_version",
+    "engine_build",
     "now",
     "day",
     "first_seen",
@@ -863,9 +872,9 @@ fn manners(b: &mut Book, film: &str) {
     ] {
         b.knock_with("POST", "/api/events/clear", &[h], "{}");
     }
-    let doors: Vec<(String, String)> = ROUTES
+    let doors: Vec<(String, String)> = DOORS
         .iter()
-        .map(|(m, p)| (m.to_string(), filled(p, film)))
+        .map(|d| (d.method.to_string(), filled(d.address, film)))
         .collect();
     // Not JSON, and the wrong way of asking.
     for (method, path) in &doors {
@@ -902,6 +911,7 @@ fn filled(pattern: &str, film: &str) -> String {
         ("{n}", "0"),
         ("{size}", "w500"),
         ("{file}", "abcdef.jpg"),
+        ("{name}", "name.mkv"),
         ("{code}", "ABCDEF"),
         ("{action}", "pause"),
     ]
@@ -912,13 +922,10 @@ fn filled(pattern: &str, film: &str) -> String {
 #[test]
 fn every_door_says_what_it_always_said() {
     let book = walk_the_house();
-    for (method, pattern) in ROUTES {
-        assert!(
-            book.knocked
-                .iter()
-                .any(|(m, p)| m == method && fits(pattern, p)),
-            "nobody knocked on {method} {pattern}"
-        );
+    for d in DOORS {
+        let here = |(m, p): &(String, String)| m == d.method && fits(d.address, p);
+        let knocked = book.knocked.iter().any(here);
+        assert!(knocked, "nobody knocked on {} {}", d.method, d.address);
     }
     let at = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/doors.txt");
     if std::env::var_os("DOORS_RECORD").is_some() {

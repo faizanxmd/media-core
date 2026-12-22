@@ -1,4 +1,4 @@
-//! A small HTTP/1.1 server for the apps' API (`api`): a thread per connection, keep-alive,
+//! A small HTTP/1.1 server for the apps' API (`entrance`): a thread per connection, keep-alive,
 //! bodies by `Content-Length` only, byte ranges for files. Nothing more is needed on a home
 //! network, and it keeps the server free of an async runtime.
 
@@ -129,6 +129,15 @@ impl Response {
     pub fn header(mut self, k: &str, v: &str) -> Response {
         self.headers.push((k.into(), v.into()));
         self
+    }
+
+    /// A header only for an answer that worked, not for "not found".
+    pub fn header_if_served(self, k: &str, v: &str) -> Response {
+        if self.status < 300 {
+            self.header(k, v)
+        } else {
+            self
+        }
     }
 
     pub fn text(status: u16, msg: &str) -> Response {
@@ -494,7 +503,7 @@ fn connection(core: &Handle, local: SocketAddr, sock: TcpStream) {
             .header("connection")
             .is_some_and(|c| c.eq_ignore_ascii_case("close"));
         let head = req.method == "HEAD";
-        let resp = crate::doors::api::handle(core, local, &req);
+        let resp = crate::doors::entrance::handle(core, local, &req);
         if write_response(&mut w, head, resp, keep).is_err() || !keep {
             break;
         }

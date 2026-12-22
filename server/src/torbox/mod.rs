@@ -4,7 +4,9 @@
 //! listings, matching `link_check` and `tmdb`. Playing a file goes through the streamer
 //! (`streaming::Streamer`) on the link TorBox hands out, renewed when it expires.
 
+pub mod finding;
 pub mod releases;
+pub mod taking;
 
 use crate::json::{self, Value};
 use crate::library::catalog::{ext, write_atomic_private, VIDEO_EXT};
@@ -1464,6 +1466,15 @@ impl TorBox {
             download_url: Some(url),
         })
     }
+}
+
+/// What a TorBox film's bytes are stored under, from its file's `identity_key`
+/// (`torbox:<hash>:<file_id>:<size>`).
+pub fn cache_key(identity_key: &str) -> Option<CacheKey> {
+    let mut parts = identity_key.strip_prefix("torbox:")?.split(':');
+    let (hash, file_id, size) = (parts.next()?, parts.next()?, parts.next()?);
+    let size = size.parse().ok().filter(|&s| s > 0)?;
+    Some(CacheKey::new(format!("tb_{hash}_{file_id}"), size))
 }
 
 /// The id the server knows a TorBox file by: `torbox/<torrent_id>/<file_id>`.

@@ -271,7 +271,7 @@ fn main() {
         eprintln!("core-engine: apps' API on http://{at}");
         let info = {
             let core = core.clone();
-            move || server::doors::api::hello(&core, at).to_json()
+            move || server::doors::coming_in::about(&core, at).to_json()
         };
         // Discovery is a nicety: the server carries on without it.
         match Discover::spawn(at, info) {

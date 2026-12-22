@@ -3,7 +3,7 @@
 
 use crate::util;
 
-use server::doors::api::{open_route, ROUTES};
+use server::doors::entrance::{May, DOORS};
 use server::hash::{hex, hmac_sha256};
 use server::library::catalog::path_id;
 use server::{Config, Handle, Server};
@@ -46,19 +46,21 @@ fn film_id() -> String {
 fn every_protected_route_needs_a_key() {
     let (_lib, _core, http) = setup(|_| {});
     let a = http.addr();
-    for (method, pattern) in ROUTES {
-        let path = pattern
+    for d in DOORS {
+        let method = d.method;
+        let path = d
+            .address
             .replace("{id}", &film_id())
             .replace("{n}", "0")
             .replace("{size}", "w500")
             .replace("{file}", "abcdef.jpg")
             .replace("{code}", "ABCDEF")
             .replace("{action}", "pause");
-        if open_route(&path) {
+        if matches!(d.who, May::Anyone | May::AnyoneAtHome) {
             continue;
         }
         for key in [None, Some("mc_wrong"), Some("not-a-key")] {
-            let r = if *method == "POST" {
+            let r = if method == "POST" {
                 post_json(a, &path, key, "{}")
             } else {
                 get(a, &path, key)
@@ -423,7 +425,7 @@ fn discovery_answers_with_hello() {
     let at = http.addr();
     let c = core.clone();
     let d = server::doors::discovery::Discover::spawn("127.0.0.1:0".parse().unwrap(), move || {
-        server::doors::api::hello(&c, at).to_json()
+        server::doors::coming_in::about(&c, at).to_json()
     })
     .unwrap();
     let s = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -471,74 +473,34 @@ fn new_files_show_up() {
     assert_eq!(movies.get("items").unwrap().arr().len(), 2);
 }
 
-/// Every non-open `/api/*` route outside `/api/v1/*` requires an admin key (403 for a player key).
+/// Every door outside `/api/v1/*` that isn't open to anyone is for an admin's key only.
 #[test]
 fn every_admin_route_rejects_player_key() {
     let (_lib, _core, http) = setup(|_| {});
     let a = http.addr();
-    for (method, pattern) in ROUTES {
-        let path = pattern
+    for d in DOORS {
+        let method = d.method;
+        let path = d
+            .address
             .replace("{id}", &film_id())
             .replace("{n}", "0")
             .replace("{size}", "w500")
             .replace("{file}", "abcdef.jpg")
             .replace("{code}", "ABCDEF")
             .replace("{action}", "pause");
-        if open_route(&path) || path.starts_with("/api/v1/") {
+        if d.who != May::Admin {
+            assert!(
+                path.starts_with("/api/v1/") || matches!(d.who, May::Anyone | May::AnyoneAtHome)
+            );
             continue;
         }
-        let r = if *method == "POST" {
+        let r = if method == "POST" {
             post_json(a, &path, Some(KEY), "{}")
         } else {
             get(a, &path, Some(KEY))
         };
         assert_eq!(r.status, 403, "{method} {path} must reject player key");
         assert_eq!(r.json().s("error"), "admin", "{method} {path}");
-    }
-}
-
-/// Every `["api", ...]` match arm in `api::handle()` must be registered in `api::ROUTES`,
-/// so no route can silently bypass the auth and admin-role checks above.
-#[test]
-fn every_handled_api_route_is_in_routes_table() {
-    let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/doors/api.rs"))
-        .expect("read src/doors/api.rs");
-    let start = src
-        .find("match parts[..]")
-        .expect("match parts[..] in api.rs");
-    let body = &src[start..];
-    let end = body.find("\n    }\n").expect("end of match parts[..]");
-    let match_block = &body[..end];
-
-    let registered: std::collections::HashSet<&str> = ROUTES.iter().map(|(_, p)| *p).collect();
-    for line in match_block.lines() {
-        let t = line.trim();
-        if !t.starts_with("[\"api\",") || !t.contains("=>") {
-            continue;
-        }
-        let pat = t
-            .split("=>")
-            .next()
-            .unwrap()
-            .split('|')
-            .next()
-            .unwrap()
-            .trim();
-        let inner = pat.trim_start_matches('[').trim_end_matches(']');
-        let mut segs = Vec::new();
-        for seg in inner.split(',') {
-            let s = seg.trim();
-            if let Some(lit) = s.strip_prefix('"').and_then(|x| x.strip_suffix('"')) {
-                segs.push(lit.to_string());
-            } else {
-                segs.push(format!("{{{s}}}"));
-            }
-        }
-        let route = format!("/{}", segs.join("/"));
-        assert!(
-            registered.contains(route.as_str()),
-            "handled route `{route}` is missing from api::ROUTES"
-        );
     }
 }
 
