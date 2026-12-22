@@ -17,18 +17,18 @@ use util::*;
 const PLAYER: &str = "mc_made-up-player-key-0011";
 const ADMIN: &str = "mc_made-up-admin-key-0012";
 
-type Answer = dyn Fn(&str, &str, &str) -> Option<String> + Send + Sync;
+pub type Answer = dyn Fn(&str, &str, &str) -> Option<String> + Send + Sync;
 
 /// A stand-in server: `answer(method, path, body)` gives a 200 body or `None` (404).
 /// Every request is recorded as `METHOD path body`.
-struct Fake {
-    addr: SocketAddr,
+pub struct Fake {
+    pub addr: SocketAddr,
     seen: Arc<Mutex<Vec<String>>>,
     stop: Arc<AtomicBool>,
 }
 
 impl Fake {
-    fn start(answer: Arc<Answer>) -> Fake {
+    pub fn start(answer: Arc<Answer>) -> Fake {
         let ln = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = ln.local_addr().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
@@ -93,11 +93,11 @@ impl Drop for Fake {
 }
 
 const H_REMUX: &str = "1111111111111111111111111111111111111111";
-const H_IMAX: &str = "2222222222222222222222222222222222222222";
-const H_1080: &str = "3333333333333333333333333333333333333333";
-const H_FRENCH: &str = "4444444444444444444444444444444444444444";
+pub const H_IMAX: &str = "2222222222222222222222222222222222222222";
+pub const H_1080: &str = "3333333333333333333333333333333333333333";
+pub const H_FRENCH: &str = "4444444444444444444444444444444444444444";
 
-fn tmdb(_: &str, path: &str, _: &str) -> Option<String> {
+pub fn tmdb(_: &str, path: &str, _: &str) -> Option<String> {
     let p = path.split('?').next().unwrap_or("");
     let body = match p {
         "/3/search/multi" if path.contains("query=Arrival") => {
@@ -127,7 +127,7 @@ fn stream(name: &str, title: &str, hash: &str) -> String {
     )
 }
 
-fn torrentio(_: &str, path: &str, _: &str) -> Option<String> {
+pub fn torrentio(_: &str, path: &str, _: &str) -> Option<String> {
     if !path.starts_with("/stream/movie/tt2543164.json") {
         return None;
     }
@@ -170,7 +170,7 @@ fn torbox(_: &str, path: &str, _: &str) -> Option<String> {
 
 /// DeepSeek answering with a sensible reading plus things that must be dropped: an unknown
 /// key, an unknown value and a long "unsupported" phrase.
-fn deepseek(_: &str, path: &str, input: &str) -> Option<String> {
+pub fn deepseek(_: &str, path: &str, input: &str) -> Option<String> {
     if path != "/chat" {
         return None;
     }

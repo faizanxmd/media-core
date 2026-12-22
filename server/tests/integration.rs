@@ -8,6 +8,8 @@ mod admin;
 mod api;
 #[path = "suite/catalog.rs"]
 mod catalog;
+#[path = "suite/doors.rs"]
+mod doors;
 #[path = "suite/evals.rs"]
 mod evals;
 #[path = "suite/head_start.rs"]
