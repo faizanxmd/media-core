@@ -1,9 +1,9 @@
 //! Events to Kotlin as small JSON strings (Kotlin parses them with org.json). Written by hand:
 //! a few event shapes don't justify a serialisation framework in the binary.
 
-use coreplayer::engine::{Event, Opened, Phase, Snapshot, TrackInfo};
-use coreplayer::media::Kind;
-use coreplayer::subtitle::{Body, Cue};
+use playback::player::{Event, Opened, Phase, Snapshot, TrackInfo};
+use playback::subtitles::{Body, Cue};
+use shared::media::Kind;
 
 pub fn esc(s: &str) -> String {
     let mut o = String::with_capacity(s.len() + 2);
@@ -210,7 +210,7 @@ mod tests {
         let (_, j) = event(&Event::Network {
             trouble: false,
             film_late: true,
-            saved_until: Some(coreplayer::Us::from_secs(90)),
+            saved_until: Some(shared::Us::from_secs(90)),
         })
         .unwrap();
         assert_eq!(

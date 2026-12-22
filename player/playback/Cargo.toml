@@ -1,0 +1,13 @@
+[package]
+name = "playback"
+description = "Core Player, independent of any device: timing, picture, sound and subtitles"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+shared = { path = "../../shared" }
+streaming = { path = "../../streaming" }
+
+[dev-dependencies]
+testing = { path = "../../shared/testing" }

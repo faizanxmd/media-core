@@ -2,7 +2,8 @@
 # Mechanical checks replacing prose rules:
 #   1. No broken relative markdown links in tracked *.md files.
 #   2. No stale references to the deleted Go engine/ server in tracked *.md files (except CHANGELOG.md).
-#   3. No real user state paths in Rust integration tests under player/*/tests/.
+#   3. No real user state paths in Rust integration tests under any package's tests/.
+#   4. The server and the player never use each other (tests may), and the Planner only decides.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
@@ -35,9 +36,34 @@ while IFS= read -r md; do
 done < <(git ls-files '*.md')
 
 # 3. Tests must never touch real user state paths
-if git grep -nE '(\.config/media-core|\.local/share/media-core|media-core-rust-live)' -- 'player/*/tests/' >&2; then
+if git grep -nE '(\.config/media-core|\.local/share/media-core|media-core-rust-live)' -- '*/tests/' >&2; then
   echo "real state path referenced in tests" >&2
   fail=1
 fi
+
+# 4. Who may use whom: the packages a package is built from, tests aside
+uses() { sed -n '/^\[dependencies\]/,/^\[/p' "$1" | grep -E "^($2) *=" ; }
+if uses server/Cargo.toml 'playback|player-android|player-mac' >&2; then
+  echo "the server uses the player: what both need goes in shared/" >&2
+  fail=1
+fi
+for p in playback android mac; do
+  if uses "player/$p/Cargo.toml" 'server' >&2; then
+    echo "player/$p uses the server: what both need goes in shared/" >&2
+    fail=1
+  fi
+done
+for p in shared streaming; do
+  if uses "$p/Cargo.toml" 'server|playback|player-android|player-mac' >&2; then
+    echo "$p uses the server or the player: they use it" >&2
+    fail=1
+  fi
+done
+for f in planner film_map pieces manners journal; do
+  if grep -nE '(std::(net|fs|thread)|Instant::now|SystemTime)' "streaming/src/$f.rs" >&2; then
+    echo "streaming/src/$f.rs only decides: no network, disk or clock" >&2
+    fail=1
+  fi
+done
 
 exit "$fail"

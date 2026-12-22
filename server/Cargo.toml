@@ -1,0 +1,21 @@
+[package]
+name = "server"
+description = "Media Core's server: the library, TorBox, and sending players only the packets they play"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+# The name it is installed under.
+name = "core-engine"
+path = "src/main.rs"
+
+[dependencies]
+# The library: one SQLite file in the state folder. Bundled, so the server needs no system SQLite.
+rusqlite = { version = "0.32", features = ["bundled"] }
+shared = { path = "../shared" }
+streaming = { path = "../streaming", features = ["tls"] }
+
+[dev-dependencies]
+playback = { path = "../player/playback" }
+testing = { path = "../shared/testing" }

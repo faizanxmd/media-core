@@ -21,9 +21,20 @@ To undo an upgrade, run `sh install.sh --rollback` from this checkout and follow
 ## Build from source
 
 ```sh
-cd player && cargo build --release -p core-engine
+cargo build --release -p server
 ./target/release/core-engine --root /srv/data/media --http 0.0.0.0:8790 --listen 0.0.0.0:8791
 ```
+
+## What is where
+
+| Folder | What it is |
+|---|---|
+| `server` | Runs at home: the library, TorBox, the web page, and sending films to the apps |
+| `streaming` | Brings films over the network: decides, fetches, keeps and drops |
+| `player` | Plays films inside the apps: timing, picture, sound, subtitles |
+| `shared` | What server and player both need: reading film files, and the language they talk in |
+| `apps` | The TV, phone and Mac apps |
+| `rehearsal` | Pretend evenings that time what a viewer would see |
 
 ## Links
 

@@ -4,8 +4,8 @@
 use crate::codec::{BufferInfo, Output, RawCodec};
 use crate::format::{Spec, Value};
 use crate::ndk::*;
-use coreplayer::codec::DecoderConfig;
-use coreplayer::{Error, Result};
+use shared::codec::DecoderConfig;
+use shared::{Error, Result};
 use std::ffi::{CStr, CString};
 use std::ptr;
 

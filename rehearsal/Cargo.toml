@@ -1,0 +1,12 @@
+[package]
+name = "rehearsal"
+description = "Plays pretend evenings through the real server and player, and times what a viewer would see"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+playback = { path = "../player/playback" }
+server = { path = "../server" }
+shared = { path = "../shared" }

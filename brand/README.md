@@ -140,7 +140,7 @@ Direction B reserves Newsreader for featured films and series, including the tit
 | Details fallback | Newsreader | 27 sp, 30 sp line height, up to three lines before expansion |
 | Continue watching fallback | Newsreader | 17 sp, 19 sp line height, up to two lines |
 | Current title in the compact player bar | Newsreader | 20 sp, 23 sp line height, weight 480, optical size 20, tracking −0.028 em |
-| Section headings, card labels, descriptions, metadata and controls | Figtree | Use the existing [phone type scale](../android/phone/src/main/java/app/mediacore/phone/Theme.kt). Use tabular figures for changing numbers. |
+| Section headings, card labels, descriptions, metadata and controls | Figtree | Use the existing [phone type scale](../apps/android/phone/src/main/java/app/mediacore/phone/Theme.kt). Use tabular figures for changing numbers. |
 
 Preserve title casing and punctuation. Allow up to three lines on details. The compact player title has one line. Check long titles, subtitles after a colon, non-Latin fallback and larger system text on a narrow phone. The fonts and their licences ship with the app. TV keeps Source Sans 3. Mac and web typography remain unchanged.
 
@@ -169,7 +169,7 @@ Existing TV choices map to the closest new shade when read. White becomes Neutra
 
 ## Building the assets
 
-The master files are [Horizon](horizon.svg), the [Mac shell](dock.svg.in), the [Studio lettering template](studio.svg.in) and the [palette](palette.json). Edit the masters, then regenerate. Keep the lens colours in the Mulberry entry aligned with the source SVG. The generator and manager each replace just those colours. The native accent definitions live in [Android Brand](../android/core/src/main/java/app/mediacore/core/Brand.kt) and [Mac Theme](../macos/Sources/MediaCore/UI/Theme.swift).
+The master files are [Horizon](horizon.svg), the [Mac shell](dock.svg.in), the [Studio lettering template](studio.svg.in) and the [palette](palette.json). Edit the masters, then regenerate. Keep the lens colours in the Mulberry entry aligned with the source SVG. The generator and manager each replace just those colours. The native accent definitions live in [Android Brand](../apps/android/common/src/main/java/app/mediacore/common/Brand.kt) and [Mac Theme](../apps/mac/Sources/MediaCore/UI/Theme.swift).
 
 From the repository root, use Python 3.10 or later with Cairo, CairoSVG and Pillow. These tools are needed for artwork changes only.
 
@@ -188,7 +188,7 @@ The check compares SVG content and decoded PNG pixels. Different system Cairo ve
 
 ## Release checks
 
-1. Run the generator check and `node --test player/server/tests/downloads.test.cjs`. Run the repository checks in [AGENTS.md](../AGENTS.md).
+1. Run the generator check and `node --test server/tests/downloads.test.cjs`. Run the repository checks in [AGENTS.md](../AGENTS.md).
 2. On the packaged apps, switch through all five choices. Check that the O follows the accent without changing the wordmark width. Restart and verify that the choice persists in the running Dock and the Android launcher. Check that only one launcher entry remains and that links and sharing still work.
 3. Check the TV banner, masked Android icons, Mac Dock icon and browser tab at their actual display sizes. Confirm that the TV focus indicator and phone selection check remain visible.
 4. Switch the OS between light and dark while the app is open and cold-launch in each mode. Check that surfaces, controls and icons stay dark. Try bright and dark artwork, a missing poster and a playing video. Check legibility and confirm that hiding playback controls removes the interface completely.

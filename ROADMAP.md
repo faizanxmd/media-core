@@ -10,7 +10,7 @@ blamed on Wi-Fi), and bytes the engine sent are never read as "watched".
 ## 1. Playback diagnostics
 
 - [x] Per-session media bytes in `/api/v2/cache` (core:// only, scrub pictures counted)
-- [x] Core Player attempt record (`coreplayer::engine::diag`): first frame and sound, seeks,
+- [x] Core Player attempt record (`playback::player::report`): first frame and sound, seeks,
       stalls, errors with a cause, outcome (failed and abandoned starts too); JNI and macOS C API
 - [x] Engine connection records and `/api/v1/diag` + `/api/v2/diag`, matched by device, path, time
 - [x] Android TV and phone, Mac send reports (web is admin-only: no playback to cover)

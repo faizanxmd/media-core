@@ -3,9 +3,9 @@
 use crate::codec::{
     log, BufferInfo, Output, RawCodec, BUFFER_FLAG_CODEC_CONFIG, BUFFER_FLAG_END_OF_STREAM,
 };
-use coreplayer::codec::DecoderConfig;
-use coreplayer::platform::{AudioDecoder, AudioFormat, Pcm, VideoDecoder, VideoOut};
-use coreplayer::{Result, Us};
+use playback::platform::{AudioDecoder, AudioFormat, Pcm, VideoDecoder, VideoOut};
+use shared::codec::DecoderConfig;
+use shared::{Result, Us};
 use std::time::Duration;
 
 /// MediaCodec forgets the setup bytes (csd) given at configure time when it is flushed, and
@@ -176,7 +176,7 @@ impl<C: RawCodec + CodecExt> VideoDecoder for Video<C> {
         self.end_next = false;
         self.setup.flush(&mut self.codec)
     }
-    fn set_hdr_static(&mut self, hdr: &coreplayer::media::HdrStatic) -> bool {
+    fn set_hdr_static(&mut self, hdr: &shared::media::HdrStatic) -> bool {
         let info = crate::format::hdr_static_info(hdr);
         self.codec.set_hdr_static(&info)
     }
@@ -476,7 +476,7 @@ mod tests {
             },
             &cfg(false),
         );
-        let hdr = coreplayer::media::HdrStatic {
+        let hdr = shared::media::HdrStatic {
             primaries: [(0.708, 0.292), (0.17, 0.797), (0.131, 0.046)],
             white: (0.3127, 0.329),
             max_luminance: 1000.0,

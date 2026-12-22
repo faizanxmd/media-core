@@ -54,13 +54,13 @@ jobs:
 
       - name: Check the Gradle setup
         if: inputs.what == 'check'
-        working-directory: android
-        run: ./gradlew --no-daemon -q :core:help :app:help :phone:help
+        working-directory: apps/android
+        run: ./gradlew --no-daemon -q :common:help :tv:help :phone:help
 
       - name: Version
         if: inputs.what != 'check'
         run: |
-          # on a release tag vX.Y.Z: name X.Y.Z, code X*10000000+Y*100000+Z*1000 (android/build.sh does the rest)
+          # on a release tag vX.Y.Z: name X.Y.Z, code X*10000000+Y*100000+Z*1000 (apps/android/build.sh does the rest)
           case "$GITHUB_REF" in
             refs/tags/v*)
               v=${GITHUB_REF_NAME#v}; base=${v%%-*}
@@ -72,7 +72,6 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: inputs.what != 'check'
         with:
-          workspaces: player
           shared-key: android-release
       - name: Rust for Core Player
         if: inputs.what != 'check'
@@ -93,11 +92,11 @@ jobs:
           GRADLE_ARGS: --parallel --build-cache
         run: |
           if [ "$WHAT" = both ]; then
-            android/build.sh --both
+            apps/android/build.sh --both
           elif [ "$WHAT" = phone ]; then
-            android/build.sh --phone
+            apps/android/build.sh --phone
           else
-            android/build.sh
+            apps/android/build.sh
           fi
           for a in "$ANDROID_HOME"/build-tools/*/apksigner; do apksigner=$a; done # the newest build-tools
           for f in "$MEDIA_CORE_APK_DIR"/*.apk; do echo "$f"; "$apksigner" verify --print-certs "$f"; done

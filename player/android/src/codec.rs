@@ -2,7 +2,7 @@
 //! (`mediacodec`), and a strict fake does in tests, so the decoders' handling of MediaCodec's
 //! traps is tested without a device.
 
-use coreplayer::Result;
+use shared::Result;
 
 pub const BUFFER_FLAG_CODEC_CONFIG: u32 = 2;
 pub const BUFFER_FLAG_END_OF_STREAM: u32 = 4;
@@ -43,7 +43,7 @@ pub fn input_slot(idx: isize) -> Result<Option<usize>> {
     match idx {
         i if i >= 0 => Ok(Some(i as usize)),
         -1 => Ok(None),
-        e => Err(coreplayer::Error::platform(format!(
+        e => Err(shared::Error::platform(format!(
             "dequeueInputBuffer failed ({e})"
         ))),
     }
@@ -64,7 +64,7 @@ pub fn log(line: &str) {
 #[cfg(test)]
 pub mod fake {
     use super::*;
-    use coreplayer::Error;
+    use shared::Error;
     use std::collections::{HashMap, VecDeque};
 
     struct In {

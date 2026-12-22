@@ -12,15 +12,16 @@ cd "$root"
 base=${1:-HEAD}
 changed=$( { git diff --name-only "$base"; git ls-files --others --exclude-standard; } | sort -u)
 crates=()
-grep -q '^player/core/' <<<"$changed" && crates+=(coreplayer)
-grep -q '^player/server/' <<<"$changed" && crates+=(core-engine)
-grep -q '^player/android/' <<<"$changed" && crates+=(coreplayer-android)
-grep -q '^player/macos/' <<<"$changed" && crates+=(coreplayer-macos)
+grep -q '^shared/' <<<"$changed" && crates+=(shared)
+grep -q '^streaming/' <<<"$changed" && crates+=(streaming)
+grep -q '^server/' <<<"$changed" && crates+=(server)
+grep -q '^player/playback/' <<<"$changed" && crates+=(playback)
+grep -q '^player/android/' <<<"$changed" && crates+=(player-android)
+grep -q '^player/mac/' <<<"$changed" && crates+=(player-mac)
 if [ ${#crates[@]} -eq 0 ]; then
   echo "check-fast: no Rust changes since $base"
   exit 0
 fi
-cd player
 fail=0
 run() { local what=$1; shift; if ! out=$("$@" 2>&1); then echo "$out" | tail -25; echo "FAILED: $what"; fail=1; fi; }
 run "cargo fmt" cargo fmt --check
@@ -29,9 +30,9 @@ for c in "${crates[@]}"; do
   run "unit tests $c" cargo test -q -p "$c" --lib
 done
 # Integration tests named after the touched files (diag.rs -> "diag", v2.rs -> "v2_" ...).
-words=$(grep -E '^player/(core|server)/(src|tests)/.*\.rs$' <<<"$changed" | xargs -r -n1 basename | sed 's/\.rs$//' | grep -vE '^(lib|mod|main)$' | sort -u)
+words=$(grep -E '^(player/playback|server)/(src|tests)/.*\.rs$' <<<"$changed" | xargs -r -n1 basename | sed 's/\.rs$//' | grep -vE '^(lib|mod|main)$' | sort -u)
 for w in $words; do
-  for c in coreplayer core-engine; do
+  for c in playback server; do
     printf '%s\n' "${crates[@]}" | grep -qx "$c" || continue
     run "integration $c ~ $w" cargo test -q -p "$c" --test integration "$w"
   done

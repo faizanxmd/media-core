@@ -26,7 +26,7 @@ rules=(
   "email address|(?<![\w.])(?!(this|git)@)[A-Za-z0-9._%+-]+@(?!users\.noreply\.github\.com\b|example\.(com|org)\b)[a-z0-9-]+(\.[a-z0-9-]+)*\.[a-z]{2,}\b"
   "private key|-----BEGIN [A-Z ]*PRIVATE KEY-----"
 )
-skip='(scripts/check-private\.sh|android/gradle/wrapper/)'
+skip='(scripts/check-private\.sh|apps/android/gradle/wrapper/)'
 
 # Print the line numbers on stdin that match a PCRE. Perl, because macOS grep has no -P;
 # a check that cannot run must fail, never pass.

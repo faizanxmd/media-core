@@ -1,0 +1,42 @@
+# Media Core's Rust code. What each package is:
+#   shared     what the server and the player both need: reading film files, and the Protocol
+#   streaming  brings films over the network: Planner, Fetcher, Film Store, Journal, Manners
+#   server     runs at home: the library, TorBox, and sending films to players
+#   player     runs inside the apps: playback, and what connects it to Android and the Mac
+#   rehearsal  plays pretend evenings through the real server and player, and times them
+#   testing    what the tests of all of them share
+# The server and the player never use each other: they meet in shared and streaming.
+[workspace]
+resolver = "2"
+members = [
+    "shared",
+    "shared/testing",
+    "streaming",
+    "server",
+    "player/playback",
+    "player/android",
+    "player/mac",
+    "rehearsal",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+panic = "unwind"
+strip = "symbols"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
+
+# Its tests play through hours of pretend film.
+[profile.dev.package.streaming]
+opt-level = 2

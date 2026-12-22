@@ -4,10 +4,10 @@
 //! the output lives in Kotlin. Rust writes into the track's direct ByteBuffer (no copy across
 //! JNI) and asks it what has been heard. Everything else, timing included, stays in Rust.
 
-use coreplayer::platform::{mono_ns, AudioFormat, AudioOutput};
-use coreplayer::{Error, Result, Us};
 use jni::objects::{GlobalRef, JByteBuffer, JValue};
 use jni::JavaVM;
+use playback::platform::{mono_ns, AudioFormat, AudioOutput};
+use shared::{Error, Result, Us};
 use std::sync::Arc;
 use std::time::Duration;
 

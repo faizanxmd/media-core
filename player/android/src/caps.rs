@@ -1,6 +1,6 @@
 //! What the device can decode and pass through, as Kotlin lists it (`DeviceCaps.kt`).
 
-use coreplayer::codec::DecoderConfig;
+use shared::codec::DecoderConfig;
 
 #[derive(Clone, Debug)]
 pub struct DecoderInfo {
@@ -130,7 +130,7 @@ fn fits(d: &DecoderInfo, cfg: &DecoderConfig) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use coreplayer::media::VideoParams;
+    use shared::media::VideoParams;
 
     fn hevc(w: u32, h: u32, profile: Option<i32>, mime: &'static str) -> DecoderConfig {
         DecoderConfig {
@@ -205,8 +205,8 @@ mod tests {
         assert!(names(&c, &p5).is_empty());
     }
 
-    fn p7_track() -> coreplayer::media::Track {
-        use coreplayer::media::{Codec, Dovi, Kind, Track};
+    fn p7_track() -> shared::media::Track {
+        use shared::media::{Codec, Dovi, Kind, Track};
         // hvcC: Main 10, 4-byte NAL lengths, no parameter set arrays.
         let mut hvcc = vec![1u8, 2];
         hvcc.resize(23, 0);
@@ -242,8 +242,8 @@ mod tests {
         }
     }
 
-    fn first_fit(c: &Caps, t: &coreplayer::media::Track) -> DecoderConfig {
-        coreplayer::codec::options(t)
+    fn first_fit(c: &Caps, t: &shared::media::Track) -> DecoderConfig {
+        shared::codec::options(t)
             .unwrap()
             .into_iter()
             .find(|o| c.candidates(o).next().is_some())
@@ -252,7 +252,7 @@ mod tests {
 
     #[test]
     fn profile_7_plays_as_8_1_on_a_profile_8_tv() {
-        use coreplayer::codec::{FilterKind, Transform};
+        use shared::codec::{FilterKind, Transform};
         // The TV's DV decoder lists profile 8 only: 7 is converted here as it plays.
         let c = caps();
         let cfg = first_fit(&c, &p7_track());

@@ -38,8 +38,8 @@ jobs:
           rust=true
           android=true
           if [[ -n "$files" ]]; then
-            grep -qE '^(player/|brand/|\.github/workflows/check\.yml$)' <<< "$files" || rust=false
-            grep -qE '^(android/|player/core/|player/android/|\.github/workflows/check\.yml$)' <<< "$files" || android=false
+            grep -qE '^(shared/|streaming/|server/|player/|rehearsal/|brand/|Cargo\.|\.github/workflows/check\.yml$)' <<< "$files" || rust=false
+            grep -qE '^(apps/android/|shared/|streaming/|player/|Cargo\.|\.github/workflows/check\.yml$)' <<< "$files" || android=false
           fi
           echo "rust=$rust" >> "$GITHUB_OUTPUT"
           echo "android=$android" >> "$GITHUB_OUTPUT"
@@ -54,8 +54,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: player
       - name: Toolchain, lld, and ffmpeg
         run: |
           rustup component add rustfmt clippy
@@ -68,9 +66,8 @@ jobs:
             sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends $pkgs >/dev/null
           fi
       - name: Web manager download tests
-        run: node --test player/server/tests/downloads.test.cjs
+        run: node --test server/tests/downloads.test.cjs
       - name: Format, clippy, and test
-        working-directory: player
         run: |
           cargo fmt --check
           cargo clippy --all-targets -- -D warnings
@@ -90,14 +87,13 @@ jobs:
           cache: gradle
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          workspaces: player
           shared-key: android-check
       - name: Rust for Core Player
         # the runner has rustup and the NDK (ANDROID_NDK_HOME); player/android/build.sh does the rest
         run: rustup target add aarch64-linux-android
       - name: Compile (no signing, nothing published)
-        working-directory: android
-        run: ./gradlew --no-daemon --parallel --build-cache --stacktrace -Pabis=arm64-v8a :core:testDebugUnitTest :core:compileDebugKotlin :app:compileDebugKotlin :phone:compileDebugKotlin
+        working-directory: apps/android
+        run: ./gradlew --no-daemon --parallel --build-cache --stacktrace -Pabis=arm64-v8a :common:testDebugUnitTest :common:compileDebugKotlin :tv:compileDebugKotlin :phone:compileDebugKotlin
 
   lint:
     runs-on: ubuntu-24.04

@@ -1,0 +1,169 @@
+//! The v2 library: one SQLite file (`<state>/v2/library.db`) holding every film and show the
+//! server knows, wherever its bytes live, and every profile's watch progress.
+//!
+//! The model is `Title → Edition → File → StorageLocation`:
+//!
+//! * a **Title** is the work: a film, a show, one of its seasons or one episode;
+//! * an **Edition** is one cut of a film or episode (Theatrical, Director's Cut, IMAX…), with
+//!   its own timeline, so its own chapters, intro and credits and its own watch progress;
+//! * a **File** is one exact encode of an edition, known by an immutable `identity_key`
+//!   (`local:<path in library>` or `torbox:<infohash>:<file id>:<size>`), never a URL and
+//!   never TorBox's per-upload torrent id;
+//! * a **StorageLocation** is where a file's bytes can be read right now: the library folder,
+//!   TorBox, the server's sparse cache, or a phone's offline copy.
+//!
+//! Editions are never merged on a guess. A file only joins an existing edition when it *is*
+//! the same file (same `identity_key`), or when someone merges editions by hand;
+//! [`Library::suggested_edition_merges`] only points out likely pairs.
+//!
+//! Watch progress is per profile and per edition (`watch`), so local, TorBox, mixed and
+//! offline playback all share one record, and `(session, seq)` ordering keeps a phone's late
+//! offline upload from undoing newer playback elsewhere.
+//!
+//! `v1_adapter` projects all of it back into the `/api/v1` item shapes the apps already read,
+//! keeping v1 ids (`path_id(rel)` for library files) through `v1_aliases`.
+
+pub mod catalog;
+pub mod media_info;
+pub mod names;
+pub mod old_watch;
+pub mod profiles;
+pub mod tmdb;
+
+mod app_answers;
+mod bridge;
+mod import;
+mod model;
+mod schema;
+mod store;
+mod watch;
+
+pub use app_answers::{V1Alias, V1Resolved};
+pub use bridge::{CloudFile, ThumbJob};
+pub use import::{LocalEntry, SyncReport, TitleHint};
+pub use model::{
+    Edition, MediaFile, MergeSuggestion, StorageChoice, StorageKind, StorageLocation, Title,
+    TitleKind,
+};
+pub use store::{edition_label, FileFacts, LocationUpsert, NewTitle, Timeline};
+pub use watch::{ContinueEntry, Report, TitleWatch, WatchState};
+
+use rusqlite::Connection;
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// The database's file name inside the v2 state folder.
+pub const DB_FILE: &str = "library.db";
+
+#[derive(Debug)]
+pub enum Error {
+    Sql(rusqlite::Error),
+    Io(std::io::Error),
+    /// No row with that id.
+    NotFound(String),
+    /// The call doesn't make sense for these rows (merging editions of two titles…).
+    Invalid(String),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Sql(e) => write!(f, "library database: {e}"),
+            Error::Io(e) => write!(f, "library database: {e}"),
+            Error::NotFound(what) => write!(f, "not in the library: {what}"),
+            Error::Invalid(why) => write!(f, "{why}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<rusqlite::Error> for Error {
+    fn from(e: rusqlite::Error) -> Error {
+        Error::Sql(e)
+    }
+}
+
+impl From<std::io::Error> for Error {
+    fn from(e: std::io::Error) -> Error {
+        Error::Io(e)
+    }
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// The library database. Every call takes the one connection for its whole length, so calls
+/// never interleave and never wait on each other in a cycle; write paths run in a transaction.
+pub struct Library {
+    conn: Mutex<Connection>,
+    path: Option<PathBuf>,
+}
+
+impl Library {
+    /// Opens (creating if needed) `<v2_dir>/library.db` and brings its schema up to date.
+    pub fn open(v2_dir: &Path) -> Result<Library> {
+        std::fs::create_dir_all(v2_dir)?;
+        let path = v2_dir.join(DB_FILE);
+        let conn = Connection::open(&path)?;
+        Library::setup(conn, Some(path))
+    }
+
+    /// A database in memory, for tests.
+    pub fn open_in_memory() -> Result<Library> {
+        Library::setup(Connection::open_in_memory()?, None)
+    }
+
+    fn setup(mut conn: Connection, path: Option<PathBuf>) -> Result<Library> {
+        // `journal_mode` answers with the mode it settled on ("memory" for an in-memory db).
+        let _mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.pragma_update(None, "temp_store", "MEMORY")?;
+        conn.pragma_update(None, "cache_size", -8000)?;
+        conn.busy_timeout(Duration::from_millis(5000))?;
+        schema::migrate(&mut conn)?;
+        Ok(Library {
+            conn: Mutex::new(conn),
+            path,
+        })
+    }
+
+    /// Where the database lives (`None` in memory).
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    /// The schema version the database is at.
+    pub fn schema_version(&self) -> Result<i64> {
+        Ok(schema::current_version(&self.lock())?)
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Connection> {
+        // A panic mid-call rolled its transaction back when the guard dropped: the connection
+        // itself is still sound.
+        self.conn.lock().unwrap_or_else(|p| p.into_inner())
+    }
+}
+
+/// Unix seconds.
+pub(crate) fn now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+/// Unix seconds to the millisecond (as `watch::now`).
+pub(crate) fn now_f64() -> f64 {
+    crate::library::old_watch::now()
+}
+
+/// A short, stable, opaque id: `prefix` and 16 hex digits of the seed's SHA-1.
+pub(crate) fn opaque_id(prefix: &str, seed: &str) -> String {
+    let h = crate::hash::sha1(seed.as_bytes());
+    format!("{prefix}{}", crate::hash::hex(&h[..8]))
+}
+
+#[cfg(test)]
+mod tests;

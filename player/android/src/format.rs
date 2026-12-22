@@ -1,7 +1,7 @@
 //! A MediaFormat as plain data: what a decoder is configured with, built and checked without
 //! Android (`mediacodec` turns it into a real AMediaFormat).
 
-use coreplayer::codec::DecoderConfig;
+use shared::codec::DecoderConfig;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {
@@ -114,7 +114,7 @@ impl Spec {
 }
 
 /// The 25-byte HDR static info blob MediaFormat takes (CTA-861.3 type 1, little-endian).
-pub(crate) fn hdr_static_info(h: &coreplayer::media::HdrStatic) -> Vec<u8> {
+pub(crate) fn hdr_static_info(h: &shared::media::HdrStatic) -> Vec<u8> {
     let mut v = vec![0u8];
     let chroma = |x: f32| ((x * 50_000.0).round() as u16).to_le_bytes();
     // Order: R, G, B primaries, white point.
@@ -132,7 +132,7 @@ pub(crate) fn hdr_static_info(h: &coreplayer::media::HdrStatic) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use coreplayer::media::{AudioParams, Color, HdrStatic, VideoParams};
+    use shared::media::{AudioParams, Color, HdrStatic, VideoParams};
 
     fn cfg(mime: &'static str, profile: Option<i32>, video: Option<VideoParams>) -> DecoderConfig {
         DecoderConfig {

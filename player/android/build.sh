@@ -3,8 +3,8 @@
 # player module's jniLibs. Gradle runs this before packaging; it also runs on its own.
 #   player/android/build.sh [--debug] [--abi armeabi-v7a|arm64-v8a]...
 set -euo pipefail
-here="$(cd "$(dirname "$0")/.." && pwd)"
-out="$here/../android/player/src/main/jniLibs"
+here="$(cd "$(dirname "$0")/../.." && pwd)"
+out="$here/apps/android/player/src/main/jniLibs"
 profile=release
 abis=()
 while [ $# -gt 0 ]; do
@@ -17,12 +17,12 @@ while [ $# -gt 0 ]; do
 done
 [ ${#abis[@]} -gt 0 ] || abis=(armeabi-v7a arm64-v8a)
 
-# The NDK: ANDROID_NDK_HOME, else the newest under the SDK (ANDROID_HOME or android/local.properties).
+# The NDK: ANDROID_NDK_HOME, else the newest under the SDK (ANDROID_HOME or apps/android/local.properties).
 ndk="${ANDROID_NDK_HOME:-}"
 if [ -z "$ndk" ]; then
   sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
-  if [ -z "$sdk" ] && [ -f "$here/../android/local.properties" ]; then
-    sdk="$(sed -n 's/^sdk.dir=//p' "$here/../android/local.properties")"
+  if [ -z "$sdk" ] && [ -f "$here/apps/android/local.properties" ]; then
+    sdk="$(sed -n 's/^sdk.dir=//p' "$here/apps/android/local.properties")"
   fi
   ndk="$(ls -d "$sdk"/ndk/* 2>/dev/null | sort -V | tail -1 || true)"
 fi
@@ -41,7 +41,7 @@ build_abi() {
   var="CARGO_TARGET_$(echo "$target" | tr 'a-z-' 'A-Z_')_LINKER"
   [ "$profile" = release ] && flag=(--release)
   env "$var=$cc" "CC_${target//-/_}=$cc" "AR_${target//-/_}=$bin/llvm-ar" \
-    "$cargo" build --manifest-path "$here/Cargo.toml" -p coreplayer-android --target "$target" "${flag[@]}"
+    "$cargo" build --manifest-path "$here/Cargo.toml" -p player-android --target "$target" "${flag[@]}"
   mkdir -p "$out/$abi"
   cp "$here/target/$target/$profile/libcoreplayer.so" "$out/$abi/libcoreplayer.so"
   "$bin/llvm-strip" --strip-debug "$out/$abi/libcoreplayer.so"

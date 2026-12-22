@@ -6,12 +6,12 @@ use crate::caps::Caps;
 use crate::decoders;
 use crate::mediacodec::Codec;
 use crate::ndk::{self, ANativeWindow};
-use coreplayer::codec::audio::RawPcm;
-use coreplayer::codec::DecoderConfig;
-use coreplayer::platform::{AudioDecoder, AudioFormat, AudioOutput, Platform, VideoDecoder};
-use coreplayer::Result;
 use jni::objects::GlobalRef;
 use jni::JavaVM;
+use playback::platform::{AudioDecoder, AudioFormat, AudioOutput, Platform, VideoDecoder};
+use playback::raw_pcm::RawPcm;
+use shared::codec::DecoderConfig;
+use shared::Result;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -144,7 +144,7 @@ impl Platform for Device {
 
     fn audio_output(&self, f: &AudioFormat) -> Result<Box<dyn AudioOutput>> {
         let Some(bridge) = &self.bridge else {
-            return Err(coreplayer::Error::Platform("no audio output yet".into()));
+            return Err(shared::Error::Platform("no audio output yet".into()));
         };
         Ok(Box::new(JavaAudioOut::open(self.vm.clone(), bridge, f)?))
     }
@@ -189,10 +189,10 @@ impl Platform for Device {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use coreplayer::codec::{self, Transform};
-    use coreplayer::media::{AudioParams, Codec, Kind, Track};
-    use coreplayer::platform::AudioDecoder;
-    use coreplayer::Us;
+    use playback::platform::AudioDecoder;
+    use shared::codec::{self, Transform};
+    use shared::media::{AudioParams, Codec, Kind, Track};
+    use shared::Us;
 
     fn truehd() -> Track {
         Track {

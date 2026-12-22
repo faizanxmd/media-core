@@ -24,11 +24,6 @@ private-denylist
 /notes/
 CLAUDE.local.md
 
-# Go
-/engine/media-core-engine
-*.test
-coverage.out
-
 # Python
 __pycache__/
 *.pyc
@@ -38,8 +33,8 @@ __pycache__/
 *.swp
 .DS_Store
 
-# Core Player (Rust)
-/player/target/
+# Rust
+/target/
 
-# Core Player native libraries, built by player/android/build.sh
-/android/player/src/main/jniLibs/
+# The player's native libraries, built by player/android/build.sh
+/apps/android/player/src/main/jniLibs/

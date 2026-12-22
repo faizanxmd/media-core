@@ -4,12 +4,12 @@ use crate::caps::Caps;
 use crate::device::{Device, Window};
 use crate::json;
 use crate::ndk;
-use coreplayer::engine::{Event, Listener, Options, Phase, Player, Prefs, Prewarm, SeekMode};
-use coreplayer::subtitle::{Body, Sidecar};
-use coreplayer::Us;
 use jni::objects::{GlobalRef, JClass, JObject, JObjectArray, JString, JValue};
 use jni::sys::{jboolean, jfloat, jint, jlong, jlongArray, jstring};
 use jni::{JNIEnv, JavaVM};
+use playback::player::{Event, Listener, Options, Phase, Player, Prefs, Prewarm, SeekMode};
+use playback::subtitles::{Body, Sidecar};
+use shared::Us;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Arc;
 
@@ -524,7 +524,7 @@ pub extern "system" fn Java_app_mediacore_player_NativePlayer_stats(
         .unwrap_or(std::ptr::null_mut())
 }
 
-/// This attempt's diagnostics as JSON (`coreplayer::engine::diag`); `markClosed` first for
+/// This attempt's diagnostics as JSON (`playback::player::diag`); `markClosed` first for
 /// the last report before `close`.
 #[no_mangle]
 pub extern "system" fn Java_app_mediacore_player_NativePlayer_diagnostics(

@@ -1,0 +1,19 @@
+[package]
+name = "streaming"
+description = "Brings films over the network for everyone at home: decides, fetches, keeps and drops"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+# HTTPS, through rustls (pure Rust, the `ring` crypto). The server turns it on for TorBox; the
+# apps leave it off and stay small.
+tls = ["dep:rustls", "dep:webpki-roots"]
+
+[dependencies]
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+shared = { path = "../shared" }
+webpki-roots = { version = "1", optional = true }
+
+[dev-dependencies]
+testing = { path = "../shared/testing" }
