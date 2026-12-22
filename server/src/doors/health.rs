@@ -29,7 +29,6 @@ pub fn system(ask: &Ask) -> Answer {
     }
     let titles = c.movies.iter().chain(&c.shows);
     let size: i64 = titles.map(|&i| c.item(i).size).sum();
-    let deepseek = app.torbox.as_ref().is_some_and(|t| t.has_deepseek());
     let tmdb = app.tmdb.as_ref().is_some_and(|t| t.configured());
     say(vec![
         ("name", app.name.as_str().into()),
@@ -51,7 +50,7 @@ pub fn system(ask: &Ask) -> Answer {
         ("bytes_out", (core.stats().bytes_out as i64).into()),
         ("tmdb_ok", tmdb.into()),
         ("torbox_ok", app.torbox.is_some().into()),
-        ("deepseek_ok", deepseek.into()),
+        ("deepseek_ok", app.ai.is_some().into()),
     ])
 }
 

@@ -5,6 +5,10 @@
 //! strips (`thumbs/`) and the cloud cache (`cache/`, unless `MEDIA_CORE_CACHE_DIR` says
 //! elsewhere). Older files beside that folder are read, never written.
 
+use crate::ai::Ai;
+use crate::choosing::index::Index;
+use crate::choosing::preferences::Store;
+use crate::choosing::Choosing;
 use crate::doors::auth::Auth;
 use crate::doors::pairing::Pairing;
 use crate::journal::{problems::Problems, Journal};
@@ -209,6 +213,7 @@ pub struct App {
     pub pairing: Pairing,
     pub tmdb: Option<Arc<Tmdb>>,
     pub torbox: Option<Arc<TorBox>>,
+    pub ai: Option<Arc<Ai>>,
     /// The films being saved into the library.
     pub jobs: Jobs,
     pub profiles: Profiles,
@@ -233,10 +238,8 @@ pub struct App {
     pub activity: ActivityGate,
     /// The disk cache cloud files are read through; `None` with `MEDIA_CORE_CACHE=0`.
     pub cache: Option<Streamer>,
-    /// Release defaults and per-title overrides (`<state>/v2/release-prefs.json`).
-    pub release_prefs: crate::torbox::releases::Store,
-    /// Releases already read for the release finder, by info-hash.
-    pub probes: crate::torbox::releases::Probes,
+    /// Which releases there are, which the owner likes, and what is in them.
+    pub choosing: Choosing,
     cat: Arc<CatalogState>,
     aspect_lock: Mutex<()>,
     torbox_synced: Mutex<Option<Instant>>,
@@ -250,7 +253,6 @@ impl App {
         auth: Auth,
         name: String,
         tmdb: Option<Arc<Tmdb>>,
-        torbox: Option<Arc<TorBox>>,
     ) -> App {
         if let Some(st) = &state {
             for name in ["markers.json", "mediainfo.json"] {
@@ -298,7 +300,8 @@ impl App {
             auth,
             pairing: Pairing::new(setup_path),
             tmdb,
-            torbox,
+            torbox: None,
+            ai: None,
             jobs,
             profiles,
             markers: markers.clone(),
@@ -311,12 +314,11 @@ impl App {
             library: library.clone(),
             activity: ActivityGate::new(),
             cache: None,
-            release_prefs: crate::torbox::releases::Store::open(
-                state
-                    .as_ref()
-                    .map(|s| s.join("v2").join("release-prefs.json")),
-            ),
-            probes: Default::default(),
+            choosing: Choosing {
+                index: Index::new(None),
+                preferences: Store::open(state.as_ref().map(|s| s.join("v2/release-prefs.json"))),
+                looks: Default::default(),
+            },
             cat: Arc::new(CatalogState {
                 root: root.to_path_buf(),
                 state,
@@ -333,17 +335,10 @@ impl App {
         }
     }
 
-    /// Background work keeps waiting `cooldown` after the last stream ends (2 s in
-    /// production; none by default, for tests).
-    pub fn with_activity_cooldown(mut self, cooldown: Duration) -> App {
-        self.activity = ActivityGate::with_cooldown(cooldown);
-        self
-    }
-
-    /// Reads cloud files through `cache` (`None`: straight from TorBox).
-    pub fn with_cache(mut self, cache: Option<Streamer>) -> App {
-        self.cache = cache;
-        self
+    /// The AI, as long as the owner lets it read what people write.
+    pub fn ai_that_may_read(&self) -> Option<&Ai> {
+        let allowed = self.choosing.preferences.ai_allowed();
+        self.ai.as_deref().filter(|_| allowed)
     }
 
     /// Inspect cache maps outside the library lock. A stream's close-time
@@ -389,12 +384,8 @@ impl App {
     /// `torbox:<infohash>:<file id>:<size>` files with TMDB's match where it is known.
     pub fn sync_torbox_library(&self) -> Option<crate::library::SyncReport> {
         let tb = self.torbox.as_ref()?;
-        let torrents: Vec<_> = tb
-            .try_list_cached()
-            .ok()?
-            .into_iter()
-            .filter(|t| !tb.is_probing(&t.hash))
-            .collect();
+        let mut torrents = tb.account.torrents().ok()?;
+        torrents.retain(|t| !self.choosing.looks.borrows(&t.hash));
         let hints = tb.title_hints();
         match self.library.sync_torbox_torrents(&torrents, &hints) {
             Ok(r) => {
@@ -601,7 +592,6 @@ mod tests {
             Auth::new(None, None, true),
             "Test".into(),
             None,
-            None,
         );
         assert_eq!(app.catalog().movies.len(), 1);
 
@@ -647,14 +637,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("app-prep-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let app = App::new(
-            &dir,
-            None,
-            Auth::new(None, None, true),
-            "Test".into(),
-            None,
-            None,
-        );
+        let app = App::new(&dir, None, Auth::new(None, None, true), "Test".into(), None);
         assert!(!app.markers.wait(Duration::ZERO));
         let movie = dir.join("Movies/First Film (2024)/First Film (2024).mkv");
         std::fs::create_dir_all(movie.parent().unwrap()).unwrap();

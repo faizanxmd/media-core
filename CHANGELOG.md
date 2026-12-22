@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- Web manager: when the AI's second look at the releases fails, its first choice no longer lands on the wrong release. Written preferences read without the AI understand "no 4K" and "2.39:1", and the AI can help with searches when TorBox isn't set up.
 - Films get onto the server one way now: "keep on server" for a TorBox film. Downloading web links, magnets and archives is gone from the server, the web page, the phone and the Mac, and aria2 and 7z aren't needed any more. `--aria2-url` and `--aria2-secret` are gone too: take them out of the service before upgrading.
 - Deleting a film from the server no longer takes another film along that is in the same folder.
 - Scrub pictures made by the very first server are no longer used. The server makes new ones for those films while nobody watches, and a scrub then lands exactly on the picture shown. Apps from before that need an update.

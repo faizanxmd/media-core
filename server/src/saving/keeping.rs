@@ -70,9 +70,9 @@ impl Keeper {
     }
 
     fn known(&self, (torrent, file): (u64, u64)) -> Option<(String, u64)> {
-        let (_, size, name) = self.torbox.file_identity(torrent, file)?;
+        let (identity, name) = self.torbox.file(torrent, file)?;
         let name = name.rsplit(['/', '\\']).next().unwrap_or(&name);
-        Some((name.to_string(), size))
+        Some((name.to_string(), identity.size))
     }
 
     pub fn pause(&self, job: &str) {
@@ -157,8 +157,7 @@ impl Keeper {
     }
 
     fn open(&self, (torrent, file): (u64, u64), keep: &mut Keep) {
-        let streamer = Some(&self.streamer);
-        match self.torbox.open(streamer, torrent, file, Who::Keeping) {
+        match self.torbox.open(torrent, file, Who::Keeping) {
             Ok(Bytes {
                 src,
                 stored: Some(stored),

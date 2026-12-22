@@ -1,14 +1,19 @@
 //! The server: what it is started with, its open connections, and a handle to use and stop it.
 
+use crate::ai::Ai;
 use crate::app::{App, CacheSettings};
+use crate::choosing::index::Index;
 use crate::doors::auth::Auth;
 use crate::library::tmdb;
+use crate::playing::activity::ActivityGate;
 use crate::playing::connection::connection;
 use crate::playing::films::Place;
 use crate::playing::media::{self, Key, Shelf};
 use crate::playing::pace;
 use crate::saving::keeping::Keeper;
-use crate::{system, torbox, unix_now};
+use crate::torbox::account::Account;
+use crate::torbox::TorBox;
+use crate::{system, unix_now, web};
 use shared::bytes::Who;
 use shared::media::TrackId;
 use shared::Result;
@@ -207,45 +212,38 @@ impl Server {
             .devices
             .or_else(|| cfg.state.as_ref().map(|s| s.join("devices.json")));
         let auth = Auth::new(cfg.token, devices, cfg.open);
-        let tmdb = cfg.state.as_ref().and_then(|st| {
-            let key = cfg
-                .tmdb_key
-                .filter(|k| !k.trim().is_empty())
-                .or_else(|| tmdb::Tmdb::load_key(st))?;
-            let mut t = tmdb::Tmdb::new(st, key);
-            if let (Some(api), Some(img)) = (cfg.tmdb_api_base, cfg.tmdb_img_base) {
-                t = t.with_bases(api, img);
-            }
-            Some(Arc::new(t))
+        let state = cfg.state.as_deref();
+        let other_address = |a: Option<String>| a.filter(|a| !a.trim().is_empty());
+        let key = web::key_from(cfg.tmdb_key, state, "tmdb.key");
+        let tmdb = state.zip(key).map(|(state, key)| {
+            let tmdb = tmdb::Tmdb::new(state, key);
+            Arc::new(match (cfg.tmdb_api_base, cfg.tmdb_img_base) {
+                (Some(api), Some(img)) => tmdb.with_bases(api, img),
+                _ => tmdb,
+            })
         });
-        let torbox = torbox::TorBox::load_with_upstreams(
-            cfg.torbox_key,
-            cfg.state.as_deref(),
-            cfg.torbox_api_base,
-            cfg.torrentio_base,
-            cfg.deepseek_url,
-        );
-        if let Some(ref tb) = torbox {
-            if let Some(ref t) = tmdb {
-                tb.attach_tmdb(Arc::clone(t));
-            }
-            tb.attach_deepseek(cfg.deepseek_key, cfg.state.as_deref());
-        }
-        let cache = cfg.cache.streamer(cfg.state.as_deref());
-        let mut app = App::new(&cfg.root, cfg.state, auth, cfg.name, tmdb, torbox)
-            .with_activity_cooldown(cfg.activity_cooldown)
-            .with_cache(cache);
-        if let Some(u) = cfg.releases_url.filter(|u| !u.trim().is_empty()) {
-            app.updates = Arc::new(system::Updates::new(u));
-        }
+        let ai = web::key_from(cfg.deepseek_key, state, "deepseek.key")
+            .map(|key| Arc::new(Ai::new(key, other_address(cfg.deepseek_url))));
+        let store = cfg.cache.streamer(state);
+        let activity = ActivityGate::with_cooldown(cfg.activity_cooldown);
+        let torbox = web::key_from(cfg.torbox_key, state, "torbox.key").map(|key| {
+            let account = Account::new(key, other_address(cfg.torbox_api_base));
+            let (tmdb, ai) = (tmdb.clone(), ai.clone());
+            let (store, activity) = (store.clone(), activity.clone());
+            Arc::new(TorBox::new(account, state, tmdb, ai, store, activity))
+        });
+        let mut app = App::new(&cfg.root, cfg.state, auth, cfg.name, tmdb);
+        app.choosing.index = Index::new(other_address(cfg.torrentio_base));
+        app.activity = activity;
         app.tailnet_admin = cfg.tailnet_admin;
-        if let Some(tb) = &app.torbox {
-            tb.attach_playback(app.activity.clone(), app.cache.clone());
-            if let Some(streamer) = &app.cache {
-                app.jobs
-                    .keep_with(Keeper::new(tb.clone(), streamer.clone()));
-            }
+        if let Some(address) = other_address(cfg.releases_url) {
+            app.updates = Arc::new(system::Updates::new(address));
         }
+        if let (Some(torbox), Some(store)) = (&torbox, &store) {
+            let keeper = Keeper::new(torbox.clone(), store.clone());
+            app.jobs.keep_with(keeper);
+        }
+        (app.torbox, app.ai, app.cache) = (torbox, ai, store);
         let app = Arc::new(app);
         Ok(Server {
             listener,

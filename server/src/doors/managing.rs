@@ -4,7 +4,7 @@
 use crate::app::App;
 use crate::doors::ask::{done, done_with, list, map, refuse, say, say_value};
 use crate::doors::ask::{Answer, Ask, Refusal};
-use crate::json::{self, Value};
+use crate::json::Value;
 use crate::library::folder::{Catalog, Item, Kind};
 use crate::library::tmdb::Tmdb;
 use crate::saving::deleting;
@@ -158,14 +158,10 @@ fn smart_search(app: &App, tmdb: &Tmdb, q: &str) -> Vec<Value> {
     let lower = q.to_lowercase();
     let link = ["://", "magnet:", "www."].iter().any(|l| lower.contains(l));
     let fine = !link && (3..=300).contains(&q.chars().count());
-    let ai = app.torbox.as_ref().filter(|tb| tb.has_deepseek());
-    let Some(ai) = ai.filter(|_| fine && app.release_prefs.ai_allowed()) else {
+    let Some(ai) = app.ai_that_may_read().filter(|_| fine) else {
         return vec![];
     };
-    tmdb.resolve_search(q, || {
-        let reply = ai.ask_deepseek(PROMPT, q, true).ok()?;
-        json::parse(reply.trim()).ok()
-    })
+    tmdb.resolve_search(q, || ai.ask(PROMPT, q, 512, 6).ok())
 }
 
 fn title_json(ask: &Ask, id: &str) -> Result<Value, Refusal> {

@@ -4,7 +4,7 @@
 //! Linux numbers come from `/proc`; the disk from `df -Pk` (POSIX, so macOS too). Anything
 //! that can't be read is left out rather than guessed.
 
-use crate::json::{self, Value};
+use crate::json::Value;
 use std::path::Path;
 use std::process::Command;
 use std::sync::Mutex;
@@ -166,10 +166,9 @@ impl Updates {
 
     /// Looks now (blocking).
     pub fn check(&self) {
-        let found = crate::library::tmdb::fetch_bytes(&self.url, None)
+        let found = crate::web::ask(&self.url)
+            .json()
             .ok()
-            .and_then(|b| String::from_utf8(b).ok())
-            .and_then(|t| json::parse(&t).ok())
             .map(|v| v.s("tag_name").trim_start_matches('v').to_string())
             .filter(|t| !t.is_empty());
         let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());

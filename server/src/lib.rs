@@ -2,7 +2,8 @@
 //!
 //! - [`doors`]: how the apps and the web page come in, and what they may ask.
 //! - [`library`]: what there is to watch, and what was watched.
-//! - [`torbox`]: the TorBox account, and choosing the best copy of a film.
+//! - [`torbox`]: the TorBox account.
+//! - [`choosing`]: the best release of a film to take into it.
 //! - [`playing`]: sending a film to a player.
 //! - [`saving`]: bringing films into the library folder.
 //! - [`pictures`]: scrub pictures, and where intros and credits are.
@@ -17,7 +18,9 @@ pub const VERSION: &str = match option_env!("CORE_ENGINE_VERSION") {
     None => env!("CARGO_PKG_VERSION"),
 };
 
+mod ai;
 pub mod app;
+pub mod choosing;
 mod disk;
 pub mod doors;
 pub mod hash;
@@ -30,6 +33,7 @@ pub mod saving;
 mod server;
 pub mod system;
 pub mod torbox;
+mod web;
 
 pub use app::{App, CacheSettings};
 pub use doors::auth::same_secret;

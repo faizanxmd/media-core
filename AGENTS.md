@@ -14,7 +14,7 @@ Before committing, run `scripts/check-private.sh && scripts/check-repo-rules.sh`
 
 ## Where things are
 
-- `server/`: runs at home. One folder a job: `doors` (API, web page, sign-in), `library`, `torbox`, `playing`, `saving`, `pictures`, `journal` (what happened, for finding out why).
+- `server/`: runs at home. One folder a job: `doors` (API, web page, sign-in), `library`, `torbox` (the account), `choosing` (which release to take), `playing`, `saving`, `pictures`, `journal` (what happened, for finding out why).
 - `streaming/`: brings films over the network: Planner (decides), Fetcher, Film Store, Journal, Manners.
 - `player/`: runs inside the apps: `playback`, and what connects it to `android` and `mac`.
 - `shared/`: what server and player both need: reading film files, and the Protocol they talk in.

@@ -176,8 +176,8 @@ impl App {
                         let name = self
                             .torbox
                             .as_ref()
-                            .and_then(|tb| tb.file_identity(torrent, file))
-                            .map(|(_, _, n)| n)
+                            .and_then(|tb| tb.file(torrent, file))
+                            .map(|(_, name)| name)
                             .unwrap_or_default();
                         Film {
                             place,
@@ -209,7 +209,7 @@ impl App {
                 .torbox
                 .as_ref()
                 .ok_or_else(|| Error::Refused("TorBox is not configured".into()))?
-                .open(self.cache.as_ref(), torrent, file, who),
+                .open(torrent, file, who),
         }
     }
 

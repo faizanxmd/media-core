@@ -304,6 +304,13 @@ pub fn lang_name(code: &str) -> &'static str {
     ""
 }
 
+/// The same from a code or a name as people write it ("hi", "hindi").
+pub fn language_name(s: &str) -> &'static str {
+    let named = |(_, name): &&(&str, &str)| name.eq_ignore_ascii_case(s.trim());
+    let named = LANGS.iter().find(named);
+    named.map_or_else(|| lang_name(s.trim()), |(_, name)| name)
+}
+
 /// What a download's name says it is: `Dune.Part.Two.2024.2160p.WEB-DL…` is a film from
 /// 2024, `Severance.S02E03.1080p…` an episode, `The.Bear.S03.1080p…` a season.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -617,5 +624,7 @@ mod tests {
         assert_eq!(lang_name("ENG"), "English");
         assert_eq!(lang_name("pt-BR"), "Portuguese");
         assert_eq!(lang_name("forced"), "");
+        assert_eq!(language_name("bengali"), "Bengali");
+        assert_eq!(language_name("hi"), "Hindi");
     }
 }

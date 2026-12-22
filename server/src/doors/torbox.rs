@@ -1,12 +1,14 @@
 //! The TorBox account and choosing a release, for the manager.
 
 use crate::app::App;
-use crate::doors::ask::{done, done_with, refuse, say, say_value, Answer, Ask, Refusal};
+use crate::choosing::finding;
+use crate::choosing::instructions::understand;
+use crate::choosing::preferences::{valid_key, Prefs, CRITERIA};
+use crate::doors::ask::{done, done_with, map, refuse, say, say_value, Answer, Ask, Refusal};
 use crate::json::Value;
 use crate::library::folder::Kind;
 use crate::saving::jobs::Job;
-use crate::torbox::releases::{self as rel, Prefs};
-use crate::torbox::{finding, taking, TorBox};
+use crate::torbox::{taking, TorBox};
 use std::sync::Arc;
 
 fn torbox(app: &App) -> Result<&Arc<TorBox>, Refusal> {
@@ -19,14 +21,14 @@ fn at_fault(status: u16) -> impl Fn(String) -> (u16, String) {
 }
 
 pub fn account(ask: &Ask) -> Answer {
-    let (deepseek, torrents) = match &ask.app.torbox {
-        Some(tb) => (tb.has_deepseek(), tb.my_list().map_err(at_fault(502))?),
-        None => (false, vec![]),
+    let torrents = match &ask.app.torbox {
+        Some(tb) => tb.account.torrents_now().map_err(at_fault(502))?,
+        None => vec![],
     };
     let torrents: Vec<Value> = torrents.iter().map(|t| t.to_json()).collect();
     say(vec![
         ("configured", ask.app.torbox.is_some().into()),
-        ("deepseek", deepseek.into()),
+        ("deepseek", ask.app.ai.is_some().into()),
         ("torrents", torrents.into()),
     ])
 }
@@ -34,8 +36,14 @@ pub fn account(ask: &Ask) -> Answer {
 pub fn add(ask: &Ask) -> Answer {
     let tb = torbox(ask.app)?;
     let b = ask.json()?;
-    let made = tb.create_torrent(b.s("magnet")).map_err(at_fault(400))?;
-    done_with(vec![("torrent", made.to_json())])
+    let added = tb.account.add(b.s("magnet"), false);
+    let added = added.map_err(at_fault(400))?;
+    let torrent = map(vec![
+        ("torrent_id", (added.torrent_id as i64).into()),
+        ("hash", added.hash.into()),
+        ("detail", added.detail.into()),
+    ]);
+    done_with(vec![("torrent", torrent)])
 }
 
 fn torrent_id(b: &Value) -> Result<u64, (u16, &'static str)> {
@@ -78,9 +86,10 @@ pub fn discover(ask: &Ask) -> Answer {
     } else {
         return refuse(400, "Pass tmdb or imdb query parameter");
     };
-    let found = tb
-        .discover(show, &imdb, number("season"), number("episode"))
-        .map_err(at_fault(502))?;
+    let episode = show.then(|| (number("season"), number("episode")));
+    let index = &ask.app.choosing.index;
+    let found = index.releases(&tb.account, &imdb, episode);
+    let found = found.map_err(at_fault(502))?;
     let found: Vec<Value> = found.iter().map(|r| r.to_json()).collect();
     say(vec![("imdb", imdb.into()), ("releases", found.into())])
 }
@@ -98,8 +107,8 @@ pub fn grab(ask: &Ask) -> Answer {
             ])
         }
     };
-    let file = taken.file;
-    let (torrent, id) = (file.torrent_id, file.file_id);
+    let film = taken.film;
+    let (torrent, id) = (film.torrent, film.file);
     let mut out = vec![
         ("ready", true.into()),
         ("torrent_id", (torrent as i64).into()),
@@ -109,7 +118,7 @@ pub fn grab(ask: &Ask) -> Answer {
         ("edition_id", taken.edition_id.into()),
     ];
     if b.s("mode") == "stream" {
-        out.push(("file_name", file.file_name.into()));
+        out.push(("file_name", film.file_name.into()));
         return done_with(out);
     }
     let job = ask.app.jobs.add(Job::asked(&b, (torrent, id)))?;
@@ -130,11 +139,9 @@ pub fn find(ask: &Ask) -> Answer {
 /// without it (switched off, not set up or failing) a local reader does the job.
 pub fn interpret(ask: &Ask) -> Answer {
     let b = ask.json()?;
-    let ai = ask.app.torbox.as_ref();
-    let ai = ai.filter(|tb| ask.app.release_prefs.ai_allowed() && tb.has_deepseek());
-    let read = ai.map(|tb| move |sys: &str, user: &str| tb.ask_deepseek(sys, user, false));
-    let out = rel::interpret(b.s("text"), read.as_ref().map(|r| r as &rel::Ask));
-    say_value(&out.to_json())
+    let ai = ask.app.ai_that_may_read();
+    let ai = ai.map(|ai| move |prompt: &str, text: &str| ai.ask(prompt, text, 512, 20));
+    say_value(&understand(b.s("text"), ai).to_json())
 }
 
 pub fn prefs(ask: &Ask) -> Answer {
@@ -142,8 +149,8 @@ pub fn prefs(ask: &Ask) -> Answer {
 }
 
 fn prefs_json(app: &App, key: Option<&str>) -> Value {
-    let store = &app.release_prefs;
-    let key = key.filter(|k| rel::valid_key(k));
+    let store = &app.choosing.preferences;
+    let key = key.filter(|k| valid_key(k));
     let mut o = Value::obj();
     o.push("defaults", store.defaults().to_json());
     if let Some(k) = key {
@@ -153,11 +160,10 @@ fn prefs_json(app: &App, key: Option<&str>) -> Value {
     }
     o.push("effective", store.effective(key).to_json());
     o.push("ai", store.ai_allowed());
-    let ready = app.torbox.as_ref().is_some_and(|tb| tb.has_deepseek());
-    o.push("ai_ready", ready);
+    o.push("ai_ready", app.ai.is_some());
     let overridden = store.overridden().into_iter().map(Value::from);
     o.push("overridden", overridden.collect::<Vec<_>>());
-    let criteria = rel::CRITERIA.iter().map(|(k, values)| {
+    let criteria = CRITERIA.iter().map(|(k, values)| {
         let mut c = Value::obj();
         c.push("key", *k);
         let values = values.iter().map(|v| Value::from(*v));
@@ -172,14 +178,14 @@ fn prefs_json(app: &App, key: Option<&str>) -> Value {
 /// `title: null` to go back to the defaults) and whether the AI may read instructions (`ai`).
 pub fn prefs_save(ask: &Ask) -> Answer {
     let b = ask.json()?;
-    let store = &ask.app.release_prefs;
+    let store = &ask.app.choosing.preferences;
     let read = |v: &Value| Prefs::from_json(v).map_err(at_fault(400));
     if let Some(d) = b.get("defaults") {
         store.set_defaults(read(d)?).map_err(at_fault(500))?;
     }
     let key = Some(b.s("key").trim()).filter(|k| !k.is_empty());
     if let Some(key) = key {
-        if !rel::valid_key(key) {
+        if !valid_key(key) {
             return refuse(400, "Unknown title");
         }
         if let Some(t) = b.get("title") {
