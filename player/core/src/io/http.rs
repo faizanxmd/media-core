@@ -8,6 +8,7 @@
 //! for the next request to the same server, which then skips the TCP and TLS handshakes.
 
 use crate::error::{Error, Result};
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::Mutex;
@@ -385,6 +386,37 @@ fn pool_take(key: &PoolKey) -> Option<BufReader<Conn>> {
     }
 }
 
+/// When each server was asked for something, over the last minute.
+static ASKED: Mutex<Vec<(PoolKey, VecDeque<Instant>)>> = Mutex::new(Vec::new());
+const A_MINUTE: Duration = Duration::from_secs(60);
+
+fn asked() -> std::sync::MutexGuard<'static, Vec<(PoolKey, VecDeque<Instant>)>> {
+    let mut all = ASKED.lock().unwrap_or_else(|p| p.into_inner());
+    for (_, times) in all.iter_mut() {
+        while times.front().is_some_and(|t| t.elapsed() >= A_MINUTE) {
+            times.pop_front();
+        }
+    }
+    all.retain(|(_, times)| !times.is_empty());
+    all
+}
+
+/// How many requests the server of `url` got from us within the last minute.
+pub fn asked_lately(url: &Url) -> usize {
+    let key = PoolKey::of(url);
+    let all = asked();
+    all.iter().find(|(k, _)| *k == key).map_or(0, |a| a.1.len())
+}
+
+fn count_request(key: &PoolKey) {
+    let mut all = asked();
+    let now = Instant::now();
+    match all.iter_mut().find(|(k, _)| k == key) {
+        Some((_, times)) => times.push_back(now),
+        None => all.push((key.clone(), VecDeque::from([now]))),
+    }
+}
+
 /// An idle connection set aside for one request. Unused, it goes back.
 pub struct Kept(Option<(PoolKey, BufReader<Conn>)>);
 
@@ -573,6 +605,7 @@ impl Request<'_> {
             head.push_str("\r\n");
         }
         head.push_str("\r\n");
+        count_request(key);
         {
             let conn = body.get_mut();
             conn.write_all(head.as_bytes())?;

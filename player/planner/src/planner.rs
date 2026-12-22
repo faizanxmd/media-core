@@ -27,6 +27,8 @@ const A_LITTLE: Piece = 16;
 const SPARE_HANDS: usize = 2;
 /// And this many of those one film may have.
 const SPARE_FOR_FILM: usize = 1;
+/// One download asks for at most this many pieces (32 MB).
+pub const BIGGEST_BITE: Piece = 128;
 /// Dropping goes in batches of at least this many pieces, when there are.
 const DROP_AT_ONCE: usize = 64;
 
@@ -104,13 +106,15 @@ impl Why {
         self <= Why::Soon && self != Why::CopyALittle
     }
 
-    /// How many pieces to ask for at once. The connections share the line, so what is urgent
-    /// goes in small bites: that way it arrives in order. The rest goes in big ones, so the
-    /// line isn't waiting for replies (`good`: the least that is worth a reply's wait).
-    fn bite(self, good: Piece) -> Piece {
+    /// How many pieces to ask for at once. The connections share the line, so what somebody waits
+    /// for goes in small bites: that way it arrives in order. With some film `in_hand` (seconds)
+    /// they can be bigger, so that the line isn't waiting for replies (`good`: the least that is
+    /// worth a reply's wait).
+    fn bite(self, in_hand: f64, good: Piece) -> Piece {
         match self {
-            Why::Waiting | Why::OnScreen | Why::Landing => 4,
-            Why::Soon => 8,
+            Why::Waiting | Why::Landing => 4,
+            Why::OnScreen | Why::Soon if in_hand < 1.0 => 4,
+            Why::OnScreen | Why::Soon if in_hand < STILL => 8,
             Why::Rest => good.max(64),
             _ => good.max(16),
         }
@@ -140,6 +144,23 @@ pub struct Film<'a> {
     pub not_now: bool,
     /// How many connections to its server are open with nothing to do.
     pub open: usize,
+    /// How much of what its server may be asked in a minute it has been asked. It must stay well
+    /// under 1.25: there the server would shut us out.
+    pub asked: f64,
+}
+
+impl Film<'_> {
+    /// Its server may be asked for something now.
+    fn may_ask(&self, wish: &Wish) -> bool {
+        // The last quarter is for whoever may be waiting soon, and who is waiting may go a little
+        // over.
+        let most = match wish.why.is_urgent() {
+            true if wish.is_still() => 1.15,
+            true => 1.0,
+            false => 0.75,
+        };
+        !self.not_now && self.asked < most
+    }
 }
 
 /// A download under way.
@@ -172,10 +193,15 @@ pub struct House<'a> {
 
 impl House<'_> {
     /// How much one connection is asked for. What is urgent comes in small bites so that others
-    /// can help, but with no other open one, `alone`, help would come too late for the first.
-    fn bite(&self, why: Why, alone: bool) -> Piece {
-        let bite = why.bite(self.good_bite);
-        if why.is_urgent() && alone {
+    /// can help, but with no other open one, help would come too late for the first (which is
+    /// one of the `open`). And the more a server has been asked, the more each request is for: it
+    /// counts requests, not bytes.
+    fn bite(&self, wish: &Wish, film: &Film, open: usize) -> Piece {
+        let quarters = (film.asked * 4.0).clamp(0.0, 3.0) as u32;
+        // Whoever looks at a still picture is spared that for as long as possible.
+        let often = quarters.saturating_sub(wish.is_still().into());
+        let bite = (wish.why.bite(wish.in_hand, self.good_bite) << often).min(BIGGEST_BITE);
+        if wish.why.is_urgent() && open == 1 {
             return bite.max(self.head_start);
         }
         bite
@@ -205,7 +231,7 @@ pub fn plan(house: &House) -> Plan {
         let order = &house.coming[i].order;
         (order.film, order.pieces.clone())
     };
-    let cut_short = cut_short(house, &wishes, &now_for(house, &wishes, whole));
+    let cut_short = cut_short(house, &wishes, &wanted_for(house, &wishes, whole));
     // What each download under way will bring.
     let bringing = |i: usize| {
         let order = &house.coming[i].order;
@@ -213,8 +239,9 @@ pub fn plan(house: &House) -> Plan {
         let end = end.map_or(order.pieces.end, |(_, end)| *end);
         (order.film, order.pieces.start..end)
     };
-    let now_for = now_for(house, &wishes, bringing);
-    let call_off = call_off(house, &wishes, &now_for, bringing);
+    let wanted_for = wanted_for(house, &wishes, bringing);
+    let now_for: Vec<Option<Why>> = wanted_for.iter().map(|w| Some(w.as_ref()?.why)).collect();
+    let (call_off, ending) = call_off(house, &wishes, &now_for, bringing);
     let staying: Vec<usize> = (0..house.coming.len())
         .filter(|i| !call_off.contains(i))
         .collect();
@@ -229,7 +256,11 @@ pub fn plan(house: &House) -> Plan {
     for &i in &staying {
         for_film[house.coming[i].order.film] += 1;
     }
-    let mut working = busy.len();
+    // Those that only come to their end don't keep anything urgent from starting.
+    let mut working = staying
+        .iter()
+        .filter(|i| !house.coming[**i].quiet && !ending.contains(i))
+        .count();
     let mut room = house.room;
     room -= staying
         .iter()
@@ -252,14 +283,15 @@ pub fn plan(house: &House) -> Plan {
         let most = spared(house.hands, SPARE_HANDS);
         let most_for_film = spared(house.hands_per_film, SPARE_FOR_FILM);
         let film = &house.films[wish.film];
-        if film.not_now {
+        if !film.may_ask(wish) {
             continue;
         }
         let mut from = wish.pieces.start;
         while hands < most && for_film[wish.film] < most_for_film {
             let within = from..wish.pieces.end;
-            let bite = house.bite(wish.why, open[wish.film] == 1);
-            let Some(run) = next_run(film.held, &busy, wish.film, within, bite) else {
+            let bite = house.bite(wish, film, open[wish.film]);
+            let to = wish.end(film.map);
+            let Some(run) = next_run(film.held, &busy, wish.film, within, to, bite) else {
                 continue 'wishes;
             };
             if urgent && working >= house.fill {
@@ -295,6 +327,13 @@ pub fn plan(house: &House) -> Plan {
                 why: wish.why,
             });
         }
+        // No hand left for something on screen: nothing else starts, for it would stop at once.
+        let within = from..wish.pieces.end;
+        if wish.why <= Why::Landing
+            && next_run(film.held, &busy, wish.film, within, wish.pieces.end, 1).is_some()
+        {
+            break;
+        }
     }
     plan.call_off = call_off;
     plan.cut_short = cut_short;
@@ -308,6 +347,28 @@ struct Wish {
     why: Why,
     /// Seconds of film its viewer has left: the one closest to running out goes first.
     in_hand: f64,
+}
+
+impl Wish {
+    /// Its viewer looks at a still picture, or will in a moment.
+    fn is_still(&self) -> bool {
+        matches!(self.why, Why::Waiting | Why::Landing)
+            || (self.why.is_urgent() && self.in_hand < STILL)
+    }
+
+    /// How far one request for it may go. What moves on with a viewer or a copy goes past its end:
+    /// that comes next anyway, and following it piece by piece would take a request for each.
+    fn end(&self, map: &FilmMap) -> Piece {
+        let moves_on = matches!(
+            self.why,
+            Why::OnScreen | Why::CopyALittle | Why::Soon | Why::Reserve | Why::Copy
+        );
+        if moves_on {
+            map.pieces()
+        } else {
+            self.pieces.end
+        }
+    }
 }
 
 /// Everything we would like to have, most important first. This list is the whole policy.
@@ -408,12 +469,14 @@ pub fn in_hand_at(film: &Film, at: u64) -> f64 {
         .seconds_between(at, gap.unwrap_or(film.map.pieces()))
 }
 
-/// The next stretch of a wish that is neither here nor on its way.
+/// The next stretch of a wish that is neither here nor on its way. It begins `within` the wish and
+/// ends before `to`.
 fn next_run(
     held: &Held,
     busy: &[(usize, Range<Piece>)],
     film: usize,
     within: Range<Piece>,
+    to: Piece,
     bite: Piece,
 ) -> Option<Range<Piece>> {
     let coming = |p: Piece| busy.iter().find(|(f, r)| *f == film && r.contains(&p));
@@ -425,23 +488,24 @@ fn next_run(
             None => break,
         }
     }
-    let end = (start..within.end.min(start + bite))
+    let end = (start..to.min(start + bite))
         .take_while(|&p| !held.has(p) && coming(p).is_none())
         .last()?
         + 1;
     Some(start..end)
 }
 
-fn now_for(
+/// The most important wish that each download under way serves.
+fn wanted_for<'a>(
     house: &House,
-    wishes: &[Wish],
+    wishes: &'a [Wish],
     bringing: impl Fn(usize) -> (usize, Range<Piece>),
-) -> Vec<Option<Why>> {
+) -> Vec<Option<&'a Wish>> {
     let wanted_for = |i: usize| {
         let (film, order) = bringing(i);
         let overlaps =
             |w: &&Wish| w.film == film && w.pieces.start < order.end && order.start < w.pieces.end;
-        wishes.iter().find(overlaps).map(|w| w.why)
+        wishes.iter().find(overlaps)
     };
     (0..house.coming.len()).map(wanted_for).collect()
 }
@@ -449,14 +513,15 @@ fn now_for(
 /// A long download that has become urgent: this ends it after a small bite, so that the other
 /// connections help with what comes next instead of leaving it all to that one. And one that
 /// is still far from what somebody is waiting for ends before it: another goes straight there.
-fn cut_short(house: &House, wishes: &[Wish], now_for: &[Option<Why>]) -> Vec<(usize, Piece)> {
+fn cut_short(house: &House, wishes: &[Wish], now_for: &[Option<&Wish>]) -> Vec<(usize, Piece)> {
     let waiting = || wishes.iter().take_while(|w| w.why == Why::Waiting);
     let coming = house.coming.iter().zip(now_for).enumerate();
     coming
-        .filter_map(|(i, (c, why))| {
-            let why = why.filter(|w| w.is_urgent())?;
+        .filter_map(|(i, (c, wish))| {
+            let wish = wish.filter(|w| w.why.is_urgent())?;
             let (film, end) = (c.order.film, c.order.pieces.end);
-            let bite = house.bite(why, house.films.get(film)?.open == 0);
+            let its = house.films.get(film)?;
+            let bite = house.bite(wish, its, its.open + 1);
             let held = house.films[film].held;
             let next = held.next_missing(c.order.pieces.clone())?;
             let far = next + house.good_bite.max(1)..end;
@@ -472,16 +537,18 @@ fn cut_short(house: &House, wishes: &[Wish], now_for: &[Option<Why>]) -> Vec<(us
         .collect()
 }
 
-/// What nobody wants any more stops, once it is in the way. If it is short, only something urgent
-/// is worth stopping it for: a film being opened glances at its index, and a jump is over for a
-/// moment before the next begins. Neither should cost a connection. And when something on screen is missing and nobody is
-/// fetching it, everything that can wait stops too.
+/// What nobody wants any more stops, once it is in the way. And when something on screen is
+/// missing and nobody is fetching it, everything that can wait stops too.
+///
+/// But stopping costs the connection, and servers don't like many new ones. What will be here
+/// before a new connection says anything may as well finish: then its connection can help.
+/// Returns what stops, and what comes to its end that way.
 fn call_off(
     house: &House,
     wishes: &[Wish],
     now_for: &[Option<Why>],
     bringing: impl Fn(usize) -> (usize, Range<Piece>),
-) -> Vec<usize> {
+) -> (Vec<usize>, Vec<usize>) {
     let busy: Vec<_> = (0..house.coming.len())
         .filter(|&i| !house.coming[i].quiet)
         .map(&bringing)
@@ -489,34 +556,35 @@ fn call_off(
     // What matters most of all that is missing and that nobody is fetching.
     let uncovered = wishes
         .iter()
-        .filter(|w| !house.films[w.film].not_now)
+        .filter(|w| house.films[w.film].may_ask(w))
         .find(|w| {
             let held = house.films[w.film].held;
-            next_run(held, &busy, w.film, w.pieces.clone(), 1).is_some()
+            next_run(held, &busy, w.film, w.pieces.clone(), w.pieces.end, 1).is_some()
         })
         .map(|w| w.why);
-    let (any, urgent) = (uncovered.is_some(), uncovered.is_some_and(Why::is_urgent));
+    let in_the_way = uncovered.is_some();
     let uncovered = uncovered.is_some_and(|why| why <= Why::Landing);
-    (0..house.coming.len())
-        .filter(|&i| {
-            let (film, pieces) = bringing(i);
-            let Some(held) = house.films.get(film).map(|f| f.held) else {
-                return true;
-            };
-            let Some(next) = held.next_missing(pieces.clone()) else {
-                return true;
-            };
-            // Stopping costs the connection, and a new one takes a while to say anything. So
-            // what is nearly here may as well finish.
-            let nearly = house.good_bite / if uncovered { 8 } else { 4 };
-            let wanted = match now_for[i] {
-                Some(why) => !uncovered || why <= Why::Landing,
-                None if house.films[film].readers.is_empty() => false,
-                None => !any || !urgent && pieces.end - next <= house.head_start,
-            };
-            !wanted && pieces.end - next > nearly.max(1)
-        })
-        .collect()
+    let (mut stop, mut ending) = (Vec::new(), Vec::new());
+    for (i, why) in now_for.iter().enumerate() {
+        let (film, pieces) = bringing(i);
+        let film = house.films.get(film);
+        let next = film.and_then(|f| f.held.next_missing(pieces.clone()));
+        let (Some(film), Some(next)) = (film, next) else {
+            stop.push(i);
+            continue;
+        };
+        let wanted = match why {
+            Some(why) => !uncovered || *why <= Why::Landing,
+            None => !in_the_way && !film.readers.is_empty(),
+        };
+        let soon = pieces.end - next <= house.head_start && !house.coming[i].quiet;
+        if !wanted && soon {
+            ending.push(i);
+        } else if !wanted {
+            stop.push(i);
+        }
+    }
+    (stop, ending)
 }
 
 /// Finds pieces worth less than this wish, or `None` if there aren't enough. Watched parts go

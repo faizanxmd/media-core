@@ -8,7 +8,7 @@
 //! There is one lock, and nothing slow is done while holding it.
 
 use super::fetcher;
-use super::http::{abort, Kept, Url};
+use super::http::{abort, asked_lately, Kept, Url};
 use super::options::{HttpOptions, Link};
 use super::sparse::{CacheKey, SparseFile};
 use super::store::{self, Pieces, Room};
@@ -19,7 +19,7 @@ use planner::film_map::{self, FilmMap};
 use planner::journal::{self, Journal, Kind};
 use planner::manners::Manners;
 use planner::pieces::{Piece, PIECE};
-use planner::planner::{self as decide, Coming, Order, Reader, Why};
+use planner::planner::{self as decide, Coming, Order, Reader, Why, BIGGEST_BITE};
 use std::collections::BTreeMap;
 use std::net::TcpStream;
 use std::ops::Range;
@@ -36,14 +36,14 @@ const LOOK_EVERY: Duration = Duration::from_millis(250);
 const QUIET: (f64, f64) = (1.0, 3.0);
 /// The same, at most, while nothing comes at all.
 const QUIET_AT_MOST: f64 = 4.0;
+/// When nothing at all has come for this long, a film's server counts as silent.
+const SILENT: Duration = Duration::from_secs(1);
 /// A read that waits says so this often.
 const TELL_EVERY: Duration = Duration::from_secs(2);
 /// A film the server refused is asked for again after this, if anyone still wants it.
 const REFUSED_FOR: Duration = Duration::from_secs(10);
 /// A read this far from the last one is a look elsewhere (an index), not reading on.
 const NEARBY: u64 = 8 << 20;
-/// One download asks for at most this many pieces (32 MB).
-const BIGGEST_BITE: f64 = 128.0;
 
 #[derive(Clone, Debug)]
 pub struct HouseConfig {
@@ -59,7 +59,13 @@ pub struct HouseConfig {
     pub hands: usize,
     /// The most of them for one film.
     pub hands_per_film: usize,
+    /// How often one server may be asked for something within a minute.
+    pub requests_a_minute: usize,
 }
+
+/// Asked more than some 300 times a minute, whatever for, TorBox's servers shut a home out for an
+/// hour. (Someone measured it; TorBox doesn't say so.)
+const REQUESTS_A_MINUTE: usize = 240;
 
 impl HouseConfig {
     pub fn new(dir: impl Into<PathBuf>) -> HouseConfig {
@@ -71,6 +77,7 @@ impl HouseConfig {
             hands: 6,
             // What TorBox asks for.
             hands_per_film: 4,
+            requests_a_minute: REQUESTS_A_MINUTE,
         }
     }
 
@@ -82,6 +89,7 @@ impl HouseConfig {
             memory,
             hands: 4,
             hands_per_film: 4,
+            requests_a_minute: REQUESTS_A_MINUTE,
         }
     }
 }
@@ -349,7 +357,12 @@ fn think(shared: Arc<Shared>) {
                 s.planning = false;
                 return;
             }
-            let calm = s.jobs.is_empty() && s.films.values().all(|f| f.not_until.is_none());
+            // Whoever has to hold back may go on before long.
+            let calm = s.jobs.is_empty()
+                && s.films.values().all(|f| {
+                    f.not_until.is_none()
+                        && asked_lately(&f.link.url) * 2 < shared.cfg.requests_a_minute
+                });
             let most = if calm {
                 Duration::from_secs(2)
             } else {
@@ -370,7 +383,20 @@ fn look(shared: &Arc<Shared>, s: &mut State) {
     let now = Instant::now();
     let quiet_after = (s.line.reply * 3.0).clamp(QUIET.0, QUIET.1);
     for (id, f) in &mut s.films {
-        if s.jobs.iter().any(|j| j.film == *id) {
+        let mut asking = s
+            .jobs
+            .iter()
+            .filter(|j| j.film == *id && j.taken)
+            .peekable();
+        if asking.peek().is_some() {
+            // A server can also die in the middle of its replies.
+            if let Some(last) = asking
+                .map(|j| j.sign)
+                .max()
+                .filter(|t| t.elapsed() > SILENT)
+            {
+                f.knocking.get_or_insert(last);
+            }
             shared.leave_if_dead(*id, f);
         } else if f.not_until.is_none() {
             // Nobody is asking, and nobody is about to ask again.
@@ -443,6 +469,7 @@ fn look(shared: &Arc<Shared>, s: &mut State) {
             kept: f.kept,
             not_now: f.not_until.is_some() || f.refused.is_some(),
             open: Kept::count(&f.link.url),
+            asked: asked_lately(&f.link.url) as f64 / shared.cfg.requests_a_minute as f64,
         })
         .collect();
     let coming: Vec<Coming> = s
@@ -471,8 +498,8 @@ fn look(shared: &Arc<Shared>, s: &mut State) {
         fill: 2 + (s.line.reply / 0.06).ceil() as usize,
         room: space.free,
         closed: space.closed,
-        good_bite: bite.clamp(1.0, BIGGEST_BITE) as Piece,
-        head_start: head_start.clamp(1.0, BIGGEST_BITE) as Piece,
+        good_bite: (bite as Piece).clamp(1, BIGGEST_BITE),
+        head_start: (head_start as Piece).clamp(1, BIGGEST_BITE),
     });
     let in_hand: Vec<f64> = films
         .iter()

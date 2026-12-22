@@ -80,6 +80,11 @@ impl Night<'_> {
         self.note(&format!("{what}: frozen, s"), f.seconds);
     }
 
+    fn asked(&mut self, h: &Home) {
+        let most = h.torbox.most_asked();
+        self.note("most requests to one server in a minute", most as f64);
+    }
+
     /// A place in the film no other evening of this scene uses.
     fn place(&self, n: u64) -> f64 {
         let x = (self.seed * 97 + n * 61 + 13).wrapping_mul(2_654_435_761) % 1000;
@@ -95,7 +100,7 @@ impl Night<'_> {
 
     /// Play, watch, jump around.
     fn evening(&mut self, film: Arc<Film>, line: Line) {
-        let (_h, url) = self.home(&film, line);
+        let (h, url) = self.home(&film, line);
         let v = Viewer::play(&url, 0.0);
         self.landing("start", v.started(0.0));
         self.freezes("watching", v.sit(15.0));
@@ -105,6 +110,20 @@ impl Night<'_> {
             self.landing("far jump", v.jump(self.place(n)));
             self.freezes("after a jump", v.sit(7.0));
         }
+        self.asked(&h);
+    }
+
+    /// Someone looks for a scene: a jump every few seconds, for longer than a minute.
+    fn restless(&mut self) {
+        let film = self.films.usual.clone();
+        let (h, url) = self.home(&film, USUAL_LINE);
+        let v = Viewer::play(&url, 0.0);
+        v.started(0.0);
+        for n in 0..18 {
+            self.landing("far jump", v.jump(self.place(n)));
+            self.freezes("after a jump", v.sit(3.0));
+        }
+        self.asked(&h);
     }
 
     fn trouble(&mut self, after_jump: f64, silent: f64, watch: f64) {
@@ -227,6 +246,7 @@ impl Night<'_> {
         self.freezes("after the jump", v.sit(12.0));
         let made = h.torbox.connections() - before;
         self.note("connections made after it was lost", made as f64);
+        self.asked(&h);
         self.gave_up(&v, since);
     }
 
@@ -270,6 +290,7 @@ impl Night<'_> {
                 secs / made as f64 * all as f64 / 60.0,
             );
         }
+        self.asked(&h);
         drop(v);
     }
 
@@ -306,6 +327,7 @@ impl Night<'_> {
             self.landing("far jump", v.jump(self.place(n)));
             self.freezes("after a jump", v.sit(7.0));
         }
+        self.asked(&h);
         self.note("copied, MB", copied.load(Relaxed) as f64 / 1e6);
     }
 }
@@ -366,6 +388,7 @@ fn scenes() -> Vec<Scene> {
         ("TorBox film, 63 Mbps", 3, |n| {
             n.evening(n.films.heavy.clone(), USUAL_LINE)
         }),
+        ("TorBox film, a jump every few seconds", 3, |n| n.restless()),
         ("TorBox film, its page open for 5 s", 3, |n| {
             let film = n.films.usual.clone();
             let (h, url) = n.home(&film, USUAL_LINE);

@@ -6,7 +6,7 @@
 - TorBox films carry on sooner after the internet drops out: the engine remembers where TorBox's servers are instead of looking them up again each time.
 - TorBox films: when the server a film comes from stops answering, the engine gets a new link and carries on from another server within seconds. It also opens at most four connections per film, as TorBox asks, and no longer keeps knocking on a server that doesn't answer.
 - TorBox films: a link that expires while the internet is out no longer ends the film with an error.
-- TorBox films start sooner, and far jumps land in about the same short time every time: the first piece goes over a connection that is already open, one is kept free for the next jump, and downloads for the old place stop at once.
+- TorBox films start sooner, and a far jump usually shows its first picture sooner: the first piece goes over a connection that is already open, one is kept free for the next jump, and downloads for the old place stop at once.
 - TorBox films share the home line by what the router says the others use, when the router tells (UPnP). Copies and scrub pictures slow down as soon as somebody else needs the line. Without it, reply times decide as before.
 - The player tells the server what is on screen, so after a pause or a freeze the server knows how much film the viewer really has left.
 - TV: the connection check in Settings says up to which bitrate files play well, instead of only "too slow".

@@ -3,9 +3,10 @@
 //! the rest of the house when told to. The line itself can go dead too.
 
 use crate::film::Film;
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
@@ -19,6 +20,9 @@ const AGAIN: Duration = Duration::from_millis(20);
 /// Before the account API answers (a guess).
 const API: Duration = Duration::from_millis(300);
 const PART: usize = 32 << 10;
+/// A server asked more often than this within a minute shuts the home out for an hour. (Someone
+/// measured it; TorBox doesn't say so.)
+const MOST_IN_A_MINUTE: usize = 300;
 
 pub struct TorBox {
     pub api: SocketAddr,
@@ -40,6 +44,10 @@ struct Weather {
     first_is_dead: AtomicBool,
     /// Connections made to the servers films come from.
     connections: AtomicU64,
+    /// When the first server and the others were asked for something in the last minute.
+    asked: [Mutex<VecDeque<Instant>>; 2],
+    /// The most that one of them was asked within a minute.
+    most_asked: AtomicUsize,
     sent: AtomicU64,
     /// Everything that came in from the internet, as the router counts it.
     came_in: AtomicU64,
@@ -60,6 +68,8 @@ impl TorBox {
             down: Mutex::new((now, now)),
             first_is_dead: AtomicBool::new(false),
             connections: AtomicU64::new(0),
+            asked: Default::default(),
+            most_asked: AtomicUsize::new(0),
             sent: AtomicU64::new(0),
             came_in: AtomicU64::new(0),
             closed: AtomicBool::new(false),
@@ -94,6 +104,11 @@ impl TorBox {
     /// The server the films come from stops answering, for good. A new link leads to another.
     pub fn lose_server(&self) {
         self.weather.first_is_dead.store(true, Relaxed);
+    }
+
+    /// The most requests one server got within a minute.
+    pub fn most_asked(&self) -> usize {
+        self.weather.most_asked.load(Relaxed)
     }
 
     pub fn connections(&self) -> u64 {
@@ -239,6 +254,18 @@ impl Weather {
         sleep(until.saturating_duration_since(Instant::now()));
     }
 
+    /// Counts a request. True when the server has had enough of us.
+    fn too_many(&self, first: bool) -> bool {
+        let mut asked = self.asked[usize::from(!first)].lock().unwrap();
+        let minute = Duration::from_secs(60);
+        if asked.len() <= MOST_IN_A_MINUTE {
+            asked.retain(|t| t.elapsed() < minute);
+            asked.push_back(Instant::now());
+            self.most_asked.fetch_max(asked.len(), Relaxed);
+        }
+        asked.len() > MOST_IN_A_MINUTE
+    }
+
     fn serve_film(&self, mut out: TcpStream, first: bool) {
         self.connections.fetch_add(1, Relaxed);
         let _ = out.set_nodelay(true);
@@ -246,6 +273,9 @@ impl Weather {
         let mut wait = FIRST;
         let born = Instant::now();
         while let Some((path, range)) = request(&mut r) {
+            if self.too_many(first) {
+                return;
+            }
             sleep(std::mem::replace(&mut wait, AGAIN));
             self.quiet(born, first);
             if self.busy() {
