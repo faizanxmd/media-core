@@ -229,7 +229,9 @@ private fun Connection(nav: Nav, modifier: Modifier) {
             heaviest == null -> null
             speed!! >= heaviest * 1.3 && (speed!! >= 60 || nav.home?.movies?.any { it.info?.res == "4K" } == true) -> "Good for 4K streaming"
             speed!! >= heaviest * 1.3 -> "Good for every file"
-            else -> "Too slow for the heaviest file (%.0f Mb/s)".format(heaviest)
+            // The player keeps minutes in hand, so a little more than the film needs is enough.
+            speed!! >= heaviest * 1.1 -> "Enough for every file, with little to spare"
+            else -> "Fine up to about %.0f Mb/s; your heaviest file needs %.0f".format(speed!! / 1.1, heaviest)
         }
         if (verdict != null) Text(verdict, style = ts(29, 36, 650), modifier = Modifier.padding(top = 32.px))
     }
