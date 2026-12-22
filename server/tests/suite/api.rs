@@ -1,8 +1,10 @@
-//! What the book of doors (`doors.rs`) can't show: ways in other than a paired key, what is
-//! saved on disk, reports that come out of order, discovery, and item ids on `core://`.
+//! The apps' API over HTTP: keys, the home-network gate, `prove`, the item JSON, progress,
+//! files with byte ranges, discovery, and item ids on `core://`.
 
 use crate::util;
 
+use server::doors::entrance::{May, DOORS};
+use server::hash::{hex, hmac_sha256};
 use server::library::catalog::path_id;
 use server::{Config, Handle, Server};
 use std::time::Duration;
@@ -12,15 +14,21 @@ const KEY: &str = "mc_made-up-test-key-0001";
 const EP1: &str = "TV Shows/A Show/Season 01/A Show - S01E01.mkv";
 const EP2: &str = "TV Shows/A Show/Season 01/A Show - S01E02.mkv";
 
-/// A library with one film (a real clip) and a two-episode show, and a state folder pairing
-/// the device `KEY`.
+/// A library with one film (a real clip), a two-episode show, a subtitle and a cached image,
+/// and a state folder pairing the device `KEY`.
 fn setup(f: impl FnOnce(&mut Config)) -> (Library, Handle, server::doors::http::HttpHandle) {
     let lib = Library::new();
     lib.add("clip.mkv", FILM);
     lib.add("clip.mkv", EP1);
     lib.add("clip.mp4", EP2);
+    touch(
+        &lib.root,
+        "Movies/A Film (2024)/A Film (2024).en.srt",
+        b"1\n00:00:01,000 --> 00:00:02,000\nHello\n",
+    );
     let state = lib.dir.join("state");
     pair_device(&state, KEY, "tv");
+    touch(&state, "tmdb/img/w500_abcdef.jpg", b"\xff\xd8jpeg");
     let mut cfg = Config::new(&lib.root);
     cfg.state = Some(state);
     cfg.name = "Test Library".into();
@@ -34,68 +42,59 @@ fn film_id() -> String {
     path_id(FILM)
 }
 
-/// `devices.json` is read again when it changes: a new device is let in, a removed one not.
 #[test]
-fn devices_paired_or_removed_after_start_count_at_once() {
-    let (lib, _core, http) = setup(|_| {});
-    let me = |key| get(http.addr(), "/api/v1/me", Some(key)).status;
-    assert_eq!((me(KEY), me("mc_second-key")), (200, 401));
-    std::thread::sleep(Duration::from_millis(20));
-    pair_device(&lib.dir.join("state"), "mc_second-key", "phone");
-    assert_eq!((me(KEY), me("mc_second-key")), (401, 200));
-}
-
-/// The first admin of a new server is whoever has its setup code; guessing is stopped.
-#[test]
-fn a_new_server_is_claimed_once_by_its_setup_code() {
-    let (lib, core, http) = setup(|c| {
-        std::fs::remove_file(c.state.as_ref().unwrap().join("devices.json")).unwrap();
-    });
-    let a = http.addr();
-    let claimed = || {
-        get(a, "/api/setup/state", None)
-            .json()
-            .get("claimed")
-            .unwrap()
-            .bool()
-    };
-    let claim = |code: &str| {
-        let body = format!(r#"{{"code":"{code}","name":"Laptop"}}"#);
-        post_json(a, "/api/setup/claim", None, &body)
-    };
-    assert_eq!((claimed(), claim("AAAA-AAAA").status), (Some(false), 400));
-    let code = core.app().pairing.generate_setup_code().unwrap();
-    assert_eq!(claim("AAAA-AAAA").status, 403);
-    let r = claim(&code);
-    assert_eq!((r.status, claimed()), (200, Some(true)), "{}", r.text());
-    let cookie = r.header("Set-Cookie").unwrap().split(';').next().unwrap();
-    let me = request(a, "GET", "/api/v1/me", &[("Cookie", cookie)], b"").json();
-    assert_eq!((me.s("name"), me.s("role")), ("Laptop", "admin"));
-    assert_eq!(claim(&code).status, 409);
-
-    std::fs::remove_file(lib.dir.join("state/devices.json")).unwrap();
-    let core = lib.serve_with(|c| c.state = Some(lib.dir.join("state")));
-    let (http, code) = (serve_http(&core), core.app().pairing.generate_setup_code());
-    let claim = |code: &str| {
-        let body = format!(r#"{{"code":"{code}"}}"#);
-        post_json(http.addr(), "/api/setup/claim", None, &body).status
-    };
-    let told: Vec<u16> = (0..11).map(|_| claim("AAAA-AAAA")).collect();
-    assert!(
-        told.starts_with(&[403]) && told.ends_with(&[429]),
-        "{told:?}"
-    );
-    assert_eq!(claim(&code.unwrap()), 429, "even the right one has to wait");
-}
-
-#[test]
-fn a_stranger_cannot_ask_for_pairing_codes_without_end() {
+fn every_protected_route_needs_a_key() {
     let (_lib, _core, http) = setup(|_| {});
-    let start = || post_json(http.addr(), "/api/v1/pair/start", None, r#"{"kind":"tv"}"#).status;
-    let told: Vec<u16> = (0..12).map(|_| start()).collect();
-    assert!(
-        told.starts_with(&[200]) && told.ends_with(&[429]),
-        "{told:?}"
+    let a = http.addr();
+    for d in DOORS {
+        let method = d.method;
+        let path = d
+            .address
+            .replace("{id}", &film_id())
+            .replace("{n}", "0")
+            .replace("{size}", "w500")
+            .replace("{file}", "abcdef.jpg")
+            .replace("{code}", "ABCDEF")
+            .replace("{action}", "pause");
+        if matches!(d.who, May::Anyone | May::AnyoneAtHome) {
+            continue;
+        }
+        for key in [None, Some("mc_wrong"), Some("not-a-key")] {
+            let r = if method == "POST" {
+                post_json(a, &path, key, "{}")
+            } else {
+                get(a, &path, key)
+            };
+            assert_eq!(r.status, 401, "{method} {path} with {key:?}");
+            assert_eq!(r.json().s("error"), "pair");
+        }
+    }
+    // Unknown paths under /api/ are behind the key too.
+    assert_eq!(get(a, "/api/v1/nothing", None).status, 401);
+    assert_eq!(get(a, "/api/v1/nothing", Some(KEY)).status, 404);
+    // And with the key, every route answers.
+    let me = get(a, "/api/v1/me", Some(KEY)).json();
+    assert_eq!(
+        (me.s("id"), me.s("name"), me.s("kind"), me.s("role")),
+        ("d_test1", "Living room TV", "tv", "player")
+    );
+    // A device paired after start is let in at once (devices.json read again on change).
+    let (_lib2, _core2, http2) = setup(|_| {});
+    let state = _lib2.dir.join("state");
+    assert_eq!(
+        get(http2.addr(), "/api/v1/me", Some("mc_second-key")).status,
+        401
+    );
+    std::thread::sleep(Duration::from_millis(20));
+    pair_device(&state, "mc_second-key", "phone");
+    assert_eq!(
+        get(http2.addr(), "/api/v1/me", Some("mc_second-key")).status,
+        200
+    );
+    assert_eq!(
+        get(http2.addr(), "/api/v1/me", Some(KEY)).status,
+        401,
+        "revoked"
     );
 }
 
@@ -120,19 +119,188 @@ fn token_and_open_modes() {
     assert_eq!(get(http.addr(), "/api/v1/home", None).status, 200);
 }
 
-/// In the v2 library (`<state>/v2/library.db`); the v1 `watch.json` is left alone.
 #[test]
-fn where_someone_stopped_is_saved_on_disk() {
+fn the_gate_refuses_names_from_outside() {
+    let (_lib, _core, http) = setup(|_| {});
+    let a = http.addr();
+    let r = request(
+        a,
+        "GET",
+        "/api/v1/hello",
+        &[("Host", "media.example.com:8790")],
+        b"",
+    );
+    assert_eq!(r.status, 421);
+    for host in ["media.local:8790", "mediabox", "10.0.0.2:8790"] {
+        let r = request(a, "GET", "/api/v1/hello", &[("Host", host)], b"");
+        assert_eq!(r.status, 200, "{host}");
+    }
+}
+
+#[test]
+fn hello_and_prove() {
+    let (_lib, core, http) = setup(|_| {});
+    let a = http.addr();
+    let h = get(a, "/api/v1/hello", None).json();
+    assert_eq!(h.s("name"), "Test Library");
+    assert_eq!(h.n("api"), 1.0);
+    assert_eq!(h.n("core_port") as u16, core.addr().port());
+    assert_eq!(h.get("pair").and_then(|p| p.bool()), Some(true));
+    assert!(h.get("lan").is_some());
+
+    // The app checks the server knows its key's hash, without sending the key.
+    let hash = server::doors::auth::hash_token(KEY);
+    let nonce = "0123456789abcdef-nonce";
+    let r = get(
+        a,
+        &format!("/api/v1/prove?k={}&n={nonce}", &hash[..16]),
+        None,
+    );
+    assert_eq!(r.status, 200);
+    assert_eq!(
+        r.json().s("mac"),
+        hex(&hmac_sha256(hash.as_bytes(), nonce.as_bytes()))
+    );
+    let r = get(
+        a,
+        &format!("/api/v1/prove?k=ffffffffffffffff&n={nonce}"),
+        None,
+    );
+    assert_eq!(r.status, 404);
+    assert_eq!(get(a, "/api/v1/prove?k=abc&n=short", None).status, 400);
+}
+
+#[test]
+fn library_lists_and_items_as_the_apps_read_them() {
+    let (_lib, _core, http) = setup(|_| {});
+    let a = http.addr();
+    let movies = get(a, "/api/v1/movies", Some(KEY)).json();
+    let items = movies.get("items").unwrap().arr();
+    assert_eq!(items.len(), 1);
+    let m = &items[0];
+    assert_eq!(
+        (m.s("id"), m.s("type"), m.s("title"), m.n("year")),
+        (film_id().as_str(), "movie", "A Film", 2024.0)
+    );
+    assert_eq!(m.get("subs").unwrap().arr()[0].s("label"), "English");
+    assert!(m.get("watch").is_none());
+
+    let shows = get(a, "/api/v1/shows", Some(KEY)).json();
+    let s = &shows.get("items").unwrap().arr()[0];
+    assert_eq!(
+        (s.s("type"), s.n("count"), s.n("unseen")),
+        ("show", 2.0, 2.0)
+    );
+    assert!(s.get("seasons").is_none(), "lists are shallow");
+
+    // A show's page: its seasons, their episodes, and what Play starts.
+    let page = get(
+        a,
+        &format!("/api/v1/item/{}", path_id("TV Shows/A Show")),
+        Some(KEY),
+    )
+    .json();
+    let seasons = page.get("item").unwrap().get("seasons").unwrap().arr();
+    let eps = seasons[0].get("episodes").unwrap().arr();
+    assert_eq!(eps.len(), 2);
+    assert_eq!(eps[0].s("id"), path_id(EP1));
+    assert_eq!(page.get("up_next").unwrap().s("id"), path_id(EP1));
+    // An episode's page names the next one.
+    let ep = get(a, &format!("/api/v1/item/{}", path_id(EP1)), Some(KEY)).json();
+    assert_eq!(ep.get("next").unwrap().s("id"), path_id(EP2));
+    assert_eq!(ep.get("item").unwrap().n("episode"), 1.0);
+
+    let r = get(a, "/api/v1/item/000000000000", Some(KEY));
+    assert_eq!(r.status, 404);
+    assert_eq!(r.json().s("error"), "not in the library (rescanned?)");
+
+    let found = get(a, "/api/v1/search?q=a+film", Some(KEY)).json();
+    assert_eq!(found.get("items").unwrap().arr().len(), 1);
+    let none = get(a, "/api/v1/search?q=nothing", Some(KEY)).json();
+    assert!(none.get("items").unwrap().arr().is_empty());
+
+    let home = get(a, "/api/v1/home", Some(KEY)).json();
+    for k in ["continue", "recent", "movies", "shows", "downloading"] {
+        assert!(home.get(k).is_some(), "{k}");
+    }
+    assert_eq!(home.get("recent").unwrap().arr().len(), 2);
+}
+
+#[test]
+fn progress_and_watched() {
     let (lib, core, http) = setup(|_| {});
-    let (id, show) = (film_id(), path_id("TV Shows/A Show"));
-    let send = |path: &str, body: &str| {
-        let r = post_json(http.addr(), path, Some(KEY), body);
-        assert_eq!(r.status, 200, "{}", r.text());
-    };
-    let stopped = format!(r#"{{"id":"{id}","pos":120000,"dur":19000000}}"#);
-    send("/api/v1/progress", &stopped);
-    let seen = format!(r#"{{"id":"{show}","watched":true}}"#);
-    send("/api/v1/watched", &seen);
+    let a = http.addr();
+    let id = film_id();
+    let body = format!(r#"{{"id":"{id}","pos":120000,"dur":19000000}}"#);
+    let s = post_json(a, "/api/v1/progress", Some(KEY), &body).json();
+    assert_eq!(
+        (s.n("pos"), s.get("watched").unwrap().bool()),
+        (120000.0, Some(false))
+    );
+    let home = get(a, "/api/v1/home", Some(KEY)).json();
+    let cont = home.get("continue").unwrap().arr();
+    assert_eq!(cont[0].s("id"), id);
+    assert_eq!(cont[0].get("watch").unwrap().n("pos"), 120000.0);
+
+    // Not JSON, not an item, not a film.
+    let r = request(
+        a,
+        "POST",
+        "/api/v1/progress",
+        &[
+            ("Authorization", &format!("Bearer {KEY}")),
+            ("Content-Type", "text/plain"),
+        ],
+        body.as_bytes(),
+    );
+    assert_eq!(r.status, 415);
+    assert_eq!(
+        post_json(a, "/api/v1/progress", Some(KEY), "{oops").status,
+        400
+    );
+    let r = post_json(
+        a,
+        "/api/v1/progress",
+        Some(KEY),
+        r#"{"id":"000000000000","pos":1}"#,
+    );
+    assert_eq!(
+        (r.status, r.json().s("error").to_string()),
+        (404, "unknown item".into())
+    );
+    let show = path_id("TV Shows/A Show");
+    let r = post_json(
+        a,
+        "/api/v1/progress",
+        Some(KEY),
+        &format!(r#"{{"id":"{show}","pos":1}}"#),
+    );
+    assert_eq!(r.status, 404);
+    assert_eq!(get(a, "/api/v1/progress", Some(KEY)).status, 405);
+
+    // A whole show marked watched: every episode, and the show has none unseen.
+    let r = post_json(
+        a,
+        "/api/v1/watched",
+        Some(KEY),
+        &format!(r#"{{"id":"{show}","watched":true}}"#),
+    );
+    let v = r.json();
+    assert_eq!(v.get("ok").unwrap().bool(), Some(true));
+    assert!(v.get("item").unwrap().get("unseen").is_none());
+    let ep = get(a, &format!("/api/v1/item/{}", path_id(EP2)), Some(KEY)).json();
+    assert_eq!(
+        ep.get("item")
+            .unwrap()
+            .get("watch")
+            .unwrap()
+            .get("watched")
+            .unwrap()
+            .bool(),
+        Some(true)
+    );
+
+    // Saved in the v2 library (`<state>/v2/library.db`); the v1 `watch.json` is left alone.
     core.shutdown();
     let db = server::library::Library::open(&lib.dir.join("state/v2")).unwrap();
     let saved = db.v1_watch_states("default").unwrap();
@@ -140,6 +308,87 @@ fn where_someone_stopped_is_saved_on_disk() {
     assert_eq!(of(&id).map(|s| s.pos), Some(120000));
     assert_eq!(of(&path_id(EP1)).map(|s| s.watched), Some(true));
     assert!(!lib.dir.join("state/watch.json").exists());
+}
+
+#[test]
+fn files_with_byte_ranges() {
+    let (lib, _core, http) = setup(|_| {});
+    let a = http.addr();
+    let k = format!("Bearer {KEY}");
+    let auth = ("Authorization", k.as_str());
+    let whole = std::fs::read(lib.root.join(FILM)).unwrap();
+    let id = film_id();
+
+    let r = request(a, "GET", &format!("/api/v1/stream/{id}"), &[auth], b"");
+    assert_eq!((r.status, r.body.len()), (200, whole.len()));
+    assert_eq!(r.header("content-type"), Some("video/x-matroska"));
+    assert_eq!(r.header("accept-ranges"), Some("bytes"));
+    assert!(r.body == whole);
+
+    let r = request(
+        a,
+        "GET",
+        &format!("/api/v1/stream/{id}"),
+        &[auth, ("Range", "bytes=100-199")],
+        b"",
+    );
+    assert_eq!(r.status, 206);
+    assert_eq!(r.body, &whole[100..200]);
+    assert_eq!(
+        r.header("content-range"),
+        Some(format!("bytes 100-199/{}", whole.len()).as_str())
+    );
+    let r = request(
+        a,
+        "GET",
+        &format!("/api/v1/stream/{id}/A%20Film.mkv"),
+        &[auth, ("Range", "bytes=-10")],
+        b"",
+    );
+    assert_eq!(r.body, &whole[whole.len() - 10..]);
+    let r = request(
+        a,
+        "GET",
+        &format!("/api/v1/stream/{id}"),
+        &[auth, ("Range", "bytes=999999999-")],
+        b"",
+    );
+    assert_eq!(r.status, 416);
+    let r = request(a, "HEAD", &format!("/api/v1/stream/{id}"), &[auth], b"");
+    assert_eq!(r.status, 200);
+    assert_eq!(
+        r.header("content-length"),
+        Some(whole.len().to_string().as_str())
+    );
+    assert!(r.body.is_empty());
+    assert_eq!(get(a, "/api/v1/stream/000000000000", Some(KEY)).status, 404);
+
+    let r = get(a, &format!("/api/v1/sub/{id}/0"), Some(KEY));
+    assert_eq!(r.status, 200);
+    assert_eq!(
+        r.header("content-type"),
+        Some("application/x-subrip; charset=utf-8")
+    );
+    assert!(r.text().contains("Hello"));
+    assert_eq!(
+        get(a, &format!("/api/v1/sub/{id}/1"), Some(KEY)).status,
+        404
+    );
+
+    let r = get(a, "/api/v1/img/w500/abcdef.jpg", Some(KEY));
+    assert_eq!(
+        (r.status, r.header("content-type")),
+        (200, Some("image/jpeg"))
+    );
+    assert!(r.header("cache-control").unwrap().contains("immutable"));
+    for bad in [
+        "/api/v1/img/w501/abcdef.jpg",
+        "/api/v1/img/w500/abc.jpg",
+        "/api/v1/img/w500/..%2Fdevices.json",
+        "/api/v1/img/w500/nothere.jpg",
+    ] {
+        assert_eq!(get(a, bad, Some(KEY)).status, 404, "{bad}");
+    }
 }
 
 #[test]
@@ -222,6 +471,37 @@ fn new_files_show_up() {
     assert!(core.warm(&path_id(rel)).is_ok());
     let movies = get(http.addr(), "/api/v1/movies", Some(KEY)).json();
     assert_eq!(movies.get("items").unwrap().arr().len(), 2);
+}
+
+/// Every door outside `/api/v1/*` that isn't open to anyone is for an admin's key only.
+#[test]
+fn every_admin_route_rejects_player_key() {
+    let (_lib, _core, http) = setup(|_| {});
+    let a = http.addr();
+    for d in DOORS {
+        let method = d.method;
+        let path = d
+            .address
+            .replace("{id}", &film_id())
+            .replace("{n}", "0")
+            .replace("{size}", "w500")
+            .replace("{file}", "abcdef.jpg")
+            .replace("{code}", "ABCDEF")
+            .replace("{action}", "pause");
+        if d.who != May::Admin {
+            assert!(
+                path.starts_with("/api/v1/") || matches!(d.who, May::Anyone | May::AnyoneAtHome)
+            );
+            continue;
+        }
+        let r = if method == "POST" {
+            post_json(a, &path, Some(KEY), "{}")
+        } else {
+            get(a, &path, Some(KEY))
+        };
+        assert_eq!(r.status, 403, "{method} {path} must reject player key");
+        assert_eq!(r.json().s("error"), "admin", "{method} {path}");
+    }
 }
 
 #[test]

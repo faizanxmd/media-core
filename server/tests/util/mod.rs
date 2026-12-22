@@ -1,8 +1,6 @@
 //! A throwaway library folder with the player's test clips in it, and a server over it.
 #![allow(dead_code)]
 
-pub mod pretend;
-
 use server::{Config, Handle, Server};
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
@@ -278,18 +276,9 @@ pub fn serve_http(core: &Handle) -> server::doors::http::HttpHandle {
 
 /// A made-up device key, and `devices.json` holding its hash, in `state`.
 pub fn pair_device(state: &Path, key: &str, kind: &str) {
-    pair_devices(state, &[("d_test1", "Living room TV", kind, "player", key)]);
-}
-
-/// `devices.json` in `state`, with these devices: id, name, kind, role and key.
-pub fn pair_devices(state: &Path, devices: &[(&str, &str, &str, &str, &str)]) {
-    let device = |(id, name, kind, role, key): &(&str, &str, &str, &str, &str)| {
-        let hash = server::doors::auth::hash_token(key);
-        format!(
-            r#"{{"id":"{id}","name":"{name}","kind":"{kind}","role":"{role}","hash":"{hash}","created":1,"seen":1}}"#
-        )
-    };
-    let all: Vec<_> = devices.iter().map(device).collect();
-    let body = format!(r#"{{"v":1,"devices":[{}]}}"#, all.join(","));
+    let hash = server::doors::auth::hash_token(key);
+    let body = format!(
+        r#"{{"v":1,"devices":[{{"id":"d_test1","name":"Living room TV","kind":"{kind}","role":"player","hash":"{hash}","created":1,"seen":1}}]}}"#
+    );
     touch(state, "devices.json", body.as_bytes());
 }
