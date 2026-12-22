@@ -95,6 +95,8 @@ struct State {
     last_in: Instant,
     /// The server is waiting for the film itself.
     server_waits: bool,
+    /// The server takes `ClientMsg::ViewerAt`.
+    wants_viewer: bool,
     stats: SourceStats,
     rate_at: Instant,
     rate_bytes: u64,
@@ -131,6 +133,7 @@ impl CoreStreamSource {
                 interrupts: 0,
                 last_in: now,
                 server_waits: false,
+                wants_viewer: false,
                 stats: SourceStats::default(),
                 rate_at: now,
                 rate_bytes: 0,
@@ -250,6 +253,17 @@ impl State {
 impl ByteSource for CoreStreamSource {
     fn waits_upstream(&self) -> bool {
         self.lock().server_waits
+    }
+    /// Advice only, like a hint: a connection that is gone doesn't hear it.
+    fn viewer_at(&self, at: Us, moving: bool) {
+        let epoch = {
+            let st = self.lock();
+            if !st.wants_viewer || st.dead.is_some() {
+                return;
+            }
+            st.epoch
+        };
+        let _ = self.write(epoch, &ClientMsg::ViewerAt { at, moving });
     }
     fn len(&self) -> Option<u64> {
         None
@@ -474,6 +488,7 @@ impl CoreStreamDemuxer {
             st.keep = None;
             st.last_in = Instant::now();
             st.server_waits = false;
+            st.wants_viewer = features & proto::FEATURE_VIEWER_AT != 0;
             st.selected = self.selected.clone();
             if reconnect {
                 st.stats.reconnects += 1;

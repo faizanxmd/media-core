@@ -385,6 +385,39 @@ fn pool_take(key: &PoolKey) -> Option<BufReader<Conn>> {
     }
 }
 
+/// An idle connection set aside for one request. Unused, it goes back.
+pub struct Kept(Option<(PoolKey, BufReader<Conn>)>);
+
+impl Kept {
+    /// One to the server of `url`, when there is any.
+    pub fn claim(url: &Url) -> Option<Kept> {
+        let key = PoolKey::of(url);
+        let body = pool_take(&key)?;
+        Some(Kept(Some((key, body))))
+    }
+
+    /// How many there are.
+    pub fn count(url: &Url) -> usize {
+        let key = PoolKey::of(url);
+        let fresh = |at: &Instant| at.elapsed() < POOL_IDLE;
+        let p = pool();
+        p.iter().filter(|(k, _, at)| *k == key && fresh(at)).count()
+    }
+
+    fn leading_to(mut self, key: &PoolKey) -> Option<BufReader<Conn>> {
+        let (_, body) = self.0.take_if(|(k, _)| k == key)?;
+        Some(body)
+    }
+}
+
+impl Drop for Kept {
+    fn drop(&mut self) {
+        if let Some((key, body)) = self.0.take() {
+            pool_put(key, body);
+        }
+    }
+}
+
 /// An idle connection has nothing to read: anything there (the end, or a TLS goodbye)
 /// means the server is done with it.
 fn still_open(sock: &TcpStream) -> bool {
@@ -475,8 +508,6 @@ pub struct Request<'a> {
     pub to: Option<u64>,
     pub connect_timeout: Duration,
     pub read_timeout: Duration,
-    /// Only over a new connection: one kept open may have died without a word.
-    pub fresh: bool,
 }
 
 /// What a request got back: the body, or where the file moved to.
@@ -486,12 +517,16 @@ pub enum Reply {
 }
 
 impl Request<'_> {
-    /// Sends the request on an idle connection to the server when there is one, else on a
-    /// new one. An idle connection the server closed meanwhile fails before any answer; the
+    /// Sends the request on `kept`, when it leads to the right server, else on a new
+    /// connection. An idle connection the server closed meanwhile fails before any answer; the
     /// request then goes again on a new connection.
-    pub fn exchange(&self, mut connected: impl FnMut(&TcpStream)) -> Result<Reply> {
+    pub fn exchange(
+        &self,
+        kept: Option<Kept>,
+        mut connected: impl FnMut(&TcpStream),
+    ) -> Result<Reply> {
         let key = PoolKey::of(self.url);
-        if let Some(body) = pool_take(&key).filter(|_| !self.fresh) {
+        if let Some(body) = kept.and_then(|k| k.leading_to(&key)) {
             connected(body.get_ref().tcp());
             match self.exchange_on(body, &key, true) {
                 // Gone before answering: the server had closed it. A timeout is a slow server.

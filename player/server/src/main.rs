@@ -162,6 +162,7 @@ fn main() {
     // A seek or reconnect opens the next stream well within this: background work waits.
     cfg.activity_cooldown = std::time::Duration::from_secs(2);
     cfg.cache = core_engine::CacheSettings::from_env();
+    cfg.router = core_engine::Router::Find;
     if let Some(n) = name {
         cfg.name = n;
     }

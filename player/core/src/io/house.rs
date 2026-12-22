@@ -8,12 +8,13 @@
 //! There is one lock, and nothing slow is done while holding it.
 
 use super::fetcher;
-use super::http::{abort, Url};
+use super::http::{abort, Kept, Url};
 use super::options::{HttpOptions, Link};
 use super::sparse::{CacheKey, SparseFile};
 use super::store::{self, Pieces, Room};
 use super::{ByteSource, SourceStats, UpstreamEvent, UpstreamStats};
 use crate::error::{Error, Result};
+use crate::time::Us;
 use planner::film_map::{self, FilmMap};
 use planner::journal::{self, Journal, Kind};
 use planner::manners::Manners;
@@ -134,16 +135,25 @@ pub(super) struct Line {
     /// How long a reply usually takes, in seconds, and how fast one connection is, in Mbps.
     pub reply: f64,
     pub per_hand: f64,
+    /// How long a new connection takes until its first reply, in seconds.
+    pub hello: f64,
     pub meter: Meter,
+    /// Film bytes since the house opened.
+    pub brought: u64,
+    /// What the router said last, what we had brought by then, and when.
+    router: Option<(u32, u64, Instant)>,
+    /// What the others used when a journal last said so.
+    others_told: f64,
 }
 
 impl Line {
-    /// How long something that can wait has to wait before taking `bytes` more.
-    pub fn turn(&mut self, bytes: usize) -> Duration {
-        let mbps = self.manners.limit(self.keep_up);
+    /// Counts `bytes` that came, and says how long something that can wait has to wait before it
+    /// takes more. What is urgent doesn't wait, but it leaves less of the line for the rest.
+    pub fn turn(&mut self, clock: f64, bytes: usize) -> Duration {
+        let mbps = self.manners.limit(clock, self.keep_up);
         let took = Duration::from_secs_f64(bytes as f64 * 8.0 / 1e6 / mbps);
         let now = Instant::now();
-        self.polite_from = self.polite_from.max(now) + took;
+        self.polite_from = (self.polite_from.max(now) + took).min(now + OWED);
         self.polite_from - now
     }
 }
@@ -197,8 +207,8 @@ pub(super) struct Job {
     pub pieces: Range<Piece>,
     pub why: Why,
     pub taken: bool,
-    /// Another connection went quiet on these pieces.
-    pub again: bool,
+    /// The open connection it gets, or none for a new one.
+    pub kept: Option<Kept>,
     pub sock: Option<TcpStream>,
     /// When its connection last showed a sign of life.
     pub sign: Instant,
@@ -226,10 +236,13 @@ pub(super) struct Film {
     pub trouble: Option<String>,
     /// The server refused for good, a moment ago.
     pub refused: Option<(Error, Instant)>,
+    /// When a new link was last asked for, unless the internet was out.
     pub renewed: Option<Instant>,
     pub renewing: bool,
     /// Its server is dead, and a new link is on its way.
     pub leaving: bool,
+    /// When that was last tried.
+    pub left: Option<Instant>,
     /// Since when its server has been asked without sending a byte.
     pub knocking: Option<Instant>,
     /// How often another connection was tried in that time.
@@ -251,6 +264,8 @@ struct Seat {
     /// Where it began reading in order, and when: its viewer can't be further than this long
     /// after there, whatever has been read since.
     began: (u64, Instant),
+    /// What its viewer said last: the second on screen, whether it moves, and when.
+    viewer: Option<(f64, bool, Instant)>,
     /// Where its last read ended: reading on from there twice is reading in order.
     ended: Option<u64>,
     interrupts: u64,
@@ -319,6 +334,11 @@ impl Shared {
     }
 }
 
+/// What is urgent holds up what can wait by this much at most, once it is done.
+const OWED: Duration = Duration::from_secs(1);
+/// The others at home using this much more or less is worth a line in the journal (Mbps).
+const WORTH_TELLING: f64 = 10.0;
+
 /// The Planner's thread: looks, asks what now, and hands out the orders. It ends when no film
 /// is open.
 fn think(shared: Arc<Shared>) {
@@ -350,18 +370,11 @@ fn look(shared: &Arc<Shared>, s: &mut State) {
     let now = Instant::now();
     let quiet_after = (s.line.reply * 3.0).clamp(QUIET.0, QUIET.1);
     for (id, f) in &mut s.films {
-        // Nobody is asking any more, and nothing went wrong.
-        if f.failures == 0 && !s.jobs.iter().any(|j| j.film == *id) {
+        if s.jobs.iter().any(|j| j.film == *id) {
+            shared.leave_if_dead(*id, f);
+        } else if f.not_until.is_none() {
+            // Nobody is asking, and nobody is about to ask again.
             (f.knocking, f.knocks) = (None, 0);
-        }
-        let dead = f.knocking.is_some_and(|t| t.elapsed() > fetcher::DEAD);
-        let lately = f
-            .renewed
-            .is_some_and(|t| t.elapsed() < fetcher::RENEW_EVERY);
-        if dead && !lately && !f.leaving && f.link.renew.is_some() {
-            f.leaving = true;
-            let (shared, film, url) = (shared.clone(), *id, f.link.url.clone());
-            std::thread::spawn(move || shared.leave_dead_server(film, &url));
         }
     }
     let mut went_quiet = Vec::new();
@@ -383,6 +396,7 @@ fn look(shared: &Arc<Shared>, s: &mut State) {
             f.upstream.timeouts += 1;
         }
     }
+    went_quiet.sort_unstable();
     went_quiet.dedup();
     for film in &went_quiet {
         if let Some(f) = s.films.get_mut(film) {
@@ -428,6 +442,7 @@ fn look(shared: &Arc<Shared>, s: &mut State) {
             landing: &f.landing,
             kept: f.kept,
             not_now: f.not_until.is_some() || f.refused.is_some(),
+            open: Kept::count(&f.link.url),
         })
         .collect();
     let coming: Vec<Coming> = s
@@ -444,7 +459,9 @@ fn look(shared: &Arc<Shared>, s: &mut State) {
         })
         .collect();
     // Waiting for a reply should take a fifth of a download's time, not most of it.
-    let bite = s.line.reply * s.line.per_hand * 1e6 / 8.0 * 4.0 / PIECE as f64;
+    let in_time = |secs: f64| secs * s.line.per_hand * 1e6 / 8.0 / PIECE as f64;
+    let bite = in_time(s.line.reply) * 4.0;
+    let head_start = in_time(s.line.hello).ceil();
     let plan = decide::plan(&decide::House {
         films: &films,
         coming: &coming,
@@ -455,6 +472,7 @@ fn look(shared: &Arc<Shared>, s: &mut State) {
         room: space.free,
         closed: space.closed,
         good_bite: bite.clamp(1.0, BIGGEST_BITE) as Piece,
+        head_start: head_start.clamp(1.0, BIGGEST_BITE) as Piece,
     });
     let in_hand: Vec<f64> = films
         .iter()
@@ -495,7 +513,13 @@ fn look(shared: &Arc<Shared>, s: &mut State) {
             .jobs
             .iter()
             .any(|j| j.film == film && j.quiet && j.pieces.contains(&order.pieces.start));
+        let mut kept = None;
         if let Some(f) = s.films.get_mut(&film) {
+            // The last open one is for whoever jumps next: what can wait opens another.
+            let leave = usize::from(order.why > Why::Landing);
+            if !again && Kept::count(&f.link.url) > leave {
+                kept = Kept::claim(&f.link.url);
+            }
             f.journal.fetching(clock, order.why, in_hand[order.film]);
             if again {
                 f.upstream.fallbacks += 1;
@@ -509,7 +533,7 @@ fn look(shared: &Arc<Shared>, s: &mut State) {
             pieces: order.pieces,
             why: order.why,
             taken: false,
-            again,
+            kept,
             sock: None,
             sign: now,
             quiet: false,
@@ -525,6 +549,47 @@ pub struct House {
 }
 
 impl House {
+    /// Something is on its way, so it matters what the others at home are doing.
+    pub fn is_downloading(&self) -> bool {
+        !self.shared.lock().jobs.is_empty()
+    }
+
+    /// The router's count of the bytes that came in for the whole home, just now. It starts
+    /// over at 4 GB.
+    pub fn router_says(&self, count: u32) {
+        let mut s = self.shared.lock();
+        let clock = s.clock();
+        let hurried = s.jobs.iter().any(|j| j.taken && j.why.is_urgent());
+        let line = &mut s.line;
+        let now = Instant::now();
+        let before = line.router.replace((count, line.brought, now));
+        let Some((count_before, brought_before, then)) = before else {
+            return;
+        };
+        let secs = (now - then).as_secs_f64();
+        // Too long ago to say anything about now, and it may have started over more than once.
+        if secs > 5.0 {
+            return;
+        }
+        let megabits = |bytes: u64| bytes as f64 * 8.0 / 1e6;
+        let all = megabits(count.wrapping_sub(count_before) as u64);
+        let ours = megabits(line.brought - brought_before);
+        line.manners.router_said(clock, secs, all, ours, hurried);
+        let Some(others) = line.manners.others(clock) else {
+            return;
+        };
+        if (others - line.others_told).abs() < WORTH_TELLING {
+            return;
+        }
+        line.others_told = others;
+        let limit = line.manners.limit(clock, line.keep_up);
+        let text =
+            format!("the others use {others:.0} Mbps, so what can wait takes {limit:.0} at most");
+        for f in s.films.values_mut() {
+            f.journal.note(clock, Kind::Decision, text.clone());
+        }
+    }
+
     /// A folder that can't be written still gives a house: its films then stay in memory.
     pub fn new(cfg: HouseConfig) -> House {
         let now = Instant::now();
@@ -549,7 +614,11 @@ impl House {
                         polite_from: now,
                         reply: 0.05,
                         per_hand: 40.0,
+                        hello: 0.3,
                         meter: Meter::new(),
+                        brought: 0,
+                        router: None,
+                        others_told: 0.0,
                     },
                 }),
                 arrived: Condvar::new(),
@@ -691,6 +760,7 @@ impl House {
                 renewed: None,
                 renewing: false,
                 leaving: false,
+                left: None,
                 knocking: None,
                 knocks: 0,
                 last_byte: Instant::now(),
@@ -800,6 +870,7 @@ impl OpenFilm {
                 at: None,
                 asked: None,
                 began: (0, Instant::now()),
+                viewer: None,
                 ended: None,
                 interrupts: 0,
                 cancelled: false,
@@ -905,8 +976,14 @@ impl Film {
         let (Who::Watching, Some(at), true) = (r.who, r.at, self.map.has_index()) else {
             return 0.0;
         };
-        let read = self.map.time_at(at) - self.map.time_at(r.began.0);
-        (read - r.began.1.elapsed().as_secs_f64()).max(0.0)
+        // What was said before a jump is about the old place. Without a word the film surely
+        // began no earlier than its reading, and has been playing since.
+        let said = r.viewer.filter(|(_, _, when)| *when >= r.began.1);
+        let from = (self.map.time_at(r.began.0), true, r.began.1);
+        let (on_screen, moving, when) = said.unwrap_or(from);
+        let since = when.elapsed().as_secs_f64();
+        let on_screen = on_screen + if moving { since } else { 0.0 };
+        (self.map.time_at(at) - on_screen).max(0.0)
     }
 
     fn find(&self, at: u64, buf: &mut [u8]) -> Found {
@@ -1087,6 +1164,10 @@ impl ByteSource for FilmReader {
         });
     }
 
+    fn viewer_at(&self, at: Us, moving: bool) {
+        self.seat(|r| r.viewer = Some((at.0 as f64 / 1e6, moving, Instant::now())));
+    }
+
     fn tell_waits(&self, tell: Box<dyn Fn() + Send + Sync>) {
         *self.tell.lock().unwrap_or_else(|p| p.into_inner()) = Some(tell);
     }
@@ -1142,5 +1223,50 @@ impl ByteSource for FilmReader {
             })
             .collect();
         (events, f.journal.written(), lost)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_the_viewer_says_goes_before_what_we_would_guess() {
+        const MB: u64 = 1 << 20;
+        let house = House::new(HouseConfig::in_memory(1 << 20));
+        let nowhere = "http://127.0.0.1:1/film";
+        let key = CacheKey::new("a film", 100 * MB);
+        let film = house.open(key, nowhere, HttpOptions::default()).unwrap();
+        // A key picture every second, a MB each.
+        let pictures = (0..100).map(|s| KeyPicture {
+            at: s as f64,
+            head: s * MB,
+            byte: s * MB,
+        });
+        film.set_index(pictures.collect(), 100.0, false);
+        let r = film.reader(Who::Watching);
+        let lead = || film.with(|f, _| f.lead(&f.readers[&r.id])).unwrap();
+        let about = |s: f64| {
+            let lead = lead();
+            assert!((s - 0.2..=s).contains(&lead), "{lead} s, not {s}");
+        };
+
+        r.will_read(20 * MB);
+        film.with(|f, _| f.moved(r.id, 20 * MB, 30 << 20));
+        about(30.0);
+        // Playing for this long already, as far as we can tell.
+        film.with(|f, _| {
+            f.readers.get_mut(&r.id).unwrap().began.1 -= Duration::from_secs(25);
+        });
+        about(5.0);
+        // But it was paused, near the start.
+        r.viewer_at(Us::from_secs(22), false);
+        about(28.0);
+        r.viewer_at(Us::from_secs(30), true);
+        about(20.0);
+        // After a jump that is about another place.
+        r.will_read(70 * MB);
+        film.with(|f, _| f.moved(r.id, 70 * MB, 10 << 20));
+        about(10.0);
     }
 }

@@ -5,7 +5,7 @@
 //! the next order. What goes wrong is noted and the order handed back: whether and when to try
 //! again is for the Planner, which asks for as long as somebody needs it.
 
-use super::house::{Job, Shared, State};
+use super::house::{Film, Job, Shared, State};
 use super::http::{abort, Reply, Request, Response, Url};
 use super::options::HttpOptions;
 use crate::error::{Error, Result};
@@ -24,11 +24,13 @@ const AGAIN: (u64, u64) = (150, 1000);
 /// The same, at most, when the server itself says no.
 const AGAIN_AFTER_NO: u64 = 2000;
 /// A server that has been asked for this long without a byte: a new link may lead to another.
-pub(super) const DEAD: Duration = Duration::from_secs(3);
-/// A link is asked for again at most this often.
-pub(super) const RENEW_EVERY: Duration = Duration::from_secs(10);
+const DEAD: Duration = Duration::from_secs(3);
+/// A new link is asked for at most this often.
+const RENEW_EVERY: Duration = Duration::from_secs(10);
 /// A connection's speed is taken over this many seconds.
 const SPEED_OVER: f64 = 0.3;
+/// When no new link could be had for now, the refused one is asked again after this.
+const LATER: Duration = Duration::from_millis(500);
 /// How many redirects in a row are followed.
 const MOVES: u32 = 5;
 /// A hand with nothing to do goes home after this.
@@ -77,18 +79,31 @@ fn work(shared: Arc<Shared>) {
     }
 }
 
+/// What came of asking for a new link.
+#[derive(PartialEq)]
+enum Renewed {
+    /// There is another one now.
+    Yes,
+    /// Not now: somebody is on it, or the internet is out.
+    Later,
+    /// There is none to be had, or it was refused as well.
+    No,
+}
+
 fn job(s: &State, id: u64) -> Option<&Job> {
     s.jobs.iter().find(|j| j.id == id)
 }
 
 impl Shared {
     /// Carries out an order, as far as it goes.
-    fn fetch(&self, id: u64) {
+    fn fetch(self: &Arc<Self>, id: u64) {
         let mut moves = 0;
         loop {
             // The first stretch of it that isn't here yet.
-            let (film, url, headers, from, to, connect_timeout, fresh) = {
-                let s = self.lock();
+            let (film, url, headers, from, to, connect_timeout, kept) = {
+                let mut s = self.lock();
+                let kept = s.jobs.iter_mut().find(|j| j.id == id);
+                let kept = kept.and_then(|j| j.kept.take());
                 let Some(j) = job(&s, id) else { return };
                 let Some(f) = s.films.get(&j.film) else {
                     return;
@@ -103,7 +118,8 @@ impl Shared {
                 let to = last as u64 * PIECE + f.pieces.len_of(last) - 1;
                 let url = f.link.url.clone();
                 let headers = f.link.headers_for(&url);
-                (j.film, url, headers, from, to, f.connect_timeout, j.again)
+                let timeout = f.connect_timeout;
+                (j.film, url, headers, from, to, timeout, kept)
             };
             self.knock(film);
             let asked = Instant::now();
@@ -114,9 +130,8 @@ impl Shared {
                 to: Some(to),
                 connect_timeout,
                 read_timeout: SILENCE,
-                fresh,
             };
-            let reply = request.exchange(|sock| {
+            let reply = request.exchange(kept, |sock| {
                 let mut s = self.lock();
                 match (s.jobs.iter_mut().find(|j| j.id == id), sock.try_clone()) {
                     (Some(j), Ok(c)) => j.sock = Some(c),
@@ -151,10 +166,25 @@ impl Shared {
         }
     }
 
-    fn knock(&self, film: u64) {
+    /// The film's server is about to be asked.
+    fn knock(self: &Arc<Self>, film: u64) {
         if let Some(f) = self.lock().films.get_mut(&film) {
             f.knocking.get_or_insert_with(Instant::now);
+            self.leave_if_dead(film, f);
         }
+    }
+
+    /// For when somebody is asking the film's server: goes for a new link if it hasn't sent a byte
+    /// for a while.
+    pub(super) fn leave_if_dead(self: &Arc<Self>, film: u64, f: &mut Film) {
+        let dead = f.knocking.is_some_and(|t| t.elapsed() > DEAD);
+        let lately = |t: Option<Instant>| t.is_some_and(|t| t.elapsed() < RENEW_EVERY);
+        if !dead || f.leaving || lately(f.left) || lately(f.renewed) || f.link.renew.is_none() {
+            return;
+        }
+        (f.leaving, f.left) = (true, Some(Instant::now()));
+        let (shared, url) = (self.clone(), f.link.url.clone());
+        std::thread::spawn(move || shared.leave_dead_server(film, &url));
     }
 
     fn replied(&self, film: u64, r: &Response, asked: Instant) -> Result<()> {
@@ -167,9 +197,14 @@ impl Shared {
         if r.kept {
             line.reply = line.reply * 0.8 + ms / 1000.0 * 0.2;
             let using = line.meter.rate() * 8.0 / 1e6;
-            stepped_back = line.manners.notice(now, ms, using);
+            // Not what decides while the router tells who uses what.
+            stepped_back =
+                line.manners.notice(now, ms, using) && line.manners.others(now).is_none();
         }
-        let limit = line.manners.limit(0.0);
+        if !r.kept {
+            line.hello = line.hello * 0.7 + ms / 1000.0 * 0.3;
+        }
+        let limit = line.manners.limit(now, 0.0);
         let Some(f) = s.films.get_mut(&film) else {
             return Err(Error::Cancelled);
         };
@@ -209,6 +244,7 @@ impl Shared {
             let n = r.read(&mut buf)?;
             let mut s = self.lock();
             s.line.meter.add(n);
+            s.line.brought += n as u64;
             let Some(j) = s.jobs.iter_mut().find(|j| j.id == id) else {
                 return Ok(());
             };
@@ -240,10 +276,12 @@ impl Shared {
                 line.per_hand += (brought as f64 * 8.0 / 1e6 / secs - line.per_hand) * 0.3;
                 (since, brought) = (Instant::now(), 0);
             }
+            let now = s.clock();
+            let turn = s.line.turn(now, n);
             let turn = if why.is_urgent() {
                 Duration::ZERO
             } else {
-                s.line.turn(n)
+                turn
             };
             drop(s);
             self.arrived.notify_all();
@@ -306,8 +344,19 @@ impl Shared {
                 return;
             }
         }
-        if !matches!(e, Error::Refused(_)) || !self.renew(film, url, "the link had expired") {
+        let renewed = match e {
+            Error::Refused(_) => self.renew(film, url, "the link had expired"),
+            _ => Renewed::No,
+        };
+        if renewed != Renewed::Yes {
             let mut s = self.lock();
+            if renewed == Renewed::Later {
+                if let Some(f) = s.films.get_mut(&film) {
+                    f.trouble = Some(e.to_string());
+                    f.not_until = Some(Instant::now() + LATER);
+                }
+                return;
+            }
             s.note(film, Kind::Trouble, format!("given up: {e}"));
             if let Some(f) = s.films.get_mut(&film) {
                 f.refused = Some((e, Instant::now()));
@@ -315,16 +364,16 @@ impl Shared {
         }
     }
 
-    /// The film's server hasn't sent a byte for a while: gets a new link, which may lead to one
-    /// that works. When there is none, the old one is asked on.
-    pub(super) fn leave_dead_server(&self, film: u64, url: &Url) {
+    /// Gets a new link, which may lead to a server that works. When there is none, the old one is
+    /// asked on.
+    fn leave_dead_server(&self, film: u64, url: &Url) {
         let renewed = self.renew(film, url, "the server stopped answering");
         let mut s = self.lock();
         let Some(f) = s.films.get_mut(&film) else {
             return;
         };
         f.leaving = false;
-        if !renewed || f.knocking.is_none() {
+        if renewed != Renewed::Yes || f.knocking.is_none() {
             return;
         }
         (f.knocking, f.knocks) = (None, 0);
@@ -343,23 +392,21 @@ impl Shared {
     }
 
     /// The link `failed` was refused: gets a new one, checks it is the same file, and uses it
-    /// from now on. False when there is none to be had.
-    fn renew(&self, film: u64, failed: &Url, why: &str) -> bool {
+    /// from now on.
+    fn renew(&self, film: u64, failed: &Url, why: &str) -> Renewed {
         let (link, size, connect_timeout) = {
             let mut s = self.lock();
             let Some(f) = s.films.get_mut(&film) else {
-                return true;
+                return Renewed::Yes;
             };
             if f.link.url != *failed {
-                return true;
+                return Renewed::Yes;
             }
-            if let Some(t) = f.renewed.filter(|t| t.elapsed() < RENEW_EVERY) {
-                // Another hand is on it right now, or the new link was refused as well.
-                f.not_until = Some(Instant::now() + Duration::from_millis(200));
-                return f.renewing && t.elapsed() < RENEW_EVERY;
+            if f.renewing {
+                return Renewed::Later;
             }
-            if f.link.renew.is_none() {
-                return false;
+            if f.link.renew.is_none() || f.renewed.is_some_and(|t| t.elapsed() < RENEW_EVERY) {
+                return Renewed::No;
             }
             f.renewed = Some(Instant::now());
             f.renewing = true;
@@ -372,19 +419,24 @@ impl Shared {
         });
         let mut s = self.lock();
         let Some(f) = s.films.get_mut(&film) else {
-            return true;
+            return Renewed::Yes;
         };
         f.renewing = false;
-        let (ok, text) = match fresh {
+        let (renewed, text) = match fresh {
             Ok((link, len)) if len == size => {
                 f.link = link;
                 f.not_until = None;
-                (true, format!("{why}; got a new link"))
+                (Renewed::Yes, format!("{why}; got a new link"))
             }
-            Ok(_) => (false, "the new link is to another file".into()),
-            Err(e) => (false, format!("no new link: {e}")),
+            Ok(_) => (Renewed::No, "the new link is to another file".into()),
+            Err(e) if e.is_transient() => {
+                // That says nothing about the link: whoever is refused may ask again at once.
+                f.renewed = None;
+                (Renewed::Later, format!("no new link for now: {e}"))
+            }
+            Err(e) => (Renewed::No, format!("no new link: {e}")),
         };
         s.note(film, Kind::Trouble, text);
-        ok
+        renewed
     }
 }

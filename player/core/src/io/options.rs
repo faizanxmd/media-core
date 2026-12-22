@@ -1,7 +1,7 @@
 //! How a film is reached over the network: its link, what goes with every request, and how to
 //! stop it all at once.
 
-use super::http::{abort, Reply, Request, Url};
+use super::http::{abort, Kept, Reply, Request, Url};
 use super::ByteSource;
 use crate::error::{Error, Result};
 use std::collections::HashMap;
@@ -185,9 +185,8 @@ impl Link {
                 to: Some(0),
                 connect_timeout: http.connect_timeout,
                 read_timeout: http.read_timeout,
-                fresh: false,
             }
-            .exchange(|sock| {
+            .exchange(Kept::claim(&self.url), |sock| {
                 if let (Some(h), Some(id)) = (halt, watched.take()) {
                     h.unwatch_opening(id);
                 }

@@ -160,6 +160,33 @@ impl Night<'_> {
         self.gave_up(&v, 0.0);
     }
 
+    /// While the film is getting its reserve, somebody else starts a video.
+    fn someone_joins(&mut self, router: bool) {
+        let film = self.films.usual.clone();
+        let h = Home::with_router(vec![film], USUAL_LINE, None, router);
+        let url = h.engine.url(&h.cloud_films()[0]);
+        let v = Viewer::play(&url, 0.0);
+        v.started(0.0);
+        v.sit(35.0);
+        let before = h.torbox.sent();
+        let mut got = [(0.0, 0.0); 2];
+        std::thread::scope(|s| {
+            let phone = s.spawn(|| [5.0, 25.0].map(|secs| h.torbox.someone_else(OTHERS, secs)));
+            self.freezes("watching", v.sit(30.0));
+            got = phone.join().unwrap();
+        });
+        for (when, (mbps, stood)) in ["first 5 s", "after that"].into_iter().zip(got) {
+            self.note(&format!("they wanted 20 Mbps and got, {when}"), mbps);
+            self.note(&format!("each thing stood in line, {when}, ms"), stood);
+        }
+        let ours = (h.torbox.sent() - before) as f64 * 8.0 / 1e6 / 30.0;
+        self.note("we took meanwhile, Mbps", ours);
+        let before = h.torbox.sent();
+        v.sit(8.0);
+        let ours = (h.torbox.sent() - before) as f64 * 8.0 / 1e6 / 8.0;
+        self.note("we took once they left, Mbps", ours);
+    }
+
     fn gave_up(&mut self, v: &Viewer, since: f64) {
         let e = v.gave_up();
         if let Some((_, message)) = &e {
@@ -397,6 +424,12 @@ fn scenes() -> Vec<Scene> {
         }),
         ("thumbnails, silent 25 s once", 4, |n| {
             n.thumbnails(60.0, false, Some(25.0))
+        }),
+        ("someone else starts a video, the router silent", 3, |n| {
+            n.someone_joins(false)
+        }),
+        ("someone else starts a video, the router tells", 3, |n| {
+            n.someone_joins(true)
         }),
         ("a phone copies another film", 3, |n| n.phone_copy()),
     ]

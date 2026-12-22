@@ -533,10 +533,11 @@ impl Demuxer for Mkv {
             .partition_point(|c| c.time <= to)
             .saturating_sub(1);
         let cue = self.cues[i];
+        // Before the look at the cluster's header: until it hears of the jump, the source goes
+        // on fetching for the old place, and the header waits for that.
+        self.r.jump(cue.cluster);
         if let Some(rel) = cue.relative {
             self.jump_relative(cue.cluster, rel)?;
-        } else {
-            self.r.jump(cue.cluster);
         }
         Ok(cue.time)
     }

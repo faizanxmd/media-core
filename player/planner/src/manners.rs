@@ -1,7 +1,9 @@
 //! Manners: how much of the home line may be used for what can wait.
 //!
-//! We can't see who else is online. But when a line gets full, replies start taking longer, and
-//! that we can see. So: speed up slowly while replies are quick, step back at once when they slow.
+//! When the router tells how much comes in for everyone, what isn't ours is the others': they
+//! keep that, and some room to grow. When it doesn't, we can't see who else is online. But when a
+//! line gets full, replies start taking longer, and that we can see. So then: speed up slowly
+//! while replies are quick, step back at once when they slow.
 
 use std::collections::VecDeque;
 
@@ -18,12 +20,36 @@ const CROWDED_MS: f64 = 25.0;
 const CROWDED: f64 = 1.5;
 /// What is usual is the quickest of this many replies.
 const REMEMBER: usize = 64;
+/// Left free beside what the others use, in Mbps: on a full line somebody who wants more looks
+/// like somebody who wants little. This much when nobody is online, half as much as they use on
+/// top, and this at most.
+const SPARE: (f64, f64) = (4.0, 12.0);
+/// What a film's bytes take on the line, with everything around them.
+const WRAPPED: f64 = 1.05;
+/// What the router says is taken over this many times, and is good for this many seconds.
+const OVER: usize = 3;
+const GOOD_FOR: f64 = 5.0;
+/// Downloading at full speed for this many times in a row shows what the line can carry.
+const FULL_SPEED: u32 = 4;
+
+/// The whole home, from what the router says.
+#[derive(Default)]
+struct Home {
+    /// Seconds, and the megabits that came in meanwhile: for everyone, and for us.
+    recent: VecDeque<(f64, f64, f64)>,
+    /// What the line can carry, in Mbps. Zero until we know.
+    line: f64,
+    others: f64,
+    at_full_speed: u32,
+    heard: f64,
+}
 
 pub struct Manners {
     allowed: f64,
     replies: VecDeque<f64>,
     noticed: f64,
     clear_at: f64,
+    home: Home,
 }
 
 impl Default for Manners {
@@ -33,6 +59,7 @@ impl Default for Manners {
             replies: VecDeque::new(),
             noticed: 0.0,
             clear_at: 0.0,
+            home: Home::default(),
         }
     }
 }
@@ -61,8 +88,49 @@ impl Manners {
         false
     }
 
+    /// The router said, at second `now`, that this many megabits came in over the last `secs`
+    /// seconds; `ours` of them were film. `hurried`: we took all we could get meanwhile.
+    pub fn router_said(&mut self, now: f64, secs: f64, all: f64, ours: f64, hurried: bool) {
+        let home = &mut self.home;
+        if now - home.heard > GOOD_FOR {
+            home.recent.clear();
+            home.at_full_speed = 0;
+        }
+        home.heard = now;
+        if home.recent.len() == OVER {
+            home.recent.pop_front();
+        }
+        home.recent.push_back((secs, all, ours * WRAPPED));
+        let sum = |f: fn(&(f64, f64, f64)) -> f64| home.recent.iter().map(f).sum::<f64>();
+        let secs = sum(|r| r.0).max(0.1);
+        let all = sum(|r| r.1) / secs;
+        home.others = (all - sum(|r| r.2) / secs).max(0.0);
+        home.at_full_speed = if hurried { home.at_full_speed + 1 } else { 0 };
+        if home.at_full_speed >= FULL_SPEED && home.line < all {
+            home.line = all;
+        } else if home.at_full_speed >= FULL_SPEED {
+            // Slower than before: maybe only TorBox is, so this is believed bit by bit.
+            home.line += (all - home.line) * 0.1;
+        } else if home.line > 0.0 {
+            home.line = home.line.max(all);
+        }
+    }
+
+    /// What the others at home use, in Mbps, when the router tells.
+    pub fn others(&self, now: f64) -> Option<f64> {
+        let knows = self.home.line > 0.0 && now - self.home.heard <= GOOD_FOR;
+        knows.then_some(self.home.others)
+    }
+
     /// How fast what can wait may come, in Mbps. Never slower than the films need it.
-    pub fn limit(&self, keep_up: f64) -> f64 {
-        self.allowed.max(keep_up)
+    pub fn limit(&self, now: f64, keep_up: f64) -> f64 {
+        let allowed = match self.others(now) {
+            Some(others) => {
+                let spare = (SPARE.0 + others * 0.5).min(SPARE.1);
+                (self.home.line - others - spare).max(LEAST)
+            }
+            None => self.allowed,
+        };
+        allowed.max(keep_up)
     }
 }

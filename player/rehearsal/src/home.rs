@@ -4,7 +4,7 @@
 use crate::film::Film;
 use crate::torbox::TorBox;
 use core_engine::json::{self, Value};
-use core_engine::{Config, Handle, Server};
+use core_engine::{Config, Handle, Router, Server};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
@@ -36,6 +36,16 @@ pub struct Home {
 
 impl Home {
     pub fn new(films: Vec<Arc<Film>>, line: Line, offline: Option<&PathBuf>) -> Home {
+        Home::with_router(films, line, offline, true)
+    }
+
+    /// `router`: whether the home's router tells how much comes in.
+    pub fn with_router(
+        films: Vec<Arc<Film>>,
+        line: Line,
+        offline: Option<&PathBuf>,
+        router: bool,
+    ) -> Home {
         static N: AtomicU64 = AtomicU64::new(0);
         let dir = place().join(N.fetch_add(1, Relaxed).to_string());
         let root = dir.join("library");
@@ -51,6 +61,9 @@ impl Home {
         cfg.state = Some(dir.join("state"));
         cfg.torbox_key = Some("made-up-key".into());
         cfg.torbox_api_base = Some(format!("http://{}", torbox.api));
+        if router {
+            cfg.router = Router::At(format!("http://{}/about", torbox.router));
+        }
         cfg.activity_cooldown = Duration::from_secs(2);
         let engine = Server::bind("127.0.0.1:0", cfg).unwrap().spawn();
         let http = core_engine::http::Http::bind("127.0.0.1:0", engine.clone())

@@ -36,6 +36,8 @@ const FAST_ENOUGH: f64 = 1.5;
 /// How long to watch it come before believing that, and that small reserve.
 const FAST_SEEN: Duration = Duration::from_millis(250);
 const FAST_START: Us = Us::from_ms(1200);
+/// What is on screen is told this often.
+const TELL_EVERY: Duration = Duration::from_secs(1);
 /// With the network failing and nothing left to play, give up after this long.
 const GIVE_UP: Duration = Duration::from_secs(20);
 /// With the file gone, a seek that can't be served from what is loaded fails after this.
@@ -139,6 +141,8 @@ struct Ctl {
     /// The app was told of network trouble, and that the film is late at the server.
     trouble_shown: bool,
     late_shown: bool,
+    /// When whoever sends the film last heard what is on screen, and whether it moved then.
+    told_viewer: Option<(Instant, bool)>,
     /// While waiting to start: when film was first seen coming, and how much there was.
     coming: Option<(Instant, Us)>,
     /// The loader can't go on (the file is gone): what is loaded plays out, then this.
@@ -537,6 +541,7 @@ fn open_with(core: &Arc<Core>, source: Source, demux: Box<dyn Demuxer>) -> Resul
         trouble: None,
         trouble_shown: false,
         late_shown: false,
+        told_viewer: None,
         coming: None,
         loader_dead: None,
         dry_since: Instant::now(),
@@ -1121,7 +1126,23 @@ impl Ctl {
         )
     }
 
+    /// Tells whoever sends the film what is on screen, so that they know what is urgent.
+    fn tell_viewer(&mut self) {
+        let moving = self.core.clock.running();
+        let known = |(when, moved): (Instant, bool)| moved == moving && when.elapsed() < TELL_EVERY;
+        if self.scrubbing || self.phase == Phase::Opening || self.told_viewer.is_some_and(known) {
+            return;
+        }
+        self.told_viewer = Some((Instant::now(), moving));
+        let at = self.position();
+        let src = lock(&self.core.source).clone();
+        if let Some(src) = src {
+            src.viewer_at(at, moving);
+        }
+    }
+
     fn tick(&mut self) {
+        self.tell_viewer();
         // While scrubbing nothing runs dry or ends: the app is choosing where to be.
         if self.phase == Phase::Failed {
             return;

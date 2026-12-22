@@ -1006,12 +1006,14 @@ impl TorBox {
     ) -> CpResult<Bytes> {
         let identity = identity.filter(|(hash, size)| !hash.is_empty() && *size > 0);
         let link = self
-            .request_dl_resolved(torrent_id, file_id, false)
+            .request_dl(torrent_id, file_id)
             .map_err(CpError::Refused)?;
         let tb = Arc::clone(self);
         let renew = Renew(Arc::new(move || {
-            tb.request_dl_resolved(torrent_id, file_id, true)
-                .map_err(CpError::Refused)
+            tb.new_link(torrent_id, file_id).map_err(|e| match e {
+                NoLink::OutOfReach(e) => CpError::Http(e),
+                NoLink::Refused(e) => CpError::Refused(e),
+            })
         }));
         let opts = HttpOptions {
             cache: IN_MEMORY,
@@ -1162,29 +1164,22 @@ impl TorBox {
             .filter(|&n| n > 0)
     }
 
-    /// Requests a direct HTTPS CDN link for `(torrent_id, file_id)`, optionally bypassing the
-    /// in-memory cache and resolving any TorBox redirect once so seeks hit the final CDN directly.
-    pub fn request_dl_resolved(
-        &self,
-        torrent_id: u64,
-        file_id: u64,
-        bypass_cache: bool,
-    ) -> Result<String, String> {
-        if !bypass_cache {
-            let cache = self.dl_cache.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some((url, at)) = cache.get(&(torrent_id, file_id)) {
-                if at.elapsed() < DL_URL_TTL {
-                    return Ok(url.clone());
-                }
-            }
-        }
+    /// Asks TorBox for a new link to a file, which may lead to another server than the last.
+    fn new_link(&self, torrent_id: u64, file_id: u64) -> Result<String, NoLink> {
         let url = format!(
             "{}/v1/api/torrents/requestdl?token={}&torrent_id={torrent_id}&file_id={file_id}&zip_link=false",
             self.base,
             percent_encode(&self.api_key)
         );
-        let body = curl_request(&url, "GET", None, None, None)?;
-        let root = parse_api_json(&body)?;
+        let body = curl_request(&url, "GET", None, None, None).map_err(NoLink::OutOfReach)?;
+        // A page in place of an answer comes from something in front of TorBox, in an outage.
+        let answered = body.trim_ascii_start().starts_with(b"{");
+        let no = if answered {
+            NoLink::Refused
+        } else {
+            NoLink::OutOfReach
+        };
+        let root = parse_api_json(&body).map_err(no)?;
         let raw_link = root
             .get("data")
             .and_then(Value::str)
@@ -1194,7 +1189,8 @@ impl TorBox {
         if !(raw_link.starts_with("https://") || raw_link.starts_with("http://"))
             || has_control_char(&raw_link)
         {
-            return Err("TorBox returned an invalid download URL".into());
+            let what = "TorBox returned an invalid download URL";
+            return Err(NoLink::Refused(what.into()));
         }
         let link = raw_link;
         self.dl_cache
@@ -1272,7 +1268,16 @@ impl TorBox {
 
     /// Requests a direct HTTPS CDN link for `(torrent_id, file_id)`. Cached briefly in memory.
     pub fn request_dl(&self, torrent_id: u64, file_id: u64) -> Result<String, String> {
-        self.request_dl_resolved(torrent_id, file_id, false)
+        {
+            let cache = self.dl_cache.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some((url, at)) = cache.get(&(torrent_id, file_id)) {
+                if at.elapsed() < DL_URL_TTL {
+                    return Ok(url.clone());
+                }
+            }
+        }
+        self.new_link(torrent_id, file_id)
+            .map_err(|(NoLink::OutOfReach(e) | NoLink::Refused(e))| e)
     }
 
     /// Deletes a torrent from the TorBox account to free up cloud slots.
@@ -1544,6 +1549,13 @@ fn parse_torrent(v: &Value) -> Option<Torrent> {
 
 fn bool_field(v: &Value, k: &str) -> bool {
     v.get(k).and_then(Value::bool).unwrap_or(false)
+}
+
+/// Why TorBox gave no link.
+enum NoLink {
+    /// It couldn't be asked: that says nothing about the file.
+    OutOfReach(String),
+    Refused(String),
 }
 
 fn parse_api_json(bytes: &[u8]) -> Result<Value, String> {
@@ -1904,6 +1916,23 @@ mod tests {
         let u2 = tb.request_dl(10, 2).unwrap();
         assert_eq!(u1, "https://cdn.example.invalid/movie.mkv");
         assert_eq!(u1, u2);
+    }
+
+    #[test]
+    fn no_new_link_in_an_outage_is_not_a_refusal() {
+        let ask = |base: String| TorBox::with_base(base, "test-key".into()).new_link(10, 2);
+        let says = |body: &str| {
+            spawn_once(format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ))
+        };
+        let nobody = "http://127.0.0.1:1".to_string();
+        assert!(matches!(ask(nobody), Err(NoLink::OutOfReach(_))));
+        let page = says("<html>502 Bad Gateway</html>");
+        assert!(matches!(ask(page), Err(NoLink::OutOfReach(_))));
+        let no = says(r#"{"success":false,"detail":"not found"}"#);
+        assert!(matches!(ask(no), Err(NoLink::Refused(_))));
     }
 
     #[test]

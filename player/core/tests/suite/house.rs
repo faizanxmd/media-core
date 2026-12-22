@@ -477,3 +477,74 @@ fn without_a_new_link_the_old_server_is_asked_until_it_answers() {
     assert!(began.elapsed() < Duration::from_secs(10));
     assert_eq!(*tries.lock().unwrap(), 1);
 }
+
+/// Like `open_renewable`, but `renew` says what the new link is.
+fn open_with(
+    house: &House,
+    url: &str,
+    size: u64,
+    renew: impl Fn() -> coreplayer::Result<String> + Send + Sync + 'static,
+) -> Arc<OpenFilm> {
+    let http = HttpOptions {
+        read_timeout: Duration::from_secs(20),
+        renew: Some(Renew(Arc::new(renew))),
+        ..HttpOptions::default()
+    };
+    house.open(key(size), url, http).unwrap()
+}
+
+#[test]
+fn a_link_that_expires_while_the_internet_is_out_does_not_end_the_film() {
+    // No new link while the internet is out; the server refuses the old one once it is back. The
+    // second time the way to a new link takes a second longer to come back.
+    for (name, longer) in [("cut-expired", 0), ("cut-expired-later", 1)] {
+        let dir = Dir::new(name);
+        let data = Arc::new(pattern(24 << 20));
+        let size = data.len() as u64;
+        let old = serve(data.clone(), Mood::KeepAlive);
+        let new = serve(data.clone(), Mood::KeepAlive);
+        let house = dir.house(100);
+        let (fresh, began) = (new.url.clone(), Instant::now());
+        let film = open_with(&house, &old.url, size, move || {
+            if began.elapsed() < Duration::from_secs(5 + longer) {
+                return Err(Error::Http("no internet".into()));
+            }
+            Ok(fresh.clone())
+        });
+        let r = film.reader(Who::Watching);
+        old.fault(Some(Mood::Hangs));
+        let fault = old.fault.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(5));
+            *fault.lock().unwrap() = Some(Mood::GoneAfter(0));
+        });
+        check(&r, &data, 12 * MB, MB);
+        let took = began.elapsed();
+        assert!(took < Duration::from_secs(9 + longer), "{name}: {took:?}");
+    }
+}
+
+#[test]
+fn no_new_links_are_asked_for_when_nobody_wants_the_film() {
+    let dir = Dir::new("nobody");
+    let data = Arc::new(pattern(24 << 20));
+    let size = data.len() as u64;
+    let old = serve(data, Mood::KeepAlive);
+    let house = dir.house(100);
+    let tries = Arc::new(Mutex::new(0));
+    let count = tries.clone();
+    let film = open_with(&house, &old.url, size, move || {
+        *count.lock().unwrap() += 1;
+        Err(Error::Http("no internet".into()))
+    });
+    let r = film.reader(Who::Watching);
+    old.fault(Some(Mood::Hangs));
+    std::thread::scope(|s| {
+        s.spawn(|| r.read_at(12 * MB, &mut [0; 1000]));
+        std::thread::sleep(Duration::from_secs(2));
+        r.cancel();
+    });
+    drop(r);
+    std::thread::sleep(Duration::from_secs(5));
+    assert_eq!(*tries.lock().unwrap(), 0);
+}

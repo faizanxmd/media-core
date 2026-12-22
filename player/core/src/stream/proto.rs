@@ -54,6 +54,15 @@
 //!                                  ◀──     WAITING   WAITING …
 //! ```
 //!
+//! A VIEWER_AT says which place of the film is on screen and whether it moves: once a second,
+//! and whenever that changes. A server that fetches the film from elsewhere knows from it how
+//! much its viewer still has, and so what is urgent. Only to a server whose MANIFEST lists
+//! `FEATURE_VIEWER_AT`.
+//!
+//! ```text
+//!  VIEWER_AT{at, moving}           ──▶     (nothing back)
+//! ```
+//!
 //! A SEEK_EXACT is a SEEK for a player that will show nothing before `to` (it decodes from
 //! the keyframe only to reach `to`). The server answers as for SEEK, but leaves out the
 //! pictures before `to` that no other picture refers to: they would be decoded and thrown
@@ -151,6 +160,7 @@ const TAG_REREAD: u8 = 0x09;
 const TAG_PREWARM_IDLE: u8 = 0x0a;
 const TAG_SCRUB_HINT: u8 = 0x0b;
 const TAG_TELL_WAITS: u8 = 0x0c;
+const TAG_VIEWER_AT: u8 = 0x0d;
 
 /// The server thins the pictures before an exact seek's target (`ClientMsg::SeekExact`).
 pub const FEATURE_SEEK_EXACT: u32 = 1;
@@ -168,6 +178,8 @@ pub const FEATURE_PREWARM_IDLE: u32 = 32;
 pub const FEATURE_SCRUB_HINT: u32 = 64;
 /// The server says when it is waiting for the film itself (`ClientMsg::TellWaits`).
 pub const FEATURE_WAITS: u32 = 128;
+/// The server takes a VIEWER_AT (`ClientMsg::ViewerAt`).
+pub const FEATURE_VIEWER_AT: u32 = 256;
 
 /// The feature bits a server lists when it can make `t` (all of them are needed).
 pub fn feature_of(t: Transform) -> u32 {
@@ -285,6 +297,11 @@ pub enum ClientMsg {
     },
     /// Send `ServerMsg::Waiting` from now on. Only with `FEATURE_WAITS`.
     TellWaits,
+    /// What is on screen, and whether it moves. Only with `FEATURE_VIEWER_AT`.
+    ViewerAt {
+        at: Us,
+        moving: bool,
+    },
     /// A seek that sends only `only`'s packets up to file position `after` (read already, the
     /// rest), then every selected track. Only to a server with `FEATURE_REREAD`.
     Reread {
@@ -784,6 +801,11 @@ pub fn write_client(w: &mut impl Write, msg: &ClientMsg) -> Result<usize> {
             TAG_SCRUB_HINT
         }
         ClientMsg::TellWaits => TAG_TELL_WAITS,
+        ClientMsg::ViewerAt { at, moving } => {
+            e.i64(at.0);
+            e.bool(*moving);
+            TAG_VIEWER_AT
+        }
         ClientMsg::Close => TAG_CLOSE,
         ClientMsg::Transform { track, kind } => {
             e.u32(*track);
@@ -858,6 +880,10 @@ pub fn read_client(r: &mut impl Read) -> Result<ClientMsg> {
         TAG_PREWARM_IDLE => ClientMsg::PrewarmIdle(d.bool()?),
         TAG_SCRUB_HINT => ClientMsg::ScrubHint { to: Us(d.i64()?) },
         TAG_TELL_WAITS => ClientMsg::TellWaits,
+        TAG_VIEWER_AT => ClientMsg::ViewerAt {
+            at: Us(d.i64()?),
+            moving: d.bool()?,
+        },
         TAG_CLOSE => ClientMsg::Close,
         TAG_TRANSFORM => {
             let track = d.u32()?;
@@ -1342,6 +1368,10 @@ mod tests {
                 after: u64::MAX,
             },
             ClientMsg::TellWaits,
+            ClientMsg::ViewerAt {
+                at: Us::from_secs(1234),
+                moving: true,
+            },
             ClientMsg::PrewarmIdle(true),
             ClientMsg::PrewarmIdle(false),
             ClientMsg::ScrubHint {

@@ -41,6 +41,8 @@ struct Room {
     landing: Vec<Vec<Range<Piece>>>,
     coming: Vec<Coming>,
     room: i64,
+    /// Open connections to each film's server.
+    open: usize,
 }
 
 impl Room {
@@ -52,6 +54,7 @@ impl Room {
             maps,
             coming: Vec::new(),
             room,
+            open: 4,
         }
     }
 
@@ -65,6 +68,7 @@ impl Room {
                 landing: &self.landing[i],
                 kept: self.readers[i].iter().any(|r| r.who == Who::Keeping),
                 not_now: false,
+                open: self.open,
             })
             .collect();
         let have: i64 = self.held.iter().map(|h| h.count() as i64).sum();
@@ -77,6 +81,7 @@ impl Room {
             room: self.room - have,
             closed: 0,
             good_bite: 1,
+            head_start: 8,
         })
     }
 
@@ -391,6 +396,65 @@ fn dragging_fetches_one_picture_and_not_what_comes_after() {
     let urgent: Vec<_> = p.fetch.iter().filter(|o| o.why.is_urgent()).collect();
     let pieces: usize = urgent.iter().map(|o| o.pieces.len()).sum();
     assert_eq!(pieces, r.maps[0].picture() as usize);
+}
+
+#[test]
+fn a_glance_at_the_index_does_not_stop_the_start_of_the_film() {
+    let mut r = Room::new(vec![FilmMap::without_index(4 << 30)], i64::MAX / 2);
+    let end = r.maps[0].pieces() - 1;
+    r.held[0].add(end);
+    let opening = |asked| Reader {
+        who: Who::Watching,
+        at: None,
+        asked: Some(asked),
+        lead: 0.0,
+    };
+    r.readers[0] = vec![opening(0)];
+    assert!(!r.ask().fetch.is_empty());
+    // The index is here already.
+    r.readers[0] = vec![opening(end)];
+    assert!(r.ask().call_off.is_empty());
+    // Nobody has the film open any more: only what is as good as here may finish.
+    r.readers[0].clear();
+    r.ask();
+    assert!(r.coming.iter().all(|c| c.order.pieces.len() == 1));
+}
+
+/// Between "stop waiting" and "read on from here", nobody seems to want the place.
+#[test]
+fn letting_go_of_the_scrub_bar_keeps_what_is_on_its_way() {
+    let mut r = Room::new(vec![a_film(1, 40.0)], i64::MAX / 2);
+    let place = r.maps[0].ahead(0, 3000.0).end;
+    let dragging = |asked| Reader {
+        who: Who::Dragging,
+        at: None,
+        asked,
+        lead: 0.0,
+    };
+    r.readers[0] = vec![dragging(Some(place))];
+    let first = r.ask().fetch[0].clone();
+    assert_eq!((first.pieces.start, first.why), (place, Why::Waiting));
+    r.readers[0] = vec![dragging(None)];
+    r.ask();
+    assert!(r.coming.iter().any(|c| c.order == first));
+    // Somewhere else is urgent: that goes first.
+    r.readers[0] = vec![dragging(Some(place + 1000))];
+    r.ask();
+    assert!(r.coming.iter().all(|c| c.order != first));
+}
+
+#[test]
+fn a_new_connection_does_not_get_what_the_open_one_brings_sooner() {
+    let mut r = Room::new(vec![a_film(1, 80.0)], i64::MAX / 2);
+    r.open = 1;
+    r.watch(0, 600.0);
+    r.readers[0][0].asked = None;
+    let p = r.ask();
+    assert_eq!(p.fetch[0].pieces.len(), 8);
+    assert_eq!(p.fetch[1].pieces.len(), 4);
+    // And it isn't cut short in favour of one either.
+    r.open = 0;
+    assert!(r.ask().cut_short.is_empty());
 }
 
 #[test]

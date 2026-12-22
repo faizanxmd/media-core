@@ -24,6 +24,7 @@ pub use reader::Reader;
 pub use sparse::{free_space, probe_punch_hole, CacheKey, ChunkState, ChunkTier, SparseFile};
 
 use crate::error::{Error, Result};
+use crate::time::Us;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -40,6 +41,8 @@ pub trait ByteSource: Send + Sync {
     /// Says what this reader reads for from now on, which decides how badly its bytes are
     /// wanted and how far ahead they are fetched.
     fn reads_as(&self, _who: Who) {}
+    /// Says which place of the film is on screen, and whether it moves.
+    fn viewer_at(&self, _at: Us, _moving: bool) {}
     /// Wakes every blocked read with `Error::Cancelled`; the source is unusable afterwards.
     fn cancel(&self) {}
     /// Wakes the reads blocked right now with `Error::Cancelled`, and only those: the reader

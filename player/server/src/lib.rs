@@ -58,6 +58,7 @@ pub mod pair;
 pub mod probe;
 pub mod profiles;
 pub mod releases;
+pub mod router;
 pub mod shadow;
 pub mod system;
 pub mod telemetry;
@@ -70,6 +71,7 @@ pub mod watch;
 
 pub use app::{App, CacheSettings};
 pub use auth::same_secret;
+pub use router::Router;
 
 use activity::{PlaybackGuard, StreamKind};
 use audio_decode::{PcmDecoder, Wake};
@@ -144,6 +146,8 @@ pub struct Config {
     pub activity_cooldown: Duration,
     /// The cloud disk cache (`MEDIA_CORE_CACHE*`, read by `CacheSettings::from_env`).
     pub cache: CacheSettings,
+    /// Where to ask what the others at home use of the internet line.
+    pub router: Router,
 }
 
 impl Config {
@@ -171,6 +175,7 @@ impl Config {
             deepseek_url: None,
             activity_cooldown: Duration::ZERO,
             cache: CacheSettings::default(),
+            router: Router::Off,
         }
     }
 }
@@ -260,6 +265,7 @@ impl Shared {
 
 pub struct Server {
     listener: TcpListener,
+    router: Router,
     shared: Arc<Shared>,
 }
 
@@ -335,6 +341,7 @@ impl Server {
         let app = Arc::new(app);
         Ok(Server {
             listener,
+            router: cfg.router,
             shared: Arc::new(Shared {
                 app,
                 shelf: Shelf::new(cfg.cache_films),
@@ -371,6 +378,14 @@ impl Server {
     /// Serves until `Handle::shutdown`.
     pub fn run(self) {
         saver(Arc::downgrade(&self.shared));
+        if let Some(house) = self.shared.app.cache.clone() {
+            let server = Arc::downgrade(&self.shared);
+            let over = move || {
+                let server = server.upgrade();
+                server.is_none_or(|s| s.stop.load(Ordering::Acquire))
+            };
+            router::watch(self.router.clone(), house, over);
+        }
         for s in self.listener.incoming() {
             if self.shared.stop.load(Ordering::Acquire) {
                 break;
@@ -639,7 +654,8 @@ pub fn features() -> u32 {
         | proto::FEATURE_REREAD
         | proto::FEATURE_PREWARM_IDLE
         | proto::FEATURE_SCRUB_HINT
-        | proto::FEATURE_WAITS;
+        | proto::FEATURE_WAITS
+        | proto::FEATURE_VIEWER_AT;
     if audio_decode::available() {
         f |= proto::FEATURE_AUDIO_PCM | proto::FEATURE_PCM_CHANNELS;
     }
@@ -1124,6 +1140,10 @@ fn requests(
                         a.cancel();
                     }
                     interrupt = true;
+                }
+                Ok(ClientMsg::ViewerAt { at, moving }) => {
+                    src.viewer_at(at, moving);
+                    continue;
                 }
                 Ok(ClientMsg::TellWaits) => wants_waits.store(true, Ordering::Relaxed),
                 Ok(ClientMsg::PrewarmIdle(idle)) => q.prewarm_idle = idle,

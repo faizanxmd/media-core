@@ -3,7 +3,7 @@
 //! the rest of the house when told to. The line itself can go dead too.
 
 use crate::film::Film;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -22,6 +22,8 @@ const PART: usize = 32 << 10;
 
 pub struct TorBox {
     pub api: SocketAddr,
+    /// The home's router, which tells how much comes in.
+    pub router: SocketAddr,
     weather: Arc<Weather>,
 }
 
@@ -39,6 +41,8 @@ struct Weather {
     /// Connections made to the servers films come from.
     connections: AtomicU64,
     sent: AtomicU64,
+    /// Everything that came in from the internet, as the router counts it.
+    came_in: AtomicU64,
     closed: AtomicBool,
 }
 
@@ -57,12 +61,18 @@ impl TorBox {
             first_is_dead: AtomicBool::new(false),
             connections: AtomicU64::new(0),
             sent: AtomicU64::new(0),
+            came_in: AtomicU64::new(0),
             closed: AtomicBool::new(false),
         });
         let films_at =
             [true, false].map(|first| listen(weather.clone(), move |s, w| w.serve_film(s, first)));
         let api = listen(weather.clone(), move |s, w| w.serve_api(s, films_at));
-        TorBox { api, weather }
+        let router = listen(weather.clone(), |s, w| w.serve_router(s));
+        TorBox {
+            api,
+            router,
+            weather,
+        }
     }
 
     /// From now on, for this long, not a byte: connections stay open and nothing comes.
@@ -88,6 +98,36 @@ impl TorBox {
 
     pub fn connections(&self) -> u64 {
         self.weather.connections.load(Relaxed)
+    }
+
+    /// Somebody else at home wants `mbps` for `secs`. Returns what they got, and how long each
+    /// thing they asked for stood in line, in ms.
+    pub fn someone_else(&self, mbps: f64, secs: f64) -> (f64, f64) {
+        let until = after(secs);
+        // Two connections, as a phone playing a video has.
+        let one = || {
+            let (mut next, mut got) = (Instant::now(), 0);
+            let mut stood = Duration::ZERO;
+            while Instant::now() < until {
+                let asked = Instant::now();
+                self.weather.turn(PART);
+                stood += asked.elapsed();
+                self.weather.came_in.fetch_add(PART as u64, Relaxed);
+                got += PART;
+                // What comes late is made up for, but not more than a second of it.
+                next += Duration::from_secs_f64(PART as f64 * 8.0 / 1e6 / (mbps / 2.0));
+                next = next.max(Instant::now() - Duration::from_secs(1));
+                sleep(next.saturating_duration_since(Instant::now()));
+            }
+            (got, stood.as_secs_f64())
+        };
+        let (got, stood) = std::thread::scope(|s| {
+            let other = s.spawn(one);
+            let (a, b) = (one(), other.join().unwrap());
+            (a.0 + b.0, a.1 + b.1)
+        });
+        let parts = (got / PART).max(1) as f64;
+        (got as f64 * 8.0 / 1e6 / secs, stood * 1000.0 / parts)
     }
 
     pub fn close(&self) {
@@ -261,9 +301,28 @@ impl Weather {
                 return false;
             }
             self.sent.fetch_add(n as u64, Relaxed);
+            // A film's bytes come wrapped: headers and encryption.
+            self.came_in.fetch_add(n as u64 * 105 / 100, Relaxed);
             at += n as u64;
         }
         true
+    }
+
+    fn serve_router(&self, mut out: TcpStream) {
+        let mut r = BufReader::new(out.try_clone().unwrap());
+        let Some((path, _)) = request(&mut r) else {
+            return;
+        };
+        let body = if path == "/about" {
+            "<service><serviceType>urn:schemas-upnp-org:service:WANCommonInterfaceConfig:1</serviceType><controlURL>/count</controlURL></service>".to_string()
+        } else {
+            let count = self.came_in.load(Relaxed) as u32;
+            format!("<NewTotalBytesReceived>{count}</NewTotalBytesReceived>")
+        };
+        // Reads the question to its end, or closing would cut the answer off.
+        let _ = out.set_read_timeout(Some(Duration::from_millis(20)));
+        let _ = r.read_to_end(&mut Vec::new());
+        let _ = write!(out, "HTTP/1.1 200 OK\r\n\r\n{body}");
     }
 
     fn serve_api(&self, mut out: TcpStream, films_at: [SocketAddr; 2]) {
