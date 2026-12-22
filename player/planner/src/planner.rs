@@ -25,6 +25,8 @@ const TAIL: Piece = 8;
 const A_LITTLE: Piece = 16;
 /// This many hands stay free for someone who is waiting.
 const SPARE_HANDS: usize = 2;
+/// And this many of those one film may have.
+const SPARE_FOR_FILM: usize = 1;
 /// Dropping goes in batches of at least this many pieces, when there are.
 const DROP_AT_ONCE: usize = 64;
 
@@ -151,6 +153,8 @@ pub struct House<'a> {
     pub coming: &'a [Coming],
     /// How many downloads may run at once.
     pub hands: usize,
+    /// The most of them for one film: servers ask for no more connections than this to a link.
+    pub hands_per_film: usize,
     /// How many of them already fill the line. For what is urgent no more than this: they
     /// would only take the line from the piece needed first.
     pub fill: usize,
@@ -204,6 +208,10 @@ pub fn plan(house: &House) -> Plan {
         .map(|&i| bringing(i))
         .collect();
     let mut hands = staying.len();
+    let mut for_film = vec![0; house.films.len()];
+    for &i in &staying {
+        for_film[house.coming[i].order.film] += 1;
+    }
     let mut working = busy.len();
     let mut room = house.room;
     room -= staying
@@ -217,18 +225,22 @@ pub fn plan(house: &House) -> Plan {
     };
     'wishes: for wish in &wishes {
         let urgent = wish.why.is_urgent();
-        let most = if urgent {
-            house.hands
-        } else {
-            house.hands.saturating_sub(SPARE_HANDS).max(1)
+        let spared = |all: usize, spare: usize| {
+            if urgent {
+                all
+            } else {
+                all.saturating_sub(spare).max(1)
+            }
         };
+        let most = spared(house.hands, SPARE_HANDS);
+        let most_for_film = spared(house.hands_per_film, SPARE_FOR_FILM);
         let film = &house.films[wish.film];
         if film.not_now {
             continue;
         }
         let bite = wish.why.bite(house.good_bite);
         let mut from = wish.pieces.start;
-        while hands < most {
+        while hands < most && for_film[wish.film] < most_for_film {
             let within = from..wish.pieces.end;
             let Some(run) = next_run(film.held, &busy, wish.film, within, bite) else {
                 continue 'wishes;
@@ -255,6 +267,7 @@ pub fn plan(house: &House) -> Plan {
             }
             room -= run.len() as i64;
             hands += 1;
+            for_film[wish.film] += 1;
             working += 1;
             from = run.end;
             busy.push((wish.film, run.clone()));

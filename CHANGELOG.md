@@ -4,6 +4,7 @@
 - TorBox films: one planner now decides what to fetch for everyone in the house. The place on screen comes first, then what plays next, then scrub pictures and copies. Far jumps start in about a second instead of three on a 100 Mbps line, and a skip that is already on disk is instant.
 - TorBox films: when TorBox goes quiet, playback waits and keeps trying instead of stopping with an error, and the TV and Mac say they are waiting for the internet.
 - TorBox films carry on sooner after the internet drops out: the engine remembers where TorBox's servers are instead of looking them up again each time.
+- TorBox films: when the server a film comes from stops answering, the engine gets a new link and carries on from another server within seconds. It also opens at most four connections per film, as TorBox asks, and no longer keeps knocking on a server that doesn't answer.
 - TV: the connection check in Settings says up to which bitrate files play well, instead of only "too slow".
 - Scrub pictures of TorBox films arrive roughly first, a few across the whole film and then the ones between, and show up while you watch. Until a place has its own picture, one from nearby stands in while you scrub.
 - Keeping a TorBox film on the server finishes the part already streamed instead of downloading it again, and it stays the same title with its progress and scrub pictures.

@@ -181,6 +181,28 @@ impl Night<'_> {
         self.gave_up(&v, since);
     }
 
+    /// The film's server stops answering for good, in the middle of a lot of skipping.
+    fn server_lost(&mut self) {
+        let film = self.films.usual.clone();
+        let (h, url) = self.home(&film, USUAL_LINE);
+        let v = Viewer::play(&url, 0.0);
+        v.started(0.0);
+        let before = h.torbox.connections();
+        for n in 0..10 {
+            v.jump(self.place(n));
+            wait(2.0);
+        }
+        let made = h.torbox.connections() - before;
+        self.note("connections made in 10 jumps", made as f64);
+        h.torbox.lose_server();
+        let (before, since) = (h.torbox.connections(), v.since_play());
+        self.landing("jump", v.jump(self.place(10)));
+        self.freezes("after the jump", v.sit(12.0));
+        let made = h.torbox.connections() - before;
+        self.note("connections made after it was lost", made as f64);
+        self.gave_up(&v, since);
+    }
+
     fn drag(&mut self, url: &str, places: Vec<f64>) {
         let v = Viewer::play(url, 0.0);
         v.started(0.0);
@@ -364,6 +386,9 @@ fn scenes() -> Vec<Scene> {
         }),
         ("busy for 5 s at a jump", 3, |n| n.busy(5.0)),
         ("busy for 15 s at a jump", 3, |n| n.busy(15.0)),
+        ("the film's server lost for good at a jump", 3, |n| {
+            n.server_lost()
+        }),
         ("thumbnails, nobody watching", 2, |n| {
             n.thumbnails(45.0, false, None)
         }),

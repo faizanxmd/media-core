@@ -21,8 +21,12 @@ const STEP: usize = 64 << 10;
 const SILENCE: Duration = Duration::from_secs(8);
 /// How long to wait before asking again after something went wrong: first, and at most.
 const AGAIN: (u64, u64) = (150, 1000);
+/// The same, at most, when the server itself says no.
+const AGAIN_AFTER_NO: u64 = 2000;
+/// A server that has been asked for this long without a byte: a new link may lead to another.
+pub(super) const DEAD: Duration = Duration::from_secs(3);
 /// A link is asked for again at most this often.
-const RENEW_EVERY: Duration = Duration::from_secs(10);
+pub(super) const RENEW_EVERY: Duration = Duration::from_secs(10);
 /// A connection's speed is taken over this many seconds.
 const SPEED_OVER: f64 = 0.3;
 /// How many redirects in a row are followed.
@@ -101,6 +105,7 @@ impl Shared {
                 let headers = f.link.headers_for(&url);
                 (j.film, url, headers, from, to, f.connect_timeout, j.again)
             };
+            self.knock(film);
             let asked = Instant::now();
             let request = Request {
                 url: &url,
@@ -143,6 +148,12 @@ impl Shared {
                     return;
                 }
             }
+        }
+    }
+
+    fn knock(&self, film: u64) {
+        if let Some(f) = self.lock().films.get_mut(&film) {
+            f.knocking.get_or_insert_with(Instant::now);
         }
     }
 
@@ -212,6 +223,7 @@ impl Shared {
                 return Ok(());
             };
             f.last_byte = Instant::now();
+            (f.knocking, f.knocks) = (None, 0);
             f.failures = 0;
             f.trouble = None;
             f.meter.add(n);
@@ -277,10 +289,13 @@ impl Shared {
             f.stats.reconnects += 1;
             if e.is_transient() {
                 f.failures += 1;
-                let busy = matches!(e, Error::Http(_));
+                let refused =
+                    matches!(&e, Error::Io(e) if e.kind() == std::io::ErrorKind::ConnectionRefused);
+                let busy = refused || matches!(e, Error::Http(_));
+                let most = if busy { AGAIN_AFTER_NO } else { AGAIN.1 };
                 let alone = f.last_byte.elapsed() > Duration::from_secs(1);
                 if busy || alone || f.failures > 3 {
-                    let wait = (AGAIN.0 << f.failures.min(5)).min(AGAIN.1);
+                    let wait = (AGAIN.0 << f.failures.min(5)).min(most);
                     f.not_until = Some(Instant::now() + Duration::from_millis(wait));
                 }
                 let first = f.failures == 1;
@@ -291,7 +306,7 @@ impl Shared {
                 return;
             }
         }
-        if !matches!(e, Error::Refused(_)) || !self.renew(film, url) {
+        if !matches!(e, Error::Refused(_)) || !self.renew(film, url, "the link had expired") {
             let mut s = self.lock();
             s.note(film, Kind::Trouble, format!("given up: {e}"));
             if let Some(f) = s.films.get_mut(&film) {
@@ -300,9 +315,36 @@ impl Shared {
         }
     }
 
+    /// The film's server hasn't sent a byte for a while: gets a new link, which may lead to one
+    /// that works. When there is none, the old one is asked on.
+    pub(super) fn leave_dead_server(&self, film: u64, url: &Url) {
+        let renewed = self.renew(film, url, "the server stopped answering");
+        let mut s = self.lock();
+        let Some(f) = s.films.get_mut(&film) else {
+            return;
+        };
+        f.leaving = false;
+        if !renewed || f.knocking.is_none() {
+            return;
+        }
+        (f.knocking, f.knocks) = (None, 0);
+        // Whoever still waits for the old server need not.
+        let stuck = |j: &Job| j.film == film && j.taken;
+        for sock in s
+            .jobs
+            .iter()
+            .filter(|j| stuck(j))
+            .filter_map(|j| j.sock.as_ref())
+        {
+            abort(sock);
+        }
+        s.jobs.retain(|j| !stuck(j));
+        self.ask(&mut s);
+    }
+
     /// The link `failed` was refused: gets a new one, checks it is the same file, and uses it
     /// from now on. False when there is none to be had.
-    fn renew(&self, film: u64, failed: &Url) -> bool {
+    fn renew(&self, film: u64, failed: &Url, why: &str) -> bool {
         let (link, size, connect_timeout) = {
             let mut s = self.lock();
             let Some(f) = s.films.get_mut(&film) else {
@@ -337,7 +379,7 @@ impl Shared {
             Ok((link, len)) if len == size => {
                 f.link = link;
                 f.not_until = None;
-                (true, "the link had expired; got a new one".into())
+                (true, format!("{why}; got a new link"))
             }
             Ok(_) => (false, "the new link is to another file".into()),
             Err(e) => (false, format!("no new link: {e}")),

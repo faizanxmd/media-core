@@ -34,6 +34,10 @@ struct Weather {
     busy_until: Mutex<Instant>,
     /// When the line last went dead, and until when.
     down: Mutex<(Instant, Instant)>,
+    /// The server films came from so far never answers again; new links lead to another one.
+    first_is_dead: AtomicBool,
+    /// Connections made to the servers films come from.
+    connections: AtomicU64,
     sent: AtomicU64,
     closed: AtomicBool,
 }
@@ -50,10 +54,13 @@ impl TorBox {
             silent_until: Mutex::new(now),
             busy_until: Mutex::new(now),
             down: Mutex::new((now, now)),
+            first_is_dead: AtomicBool::new(false),
+            connections: AtomicU64::new(0),
             sent: AtomicU64::new(0),
             closed: AtomicBool::new(false),
         });
-        let films_at = listen(weather.clone(), |s, w| w.serve_film(s));
+        let films_at =
+            [true, false].map(|first| listen(weather.clone(), move |s, w| w.serve_film(s, first)));
         let api = listen(weather.clone(), move |s, w| w.serve_api(s, films_at));
         TorBox { api, weather }
     }
@@ -72,6 +79,15 @@ impl TorBox {
     /// From now on, for this long, every request is answered "busy" and open ones are cut.
     pub fn be_busy(&self, secs: f64) {
         *self.weather.busy_until.lock().unwrap() = after(secs);
+    }
+
+    /// The server the films come from stops answering, for good. A new link leads to another.
+    pub fn lose_server(&self) {
+        self.weather.first_is_dead.store(true, Relaxed);
+    }
+
+    pub fn connections(&self) -> u64 {
+        self.weather.connections.load(Relaxed)
     }
 
     pub fn close(&self) {
@@ -154,15 +170,17 @@ impl Weather {
         at
     }
 
-    /// Waits out a silence, or a dead line.
-    fn quiet(&self, born: Instant) {
+    /// Waits out a silence, or a dead line; on a dead server, for ever.
+    fn quiet(&self, born: Instant, first: bool) {
         loop {
+            let dead = first && self.first_is_dead.load(Relaxed);
             let until = (*self.silent_until.lock().unwrap()).max(self.back(born));
             let left = until.saturating_duration_since(Instant::now());
-            if left.is_zero() || self.closed.load(Relaxed) {
+            if left.is_zero() && !dead || self.closed.load(Relaxed) {
                 return;
             }
-            sleep(left.min(Duration::from_millis(100)));
+            let most = Duration::from_millis(100);
+            sleep(if dead { most } else { left.min(most) });
         }
     }
 
@@ -181,14 +199,15 @@ impl Weather {
         sleep(until.saturating_duration_since(Instant::now()));
     }
 
-    fn serve_film(&self, mut out: TcpStream) {
+    fn serve_film(&self, mut out: TcpStream, first: bool) {
+        self.connections.fetch_add(1, Relaxed);
         let _ = out.set_nodelay(true);
         let mut r = BufReader::new(out.try_clone().unwrap());
         let mut wait = FIRST;
         let born = Instant::now();
         while let Some((path, range)) = request(&mut r) {
             sleep(std::mem::replace(&mut wait, AGAIN));
-            self.quiet(born);
+            self.quiet(born, first);
             if self.busy() {
                 let _ = out.write_all(
                     b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -210,7 +229,7 @@ impl Weather {
                 film.bytes
             );
             if out.write_all(head.as_bytes()).is_err()
-                || !self.send(film, from..to + 1, born, &mut out)
+                || !self.send(film, from..to + 1, (born, first), &mut out)
             {
                 return;
             }
@@ -221,14 +240,14 @@ impl Weather {
         &self,
         film: &Film,
         bytes: std::ops::Range<u64>,
-        born: Instant,
+        (born, first): (Instant, bool),
         out: &mut TcpStream,
     ) -> bool {
         let (mut at, end) = (bytes.start, bytes.end);
         let mut buf = vec![0u8; PART];
         let mut mine = Instant::now();
         while at < end {
-            self.quiet(born);
+            self.quiet(born, first);
             if self.busy() || self.closed.load(Relaxed) {
                 return false;
             }
@@ -247,7 +266,7 @@ impl Weather {
         true
     }
 
-    fn serve_api(&self, mut out: TcpStream, films_at: SocketAddr) {
+    fn serve_api(&self, mut out: TcpStream, films_at: [SocketAddr; 2]) {
         let mut r = BufReader::new(out.try_clone().unwrap());
         let Some((path, _)) = request(&mut r) else {
             return;
@@ -270,7 +289,8 @@ impl Weather {
         };
         let data = if path.contains("/requestdl") {
             format!(
-                r#""http://{films_at}/film/{}""#,
+                r#""http://{}/film/{}""#,
+                films_at[usize::from(self.first_is_dead.load(Relaxed))],
                 asked("torrent_id=").unwrap() - 1
             )
         } else if let Some(id) = asked("id=") {

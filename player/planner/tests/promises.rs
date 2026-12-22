@@ -72,6 +72,7 @@ impl Room {
             films: &films,
             coming: &self.coming,
             hands: 6,
+            hands_per_film: 4,
             fill: 3,
             room: self.room - have,
             closed: 0,
@@ -103,6 +104,13 @@ impl Room {
             busy.push(o.clone());
         }
         assert!(busy.len() <= 6, "more downloads than hands");
+        for film in 0..self.maps.len() {
+            let its = busy.iter().filter(|b| b.film == film).count();
+            assert!(
+                its <= 4,
+                "more downloads of one film than its server allows"
+            );
+        }
         assert_eq!(p.now_for.len(), self.coming.len());
         for &(f, piece) in &p.drop {
             for r in &self.readers[f] {

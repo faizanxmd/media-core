@@ -3,11 +3,12 @@
 
 use crate::common::*;
 use coreplayer::io::{
-    ByteSource, CacheKey, FilmReader, House, HouseConfig, HttpOptions, KeyPicture, OpenFilm, Who,
+    ByteSource, CacheKey, FilmReader, House, HouseConfig, HttpOptions, KeyPicture, OpenFilm, Renew,
+    Who,
 };
 use coreplayer::Error;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const MB: u64 = 1 << 20;
@@ -409,4 +410,70 @@ fn every_byte_is_right_whatever_the_server_does() {
             }
         });
     }
+}
+
+/// A film whose link leads to `old`; asked for a new one, the answer is `new`.
+fn open_renewable(house: &House, old: &Server, new: &Server, size: u64) -> Arc<OpenFilm> {
+    let fresh = new.url.clone();
+    let http = HttpOptions {
+        read_timeout: Duration::from_secs(20),
+        renew: Some(Renew(Arc::new(move || Ok(fresh.clone())))),
+        ..HttpOptions::default()
+    };
+    house.open(key(size), &old.url, http).unwrap()
+}
+
+#[test]
+fn a_server_that_stops_answering_is_left_for_another() {
+    for (name, fault) in [("mute", Mood::Silent), ("shut", Mood::Hangs)] {
+        let dir = Dir::new(name);
+        let data = Arc::new(pattern(24 << 20));
+        let size = data.len() as u64;
+        let old = serve(data.clone(), Mood::KeepAlive);
+        let new = serve(data.clone(), Mood::KeepAlive);
+        let house = dir.house(100);
+        let film = open_renewable(&house, &old, &new, size);
+        let r = film.reader(Who::Watching);
+        old.fault(Some(fault));
+        let before = *old.connections.lock().unwrap();
+        let began = Instant::now();
+        check(&r, &data, 12 * MB, MB);
+        let took = began.elapsed();
+        assert!(took < Duration::from_secs(8), "{name}: {took:?}");
+        assert!(!new.asked.lock().unwrap().is_empty());
+        let knocked = *old.connections.lock().unwrap() - before;
+        assert!(
+            knocked <= 12,
+            "{name}: {knocked} connections to a dead server"
+        );
+    }
+}
+
+#[test]
+fn without_a_new_link_the_old_server_is_asked_until_it_answers() {
+    let dir = Dir::new("no-new-link");
+    let data = Arc::new(pattern(24 << 20));
+    let old = serve(data.clone(), Mood::KeepAlive);
+    let house = dir.house(100);
+    let tries = Arc::new(Mutex::new(0));
+    let count = tries.clone();
+    let http = HttpOptions {
+        renew: Some(Renew(Arc::new(move || {
+            *count.lock().unwrap() += 1;
+            Err(Error::Http("no internet".into()))
+        }))),
+        ..HttpOptions::default()
+    };
+    let film = house.open(key(data.len() as u64), &old.url, http).unwrap();
+    let r = film.reader(Who::Watching);
+    old.fault(Some(Mood::Hangs));
+    let fault = old.fault.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(6));
+        *fault.lock().unwrap() = None;
+    });
+    let began = Instant::now();
+    check(&r, &data, 12 * MB, MB);
+    assert!(began.elapsed() < Duration::from_secs(10));
+    assert_eq!(*tries.lock().unwrap(), 1);
 }

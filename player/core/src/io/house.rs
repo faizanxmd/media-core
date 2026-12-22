@@ -33,6 +33,8 @@ pub use planner::planner::Who;
 const LOOK_EVERY: Duration = Duration::from_millis(250);
 /// A download with nothing arriving for this long is quiet: at least, and at most.
 const QUIET: (f64, f64) = (1.0, 3.0);
+/// The same, at most, while nothing comes at all.
+const QUIET_AT_MOST: f64 = 4.0;
 /// A read that waits says so this often.
 const TELL_EVERY: Duration = Duration::from_secs(2);
 /// A film the server refused is asked for again after this, if anyone still wants it.
@@ -54,6 +56,8 @@ pub struct HouseConfig {
     pub memory: usize,
     /// How many downloads run at once.
     pub hands: usize,
+    /// The most of them for one film.
+    pub hands_per_film: usize,
 }
 
 impl HouseConfig {
@@ -64,6 +68,8 @@ impl HouseConfig {
             min_free_bytes: 4 << 30,
             memory: 96 << 20,
             hands: 6,
+            // What TorBox asks for.
+            hands_per_film: 4,
         }
     }
 
@@ -74,6 +80,7 @@ impl HouseConfig {
             min_free_bytes: 0,
             memory,
             hands: 4,
+            hands_per_film: 4,
         }
     }
 }
@@ -221,6 +228,12 @@ pub(super) struct Film {
     pub refused: Option<(Error, Instant)>,
     pub renewed: Option<Instant>,
     pub renewing: bool,
+    /// Its server is dead, and a new link is on its way.
+    pub leaving: bool,
+    /// Since when its server has been asked without sending a byte.
+    pub knocking: Option<Instant>,
+    /// How often another connection was tried in that time.
+    pub knocks: u32,
     pub last_byte: Instant,
     pub journal: Journal,
     pub stats: SourceStats,
@@ -336,17 +349,44 @@ fn think(shared: Arc<Shared>) {
 fn look(shared: &Arc<Shared>, s: &mut State) {
     let now = Instant::now();
     let quiet_after = (s.line.reply * 3.0).clamp(QUIET.0, QUIET.1);
+    for (id, f) in &mut s.films {
+        // Nobody is asking any more, and nothing went wrong.
+        if f.failures == 0 && !s.jobs.iter().any(|j| j.film == *id) {
+            (f.knocking, f.knocks) = (None, 0);
+        }
+        let dead = f.knocking.is_some_and(|t| t.elapsed() > fetcher::DEAD);
+        let lately = f
+            .renewed
+            .is_some_and(|t| t.elapsed() < fetcher::RENEW_EVERY);
+        if dead && !lately && !f.leaving && f.link.renew.is_some() {
+            f.leaving = true;
+            let (shared, film, url) = (shared.clone(), *id, f.link.url.clone());
+            std::thread::spawn(move || shared.leave_dead_server(film, &url));
+        }
+    }
     let mut went_quiet = Vec::new();
     for j in &mut s.jobs {
-        let quiet = j.taken && now.duration_since(j.sign).as_secs_f64() > quiet_after;
+        // While nothing comes at all, each further try waits longer than the last: a server in
+        // trouble isn't helped by more and more connections, and may shut us out for them.
+        let knocks = s.films.get(&j.film).map_or(0, |f| f.knocks);
+        let patience = (quiet_after * f64::from(1u32 << knocks.min(2))).min(QUIET_AT_MOST);
+        // Once quiet it stays so until something arrives.
+        let after = if j.quiet { quiet_after } else { patience };
+        let quiet = j.taken && now.duration_since(j.sign).as_secs_f64() > after;
         if quiet && !j.quiet {
             went_quiet.push(j.film);
         }
         j.quiet = quiet;
     }
-    for film in went_quiet {
-        if let Some(f) = s.films.get_mut(&film) {
+    for film in &went_quiet {
+        if let Some(f) = s.films.get_mut(film) {
             f.upstream.timeouts += 1;
+        }
+    }
+    went_quiet.dedup();
+    for film in &went_quiet {
+        if let Some(f) = s.films.get_mut(film) {
+            f.knocks += 1;
         }
     }
 
@@ -409,6 +449,7 @@ fn look(shared: &Arc<Shared>, s: &mut State) {
         films: &films,
         coming: &coming,
         hands: shared.cfg.hands,
+        hands_per_film: shared.cfg.hands_per_film,
         // Two are enough while replies are quick; waiting for slow ones takes more.
         fill: 2 + (s.line.reply / 0.06).ceil() as usize,
         room: space.free,
@@ -649,6 +690,9 @@ impl House {
                 refused: None,
                 renewed: None,
                 renewing: false,
+                leaving: false,
+                knocking: None,
+                knocks: 0,
                 last_byte: Instant::now(),
                 journal: Journal::default(),
                 stats: SourceStats::default(),
