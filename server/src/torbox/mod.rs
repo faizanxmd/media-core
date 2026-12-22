@@ -1727,7 +1727,7 @@ fn spot_ratio(film: &mut dyn Demuxer, media: &Value) -> Option<(f64, f64)> {
     } else {
         300.0
     };
-    let said = crate::pictures::making::crop_at(film, shared::Us::from_secs(at as i64))?;
+    let said = crate::pictures::making::black_bars_at(film, shared::Us::from_secs(at as i64))?;
     Some((parse_cropdetect(&said)?, at))
 }
 

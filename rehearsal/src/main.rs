@@ -12,6 +12,7 @@ mod viewer;
 
 use film::Film;
 use home::{place, Home, Line, OFFLINE};
+use server::pictures::worker::make_missing;
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -337,7 +338,7 @@ fn maker(h: &Home, began: Instant, secs: f64) {
     let app = h.server.app().clone();
     let done = move || began.elapsed().as_secs_f64() >= secs;
     while began.elapsed().as_secs_f64() < secs {
-        app.generate_thumbs_v2(&done);
+        make_missing(&app, &done);
         wait(0.5);
     }
 }

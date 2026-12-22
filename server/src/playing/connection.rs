@@ -397,7 +397,7 @@ fn serve(shared: &Arc<Shared>, conn_id: u64, sock: &TcpStream) -> Result<()> {
     }
     if let Some(stored) = &stored {
         let man = &media.manifest;
-        let pictures = app.wants_scrub_strip(film.file_id.as_deref());
+        let pictures = app.scrub.wanted(film.file_id.as_deref());
         stored.indexed(&man.index, man.info.duration, pictures);
     }
     start.warmth = warmth.name();
@@ -407,7 +407,8 @@ fn serve(shared: &Arc<Shared>, conn_id: u64, sock: &TcpStream) -> Result<()> {
     let pictures = pictures.and_then(|file_id| {
         let man = &media.manifest;
         let len = src.len().unwrap_or(0);
-        app.thumb_capture
+        app.scrub
+            .capture
             .session(file_id, &man.info, &man.keyframes, len)
     });
     let mut tracker = Tracker {

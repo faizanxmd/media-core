@@ -3,6 +3,7 @@
 ## [Unreleased]
 - Films get onto the server one way now: "keep on server" for a TorBox film. Downloading web links, magnets and archives is gone from the server, the web page, the phone and the Mac, and aria2 and 7z aren't needed any more. `--aria2-url` and `--aria2-secret` are gone too: take them out of the service before upgrading.
 - Deleting a film from the server no longer takes another film along that is in the same folder.
+- Scrub pictures made by the very first server are no longer used. The server makes new ones for those films while nobody watches, and a scrub then lands exactly on the picture shown. Apps from before that need an update.
 - Web manager: a title that is both on the server and in TorBox now offers "Fix match" and "Delete from server" too. Watch progress lives in one place only, the library database; an older `watch.json` is read once and left alone.
 - A film being saved carries on by itself when the server restarts while it moves into the library, and trying a failed one again uses what already arrived.
 - TorBox films: one planner now decides what to fetch for everyone in the house. The place on screen comes first, then what plays next, then scrub pictures and copies. Far jumps start in about a second instead of three on a 100 Mbps line, and a skip that is already on disk is instant.

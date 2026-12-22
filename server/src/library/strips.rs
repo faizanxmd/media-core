@@ -10,8 +10,6 @@ use rusqlite::{params, Connection};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ThumbJob {
     pub file_id: String,
-    /// The app ids the file is shown under (a library file's `path_id`, a cloud id).
-    pub app_ids: Vec<String>,
     /// The library copy when there is one, else the file at TorBox.
     pub place: Place,
 }
@@ -79,15 +77,5 @@ fn thumb_job(c: &Connection, id: String) -> Result<Option<ThumbJob>> {
             _ => {}
         }
     }
-    let Some(place) = disk.or(cloud) else {
-        return Ok(None);
-    };
-    let mut st =
-        c.prepare_cached("SELECT v1_id FROM v1_aliases WHERE file_id = ?1 ORDER BY rowid")?;
-    let rows = st.query_map([&id], |r| r.get(0))?;
-    Ok(Some(ThumbJob {
-        app_ids: rows.collect::<rusqlite::Result<_>>()?,
-        file_id: id,
-        place,
-    }))
+    Ok(disk.or(cloud).map(|place| ThumbJob { file_id: id, place }))
 }

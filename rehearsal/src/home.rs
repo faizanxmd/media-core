@@ -4,6 +4,7 @@
 use crate::film::Film;
 use crate::torbox::TorBox;
 use server::json::{self, Value};
+use server::pictures::{strip, unfinished};
 use server::{Config, Handle, Router, Server};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -134,16 +135,11 @@ impl Home {
         let v2 = app.v2_dir().unwrap();
         let file = app.library.by_app_id(film).unwrap().unwrap().file;
         let id = file.unwrap().id;
-        if let Some(h) = server::pictures::making::read_mct2_header(
-            &server::pictures::making::strip_path(&v2, &id),
-        ) {
-            return (h.frames, h.frames);
+        if let Some(n) = strip::count_at(&strip::strip_path(&v2, &id)) {
+            return (n, n);
         }
-        server::pictures::making::checkpoint_info(
-            &server::pictures::making::part_path(&v2, &id),
-            Some(&id),
-        )
-        .map_or((0, 0), |(_, c)| (c.frames, c.total))
+        let so_far = unfinished::progress(&unfinished::part_path(&v2, &id));
+        so_far.map_or((0, 0), |p| (p.pictures, p.total))
     }
 }
 

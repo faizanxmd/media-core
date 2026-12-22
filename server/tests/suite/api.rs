@@ -617,10 +617,9 @@ fn playback_sequences_are_scoped_to_the_viewer_and_episode() {
     assert!(place(&core, "default", &first).is_none());
 }
 
-/// The film's strip is made with each picture's time (`MCT2`); apps that ask for `v=2` get
-/// it, the rest the same pictures as `MCT1`.
+/// Each picture comes with its exact time, so a scrub lands on the very picture shown.
 #[test]
-fn scrub_strips_carry_their_times_to_apps_that_ask() {
+fn scrub_strips_carry_their_times() {
     let _one_at_a_time = util::ffmpeg_lock();
     if std::process::Command::new("ffmpeg")
         .arg("-version")
@@ -633,16 +632,11 @@ fn scrub_strips_carry_their_times_to_apps_that_ask() {
     let (_lib, core, http) = setup(|_| {});
     let id = film_id();
     let a = http.addr();
-    let path = format!("/api/v1/thumbs/{id}");
-    assert!(core.app().generate_thumbs_v2(&|| false) >= 1);
-    let v2 = get(a, &format!("{path}?v=2"), Some(KEY));
-    assert_eq!(v2.status, 200);
-    let s = server::pictures::strip::decode(&v2.body).expect("a strip");
-    let pts = s.pts_us.clone().expect("MCT2, with times");
+    assert!(server::pictures::worker::make_missing(core.app(), &|| false) >= 1);
+    let strip = get(a, &format!("/api/v1/thumbs/{id}?v=2"), Some(KEY));
+    assert_eq!(strip.status, 200);
+    let pictures = server::pictures::strip::read(&strip.body).expect("a strip");
+    let times: Vec<i64> = pictures.iter().map(|p| p.0).collect();
     // clip.mkv (20.005 s) has a keyframe every 2 s from 5 ms: nearest 0, 10 and 20 s.
-    assert_eq!(pts, vec![5_000, 10_005_000, 18_005_000]);
-    let v1 = get(a, &path, Some(KEY));
-    assert_eq!(v1.status, 200);
-    assert_eq!(v1.body, server::pictures::strip::as_mct1(&v2.body).unwrap());
-    assert_eq!(&v1.body[..4], b"MCT1");
+    assert_eq!(times, [5_000, 10_005_000, 18_005_000]);
 }

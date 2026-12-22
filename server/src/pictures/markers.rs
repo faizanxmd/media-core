@@ -15,7 +15,7 @@
 use crate::disk::save_whole;
 use crate::json::{self, Value};
 use crate::library::folder::{Catalog, Item, Kind};
-use crate::pictures::strip::{polite_ffmpeg, run_preemptible, RunOutcome};
+use crate::pictures::ffmpeg;
 use crate::playing::audio_decode;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -487,20 +487,8 @@ pub fn chromaprint_available() -> bool {
 }
 
 /// The raw chromaprint of `secs` of `file`'s first sound from `from` s.
-pub fn fingerprint(file: &Path, from: f64, secs: f64) -> Option<Vec<u32>> {
-    match fingerprint_unless(file, from, secs, &|| false) {
-        Step::Ok(v) => Some(v),
-        Step::Failed | Step::Preempted => None,
-    }
-}
-
-fn fingerprint_unless(
-    file: &Path,
-    from: f64,
-    secs: f64,
-    busy: &dyn Fn() -> bool,
-) -> Step<Vec<u32>> {
-    let mut cmd = polite_ffmpeg();
+fn fingerprint(file: &Path, from: f64, secs: f64, busy: &dyn Fn() -> bool) -> Step<Vec<u32>> {
+    let mut cmd = ffmpeg::quiet();
     cmd.args(["-loglevel", "error"])
         .args([
             "-ss",
@@ -512,9 +500,9 @@ fn fingerprint_unless(
         .arg(file)
         .args(["-map", "0:a:0", "-vn", "-sn", "-dn", "-ac", "1"])
         .args(["-f", "chromaprint", "-fp_format", "raw", "-"]);
-    let out = match run_preemptible(&mut cmd, true, false, busy) {
-        Ok(RunOutcome::Done(out)) => out,
-        Ok(RunOutcome::Preempted) => return Step::Preempted,
+    let out = match ffmpeg::run(&mut cmd, None, None, busy) {
+        Ok(Some(out)) => out,
+        Ok(None) => return Step::Preempted,
         Err(_) => return Step::Failed,
     };
     if !out.status.success() || out.stdout.len() < 4 {
@@ -542,15 +530,8 @@ pub fn duration_of(file: &Path) -> Option<f64> {
 /// Black pictures and silence in `file` from `from` s on (seconds into the file).
 /// Runs accurate low-resolution tail analysis (never `-skip_frame:v nokey` + `fps=`
 /// duplication, which inflates a single dark keyframe into a multi-second black span).
-pub fn cues(file: &Path, from: f64) -> Option<(Vec<Span>, Vec<Span>)> {
-    match cues_unless(file, from, &|| false) {
-        Step::Ok(v) => Some(v),
-        Step::Failed | Step::Preempted => None,
-    }
-}
-
-fn cues_unless(file: &Path, from: f64, busy: &dyn Fn() -> bool) -> Step<(Vec<Span>, Vec<Span>)> {
-    let mut cmd = polite_ffmpeg();
+fn cues(file: &Path, from: f64, busy: &dyn Fn() -> bool) -> Step<(Vec<Span>, Vec<Span>)> {
+    let mut cmd = ffmpeg::quiet();
     cmd.args(["-loglevel", "info", "-ss", &format!("{from:.3}"), "-i"])
         .arg(file)
         .args(["-map", "0:V:0?", "-map", "0:a:0?", "-sn", "-dn"])
@@ -563,9 +544,9 @@ fn cues_unless(file: &Path, from: f64, busy: &dyn Fn() -> bool) -> Step<(Vec<Spa
             "null",
             "-",
         ]);
-    let out = match run_preemptible(&mut cmd, false, true, busy) {
-        Ok(RunOutcome::Done(out)) => out,
-        Ok(RunOutcome::Preempted) => return Step::Preempted,
+    let out = match ffmpeg::run(&mut cmd, None, None, busy) {
+        Ok(Some(out)) => out,
+        Ok(None) => return Step::Preempted,
         Err(_) => return Step::Failed,
     };
     if !out.status.success() {
@@ -621,8 +602,8 @@ fn key_of(it: &Item) -> Option<String> {
     Some(it.file.as_ref()?.to_str()?.to_string())
 }
 
-/// Drops any cached entry that does not belong to an episode in `cat` (such as stale v1
-/// movie markers). Returns `true` if at least one entry was removed.
+/// Drops any cached entry that does not belong to an episode in `cat` (films had
+/// some once). Returns `true` if at least one entry was removed.
 pub fn prune_non_episodes(entries: &mut HashMap<String, Entry>, cat: &Catalog) -> bool {
     let valid: std::collections::HashSet<String> = cat
         .items()
@@ -737,7 +718,7 @@ impl Markers {
                 if !need_fp[i] {
                     continue;
                 }
-                match print_of_unless(e, &dir, busy) {
+                match print_of(e, &dir, busy) {
                     Step::Ok(p) => prints[i] = Some(p),
                     Step::Failed => {}
                     Step::Preempted => {
@@ -777,7 +758,7 @@ impl Markers {
                     if let Some(dur) = dur {
                         let from = (dur - cue_window(e.kind, dur)).max(0.0);
                         if let Some(f) = e.file.as_deref() {
-                            match cues_unless(f, from, busy) {
+                            match cues(f, from, busy) {
                                 Step::Ok((b, s)) => {
                                     credits = credits_from_cues(&b, &s, from, dur);
                                 }
@@ -831,7 +812,7 @@ fn duration(it: &Item) -> Option<f64> {
 }
 
 /// An episode's fingerprint, from `<dir>/<id>.fp` or heard now (and kept there).
-fn print_of_unless(it: &Item, dir: &Path, busy: &dyn Fn() -> bool) -> Step<Print> {
+fn print_of(it: &Item, dir: &Path, busy: &dyn Fn() -> bool) -> Step<Print> {
     let path = dir.join(format!("{}.fp", it.id));
     if let Some(p) = std::fs::read(&path)
         .ok()
@@ -849,13 +830,13 @@ fn print_of_unless(it: &Item, dir: &Path, busy: &dyn Fn() -> bool) -> Step<Print
         return Step::Failed;
     };
     // Intros are in the first half and credits in the second, however short the file.
-    let head = match fingerprint_unless(file, 0.0, HEAD_SECS.min(dur * 0.5), busy) {
+    let head = match fingerprint(file, 0.0, HEAD_SECS.min(dur * 0.5), busy) {
         Step::Ok(v) => v,
         Step::Failed => return Step::Failed,
         Step::Preempted => return Step::Preempted,
     };
     let tail_start = (dur - TAIL_SECS).max(dur * 0.5);
-    let tail = match fingerprint_unless(file, tail_start, dur - tail_start, busy) {
+    let tail = match fingerprint(file, tail_start, dur - tail_start, busy) {
         Step::Ok(v) => v,
         Step::Failed => Vec::new(),
         Step::Preempted => return Step::Preempted,
@@ -1289,7 +1270,9 @@ frame= 10 fps=0.0 q=-0.0 size=N/A time=00:00:01.00
             let _ = std::fs::remove_dir_all(&dir);
             return;
         }
-        let (black, _silence) = cues(&file, 0.0).expect("cues");
+        let Step::Ok((black, _)) = cues(&file, 0.0, &|| false) else {
+            panic!("no cues");
+        };
         assert!(
             black.is_empty(),
             "single 0.1s dark keyframe should not inflate into blackdetect span: {black:?}"

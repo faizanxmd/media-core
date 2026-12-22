@@ -8,7 +8,7 @@
 //! finds it later with [`detect_active_aspect`] and keeps it beside the entry (`arv`).
 
 use crate::json::Value;
-use crate::pictures::strip::{polite_ffmpeg, run_preemptible, RunOutcome};
+use crate::pictures::ffmpeg;
 use shared::bytes::FileSource;
 use shared::codec::{audio, nal};
 use shared::container::{self, Demuxer};
@@ -623,7 +623,7 @@ pub fn detect_active_aspect(
     }
     let mut boxes = Vec::with_capacity(ASPECT_SAMPLES);
     for t in aspect_sample_times(dur) {
-        let mut cmd = polite_ffmpeg();
+        let mut cmd = ffmpeg::quiet();
         cmd.args([
             "-loglevel",
             "info",
@@ -649,9 +649,9 @@ pub fn detect_active_aspect(
             "null",
             "-",
         ]);
-        let out = match run_preemptible(&mut cmd, false, true, busy) {
-            Ok(RunOutcome::Done(out)) => out,
-            Ok(RunOutcome::Preempted) => return Aspect::Preempted,
+        let out = match ffmpeg::run(&mut cmd, None, None, busy) {
+            Ok(Some(out)) => out,
+            Ok(None) => return Aspect::Preempted,
             Err(_) => continue,
         };
         if !out.status.success() {

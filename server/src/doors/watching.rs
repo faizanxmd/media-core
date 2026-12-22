@@ -362,14 +362,10 @@ pub fn subtitles(ask: &Ask) -> Answer {
 }
 
 pub fn scrub_pictures(ask: &Ask) -> Answer {
-    let new_app = ask.query("v") == Some("2");
     let bin = "application/octet-stream";
-    let r = match showing(ask.app, ask.parts[0], new_app, ask.query("have")) {
+    let r = match showing(ask.app, ask.parts[0], ask.query("have")) {
         Some(Showing::File(file)) => {
             serve_file(ask.req, &file, bin).header_if_served("Cache-Control", "private, no-cache")
-        }
-        Some(Showing::Rewritten(strip)) => {
-            Response::new(200, bin, strip).header("Cache-Control", "private, no-cache")
         }
         Some(Showing::Partial(strip)) => Response::new(200, bin, strip)
             .header("Cache-Control", "private, no-store")

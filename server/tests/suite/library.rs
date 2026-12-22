@@ -10,6 +10,7 @@ use playback::source::ProtocolDemuxer;
 use server::json::Value;
 use server::library::folder::path_id;
 use server::library::TitleKind;
+use server::pictures::{making, strip::strip_path, worker::make_missing};
 use server::playing::films::Place;
 use server::saving::jobs::State;
 use server::{CacheSettings, Config, Handle};
@@ -594,11 +595,10 @@ fn cache_switched_off_still_plays_straight_from_torbox() {
     drop(s.lib);
 }
 
-/// The background pass makes v2 strips (`<state>/v2/thumbs/<file id>.bin`) for library files
-/// and, through the cache, for indexed cloud files; the apps get them as before, and the
-/// pass stands aside while anything plays.
+/// The worker makes strips for library films and, through the cache, for indexed TorBox
+/// films; the apps get them, and the worker stands aside while anything plays.
 #[test]
-fn v2_scrub_strips_for_library_and_cloud_files() {
+fn scrub_strips_for_library_and_cloud_files() {
     let _one_at_a_time = util::ffmpeg_lock();
     if std::process::Command::new("ffmpeg")
         .arg("-version")
@@ -620,25 +620,21 @@ fn v2_scrub_strips_for_library_and_cloud_files() {
         "x",
         None,
     );
-    assert_eq!(app.generate_thumbs_v2(&app.activity.yield_check()), 0);
+    assert_eq!(make_missing(&app, &app.activity.yield_check()), 0);
     drop(playing);
 
     // The library film and both TorBox films (one is a copy of the library film).
-    assert_eq!(app.generate_thumbs_v2(&app.activity.yield_check()), 3);
+    assert_eq!(make_missing(&app, &app.activity.yield_check()), 3);
     let strips = s.state.join("v2/thumbs");
     assert_eq!(strips.read_dir().unwrap().count(), 3);
     for id in [path_id(LOCAL), cloud.clone()] {
         let v2 = get(a, &format!("/api/v1/thumbs/{id}?v=2"), Some(KEY));
         assert_eq!((v2.status, &v2.body[..4]), (200, &b"MCT2"[..]), "{id}");
-        let v1 = get(a, &format!("/api/v1/thumbs/{id}"), Some(KEY));
-        assert_eq!(&v1.body[..4], b"MCT1");
         let page = get(a, &format!("/api/v1/item/{id}"), Some(KEY)).json();
         assert_eq!(page.get("item").unwrap().n("thumbs"), 3.0, "{id}");
     }
     // Done once: the next pass has nothing to do.
-    assert_eq!(app.generate_thumbs_v2(&|| false), 0);
-    // Nothing goes to v1's strip folder.
-    assert!(!s.state.join("thumbs").exists());
+    assert_eq!(make_missing(&app, &|| false), 0);
     drop(s.lib);
 }
 
@@ -909,7 +905,7 @@ fn audit_replaced_file() {
     let id = path_id(LOCAL);
     let file = || app.library.by_app_id(&id).unwrap().unwrap().file.unwrap();
     let old = file();
-    let saved = server::pictures::making::strip_path(&s.state.join("v2"), &old.id);
+    let saved = strip_path(&s.state.join("v2"), &old.id);
     std::fs::create_dir_all(saved.parent().unwrap()).unwrap();
     std::fs::write(&saved, b"old strip marker").unwrap();
     app.library.set_thumb_count(&old.id, 123).unwrap();
@@ -1173,14 +1169,14 @@ fn audit_real_strip_replacement() {
     let _lock = util::ffmpeg_lock();
     let s = setup(false, |_| {});
     let app = s.core.app();
-    assert_eq!(app.generate_thumbs_v2(&|| false), 1);
+    assert_eq!(make_missing(app, &|| false), 1);
     let id = path_id(LOCAL);
     let strip = || get(s.api(), &format!("/api/v1/thumbs/{id}?v=2"), Some(KEY)).body;
     let orig = strip();
     assert_eq!(&orig[..4], b"MCT2");
     s.lib.add("gap.mkv", LOCAL);
     app.refresh(true);
-    let n = app.generate_thumbs_v2(&|| false);
+    let n = make_missing(app, &|| false);
     assert_eq!(n, 1);
     let replacement = strip();
     assert!(replacement.starts_with(b"MCT2"));
@@ -1545,32 +1541,25 @@ fn a_played_cloud_film_gets_its_scrub_strip_without_another_download() {
     let asked = s._cdn.asked.lock().unwrap().len();
 
     // The keyframes it read become the strip; nothing more is asked of the CDN.
-    assert!(app.thumb_capture.flush(Duration::from_secs(60)));
+    assert!(app.scrub.capture.flush(Duration::from_secs(60)));
     assert_eq!(s._cdn.asked.lock().unwrap().len(), asked);
     let bin = std::fs::read(&strip).expect("a strip from playback");
     let src: shared::bytes::Source =
         Arc::new(shared::bytes::FileSource::open(data("clip.mkv").to_str().unwrap()).unwrap());
-    let want = server::pictures::making::generate_strip(
-        src,
-        &file_id,
-        None,
-        &server::pictures::making::Options::default(),
-        &|| false,
-    )
-    .unwrap();
-    assert_eq!(bin, want.bin);
+    let other = s.state.join("other");
+    let end = making::make(src, &file_id, &other, making::BATCH, &|| false);
+    let making::Outcome::Done { pictures, .. } = end else {
+        panic!("{end:?}");
+    };
+    let want = std::fs::read(strip_path(&other, &file_id)).unwrap();
+    assert!(bin == want);
     let f = app.library.get_file(&file_id).unwrap().unwrap();
-    assert_eq!(f.thumb_count, want.frames as i64);
-    assert_eq!(app.thumb_capture.stats().finished, 1);
-    let diag = app.thumb_diagnostics();
-    assert_eq!(
-        diag.get("playback_capture").unwrap().n("finished"),
-        1.0,
-        "{}",
-        diag.to_json()
-    );
-    // The idle run finds this strip made and leaves it be (it makes the other files' own).
-    app.generate_thumbs_v2(&|| false);
+    assert_eq!(f.thumb_count, pictures as i64);
+    let report = app.scrub.report();
+    let taken = report.get("playback_capture").unwrap();
+    assert_eq!(taken.n("finished"), 1.0, "{}", report.to_json());
+    // The worker finds this strip made and leaves it be (it makes the other files' own).
+    make_missing(&app, &|| false);
     assert_eq!(std::fs::read(&strip).unwrap(), bin);
     assert!(!s.state.join(format!("v2/thumbs/{file_id}.part")).exists());
     drop(s.lib);

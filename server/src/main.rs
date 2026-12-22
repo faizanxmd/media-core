@@ -12,6 +12,7 @@
 
 use server::doors::discovery::Discover;
 use server::doors::http::Http;
+use server::pictures::worker::make_missing;
 use server::{Config, Server};
 use std::path::PathBuf;
 use std::process::exit;
@@ -211,7 +212,7 @@ fn main() {
                         );
                     }
                     // The film being watched gets its pictures; the rest wait until later.
-                    let n = bg.app().generate_thumbs_v2(&|| false);
+                    let n = make_missing(bg.app(), &|| false);
                     if n > 0 {
                         eprintln!("core-engine: generated scrub thumbs for {n} file(s)");
                     }

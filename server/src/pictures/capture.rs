@@ -1,110 +1,98 @@
 //! Scrub pictures from the keyframes a cloud stream already reads for playback.
 //!
-//! Making a strip for a cloud film reads each picked keyframe through the cache (see
-//! `making`). But while someone watches, those same keyframes pass through the server
-//! on their way to the player. Here a stream hands over each keyframe that is one of the
-//! strip's picks, and a background worker decodes it into the same `MCK2` checkpoint the
-//! idle run keeps. So a watched stretch of a film has its previews without a second
-//! download, and the idle run only fills in what playback never reached.
+//! While someone watches, the very keyframes a strip needs pass through the server on their
+//! way to the player. A stream hands them over here, and a thread of its own decodes them
+//! into the same unfinished strip the worker adds to. So a watched stretch has its scrub
+//! pictures without a second download, and the worker only fills in what playback never
+//! reached. When playback has brought every picture, the strip is finished here.
 //!
-//! The playback side never waits: a picked keyframe is copied into a bounded queue (by count
-//! and by bytes), and when the queue is full it is simply not kept; the idle run reads it
-//! later. Everything else (decoding with a polite ffmpeg, writing the checkpoint) happens on
-//! the worker. Only pictures that decoded are written: a keyframe that didn't (or a frame
-//! cut short by a seek or the stream closing) is left for the idle run, so playback never
-//! marks a picture as missing.
-//!
-//! The checkpoint is shared with the idle run through `making::Plan`: the same header
-//! (file id, picks, length), appended under one lock, records whole or not at all. A
-//! checkpoint started with another header is left alone. When playback has filled every
-//! pick, the worker writes the strip itself.
+//! Playback never waits: a keyframe goes into a queue of limited size, and when that is full
+//! it is left for the worker. So is one that didn't decode or was cut short by a seek:
+//! playback never marks a picture as missing.
 
-use crate::pictures::making::{self, Plan};
+use crate::pictures::making::{Plan, BATCH};
+use crate::pictures::strip::strip_path;
+use crate::pictures::unfinished::{By, Pictures};
 use shared::media::{MediaInfo, Packet};
 use shared::Us;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+/// Keyframes waiting to be decoded, at most.
+const QUEUE: usize = 32;
+
 #[derive(Clone, Debug)]
-pub struct CaptureOptions {
-    /// Keyframes waiting for the worker, at most.
-    pub queue_items: usize,
+pub struct Options {
     /// Bytes of keyframes waiting or being decoded, at most.
     pub queue_bytes: usize,
-    /// Keyframes decoded per ffmpeg run.
-    pub batch_size: usize,
     /// How long the first keyframe of a batch waits for more before the batch is decoded.
     pub linger: Duration,
-    /// One ffmpeg run taking longer than this is stopped.
-    pub ffmpeg_timeout: Duration,
 }
 
-impl Default for CaptureOptions {
+impl Default for Options {
     fn default() -> Self {
-        CaptureOptions {
-            queue_items: 32,
+        Options {
             queue_bytes: 32 << 20,
-            batch_size: making::DEFAULT_BATCH_SIZE,
             linger: Duration::from_secs(15),
-            ffmpeg_timeout: Duration::from_secs(120),
         }
     }
 }
 
-/// Whether the library still has a file (a removed file gets no new checkpoint).
-pub type KnownHook = Arc<dyn Fn(&str) -> bool + Send + Sync>;
-/// Called with the file id and picture count when playback finished a strip.
-pub type FinishedHook = Arc<dyn Fn(&str, usize) + Send + Sync>;
+type Finished = Box<dyn Fn(&str, usize) + Send + Sync>;
+
+/// What the capture asks of the library, and tells it.
+pub struct Hooks {
+    /// Whether the library still has a film: one that is gone gets no pictures.
+    pub known: Box<dyn Fn(&str) -> bool + Send + Sync>,
+    /// Playback finished this film's strip, with so many pictures.
+    pub finished: Finished,
+}
 
 /// Counters, for diagnostics and tests.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct CaptureStats {
-    /// Picked keyframes copied into the queue.
+pub struct Stats {
+    /// Keyframes taken into the queue.
     pub queued: u64,
-    /// Picked keyframes not kept because the queue was full.
+    /// Keyframes left for the worker because the queue was full.
     pub dropped: u64,
-    /// Pictures written to checkpoints.
+    /// Pictures saved.
     pub saved: u64,
-    /// Keyframes that didn't decode (left for the idle run).
+    /// Keyframes that didn't decode (left for the worker).
     pub undecoded: u64,
     /// Strips playback finished.
     pub finished: u64,
-    /// Checkpoints left alone (another run's header) or that couldn't be written.
+    /// Films left alone: the worker began their strip for other pictures, or the disk failed.
     pub skipped: u64,
-}
-
-#[derive(Default)]
-struct Counters {
-    queued: AtomicU64,
-    dropped: AtomicU64,
-    saved: AtomicU64,
-    undecoded: AtomicU64,
-    finished: AtomicU64,
-    skipped: AtomicU64,
 }
 
 struct Shared {
     v2_dir: PathBuf,
-    opts: CaptureOptions,
-    counters: Counters,
-    /// Bytes queued or in the worker's current batch.
+    opts: Options,
+    hooks: Hooks,
+    stats: Mutex<Stats>,
+    /// Bytes queued or in the current batch.
     queued_bytes: AtomicUsize,
     stop: AtomicBool,
-    known: Mutex<Option<KnownHook>>,
-    finished: Mutex<Option<FinishedHook>>,
+}
+
+impl Shared {
+    fn count(&self, change: impl FnOnce(&mut Stats)) {
+        change(&mut self.stats.lock().unwrap_or_else(|p| p.into_inner()));
+    }
 }
 
 /// One file's capture, shared by every stream of it.
 struct Job {
+    file_id: String,
     plan: Plan,
     /// Picks not yet saved, queued or being decoded.
     wanted: Mutex<HashSet<i64>>,
-    /// Nothing more is taken (strip made, another run's checkpoint, file gone).
+    /// Nothing more is taken (strip made, begun for other pictures, film gone).
     done: AtomicBool,
     loaded: AtomicBool,
 }
@@ -120,7 +108,7 @@ impl Job {
 }
 
 enum Msg {
-    /// Reads what the checkpoint already holds, so those keyframes aren't copied again.
+    /// Looks at what is saved already, so those keyframes aren't copied again.
     Load(Arc<Job>),
     Keyframe {
         job: Arc<Job>,
@@ -141,17 +129,16 @@ pub struct Capture {
 
 impl Capture {
     /// `v2_dir`: where `thumbs/` lives; None turns capture off.
-    pub fn new(v2_dir: Option<PathBuf>, opts: CaptureOptions) -> Capture {
+    pub fn new(v2_dir: Option<PathBuf>, opts: Options, hooks: Hooks) -> Capture {
         Capture {
             shared: v2_dir.map(|v2_dir| {
                 Arc::new(Shared {
                     v2_dir,
                     opts,
-                    counters: Counters::default(),
+                    hooks,
+                    stats: Mutex::default(),
                     queued_bytes: AtomicUsize::new(0),
                     stop: AtomicBool::new(false),
-                    known: Mutex::new(None),
-                    finished: Mutex::new(None),
                 })
             }),
             tx: Mutex::new(None),
@@ -160,27 +147,11 @@ impl Capture {
         }
     }
 
-    pub fn set_hooks(&self, known: KnownHook, finished: FinishedHook) {
-        if let Some(s) = &self.shared {
-            *s.known.lock().unwrap_or_else(|p| p.into_inner()) = Some(known);
-            *s.finished.lock().unwrap_or_else(|p| p.into_inner()) = Some(finished);
-        }
-    }
-
-    pub fn stats(&self) -> CaptureStats {
-        let Some(s) = &self.shared else {
-            return CaptureStats::default();
-        };
-        let c = &s.counters;
-        let get = |a: &AtomicU64| a.load(Ordering::Relaxed);
-        CaptureStats {
-            queued: get(&c.queued),
-            dropped: get(&c.dropped),
-            saved: get(&c.saved),
-            undecoded: get(&c.undecoded),
-            finished: get(&c.finished),
-            skipped: get(&c.skipped),
-        }
+    pub fn stats(&self) -> Stats {
+        let shared = self.shared.as_ref();
+        shared.map_or_else(Stats::default, |s| {
+            s.stats.lock().unwrap_or_else(|p| p.into_inner()).clone()
+        })
     }
 
     /// A capture for one stream of `file_id`, from the manifest it plays: None when there is
@@ -191,25 +162,26 @@ impl Capture {
         file_id: &str,
         info: &MediaInfo,
         keyframes: &[Us],
-        src_len: u64,
+        film_len: u64,
     ) -> Option<Session> {
         let shared = self.shared.as_ref()?;
-        if shared.stop.load(Ordering::Relaxed)
-            || making::strip_path(&shared.v2_dir, file_id).is_file()
-        {
+        if shared.stop.load(Ordering::Relaxed) || strip_path(&shared.v2_dir, file_id).is_file() {
             return None;
         }
-        let plan = Plan::from_index(file_id, info, keyframes, src_len)?;
+        let plan = Plan::new(&shared.v2_dir, file_id, info, keyframes, film_len).ok()?;
         let tx = self.sender(shared)?;
         let (job, fresh) = {
             let mut jobs = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
             jobs.retain(|_, j| j.strong_count() > 0);
             match jobs.get(file_id).and_then(Weak::upgrade) {
-                Some(j) if j.plan.header == plan.header && !j.done.load(Ordering::Relaxed) => {
+                Some(j)
+                    if j.plan.unfinished == plan.unfinished && !j.done.load(Ordering::Relaxed) =>
+                {
                     (j, false)
                 }
                 _ => {
                     let j = Arc::new(Job {
+                        file_id: file_id.to_string(),
                         wanted: Mutex::new(plan.picks.iter().map(|p| p.0).collect()),
                         plan,
                         done: AtomicBool::new(false),
@@ -221,7 +193,7 @@ impl Capture {
             }
         };
         if fresh {
-            // Not kept when the queue is full: the worker loads it with its first keyframe.
+            // Not kept when the queue is full: it is loaded with its first keyframe.
             let _ = tx.try_send(Msg::Load(job.clone()));
         }
         Some(Session {
@@ -250,7 +222,7 @@ impl Capture {
         if let Some(t) = tx.as_ref() {
             return Some(t.clone());
         }
-        let (t, rx) = mpsc::sync_channel(shared.opts.queue_items.max(1));
+        let (t, rx) = mpsc::sync_channel(QUEUE);
         let worker_shared = shared.clone();
         let handle = std::thread::Builder::new()
             .name("core-engine-thumb-capture".into())
@@ -332,7 +304,7 @@ impl Session {
         let before = s.queued_bytes.fetch_add(len, Ordering::Relaxed);
         if before + len > s.opts.queue_bytes {
             s.queued_bytes.fetch_sub(len, Ordering::Relaxed);
-            s.counters.dropped.fetch_add(1, Ordering::Relaxed);
+            s.count(|n| n.dropped += 1);
             self.job.release(pick.0);
             return;
         }
@@ -343,11 +315,11 @@ impl Session {
         };
         match self.tx.try_send(msg) {
             Ok(()) => {
-                s.counters.queued.fetch_add(1, Ordering::Relaxed);
+                s.count(|n| n.queued += 1);
             }
             Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
                 s.queued_bytes.fetch_sub(len, Ordering::Relaxed);
-                s.counters.dropped.fetch_add(1, Ordering::Relaxed);
+                s.count(|n| n.dropped += 1);
                 self.job.release(pick.0);
             }
         }
@@ -356,7 +328,7 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        // Whether the last keyframe held is whole isn't known: the idle run reads it.
+        // Whether the last keyframe held is whole isn't known: the worker reads it.
         self.seeked();
     }
 }
@@ -383,7 +355,7 @@ fn run(s: &Shared, rx: &mpsc::Receiver<Msg>) {
             Ok(Msg::Keyframe { job, pick, data }) => {
                 batch.push((job, pick, data));
                 deadline.get_or_insert_with(|| Instant::now() + s.opts.linger);
-                if batch.len() >= s.opts.batch_size.max(1) {
+                if batch.len() >= BATCH {
                     process(s, &mut batch);
                     deadline = None;
                 }
@@ -407,16 +379,16 @@ fn run(s: &Shared, rx: &mpsc::Receiver<Msg>) {
     }
 }
 
-/// Takes what the checkpoint already holds off the job's wanted list; a made strip ends it.
+/// Takes what is saved already off the wanted list; a finished strip ends it.
 fn load(s: &Shared, job: &Job) {
     if job.loaded.swap(true, Ordering::Relaxed) {
         return;
     }
-    if making::strip_path(&s.v2_dir, &job.plan.file_id).is_file() {
+    if strip_path(&s.v2_dir, &job.file_id).is_file() {
         job.done.store(true, Ordering::Relaxed);
         return;
     }
-    let saved = job.plan.saved(&s.v2_dir);
+    let saved = job.plan.unfinished.pictures();
     if let Ok(mut w) = job.wanted.lock() {
         w.retain(|p| !saved.contains_key(p));
     }
@@ -442,92 +414,68 @@ fn process(s: &Shared, batch: &mut Vec<Item>) {
     s.queued_bytes.fetch_sub(bytes, Ordering::Relaxed);
 }
 
-fn save(s: &Shared, job: &Job, keyframes: Vec<Keyframe>) {
+fn save(s: &Shared, job: &Job, mut keyframes: Vec<Keyframe>) {
     load(s, job);
     if job.done.load(Ordering::Relaxed) {
         return;
     }
-    let file_id = job.plan.file_id.as_str();
-    let known = s.known.lock().unwrap_or_else(|p| p.into_inner()).clone();
-    if known.is_some_and(|k| !k(file_id)) {
+    if !(s.hooks.known)(&job.file_id) {
         job.done.store(true, Ordering::Relaxed);
         return;
     }
-    // Saved by the idle run (or another stream) since it was queued: not decoded twice.
-    let saved = job.plan.saved(&s.v2_dir);
-    let keyframes: Vec<Keyframe> = keyframes
-        .into_iter()
-        .filter(|(p, _)| !saved.contains_key(&p.0))
-        .collect();
+    // Saved by the worker since it was queued: not decoded twice.
+    let saved = job.plan.unfinished.pictures();
+    keyframes.retain(|(p, _)| !saved.contains_key(&p.0));
     if keyframes.is_empty() {
         return;
     }
-    let packets: Vec<&[u8]> = keyframes.iter().map(|(_, d)| d.as_slice()).collect();
+    let (picks, packets): (Vec<Us>, Vec<_>) =
+        keyframes.into_iter().map(|(p, d)| (p, Some(d))).unzip();
     let stop = || s.stop.load(Ordering::Relaxed);
-    let Some(pictures) = job.plan.decode(&packets, s.opts.ffmpeg_timeout, &stop) else {
-        // Stopped: the keyframes go back for a later stream or the idle run.
-        for (p, _) in &keyframes {
-            job.release(p.0);
-        }
+    let Some(decoded) = job.plan.decoder.jpegs(&packets, &stop) else {
+        // Stopped: the keyframes go back for a later stream or the worker.
+        picks.iter().for_each(|p| job.release(p.0));
         return;
     };
-    let mut records = Vec::new();
-    for ((pick, _), pic) in keyframes.iter().zip(pictures) {
-        match pic {
-            Some(jpeg) => records.push((pick.0, Some(jpeg))),
-            None => {
-                s.counters.undecoded.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-    }
-    if records.is_empty() {
+    let tried = picks.len();
+    let new = picks.iter().map(|p| p.0).zip(decoded.jpegs);
+    let new: Pictures = new.filter(|(_, jpeg)| jpeg.is_some()).collect();
+    s.count(|n| n.undecoded += (tried - new.len()) as u64);
+    if new.is_empty() {
         return;
     }
-    match job.plan.save(&s.v2_dir, &records) {
-        Ok(on_disk) => {
-            s.counters
-                .saved
-                .fetch_add(records.len() as u64, Ordering::Relaxed);
-            if job.plan.picks.iter().all(|p| on_disk.contains_key(&p.0)) {
-                if let Some(frames) = job.plan.finish(&s.v2_dir) {
-                    job.done.store(true, Ordering::Relaxed);
-                    s.counters.finished.fetch_add(1, Ordering::Relaxed);
-                    let hook = s.finished.lock().unwrap_or_else(|p| p.into_inner()).clone();
-                    if let Some(h) = hook {
-                        h(file_id, frames);
-                    }
-                }
-            }
-        }
-        Err(_) => {
-            // Another run's checkpoint (or a disk error): this file is left to the idle run.
-            job.done.store(true, Ordering::Relaxed);
-            s.counters.skipped.fetch_add(1, Ordering::Relaxed);
-        }
+    let Ok(all) = job.plan.unfinished.add(&new, By::Playback) else {
+        job.done.store(true, Ordering::Relaxed);
+        s.count(|n| n.skipped += 1);
+        return;
+    };
+    s.count(|n| n.saved += new.len() as u64);
+    if !job.plan.complete(&all) {
+        return;
+    }
+    // With too few pictures the worker decides, as for any film.
+    let Some((bin, pictures)) = job.plan.strip(all) else {
+        return;
+    };
+    if job.plan.unfinished.finish(&bin).is_ok() {
+        job.done.store(true, Ordering::Relaxed);
+        s.count(|n| n.finished += 1);
+        (s.hooks.finished)(&job.file_id, pictures);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pictures::making::{make, tests::test_dir, Outcome, OPEN_CHUNK};
+    use crate::pictures::unfinished::{part_path, progress};
     use crate::playing::audio_decode;
     use shared::bytes::{ByteSource, FileSource, Source, SourceStats};
     use shared::container::Demuxer;
     use shared::Error;
     use std::path::Path;
     use std::process::{Command, Stdio};
-
-    fn test_dir(tag: &str) -> PathBuf {
-        static N: AtomicUsize = AtomicUsize::new(0);
-        let d = std::env::temp_dir().join(format!(
-            "thumbs-capture-{tag}-{}-{}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        d
-    }
+    use std::sync::atomic::AtomicU64;
 
     /// A 62 s H.264 film with a keyframe every second: 7 picks. None without libx264.
     fn film(dir: &Path) -> Option<PathBuf> {
@@ -582,7 +530,7 @@ mod tests {
     /// Opens the film as a stream does and starts a capture for it.
     fn play(cap: &Capture, src: Source, file_id: &str) -> (Box<dyn Demuxer>, Option<Session>) {
         let len = src.len().unwrap_or(0);
-        let d = shared::container::open_with_chunk(src, 256 * 1024).unwrap();
+        let d = shared::container::open_with_chunk(src, OPEN_CHUNK).unwrap();
         let s = cap.session(file_id, d.info(), d.keyframes(), len);
         (d, s)
     }
@@ -603,29 +551,46 @@ mod tests {
         }
     }
 
-    fn quick() -> CaptureOptions {
-        CaptureOptions {
-            linger: Duration::from_millis(50),
-            ..CaptureOptions::default()
-        }
+    fn capture(dir: &Path) -> Capture {
+        capture_with(dir, Options::default().queue_bytes, |_, _| {})
     }
 
-    fn whole_strip(film: &Path) -> making::Generated {
+    fn capture_with(
+        dir: &Path,
+        queue_bytes: usize,
+        finished: impl Fn(&str, usize) + Send + Sync + 'static,
+    ) -> Capture {
+        let opts = Options {
+            queue_bytes,
+            linger: Duration::from_millis(50),
+        };
+        let hooks = Hooks {
+            known: Box::new(|id| id != "gone"),
+            finished: Box::new(finished),
+        };
+        Capture::new(Some(dir.to_path_buf()), opts, hooks)
+    }
+
+    /// The strip the worker makes of the same film.
+    fn worker_strip(film: &Path) -> Vec<u8> {
+        let dir = test_dir("worker");
         let src: Source = Arc::new(FileSource::open(film.to_str().unwrap()).unwrap());
-        making::generate_strip(src, "f1", None, &making::Options::default(), &|| false).unwrap()
+        let end = make(src, "f1", &dir, BATCH, &|| false);
+        assert!(matches!(end, Outcome::Done { .. }), "{end:?}");
+        let bin = std::fs::read(strip_path(&dir, "f1")).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        bin
     }
 
     #[test]
     fn a_watched_film_gets_its_whole_strip_without_reading_anything_again() {
         let dir = test_dir("whole");
         let Some(film) = film(&dir) else { return };
-        let cap = Capture::new(Some(dir.clone()), quick());
         let finished: Arc<Mutex<Vec<(String, usize)>>> = Arc::default();
         let f = finished.clone();
-        cap.set_hooks(
-            Arc::new(|_| true),
-            Arc::new(move |id, n| f.lock().unwrap().push((id.to_string(), n))),
-        );
+        let cap = capture_with(&dir, 32 << 20, move |id, n| {
+            f.lock().unwrap().push((id.to_string(), n))
+        });
         let src = counting(&film);
         let (mut d, s) = play(&cap, src.clone(), "f1");
         let mut s = s.expect("a capture");
@@ -634,13 +599,12 @@ mod tests {
         drop(s);
         assert!(cap.flush(Duration::from_secs(60)));
 
-        // The strip is the one the idle run makes, byte for byte, and nothing more was read.
-        let strip = std::fs::read(making::strip_path(&dir, "f1")).expect("a strip");
-        let whole = whole_strip(&film);
-        assert_eq!(strip, whole.bin);
+        // The strip is the one the worker makes, byte for byte, and nothing more was read.
+        let strip = std::fs::read(strip_path(&dir, "f1")).expect("a strip");
+        assert!(strip == worker_strip(&film));
         assert_eq!(src.read.load(Ordering::Relaxed), played);
-        assert!(!making::part_path(&dir, "f1").exists());
-        assert_eq!(*finished.lock().unwrap(), vec![("f1".into(), whole.frames)]);
+        assert!(!part_path(&dir, "f1").exists());
+        assert_eq!(*finished.lock().unwrap(), vec![("f1".into(), 7)]);
         let st = cap.stats();
         assert_eq!((st.saved, st.finished, st.dropped), (7, 1, 0), "{st:?}");
         // Played again: nothing to do.
@@ -649,10 +613,10 @@ mod tests {
     }
 
     #[test]
-    fn a_partly_watched_film_leaves_a_checkpoint_the_idle_run_finishes() {
+    fn a_partly_watched_film_leaves_the_rest_to_the_worker() {
         let dir = test_dir("part");
         let Some(film) = film(&dir) else { return };
-        let cap = Capture::new(Some(dir.clone()), quick());
+        let cap = capture(&dir);
         let (mut d, s) = play(&cap, counting(&film), "f1");
         let mut s = s.unwrap();
         // The first 25 s, then a seek away and the player closes.
@@ -660,23 +624,16 @@ mod tests {
         s.seeked();
         drop(s);
         assert!(cap.flush(Duration::from_secs(60)));
-        let part = making::part_path(&dir, "f1");
-        let (done, total) = making::checkpoint_progress(&part, "f1").expect("a checkpoint");
-        assert_eq!(total, 7);
-        assert!((2..=3).contains(&done), "{done}");
-        // A scrub can use them now.
-        assert_eq!(making::partial_strip(&part, "f1").map(|p| p.1), Some(done));
+        let part = part_path(&dir, "f1");
+        let so_far = progress(&part).expect("some pictures");
+        assert_eq!(so_far.total, 7);
+        assert!((2..=3).contains(&so_far.done), "{so_far:?}");
 
-        // Idle: only the rest is decoded, one keyframe per run here.
-        let opts = making::Options {
-            batch_size: 1,
-            ..making::Options::default()
-        };
-        let src: Source = counting(&film);
-        let g = making::generate_strip(src, "f1", Some(&part), &opts, &|| false).unwrap();
-        assert_eq!((g.batch_runs, g.single_runs), (0, total - done));
-        assert_eq!(g.bin, whole_strip(&film).bin);
-        assert!(!part.exists());
+        // Only the rest is decoded, one keyframe per run here.
+        let end = make(counting(&film), "f1", &dir, 1, &|| false);
+        let runs = so_far.total - so_far.done;
+        assert_eq!(end, Outcome::Done { pictures: 7, runs });
+        assert!(std::fs::read(strip_path(&dir, "f1")).unwrap() == worker_strip(&film));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -684,13 +641,7 @@ mod tests {
     fn a_full_queue_never_holds_playback_up_and_leaves_the_keyframes_for_later() {
         let dir = test_dir("full");
         let Some(film) = film(&dir) else { return };
-        let cap = Capture::new(
-            Some(dir.clone()),
-            CaptureOptions {
-                queue_bytes: 1,
-                ..quick()
-            },
-        );
+        let cap = capture_with(&dir, 1, |_, _| {});
         let (mut d, s) = play(&cap, counting(&film), "f1");
         let mut s = s.unwrap();
         read_through(d.as_mut(), &mut s, None);
@@ -698,15 +649,15 @@ mod tests {
         assert!(cap.flush(Duration::from_secs(60)));
         let st = cap.stats();
         assert_eq!((st.queued, st.dropped, st.saved), (0, 7, 0), "{st:?}");
-        assert!(!making::part_path(&dir, "f1").exists());
+        assert!(!part_path(&dir, "f1").exists());
         // Dropped keyframes go back: the next play (with room) takes them.
-        let cap = Capture::new(Some(dir.clone()), quick());
+        let cap = capture(&dir);
         let (mut d, s) = play(&cap, counting(&film), "f1");
         let mut s = s.unwrap();
         read_through(d.as_mut(), &mut s, None);
         drop(s);
         assert!(cap.flush(Duration::from_secs(60)));
-        assert!(making::strip_path(&dir, "f1").is_file());
+        assert!(strip_path(&dir, "f1").is_file());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -714,7 +665,7 @@ mod tests {
     fn a_keyframe_cut_by_a_seek_is_given_back_not_saved() {
         let dir = test_dir("seek");
         let Some(film) = film(&dir) else { return };
-        let cap = Capture::new(Some(dir.clone()), quick());
+        let cap = capture(&dir);
         let (mut d, s) = play(&cap, counting(&film), "f1");
         let mut s = s.unwrap();
         let first = loop {
@@ -744,18 +695,19 @@ mod tests {
     }
 
     #[test]
-    fn another_runs_checkpoint_and_a_made_strip_are_left_alone() {
+    fn pictures_begun_for_another_and_a_made_strip_are_left_alone() {
         let dir = test_dir("other");
         let Some(film) = film(&dir) else { return };
         let src = counting(&film);
         let len = src.len().unwrap();
         let d = shared::container::open(src.clone()).unwrap();
-        // The idle run read another length for the file: its checkpoint stays as it is.
-        let other = Plan::from_index("f1", d.info(), d.keyframes(), len + 1).unwrap();
-        other.save(&dir, &[(other.picks[0].0, None)]).unwrap();
-        let part = making::part_path(&dir, "f1");
+        // The worker read another length for the film: what it began stays as it is.
+        let plan = |len| Plan::new(&dir, "f1", d.info(), d.keyframes(), len).unwrap();
+        let one = Pictures::from([(0, None)]);
+        plan(len + 1).unfinished.add(&one, By::Worker).unwrap();
+        let part = part_path(&dir, "f1");
         let before = std::fs::read(&part).unwrap();
-        let cap = Capture::new(Some(dir.clone()), quick());
+        let cap = capture(&dir);
         let (mut d2, s) = play(&cap, src.clone(), "f1");
         let mut s = s.unwrap();
         read_through(d2.as_mut(), &mut s, None);
@@ -763,44 +715,44 @@ mod tests {
         assert!(cap.flush(Duration::from_secs(60)));
         assert_eq!(std::fs::read(&part).unwrap(), before);
         assert_eq!(cap.stats().skipped, 1);
-        assert!(!making::strip_path(&dir, "f1").exists());
+        assert!(!strip_path(&dir, "f1").exists());
 
-        // Once a strip is made, playback starts no checkpoint beside it.
+        // Once a strip is made, playback begins nothing beside it.
         std::fs::remove_file(&part).unwrap();
-        std::fs::write(making::strip_path(&dir, "f1"), b"MCT2").unwrap();
-        let ours = Plan::from_index("f1", d.info(), d.keyframes(), len).unwrap();
-        assert!(ours
-            .save(&dir, &[(ours.picks[0].0, Some(vec![1]))])
-            .is_err());
+        std::fs::write(strip_path(&dir, "f1"), b"MCT2").unwrap();
+        assert!(plan(len).unfinished.add(&one, By::Playback).is_err());
         assert!(!part.exists());
         assert!(play(&cap, src, "f1").1.is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn a_file_the_library_dropped_gets_no_checkpoint() {
+    fn a_film_the_library_dropped_gets_no_pictures() {
         let dir = test_dir("gone");
         let Some(film) = film(&dir) else { return };
-        let cap = Capture::new(Some(dir.clone()), quick());
-        cap.set_hooks(Arc::new(|_| false), Arc::new(|_, _| {}));
-        let (mut d, s) = play(&cap, counting(&film), "f1");
+        let cap = capture(&dir);
+        let (mut d, s) = play(&cap, counting(&film), "gone");
         let mut s = s.unwrap();
         read_through(d.as_mut(), &mut s, None);
         drop(s);
         assert!(cap.flush(Duration::from_secs(60)));
-        assert!(!making::part_path(&dir, "f1").exists());
+        assert!(!part_path(&dir, "gone").exists());
         assert_eq!(cap.stats().saved, 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn no_state_folder_or_no_index_means_no_capture() {
-        let cap = Capture::new(None, quick());
+        let hooks = Hooks {
+            known: Box::new(|_| true),
+            finished: Box::new(|_, _| {}),
+        };
+        let cap = Capture::new(None, Options::default(), hooks);
         let clip = Path::new(env!("CARGO_MANIFEST_DIR")).join("../shared/tests/data/clip.mkv");
         let (_, s) = play(&cap, counting(&clip), "f1");
         assert!(s.is_none());
         let dir = test_dir("noindex");
-        let cap = Capture::new(Some(dir.clone()), quick());
+        let cap = capture(&dir);
         let d = shared::container::open(counting(&clip)).unwrap();
         assert!(cap.session("f1", d.info(), &[], 1).is_none());
         assert!(cap.session("../f1", d.info(), d.keyframes(), 1).is_none());

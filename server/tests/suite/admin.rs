@@ -538,7 +538,7 @@ fn diag_exposes_paused_thumb_checkpoint_and_thumbs_endpoint_serves_partial_strip
         .expect("file exists");
 
     // Write a synthetic MCK2 checkpoint with 64/690 frames.
-    let cp = server::pictures::making::part_path(&v2, &file.id);
+    let cp = server::pictures::unfinished::part_path(&v2, &file.id);
     std::fs::create_dir_all(cp.parent().unwrap()).unwrap();
     let mut raw = Vec::new();
     raw.extend_from_slice(b"MCK2");
@@ -574,8 +574,8 @@ fn diag_exposes_paused_thumb_checkpoint_and_thumbs_endpoint_serves_partial_strip
     let thumb_resp = get(a, &format!("/api/v1/thumbs/{app_id}?v=2"), Some(KEY));
     assert_eq!(thumb_resp.status, 200);
     assert_eq!(thumb_resp.header("x-thumbs-partial"), Some("1"));
-    let strip = server::pictures::strip::decode(&thumb_resp.body).expect("valid MCT2 strip");
-    assert_eq!(strip.frames.len(), 64);
+    let strip = server::pictures::strip::read(&thumb_resp.body).expect("valid MCT2 strip");
+    assert_eq!(strip.len(), 64);
 
     // An app that has them all is told there is nothing new; one that has fewer gets them.
     let have = |n: usize| {

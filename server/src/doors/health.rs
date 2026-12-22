@@ -259,7 +259,7 @@ pub fn cache_evict(ask: &Ask) -> Answer {
 pub fn diagnostics(ask: &Ask) -> Answer {
     ask.app.record_unfinished();
     let mut v = ask.app.diag.to_json();
-    v.push("thumbs", ask.app.thumb_diagnostics());
+    v.push("thumbs", ask.app.scrub.report());
     say_value(&v)
 }
 
