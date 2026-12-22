@@ -66,8 +66,6 @@ object AppIcons {
     val SearchLine: ImageVector by lazy { contour("SearchLine", 24f, L("M18 10.4A7.6 7.6 0 1 1 2.8 10.4A7.6 7.6 0 1 1 18 10.4ZM18.4 18.4L21.35 21.35", fill = false, w = 2.05f)) }
     val Chevron: ImageVector by lazy { line("Chevron", L("m9.5 6 6 6-6 6")) }
     val DownloadLine: ImageVector by lazy { contour("DownloadLine", 24f, L("M12 2.75V14.9M7 10.6L10.8 14.4Q12 15.6 13.2 14.4L17 10.6M3.45 16.25C3.45 20 4.7 20.65 12 20.65S20.55 20 20.55 16.25", fill = false, w = 2.05f)) }
-    val Magnet: ImageVector by lazy { line("Magnet", L("M6 4v8a6 6 0 0 0 12 0V4h-4v8a2 2 0 0 1-4 0V4zM6 8h4M14 8h4")) }
-    val Link: ImageVector by lazy { line("Link", L("M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1")) }
     val Tv2: ImageVector by lazy { line("Tv2", L("M4.8 5h14.4A1.8 1.8 0 0 1 21 6.8v8.4a1.8 1.8 0 0 1-1.8 1.8H4.8A1.8 1.8 0 0 1 3 15.2V6.8A1.8 1.8 0 0 1 4.8 5zM8.5 20.3h7")) }
     val Phone2: ImageVector by lazy { line("Phone2", L("M9.2 3h5.6A2.2 2.2 0 0 1 17 5.2v13.6a2.2 2.2 0 0 1-2.2 2.2H9.2A2.2 2.2 0 0 1 7 18.8V5.2A2.2 2.2 0 0 1 9.2 3zM11 17.8h2")) }
 

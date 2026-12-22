@@ -27,12 +27,6 @@
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="mediacore" android:host="connect" />
             </intent-filter>
-            <!-- a web link or magnet shared from another app (Chrome, Telegram): opens Downloads' Add sheet with it -->
-            <intent-filter android:label="Download with Media Core">
-                <action android:name="android.intent.action.SEND" />
-                <category android:name="android.intent.category.DEFAULT" />
-                <data android:mimeType="text/plain" />
-            </intent-filter>
         </activity>
 
         <activity-alias

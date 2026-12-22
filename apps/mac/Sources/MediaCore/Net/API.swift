@@ -177,7 +177,6 @@ final class APIClient: @unchecked Sendable {
     // ---- admin ----
 
     func jobs() async throws -> [Job] { try await get("/api/jobs", as: JobList.self).jobs ?? [] }
-    func addJob(url: String) async throws { try await post("/api/jobs", ["url": url]) }
     func job(_ id: String, _ action: String) async throws { try await post("/api/jobs/\(escape(id))/\(action)") }
     func clearJobs() async throws { try await post("/api/clear") }
     func devices() async throws -> DeviceList { try await get("/api/devices") }

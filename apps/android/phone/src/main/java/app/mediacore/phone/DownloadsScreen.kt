@@ -29,10 +29,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.input.ImeAction
-import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.mediacore.common.Api
@@ -103,12 +100,7 @@ fun DownloadsScreen(nav: Nav) {
     PhonePage(nav, bar) {
         LazyColumn(Modifier.fillMaxSize(), state = nav.downloadsList, contentPadding = PaddingValues(bottom = 28.dp)) {
             item("title") {
-                PhoneHeader("Downloads", if (bar) null else nav::back) {
-                    if (admin) IconTap(AppIcons.Plus, "Add a download", Modifier.size(48.dp)) {
-                        nav.downloadsTab = 0
-                        nav.adding = ""
-                    }
-                }
+                PhoneHeader("Downloads", if (bar) null else nav::back)
             }
             if (admin) item("seg") {
                 Row(Modifier.padding(start = 20.dp, bottom = 16.dp)) {
@@ -121,7 +113,7 @@ fun DownloadsScreen(nav: Nav) {
                 when {
                     jobs == null && jobsError == null -> item("wait") { Box(Modifier.fillMaxWidth().padding(top = 48.dp), contentAlignment = Alignment.Center) { LoadingRing() } }
                     jobs == null -> item("err") { EmptyNote(Api.unreachable, jobsError) }
-                    jobs.isNullOrEmpty() -> item("none") { EmptyNote("Nothing downloading", "Tap + to add a link or a magnet") }
+                    jobs.isNullOrEmpty() -> item("none") { EmptyNote("Nothing downloading", "Films being saved on ${Api.name} show up here.") }
                     else -> {
                         val sorted = jobs.orEmpty().sortedWith(compareBy<JSONObject> { if (jobActive(it)) 0 else 1 }.thenByDescending { it.optLong("created") })
                         item("jobs") {
@@ -192,10 +184,9 @@ fun DownloadsScreen(nav: Nav) {
             onConfirm = { val gone = it.id; scope.launch { withContext(Dispatchers.IO) { Offline.remove(gone) }; localBump++ } }, onDismiss = { removing = null },
         )
     }
-    if (admin && nav.adding != null) androidx.compose.runtime.key(nav.adding) { AddSheet(nav) { nav.downloadsTab = 0; poke++ } }
 }
 
-private fun jobActive(j: JSONObject) = j.optString("state") in setOf("queued", "downloading", "paused", "unpacking", "placing")
+private fun jobActive(j: JSONObject) = j.optString("state") in setOf("queued", "downloading", "paused", "placing")
 
 /** One server download: its art, its name, pause/resume and cancel, a white bar and a quiet line. */
 @Composable
@@ -206,12 +197,11 @@ private fun JobRow(j: JSONObject, poster: String?, onPause: () -> Unit, onResume
     val speed = j.optLong("speed_bps")
     val f = if (total > 0) done.toFloat() / total else 0f
     val active = jobActive(j)
-    val url = j.optString("url")
     Column(Modifier.fillMaxWidth().padding(16.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(13.dp)) {
             Box(Modifier.width(36.dp).aspectRatio(2f / 3f).clip(ShortArt).background(Overlay), contentAlignment = Alignment.Center) {
                 if (poster != null) Art(poster, "", Modifier.fillMaxSize(), ShortArt)
-                else Icon(if (url.startsWith("magnet:")) AppIcons.Magnet else AppIcons.Link, null, tint = Faint, modifier = Modifier.size(16.dp))
+                else Icon(AppIcons.DownloadLine, null, tint = Faint, modifier = Modifier.size(16.dp))
             }
             val season = j.optInt("season").takeIf { it > 0 }?.let { " · Season $it" }.orEmpty()
             Text(j.optString("title") + season, style = Type.Card, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
@@ -230,7 +220,6 @@ private fun JobRow(j: JSONObject, poster: String?, onPause: () -> Unit, onResume
             }
             "queued" -> "Queued" to Faint
             "paused" -> "Paused" to Amber
-            "unpacking" -> "Unpacking…" to Faint
             "placing" -> "Moving into the library…" to Faint
             "done" -> "In the library" to Muted
             "failed" -> ("Failed" + j.optString("error").takeIf { it.isNotEmpty() }?.let { " · $it" }.orEmpty()) to Red
@@ -262,90 +251,6 @@ private fun LocalRow(it: Item, s: Offline.State?, onPlay: () -> Unit, onRetry: (
         if (s == null) RowAction("Download again", onClick = onRetry)
         if (s != null && !done) ProgressBar(s.progress, Modifier.padding(top = 14.dp))
     }
-}
-
-/** Paste or share a link or a magnet; the server works out what it is unless told. */
-@Composable
-private fun AddSheet(nav: Nav, onAdded: () -> Unit) {
-    val ctx = LocalContext.current
-    val scope = rememberCoroutineScope()
-    val clipboard = LocalClipboard.current
-    var url by remember { mutableStateOf(nav.adding.orEmpty()) }
-    var kind by remember { mutableIntStateOf(guessKind(url)) }
-    var title by remember { mutableStateOf("") }
-    var busy by remember { mutableStateOf(false) }
-    var err by remember { mutableStateOf<String?>(null) }
-    val ok = url.trim().let { it.startsWith("magnet:?", true) || it.startsWith("http://", true) || it.startsWith("https://", true) }
-    fun add() {
-        if (!ok || busy) return
-        busy = true
-        err = null
-        scope.launch {
-            try {
-                Api.post(
-                    "/api/jobs",
-                    JSONObject().put("url", url.trim()).put("kind", listOf("auto", "movie", "show")[kind]).put("title", title.trim()),
-                )
-                Toast.makeText(ctx, "Added to ${Api.name}", Toast.LENGTH_SHORT).show()
-                onAdded()
-                nav.adding = null
-            } catch (e: Exception) {
-                err = e.message ?: Api.unreachable
-                busy = false
-            }
-        }
-    }
-    Sheet({ nav.adding = null }, "Add download") {
-        Field(
-            url, { url = it; if (title.isEmpty()) kind = guessKind(it) }, "Paste a link or a magnet",
-            singleLine = false, keyboard = KeyboardType.Uri, ime = ImeAction.Done,
-            leading = if (url.startsWith("magnet:", true)) AppIcons.Magnet else AppIcons.Link,
-            trailing = {
-                if (url.isEmpty()) RowAction("Paste") {
-                    scope.launch {
-                        clipboard.getClipEntry()?.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(ctx)?.toString()
-                            ?.let { t -> url = sharedLink(t) ?: t.trim(); kind = guessKind(url) }
-                    }
-                }
-                else IconTap(AppIcons.X, "Clear", iconSize = 17.dp) { url = "" }
-            },
-        )
-        Segmented(listOf("Auto", "Film", "Show"), kind, Modifier.padding(top = 12.dp)) { kind = it }
-        Field(
-            title, { title = it }, guessTitle(url).ifEmpty { "Title (read from the files)" },
-            modifier = Modifier.padding(top = 12.dp), ime = ImeAction.Go, onIme = { add() },
-        )
-        err?.let { Text(it, style = Type.Sub.copy(color = Red), modifier = Modifier.padding(top = 12.dp)) }
-        WhitePill(if (busy) "Adding…" else "Add", Modifier.fillMaxWidth().padding(top = 20.dp), enabled = ok && !busy) { add() }
-    }
-}
-
-/** A show if the name says so (S01E02, Season, Complete); otherwise let the server decide. */
-private fun guessKind(url: String): Int {
-    val n = linkName(url)
-    return if (Regex("""\bS\d{1,2}(E\d{1,3})?\b|\bseason\b|\bcomplete\b""", RegexOption.IGNORE_CASE).containsMatchIn(n)) 2 else 0
-}
-
-/** "Dune Part Two (2024)" from "Dune.Part.Two.2024.2160p.WEB-DL.mkv": what the server will most likely call it. */
-private fun guessTitle(url: String): String {
-    val n = linkName(url).substringBeforeLast('.', linkName(url)).replace(Regex("[._]+"), " ").trim()
-    if (n.isEmpty()) return ""
-    val year = Regex("""\b(19|20)\d{2}\b""").find(n)
-    val cut = Regex("""\b(S\d{1,2}(E\d{1,3})?|(19|20)\d{2}|2160p|1080p|720p|480p|WEB|WEB-DL|BluRay|REMUX|HDR|x264|x265|HEVC)\b""", RegexOption.IGNORE_CASE).find(n)
-    val name = (if (cut != null) n.substring(0, cut.range.first) else n).trim(' ', '-', '[', '(')
-    if (name.isEmpty()) return ""
-    return if (year != null && (cut == null || year.range.first <= cut.range.first)) "$name (${year.value})" else name
-}
-
-/** The name a link carries: a magnet's dn, or the last part of a web address. */
-private fun linkName(url: String): String {
-    val u = url.trim()
-    val raw = if (u.startsWith("magnet:", true)) {
-        u.substringAfter("?").split('&').firstOrNull { it.startsWith("dn=") }?.substringAfter("dn=").orEmpty()
-    } else {
-        u.substringBefore('?').substringBefore('#').trimEnd('/').substringAfterLast('/')
-    }
-    return runCatching { java.net.URLDecoder.decode(raw, "UTF-8") }.getOrDefault(raw)
 }
 
 /** "2.1 GB", "640 MB". */

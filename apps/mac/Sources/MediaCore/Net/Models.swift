@@ -190,7 +190,6 @@ struct PairPoll: Codable {
 
 struct Job: Codable, Identifiable, Hashable {
     var id: String
-    var url: String?
     var kind: String?
     var title: String?
     var year: Int?
@@ -206,8 +205,8 @@ struct Job: Codable, Identifiable, Hashable {
         guard let t = total_bytes, t > 0 else { return 0 }
         return min(1, Double(done_bytes ?? 0) / Double(t))
     }
-    /// queued, downloading, paused, unpacking, placing, then done, failed or cancelled.
-    var isActive: Bool { ["queued", "downloading", "unpacking", "placing"].contains(state ?? "") }
+    /// queued, downloading, paused, placing, then done, failed or cancelled.
+    var isActive: Bool { ["queued", "downloading", "placing"].contains(state ?? "") }
     var isPaused: Bool { state == "paused" }
     var isFinished: Bool { ["done", "failed", "cancelled"].contains(state ?? "") }
 }
@@ -282,7 +281,6 @@ struct SystemInfo: Codable {
     var connections: Int?
     var bytes_out: Int64?
     var jobs_active: Int?
-    var aria2_ok: Bool?
     var tmdb_ok: Bool?
 }
 

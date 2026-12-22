@@ -50,33 +50,19 @@ struct Card<Content: View>: View {
 struct DownloadsView: View {
     @EnvironmentObject private var app: AppModel
     @State private var jobs: [Job]?
-    @State private var link = ""
-    @State private var adding = false
     @State private var message: String?
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
-                Card(title: "Add a Download", symbol: "link") {
-                    HStack {
-                        TextField("Magnet or HTTP link", text: $link)
-                            .textFieldStyle(.roundedBorder)
-                            .onSubmit(add)
-                        Button("Paste") {
-                            if let s = NSPasteboard.general.string(forType: .string) { link = s }
-                        }
-                        Button("Add", action: add)
-                            .buttonStyle(.primaryPillSmall)
-                            .disabled(link.trimmingCharacters(in: .whitespaces).isEmpty || adding)
-                    }
-                    Text(message ?? "The server reads the title, year and episode from the link and the files.")
-                        .font(.caption).foregroundStyle(Theme.tertiary)
-                }
                 HStack {
                     Text("Jobs").font(.title3.weight(.semibold))
                     Spacer()
                     Button("Clear Finished") { act { try await $0.clearJobs() } }
                         .disabled(!(jobs ?? []).contains { $0.isFinished })
+                }
+                if let message {
+                    Text(message).font(.caption).foregroundStyle(.orange)
                 }
                 if let jobs, jobs.isEmpty {
                     Text("Nothing downloading.").foregroundStyle(Theme.tertiary)
@@ -92,21 +78,6 @@ struct DownloadsView: View {
     private func load() async {
         guard let api = app.api else { return }
         do { jobs = try await api.jobs() } catch { app.handle(error) }
-    }
-
-    private func add() {
-        let url = link.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: ".,;)"))
-        guard !url.isEmpty, let api = app.api else { return }
-        adding = true
-        Task {
-            do {
-                try await api.addJob(url: url)
-                link = ""
-                message = "Added."
-                await load()
-            } catch { message = error.localizedDescription }
-            adding = false
-        }
     }
 
     private func act(_ f: @escaping (APIClient) async throws -> Void) {
@@ -127,7 +98,7 @@ struct JobRow: View {
             Image(systemName: icon).font(.title2).foregroundStyle(color).frame(width: 28)
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
-                    Text(job.title?.isEmpty == false ? job.title! : (job.url ?? job.id)).font(.body.weight(.medium)).lineLimit(1)
+                    Text(job.title?.isEmpty == false ? job.title! : job.id).font(.body.weight(.medium)).lineLimit(1)
                     if let s = job.season, s > 0 {
                         Text(job.episode.map { "S\(s) E\($0)" } ?? "S\(s)").font(.caption).foregroundStyle(Theme.tertiary)
                     }

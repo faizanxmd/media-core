@@ -264,29 +264,6 @@ fun Pill(text: String, on: Boolean, onClick: () -> Unit) {
     ) { Text(text, style = Type.Small.copy(color = if (on) Base else Muted), maxLines = 1) }
 }
 
-/** Two options in a track, with the chosen one's lighter pill sliding between them. */
-@Composable
-fun Segmented(options: List<String>, selected: Int, modifier: Modifier = Modifier, onPick: (Int) -> Unit) {
-    val at = remember { Animatable(selected.toFloat()) }
-    LaunchedEffect(selected) { at.animateTo(selected.toFloat(), spring(Motion.Damping, Motion.Stiffness)) }
-    androidx.compose.foundation.layout.BoxWithConstraints(
-        modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp)).background(Raised).padding(4.dp),
-    ) {
-        val w = maxWidth / options.size
-        Box(
-            Modifier.graphicsLayer { translationX = at.value * w.toPx() }.width(w).height(40.dp)
-                .clip(RoundedCornerShape(20.dp)).background(Lift),
-        )
-        Row(Modifier.fillMaxWidth()) {
-            options.forEachIndexed { i, o ->
-                Box(Modifier.weight(1f).height(40.dp).clip(RoundedCornerShape(20.dp)).tap { onPick(i) }, contentAlignment = Alignment.Center) {
-                    Text(o, style = Type.Label.copy(color = if (i == selected) Ink else Faint))
-                }
-            }
-        }
-    }
-}
-
 // ---------- pages and grouped lists ----------
 
 /** The small grey words over a group. */

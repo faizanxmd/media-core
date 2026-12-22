@@ -66,7 +66,6 @@ class Nav {
     var jobs by mutableStateOf<List<JSONObject>?>(null) // the server's downloads, last seen
     var update by mutableStateOf(false) // a newer app build is on the server
     var me by mutableStateOf<Me?>(null)
-    var adding by mutableStateOf<String?>(null) // the Add sheet: null closed, else the link it opens with ("" for none)
     var visible by mutableStateOf(false) // the app is on screen: pollers run only then
     var waitingPairs by mutableIntStateOf(0) // devices asking to pair (a dot on Manage)
     var activeJobs by mutableIntStateOf(0) // server downloads under way (a dot on Downloads)
@@ -85,13 +84,6 @@ class NavModel : ViewModel() {
     val nav = Nav()
 }
 
-/** The first web or magnet link in shared text ("Look at this https://…"), without trailing punctuation. */
-fun sharedLink(text: String?): String? {
-    if (text.isNullOrBlank()) return null
-    val m = Regex("""(magnet:\?\S+|https?://\S+)""", RegexOption.IGNORE_CASE).find(text) ?: return null
-    return m.value.trimEnd('.', ',', ')', ']', '>', '"', '\'', ';')
-}
-
 class MainActivity : ComponentActivity() {
     private val model: NavModel by viewModels()
     private val nav get() = model.nav
@@ -105,7 +97,6 @@ class MainActivity : ComponentActivity() {
         // always light icons: the app is dark whatever the phone's own theme is
         val bars = SystemBarStyle.dark(Color.TRANSPARENT)
         enableEdgeToEdge(statusBarStyle = bars, navigationBarStyle = bars)
-        if (savedInstanceState == null) takeShare(intent)
         setContent {
             AppTheme {
                 StudioOpening(savedInstanceState == null && intent.action == android.content.Intent.ACTION_MAIN) {
@@ -128,18 +119,6 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         if (Api.connect(intent.data)) nav.refresh++
-        takeShare(intent)
-    }
-
-    /** A link shared from another app (Chrome, Telegram): straight to Downloads, with the Add sheet filled in. */
-    private fun takeShare(intent: Intent?) {
-        if (intent?.action != Intent.ACTION_SEND) return
-        val link = sharedLink(intent.getStringExtra(Intent.EXTRA_TEXT)) ?: return
-        nav.adding = link
-        nav.downloadsTab = 0
-        nav.stack.clear()
-        nav.stack.add(Screen.Home)
-        nav.open(Screen.Downloads)
     }
 
     override fun onPause() {

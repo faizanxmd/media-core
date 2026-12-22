@@ -1,7 +1,6 @@
 package app.mediacore.phone
 
 import android.content.Context
-import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
@@ -76,14 +75,6 @@ fun Root(nav: Nav, onUpdate: () -> Unit) {
     if (!nav.profilePicked && nav.profiles.size > 1) {
         ProfilePickerScreen(nav)
         return
-    }
-    // a link shared to a phone that can't add downloads
-    LaunchedEffect(nav.adding, nav.me) {
-        val me = nav.me ?: return@LaunchedEffect
-        if (nav.adding != null && !me.admin) {
-            Toast.makeText(ctx, "Only an admin phone can add downloads to ${Api.name}", Toast.LENGTH_LONG).show()
-            nav.adding = null
-        }
     }
     Box(Modifier.fillMaxSize().background(Base)) {
         BackHandler(enabled = nav.stack.size > 1) { nav.back() }
