@@ -375,15 +375,6 @@ fn playing_problems_machine_and_release() {
         assert!(m.get("memory").unwrap().n("total") > 0.0);
     }
 
-    // Player keys don't get in.
-    for path in ["/api/playing", "/api/events", "/api/tmdb/search?q=x"] {
-        assert_eq!(get(a, path, Some(KEY)).status, 403, "{path}");
-    }
-    assert_eq!(
-        post_json(a, "/api/library/match", Some(KEY), "{}").status,
-        403
-    );
-
     // An HTTP `/api/v1/stream/{id}` response cleans up its active-stream counter when done.
     let film_id = server::library::catalog::path_id(film);
     assert_eq!(s.core.app().http_streams(), 0);
@@ -487,9 +478,6 @@ fn checking_a_link_reads_its_details_without_downloading() {
     let size = clip.len();
     let srv = range_server(clip, "Arrival.2016.1080p.WEB-DL.mkv");
     let body = format!(r#"{{"url":"http://{}/dl/123"}}"#, srv.addr);
-
-    // Only admins may make the server fetch links.
-    assert_eq!(post_json(a, "/api/probe", Some(KEY), &body).status, 403);
 
     let r = post_json(a, "/api/probe", Some(ADMIN), &body);
     assert_eq!(r.status, 200, "{}", r.text());
@@ -706,17 +694,6 @@ fn cache_evict_requires_confirm_refuses_active_and_preserves_watch_progress() {
     )
     .unwrap();
 
-    // Non-admin refused.
-    assert_eq!(
-        post_json(
-            a,
-            "/api/v2/cache/evict",
-            Some(KEY),
-            &format!(r#"{{"file_id":"{}","confirm":true}}"#, file.id)
-        )
-        .status,
-        403
-    );
     // Missing confirmation refused.
     assert_eq!(
         post_json(

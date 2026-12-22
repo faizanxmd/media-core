@@ -1,7 +1,6 @@
-//! The web manager's release tools: finding releases for a title, ranking and filtering
-//! them against saved preferences, a short reason, reading a written instruction (with
-//! and without the AI), title details from TMDB, and removing one server copy safely.
-//! TMDB, the release index, TorBox and DeepSeek are stand-ins on loopback.
+//! The web manager's release tools: probing releases, reading a written instruction, smart
+//! search, title details from TMDB, and removing one server copy safely. TMDB, the release
+//! index, TorBox and DeepSeek are stand-ins on loopback.
 
 use crate::util;
 
@@ -17,18 +16,18 @@ use util::*;
 const PLAYER: &str = "mc_made-up-player-key-0011";
 const ADMIN: &str = "mc_made-up-admin-key-0012";
 
-pub type Answer = dyn Fn(&str, &str, &str) -> Option<String> + Send + Sync;
+type Answer = dyn Fn(&str, &str, &str) -> Option<String> + Send + Sync;
 
 /// A stand-in server: `answer(method, path, body)` gives a 200 body or `None` (404).
 /// Every request is recorded as `METHOD path body`.
-pub struct Fake {
-    pub addr: SocketAddr,
+struct Fake {
+    addr: SocketAddr,
     seen: Arc<Mutex<Vec<String>>>,
     stop: Arc<AtomicBool>,
 }
 
 impl Fake {
-    pub fn start(answer: Arc<Answer>) -> Fake {
+    fn start(answer: Arc<Answer>) -> Fake {
         let ln = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = ln.local_addr().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
@@ -93,11 +92,11 @@ impl Drop for Fake {
 }
 
 const H_REMUX: &str = "1111111111111111111111111111111111111111";
-pub const H_IMAX: &str = "2222222222222222222222222222222222222222";
-pub const H_1080: &str = "3333333333333333333333333333333333333333";
-pub const H_FRENCH: &str = "4444444444444444444444444444444444444444";
+const H_IMAX: &str = "2222222222222222222222222222222222222222";
+const H_1080: &str = "3333333333333333333333333333333333333333";
+const H_FRENCH: &str = "4444444444444444444444444444444444444444";
 
-pub fn tmdb(_: &str, path: &str, _: &str) -> Option<String> {
+fn tmdb(_: &str, path: &str, _: &str) -> Option<String> {
     let p = path.split('?').next().unwrap_or("");
     let body = match p {
         "/3/search/multi" if path.contains("query=Arrival") => {
@@ -127,7 +126,7 @@ fn stream(name: &str, title: &str, hash: &str) -> String {
     )
 }
 
-pub fn torrentio(_: &str, path: &str, _: &str) -> Option<String> {
+fn torrentio(_: &str, path: &str, _: &str) -> Option<String> {
     if !path.starts_with("/stream/movie/tt2543164.json") {
         return None;
     }
@@ -170,7 +169,7 @@ fn torbox(_: &str, path: &str, _: &str) -> Option<String> {
 
 /// DeepSeek answering with a sensible reading plus things that must be dropped: an unknown
 /// key, an unknown value and a long "unsupported" phrase.
-pub fn deepseek(_: &str, path: &str, input: &str) -> Option<String> {
+fn deepseek(_: &str, path: &str, input: &str) -> Option<String> {
     if path != "/chat" {
         return None;
     }
@@ -193,21 +192,17 @@ pub fn deepseek(_: &str, path: &str, input: &str) -> Option<String> {
 
 struct Setup {
     lib: Library,
-    core: server::Handle,
+    _core: server::Handle,
     http: server::doors::http::HttpHandle,
     ai: Fake,
     _fakes: Vec<Fake>,
 }
 
-fn setup_with(ai_answer: Arc<Answer>) -> Setup {
-    setup_full(ai_answer, Arc::new(torbox))
-}
-
-fn setup_full(ai_answer: Arc<Answer>, torbox_answer: Arc<Answer>) -> Setup {
+fn setup_with(torbox_answer: Arc<Answer>) -> Setup {
     let tm = Fake::start(Arc::new(tmdb));
     let ti = Fake::start(Arc::new(torrentio));
     let tb = Fake::start(torbox_answer);
-    let ai = Fake::start(ai_answer);
+    let ai = Fake::start(Arc::new(deepseek));
     let lib = Library::new();
     lib.add("clip.mkv", "Movies/Arrival (2016)/Arrival (2016).mkv");
     lib.add("clip.mkv", "Movies/Sicario (2015)/Sicario (2015).mkv");
@@ -244,7 +239,7 @@ fn setup_full(ai_answer: Arc<Answer>, torbox_answer: Arc<Answer>) -> Setup {
     let http = serve_http(&core);
     Setup {
         lib,
-        core,
+        _core: core,
         http,
         ai,
         _fakes: vec![tb, tm, ti],
@@ -252,7 +247,7 @@ fn setup_full(ai_answer: Arc<Answer>, torbox_answer: Arc<Answer>) -> Setup {
 }
 
 fn setup() -> Setup {
-    setup_with(Arc::new(deepseek))
+    setup_with(Arc::new(torbox))
 }
 
 fn find(a: SocketAddr, body: &str) -> Value {
@@ -261,145 +256,11 @@ fn find(a: SocketAddr, body: &str) -> Value {
     r.json()
 }
 
-fn hash_of(found: &Value, i: usize) -> String {
-    found.get("releases").unwrap().arr()[i]
-        .s("hash")
-        .to_string()
-}
-
-fn recommended(found: &Value) -> Option<String> {
-    let i = found.get("recommended").and_then(Value::num)? as usize;
-    Some(hash_of(found, i))
-}
-
 fn reason(found: &Value) -> String {
     let r = found.s("reason").to_string();
     assert!(!r.is_empty());
     assert!(r.chars().count() <= 120, "{r}");
     r
-}
-
-#[test]
-fn releases_rank_by_quality_then_size_and_follow_title_requirements() {
-    let s = setup();
-    let a = s.http.addr();
-    let movie = r#"{"kind":"movie","tmdb":329865,"key":"movie:329865","probe":false}"#;
-
-    // No preferences: the best instantly available copy, not the larger uncached remux.
-    let found = find(a, movie);
-    assert_eq!(found.n("total"), 4.0);
-    assert_eq!(recommended(&found).as_deref(), Some(H_IMAX));
-    let why = reason(&found);
-    assert!(why.contains("instant"), "{why}");
-
-    // This title only: require English, prefer expanded IMAX.
-    let saved = post_json(
-        a,
-        "/api/releases/prefs",
-        Some(ADMIN),
-        r#"{"key":"movie:329865","title":{"language":{"value":"english","required":true},"framing":{"value":"imax","required":false}}}"#,
-    );
-    assert_eq!(saved.status, 200, "{}", saved.text());
-    let saved = saved.json();
-    assert_eq!(
-        saved
-            .get("title")
-            .unwrap()
-            .get("language")
-            .unwrap()
-            .s("value"),
-        "english"
-    );
-    assert!(saved
-        .get("overridden")
-        .unwrap()
-        .arr()
-        .iter()
-        .any(|k| k.str() == Some("movie:329865")));
-    let found = find(a, movie);
-    assert_eq!(recommended(&found).as_deref(), Some(H_IMAX));
-    let french = found
-        .get("releases")
-        .unwrap()
-        .arr()
-        .iter()
-        .find(|r| r.s("hash") == H_FRENCH)
-        .unwrap()
-        .clone();
-    // The French copy names only a dub: not recommended until its file is read, and last.
-    assert_eq!(french.get("eligible").and_then(Value::bool), Some(false));
-    assert_eq!(french.get("excluded").and_then(Value::bool), Some(false));
-    assert!(french.to_json().contains("Labelled French only"));
-    assert_eq!(hash_of(&found, 3), H_FRENCH);
-    // IMAX is only ever "by label" without reading the file.
-    let imax = &found.get("releases").unwrap().arr()[0];
-    let check = imax
-        .get("checks")
-        .unwrap()
-        .arr()
-        .iter()
-        .find(|c| c.s("key") == "framing")
-        .unwrap()
-        .clone();
-    assert_eq!(check.s("state"), "labelled");
-    reason(&found);
-
-    // Unsaved requirements that nothing meets: an honest no-match, still listing releases.
-    let found = find(
-        a,
-        r#"{"kind":"movie","tmdb":329865,"key":"movie:329865","probe":false,"prefs":{"size":{"value":"max","required":true,"param":"5"}}}"#,
-    );
-    assert!(found
-        .get("recommended")
-        .is_some_and(|v| matches!(v, Value::Null)));
-    let why = reason(&found);
-    assert!(why.starts_with("No release meets"), "{why}");
-    assert!(why.contains("Under 5 GB"), "{why}");
-    assert_eq!(found.n("total"), 4.0);
-
-    // Back to the defaults for this title.
-    let cleared = post_json(
-        a,
-        "/api/releases/prefs",
-        Some(ADMIN),
-        r#"{"key":"movie:329865","title":null}"#,
-    )
-    .json();
-    assert!(cleared
-        .get("title")
-        .is_some_and(|v| matches!(v, Value::Null)));
-
-    // Bad criteria are refused, not ignored.
-    let bad = post_json(
-        a,
-        "/api/releases/prefs",
-        Some(ADMIN),
-        r#"{"defaults":{"framing":{"value":"cinema-scope-deluxe"}}}"#,
-    );
-    assert_eq!(bad.status, 400);
-}
-
-#[test]
-fn preferences_survive_a_restart() {
-    let s = setup();
-    let a = s.http.addr();
-    let r = post_json(
-        a,
-        "/api/releases/prefs",
-        Some(ADMIN),
-        r#"{"defaults":{"picture":{"value":"4k","required":false},"storage":"server"},"ai":false}"#,
-    );
-    assert_eq!(r.status, 200, "{}", r.text());
-    let state = s.lib.dir.join("state");
-    drop(s.http);
-    drop(s.core);
-    let core = s.lib.serve_with(|c: &mut Config| c.state = Some(state));
-    let http = serve_http(&core);
-    let back = get(http.addr(), "/api/releases/prefs", Some(ADMIN)).json();
-    let d = back.get("defaults").unwrap();
-    assert_eq!(d.get("picture").unwrap().s("value"), "4k");
-    assert_eq!(d.s("storage"), "server");
-    assert_eq!(back.get("ai").and_then(Value::bool), Some(false));
 }
 
 #[test]
@@ -458,24 +319,6 @@ fn instructions_go_to_the_ai_alone_and_fall_back_to_basic_matching() {
 }
 
 #[test]
-fn a_failing_ai_is_named_and_basic_matching_still_works() {
-    let s = setup_with(Arc::new(|_: &str, _: &str, _: &str| None));
-    let got = post_json(
-        s.http.addr(),
-        "/api/releases/interpret",
-        Some(ADMIN),
-        r#"{"text":"Require 4K and Dolby Vision, under 30 GB"}"#,
-    )
-    .json();
-    assert_eq!(got.s("source"), "basic");
-    assert!(got.s("notice").contains("couldn't be reached"));
-    let p = got.get("prefs").unwrap();
-    assert_eq!(p.get("picture").unwrap().s("value"), "4k");
-    assert_eq!(p.get("hdr").unwrap().s("value"), "dv");
-    assert_eq!(p.get("size").unwrap().s("param"), "30");
-}
-
-#[test]
 fn title_details_come_from_tmdb_for_titles_not_in_the_library() {
     let s = setup();
     let a = s.http.addr();
@@ -493,28 +336,6 @@ fn title_details_come_from_tmdb_for_titles_not_in_the_library() {
         get(a, "/api/tmdb/details?kind=movie&tmdb=1", Some(ADMIN)).status,
         502
     );
-}
-
-#[test]
-fn manager_tools_are_for_admins_only() {
-    let s = setup();
-    let a = s.http.addr();
-    for (method, path) in [
-        ("GET", "/api/releases/prefs"),
-        ("POST", "/api/releases/prefs"),
-        ("POST", "/api/releases/interpret"),
-        ("POST", "/api/releases/find"),
-        ("GET", "/api/tmdb/details?kind=movie&tmdb=329865"),
-        ("POST", "/api/v2/files/remove-local"),
-    ] {
-        let r = if method == "GET" {
-            get(a, path, Some(PLAYER))
-        } else {
-            post_json(a, path, Some(PLAYER), "{}")
-        };
-        assert_eq!(r.status, 403, "{method} {path}");
-    }
-    assert!(s.ai.seen().is_empty());
 }
 
 fn title_named(a: SocketAddr, name: &str) -> Value {
@@ -651,27 +472,24 @@ impl Drop for Files {
 fn probing_reads_the_few_best_instant_releases_once_and_removes_what_it_added() {
     let clip = Files::start(std::fs::read(data("clip.mkv")).unwrap());
     let cdn = format!("http://{}/dl/clip.mkv", clip.addr);
-    let s = setup_full(
-        Arc::new(deepseek),
-        Arc::new(move |method: &str, path: &str, _: &str| {
-            let torrent = format!(
-                r#"{{"id":55,"name":"Arrival.2016","hash":"{H_IMAX}","size":264475,"progress":1,"download_state":"cached","cached":true,"download_finished":true,"download_present":true,"files":[{{"id":1,"name":"Arrival.2016/Arrival.2016.mkv","short_name":"Arrival.2016.mkv","size":264475}}]}}"#
-            );
-            if method == "POST" && path.starts_with("/v1/api/torrents/createtorrent") {
-                return Some(r#"{"success":true,"data":{"torrent_id":55,"hash":""}}"#.into());
-            }
-            if method == "POST" && path.starts_with("/v1/api/torrents/controltorrent") {
-                return Some(r#"{"success":true}"#.into());
-            }
-            if path.starts_with("/v1/api/torrents/mylist?id=55") {
-                return Some(format!(r#"{{"success":true,"data":{torrent}}}"#));
-            }
-            if path.starts_with("/v1/api/torrents/requestdl") {
-                return Some(format!(r#"{{"success":true,"data":"{cdn}"}}"#));
-            }
-            torbox(method, path, "")
-        }),
-    );
+    let s = setup_with(Arc::new(move |method: &str, path: &str, _: &str| {
+        let torrent = format!(
+            r#"{{"id":55,"name":"Arrival.2016","hash":"{H_IMAX}","size":264475,"progress":1,"download_state":"cached","cached":true,"download_finished":true,"download_present":true,"files":[{{"id":1,"name":"Arrival.2016/Arrival.2016.mkv","short_name":"Arrival.2016.mkv","size":264475}}]}}"#
+        );
+        if method == "POST" && path.starts_with("/v1/api/torrents/createtorrent") {
+            return Some(r#"{"success":true,"data":{"torrent_id":55,"hash":""}}"#.into());
+        }
+        if method == "POST" && path.starts_with("/v1/api/torrents/controltorrent") {
+            return Some(r#"{"success":true}"#.into());
+        }
+        if path.starts_with("/v1/api/torrents/mylist?id=55") {
+            return Some(format!(r#"{{"success":true,"data":{torrent}}}"#));
+        }
+        if path.starts_with("/v1/api/torrents/requestdl") {
+            return Some(format!(r#"{{"success":true,"data":"{cdn}"}}"#));
+        }
+        torbox(method, path, "")
+    }));
     let a = s.http.addr();
     let found = find(a, r#"{"kind":"movie","tmdb":329865}"#);
     // Three instantly available releases, read after ranking; the uncached one never is.

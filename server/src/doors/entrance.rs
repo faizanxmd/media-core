@@ -1,8 +1,7 @@
 //! The entrance: every door there is, who may use it, and which room answers.
 //!
 //! A door can't be added without saying who may use it, and [`handle`] is the only way to
-//! any of them. The apps people have installed rely on these addresses and their answers:
-//! `tests/data/doors.txt` holds what each says.
+//! any of them. The apps people have installed rely on these addresses and their answers.
 
 use crate::doors::ask::{json, map, not_found, refuse, Answer, Ask, Refusal};
 use crate::doors::auth::{home_addr, home_host, tailnet_addr, Who};
