@@ -166,19 +166,11 @@ impl ProtocolSource {
         })
     }
 
-    /// A scrub hint on whatever connection is open now; none open, or a write that fails,
-    /// drops it (advice only: the reads find a broken connection as they would without it).
-    fn hint(&self, to: Us) {
-        let mut buf = Vec::with_capacity(16);
-        if protocol::write_client(&mut buf, &ClientMsg::ScrubHint { to }).is_err() {
-            return;
-        }
-        let mut out = self.out.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(mut s) = out.sock.as_ref() {
-            if s.write_all(&buf).is_err() {
-                out.sock = None;
-            }
-        }
+    /// Advice on whatever connection is open now. None open, or a write that fails, drops it:
+    /// the reads find a broken connection as they would without it.
+    fn advise(&self, m: &ClientMsg) {
+        let epoch = self.out.lock().unwrap_or_else(|p| p.into_inner()).epoch;
+        let _ = self.write(epoch, m);
     }
 
     /// Takes the sending end out of use (the connection broke, or is being replaced).
@@ -195,6 +187,16 @@ impl ProtocolSource {
 
     fn stopped(&self, st: &State) -> bool {
         st.cancelled || self.halt.as_ref().is_some_and(|h| h.is_set())
+    }
+
+    /// Lets go of what is held but no longer wanted.
+    fn keep_only(&self, wanted: impl Fn(&Packet) -> bool) {
+        let mut st = self.lock();
+        st.queue.retain(&wanted);
+        st.kept.retain(&wanted);
+        st.queued = st.queue.iter().map(|p| p.data.len()).sum();
+        st.kept_bytes = st.kept.iter().map(|p| p.data.len()).sum();
+        self.cv.notify_all();
     }
 
     /// Breaks the current connection (it went silent, or a write failed).
@@ -221,6 +223,16 @@ impl State {
             self.rate_at = now;
             self.rate_bytes = 0;
         }
+    }
+
+    /// The connection broke, or nothing came over it for too long.
+    fn lost(&self, waiting_since: Instant, longest: Duration) -> Option<Error> {
+        if let Some(why) = &self.dead {
+            let e = std::io::Error::other(format!("core-stream: {why}"));
+            return Some(Error::Io(e));
+        }
+        let silent = waiting_since.max(self.last_in).elapsed() > longest;
+        silent.then(|| Error::Io(std::io::ErrorKind::TimedOut.into()))
     }
 
     fn wants(&self, track: TrackId) -> bool {
@@ -260,16 +272,10 @@ impl ByteSource for ProtocolSource {
     fn outage(&self) -> Option<Us> {
         self.lock().outage
     }
-    /// Advice only, like a hint: a connection that is gone doesn't hear it.
     fn viewer_at(&self, at: Us, moving: bool) {
-        let epoch = {
-            let st = self.lock();
-            if !st.wants_viewer || st.dead.is_some() {
-                return;
-            }
-            st.epoch
-        };
-        let _ = self.write(epoch, &ClientMsg::ViewerAt { at, moving });
+        if self.lock().wants_viewer {
+            self.advise(&ClientMsg::ViewerAt { at, moving });
+        }
     }
     fn len(&self) -> Option<u64> {
         None
@@ -402,6 +408,15 @@ impl ProtocolDemuxer {
     /// The bytes held in the kept stream.
     pub fn kept_bytes(&self) -> usize {
         self.src.lock().kept_bytes
+    }
+
+    /// Connects again when the connection is gone.
+    fn connected(&mut self) -> Result<()> {
+        if self.conn.is_some() && self.src.lock().dead.is_none() {
+            return Ok(());
+        }
+        self.drop_conn("broken");
+        self.connect()
     }
 
     /// Opens a connection and the file on it, and starts its reader thread.
@@ -590,11 +605,7 @@ impl ProtocolDemuxer {
 
     /// Asks for a new seek (or a scrub, or an exact seek) and waits for the server's answer.
     fn seek_to(&mut self, to: Us, how: SeekKind) -> Result<Us> {
-        let broken = self.src.lock().dead.is_some();
-        if broken || self.conn.is_none() {
-            self.drop_conn("broken");
-            self.connect()?;
-        }
+        self.connected()?;
         self.gen += 1;
         let gen = self.gen;
         let (wake, started) = {
@@ -647,16 +658,10 @@ impl ProtocolDemuxer {
             if let Some((code, m)) = &st.failed {
                 return Err(code.into_error(m.clone()));
             }
-            if let Some(why) = &st.dead {
-                let e = Error::Io(std::io::Error::other(format!("core-stream: {why}")));
-                drop(st);
-                self.drop_conn("broken");
-                return Err(e);
-            }
-            if started.max(st.last_in).elapsed() > self.opts.read_timeout {
+            if let Some(e) = st.lost(started, self.opts.read_timeout) {
                 drop(st);
                 self.drop_conn("the server went silent");
-                return Err(Error::Io(std::io::ErrorKind::TimedOut.into()));
+                return Err(e);
             }
             st = self.src.wait(st);
         }
@@ -697,16 +702,10 @@ impl ProtocolDemuxer {
             if st.eof {
                 return Err(Error::Eof);
             }
-            if let Some(why) = &st.dead {
-                let e = Error::Io(std::io::Error::other(format!("core-stream: {why}")));
-                drop(st);
-                self.drop_conn("broken");
-                return Err(e);
-            }
-            if started.max(st.last_in).elapsed() > self.opts.read_timeout {
+            if let Some(e) = st.lost(started, self.opts.read_timeout) {
                 drop(st);
                 self.drop_conn("the server went silent");
-                return Err(Error::Io(std::io::ErrorKind::TimedOut.into()));
+                return Err(e);
             }
             st = self.src.wait(st);
         }
@@ -748,7 +747,7 @@ impl Demuxer for ProtocolDemuxer {
         let src = Arc::downgrade(&self.src);
         Some(Arc::new(move |to| {
             if let Some(src) = src.upgrade() {
-                src.hint(to);
+                src.advise(&ClientMsg::ScrubHint { to });
             }
         }))
     }
@@ -794,10 +793,7 @@ impl Demuxer for ProtocolDemuxer {
     /// The server leaves out the pictures before `to` that nothing refers to, when it can.
     fn seek_exact(&mut self, to: Us) -> Result<(Us, Option<Us>)> {
         // Connected first: whether the server can is known per connection.
-        if self.conn.is_none() || self.src.lock().dead.is_some() {
-            self.drop_conn("broken");
-            self.connect()?;
-        }
+        self.connected()?;
         if self.features & protocol::FEATURE_SEEK_EXACT == 0 {
             return Ok((self.seek_to(to, SeekKind::Plain)?, None));
         }
@@ -819,23 +815,8 @@ impl Demuxer for ProtocolDemuxer {
 
     fn select(&mut self, tracks: &[TrackId]) {
         self.selected = Some(tracks.to_vec());
-        {
-            let mut st = self.src.lock();
-            st.selected = self.selected.clone();
-            let kept_before = st.kept.len();
-            st.kept.retain(|p| tracks.contains(&p.track));
-            if st.kept.len() != kept_before {
-                st.kept_bytes = st.kept.iter().map(|p| p.data.len()).sum();
-            }
-            let before = st.queue.len();
-            st.queue.retain(|p| tracks.contains(&p.track));
-            if st.queue.len() != before {
-                st.queued = st.queue.iter().map(|p| p.data.len()).sum();
-            }
-            if st.kept.len() != kept_before || st.queue.len() != before {
-                self.src.cv.notify_all();
-            }
-        }
+        self.src.lock().selected = self.selected.clone();
+        self.src.keep_only(|p| tracks.contains(&p.track));
         if self.conn.is_some() {
             // A failed write marks the connection broken; the next seek reconnects.
             let _ = self.send(&ClientMsg::Select {
@@ -856,10 +837,7 @@ impl Demuxer for ProtocolDemuxer {
     /// packets (not read yet, so past `after`) go: they come again.
     /// What an earlier re-read still keeps carries on into this one.
     fn reread(&mut self, to: Us, only: &[TrackId], after: u64) -> Result<Us> {
-        if self.conn.is_none() || self.src.lock().dead.is_some() {
-            self.drop_conn("broken");
-            self.connect()?;
-        }
+        self.connected()?;
         if !self.can_reread() {
             return Err(Error::unsupported(
                 "the server can't re-read some tracks alone",
@@ -892,20 +870,7 @@ impl Demuxer for ProtocolDemuxer {
         self.transforms.push((track, kind));
         // Packets already queued came unchanged: the next seek starts afresh. Before one, the
         // server has sent nothing of the track yet.
-        let mut st = self.src.lock();
-        let kept_before = st.kept.len();
-        st.kept.retain(|p| p.track != track);
-        if st.kept.len() != kept_before {
-            st.kept_bytes = st.kept.iter().map(|p| p.data.len()).sum();
-        }
-        let before = st.queue.len();
-        st.queue.retain(|p| p.track != track);
-        if st.queue.len() != before {
-            st.queued = st.queue.iter().map(|p| p.data.len()).sum();
-        }
-        if st.kept.len() != kept_before || st.queue.len() != before {
-            self.src.cv.notify_all();
-        }
+        self.src.keep_only(|p| p.track != track);
         Ok(())
     }
 }
