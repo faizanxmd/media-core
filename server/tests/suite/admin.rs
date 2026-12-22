@@ -1,161 +1,53 @@
-//! The admin page's server side: TMDB matching (strict on its own, by hand when asked),
-//! missing episodes, what's playing, recent problems, and the machine and release numbers.
-//! TMDB and GitHub are stand-ins on loopback; nothing leaves the machine.
+//! What an admin sees and does, past what the book of doors (`doors.rs`) shows: what is
+//! playing, recent problems, checking links, and clearing the cache without losing a place.
 
-use crate::util;
+use crate::common;
+use crate::util::pretend::{self, Fake};
+use crate::util::*;
 
 use playback::source::ProtocolDemuxer;
 use server::json::Value;
 use server::Config;
 use shared::bytes::HttpOptions;
 use shared::container::Demuxer;
-use std::io::{BufRead, BufReader, Write};
-use std::net::{SocketAddr, TcpListener};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::net::TcpListener;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use util::*;
 
 const KEY: &str = "mc_made-up-test-key-0002";
 const ADMIN: &str = "mc_made-up-admin-key-0003";
-
-/// A stand-in web server: `answer(path)` gives the body (200) or `None` (404).
-struct Mock {
-    addr: SocketAddr,
-    stop: Arc<AtomicBool>,
-    thread: Option<std::thread::JoinHandle<()>>,
-}
-
-impl Mock {
-    fn start(answer: fn(&str) -> Option<String>) -> Mock {
-        let ln = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = ln.local_addr().unwrap();
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_bg = stop.clone();
-        let thread = std::thread::spawn(move || {
-            ln.set_nonblocking(true).unwrap();
-            while !stop_bg.load(Ordering::Relaxed) {
-                let Ok((mut s, _)) = ln.accept() else {
-                    std::thread::sleep(Duration::from_millis(5));
-                    continue;
-                };
-                s.set_nonblocking(false).unwrap();
-                let mut r = BufReader::new(s.try_clone().unwrap());
-                let mut line = String::new();
-                if r.read_line(&mut line).unwrap_or(0) == 0 {
-                    continue;
-                }
-                let path = line.split_whitespace().nth(1).unwrap_or("/").to_string();
-                loop {
-                    let mut l = String::new();
-                    if r.read_line(&mut l).unwrap_or(0) == 0 || l == "\r\n" {
-                        break;
-                    }
-                }
-                let (status, body) = match answer(&path) {
-                    Some(b) => ("200 OK", b),
-                    None => ("404 Not Found", "{}".to_string()),
-                };
-                let _ = write!(
-                    s,
-                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-            }
-        });
-        Mock {
-            addr,
-            stop,
-            thread: Some(thread),
-        }
-    }
-}
-
-impl Drop for Mock {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
-    }
-}
-
-/// TMDB as far as these tests go: "Arrival" (2016) and "Dark" exist; anything else finds
-/// only an unrelated film. Dark has two seasons: three episodes aired in the first, one of
-/// two in the second.
-fn tmdb(path: &str) -> Option<String> {
-    let p = path.split('?').next().unwrap_or("");
-    let q = path.split_once("query=").map_or("", |(_, q)| q);
-    let body = match p {
-        "/3/search/movie" if q.starts_with("Arrival") => {
-            r#"{"results":[{"id":329865,"title":"Arrival","release_date":"2016-11-11","poster_path":"/arr.jpg","overview":"Linguist meets visitors."}]}"#
-        }
-        "/3/search/movie" => {
-            r#"{"results":[{"id":11,"title":"Star Wars","release_date":"1977-05-25"},{"id":329865,"title":"Arrival","release_date":"2016-11-11"}]}"#
-        }
-        "/3/search/tv" => {
-            r#"{"results":[{"id":70523,"name":"Dark","first_air_date":"2017-12-01"}]}"#
-        }
-        "/3/movie/329865" => {
-            r#"{"title":"Arrival","release_date":"2016-11-11","poster_path":"/arr.jpg"}"#
-        }
-        "/3/movie/11" => r#"{"title":"Star Wars","release_date":"1977-05-25"}"#,
-        "/3/tv/70523/season/1" => {
-            r#"{"name":"Season 1","episodes":[{"episode_number":1,"name":"Secrets","air_date":"2017-12-01"},{"episode_number":2,"name":"Lies","air_date":"2017-12-01"},{"episode_number":3,"name":"Past and Present","air_date":"2017-12-01"}]}"#
-        }
-        "/3/tv/70523" => {
-            r#"{"name":"Dark","first_air_date":"2017-12-01","status":"Ended","seasons":[{"season_number":0,"episode_count":4,"air_date":"2017-11-01"},{"season_number":1,"episode_count":3,"air_date":"2017-12-01"},{"season_number":2,"episode_count":2,"air_date":"2019-06-21"},{"season_number":3,"episode_count":8,"air_date":"2099-01-01"}],"last_episode_to_air":{"season_number":2,"episode_number":1}}"#
-        }
-        _ => return None,
-    };
-    Some(body.to_string())
-}
-
-fn github(path: &str) -> Option<String> {
-    (path == "/repos/x/y/releases/latest").then(|| r#"{"tag_name":"v99.0.0"}"#.to_string())
-}
 
 struct Setup {
     lib: Library,
     core: server::Handle,
     http: server::doors::http::HttpHandle,
-    _mocks: Vec<Mock>,
+    _others: [Fake; 2],
 }
 
 fn setup() -> Setup {
-    let tm = Mock::start(tmdb);
-    let gh = Mock::start(github);
+    let tm = Fake::start(Arc::new(pretend::tmdb));
+    let gh = Fake::start(Arc::new(|_, _, _| Some(r#"{"tag_name":"v99.0.0"}"#.into())));
     let lib = Library::new();
     lib.add("clip.mkv", "Movies/Arrival (2016)/Arrival (2016).mkv");
     lib.add("clip.mkv", "Movies/ghost.of.the.thing/ghost.mkv");
     lib.add("clip.mkv", "TV Shows/Dark/Season 01/Dark - S01E01.mkv");
     let state = lib.dir.join("state");
-    let (tv, admin) = (
-        server::doors::auth::hash_token(KEY),
-        server::doors::auth::hash_token(ADMIN),
-    );
-    touch(
-        &state,
-        "devices.json",
-        format!(
-            r#"{{"v":1,"devices":[{{"id":"d_tv","name":"Living room TV","kind":"tv","role":"player","hash":"{tv}","created":1,"seen":1}},{{"id":"d_admin","name":"Laptop","kind":"web","role":"admin","hash":"{admin}","created":1,"seen":1}}]}}"#
-        )
-        .as_bytes(),
-    );
+    let tv = ("d_tv", "Living room TV", "tv", "player", KEY);
+    pair_devices(&state, &[tv, ("d_admin", "Laptop", "web", "admin", ADMIN)]);
     let (t, g) = (tm.addr, gh.addr);
     let core = lib.serve_with(|c: &mut Config| {
         c.state = Some(state);
         c.tmdb_key = Some("made-up-key".into());
         c.tmdb_api_base = Some(format!("http://{t}/3"));
         c.tmdb_img_base = Some(format!("http://{t}/img"));
-        c.releases_url = Some(format!("http://{g}/repos/x/y/releases/latest"));
+        c.releases_url = Some(format!("http://{g}"));
     });
     let http = serve_http(&core);
     Setup {
         lib,
         core,
         http,
-        _mocks: vec![tm, gh],
+        _others: [tm, gh],
     }
 }
 
@@ -164,115 +56,6 @@ fn find<'a>(list: &'a Value, title: &str) -> &'a Value {
         .iter()
         .find(|v| v.s("title") == title)
         .unwrap_or_else(|| panic!("{title} not in {}", list.to_json()))
-}
-
-#[test]
-fn matching_strict_by_itself_by_hand_when_asked_and_missing_episodes() {
-    let s = setup();
-    let a = s.http.addr();
-
-    // Before the first lookup everything is pending.
-    let lib = get(a, "/api/library", Some(ADMIN)).json();
-    assert_eq!(
-        find(lib.get("movies").unwrap(), "Arrival").s("match"),
-        "pending"
-    );
-
-    assert_eq!(
-        post_json(a, "/api/tmdb/sync", Some(ADMIN), "{}").status,
-        200
-    );
-    let lib = get(a, "/api/library", Some(ADMIN)).json();
-    let movies = lib.get("movies").unwrap();
-    assert_eq!(find(movies, "Arrival").s("match"), "ok");
-    // The file name alone, never the folders above it.
-    assert_eq!(find(movies, "Arrival").s("file"), "Arrival (2016).mkv");
-    // TMDB's first answer for a home video is an unrelated film: left for a person.
-    let ghost = find(movies, "ghost.of.the.thing");
-    assert_eq!(ghost.s("match"), "none");
-    assert!(ghost.get("meta").is_none());
-
-    // Missing episodes: S1E2-3 (aired, not here) and S2E1 (S2E2 hasn't aired; S3 is to come).
-    let dark = find(lib.get("shows").unwrap(), "Dark");
-    assert_eq!(dark.s("match"), "ok");
-    assert_eq!(dark.n("missing_count"), 3.0);
-    let gaps: Vec<(f64, Vec<f64>)> = dark
-        .get("missing")
-        .unwrap()
-        .arr()
-        .iter()
-        .map(|g| {
-            let eps = g
-                .get("episodes")
-                .unwrap()
-                .arr()
-                .iter()
-                .map(|e| e.num().unwrap())
-                .collect();
-            (g.n("season"), eps)
-        })
-        .collect();
-    assert_eq!(gaps, vec![(1.0, vec![2.0, 3.0]), (2.0, vec![1.0])]);
-
-    // Search: candidates for a person, by an item's own title or a typed one.
-    let ghost_id = ghost.s("id").to_string();
-    let r = get(a, &format!("/api/tmdb/search?id={ghost_id}"), Some(ADMIN)).json();
-    assert_eq!(r.s("kind"), "movie");
-    assert_eq!(r.get("results").unwrap().arr().len(), 2);
-    let r = get(a, "/api/tmdb/search?q=Arrival&kind=movie", Some(ADMIN)).json();
-    let first = &r.get("results").unwrap().arr()[0];
-    assert_eq!(
-        (
-            first.n("tmdb"),
-            first.s("title"),
-            first.n("year"),
-            first.s("poster")
-        ),
-        (329865.0, "Arrival", 2016.0, "/arr.jpg")
-    );
-    assert_eq!(
-        get(a, "/api/tmdb/search?kind=movie", Some(ADMIN)).status,
-        400
-    );
-
-    // Picking one: the details arrive at once and stay through later syncs.
-    let r = post_json(
-        a,
-        "/api/library/match",
-        Some(ADMIN),
-        &format!(r#"{{"id":"{ghost_id}","tmdb":11}}"#),
-    );
-    assert_eq!(r.status, 200, "{}", r.text());
-    assert_eq!(
-        r.json()
-            .get("item")
-            .unwrap()
-            .get("meta")
-            .unwrap()
-            .s("title"),
-        "Star Wars"
-    );
-    assert_eq!(
-        post_json(a, "/api/tmdb/sync", Some(ADMIN), "{}").status,
-        200
-    );
-    let lib = get(a, "/api/library", Some(ADMIN)).json();
-    let ghost = find(lib.get("movies").unwrap(), "ghost.of.the.thing");
-    assert_eq!(
-        (ghost.s("match"), ghost.get("pinned").and_then(Value::bool)),
-        ("ok", Some(true))
-    );
-    assert_eq!(ghost.get("meta").unwrap().s("title"), "Star Wars");
-
-    // Only films and shows, and only known items.
-    let r = post_json(
-        a,
-        "/api/library/match",
-        Some(ADMIN),
-        r#"{"id":"000000000000","tmdb":11}"#,
-    );
-    assert_eq!(r.status, 404);
-    drop(s.lib);
 }
 
 #[test]
@@ -375,15 +158,6 @@ fn playing_problems_machine_and_release() {
         assert!(m.get("memory").unwrap().n("total") > 0.0);
     }
 
-    // Player keys don't get in.
-    for path in ["/api/playing", "/api/events", "/api/tmdb/search?q=x"] {
-        assert_eq!(get(a, path, Some(KEY)).status, 403, "{path}");
-    }
-    assert_eq!(
-        post_json(a, "/api/library/match", Some(KEY), "{}").status,
-        403
-    );
-
     // An HTTP `/api/v1/stream/{id}` response cleans up its active-stream counter when done.
     let film_id = server::library::catalog::path_id(film);
     assert_eq!(s.core.app().http_streams(), 0);
@@ -428,55 +202,12 @@ fn a_deleted_film_is_no_longer_warm() {
     assert!(!s.core.is_warm(&ghost_id));
 }
 
-/// A file server on loopback that answers `Range` requests, as download hosts do.
-fn range_server(body: Vec<u8>, name: &'static str) -> Mock {
-    let ln = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = ln.local_addr().unwrap();
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop_bg = stop.clone();
-    let thread = std::thread::spawn(move || {
-        ln.set_nonblocking(true).unwrap();
-        while !stop_bg.load(Ordering::Relaxed) {
-            let Ok((mut s, _)) = ln.accept() else {
-                std::thread::sleep(Duration::from_millis(5));
-                continue;
-            };
-            s.set_nonblocking(false).unwrap();
-            let mut r = BufReader::new(s.try_clone().unwrap());
-            let mut range = None;
-            loop {
-                let mut l = String::new();
-                if r.read_line(&mut l).unwrap_or(0) == 0 || l == "\r\n" {
-                    break;
-                }
-                if let Some(v) = l.to_ascii_lowercase().strip_prefix("range: bytes=") {
-                    let (a, b) = v.trim().split_once('-').unwrap();
-                    range = Some((
-                        a.parse::<usize>().unwrap(),
-                        if b.is_empty() {
-                            body.len() - 1
-                        } else {
-                            b.parse::<usize>().unwrap()
-                        },
-                    ));
-                }
-            }
-            let (a, b) = range.unwrap_or((0, body.len() - 1));
-            let b = b.min(body.len() - 1);
-            let head = format!(
-                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {a}-{b}/{}\r\nContent-Length: {}\r\nContent-Type: video/x-matroska\r\nContent-Disposition: attachment; filename=\"{name}\"\r\nConnection: close\r\n\r\n",
-                body.len(),
-                b + 1 - a
-            );
-            let _ = s.write_all(head.as_bytes());
-            let _ = s.write_all(&body[a..=b]);
-        }
-    });
-    Mock {
-        addr,
-        stop,
-        thread: Some(thread),
-    }
+/// `body` on loopback, at an address that ends in `name`.
+fn files(body: Vec<u8>, name: &str) -> (common::Server, String) {
+    let srv = common::serve(Arc::new(body), common::Mood::KeepAlive);
+    let base = srv.url.rsplit_once('/').unwrap().0;
+    let url = format!("{base}/{name}");
+    (srv, url)
 }
 
 #[test]
@@ -485,11 +216,8 @@ fn checking_a_link_reads_its_details_without_downloading() {
     let a = s.http.addr();
     let clip = std::fs::read(data("clip.mkv")).unwrap();
     let size = clip.len();
-    let srv = range_server(clip, "Arrival.2016.1080p.WEB-DL.mkv");
-    let body = format!(r#"{{"url":"http://{}/dl/123"}}"#, srv.addr);
-
-    // Only admins may make the server fetch links.
-    assert_eq!(post_json(a, "/api/probe", Some(KEY), &body).status, 403);
+    let (_srv, url) = files(clip, "Arrival.2016.1080p.WEB-DL.mkv");
+    let body = format!(r#"{{"url":"{url}"}}"#);
 
     let r = post_json(a, "/api/probe", Some(ADMIN), &body);
     assert_eq!(r.status, 200, "{}", r.text());
@@ -604,9 +332,9 @@ fn real_download_survives_queue_reload_and_imports_once() {
     }
 
     let clip = std::fs::read(data("clip.mkv")).unwrap();
-    let source = range_server(clip.clone(), "clip.mkv");
+    let (_srv, url) = files(clip.clone(), "clip.mkv");
     let request = || NewJob {
-        url: format!("http://{}/clip.mkv", source.addr),
+        url: url.clone(),
         kind: "movie".into(),
         title: "A Film".into(),
         year: 2024,
@@ -706,28 +434,6 @@ fn cache_evict_requires_confirm_refuses_active_and_preserves_watch_progress() {
     )
     .unwrap();
 
-    // Non-admin refused.
-    assert_eq!(
-        post_json(
-            a,
-            "/api/v2/cache/evict",
-            Some(KEY),
-            &format!(r#"{{"file_id":"{}","confirm":true}}"#, file.id)
-        )
-        .status,
-        403
-    );
-    // Missing confirmation refused.
-    assert_eq!(
-        post_json(
-            a,
-            "/api/v2/cache/evict",
-            Some(ADMIN),
-            &format!(r#"{{"file_id":"{}"}}"#, file.id)
-        )
-        .status,
-        400
-    );
     // Active playback refused with 409.
     let guard = app.activity.register(
         server::playing::activity::StreamKind::CloudCore,

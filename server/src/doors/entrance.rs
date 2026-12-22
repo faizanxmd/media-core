@@ -273,18 +273,6 @@ mod tests {
     }
 
     #[test]
-    fn the_places_in_an_address_are_read_in_order() {
-        let (d, parts) = at("/api/v1/sub/abc/0").unwrap();
-        assert_eq!(
-            (d.address, parts),
-            ("/api/v1/sub/{id}/{n}", vec!["abc", "0"])
-        );
-        assert_eq!(at("/api/pair/approve").unwrap().0.method, "POST");
-        assert_eq!(at("/api/pair/ABCDEF").unwrap().1, ["ABCDEF"]);
-        assert!(at("/api/v1/hello/").is_none() && at("/api").is_none());
-    }
-
-    #[test]
     fn video_and_claiming_stay_home_only() {
         for p in [
             "/api/v1/stream/abc",
