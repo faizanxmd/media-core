@@ -3,11 +3,11 @@ package app.mediacore.player
 import android.view.Surface
 
 /**
- * The Rust engine's entry points (player/android/src/jni_api.rs). A handle is a pointer to the
+ * The Rust player's entry points (player/android/src/jni_api.rs). A handle is a pointer to the
  * native player; every call after [close] is a bug.
  */
 internal object NativePlayer {
-    /** False when the engine's library won't load (a broken install, a missing ABI): opening then
+    /** False when the Rust player's library won't load (a broken install, a missing ABI): opening then
      * fails with an error instead of crashing the app. */
     val loaded: Boolean = runCatching { System.loadLibrary("coreplayer") }.isSuccess
 
@@ -30,10 +30,10 @@ internal object NativePlayer {
     /**
      * Starts making [uri] ready to play from [startUs] before there is a screen: it connects, opens
      * the file, picks tracks by [prefs] and loads a second or two, without any decoder. The other
-     * arguments are [open]'s. Returns a prewarm handle for exactly one [openPrepared] or
-     * [prewarmClose], or 0 if it couldn't start.
+     * arguments are [open]'s. Returns a handle for exactly one [openPrepared] or
+     * [headStartClose], or 0 if it couldn't start.
      */
-    external fun prewarmStart(
+    external fun headStart(
         uri: String,
         headers: Array<String>,
         caps: Array<String>,
@@ -42,16 +42,16 @@ internal object NativePlayer {
         sidecars: Array<String>,
     ): Long
 
-    /** Lets a prewarm go: its connection and thread stop at once. */
-    external fun prewarmClose(h: Long)
+    /** Lets a head start go: its connection and thread stop at once. */
+    external fun headStartClose(h: Long)
 
     /**
-     * Plays the session prewarm [prewarm] made ready (consuming it, even when this returns 0): no
+     * Plays the session [headStart] made ready (consuming it, even when this returns 0): no
      * connect, open or seek, and what it loaded goes straight to the decoders. Same arguments as
      * [open]; a different start or prefs keep the session but seek it again.
      */
     external fun openPrepared(
-        prewarm: Long,
+        headStart: Long,
         surface: Surface?,
         caps: Array<String>,
         bridge: Bridge,
@@ -88,7 +88,7 @@ internal object NativePlayer {
     external fun close(h: Long)
 }
 
-/** Called by the engine's threads; implementations must hop to the main thread themselves. */
+/** Called by the Rust player's threads; implementations must hop to the main thread themselves. */
 interface Bridge {
     /** Opens the audio output for this format; null if the device can't. */
     fun openAudio(encoding: Int, sampleRate: Int, channels: Int): AudioOut?

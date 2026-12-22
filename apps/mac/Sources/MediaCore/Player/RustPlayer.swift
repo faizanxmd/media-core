@@ -5,7 +5,7 @@ import CoreMedia
 import CoreVideo
 import Foundation
 
-/// A track as the engine lists it (`CORE_EVENT_OPENED`).
+/// A track as the Rust player lists it (`CORE_EVENT_OPENED`).
 struct TrackInfo: Identifiable, Hashable {
     var id: Int32
     var kind: String
@@ -82,9 +82,9 @@ enum CuePiece: Identifiable {
     }
 }
 
-/// What the engine says, on the main thread.
+/// What the Rust player says, on the main thread.
 @MainActor
-protocol CoreEngineDelegate: AnyObject {
+protocol RustPlayerDelegate: AnyObject {
     func engineEvent(_ kind: Int32, _ json: [String: Any])
     func engineCues(_ cues: [CuePiece])
 }
@@ -144,7 +144,7 @@ enum NSScreenRefresh {
 /// `core_player_destroy`, so no callback can find it gone.
 private final class CallbackBox {
     let renderer: AVSampleBufferVideoRenderer
-    weak var delegate: CoreEngineDelegate?
+    weak var delegate: RustPlayerDelegate?
     private let lock = NSLock()
     private var format: CMVideoFormatDescription?
 
@@ -250,18 +250,18 @@ private let onFlush: @convention(c) (UnsafeMutableRawPointer?) -> Void = { ctx i
     box(ctx)?.flush()
 }
 
-/// Core Player for one window: the Rust engine, and the layer it draws on.
-final class CoreEngine {
+/// Core Player for one window: the Rust player, and the layer it draws on.
+final class RustPlayer {
     let displayLayer = AVSampleBufferDisplayLayer()
     private let callbacks: CallbackBox
     private let context: UnsafeMutableRawPointer
     private var handle: OpaquePointer?
 
     @MainActor
-    init(delegate: CoreEngineDelegate) {
+    init(delegate: RustPlayerDelegate) {
         displayLayer.videoGravity = .resizeAspect
         displayLayer.backgroundColor = CGColor(gray: 0, alpha: 1)
-        // The layer's clock is the host clock, the one the engine schedules pictures on.
+        // The layer's clock is the host clock, the one the Rust player schedules pictures on.
         var tb: CMTimebase?
         let host = CMClockGetHostTimeClock()
         CMTimebaseCreateWithSourceClock(allocator: kCFAllocatorDefault, sourceClock: host, timebaseOut: &tb)
@@ -330,12 +330,12 @@ final class CoreEngine {
 /// the same item and start, or let go. Only one is kept: a stale one, or one for anything but
 /// what is opened, is cancelled rather than left holding a connection and buffers.
 @MainActor
-final class PrewarmStore {
-    static let shared = PrewarmStore()
-    /// How long a prewarm stays good: its resume point and signed URL age.
+final class HeadStarts {
+    static let shared = HeadStarts()
+    /// How long a head start stays good: its resume point and signed URL age.
     static let maxAge: TimeInterval = 120
     private var warm: (key: String, handle: OpaquePointer, options: OpenOptions, at: Date)?
-    /// The screens that want the current prewarm; when the last lets go, it is cancelled.
+    /// The screens that want the current head start; when the last lets go, it is cancelled.
     private var owners: Set<UUID> = []
 
     private func fresh(_ at: Date) -> Bool { Date().timeIntervalSince(at) < Self.maxAge }
@@ -348,12 +348,12 @@ final class PrewarmStore {
             return
         }
         cancel()
-        guard let h = options.withPointer({ core_prewarm_start($0) }) else { return }
+        guard let h = options.withPointer({ core_head_start_begin($0) }) else { return }
         warm = (key, h, options, Date())
         if let owner { owners.insert(owner) }
     }
 
-    /// The prewarm for `key`, if it is fresh; the caller hands it to `openPrepared`. Whatever
+    /// The head start for `key`, if it is fresh; the caller hands it to `openPrepared`. Whatever
     /// else is warm (another item or start, or too old) is cancelled, since the player is now
     /// opening something it can't use.
     func take(key: String) -> OpaquePointer? {
@@ -367,7 +367,7 @@ final class PrewarmStore {
         return w.handle
     }
 
-    /// `owner` (a screen leaving) no longer wants the prewarm: it is cancelled once no screen
+    /// `owner` (a screen leaving) no longer wants the head start: it is cancelled once no screen
     /// does, so leaving one page never cancels what the next page just started or shares.
     func release(owner: UUID) {
         guard owners.remove(owner) != nil, owners.isEmpty else { return }
@@ -375,7 +375,7 @@ final class PrewarmStore {
     }
 
     func cancel() {
-        if let w = warm { core_prewarm_cancel(w.handle) }
+        if let w = warm { core_head_start_cancel(w.handle) }
         warm = nil
         owners.removeAll()
     }

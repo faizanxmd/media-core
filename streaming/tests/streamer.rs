@@ -1,4 +1,4 @@
-//! Films from the network, through the whole engine room: the Planner, the Fetcher and the
+//! Films from the network, through everything in between: the Planner, the Fetcher and the
 //! Film Store against a server that misbehaves on purpose.
 
 use shared::bytes::{ByteSource, HttpOptions, Renew, Who};
@@ -6,7 +6,7 @@ use shared::Error;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use streaming::{CacheKey, FilmReader, House, HouseConfig, KeyPicture, OpenFilm};
+use streaming::{CacheKey, FilmReader, KeyPicture, OpenFilm, Streamer, StreamerConfig};
 use testing::*;
 
 const MB: u64 = 1 << 20;
@@ -20,12 +20,12 @@ impl Dir {
         let _ = std::fs::remove_dir_all(&d);
         Dir(d)
     }
-    fn house(&self, max_mb: u64) -> House {
-        House::new(HouseConfig {
+    fn streamer(&self, max_mb: u64) -> Streamer {
+        Streamer::new(StreamerConfig {
             max_bytes: max_mb * MB,
             min_free_bytes: 0,
             memory: 32 << 20,
-            ..HouseConfig::new(&self.0)
+            ..StreamerConfig::new(&self.0)
         })
     }
 }
@@ -36,12 +36,12 @@ impl Drop for Dir {
     }
 }
 
-fn open(house: &House, server: &Server, size: u64) -> Arc<OpenFilm> {
+fn open(streamer: &Streamer, server: &Server, size: u64) -> Arc<OpenFilm> {
     let http = HttpOptions {
         read_timeout: Duration::from_secs(5),
         ..HttpOptions::default()
     };
-    house.open(key(size), &server.url, http).unwrap()
+    streamer.open(key(size), &server.url, http).unwrap()
 }
 
 fn key(size: u64) -> CacheKey {
@@ -87,19 +87,19 @@ fn what_arrived_once_plays_without_the_server() {
     let size = data.len() as u64;
     let server = serve(data.clone(), Mood::KeepAlive);
     {
-        let house = dir.house(100);
-        let film = open(&house, &server, size);
+        let streamer = dir.streamer(100);
+        let film = open(&streamer, &server, size);
         let r = film.reader(Who::Watching);
         r.will_read(0);
         check(&r, &data, 0, size);
         drop((r, film));
-        assert!(house.wait_closed(&key(size), Duration::from_secs(5)));
-        assert_eq!(house.cached_bytes(&key(size)), size);
+        assert!(streamer.wait_closed(&key(size), Duration::from_secs(5)));
+        assert_eq!(streamer.cached_bytes(&key(size)), size);
     }
     server.fault(Some(Mood::GoneAfter(0)));
     // Another run of the program finds it.
-    let house = dir.house(100);
-    let film = open(&house, &server, size);
+    let streamer = dir.streamer(100);
+    let film = open(&streamer, &server, size);
     assert_eq!(film.coverage().cached_bytes, size);
     check(&film.reader(Who::Watching), &data, 0, size);
 }
@@ -109,8 +109,8 @@ fn everyone_in_the_house_shares_one_download() {
     let dir = Dir::new("shared");
     let data = Arc::new(pattern(8 << 20));
     let server = serve(data.clone(), Mood::KeepAlive);
-    let house = dir.house(100);
-    let film = open(&house, &server, data.len() as u64);
+    let streamer = dir.streamer(100);
+    let film = open(&streamer, &server, data.len() as u64);
     std::thread::scope(|s| {
         for who in [Who::Watching, Who::Watching, Who::Copying] {
             let r = film.reader(who);
@@ -130,15 +130,19 @@ fn a_film_bigger_than_its_room_still_plays_to_the_end() {
     let dir = Dir::new("small");
     let data = Arc::new(pattern(80 << 20));
     let server = serve(data.clone(), Mood::KeepAlive);
-    let house = dir.house(68);
-    let film = open(&house, &server, data.len() as u64);
+    let streamer = dir.streamer(68);
+    let film = open(&streamer, &server, data.len() as u64);
     index(&film, 80, false);
     let r = film.reader(Who::Watching);
     r.will_read(0);
     check(&r, &data, 0, data.len() as u64);
     // Room comes back only where a dropped piece frees its place in the file.
-    if house.punch_hole_supported() {
-        assert!(house.disk_usage() <= 68 * MB, "{}", house.disk_usage());
+    if streamer.punch_hole_supported() {
+        assert!(
+            streamer.disk_usage() <= 68 * MB,
+            "{}",
+            streamer.disk_usage()
+        );
     }
 }
 
@@ -147,12 +151,12 @@ fn no_room_on_the_disk_means_playing_from_memory() {
     let dir = Dir::new("full");
     let data = Arc::new(pattern(60 << 20));
     let server = serve(data.clone(), Mood::KeepAlive);
-    let house = House::new(HouseConfig {
+    let streamer = Streamer::new(StreamerConfig {
         min_free_bytes: u64::MAX / 2,
         memory: 16 << 20,
-        ..HouseConfig::new(&dir.0)
+        ..StreamerConfig::new(&dir.0)
     });
-    let film = open(&house, &server, data.len() as u64);
+    let film = open(&streamer, &server, data.len() as u64);
     let r = film.reader(Who::Watching);
     r.will_read(0);
     check(&r, &data, 0, 40 * MB);
@@ -168,8 +172,8 @@ fn an_open_page_brings_the_start_and_no_more() {
     let dir = Dir::new("page");
     let data = Arc::new(pattern(80 << 20));
     let server = serve(data.clone(), Mood::KeepAlive);
-    let house = dir.house(200);
-    let film = open(&house, &server, data.len() as u64);
+    let streamer = dir.streamer(200);
+    let film = open(&streamer, &server, data.len() as u64);
     index(&film, 80, false);
     let r = film.reader(Who::Ready);
     r.will_read(10 * MB);
@@ -187,8 +191,8 @@ fn a_look_brings_only_what_it_asked_for() {
     let dir = Dir::new("look");
     let data = Arc::new(pattern(40 << 20));
     let server = serve(data.clone(), Mood::KeepAlive);
-    let house = dir.house(200);
-    let film = open(&house, &server, data.len() as u64);
+    let streamer = dir.streamer(200);
+    let film = open(&streamer, &server, data.len() as u64);
     let r = film.reader(Who::Looking);
     check(&r, &data, 20 * MB, 1000);
     std::thread::sleep(Duration::from_millis(400));
@@ -201,8 +205,8 @@ fn where_the_finger_rests_is_there_when_it_lets_go() {
     let dir = Dir::new("landing");
     let data = Arc::new(pattern(80 << 20));
     let server = serve(data.clone(), Mood::KeepAlive);
-    let house = dir.house(200);
-    let film = open(&house, &server, data.len() as u64);
+    let streamer = dir.streamer(200);
+    let film = open(&streamer, &server, data.len() as u64);
     index(&film, 80, false);
     let r = film.reader(Who::Dragging);
     film.landing(&[(60 * MB, 5 * MB)]);
@@ -220,8 +224,8 @@ fn a_busy_server_is_asked_again_until_it_answers() {
     let dir = Dir::new("busy");
     let data = Arc::new(pattern(20 << 20));
     let server = serve(data.clone(), Mood::Good);
-    let house = dir.house(200);
-    let film = open(&house, &server, data.len() as u64);
+    let streamer = dir.streamer(200);
+    let film = open(&streamer, &server, data.len() as u64);
     server.fault(Some(Mood::Busy));
     let r = film.reader(Who::Watching);
     std::thread::scope(|s| {
@@ -273,8 +277,8 @@ fn a_connection_gone_quiet_does_not_hold_up_the_film() {
             });
         }
     });
-    let house = dir.house(200);
-    let film = house
+    let streamer = dir.streamer(200);
+    let film = streamer
         .open(key(data.len() as u64), &url, HttpOptions::default())
         .unwrap();
     let r = film.reader(Who::Watching);
@@ -295,17 +299,20 @@ fn only_a_film_nobody_has_open_can_be_deleted() {
     let data = Arc::new(pattern(2 << 20));
     let size = data.len() as u64;
     let server = serve(data.clone(), Mood::Good);
-    let house = dir.house(200);
-    let film = open(&house, &server, size);
+    let streamer = dir.streamer(200);
+    let film = open(&streamer, &server, size);
     let r = film.reader(Who::Watching);
     r.will_read(0);
     check(&r, &data, 0, size);
-    assert_eq!(house.evict_inactive(&key(size)).unwrap(), None);
+    assert_eq!(streamer.evict_inactive(&key(size)).unwrap(), None);
     drop((r, film));
-    assert!(house.wait_closed(&key(size), Duration::from_secs(5)));
-    assert_eq!(house.evict_inactive(&key(size)).unwrap(), Some(true));
-    assert_eq!(house.evict_inactive(&key(size)).unwrap(), Some(false));
-    assert_eq!((house.cached_bytes(&key(size)), house.disk_usage()), (0, 0));
+    assert!(streamer.wait_closed(&key(size), Duration::from_secs(5)));
+    assert_eq!(streamer.evict_inactive(&key(size)).unwrap(), Some(true));
+    assert_eq!(streamer.evict_inactive(&key(size)).unwrap(), Some(false));
+    assert_eq!(
+        (streamer.cached_bytes(&key(size)), streamer.disk_usage()),
+        (0, 0)
+    );
 }
 
 #[test]
@@ -314,23 +321,23 @@ fn a_new_film_takes_the_room_of_the_one_unused_longest() {
     let data = Arc::new(pattern(30 << 20));
     let size = data.len() as u64;
     let server = serve(data.clone(), Mood::KeepAlive);
-    let house = dir.house(100);
+    let streamer = dir.streamer(100);
     let named = |n: &str| CacheKey::new(n, size);
     for name in ["first", "second", "third", "fourth"] {
-        let film = house
+        let film = streamer
             .open(named(name), &server.url, HttpOptions::default())
             .unwrap();
         let r = film.reader(Who::Watching);
         r.will_read(0);
         check(&r, &data, 0, size);
         drop((r, film));
-        assert!(house.wait_closed(&named(name), Duration::from_secs(5)));
+        assert!(streamer.wait_closed(&named(name), Duration::from_secs(5)));
     }
-    assert_eq!(house.cached_bytes(&named("first")), 0);
+    assert_eq!(streamer.cached_bytes(&named("first")), 0);
     for name in ["second", "third", "fourth"] {
-        assert_eq!(house.cached_bytes(&named(name)), size, "{name}");
+        assert_eq!(streamer.cached_bytes(&named(name)), size, "{name}");
     }
-    assert!(house.disk_usage() <= 100 * MB);
+    assert!(streamer.disk_usage() <= 100 * MB);
 }
 
 #[test]
@@ -340,13 +347,13 @@ fn a_kept_film_arrives_whole_and_leaves_as_an_ordinary_file() {
     let server = serve(data.clone(), Mood::Good);
     let dir = Dir::new("kept");
     // More than films may take: what is kept doesn't count.
-    let house = dir.house(8);
-    let film = open(&house, &server, size);
+    let streamer = dir.streamer(8);
+    let film = open(&streamer, &server, size);
     film.keep(true);
     let keeping = film.reader(Who::Keeping);
     until("half of it", 20, || film.coverage().cached_bytes > size / 2);
     let to = dir.0.join("The Film.mkv");
-    assert!(!house.move_out(&key(size), &to).unwrap(), "it was open");
+    assert!(!streamer.move_out(&key(size), &to).unwrap(), "it was open");
     // Stopped half way, it stays; and it goes on from there.
     drop(keeping);
     std::thread::sleep(Duration::from_millis(500));
@@ -356,12 +363,12 @@ fn a_kept_film_arrives_whole_and_leaves_as_an_ordinary_file() {
     assert!(there > size / 2);
     assert!(film.is_alone());
     drop((_keeping, film));
-    assert!(house.wait_closed(&key(size), Duration::from_secs(5)));
-    assert!(house.move_out(&key(size), &to).unwrap());
+    assert!(streamer.wait_closed(&key(size), Duration::from_secs(5)));
+    assert!(streamer.move_out(&key(size), &to).unwrap());
     assert!(std::fs::read(&to).unwrap() == *data);
-    assert_eq!(house.cached_bytes(&key(size)), 0);
-    assert_eq!(house.disk_usage(), 0);
-    assert!(!house.move_out(&key(size), &to).unwrap(), "it was gone");
+    assert_eq!(streamer.cached_bytes(&key(size)), 0);
+    assert_eq!(streamer.disk_usage(), 0);
+    assert!(!streamer.move_out(&key(size), &to).unwrap(), "it was gone");
 }
 
 #[test]
@@ -369,8 +376,8 @@ fn a_file_gone_from_the_server_is_said_at_once() {
     let dir = Dir::new("gone");
     let data = Arc::new(pattern(2 << 20));
     let server = serve(data.clone(), Mood::GoneAfter(0));
-    let house = dir.house(200);
-    let film = open(&house, &server, data.len() as u64);
+    let streamer = dir.streamer(200);
+    let film = open(&streamer, &server, data.len() as u64);
     let t = Instant::now();
     let r = film.reader(Who::Watching).read_at(0, &mut [0; 10]);
     assert!(matches!(r, Err(Error::Refused(_))), "{r:?}");
@@ -386,8 +393,8 @@ fn every_byte_is_right_whatever_the_server_does() {
         let size = data.len() as u64;
         let server = serve(data.clone(), Mood::Chaos(seed));
         // Small enough that pieces are dropped and fetched again all the time.
-        let house = dir.house(66);
-        let film = open(&house, &server, size);
+        let streamer = dir.streamer(66);
+        let film = open(&streamer, &server, size);
         index(&film, 80, true);
         std::thread::scope(|s| {
             for n in 0..3u64 {
@@ -411,14 +418,14 @@ fn every_byte_is_right_whatever_the_server_does() {
 }
 
 /// A film whose link leads to `old`; asked for a new one, the answer is `new`.
-fn open_renewable(house: &House, old: &Server, new: &Server, size: u64) -> Arc<OpenFilm> {
+fn open_renewable(streamer: &Streamer, old: &Server, new: &Server, size: u64) -> Arc<OpenFilm> {
     let fresh = new.url.clone();
     let http = HttpOptions {
         read_timeout: Duration::from_secs(20),
         renew: Some(Renew(Arc::new(move || Ok(fresh.clone())))),
         ..HttpOptions::default()
     };
-    house.open(key(size), &old.url, http).unwrap()
+    streamer.open(key(size), &old.url, http).unwrap()
 }
 
 #[test]
@@ -429,8 +436,8 @@ fn a_server_that_stops_answering_is_left_for_another() {
         let size = data.len() as u64;
         let old = serve(data.clone(), Mood::KeepAlive);
         let new = serve(data.clone(), Mood::KeepAlive);
-        let house = dir.house(100);
-        let film = open_renewable(&house, &old, &new, size);
+        let streamer = dir.streamer(100);
+        let film = open_renewable(&streamer, &old, &new, size);
         let r = film.reader(Who::Watching);
         old.fault(Some(fault));
         let before = *old.connections.lock().unwrap();
@@ -452,7 +459,7 @@ fn without_a_new_link_the_old_server_is_asked_until_it_answers() {
     let dir = Dir::new("no-new-link");
     let data = Arc::new(pattern(24 << 20));
     let old = serve(data.clone(), Mood::KeepAlive);
-    let house = dir.house(100);
+    let streamer = dir.streamer(100);
     let tries = Arc::new(Mutex::new(0));
     let count = tries.clone();
     let http = HttpOptions {
@@ -462,7 +469,9 @@ fn without_a_new_link_the_old_server_is_asked_until_it_answers() {
         }))),
         ..HttpOptions::default()
     };
-    let film = house.open(key(data.len() as u64), &old.url, http).unwrap();
+    let film = streamer
+        .open(key(data.len() as u64), &old.url, http)
+        .unwrap();
     let r = film.reader(Who::Watching);
     old.fault(Some(Mood::Hangs));
     let fault = old.fault.clone();
@@ -478,7 +487,7 @@ fn without_a_new_link_the_old_server_is_asked_until_it_answers() {
 
 /// Like `open_renewable`, but `renew` says what the new link is.
 fn open_with(
-    house: &House,
+    streamer: &Streamer,
     url: &str,
     size: u64,
     renew: impl Fn() -> shared::Result<String> + Send + Sync + 'static,
@@ -488,7 +497,7 @@ fn open_with(
         renew: Some(Renew(Arc::new(renew))),
         ..HttpOptions::default()
     };
-    house.open(key(size), url, http).unwrap()
+    streamer.open(key(size), url, http).unwrap()
 }
 
 #[test]
@@ -501,9 +510,9 @@ fn a_link_that_expires_while_the_internet_is_out_does_not_end_the_film() {
         let size = data.len() as u64;
         let old = serve(data.clone(), Mood::KeepAlive);
         let new = serve(data.clone(), Mood::KeepAlive);
-        let house = dir.house(100);
+        let streamer = dir.streamer(100);
         let (fresh, began) = (new.url.clone(), Instant::now());
-        let film = open_with(&house, &old.url, size, move || {
+        let film = open_with(&streamer, &old.url, size, move || {
             if began.elapsed() < Duration::from_secs(5 + longer) {
                 return Err(Error::Http("no internet".into()));
             }
@@ -528,10 +537,10 @@ fn no_new_links_are_asked_for_when_nobody_wants_the_film() {
     let data = Arc::new(pattern(24 << 20));
     let size = data.len() as u64;
     let old = serve(data, Mood::KeepAlive);
-    let house = dir.house(100);
+    let streamer = dir.streamer(100);
     let tries = Arc::new(Mutex::new(0));
     let count = tries.clone();
-    let film = open_with(&house, &old.url, size, move || {
+    let film = open_with(&streamer, &old.url, size, move || {
         *count.lock().unwrap() += 1;
         Err(Error::Http("no internet".into()))
     });

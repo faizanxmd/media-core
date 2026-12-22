@@ -7,7 +7,7 @@ use crate::util;
 
 use common::*;
 use playback::player::{Options, Phase, SeekMode};
-use playback::source::CoreStreamDemuxer;
+use playback::source::ProtocolDemuxer;
 use shared::bytes::HttpOptions;
 use shared::codec::RefCheck;
 use shared::container::Demuxer;
@@ -154,7 +154,7 @@ fn the_demuxer_says_what_was_thinned() {
     let lib = Library::new();
     lib.add("clip.mkv", FILM);
     let srv = lib.serve();
-    let mut net = CoreStreamDemuxer::open(&srv.url(FILM), HttpOptions::default()).unwrap();
+    let mut net = ProtocolDemuxer::open(&srv.url(FILM), HttpOptions::default()).unwrap();
     let to = Us::from_ms(9_500);
     assert_eq!(net.seek_exact(to).unwrap(), (keyframe_before(to), Some(to)));
     // On a keyframe there is nothing before the target to thin.

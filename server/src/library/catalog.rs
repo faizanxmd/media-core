@@ -1,11 +1,11 @@
 //! The library as the apps see it: films, shows, seasons and episodes, read from
 //! `Movies/<Title> (<Year>)/…` and `TV Shows/<Show>/Season NN/<Show> - S01E01.ext`.
 //!
-//! It follows `engine/catalog.go` rule for rule, so item ids (the first 6 bytes of the SHA-1
+//! It follows the first server (written in Go) rule for rule, so item ids (the first 6 bytes of the SHA-1
 //! of the path inside the library), watch progress and the apps' bookmarks carry over between
 //! the two servers. Folders and files whose names start with a dot are skipped, as are links.
 //!
-//! What the Go engine has learnt and saved in the state folder is read, never written: picture
+//! What the first server has learnt and saved in the state folder is read, never written: picture
 //! and sound details (`mediainfo.json`) and TMDB's artwork and text (`tmdb/*.json`).
 
 use crate::hash::{hex, sha1};
@@ -64,7 +64,7 @@ pub struct Item {
     /// Unix seconds: the file's time; for shows and seasons their newest episode's.
     pub added: i64,
     pub size: i64,
-    /// Picture and sound details, as the Go engine cached them (`MInfo`).
+    /// Picture and sound details, as the first server cached them (`MInfo`).
     pub info: Option<Value>,
     pub subs: Vec<Sub>,
     /// Seconds, from the file's chapters or, without them, found by listening (`markers`).
@@ -280,7 +280,7 @@ pub fn tmeta(v: &Value) -> Value {
     as_struct(v, TMETA)
 }
 
-/// What the Go engine saved about the library, read once per scan.
+/// What the first server saved about the library, read once per scan.
 #[derive(Default)]
 struct Saved {
     /// Absolute path → (size, mtime, MInfo).
@@ -370,7 +370,7 @@ impl Saved {
 }
 
 /// Watched-for state files: a change to any of them, or to the library's folders, means a
-/// new scan (`folderSig` in Go, plus what the Go engine saves about the library).
+/// new scan (`folderSig` in Go, plus what the first server saves about the library).
 pub fn signature(root: &Path, state: Option<&Path>) -> u64 {
     let stamp = |p: &Path| -> u64 {
         std::fs::metadata(p)
@@ -617,7 +617,7 @@ impl Catalog {
         i
     }
 
-    /// TMDB's text and artwork, as the Go engine matched and saved it (`TMDB.Attach`).
+    /// TMDB's text and artwork, as the first server matched and saved it (`TMDB.Attach`).
     fn attach(&mut self, saved: &Saved) {
         for &m in &self.movies {
             let it = &mut self.items[m];

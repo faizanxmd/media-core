@@ -1,9 +1,9 @@
-//! From the engine's start-code pictures to what VideoToolbox takes, plus the portable
+//! From the player's start-code pictures to what VideoToolbox takes, plus the portable
 //! bookkeeping behind `mac::video` (parameter-set ID merging, IRAP detection, 10-bit/HDR10
 //! metadata helpers, in-flight frame tracking, and unified frame caps) so every piece is
 //! unit-tested on any host.
 //!
-//! The engine hands decoders H.264 and HEVC in Annex B (start codes), with the parameter sets
+//! The player hands decoders H.264 and HEVC in Annex B (start codes), with the parameter sets
 //! as `csd`, as MediaCodec wants them. VideoToolbox wants the parameter sets apart, to make a
 //! format description, and each picture as 4-byte length-prefixed NAL units. Parameter sets
 //! repeated inside the stream are taken out (keyed by `(kind, id)` so multi-PPS streams don't
@@ -16,7 +16,7 @@ use shared::media::HdrStatic;
 use std::collections::BTreeMap;
 
 /// Unified cap on `ready + shown + in_flight` frames for 4K (>1080p) streams, bounding
-/// IOSurface memory while leaving headroom above `REORDER_DEPTH` (6) + engine `MAX_HELD` (2).
+/// IOSurface memory while leaving headroom above `REORDER_DEPTH` (6) + player `MAX_HELD` (2).
 pub const MAX_FRAMES_4K: usize = 10;
 /// Unified cap on `ready + shown + in_flight` frames for HD/SD streams.
 pub const MAX_FRAMES_HD: usize = 16;

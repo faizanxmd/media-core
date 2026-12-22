@@ -4,7 +4,7 @@ use shared::bytes::Who;
 use std::ops::Range;
 use streaming::film_map::{FilmMap, KeyPicture};
 use streaming::pieces::{Held, Piece, PIECE};
-use streaming::planner::{in_hand_at, plan, Coming, Film, House, Order, Plan, Reader, Why};
+use streaming::planner::{in_hand_at, plan, Coming, Film, Home, Order, Plan, Reader, Why};
 
 const SECONDS: f64 = 7200.0;
 
@@ -62,7 +62,7 @@ impl Room {
         }
     }
 
-    fn with<T>(&self, ask: impl Fn(&House) -> T) -> T {
+    fn with<T>(&self, ask: impl Fn(&Home) -> T) -> T {
         let films: Vec<Film> = (0..self.maps.len())
             .map(|i| Film {
                 map: &self.maps[i],
@@ -77,7 +77,7 @@ impl Room {
             })
             .collect();
         let have: i64 = self.held.iter().map(|h| h.count() as i64).sum();
-        ask(&House {
+        ask(&Home {
             films: &films,
             coming: &self.coming,
             hands: 6,
@@ -86,7 +86,7 @@ impl Room {
             room: self.room - have,
             closed: 0,
             good_bite: 1,
-            head_start: 8,
+            meanwhile: 8,
         })
     }
 

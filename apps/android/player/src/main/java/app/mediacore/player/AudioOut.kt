@@ -7,7 +7,7 @@ import android.media.AudioTrack
 import java.nio.ByteBuffer
 
 /**
- * One AudioTrack, fed by the engine's audio lane (Rust). The engine copies each chunk into
+ * One AudioTrack, fed by the Rust player's audio lane. The Rust player copies each chunk into
  * [buffer] and calls [write] with its size; position comes back through [playedUs].
  *
  * Compressed encodings (DD+, DD, DTS) go to the TV untouched: its own decoder plays them.
@@ -94,7 +94,7 @@ class AudioOut private constructor(
             return frames * 1_000_000L / rate
         }
         if (lastAt > playingSince) {
-            // A report missed while playing: the last real timestamp still holds (the engine
+            // A report missed while playing: the last real timestamp still holds (the Rust player
             // carries it forward). The head position runs ahead by the output's latency, and
             // switching to it would jolt the clock.
             at = lastAt
@@ -139,7 +139,7 @@ class AudioOut private constructor(
         /**
          * Grace period after [play] to wait for a real hardware [AudioTimestamp] before falling
          * back to latency-compensated [AudioTrack.getPlaybackHeadPosition]. Long enough for
-         * normal HALs to report first, short enough to beat the engine's 800 ms start grace.
+         * normal HALs to report first, short enough to beat the Rust player's 800 ms start grace.
          */
         private const val HEAD_FALLBACK_NS = 400_000_000L
         private const val DEFAULT_PCM_LATENCY_US = 80_000L

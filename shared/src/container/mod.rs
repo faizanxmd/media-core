@@ -35,8 +35,8 @@ pub type ScrubHints = std::sync::Arc<dyn Fn(Us) + Send + Sync>;
 pub trait Demuxer: Send {
     fn info(&self) -> &MediaInfo;
 
-    /// Let a remote sender rest between finishing a prewarm and taking it over.
-    fn prewarm_idle(&mut self, _idle: bool) -> Result<()> {
+    /// Let a remote sender rest between finishing a head start and taking it over.
+    fn head_start_idle(&mut self, _idle: bool) -> Result<()> {
         Ok(())
     }
 

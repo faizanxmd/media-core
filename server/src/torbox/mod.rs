@@ -1,8 +1,8 @@
 //! TorBox cloud-torrent client: the account's files, links to stream them, and release search.
 //!
 //! API calls go through `curl` with `--config -` on stdin so API keys never appear in process
-//! listings, matching `probe.rs` and `tmdb.rs`. Playing a file goes through the house
-//! (`streaming::House`) on the link TorBox hands out, renewed when it expires.
+//! listings, matching `link_check` and `tmdb`. Playing a file goes through the streamer
+//! (`streaming::Streamer`) on the link TorBox hands out, renewed when it expires.
 
 pub mod releases;
 
@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use streaming::{CacheKey, House};
+use streaming::{CacheKey, Streamer};
 
 const DEFAULT_BASE: &str = "https://api.torbox.app";
 const TORRENTIO_BASE: &str = "https://torrentio.strem.fun";
@@ -290,7 +290,7 @@ impl LibraryItem {
 
 struct BackgroundReads {
     gate: crate::playing::activity::ActivityGate,
-    cache: Option<House>,
+    cache: Option<Streamer>,
 }
 
 type DiscoverCache = HashMap<(bool, String, i32, i32), (Vec<Release>, Instant)>;
@@ -317,7 +317,7 @@ impl TorBox {
     pub(crate) fn attach_playback(
         &self,
         gate: crate::playing::activity::ActivityGate,
-        cache: Option<House>,
+        cache: Option<Streamer>,
     ) {
         let _ = self.background.set(BackgroundReads { gate, cache });
     }
@@ -987,7 +987,7 @@ impl TorBox {
     /// (`MEDIA_CORE_CACHE=0`) or an identity, this reader has it to itself, in memory.
     pub fn open(
         self: &Arc<TorBox>,
-        cache: Option<&House>,
+        cache: Option<&Streamer>,
         torrent_id: u64,
         file_id: u64,
         who: Who,
@@ -1001,7 +1001,7 @@ impl TorBox {
     /// `open`, for a file whose infohash and size the caller knows.
     fn open_as(
         self: &Arc<TorBox>,
-        cache: Option<&House>,
+        cache: Option<&Streamer>,
         torrent_id: u64,
         file_id: u64,
         identity: Option<(String, u64)>,
@@ -1466,7 +1466,7 @@ impl TorBox {
     }
 }
 
-/// The id the engine knows a TorBox file by: `torbox/<torrent_id>/<file_id>`.
+/// The id the server knows a TorBox file by: `torbox/<torrent_id>/<file_id>`.
 pub fn stream_key(torrent_id: u64, file_id: u64) -> String {
     format!("torbox/{torrent_id}/{file_id}")
 }

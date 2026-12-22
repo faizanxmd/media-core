@@ -1,4 +1,4 @@
-//! The Android device as the engine sees it: which decoders exist (scanned once in Kotlin from
+//! The Android device as the player sees it: which decoders exist (scanned once in Kotlin from
 //! MediaCodecList), which audio can pass straight through, and the screen to draw on.
 
 use crate::audio_out::JavaAudioOut;
@@ -23,7 +23,7 @@ const VSYNC_ANCHOR_MAX_AGE_NS: i64 = 6_000_000_000;
 pub struct Device {
     pub caps: Caps,
     pub vm: Arc<JavaVM>,
-    /// None for a prewarm's device: it picks tracks but never opens sound.
+    /// None for a head start's device: it picks tracks but never opens sound.
     pub bridge: Option<GlobalRef>,
     pub window: Window,
     /// Live display vsync period in nanoseconds (initialized from `caps.vsync_ns`).

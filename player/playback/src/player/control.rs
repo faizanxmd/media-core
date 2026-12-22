@@ -8,7 +8,7 @@
 //! that loads one keyframe and nothing else (`scrub`), the clock stands still and the sound
 //! holds; letting go is a seek like any other.
 
-use super::head_start::{Prewarm, Warm};
+use super::head_start::{HeadStart, Warm};
 use super::loader::{self, LoaderControl, Primed, Roles};
 use super::select::{self, Prefs, VideoSetup};
 use super::state::{lock, AudioWant, Core, Msg, SeekTarget};
@@ -167,8 +167,8 @@ struct Ctl {
 /// How the player gets its film.
 pub(super) enum Start {
     Uri(String),
-    /// A session a prewarm opened (or is still opening).
-    Prepared(Prewarm),
+    /// A session a head start opened (or is still opening).
+    Prepared(HeadStart),
 }
 
 /// Restarts of a frozen video decoder in `STALL_WINDOW` before giving up on it.
@@ -202,7 +202,7 @@ pub(super) fn run(core: Arc<Core>, rx: Receiver<Msg>, start: Start) {
     };
     ctl.seek_at = opened_at;
     let start = core.opts.start_at;
-    // From the prewarm's seek and packets when it made the same choices; else as usual.
+    // From the head start's seek and packets when it made the same choices; else as usual.
     ctl.seek_from(start, SeekMode::Exact, primed);
     {
         // The clock stands at the start now: it tells the position from here.
@@ -326,9 +326,9 @@ pub(super) fn skip_target(
     }
 }
 
-/// Takes over a prewarm's session, waiting for it if it's still at work. Its seek and
+/// Takes over a head start's session, waiting for it if it's still at work. Its seek and
 /// packets come back for the first seek when it chose as the player does now.
-fn prepared(core: &Arc<Core>, pw: Prewarm) -> (Result<Ctl>, Option<Primed>) {
+fn prepared(core: &Arc<Core>, pw: HeadStart) -> (Result<Ctl>, Option<Primed>) {
     let uri = pw.uri().to_string();
     let waited = Instant::now();
     match pw.take(|| core.stopping()) {
@@ -1013,7 +1013,7 @@ impl Ctl {
         self.seek_from(to, mode, None)
     }
 
-    /// `seek`, or with `primed` the seek a prewarm already made (its packets go straight to
+    /// `seek`, or with `primed` the seek a head start already made (its packets go straight to
     /// the queues and the loader reads on from there).
     fn seek_from(&mut self, to: Us, mode: SeekMode, primed: Option<Primed>) {
         let to = self.clamp(to);

@@ -1,14 +1,14 @@
-//! The library scan: films, shows, seasons, episodes, subtitles beside videos, what the Go
-//! engine saved about them, and item ids identical to the Go engine's.
+//! The library scan: films, shows, seasons, episodes, subtitles beside videos, what the
+//! first server saved about them, and item ids identical to the first server's.
 
 use crate::util;
 
 use server::library::catalog::{path_id, Catalog, Kind};
 use util::*;
 
-/// Ids from the Go engine's own `pathID` (`engine/catalog.go`), worked out with Go.
+/// Ids from the first server's own `pathID`, worked out with Go.
 #[test]
-fn ids_match_the_go_engine() {
+fn ids_match_the_first_server() {
     for (rel, id) in [
         ("Movies/A Film (2024)/A Film (2024).mkv", "1ac3856c5e97"),
         ("TV Shows/A Show", "6ef066be83c1"),
@@ -180,7 +180,7 @@ fn scans_films_and_shows_as_go_does() {
 }
 
 #[test]
-fn reads_what_the_go_engine_saved() {
+fn reads_what_the_first_server_saved() {
     let lib = library();
     let state = lib.dir.join("state");
     let film = lib.root.join("Movies/A Film (2024)/A Film (2024).mkv");

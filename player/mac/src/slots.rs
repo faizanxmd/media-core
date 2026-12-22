@@ -1,4 +1,4 @@
-//! Decoded pictures waiting for the engine's verdict: the engine knows a picture by an index
+//! Decoded pictures waiting for the player's verdict: the player knows a picture by an index
 //! (MediaCodec's output buffer index) and later shows or drops it by that index.
 
 pub struct Slots<T> {
@@ -12,7 +12,7 @@ impl<T> Default for Slots<T> {
 }
 
 impl<T> Slots<T> {
-    /// Keeps `v`, returning its index (the lowest free one).
+    /// Saving `v`, returning its index (the lowest free one).
     pub fn put(&mut self, v: T) -> usize {
         match self.items.iter().position(Option::is_none) {
             Some(i) => {

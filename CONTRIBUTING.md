@@ -31,5 +31,5 @@ cargo test --locked --no-fail-fast -- --ignored --test-threads=3 --show-output
 The workflow summary includes suite durations and simulated time to first picture. If a timing assertion fails, keep the first log and rerun the failing test in isolation. For example, this runs the cold and prewarmed comparison alone.
 
 ```sh
-cargo test -p server --test integration head_start::prewarmed_play_beats_a_cold_open -- --exact --ignored --show-output
+cargo test -p server --test integration head_start::play_with_a_head_start_beats_a_cold_open -- --exact --ignored --show-output
 ```

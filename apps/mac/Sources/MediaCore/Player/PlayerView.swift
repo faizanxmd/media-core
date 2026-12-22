@@ -28,7 +28,7 @@ private struct PlayerHost: View {
                 // Anamorphic (non-square pixels): shaped to the display aspect, so the picture is
                 // widened even when the stream itself doesn't flag its pixel aspect. Square
                 // pixels keep the layer's own aspect fit, which honours any ratio in the stream.
-                VideoSurface(layer: model.engine.displayLayer, video: model.anamorphic ? video : nil)
+                VideoSurface(layer: model.rustPlayer.displayLayer, video: model.anamorphic ? video : nil)
                 // Dedicated click/double-click target on the video surface only (below HUD & Overlays),
                 // so clicking HUD chrome never toggles play/pause and dragging Timeline never drags the window.
                 Color.clear
@@ -103,7 +103,7 @@ private struct PlayerHost: View {
     }
 }
 
-/// The AVSampleBufferDisplayLayer the engine's pictures go to. With the picture's rect
+/// The AVSampleBufferDisplayLayer the Rust player's pictures go to. With the picture's rect
 /// (`video`, its display aspect already fitted to the view) the layer fills exactly that rect,
 /// stretched to it, which is how a non-square pixel aspect is shown; otherwise it fills the
 /// view keeping the decoded picture's own shape.
@@ -235,7 +235,7 @@ struct SubtitleOverlay: View {
             .padding(.horizontal, 6 * scale)
     }
 
-    /// The engine keeps italics as <i>…</i>; anything else tag-like is dropped.
+    /// The Rust player keeps italics as <i>…</i>; anything else tag-like is dropped.
     private func styled(_ s: String) -> AttributedString {
         var out = AttributedString()
         var italic = false

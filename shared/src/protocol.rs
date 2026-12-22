@@ -1,4 +1,4 @@
-//! The `core-stream` v1 wire protocol, between the Media Core streaming server and Core Player.
+//! The Protocol (`core://`, version 1): what the server and the player say to each other.
 //!
 //! The client opens a TCP connection and sends the 4-byte magic `COR1`; the server echoes it.
 //! After that every message is one frame, `[tag: u8][len: u32 BE][payload: len bytes]`, never
@@ -21,7 +21,7 @@
 //!
 //! SEEK_OK may end in a true byte when this seek waited on missing cached bytes.
 //! Older clients skip the tail. An absent byte conveys no evidence of a miss.
-//! FEATURE_PREWARM_IDLE allows PREWARM_IDLE{true} after priming and {false} on
+//! FEATURE_HEAD_START_IDLE allows PREWARM_IDLE{true} after priming and {false} on
 //! takeover. The sender retains its cursor while idle and resumes without a seek.
 //!
 //! A SCRUB is a seek for a preview while the player drags through the film: the server
@@ -113,7 +113,7 @@
 //! A PACKET's payload is a fixed 45-byte header followed by the packet's bytes, so a reader
 //! can take the bytes straight off the socket into the packet's own buffer.
 //!
-//! # Flow control
+//! # Pace control
 //!
 //! Whatever is in flight when the player seeks has to cross the network before the answer
 //! to the seek can, so the server keeps only a small window of bytes in flight rather than
@@ -161,7 +161,7 @@ const TAG_SCRUB: u8 = 0x06;
 const TAG_SEEK_EXACT: u8 = 0x07;
 const TAG_TRANSFORM: u8 = 0x08;
 const TAG_REREAD: u8 = 0x09;
-const TAG_PREWARM_IDLE: u8 = 0x0a;
+const TAG_HEAD_START_IDLE: u8 = 0x0a;
 const TAG_SCRUB_HINT: u8 = 0x0b;
 const TAG_TELL_WAITS: u8 = 0x0c;
 const TAG_VIEWER_AT: u8 = 0x0d;
@@ -177,7 +177,7 @@ pub const FEATURE_PCM_CHANNELS: u32 = 8;
 /// The server takes a REREAD (`ClientMsg::Reread`).
 pub const FEATURE_REREAD: u32 = 16;
 /// A prepared session may stop the sender until Play, without losing its cursor.
-pub const FEATURE_PREWARM_IDLE: u32 = 32;
+pub const FEATURE_HEAD_START_IDLE: u32 = 32;
 /// The server takes a SCRUB_HINT (`ClientMsg::ScrubHint`) and warms its cache from it.
 pub const FEATURE_SCRUB_HINT: u32 = 64;
 /// The server says when it is waiting for the film itself (`ClientMsg::TellWaits`).
@@ -294,8 +294,8 @@ pub enum ClientMsg {
     Ack {
         received: u64,
     },
-    /// Only with FEATURE_PREWARM_IDLE. This is not a pause during playback.
-    PrewarmIdle(bool),
+    /// Only with FEATURE_HEAD_START_IDLE. This is not a pause during playback.
+    HeadStartIdle(bool),
     /// Where a thumbnail drag rests. Only with `FEATURE_SCRUB_HINT`; nothing answers it.
     ScrubHint {
         to: Us,
@@ -802,9 +802,9 @@ pub fn write_client(w: &mut impl Write, msg: &ClientMsg) -> Result<usize> {
             e.i64(to.0);
             TAG_SEEK_EXACT
         }
-        ClientMsg::PrewarmIdle(idle) => {
+        ClientMsg::HeadStartIdle(idle) => {
             e.bool(*idle);
-            TAG_PREWARM_IDLE
+            TAG_HEAD_START_IDLE
         }
         ClientMsg::ScrubHint { to } => {
             e.i64(to.0);
@@ -887,7 +887,7 @@ pub fn read_client(r: &mut impl Read) -> Result<ClientMsg> {
             gen: d.u64()?,
             to: Us(d.i64()?),
         },
-        TAG_PREWARM_IDLE => ClientMsg::PrewarmIdle(d.bool()?),
+        TAG_HEAD_START_IDLE => ClientMsg::HeadStartIdle(d.bool()?),
         TAG_SCRUB_HINT => ClientMsg::ScrubHint { to: Us(d.i64()?) },
         TAG_TELL_WAITS => ClientMsg::TellWaits,
         TAG_VIEWER_AT => ClientMsg::ViewerAt {
@@ -1387,8 +1387,8 @@ mod tests {
                 at: Us::from_secs(1234),
                 moving: true,
             },
-            ClientMsg::PrewarmIdle(true),
-            ClientMsg::PrewarmIdle(false),
+            ClientMsg::HeadStartIdle(true),
+            ClientMsg::HeadStartIdle(false),
             ClientMsg::ScrubHint {
                 to: Us::from_secs(1234),
             },

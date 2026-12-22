@@ -1,8 +1,8 @@
-//! Who may use the server: the home network only (`engine/gate.go`), and only with a device
-//! key (`engine/auth.go`).
+//! Who may use the server: the home network only, and only with a
+//! device key.
 //!
-//! Keys are `mc_` plus random bytes; `devices.json` keeps only their SHA-256, and the Go
-//! engine's pairing writes it. This server reads it (again whenever it changes) and never
+//! Keys are `mc_` plus random bytes; `devices.json` keeps only their SHA-256, and the
+//! first server's pairing wrote it. This server reads it (again whenever it changes) and never
 //! writes it. A `--token` secret works too, for a server of its own or a test.
 
 use crate::hash::{hex, hmac_sha256, sha256};

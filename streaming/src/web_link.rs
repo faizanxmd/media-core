@@ -3,7 +3,7 @@
 use crate::film_file::CacheKey;
 use crate::http::Url;
 use crate::link::Link;
-use crate::streamer::{FilmReader, House, HouseConfig};
+use crate::streamer::{FilmReader, Streamer, StreamerConfig};
 use shared::bytes::{FileSource, HttpOptions, Source, Who};
 use shared::error::{Error, Result};
 use std::sync::Arc;
@@ -42,7 +42,7 @@ fn from_network(url: &str, http: HttpOptions) -> Result<Arc<FilmReader>> {
             r => break r?,
         }
     };
-    let house = House::new(HouseConfig::in_memory(http.cache));
-    let film = house.open_link(CacheKey::new(url, size), link, http)?;
+    let streamer = Streamer::new(StreamerConfig::in_memory(http.cache));
+    let film = streamer.open_link(CacheKey::new(url, size), link, http)?;
     Ok(film.reader(Who::Watching))
 }

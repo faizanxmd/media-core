@@ -1,5 +1,5 @@
 //! Clean download ingest: a link by `aria2c`, or a film from TorBox that finishes arriving
-//! (`keeps`) → optional `7z` unpack → atomic library placement with full rollback. Zero `ffmpeg`, zero Light copies, zero file rewrites:
+//! (`saving`) → optional `7z` unpack → atomic library placement with full rollback. Zero `ffmpeg`, zero Light copies, zero file rewrites:
 //! once a file lands, it plays immediately over `core://`.
 
 use crate::doors::auth::rand_hex;
@@ -8,7 +8,7 @@ use crate::library::catalog::{ext, write_atomic_private, Catalog, Kind, VIDEO_EX
 use crate::library::names::{ep_parts, guess_release, norm_title, split_title_year};
 use crate::records::events::Events;
 use crate::saving::aria2::Aria2;
-use crate::saving::Keeps;
+use crate::saving::Saving;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -20,7 +20,7 @@ const ARCHIVE_EXT: &[&str] = &["zip", "rar", "7z"];
 const SUB_EXT: &[&str] = &["srt", "vtt", "ass", "ssa"];
 /// Progress-only (bytes/speed) updates are persisted at most this often to avoid 1-Hz fsync storms.
 const PROGRESS_SAVE_EVERY: Duration = Duration::from_secs(30);
-/// Stands in a job's `gid` when `keeps` sees to it instead of aria2.
+/// Stands in a job's `gid` when `Saving` sees to it instead of aria2.
 const KEPT: &str = "kept";
 
 #[derive(Clone, Debug)]
@@ -162,14 +162,14 @@ struct Queue {
     last_saved: Option<Instant>,
 }
 
-pub struct Ingest {
+pub struct Filing {
     root: PathBuf,
     jobs_path: Option<PathBuf>,
     load_error: Option<String>,
     retry_save: AtomicBool,
     aria: Option<Aria2>,
     /// Films from TorBox, when there is a cache to keep them from.
-    keeps: Option<Keeps>,
+    saving: Option<Saving>,
     /// Serialises atomic writes to `jobs.json` without holding `queue` across `fsync`.
     /// Lock ordering: always acquire `save_mu` before `queue`.
     save_mu: Mutex<()>,
@@ -177,13 +177,13 @@ pub struct Ingest {
     events: Arc<Events>,
 }
 
-impl Ingest {
+impl Filing {
     pub fn new(
         root: PathBuf,
         state: Option<&Path>,
         aria: Option<Aria2>,
         events: Arc<Events>,
-    ) -> Ingest {
+    ) -> Filing {
         let jobs_path = state.map(|s| s.join("jobs.json"));
         let (mut loaded, load_error) = match Self::read_jobs(jobs_path.as_deref()) {
             Ok(jobs) => (jobs, None),
@@ -205,13 +205,13 @@ impl Ingest {
                         .into();
             }
         }
-        Ingest {
+        Filing {
             root,
             jobs_path,
             load_error,
             retry_save: AtomicBool::new(false),
             aria,
-            keeps: None,
+            saving: None,
             save_mu: Mutex::new(()),
             queue: Mutex::new(Queue {
                 jobs: loaded,
@@ -256,13 +256,13 @@ impl Ingest {
     }
 
     /// Films from TorBox are kept from now on instead of downloaded by aria2.
-    pub fn keep_films(&mut self, keeps: Keeps) {
-        self.keeps = Some(keeps);
+    pub fn keep_films(&mut self, saving: Saving) {
+        self.saving = Some(saving);
     }
 
     /// There is something that can download.
     pub fn works(&self) -> bool {
-        self.aria.is_some() || self.keeps.is_some()
+        self.aria.is_some() || self.saving.is_some()
     }
 
     pub fn aria2_ok(&self) -> bool {
@@ -283,7 +283,7 @@ impl Ingest {
 
     /// Queues a download via `aria2c` into `<library>/.incoming/<job_id>/`.
     pub fn add_job(&self, req: NewJob) -> Result<Job, (u16, String)> {
-        let kept = self.keeps.is_some() && req.source.starts_with("torbox:");
+        let kept = self.saving.is_some() && req.source.starts_with("torbox:");
         if !kept && self.aria.is_none() {
             return Err((503, "aria2c is not configured".into()));
         }
@@ -422,16 +422,16 @@ impl Ingest {
         }
         drop(g);
         let aria = self.aria.as_ref().filter(|_| !kept);
-        let done = match (act, aria, &self.keeps) {
+        let done = match (act, aria, &self.saving) {
             ("pause", Some(aria), _) => aria.pause(&gid),
             ("resume", Some(aria), _) => aria.unpause(&gid),
             ("cancel", Some(aria), _) => aria.remove(&gid),
-            ("pause", _, Some(keeps)) => {
-                keeps.pause(id);
+            ("pause", _, Some(saving)) => {
+                saving.pause(id);
                 Ok(())
             }
-            ("cancel", _, Some(keeps)) => {
-                keeps.cancel(id);
+            ("cancel", _, Some(saving)) => {
+                saving.cancel(id);
                 Ok(())
             }
             // The next poll carries it on.
@@ -524,9 +524,9 @@ impl Ingest {
         };
         let mut placed_any = false;
         for job in snapshot {
-            let answer = match (&self.keeps, &self.aria) {
-                (Some(keeps), _) if job.is_kept() => {
-                    Ok(keeps.status(&job, &self.incoming_dir(&job.id)))
+            let answer = match (&self.saving, &self.aria) {
+                (Some(saving), _) if job.is_kept() => {
+                    Ok(saving.status(&job, &self.incoming_dir(&job.id)))
                 }
                 (_, Some(aria)) if !job.is_kept() => aria.tell_status(&job.gid),
                 _ => continue,
@@ -1377,8 +1377,8 @@ mod throttle_tests {
 
         let aria = Aria2::new(format!("http://{addr}/jsonrpc"), String::new());
         let events = Arc::new(Events::load(Some(&state)));
-        let ingest = Ingest::new(root, Some(&state), Some(aria), events);
-        ingest
+        let filing = Filing::new(root, Some(&state), Some(aria), events);
+        filing
             .add_job(NewJob {
                 url: "http://10.0.0.5/Sample.2024.mkv".into(),
                 kind: "movie".into(),
@@ -1392,15 +1392,15 @@ mod throttle_tests {
 
         let jobs_file = state.join("jobs.json");
         // First poll transitions queued -> downloading: MUST save immediately!
-        ingest.poll_once();
+        filing.poll_once();
         let disk = std::fs::read_to_string(&jobs_file).unwrap();
         assert!(disk.contains("\"state\":\"downloading\""), "{disk}");
         assert!(disk.contains("\"done_bytes\":100"), "{disk}");
 
         // Second poll only changes bytes (100 -> 250): must NOT rewrite jobs.json within 30s!
         done_bytes.store(250, Ordering::Relaxed);
-        ingest.poll_once();
-        assert_eq!(ingest.list()[0].done_bytes, 250);
+        filing.poll_once();
+        assert_eq!(filing.list()[0].done_bytes, 250);
         let disk2 = std::fs::read_to_string(&jobs_file).unwrap();
         assert!(
             disk2.contains("\"done_bytes\":100"),
@@ -1408,16 +1408,16 @@ mod throttle_tests {
         );
 
         // Once 30s has elapsed, a progress-only poll DOES persist!
-        ingest.lock().last_saved =
+        filing.lock().last_saved =
             Some(Instant::now() - PROGRESS_SAVE_EVERY - Duration::from_secs(1));
         done_bytes.store(400, Ordering::Relaxed);
-        ingest.poll_once();
+        filing.poll_once();
         let disk3 = std::fs::read_to_string(&jobs_file).unwrap();
         assert!(disk3.contains("\"done_bytes\":400"), "{disk3}");
 
         // State transition downloading -> paused persists immediately even right after a save!
         *status.lock().unwrap() = "paused".into();
-        ingest.poll_once();
+        filing.poll_once();
         let disk4 = std::fs::read_to_string(&jobs_file).unwrap();
         assert!(disk4.contains("\"state\":\"paused\""), "{disk4}");
 

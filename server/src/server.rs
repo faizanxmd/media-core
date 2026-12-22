@@ -29,7 +29,7 @@ pub struct Config {
     pub root: PathBuf,
     /// A secret a player may send as `Bearer <token>`.
     pub token: Option<String>,
-    /// The state folder: `watch.json`, and what the Go engine saved about the library
+    /// The state folder: `watch.json`, and what the first server saved about the library
     /// (`mediainfo.json`, `tmdb/`). Without one, progress lives in memory.
     pub state: Option<PathBuf>,
     /// The paired devices' keys (default: `devices.json` in the state folder).
@@ -245,7 +245,7 @@ impl Server {
             }
             tb.attach_deepseek(cfg.deepseek_key, cfg.state.as_deref());
         }
-        let cache = cfg.cache.house(cfg.state.as_deref());
+        let cache = cfg.cache.streamer(cfg.state.as_deref());
         let mut app = App::new(&cfg.root, cfg.state, auth, cfg.name, tmdb, aria, torbox)
             .with_activity_cooldown(cfg.activity_cooldown)
             .with_cache(cache);
@@ -255,9 +255,9 @@ impl Server {
         app.tailnet_admin = cfg.tailnet_admin;
         if let Some(tb) = &app.torbox {
             tb.attach_playback(app.activity.clone(), app.cache.clone());
-            if let Some(house) = &app.cache {
-                let keeps = saving::Keeps::new(tb.clone(), house.clone());
-                app.ingest.keep_films(keeps);
+            if let Some(streamer) = &app.cache {
+                let saving = saving::Saving::new(tb.clone(), streamer.clone());
+                app.filing.keep_films(saving);
             }
         }
         let app = Arc::new(app);
@@ -300,13 +300,13 @@ impl Server {
     /// Serves until `Handle::shutdown`.
     pub fn run(self) {
         saver(Arc::downgrade(&self.shared));
-        if let Some(house) = self.shared.app.cache.clone() {
+        if let Some(streamer) = self.shared.app.cache.clone() {
             let server = Arc::downgrade(&self.shared);
             let over = move || {
                 let server = server.upgrade();
                 server.is_none_or(|s| s.stop.load(Ordering::Acquire))
             };
-            streaming::router::watch(self.router.clone(), house, over);
+            streaming::router::watch(self.router.clone(), streamer, over);
         }
         for s in self.listener.incoming() {
             if self.shared.stop.load(Ordering::Acquire) {
@@ -381,7 +381,7 @@ impl Handle {
 
     /// `warm` on a thread of its own, once at a time per film; returns at once. Two TorBox
     /// films at most at a time: each costs a header and an index read over the internet.
-    pub fn prewarm(&self, what: &str) {
+    pub fn make_ready(&self, what: &str) {
         let Ok(place) = self.shared.app.place(what) else {
             return;
         };

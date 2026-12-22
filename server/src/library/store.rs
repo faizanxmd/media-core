@@ -675,7 +675,7 @@ pub(super) fn set_alias(
     Ok(())
 }
 
-/// Keeps every alias of a file pointing at the file's edition and that edition's title.
+/// Saving every alias of a file pointing at the file's edition and that edition's title.
 fn realign_aliases(c: &Connection, file_id: &str) -> Result<()> {
     c.execute(
         "UPDATE v1_aliases SET

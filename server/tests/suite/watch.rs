@@ -1,4 +1,4 @@
-//! Watch progress: the three states and the moves between them (`engine/watch.go`), and
+//! Watch progress: the three states and the moves between them, and
 //! `watch.json` written whole or not at all.
 
 use crate::util;
@@ -70,7 +70,7 @@ fn an_older_offline_report_never_undoes_a_newer_one() {
 fn watch_json_is_go_compatible_and_written_atomically() {
     let lib = Library::new();
     let path = lib.dir.join("state/watch.json");
-    // As the Go engine leaves it: one finished, one rewatch saved before the rule, one null.
+    // As the first server leaves it: one finished, one rewatch saved before the rule, one null.
     touch(
         &lib.dir,
         "state/watch.json",

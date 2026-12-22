@@ -1,4 +1,4 @@
-//! Prewarm: the film opened, its tracks picked, sought and its first few seconds loaded,
+//! HeadStart: the film opened, its tracks picked, sought and its first few seconds loaded,
 //! before the app's Play.
 //!
 //! An app starts one when a press of Play is likely soon: a title page opens, an episode
@@ -6,7 +6,7 @@
 //! picks the tracks the player would, seeks to where playing will start, and reads from the
 //! keyframe a little past that point. Then it waits, the session open. Over `core://` the
 //! server holds the film's parsed index all the while (its warm cache), and its stream sits
-//! where the prewarm left it.
+//! where the head start left it.
 //!
 //! `Player::open_prepared` takes it as it is: no connecting, no `OPEN`, no `MANIFEST`, no
 //! `SEEK`; the packets go to the decoders at once. Play pressed while it is still at work
@@ -33,7 +33,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-/// Loaded past the start before the prewarm rests: at least this, and at least what the
+/// Loaded past the start before the head start rests: at least this, and at least what the
 /// player waits for before it starts.
 const AHEAD: Us = Us::from_ms(1500);
 /// Never more than this many bytes held (a 4K remux runs near 10 MB a second).
@@ -42,7 +42,7 @@ const MAX_BYTES: usize = 48 << 20;
 const POLL: Duration = Duration::from_millis(20);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PrewarmState {
+pub enum HeadStartState {
     /// Connecting and opening the film.
     Opening,
     /// Seeking and loading the start.
@@ -53,7 +53,7 @@ pub enum PrewarmState {
     Failed,
 }
 
-/// What a finished prewarm hands the player.
+/// What a finished head start hands the player.
 pub(super) struct Warm {
     pub source: Source,
     pub demux: Box<dyn Demuxer>,
@@ -66,7 +66,7 @@ pub(super) struct Warm {
 }
 
 struct Slot {
-    state: PrewarmState,
+    state: HeadStartState,
     result: Option<Result<Warm>>,
     /// Media time loaded past the start.
     loaded: Us,
@@ -81,14 +81,14 @@ struct Inner {
 }
 
 impl Inner {
-    fn set(&self, state: PrewarmState) {
+    fn set(&self, state: HeadStartState) {
         lock(&self.slot).state = state;
         self.cv.notify_all();
     }
 }
 
 /// A playback session being made ready before Play. Drop it to let it go.
-pub struct Prewarm {
+pub struct HeadStart {
     inner: Arc<Inner>,
     thread: Option<JoinHandle<()>>,
     uri: String,
@@ -98,10 +98,10 @@ pub struct Prewarm {
     handed: bool,
 }
 
-impl Prewarm {
+impl HeadStart {
     /// Starts making `uri` ready to play from `opts.start_at` with the tracks `opts.prefs`
     /// and `platform` would choose. Returns at once; the work goes on in the background.
-    pub fn start(uri: &str, platform: Arc<dyn Platform>, mut opts: Options) -> Prewarm {
+    pub fn begin(uri: &str, platform: Arc<dyn Platform>, mut opts: Options) -> HeadStart {
         let halt = Arc::new(Halt::default());
         opts.http.halt = Some(halt.clone());
         let attempt = opts
@@ -112,7 +112,7 @@ impl Prewarm {
         opts.http.attempt = Some(attempt.clone());
         let inner = Arc::new(Inner {
             slot: Mutex::new(Slot {
-                state: PrewarmState::Opening,
+                state: HeadStartState::Opening,
                 result: None,
                 loaded: Us::ZERO,
             }),
@@ -130,9 +130,9 @@ impl Prewarm {
                     .unwrap_or_else(|p| Err(Error::from_panic(p.as_ref())));
                 let mut s = lock(&i.slot);
                 s.state = if res.is_ok() {
-                    PrewarmState::Ready
+                    HeadStartState::Ready
                 } else {
-                    PrewarmState::Failed
+                    HeadStartState::Failed
                 };
                 s.result = Some(res);
                 i.cv.notify_all();
@@ -142,12 +142,12 @@ impl Prewarm {
             Ok(t) => Some(t),
             Err(e) => {
                 let mut s = lock(&inner2.slot);
-                s.state = PrewarmState::Failed;
+                s.state = HeadStartState::Failed;
                 s.result = Some(Err(Error::Io(e)));
                 None
             }
         };
-        Prewarm {
+        HeadStart {
             inner,
             thread,
             uri: uri.to_string(),
@@ -161,7 +161,7 @@ impl Prewarm {
         &self.uri
     }
 
-    /// The attempt id sent with this prewarm's connection and handed to `Player::open_prepared`.
+    /// The attempt id sent with this head start's connection and handed to `Player::open_prepared`.
     pub fn attempt_id(&self) -> &str {
         &self.attempt
     }
@@ -171,7 +171,7 @@ impl Prewarm {
         self.start_at
     }
 
-    pub fn state(&self) -> PrewarmState {
+    pub fn state(&self) -> HeadStartState {
         lock(&self.inner.slot).state
     }
 
@@ -189,7 +189,7 @@ impl Prewarm {
     }
 
     /// Waits up to `timeout` for it to be ready (or fail); returns the state then.
-    pub fn wait(&self, timeout: Duration) -> PrewarmState {
+    pub fn wait(&self, timeout: Duration) -> HeadStartState {
         let end = Instant::now() + timeout;
         let mut s = lock(&self.inner.slot);
         while s.result.is_none() {
@@ -213,7 +213,7 @@ impl Prewarm {
     }
 
     /// The finished session, waiting for it while `stop` says to go on; None when told to
-    /// stop first. After this, dropping the prewarm doesn't halt what it handed over.
+    /// stop first. After this, dropping the head start doesn't halt what it handed over.
     pub(super) fn take(mut self, stop: impl Fn() -> bool) -> Option<Result<Warm>> {
         // Still at work: it stops loading once it has sought, and the player loads the rest.
         self.inner.early.store(true, Ordering::SeqCst);
@@ -243,14 +243,14 @@ impl Prewarm {
         res.map(|result| {
             let mut warm = result?;
             if !warm.early {
-                warm.demux.prewarm_idle(false)?;
+                warm.demux.head_start_idle(false)?;
             }
             Ok(warm)
         })
     }
 }
 
-impl Drop for Prewarm {
+impl Drop for HeadStart {
     /// Never waits on the network: the work under way is cut off, and the thread ends on its
     /// own (at once, unless the system holds it in a connect), dropping the connection.
     fn drop(&mut self) {
@@ -258,7 +258,7 @@ impl Drop for Prewarm {
             return;
         }
         self.inner.halt.halt();
-        // A finished prewarm's session lives in the slot: let it go now.
+        // A finished head start's session lives in the slot: let it go now.
         let done = lock(&self.inner.slot).result.take();
         drop(done);
         if let Some(t) = self.thread.take() {
@@ -276,7 +276,7 @@ fn work(inner: &Inner, uri: &str, p: &dyn Platform, opts: &Options) -> Result<Wa
     if halted() {
         return Err(Error::Cancelled);
     }
-    inner.set(PrewarmState::Loading);
+    inner.set(HeadStartState::Loading);
     // As `control` does on open: the tracks the server changes are asked for first, and the
     // session taken over keeps them.
     for line in select::adapt(demux.as_mut(), p, &opts.prefs) {
@@ -332,7 +332,7 @@ fn work(inner: &Inner, uri: &str, p: &dyn Platform, opts: &Options) -> Result<Wa
         }
     }
     if !early {
-        demux.prewarm_idle(true)?;
+        demux.head_start_idle(true)?;
     }
     Ok(Warm {
         source,

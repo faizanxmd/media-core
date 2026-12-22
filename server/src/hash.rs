@@ -1,4 +1,4 @@
-//! SHA-1 (item ids, as the Go engine makes them), SHA-256 (device keys) and HMAC-SHA256
+//! SHA-1 (item ids, as the first server makes them), SHA-256 (device keys) and HMAC-SHA256
 //! (`/api/v1/prove`), written out so the server needs no crates for them.
 
 pub fn hex(b: &[u8]) -> String {

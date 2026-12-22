@@ -5,7 +5,7 @@ use crate::util;
 
 use common::*;
 use playback::player::{Options, Phase, SeekMode};
-use playback::source::CoreStreamDemuxer;
+use playback::source::ProtocolDemuxer;
 use shared::bytes::{FileSource, HttpOptions, Source};
 use shared::container::{self, Demuxer};
 use shared::media::{Kind, MediaInfo, Packet, TrackId};
@@ -235,7 +235,7 @@ fn the_demuxer_scrubs_as_a_local_file_does() {
     let lib = Library::new();
     lib.add("clip.mkv", FILM);
     let srv = lib.serve();
-    let mut net = CoreStreamDemuxer::open(&srv.url(FILM), HttpOptions::default()).unwrap();
+    let mut net = ProtocolDemuxer::open(&srv.url(FILM), HttpOptions::default()).unwrap();
     let mut file = local(&lib.root.join(FILM));
     let video = net.info().of_kind(Kind::Video).next().unwrap().id;
     let all: Vec<TrackId> = net.info().tracks.iter().map(|t| t.id).collect();

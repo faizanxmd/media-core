@@ -6,7 +6,7 @@ import MediaPlayer
 
 /// One player window: the film, its state for the HUD, and what it reports to the server.
 @MainActor
-final class PlayerModel: ObservableObject, CoreEngineDelegate {
+final class PlayerModel: ObservableObject, RustPlayerDelegate {
     @Published var item: Item?
     @Published var next: Item?
     @Published var phase = "opening"
@@ -21,11 +21,11 @@ final class PlayerModel: ObservableObject, CoreEngineDelegate {
     @Published var textID: Int32?
     @Published var cues: [CuePiece] = []
     /// The picture's display shape: coded size with its pixel aspect applied (16:9 until the
-    /// engine says).
+    /// Rust player says).
     @Published var videoSize = CGSize(width: 16, height: 9)
-    /// True once the engine has said the picture's size, so the layer can be shaped to it.
+    /// True once the Rust player has said the picture's size, so the layer can be shaped to it.
     @Published var videoSizeKnown = false
-    /// The pixel aspect the engine reported (1: square pixels).
+    /// The pixel aspect the Rust player reported (1: square pixels).
     @Published var pixelAspect: Double = 1
     /// Non-square pixels the stream may not flag itself: the layer is stretched to `videoSize`.
     var anamorphic: Bool { videoSizeKnown && abs(pixelAspect - 1) > 0.01 }
@@ -33,7 +33,7 @@ final class PlayerModel: ObservableObject, CoreEngineDelegate {
     @Published var networkTrouble = false
     /// The server is there but waits for the film itself.
     @Published var filmLate = false
-    /// TorBox doesn't answer the engine, but up to here (ms) the engine has the film.
+    /// TorBox doesn't answer the server, but up to here (ms) the server has the film.
     @Published var savedUntilMs: Int64?
     @Published var volume: Float = 1
     @Published var muted = false
@@ -57,7 +57,7 @@ final class PlayerModel: ObservableObject, CoreEngineDelegate {
     var outbox = ProgressOutbox.shared
     var hoveringTimeline = false
     private(set) var request: PlayRequest
-    private(set) var engine: CoreEngine!
+    private(set) var rustPlayer: RustPlayer!
     weak var window: NSWindow?
     private var thumbStrip: ThumbStrip?
     private var thumbTask: Task<Void, Never>?
@@ -75,7 +75,7 @@ final class PlayerModel: ObservableObject, CoreEngineDelegate {
         self.profileID = app.profileID
         self.progressAPI = app.api
         self.request = request
-        engine = CoreEngine(delegate: self)
+        rustPlayer = RustPlayer(delegate: self)
         volume = Float(UserDefaults.standard.object(forKey: "volume") as? Double ?? 1)
     }
 
@@ -143,7 +143,7 @@ final class PlayerModel: ObservableObject, CoreEngineDelegate {
     func start() async {
         guard let api = app.api else { error = "Not connected to a server."; return }
         // An item the library screens just loaded opens at once (matching what they
-        // prewarmed); the server is asked again alongside, for what plays next.
+        // with a head start); the server is asked again alongside, for what plays next.
         let stashed = ItemStash.shared.get(request.itemID)
         if let stashed {
             item = stashed
@@ -196,19 +196,19 @@ final class PlayerModel: ObservableObject, CoreEngineDelegate {
                            subtitlesOn: subsOn, sidecars: app.sidecars(item))
     }
 
-    static func prewarmKey(_ id: String, _ startMs: Int64) -> String { "\(id)@\(startMs / 1000)" }
+    static func headStartKey(_ id: String, _ startMs: Int64) -> String { "\(id)@\(startMs / 1000)" }
 
     /// Where Play (no start asked) begins for `item`: where it was left, less 3 s.
     static func resumeMs(_ item: Item) -> Int64 { item.inProgress ? max(0, item.positionMs - 3000) : 0 }
 
-    /// Gets `item` (a full one, from its item page) ready to play: the engine opens and buffers
+    /// Gets `item` (a full one, from its item page) ready to play: the Rust player opens and buffers
     /// it, and the player window takes it over without asking the server first.
-    /// `owner` is the screen asking: it lets go with `PrewarmStore.release(owner:)` on leaving.
-    static func prewarm(app: AppModel, item: Item, owner: UUID? = nil) {
+    /// `owner` is the screen asking: it lets go with `HeadStarts.release(owner:)` on leaving.
+    static func giveHeadStart(app: AppModel, item: Item, owner: UUID? = nil) {
         let ms = resumeMs(item)
         guard let opts = options(app: app, item: item, startMs: ms) else { return }
         ItemStash.shared.put(item)
-        PrewarmStore.shared.start(key: prewarmKey(item.id, ms), options: opts, owner: owner)
+        HeadStarts.shared.start(key: headStartKey(item.id, ms), options: opts, owner: owner)
     }
 
     private func open(prepared: OpenOptions? = nil) {
@@ -223,13 +223,13 @@ final class PlayerModel: ObservableObject, CoreEngineDelegate {
         error = nil
         // The film this replaces (the next episode) has had its last say.
         sendDiag(closing: true)
-        if let warm = PrewarmStore.shared.take(key: Self.prewarmKey(item.id, startMs)) {
-            engine.openPrepared(warm, opts)
+        if let warm = HeadStarts.shared.take(key: Self.headStartKey(item.id, startMs)) {
+            rustPlayer.openPrepared(warm, opts)
         } else {
-            engine.open(opts)
+            rustPlayer.open(opts)
         }
-        engine.setVolume(muted ? 0 : volume)
-        engine.play()
+        rustPlayer.setVolume(muted ? 0 : volume)
+        rustPlayer.play()
         playing = true
         nowPlaying.update(self)
     }
@@ -256,7 +256,7 @@ final class PlayerModel: ObservableObject, CoreEngineDelegate {
         }
     }
 
-    /// Keep the current engine, controls and progress owner until the new page is usable.
+    /// Keep the current Rust player, controls and progress owner until the new page is usable.
     func switchEpisode(to id: String, load: () async throws -> ItemPage) async {
         let complete = completesOnNext
         do {
@@ -300,13 +300,13 @@ final class PlayerModel: ObservableObject, CoreEngineDelegate {
         ticker?.invalidate()
         NSCursor.setHiddenUntilMouseMoves(false)
         sendDiag(closing: true)
-        engine.stop()
+        rustPlayer.stop()
         nowPlaying.detach()
         if let a = activity { ProcessInfo.processInfo.endActivity(a) }
         app.reloadToken += 1
     }
 
-    // ---- the engine ----
+    // ---- the Rust player ----
 
     func engineEvent(_ kind: Int32, _ j: [String: Any]) {
         switch Int(kind) {
@@ -357,7 +357,7 @@ final class PlayerModel: ObservableObject, CoreEngineDelegate {
     }
 
     private func tick() {
-        if let s = engine.snapshot() {
+        if let s = rustPlayer.snapshot() {
             if scrubMs == nil { positionMs = s.position_us / 1000 }
             if s.duration_us > 0 { durationMs = s.duration_us / 1000 }
             bufferedMs = s.buffered_us / 1000
@@ -372,7 +372,7 @@ final class PlayerModel: ObservableObject, CoreEngineDelegate {
                 NSCursor.setHiddenUntilMouseMoves(true)
             }
         }
-        if showStats, Int(Date().timeIntervalSince1970 * 10) % 5 == 0 { stats = engine.stats() ?? "" }
+        if showStats, Int(Date().timeIntervalSince1970 * 10) % 5 == 0 { stats = rustPlayer.stats() ?? "" }
         nowPlaying.position(self)
     }
 
@@ -382,7 +382,7 @@ final class PlayerModel: ObservableObject, CoreEngineDelegate {
     /// effort, fire and forget, never retried.
     private func sendDiag(closing: Bool = false) {
         lastDiag = Date()
-        guard let api = app.api, let rep = engine.diagnostics(closing: closing),
+        guard let api = app.api, let rep = rustPlayer.diagnostics(closing: closing),
               let data = rep.data(using: .utf8),
               let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let attempt = obj["attempt"] as? String else { return }
@@ -448,12 +448,12 @@ final class PlayerModel: ObservableObject, CoreEngineDelegate {
         cancelAdvance()
         poke()
         if playing {
-            engine.pause()
+            rustPlayer.pause()
             playing = false
             report(ended: false, final: true)
         } else {
             lastFinal = nil
-            engine.play()
+            rustPlayer.play()
             playing = true
         }
         nowPlaying.update(self)
@@ -465,14 +465,14 @@ final class PlayerModel: ObservableObject, CoreEngineDelegate {
     func skip(seconds: Int64) {
         cancelAdvance()
         poke()
-        engine.skip(ms: seconds * 1000)
+        rustPlayer.skip(ms: seconds * 1000)
         positionMs = max(0, min(durationMs, positionMs + seconds * 1000))
     }
 
     func seek(toMs ms: Int64) {
         cancelAdvance()
         poke()
-        engine.seek(ms: ms)
+        rustPlayer.seek(ms: ms)
         positionMs = ms
     }
 
@@ -481,14 +481,14 @@ final class PlayerModel: ObservableObject, CoreEngineDelegate {
         poke()
         let t = max(0, min(durationMs, ms))
         scrubMs = t
-        engine.scrub(ms: t)
+        rustPlayer.scrub(ms: t)
     }
 
     func endScrub() {
         guard var t = scrubMs else { return }
         // Land on the very picture the preview shows, when the strip knows its time (MCT2).
         if thumbsReady, let at = thumbStrip?.landing(atMs: t) { t = max(0, min(durationMs, at)) }
-        engine.commitScrub(ms: t)
+        rustPlayer.commitScrub(ms: t)
         positionMs = t
         scrubMs = nil
     }
@@ -496,25 +496,25 @@ final class PlayerModel: ObservableObject, CoreEngineDelegate {
     func setVolume(_ v: Float) {
         volume = max(0, min(1, v))
         muted = false
-        engine.setVolume(volume)
+        rustPlayer.setVolume(volume)
         UserDefaults.standard.set(Double(volume), forKey: "volume")
         poke()
     }
 
     func toggleMute() {
         muted.toggle()
-        engine.setVolume(muted ? 0 : volume)
+        rustPlayer.setVolume(muted ? 0 : volume)
         poke()
     }
 
     func selectAudio(_ t: TrackInfo) {
-        engine.selectAudio(t.id)
+        rustPlayer.selectAudio(t.id)
         audioID = t.id
         if !t.lang.isEmpty { UserDefaults.standard.set([t.lang], forKey: "audioLanguages") }
     }
 
     func selectSubtitle(_ t: TrackInfo?) {
-        engine.selectSubtitle(t?.id)
+        rustPlayer.selectSubtitle(t?.id)
         textID = t?.id
         UserDefaults.standard.set(t != nil, forKey: "subtitlesOn")
         if t == nil { cues = [] }
@@ -542,7 +542,7 @@ final class PlayerModel: ObservableObject, CoreEngineDelegate {
             case "f": toggleFullScreen()
             case "s": poke(); showSubtitles.toggle(); showAudio = false
             case "a": poke(); showAudio.toggle(); showSubtitles = false
-            case "i": showStats.toggle(); stats = engine.stats() ?? ""
+            case "i": showStats.toggle(); stats = rustPlayer.stats() ?? ""
             default: return false
             }
         }

@@ -9,8 +9,8 @@ import androidx.media3.common.util.UnstableApi
 import org.json.JSONObject
 
 /**
- * The engine's track list as Media3 [Tracks], so the app's audio and subtitle menus work the
- * same with either player. Each track is its own group with id "t:<engine id>"; the groups are
+ * The Rust player's track list as Media3 [Tracks], so the app's audio and subtitle menus work the
+ * same with either player. Each track is its own group with id "t:<Rust player id>"; the groups are
  * built once per file, so overrides that point at them stay valid.
  */
 @UnstableApi
@@ -81,7 +81,7 @@ internal class CoreTracks(opened: JSONObject) {
         return t
     }
 
-    /** The engine id behind a group the app picked from [tracks]. */
+    /** The Rust player id behind a group the app picked from [tracks]. */
     fun idOf(group: TrackGroup): Int? = entries.firstOrNull { it.group == group }?.id
 
     fun byLanguage(type: Int, language: String): Entry? = entries.firstOrNull {
@@ -89,7 +89,7 @@ internal class CoreTracks(opened: JSONObject) {
     }
 
     private fun mime(engine: String, codec: String): String = when {
-        // The engine names DTS once; the label tells the HD kinds apart, as the app's menu does.
+        // The Rust player names DTS once; the label tells the HD kinds apart, as the app's menu does.
         engine == MimeTypes.AUDIO_DTS && codec.startsWith("DTS-HD") -> MimeTypes.AUDIO_DTS_HD
         engine == MimeTypes.AUDIO_DTS && codec.startsWith("DTS:X") -> MimeTypes.AUDIO_DTS_X
         else -> engine

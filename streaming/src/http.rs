@@ -1,8 +1,8 @@
 //! A minimal HTTP/1.1 client: one GET with a byte range, its status and headers, and a body
-//! to read. That is all a media player needs from the engine, and doing it ourselves means
+//! to read. That is all MediaCore needs from it, and doing it ourselves means
 //! no hidden buffering between the socket and the cache.
 //!
-//! With the `tls` feature (the engine's own build) it also speaks HTTPS, through rustls on
+//! With the `tls` feature (the server's own build) it also speaks HTTPS, through rustls on
 //! the same blocking socket: shutting that socket down still stops a read on another thread.
 //! A short request (a block, an index) that was read to its end leaves its connection idle
 //! for the next request to the same server, which then skips the TCP and TLS handshakes.

@@ -1,4 +1,4 @@
-//! Watch progress: the one record every app reads (`engine/watch.go`, same rules, same
+//! Watch progress: the one record every app reads (the first server's rules, same
 //! `watch.json`).
 //!
 //! An item is in exactly one of three states: not started (pos 0, not watched), part-way

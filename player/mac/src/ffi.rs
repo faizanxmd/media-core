@@ -5,7 +5,7 @@ use crate::device::Device;
 use crate::events;
 use crate::options::{self, Spec};
 use crate::sink::{CoreCallbacks, Relay, Sink};
-use playback::player::{Player, Prewarm, SeekMode};
+use playback::player::{HeadStart, Player, SeekMode};
 use shared::Us;
 use std::ffi::{c_char, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -25,9 +25,9 @@ impl CorePlayer {
     }
 }
 
-/// `CorePrewarm`: a film being made ready, and the headers to open it again with.
-pub struct CorePrewarm {
-    prewarm: Prewarm,
+/// `CoreHeadStart`: a film being made ready, and the headers to open it again with.
+pub struct CoreHeadStart {
+    head_start: HeadStart,
     headers: Vec<(String, String)>,
 }
 
@@ -192,18 +192,18 @@ pub unsafe extern "C" fn core_player_open(p: *mut CorePlayer, o: *const CoreOpen
 }
 
 /// # Safety
-/// `p` as for `core_player_open`; `warm` is null or from `core_prewarm_start`, handed over
+/// `p` as for `core_player_open`; `warm` is null or from `core_head_start_begin`, handed over
 /// exactly once.
 #[no_mangle]
 pub unsafe extern "C" fn core_player_open_prepared(
     p: *mut CorePlayer,
-    warm: *mut CorePrewarm,
+    warm: *mut CoreHeadStart,
     o: *const CoreOpenOptions,
 ) -> bool {
     if warm.is_null() {
         return false;
     }
-    // SAFETY: from Box::into_raw in `core_prewarm_start`, handed back once.
+    // SAFETY: from Box::into_raw in `core_head_start_begin`, handed back once.
     let warm = unsafe { Box::from_raw(warm) };
     let (Some(cp), Some(spec)) = (unsafe { p.as_ref() }, unsafe { spec(o) }) else {
         let _ = catch_unwind(AssertUnwindSafe(move || drop(warm)));
@@ -219,7 +219,7 @@ pub unsafe extern "C" fn core_player_open_prepared(
         let relay = Arc::new(Relay(cp.sink.clone()));
         let mut opts = spec.options();
         opts.http.headers = warm.headers;
-        *slot = Some(Player::open_prepared(warm.prewarm, device, relay, opts));
+        *slot = Some(Player::open_prepared(warm.head_start, device, relay, opts));
     }))
     .is_ok()
 }
@@ -356,7 +356,7 @@ pub extern "C" fn core_player_diagnostics(p: *const CorePlayer, mark_closed: boo
 /// # Safety
 /// `o` as in the header.
 #[no_mangle]
-pub unsafe extern "C" fn core_prewarm_start(o: *const CoreOpenOptions) -> *mut CorePrewarm {
+pub unsafe extern "C" fn core_head_start_begin(o: *const CoreOpenOptions) -> *mut CoreHeadStart {
     // SAFETY: the caller's promise.
     let Some(spec) = (unsafe { spec(o) }) else {
         return std::ptr::null_mut();
@@ -369,20 +369,23 @@ pub unsafe extern "C" fn core_prewarm_start(o: *const CoreOpenOptions) -> *mut C
         });
         let opts = spec.options();
         let headers = opts.http.headers.clone();
-        let prewarm = Prewarm::start(&spec.url, device, opts);
-        Box::into_raw(Box::new(CorePrewarm { prewarm, headers }))
+        let head_start = HeadStart::begin(&spec.url, device, opts);
+        Box::into_raw(Box::new(CoreHeadStart {
+            head_start,
+            headers,
+        }))
     }))
     .unwrap_or(std::ptr::null_mut())
 }
 
 /// # Safety
-/// `w` is null or from `core_prewarm_start`, not yet handed back.
+/// `w` is null or from `core_head_start_begin`, not yet handed back.
 #[no_mangle]
-pub unsafe extern "C" fn core_prewarm_cancel(w: *mut CorePrewarm) {
+pub unsafe extern "C" fn core_head_start_cancel(w: *mut CoreHeadStart) {
     if w.is_null() {
         return;
     }
-    // SAFETY: from Box::into_raw in `core_prewarm_start`, handed back once.
+    // SAFETY: from Box::into_raw in `core_head_start_begin`, handed back once.
     let b = unsafe { Box::from_raw(w) };
     let _ = catch_unwind(AssertUnwindSafe(move || drop(b)));
 }
@@ -458,8 +461,8 @@ mod tests {
         unsafe {
             assert!(!core_player_snapshot(null, &mut snap));
             assert!(!core_player_open(null, std::ptr::null()));
-            assert!(core_prewarm_start(std::ptr::null()).is_null());
-            core_prewarm_cancel(std::ptr::null_mut());
+            assert!(core_head_start_begin(std::ptr::null()).is_null());
+            core_head_start_cancel(std::ptr::null_mut());
             core_player_stop(null);
             core_player_destroy(null);
             core_string_free(std::ptr::null_mut());
@@ -507,18 +510,18 @@ mod tests {
     }
 
     #[test]
-    fn a_prewarm_is_handed_over_once() {
+    fn a_head_start_is_handed_over_once() {
         let url = cstr("core://127.0.0.1:9/nothing-listens-here");
         let langs = cstr("");
         let o = opts(&url, &langs);
         let seen = Arc::new(Seen::default());
         let p = core_player_create(callbacks(&seen));
-        // SAFETY: valid options; the prewarm is handed to the player once.
+        // SAFETY: valid options; the head start is handed to the player once.
         unsafe {
-            let w = core_prewarm_start(&o);
+            let w = core_head_start_begin(&o);
             assert!(!w.is_null());
-            core_prewarm_cancel(w);
-            let w = core_prewarm_start(&o);
+            core_head_start_cancel(w);
+            let w = core_head_start_begin(&o);
             assert!(core_player_open_prepared(p, w, &o));
             assert!(!core_player_open_prepared(p, std::ptr::null_mut(), &o));
             core_player_destroy(p);

@@ -1,12 +1,12 @@
 //! Asks the home's router how much has come in from the internet, for everyone at home
 //! together. Less what this server downloads itself, that is what the others are using: the
-//! House leaves them that much, and some room to grow.
+//! Streamer leaves them that much, and some room to grow.
 //!
 //! Routers with UPnP tell this without a password. One that doesn't answer is looked for again
-//! now and then; meanwhile the House goes by how quickly replies come (`crate::manners`).
+//! now and then; meanwhile the Streamer goes by how quickly replies come (`crate::manners`).
 //! Nothing on the router is ever changed.
 
-use crate::House;
+use crate::Streamer;
 use std::io::{Error, Read, Result, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
 use std::time::{Duration, Instant};
@@ -31,8 +31,8 @@ const GONE: u32 = 5;
 const LONGEST: u64 = 64 << 10;
 const SERVICE: &str = "urn:schemas-upnp-org:service:WANCommonInterfaceConfig:1";
 
-/// Tells `house` what the router says while films download, until `over`.
-pub fn watch(at: Router, house: House, over: impl Fn() -> bool + Send + 'static) {
+/// Tells `streamer` what the router says while films download, until `over`.
+pub fn watch(at: Router, streamer: Streamer, over: impl Fn() -> bool + Send + 'static) {
     if at == Router::Off {
         return;
     }
@@ -45,7 +45,7 @@ pub fn watch(at: Router, house: House, over: impl Fn() -> bool + Send + 'static)
             if over() {
                 return;
             }
-            if !house.is_downloading() {
+            if !streamer.is_downloading() {
                 continue;
             }
             if counter.is_none() && looked.is_none_or(|t| t.elapsed() > LOOK_AGAIN) {
@@ -57,7 +57,7 @@ pub fn watch(at: Router, house: House, over: impl Fn() -> bool + Send + 'static)
             match c.read() {
                 Ok(bytes) => {
                     silent = 0;
-                    house.router_says(bytes);
+                    streamer.router_says(bytes);
                 }
                 Err(_) => silent += 1,
             }

@@ -2,7 +2,7 @@
  * Core Player on macOS: the C API the SwiftUI app (macos/) drives.
  *
  * A `CorePlayer` is made once per player window (`core_player_create`) with callbacks into the
- * app, then opens films (`core_player_open`, or `core_player_open_prepared` with a prewarm).
+ * app, then opens films (`core_player_open`, or `core_player_open_prepared` with a head start).
  * Pictures come out of VideoToolbox as CVPixelBuffers, handed to `on_frame` with the host time
  * (mach_absolute_time in nanoseconds) they should appear at: the app wraps each in a
  * CMSampleBuffer and enqueues it on an AVSampleBufferDisplayLayer whose timebase follows the
@@ -29,7 +29,7 @@ extern "C" {
 #endif
 
 typedef struct CorePlayer CorePlayer;
-typedef struct CorePrewarm CorePrewarm;
+typedef struct CoreHeadStart CoreHeadStart;
 
 /* `on_event` kinds and their JSON payloads. */
 enum {
@@ -124,8 +124,8 @@ CorePlayer *core_player_create(CoreCallbacks callbacks);
 /* Opens a film, closing the one before. False if the options are unusable. */
 bool core_player_open(CorePlayer *player, const CoreOpenOptions *options);
 /* Plays what `warm` made ready, taking it (it is freed even when this returns false). Pass the
- * same options the prewarm had. */
-bool core_player_open_prepared(CorePlayer *player, CorePrewarm *warm, const CoreOpenOptions *options);
+ * same options the head start had. */
+bool core_player_open_prepared(CorePlayer *player, CoreHeadStart *warm, const CoreOpenOptions *options);
 /* Closes the film; the player can open another. */
 void core_player_stop(CorePlayer *player);
 /* Closes the film and frees the player. */
@@ -158,9 +158,9 @@ char *core_player_diagnostics(const CorePlayer *player, bool mark_closed);
 
 /* Starts making a film ready to play (a title page is open): connects, opens it, picks tracks
  * and loads from `start_us`, with no picture or sound. Hand it to `core_player_open_prepared`
- * or let it go with `core_prewarm_cancel`, exactly once. NULL if it couldn't start. */
-CorePrewarm *core_prewarm_start(const CoreOpenOptions *options);
-void core_prewarm_cancel(CorePrewarm *warm);
+ * or let it go with `core_head_start_cancel`, exactly once. NULL if it couldn't start. */
+CoreHeadStart *core_head_start_begin(const CoreOpenOptions *options);
+void core_head_start_cancel(CoreHeadStart *warm);
 
 void core_string_free(char *s);
 

@@ -42,7 +42,7 @@ impl Decoder for Ass {
     }
 }
 
-/// Keeps `<i>`; drops every other tag (`<font …>`, `<b>`, `{\an8}`) and fixes entities. A `<`
+/// Saving `<i>`; drops every other tag (`<font …>`, `<b>`, `{\an8}`) and fixes entities. A `<`
 /// or `{` that doesn't open a tag ("x < 5", "<3") is text.
 pub fn clean_html(s: &str) -> String {
     let mut out = String::with_capacity(s.len());

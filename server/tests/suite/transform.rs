@@ -1,6 +1,6 @@
 //! Tracks the server changes as it sends them (`ClientMsg::Transform`): Dolby Vision 7 as 8.1,
 //! and sound the device can't play decoded to PCM by an ffmpeg child. Packets as they arrive,
-//! seeks, track switches, reconnects and prewarm, and that every ffmpeg child is gone after.
+//! seeks, track switches, reconnects and head start, and that every ffmpeg child is gone after.
 //!
 //! The sound tests need ffmpeg; without it they say so and pass.
 
@@ -8,9 +8,9 @@ use crate::common;
 use crate::util;
 
 use common::*;
-use playback::player::{Options, Phase, Prewarm};
+use playback::player::{HeadStart, Options, Phase};
 use playback::sim::SimConfig;
-use playback::source::CoreStreamDemuxer;
+use playback::source::ProtocolDemuxer;
 use shared::bytes::HttpOptions;
 use shared::codec::dovi::{self, P7ToP81};
 use shared::codec::{audio::encoding, Transform};
@@ -76,8 +76,8 @@ fn no_ffmpeg_left(what: &str) {
     }
 }
 
-fn open(srv: &server::Handle, path: &str) -> CoreStreamDemuxer {
-    CoreStreamDemuxer::open(&srv.url(path), HttpOptions::default()).unwrap()
+fn open(srv: &server::Handle, path: &str) -> ProtocolDemuxer {
+    ProtocolDemuxer::open(&srv.url(path), HttpOptions::default()).unwrap()
 }
 
 /// Every packet up to the end.
@@ -451,7 +451,7 @@ fn assert_unbroken(w: &playback::sim::World) {
 
 #[test]
 #[ignore = "slow soak"]
-fn a_prewarmed_session_keeps_its_changes() {
+fn a_session_with_a_head_start_keeps_its_changes() {
     let Some(_one_at_a_time) = ffmpeg() else {
         return;
     };
@@ -459,7 +459,7 @@ fn a_prewarmed_session_keeps_its_changes() {
     lib.add("clip.mkv", FILM);
     let srv = lib.serve();
     let dev = std::sync::Arc::new(playback::sim::SimPlatform::new(no_dolby()));
-    let pw = Prewarm::start(&srv.url(FILM), dev.clone(), Options::default());
+    let pw = HeadStart::begin(&srv.url(FILM), dev.clone(), Options::default());
     pw.wait(Duration::from_secs(5));
     let mut r = start_prepared(pw, dev, Options::default());
     r.wait(5.0, "playing", |r| r.phase() == Some(Phase::Ready));

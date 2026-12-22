@@ -1,4 +1,4 @@
-//! The engine's decoder traits on top of MediaCodec.
+//! The player's decoder traits on top of MediaCodec.
 
 use crate::codec::{
     log, BufferInfo, Output, RawCodec, BUFFER_FLAG_CODEC_CONFIG, BUFFER_FLAG_END_OF_STREAM,

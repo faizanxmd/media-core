@@ -8,10 +8,10 @@
 //!                                   └──▶ subtitle decoders ──▶ cues for the UI
 //! ```
 //!
-//! The engine (`engine`) owns time: one media clock, a loader that keeps the buffer full,
+//! The player (`player`) owns time: one media clock, a loader that keeps the buffer full,
 //! and one lane per stream that feeds a decoder and paces its output. Nothing in this crate
 //! knows about Android. The platform hands in decoders and outputs through `platform`,
-//! and `sim` provides fake ones so the whole engine runs and is tested on a desktop.
+//! and `sim` provides fake ones so the whole player runs and is tested on a desktop.
 //!
 //! Adding a container (MP4, TS, WebM) means one new `container::Format`; adding a codec means
 //! one entry in `codec::options`. Nothing else changes.

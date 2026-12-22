@@ -7,7 +7,7 @@ use crate::ndk;
 use jni::objects::{GlobalRef, JClass, JObject, JObjectArray, JString, JValue};
 use jni::sys::{jboolean, jfloat, jint, jlong, jlongArray, jstring};
 use jni::{JNIEnv, JavaVM};
-use playback::player::{Event, Listener, Options, Phase, Player, Prefs, Prewarm, SeekMode};
+use playback::player::{Event, HeadStart, Listener, Options, Phase, Player, Prefs, SeekMode};
 use playback::subtitles::{Body, Sidecar};
 use shared::Us;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -154,7 +154,7 @@ fn handle<'a>(h: jlong) -> Option<&'a Handle> {
     unsafe { (h as *const Handle).as_ref() }
 }
 
-/// What `open`, `prewarmStart` and `openPrepared` share: the options from Kotlin's arrays.
+/// What `open`, `headStart` and `openPrepared` share: the options from Kotlin's arrays.
 fn options(
     env: &mut JNIEnv,
     headers: &JObjectArray,
@@ -240,18 +240,18 @@ pub extern "system" fn Java_app_mediacore_player_NativePlayer_open<'l>(
     }
 }
 
-/// A prewarm in flight, until `prewarmClose` or `openPrepared` takes it.
+/// A head start in flight, until `headStartClose` or `openPrepared` takes it.
 struct Warm {
-    prewarm: Prewarm,
+    head_start: HeadStart,
     /// Its request headers, for the player if it has to open the film afresh.
     headers: Vec<(String, String)>,
 }
 
 /// Starts making `uri` ready to play from `start_us`, with no Surface and no decoders. Returns a
-/// handle for `openPrepared` or `prewarmClose` (exactly one of them), or 0 if it couldn't start.
+/// handle for `openPrepared` or `headStartClose` (exactly one of them), or 0 if it couldn't start.
 #[no_mangle]
 #[allow(clippy::too_many_arguments)]
-pub extern "system" fn Java_app_mediacore_player_NativePlayer_prewarmStart<'l>(
+pub extern "system" fn Java_app_mediacore_player_NativePlayer_headStart<'l>(
     mut env: JNIEnv<'l>,
     _cls: JClass<'l>,
     uri: JString<'l>,
@@ -270,8 +270,11 @@ pub extern "system" fn Java_app_mediacore_player_NativePlayer_prewarmStart<'l>(
         let device = Arc::new(Device::new(caps, vm, None, Window(std::ptr::null_mut())));
         ndk::log(ndk::LOG_INFO, &format!("prewarm at {}", Us(start_us)));
         let headers = opts.http.headers.clone();
-        let prewarm = Prewarm::start(&uri, device, opts);
-        Some(Box::into_raw(Box::new(Warm { prewarm, headers })) as jlong)
+        let head_start = HeadStart::begin(&uri, device, opts);
+        Some(Box::into_raw(Box::new(Warm {
+            head_start,
+            headers,
+        })) as jlong)
     }));
     match r {
         Ok(Some(h)) => h,
@@ -279,9 +282,9 @@ pub extern "system" fn Java_app_mediacore_player_NativePlayer_prewarmStart<'l>(
     }
 }
 
-/// Lets a prewarm go: its connection and thread stop at once.
+/// Lets a head start go: its connection and thread stop at once.
 #[no_mangle]
-pub extern "system" fn Java_app_mediacore_player_NativePlayer_prewarmClose(
+pub extern "system" fn Java_app_mediacore_player_NativePlayer_headStartClose(
     _e: JNIEnv,
     _c: JClass,
     h: jlong,
@@ -289,13 +292,13 @@ pub extern "system" fn Java_app_mediacore_player_NativePlayer_prewarmClose(
     if h == 0 {
         return;
     }
-    // SAFETY: h came from Box::into_raw in `prewarmStart`; Kotlin hands it back exactly once.
+    // SAFETY: h came from Box::into_raw in `headStart`; Kotlin hands it back exactly once.
     let b = unsafe { Box::from_raw(h as *mut Warm) };
     let _ = catch_unwind(AssertUnwindSafe(move || drop(b)));
 }
 
-/// Plays the session the prewarm `warm` made ready, consuming it (even when this returns 0).
-/// The other arguments are `open`'s; pass the same start and prefs the prewarm had.
+/// Plays the session the head start `warm` made ready, consuming it (even when this returns 0).
+/// The other arguments are `open`'s; pass the same start and prefs the head start had.
 #[no_mangle]
 #[allow(clippy::too_many_arguments)]
 pub extern "system" fn Java_app_mediacore_player_NativePlayer_openPrepared<'l>(
@@ -312,7 +315,7 @@ pub extern "system" fn Java_app_mediacore_player_NativePlayer_openPrepared<'l>(
     if warm == 0 {
         return 0;
     }
-    // SAFETY: warm came from Box::into_raw in `prewarmStart`; Kotlin hands it back exactly once.
+    // SAFETY: warm came from Box::into_raw in `headStart`; Kotlin hands it back exactly once.
     let warm = unsafe { Box::from_raw(warm as *mut Warm) };
     let r = catch_unwind(AssertUnwindSafe(move || -> Option<jlong> {
         let caps = Caps::parse(&strings(&mut env, &caps));
@@ -321,7 +324,7 @@ pub extern "system" fn Java_app_mediacore_player_NativePlayer_openPrepared<'l>(
         opts.http.headers = warm.headers;
         let (device, listener) = device(&mut env, caps, &surface, &bridge)?;
         ndk::log(ndk::LOG_INFO, &format!("open prepared at {}", Us(start_us)));
-        let player = Player::open_prepared(warm.prewarm, device.clone(), listener, opts);
+        let player = Player::open_prepared(warm.head_start, device.clone(), listener, opts);
         Some(Box::into_raw(Box::new(Handle { player, device })) as jlong)
     }));
     match r {

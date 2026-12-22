@@ -2,7 +2,7 @@
 //! Film Store, like any film that plays, until all of it is here. What was watched already
 //! counts, and whoever is watching goes first. Then it moves out into the library.
 //!
-//! `ingest` keeps the list of jobs and asks here how each one is doing.
+//! `filing` keeps the list of jobs and asks here how each one is doing.
 
 pub mod aria2;
 pub mod filing;
@@ -17,16 +17,16 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
-use streaming::{CacheKey, House};
+use streaming::{CacheKey, Streamer};
 
 /// A film that can't be opened is tried again after this long.
 const AGAIN: Duration = Duration::from_secs(15);
 /// With TorBox saying no for this long, the job has failed.
 const GIVE_UP: Duration = Duration::from_secs(600);
 
-pub struct Keeps {
+pub struct Saving {
     torbox: Arc<TorBox>,
-    house: House,
+    streamer: Streamer,
     /// By job id.
     going: Mutex<HashMap<String, Keep>>,
     /// Jobs cancelled, perhaps while being looked at.
@@ -54,11 +54,11 @@ pub fn place(job: &Job) -> Option<(u64, u64)> {
     Some((torrent.parse().ok()?, file.parse().ok()?))
 }
 
-impl Keeps {
-    pub fn new(torbox: Arc<TorBox>, house: House) -> Keeps {
-        Keeps {
+impl Saving {
+    pub fn new(torbox: Arc<TorBox>, streamer: Streamer) -> Saving {
+        Saving {
             torbox,
-            house,
+            streamer,
             going: Mutex::default(),
             gone: Mutex::default(),
         }
@@ -129,7 +129,7 @@ impl Keeps {
             keep.tried = Some(Instant::now());
             let name = self.torbox.file_identity(torrent, file);
             if let Some((_, size, name)) = name {
-                // It had moved out already when the engine stopped.
+                // It had moved out already when the server stopped.
                 let here = std::fs::metadata(incoming.join(file_name(&name)));
                 if here.is_ok_and(|m| m.len() == size && size > 0) {
                     return status("complete", size, size);
@@ -137,7 +137,7 @@ impl Keeps {
             }
             match self
                 .torbox
-                .open(Some(&self.house), torrent, file, Who::Keeping)
+                .open(Some(&self.streamer), torrent, file, Who::Keeping)
             {
                 Ok(Bytes {
                     src,
@@ -164,7 +164,7 @@ impl Keeps {
             let here = f.stored.file.coverage().cached_bytes;
             now = status(going, f.size, here);
             now.speed_bps = f.fetching.as_ref().map_or(0, |r| r.stats().rate);
-            let short = (f.size - here).saturating_sub(self.house.room_to_keep());
+            let short = (f.size - here).saturating_sub(self.streamer.room_to_keep());
             if short > 0 && !paused {
                 let gb = short as f64 / 1e9;
                 return failed(format!("Not enough room on the disk: {gb:.1} GB short"));
@@ -206,8 +206,10 @@ impl Keeps {
         let name = self.torbox.file_identity(torrent, file);
         let name = name.map_or_else(|| "film.mkv".into(), |(_, _, name)| name);
         std::fs::create_dir_all(incoming)?;
-        Ok(self.house.wait_closed(key, Duration::from_secs(5))
-            && self.house.move_out(key, &incoming.join(file_name(&name)))?)
+        Ok(self.streamer.wait_closed(key, Duration::from_secs(5))
+            && self
+                .streamer
+                .move_out(key, &incoming.join(file_name(&name)))?)
     }
 }
 

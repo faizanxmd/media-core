@@ -11,7 +11,7 @@ import androidx.media3.common.util.UnstableApi
 import org.json.JSONArray
 
 /**
- * The engine's subtitles as Media3 cues, drawn by the app's SubtitleView in its own style.
+ * The Rust player's subtitles as Media3 cues, drawn by the app's SubtitleView in its own style.
  * Text keeps italics; pictures (PGS) are placed where the disc put them on the frame.
  */
 @UnstableApi

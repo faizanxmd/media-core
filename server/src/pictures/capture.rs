@@ -1,7 +1,7 @@
 //! Scrub pictures from the keyframes a cloud stream already reads for playback.
 //!
 //! Making a strip for a cloud film reads each picked keyframe through the cache (see
-//! `thumbs_v2.rs`). But while someone watches, those same keyframes pass through the engine
+//! `making`). But while someone watches, those same keyframes pass through the server
 //! on their way to the player. Here a stream hands over each keyframe that is one of the
 //! strip's picks, and a background worker decodes it into the same `MCK2` checkpoint the
 //! idle run keeps. So a watched stretch of a film has its previews without a second
@@ -14,7 +14,7 @@
 //! cut short by a seek or the stream closing) is left for the idle run, so playback never
 //! marks a picture as missing.
 //!
-//! The checkpoint is shared with the idle run through `thumbs_v2::Plan`: the same header
+//! The checkpoint is shared with the idle run through `making::Plan`: the same header
 //! (file id, picks, length), appended under one lock, records whole or not at all. A
 //! checkpoint started with another header is left alone. When playback has filled every
 //! pick, the worker writes the strip itself.
@@ -131,7 +131,7 @@ enum Msg {
     Flush(SyncSender<()>),
 }
 
-/// The engine's capture: one worker, started with the first stream that uses it.
+/// The server's capture: one worker, started with the first stream that uses it.
 pub struct Capture {
     shared: Option<Arc<Shared>>,
     tx: Mutex<Option<SyncSender<Msg>>>,

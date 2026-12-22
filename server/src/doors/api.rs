@@ -12,7 +12,7 @@ use crate::library::catalog::{Catalog, Kind};
 use crate::library::names::norm_title;
 use crate::library::old_watch::Watch;
 use crate::library::{self, StorageKind, TitleKind};
-use crate::pictures::strip::{self, Thumbs};
+use crate::pictures::strip::{self, OldStrips};
 use crate::playing::activity::StreamKind;
 use crate::Handle;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
@@ -561,10 +561,10 @@ pub fn handle(core: &Handle, local: SocketAddr, req: &Request) -> Response {
             }
             match method {
                 "GET" => {
-                    if let Some(e) = app.ingest.load_error() {
+                    if let Some(e) = app.filing.load_error() {
                         return err(503, e);
                     }
-                    let jobs: Vec<Value> = app.ingest.list().iter().map(|j| j.to_json()).collect();
+                    let jobs: Vec<Value> = app.filing.list().iter().map(|j| j.to_json()).collect();
                     json(200, &map(vec![("jobs", Value::Arr(jobs))]))
                 }
                 "POST" => jobs_add(core, req),
@@ -579,7 +579,7 @@ pub fn handle(core: &Handle, local: SocketAddr, req: &Request) -> Response {
             let done = if action == "retry" {
                 retry_job(core, id)
             } else {
-                app.ingest.action(id, action)
+                app.filing.action(id, action)
             };
             match done {
                 Ok(job) => json(200, &map(vec![("ok", true.into()), ("job", job.to_json())])),
@@ -591,7 +591,7 @@ pub fn handle(core: &Handle, local: SocketAddr, req: &Request) -> Response {
             if !who.as_ref().is_some_and(Who::is_admin) {
                 return err(403, "admin");
             }
-            let cleared = match app.ingest.clear_finished() {
+            let cleared = match app.filing.clear_finished() {
                 Ok(n) => n,
                 Err((s, m)) => return err(s, &m),
             };
@@ -797,11 +797,11 @@ pub fn handle(core: &Handle, local: SocketAddr, req: &Request) -> Response {
                     ("problems", (app.events.list().len() as i64).into()),
                     ("core_port", core.addr().port().into()),
                     ("items", (c.len() as i64).into()),
-                    ("jobs_active", (app.ingest.active_count() as i64).into()),
+                    ("jobs_active", (app.filing.active_count() as i64).into()),
                     ("connections", (core.open_connections() as i64).into()),
                     ("cached_films", (core.cached_films() as i64).into()),
                     ("bytes_out", (st.bytes_out as i64).into()),
-                    ("aria2_ok", app.ingest.aria2_ok().into()),
+                    ("aria2_ok", app.filing.aria2_ok().into()),
                     (
                         "tmdb_ok",
                         app.tmdb.as_ref().is_some_and(|t| t.configured()).into(),
@@ -1492,7 +1492,7 @@ fn editions(app: &crate::app::App, req: &Request, action: &str) -> Response {
 
 /// Scrub strip sizes: a v2 strip's (by v1 id) where one was made, else a v1 strip's.
 struct ThumbIndex<'a> {
-    v1: &'a Thumbs,
+    v1: &'a OldStrips,
     v2: std::collections::HashMap<String, usize>,
 }
 
@@ -1507,7 +1507,7 @@ impl ThumbIndex<'_> {
 
 fn thumb_index(app: &crate::app::App) -> ThumbIndex<'_> {
     ThumbIndex {
-        v1: &app.thumbs,
+        v1: &app.old_strips,
         v2: app.library.v1_thumb_counts().unwrap_or_default(),
     }
 }
@@ -1585,7 +1585,7 @@ fn watch_for(app: &crate::app::App, req: &Request) -> std::sync::Arc<Watch> {
     app.watch_for(selected_profile(req))
 }
 
-fn item_json(c: &Catalog, w: &Watch, thumbs: &ThumbIndex, i: usize, shape: Shape) -> Value {
+fn item_json(c: &Catalog, w: &Watch, strips: &ThumbIndex, i: usize, shape: Shape) -> Value {
     let it = c.item(i);
     let mut meta = it.meta.clone();
     let mut show = it.show.clone();
@@ -1670,7 +1670,7 @@ fn item_json(c: &Catalog, w: &Watch, thumbs: &ThumbIndex, i: usize, shape: Shape
         v.push("credits", span(s));
     }
     if it.playable() {
-        let n = thumbs.count(&it.id);
+        let n = strips.count(&it.id);
         if n > 0 {
             v.push("thumbs", n as i64);
         }
@@ -1701,7 +1701,7 @@ fn item_json(c: &Catalog, w: &Watch, thumbs: &ThumbIndex, i: usize, shape: Shape
             let s: Vec<Value> = it
                 .seasons
                 .iter()
-                .map(|&s| item_json(c, w, thumbs, s, deep))
+                .map(|&s| item_json(c, w, strips, s, deep))
                 .collect();
             v.push("seasons", s);
         }
@@ -1709,7 +1709,7 @@ fn item_json(c: &Catalog, w: &Watch, thumbs: &ThumbIndex, i: usize, shape: Shape
             let e: Vec<Value> = it
                 .eps
                 .iter()
-                .map(|&e| item_json(c, w, thumbs, e, Shape::default()))
+                .map(|&e| item_json(c, w, strips, e, Shape::default()))
                 .collect();
             v.push("episodes", e);
         }
@@ -1797,7 +1797,7 @@ fn item(core: &Handle, req: &Request, id: &str) -> Response {
     }
     if let Some(tb_client) = app.torbox.as_ref() {
         if let Some(tb) = tb_client.library_item(id) {
-            core.prewarm(&crate::torbox::stream_key(tb.torrent_id, tb.file_id));
+            core.make_ready(&crate::torbox::stream_key(tb.torrent_id, tb.file_id));
             let enriched = tb_client.enrich_for(&tb);
             return json(
                 200,
@@ -1873,7 +1873,7 @@ fn library_item(core: &Handle, req: &Request, id: &str) -> Option<Response> {
         }
     }
     if let Some(v1) = play {
-        core.prewarm(&v1);
+        core.make_ready(&v1);
     }
     Some(json(200, &map(out)))
 }
@@ -2285,7 +2285,7 @@ fn jobs_add(core: &Handle, req: &Request) -> Response {
         episode: b.n("episode") as i32,
         source: String::new(),
     };
-    match core.app().ingest.add_job(new_job) {
+    match core.app().filing.add_job(new_job) {
         Ok(job) => json(200, &map(vec![("ok", true.into()), ("job", job.to_json())])),
         Err((s, m)) => err(s, &m),
     }
@@ -2361,7 +2361,7 @@ fn torbox_download(core: &Handle, req: &Request) -> Response {
         episode: b.n("episode") as i32,
         source: format!("torbox:{tid}:{fid}"),
     };
-    match core.app().ingest.add_job(new_job) {
+    match core.app().filing.add_job(new_job) {
         Ok(job) => json(200, &map(vec![("ok", true.into()), ("job", job.to_json())])),
         Err((s, m)) => err(s, &m),
     }
@@ -2548,7 +2548,7 @@ fn torbox_grab(core: &Handle, req: &Request) -> Response {
         episode: b.n("episode") as i32,
         source: format!("torbox:{}:{}", grabbed.torrent_id, grabbed.file_id),
     };
-    match app.ingest.add_job(new_job) {
+    match app.filing.add_job(new_job) {
         Ok(job) => json(
             200,
             &map(vec![
@@ -2585,7 +2585,7 @@ fn grabbed_title(app: &crate::app::App, torrent_id: u64, file_id: u64) -> (Strin
 /// since the old one has usually expired.
 fn retry_job(core: &Handle, id: &str) -> Result<crate::saving::filing::Job, (u16, String)> {
     let app = core.app();
-    let Some(job) = app.ingest.list().into_iter().find(|j| j.id == id) else {
+    let Some(job) = app.filing.list().into_iter().find(|j| j.id == id) else {
         return Err((404, "job not found".into()));
     };
     if !matches!(job.state.as_str(), "failed" | "cancelled") {
@@ -2606,7 +2606,7 @@ fn retry_job(core: &Handle, id: &str) -> Result<crate::saving::filing::Job, (u16
             )
         })?;
     }
-    app.ingest.add_job(crate::saving::filing::NewJob {
+    app.filing.add_job(crate::saving::filing::NewJob {
         url,
         kind: if job.kind == "auto" {
             String::new()
@@ -2848,7 +2848,7 @@ fn releases_find(core: &Handle, req: &Request) -> Response {
     let ai_ask = |sys: &str, user: &str| tb.ask_deepseek_json(sys, user, 4096, "20");
 
     // Pass 1: if AI is enabled, let DeepSeek Flash parse, curate & rank the top 16 candidates first
-    // so we probe the releases DeepSeek actually likes (and Phase 1 returns fast).
+    // so we probe the releases DeepSeek actually likes (and the first list returns fast).
     let mut ai_choice = if use_ai {
         let idxs = rel::select_for_ai(&ranked, 16);
         rel::analyze_with_ai(&ranked, &idxs, &prefs, &title, current, ask_note, &ai_ask)

@@ -1,8 +1,8 @@
-//! What the engine needs from the device: decoders and an audio output.
+//! What the player needs from the device: decoders and an audio output.
 //!
 //! These traits are shaped like Android's MediaCodec and AudioTrack because that is where
 //! they run, but nothing here depends on Android. `sim` implements them in software with
-//! realistic timing, which is how the whole engine is tested on a desktop.
+//! realistic timing, which is how the whole player is tested on a desktop.
 
 use shared::codec::DecoderConfig;
 use shared::error::Result;

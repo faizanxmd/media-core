@@ -1,4 +1,4 @@
-//! What the app asks for when it opens a film (`CoreOpenOptions`), as the engine takes it.
+//! What the app asks for when it opens a film (`CoreOpenOptions`), as the player takes it.
 
 use crate::caps::Caps;
 use playback::player::{Options, Prefs};

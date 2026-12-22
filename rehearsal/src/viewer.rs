@@ -2,7 +2,7 @@
 //! What they saw is worked out from those times alone, not from what the player says of itself.
 
 use playback::platform::mono_ns;
-use playback::player::{Event, Options, Phase, Player, Prewarm, SeekMode};
+use playback::player::{Event, HeadStart, Options, Phase, Player, SeekMode};
 use playback::sim::{SimConfig, SimPlatform};
 use shared::time::Us;
 use std::sync::{Arc, Mutex};
@@ -66,11 +66,11 @@ fn tv() -> Arc<SimPlatform> {
 }
 
 /// The film opened ahead by its page, before anyone presses Play.
-pub struct Ready(Prewarm, Arc<SimPlatform>, f64);
+pub struct Ready(HeadStart, Arc<SimPlatform>, f64);
 
 pub fn open_page(uri: &str, from: f64) -> Ready {
     let tv = tv();
-    Ready(Prewarm::start(uri, tv.clone(), options(from)), tv, from)
+    Ready(HeadStart::begin(uri, tv.clone(), options(from)), tv, from)
 }
 
 impl Viewer {

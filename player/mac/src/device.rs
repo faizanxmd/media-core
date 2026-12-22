@@ -1,4 +1,4 @@
-//! The Mac as the engine sees it: VideoToolbox for pictures, CoreAudio for sound, PCM only.
+//! The Mac as the player sees it: VideoToolbox for pictures, CoreAudio for sound, PCM only.
 
 use crate::caps::Caps;
 use crate::sink::Sink;
@@ -11,7 +11,7 @@ use std::time::Duration;
 
 pub struct Device {
     pub caps: Caps,
-    /// None for a prewarm's device: it picks tracks but never makes a decoder or a sound.
+    /// None for a head start's device: it picks tracks but never makes a decoder or a sound.
     pub sink: Option<Arc<Sink>>,
 }
 
@@ -134,7 +134,7 @@ mod tests {
         let mut dec = d.audio_decoder(&cfg).unwrap();
         assert_eq!(dec.format().unwrap().channels, 6);
         assert!(dec.queue(&[0u8; 120], Us::ZERO).unwrap());
-        // A prewarm never opens sound or pictures.
+        // A head start never opens sound or pictures.
         assert!(d.audio_output(&dec.format().unwrap()).is_err());
         assert_eq!(d.vsync(), Duration::from_nanos(16_666_667));
     }

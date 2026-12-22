@@ -36,5 +36,5 @@ pub use film_file::{free_space, probe_punch_hole, CacheKey, ChunkState, ChunkTie
 pub use film_map::{rough_first, KeyPicture};
 pub use http::Url;
 pub use router::Router;
-pub use streamer::{Coverage, FilmReader, House, HouseConfig, OpenFilm};
+pub use streamer::{Coverage, FilmReader, OpenFilm, Streamer, StreamerConfig};
 pub use web_link::open;

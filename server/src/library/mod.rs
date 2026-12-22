@@ -20,7 +20,7 @@
 //! offline playback all share one record, and `(session, seq)` ordering keeps a phone's late
 //! offline upload from undoing newer playback elsewhere.
 //!
-//! `v1_adapter` projects all of it back into the `/api/v1` item shapes the apps already read,
+//! `app_answers` projects all of it back into the `/api/v1` item shapes the apps already read,
 //! keeping v1 ids (`path_id(rel)` for library files) through `v1_aliases`.
 
 pub mod catalog;

@@ -2,12 +2,12 @@
 //! are watched. Everything stays in `<state>/v2/telemetry.db`; nothing is sent anywhere.
 //!
 //! - **Playback health** (on unless turned off): one row per finished attempt from the apps'
-//!   diagnostics: day, platform, app and engine version, source (local, cloud, HTTP), outcome,
+//!   diagnostics: day, platform, app and server version, source (local, cloud, HTTP), outcome,
 //!   cause, timings and the player's last network, buffer, frame and decoder figures (unknown
 //!   stays empty, never 0). An attempt that stopped reporting without a final report is kept as
 //!   `unfinished`; a late final report replaces that row rather than adding one. No title, path
 //!   or device id.
-//! - **Detailed diagnostics**: separate engine and client snapshots for up to seven days.
+//! - **Detailed diagnostics**: separate server and client snapshots for up to seven days.
 //!   Kept under the playback health switch, independently of viewing history.
 //! - **Viewing** (off unless a profile opts in): watched intervals and pause, seek, rewind,
 //!   resume, abandonment and completion, worked out from the progress reports the apps send
@@ -100,7 +100,7 @@ pub struct AttemptRow {
     pub attempt: String,
     /// False: the app stopped reporting before it said how the attempt ended (`unfinished`).
     pub final_report: bool,
-    /// This engine's release version, and its build stamp (`engine_build`) to tell local
+    /// This server's release version, and its build stamp (`engine_build`) to tell local
     /// builds of one version apart.
     pub engine_version: String,
     pub engine_build: String,
@@ -119,7 +119,7 @@ pub struct AttemptRow {
     pub seek_ms: Option<i64>,
     /// How long it ran after the first picture (none: it never showed one).
     pub played_ms: Option<i64>,
-    /// The engine's OPEN to manifest, and whether the film was parsed already.
+    /// The server's OPEN to manifest, and whether the film was parsed already.
     pub open_ms: Option<i64>,
     pub warmth: String,
     /// What the shadow read-ahead rule would have done (`playback::player::diag`).
@@ -133,18 +133,18 @@ pub struct AttemptRow {
     pub frames_dropped: Option<i64>,
     pub video_decoder: String,
     pub audio_path: String,
-    /// The engine's side of cloud films read through its disk cache, over the attempt's
-    /// connections; none when unknown (local films, direct links, no engine connection).
+    /// The server's side of cloud films read through its disk cache, over the attempt's
+    /// connections; none when unknown (local films, direct links, no server connection).
     /// Mean wait for the origin's headers, its silences cut off, open-ended requests given up
-    /// for bounded ranges, and the engine's reconnects to the origin (not the app's own
-    /// reconnects to the engine, which are `reconnects`).
+    /// for bounded ranges, and the server's reconnects to the origin (not the app's own
+    /// reconnects to the server, which are `reconnects`).
     pub upstream_first_byte_ms: Option<i64>,
     pub upstream_timeouts: Option<i64>,
     pub upstream_fallbacks: Option<i64>,
     pub upstream_reconnects: Option<i64>,
 }
 
-/// A stamp of the running engine binary (its modified time, unix seconds): `crate::VERSION`
+/// A stamp of the running server binary (its modified time, unix seconds): `crate::VERSION`
 /// is the release's, and local builds of one version share it.
 pub fn engine_build() -> &'static str {
     static STAMP: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -336,7 +336,7 @@ impl GroupStats {
             let r = dropped as f64 / (shown + dropped) as f64;
             g.push("dropped_frame_ratio", (r * 10_000.0).round() / 10_000.0);
         }
-        // Rows from before the engine version was kept show as "unknown".
+        // Rows from before the server version was kept show as "unknown".
         let mut e = Value::obj();
         for (v, n) in &self.engines {
             e.push(if v.is_empty() { "unknown" } else { v }, *n as i64);
@@ -1371,7 +1371,7 @@ impl Telemetry {
     }
 
     /// Playback health by app version, platform and source: attempts, how they ended,
-    /// startup and seek time (median and 90th percentile, ms), the engine's open time, the
+    /// startup and seek time (median and 90th percentile, ms), the server's open time, the
     /// share of playing time spent stalled, and versions that look worse than the one before.
     pub fn health(&self) -> Value {
         let mut v = Value::obj();

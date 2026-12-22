@@ -115,7 +115,7 @@ impl Sink {
     }
 }
 
-/// The engine's listener for one film: its events go to the sink.
+/// The player's listener for one film: its events go to the sink.
 pub struct Relay(pub std::sync::Arc<Sink>);
 
 impl Listener for Relay {

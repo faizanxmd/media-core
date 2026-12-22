@@ -1,4 +1,4 @@
-//! The player's side of `core-stream`: a `Demuxer` whose packets come from the server.
+//! The player's side of the Protocol: a `Demuxer` whose packets come from the server.
 //!
 //! One TCP connection stays open. A reader thread takes frames off it into a bounded queue,
 //! dropping packets of an older seek (generation) or of a track no longer selected, so the
@@ -47,9 +47,9 @@ enum SeekKind {
     Reread(Vec<TrackId>, u64),
 }
 
-/// The connection's state, shared by the demuxer, its reader thread and the engine (which
+/// The connection's state, shared by the demuxer, its reader thread and the player (which
 /// holds it as the film's `ByteSource`, for stats, `interrupt` and `cancel`).
-pub struct CoreStreamSource {
+pub struct ProtocolSource {
     s: Mutex<State>,
     cv: Condvar,
     /// The current connection's sending end, shared by the demuxer (requests) and the
@@ -111,10 +111,10 @@ struct Out {
     sock: Option<TcpStream>,
 }
 
-impl CoreStreamSource {
-    fn new(halt: Option<Arc<Halt>>, queue_bytes: usize) -> CoreStreamSource {
+impl ProtocolSource {
+    fn new(halt: Option<Arc<Halt>>, queue_bytes: usize) -> ProtocolSource {
         let now = Instant::now();
-        CoreStreamSource {
+        ProtocolSource {
             out: Mutex::new(Out::default()),
             s: Mutex::new(State {
                 queue: VecDeque::new(),
@@ -227,7 +227,7 @@ impl State {
         self.selected.as_ref().is_none_or(|s| s.contains(&track))
     }
 
-    /// Keeps `p` of the stream before a REREAD, when it is wanted and not re-read.
+    /// Saving `p` of the stream before a REREAD, when it is wanted and not re-read.
     fn keep_packet(&mut self, p: Packet) {
         let Some((_, only)) = &self.keep else { return };
         if only.contains(&p.track) || !self.wants(p.track) {
@@ -253,7 +253,7 @@ impl State {
     }
 }
 
-impl ByteSource for CoreStreamSource {
+impl ByteSource for ProtocolSource {
     fn waits_upstream(&self) -> bool {
         self.lock().server_waits
     }
@@ -303,8 +303,8 @@ impl ByteSource for CoreStreamSource {
 }
 
 /// Packets of one file on a streaming server.
-pub struct CoreStreamDemuxer {
-    src: Arc<CoreStreamSource>,
+pub struct ProtocolDemuxer {
+    src: Arc<ProtocolSource>,
     addr: String,
     path: String,
     auth: String,
@@ -331,10 +331,10 @@ pub struct CoreStreamDemuxer {
     transforms: Vec<(TrackId, Transform)>,
 }
 
-impl CoreStreamDemuxer {
+impl ProtocolDemuxer {
     /// Connects, opens the file and reads its manifest. A server that can't be reached is
     /// tried again for a few seconds; one that refuses fails at once.
-    pub fn open(uri: &str, opts: HttpOptions) -> Result<CoreStreamDemuxer> {
+    pub fn open(uri: &str, opts: HttpOptions) -> Result<ProtocolDemuxer> {
         let (addr, path) = super::parse_uri(uri)?;
         let auth = opts
             .headers
@@ -342,12 +342,12 @@ impl CoreStreamDemuxer {
             .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
             .map(|(_, v)| v.clone())
             .unwrap_or_default();
-        let src = Arc::new(CoreStreamSource::new(opts.halt.clone(), opts.read_ahead));
+        let src = Arc::new(ProtocolSource::new(opts.halt.clone(), opts.read_ahead));
         if let Some(h) = &opts.halt {
             let s: Arc<dyn ByteSource> = src.clone();
             h.watch_source(Arc::downgrade(&s));
         }
-        let mut d = CoreStreamDemuxer {
+        let mut d = ProtocolDemuxer {
             src,
             addr,
             path,
@@ -387,8 +387,8 @@ impl CoreStreamDemuxer {
         }
     }
 
-    /// The handle the engine keeps for stats, `interrupt` and `cancel`.
-    pub fn handle(&self) -> &Arc<CoreStreamSource> {
+    /// The handle the player keeps for stats, `interrupt` and `cancel`.
+    pub fn handle(&self) -> &Arc<ProtocolSource> {
         &self.src
     }
 
@@ -740,7 +740,7 @@ fn changed(was: &MediaInfo, now: &MediaInfo) -> Option<String> {
     None
 }
 
-impl Demuxer for CoreStreamDemuxer {
+impl Demuxer for ProtocolDemuxer {
     fn scrub_hints(&self) -> Option<shared::container::ScrubHints> {
         if self.features & protocol::FEATURE_SCRUB_HINT == 0 {
             return None;
@@ -757,9 +757,9 @@ impl Demuxer for CoreStreamDemuxer {
         self.src.lock().seek_ok.is_some_and(|(_, miss)| miss)
     }
 
-    fn prewarm_idle(&mut self, idle: bool) -> Result<()> {
-        if self.features & protocol::FEATURE_PREWARM_IDLE != 0 {
-            self.send(&ClientMsg::PrewarmIdle(idle))?;
+    fn head_start_idle(&mut self, idle: bool) -> Result<()> {
+        if self.features & protocol::FEATURE_HEAD_START_IDLE != 0 {
+            self.send(&ClientMsg::HeadStartIdle(idle))?;
             if !idle {
                 // Time spent on the title page is not a network throughput sample.
                 let mut st = self.src.lock();
@@ -910,7 +910,7 @@ impl Demuxer for CoreStreamDemuxer {
     }
 }
 
-impl Drop for CoreStreamDemuxer {
+impl Drop for ProtocolDemuxer {
     fn drop(&mut self) {
         if self.conn.is_some() {
             let _ = self.send(&ClientMsg::Close);
@@ -930,7 +930,7 @@ impl Drop for CoreStreamDemuxer {
 
 /// Takes frames off one connection until it breaks or a newer one replaces it, and
 /// acknowledges them as they come.
-fn read_loop(src: Arc<CoreStreamSource>, epoch: u64, sock: TcpStream) {
+fn read_loop(src: Arc<ProtocolSource>, epoch: u64, sock: TcpStream) {
     let mut r = BufReader::with_capacity(READ_BUFFER, sock);
     let (mut received, mut acked) = (0u64, 0u64);
     loop {
@@ -1099,7 +1099,7 @@ mod tests {
 
     #[test]
     fn kept_stream_tracks_bytes_and_drops_reread_tracks() {
-        let src = CoreStreamSource::new(None, 256 << 10);
+        let src = ProtocolSource::new(None, 256 << 10);
         let pkt = |track: TrackId, pos: u64, len: usize| Packet {
             track,
             pts: Us::ZERO,

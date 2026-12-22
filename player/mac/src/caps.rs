@@ -3,7 +3,7 @@
 //!
 //! Pictures: H.264 (8-bit, 4:2:0), HEVC Main and Main 10 (HDR10 and HLG included) and Dolby
 //! Vision 8.1, whose HEVC base layer VideoToolbox decodes (profile 7 arrives as 8.1). Sound:
-//! 16-bit PCM only. Saying no to every compressed format is what makes the engine ask a
+//! 16-bit PCM only. Saying no to every compressed format is what makes the player ask a
 //! `core://` server to decode TrueHD, DTS-HD MA, AC-3 and E-AC-3 to PCM on its side.
 
 use shared::codec::DecoderConfig;

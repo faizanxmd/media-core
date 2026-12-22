@@ -1,5 +1,5 @@
-//! The home the evening happens in: the real engine over a pretend TorBox, with an empty
-//! cache of its own, and the engine's own doors for the apps.
+//! The home the evening happens in: the real server over a pretend TorBox, with an empty
+//! cache of its own, and the server's own doors for the apps.
 
 use crate::film::Film;
 use crate::torbox::TorBox;
@@ -22,7 +22,7 @@ pub struct Line {
     pub connection_mbps: f64,
 }
 
-/// Everything this run writes is in here. Removed at the very end: an engine that has been
+/// Everything this run writes is in here. Removed at the very end: a server that has been
 /// shut down may still write its last lines.
 pub fn place() -> PathBuf {
     std::env::temp_dir().join(format!("rehearsal-{}", std::process::id()))
@@ -30,7 +30,7 @@ pub fn place() -> PathBuf {
 
 pub struct Home {
     pub torbox: TorBox,
-    pub engine: Handle,
+    pub server: Handle,
     http: server::doors::http::HttpHandle,
 }
 
@@ -65,20 +65,20 @@ impl Home {
             cfg.router = Router::At(format!("http://{}/about", torbox.router));
         }
         cfg.activity_cooldown = Duration::from_secs(2);
-        let engine = Server::bind("127.0.0.1:0", cfg).unwrap().spawn();
-        let http = server::doors::http::Http::bind("127.0.0.1:0", engine.clone())
+        let server = Server::bind("127.0.0.1:0", cfg).unwrap().spawn();
+        let http = server::doors::http::Http::bind("127.0.0.1:0", server.clone())
             .unwrap()
             .spawn();
         let home = Home {
             torbox,
-            engine,
+            server,
             http,
         };
         home.settle();
         home
     }
 
-    /// Lists the films, and waits until the engine has read their details, as it does once
+    /// Lists the films, and waits until the server has read their details, as it does once
     /// for every new film.
     fn settle(&self) {
         let began = Instant::now();
@@ -130,7 +130,7 @@ impl Home {
 
     /// How many scrub pictures a film has by now, and how many it should have.
     pub fn pictures(&self, film: &str) -> (usize, usize) {
-        let app = self.engine.app();
+        let app = self.server.app();
         let v2 = app.v2_dir().unwrap();
         let file = app.library.resolve_v1_id(film).unwrap().unwrap().file;
         let id = file.unwrap().id;
@@ -149,7 +149,7 @@ impl Home {
 
 impl Drop for Home {
     fn drop(&mut self) {
-        self.engine.shutdown();
+        self.server.shutdown();
         self.torbox.close();
     }
 }

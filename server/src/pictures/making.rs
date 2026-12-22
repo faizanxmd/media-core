@@ -1,6 +1,6 @@
 //! Scrub thumbnail strips from any byte source, local or cloud, read with our own demuxers.
 //!
-//! `thumbs.rs` hands ffmpeg a file path and lets it seek and demux the film once per batch.
+//! the first maker hands ffmpeg a file path and lets it seek and demux the film once per batch.
 //! That can't work for a cloud file (ffmpeg would download it through its own HTTP client,
 //! past our cache and the playback gate), and it parses the container twice. Here the film is
 //! opened as a `shared::bytes::Source` (a local `FileSource`, or a cloud cache), the main
@@ -9,9 +9,9 @@
 //! a batch of keyframes goes down one pipe as a raw elementary stream (H.264 / HEVC / MPEG-2)
 //! or IVF (AV1 / VP9), and JPEGs come back.
 //!
-//! What comes out is byte-for-byte what `thumbs.rs` writes (`MCT2`, made by
-//! `thumbs::encode_mct2`, with the same picking rule, 320 px wide pictures, `-q:v 8`), so the
-//! apps' `Thumbs.kt` reads it unchanged; `mct2_to_mct1` serves apps that only know `MCT1`.
+//! What comes out is byte-for-byte what the first maker writes (`MCT2`, made by
+//! `strip::encode_mct2`, with the same picking rule, 320 px wide pictures, `-q:v 8`), so the
+//! apps' `OldStrips.kt` reads it unchanged; `mct2_to_mct1` serves apps that only know `MCT1`.
 //!
 //! Framing each keyframe so it decodes alone:
 //! - H.264: length-prefixed NAL units become start codes, with the avcC's SPS/PPS before
@@ -68,7 +68,7 @@ const FIND_LOOK: usize = 2048;
 const SCAN_YIELD_EVERY: u64 = 64;
 /// How often a running ffmpeg is checked on.
 const POLL: Duration = Duration::from_millis(50);
-/// The same picture settings as `thumbs.rs`.
+/// The same picture settings as the first maker.
 const SCALE: &str = "scale=320:-2,format=yuvj420p";
 const QUALITY: &str = "8";
 
@@ -309,7 +309,7 @@ pub fn generate_strip(
     })
 }
 
-/// The strip from every pick's record, keeping `thumbs.rs`'s rule: most pictures, or none.
+/// The strip from every pick's record, keeping the first maker's rule: most pictures, or none.
 fn build_strip(
     picks: &[Us],
     done: &mut HashMap<i64, Option<Vec<u8>>>,
@@ -1648,7 +1648,7 @@ mod tests {
         Arc::new(FileSource::open(path.to_str().unwrap()).unwrap())
     }
 
-    /// The picks `thumbs.rs` would make for `path`.
+    /// The picks the first maker would make for `path`.
     fn expected_picks(path: &Path) -> Vec<i64> {
         let demux = shared::container::open(file_src(path)).unwrap();
         let mut kfs = demux.keyframes().to_vec();

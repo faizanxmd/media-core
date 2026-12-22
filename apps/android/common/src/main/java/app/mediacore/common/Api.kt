@@ -26,7 +26,7 @@ import java.util.UUID
 import java.util.concurrent.TimeUnit
 
 /**
- * Talks to the engine's player API on the home network. The app races every address it knows. It learns them from
+ * Talks to the server's player API on the home network. The app races every address it knows. It learns them from
  * the server itself (/hello lists them all), from a broadcast on the home network, from a connect link
  * (mediacore://connect?u=…, on the server's download page), or from an address typed on the "can't find" screen.
  * Reaching the server away from home isn't supported yet.
@@ -128,7 +128,7 @@ object Api {
         prefs.getString("name", null)?.let { name = it }
         corePort = prefs.getInt("core_port", 0)
         // Always quietly refresh /hello on launch so server name and core_port stay current
-        // (e.g. after switching from Go to core-engine without re-pairing).
+        // (e.g. after the server was replaced without re-pairing).
         if (base.isNotEmpty()) {
             http.newCall(Request.Builder().url("$base/api/v1/hello").build()).enqueue(object : okhttp3.Callback {
                 override fun onFailure(call: okhttp3.Call, e: IOException) {}

@@ -6,7 +6,7 @@
 use crate::common;
 use crate::util;
 
-use playback::source::CoreStreamDemuxer;
+use playback::source::ProtocolDemuxer;
 use server::json::Value;
 use server::library::catalog::path_id;
 use server::playing::films::Place;
@@ -364,7 +364,7 @@ fn every_stream_holds_the_playback_gate() {
     assert!(!app.activity.should_yield_background());
 
     // A library film over core://.
-    let mut d = CoreStreamDemuxer::open(&s.core.url(LOCAL), opts(KEY)).unwrap();
+    let mut d = ProtocolDemuxer::open(&s.core.url(LOCAL), opts(KEY)).unwrap();
     let _ = d.read().unwrap();
     assert!(app.activity.is_playing() && app.activity.should_yield_background());
     assert!(!app.activity.is_cloud_playing());
@@ -377,7 +377,7 @@ fn every_stream_holds_the_playback_gate() {
     });
 
     // A TorBox film over core://, by its v2 id, through the cache.
-    let mut d = CoreStreamDemuxer::open(&s.core.url(&cloud), opts(KEY)).unwrap();
+    let mut d = ProtocolDemuxer::open(&s.core.url(&cloud), opts(KEY)).unwrap();
     for _ in 0..8 {
         d.read().unwrap();
     }
@@ -570,7 +570,7 @@ fn cache_switched_off_still_plays_straight_from_torbox() {
     let cloud = cloud_film(&s).s("id").to_string();
 
     // core:// plays.
-    let mut d = CoreStreamDemuxer::open(&s.core.url(&cloud), opts(KEY)).unwrap();
+    let mut d = ProtocolDemuxer::open(&s.core.url(&cloud), opts(KEY)).unwrap();
     for _ in 0..8 {
         d.read().unwrap();
     }
@@ -662,9 +662,9 @@ fn a_kept_film_is_the_same_film_once_it_is_in_the_library() {
 
     let job = keep(&s);
     assert_eq!(keep(&s), job, "asked twice, kept once");
-    let of = || app.ingest.list().into_iter().find(|j| j.id == job).unwrap();
+    let of = || app.filing.list().into_iter().find(|j| j.id == job).unwrap();
     // Paused, it waits; then it goes on. While somebody has it open it doesn't leave.
-    app.poll_ingest();
+    app.poll_filing();
     let act = |what: &str| {
         let r = post_json(
             s.api(),
@@ -675,20 +675,20 @@ fn a_kept_film_is_the_same_film_once_it_is_in_the_library() {
         assert_eq!(r.status, 200, "{}", r.text());
     };
     act("pause");
-    app.poll_ingest();
+    app.poll_filing();
     assert_eq!(of().state, "paused");
     act("resume");
     let place = app.place("torbox/7/3").unwrap();
     let watching = app.open(&place, shared::bytes::Who::Watching).unwrap();
     let whole = || {
-        app.poll_ingest();
+        app.poll_filing();
         of().done_bytes == CLOUD_SIZE
     };
     wait_until("all of it", 60, whole);
-    app.poll_ingest();
+    app.poll_filing();
     assert_eq!(of().state, "downloading");
     drop(watching);
-    wait_until("it is in the library", 20, || app.poll_ingest());
+    wait_until("it is in the library", 20, || app.poll_filing());
 
     let done = of();
     assert_eq!((done.state.as_str(), done.placed.len()), ("done", 1));
@@ -717,7 +717,7 @@ fn a_cancelled_keep_leaves_nothing_behind() {
     let s = setup(true, |_| {});
     let app = s.core.app();
     let job = keep(&s);
-    app.poll_ingest();
+    app.poll_filing();
     let r = post_json(
         s.api(),
         &format!("/api/jobs/{job}/cancel"),
@@ -725,8 +725,8 @@ fn a_cancelled_keep_leaves_nothing_behind() {
         "{}",
     );
     assert_eq!(r.status, 200, "{}", r.text());
-    assert!(!app.poll_ingest());
-    assert_eq!(app.ingest.list()[0].state, "cancelled");
+    assert!(!app.poll_filing());
+    assert_eq!(app.filing.list()[0].state, "cancelled");
     assert!(!s.lib.root.join(".incoming").join(&job).exists());
 }
 
@@ -1012,15 +1012,15 @@ fn audit_cloud_show() {
 #[test]
 fn audit_cache_ownership() {
     use shared::bytes::{ByteSource, HttpOptions, Who};
-    use streaming::{CacheKey, House, HouseConfig};
+    use streaming::{CacheKey, Streamer, StreamerConfig};
     let lib = Library::new();
     let dir = lib.dir.join("shared");
     touch(&dir, "notes.map", b"user map");
     touch(&dir, "archive.data", &vec![42; 524288]);
-    let m = House::new(HouseConfig {
+    let m = Streamer::new(StreamerConfig {
         max_bytes: 524288,
         min_free_bytes: 0,
-        ..HouseConfig::new(&dir)
+        ..StreamerConfig::new(&dir)
     });
     let cdn = common::serve(Arc::new(vec![9u8; 524288]), common::Mood::Good);
     let key = CacheKey::new("audit", 524288);
@@ -1044,9 +1044,9 @@ fn audit_cache_ownership() {
 #[test]
 fn audit_cache_throughput() {
     use shared::bytes::{ByteSource, HttpOptions, Who};
-    use streaming::{CacheKey, House, HouseConfig};
+    use streaming::{CacheKey, Streamer, StreamerConfig};
     let lib = Library::new();
-    let m = House::new(HouseConfig::new(lib.dir.join("speed")));
+    let m = Streamer::new(StreamerConfig::new(lib.dir.join("speed")));
     let pattern = Arc::new(common::pattern(48 << 20));
     let cdn = common::serve(pattern.clone(), common::Mood::Trickles(9_000_000));
     let key = CacheKey::new("speed", pattern.len() as u64);
@@ -1233,7 +1233,7 @@ fn stale_cache_snapshot_is_not_shown_as_available() {
 }
 
 #[test]
-fn a_players_report_joins_the_engines_record_in_diagnostics() {
+fn a_players_report_joins_the_servers_record_in_diagnostics() {
     use playback::player::{Event, Options, Phase, Player};
     use playback::sim::{SimConfig, SimPlatform};
     let s = setup(true, |_| {});
@@ -1293,7 +1293,7 @@ fn a_players_report_joins_the_engines_record_in_diagnostics() {
     assert!(text.contains("| engine cloud_core"), "{text}");
     assert!(server::records::diag::fetch_local(&s.api().to_string(), Some(KEY)).is_err());
 
-    // Closing: the last report says how it ended, and the engine closes its record.
+    // Closing: the last report says how it ended, and the server closes its record.
     let last = report(true);
     drop(player);
     let r = post_json(s.api(), "/api/v1/diag", Some(KEY), &last);
@@ -1458,7 +1458,7 @@ fn an_attempt_that_went_quiet_is_kept_once_and_its_late_final_report_replaces_it
         post_json(a, "/api/v1/diag", Some(KEY), &rep("playing")).status,
         200
     );
-    // Twenty missed reports later, with no engine connection open: unfinished, once.
+    // Twenty missed reports later, with no server connection open: unfinished, once.
     let app = s.core.app();
     let later = Instant::now() + server::records::diag::UNFINISHED_AFTER + Duration::from_secs(1);
     let rows = app.diag.sweep_unfinished_at(later);
@@ -1526,7 +1526,7 @@ fn a_played_cloud_film_gets_its_scrub_strip_without_another_download() {
     assert!(!strip.exists());
 
     // Watched through to the end of the clip.
-    let mut d = CoreStreamDemuxer::open(&s.core.url(&cloud), opts(KEY)).unwrap();
+    let mut d = ProtocolDemuxer::open(&s.core.url(&cloud), opts(KEY)).unwrap();
     let duration = d.info().duration.unwrap();
     while let Ok(p) = d.read() {
         if p.pts >= duration {
@@ -1579,7 +1579,7 @@ fn a_settled_scrub_warms_the_cache_where_it_rests() {
     let s = setup(true, |_| {});
     let app = s.core.app().clone();
     let cloud = cloud_film(&s).s("id").to_string();
-    let mut d = CoreStreamDemuxer::open(&s.core.url(&cloud), opts(KEY)).unwrap();
+    let mut d = ProtocolDemuxer::open(&s.core.url(&cloud), opts(KEY)).unwrap();
     let hint = d.scrub_hints().expect("the server takes scrub hints");
     let diag = || app.diag.to_json().to_json();
     let warmed = || diag().matches("scrub_ahead").count();

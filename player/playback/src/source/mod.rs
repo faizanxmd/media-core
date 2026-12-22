@@ -1,10 +1,10 @@
 //! `core://`: packets straight from a Media Core streaming server.
 //!
-//! Over HTTP the player fetches a file's bytes and demuxes them itself. Over `core-stream` the
+//! Over HTTP the player fetches a file's bytes and demuxes them itself. Over the Protocol the
 //! server demuxes, and sends only the packets of the tracks the player plays, already in
-//! order and stamped with the seek they belong to (`proto`). A seek is one message on the
-//! open connection instead of new range requests, and the client (`client`) is a `Demuxer`
-//! like any container, so the engine above it doesn't change.
+//! order and stamped with the seek they belong to (`shared::protocol`). A seek is one message on the
+//! open connection instead of new range requests, and the client (`server`) is a `Demuxer`
+//! like any container, so the player above it doesn't change.
 //!
 //! `core://host:port/Movies/A Film (2024)/A Film (2024).mkv` names a file under the
 //! server's library root (percent-escapes allowed). The `Authorization` header in
@@ -12,7 +12,7 @@
 
 mod server;
 
-pub use server::{CoreStreamDemuxer, CoreStreamSource};
+pub use server::{ProtocolDemuxer, ProtocolSource};
 
 use shared::bytes::{HttpOptions, Source};
 use shared::container::{self, Demuxer};
@@ -32,7 +32,7 @@ pub fn is_stream(uri: &str) -> bool {
 /// the source behind it (for network stats, interrupting and cancelling).
 pub fn open(uri: &str, opts: HttpOptions) -> Result<(Source, Box<dyn Demuxer>)> {
     if is_stream(uri) {
-        let d = CoreStreamDemuxer::open(uri, opts)?;
+        let d = ProtocolDemuxer::open(uri, opts)?;
         let src: Source = d.source();
         Ok((src, Box::new(d)))
     } else {
@@ -87,8 +87,8 @@ fn unescape(s: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-/// The source handle as the engine keeps it.
-impl CoreStreamDemuxer {
+/// The source handle as the player keeps it.
+impl ProtocolDemuxer {
     pub fn source(&self) -> Source {
         self.handle().clone() as Arc<dyn shared::bytes::ByteSource>
     }

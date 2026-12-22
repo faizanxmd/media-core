@@ -16,12 +16,12 @@ use crate::library::profiles::Profiles;
 use crate::library::tmdb::Tmdb;
 use crate::library::Library;
 use crate::pictures::markers::{Markers, Pass};
-use crate::pictures::strip::Thumbs;
+use crate::pictures::strip::OldStrips;
 use crate::playing::activity::{ActivityGate, PlaybackGuard, StreamKind};
 use crate::playing::films::{Bytes, Place};
 use crate::records::events::Events;
 use crate::saving::aria2::Aria2;
-use crate::saving::filing::Ingest;
+use crate::saving::filing::Filing;
 use crate::system::{Cpu, Updates};
 use crate::torbox::TorBox;
 use shared::bytes::Who;
@@ -30,7 +30,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
-use streaming::{House, HouseConfig};
+use streaming::{Streamer, StreamerConfig};
 
 /// How often a request may look for changes in the library (a handful of folder stats).
 const LOOK_EVERY: Duration = Duration::from_secs(10);
@@ -95,7 +95,7 @@ impl CacheSettings {
     }
 
     /// Where films from TorBox are kept: nowhere when off, or without a folder for it.
-    pub fn house(&self, state: Option<&Path>) -> Option<House> {
+    pub fn streamer(&self, state: Option<&Path>) -> Option<Streamer> {
         if !self.enabled {
             return None;
         }
@@ -104,10 +104,10 @@ impl CacheSettings {
             .as_ref()
             .map(|d| d.join("media-core-v2"))
             .or_else(|| state.map(|s| s.join("v2").join("cache")))?;
-        Some(House::new(HouseConfig {
+        Some(Streamer::new(StreamerConfig {
             max_bytes: self.max_bytes,
             min_free_bytes: self.min_free_bytes,
-            ..HouseConfig::new(dir)
+            ..StreamerConfig::new(dir)
         }))
     }
 }
@@ -215,10 +215,10 @@ pub struct App {
     pub pairing: Pairing,
     pub tmdb: Option<Arc<Tmdb>>,
     pub torbox: Option<Arc<TorBox>>,
-    pub ingest: Ingest,
+    pub filing: Filing,
     pub watch: Arc<Watch>,
     pub profiles: Profiles,
-    pub thumbs: Thumbs,
+    pub old_strips: OldStrips,
     /// Intros and credits found by listening.
     pub markers: Arc<Markers>,
     /// Recent problems, for the admin page.
@@ -242,7 +242,7 @@ pub struct App {
     /// Playback health and opt-in viewing history, in `<state>/v2/telemetry.db`.
     pub telemetry: Arc<crate::records::telemetry::Telemetry>,
     /// The disk cache cloud files are read through; `None` with `MEDIA_CORE_CACHE=0`.
-    pub cache: Option<House>,
+    pub cache: Option<Streamer>,
     /// Release defaults and per-title overrides (`<state>/v2/release-prefs.json`).
     pub release_prefs: crate::torbox::releases::Store,
     /// Releases already read for the release finder, by info-hash.
@@ -312,7 +312,7 @@ impl App {
             None => Watch::memory(),
         });
         let profiles = Profiles::load(state.as_deref(), watch.clone());
-        let thumbs = Thumbs::new(state.as_deref());
+        let old_strips = OldStrips::new(state.as_deref());
         let markers = Arc::new(Markers::new(
             state.as_ref().map(|s| s.join("v2")).as_deref(),
         ));
@@ -337,7 +337,7 @@ impl App {
                 );
             }
         }
-        let ingest = Ingest::new(root.to_path_buf(), state.as_deref(), aria, events.clone());
+        let filing = Filing::new(root.to_path_buf(), state.as_deref(), aria, events.clone());
         App {
             root: root.to_path_buf(),
             state: state.clone(),
@@ -346,10 +346,10 @@ impl App {
             pairing: Pairing::new(setup_path),
             tmdb,
             torbox,
-            ingest,
+            filing,
             watch,
             profiles,
-            thumbs,
+            old_strips,
             markers: markers.clone(),
             events: events.clone(),
             cpu: Cpu::default(),
@@ -395,7 +395,7 @@ impl App {
     }
 
     /// Reads cloud files through `cache` (`None`: straight from TorBox).
-    pub fn with_cache(mut self, cache: Option<House>) -> App {
+    pub fn with_cache(mut self, cache: Option<Streamer>) -> App {
         self.cache = cache;
         self
     }
@@ -522,7 +522,7 @@ impl App {
     }
 
     pub(crate) fn legacy_strip(&self, id: &str) -> Option<PathBuf> {
-        let path = self.thumbs.file_of(id)?;
+        let path = self.old_strips.file_of(id)?;
         let r = self.library.resolve_v1_id(id).ok()??;
         let file = r.file?;
         (file.identity_key.starts_with("local:") && r.locations.iter().any(|l| l.available))
@@ -530,7 +530,7 @@ impl App {
     }
 
     pub(crate) fn legacy_thumb_count(&self, id: &str) -> usize {
-        let n = self.thumbs.count(id);
+        let n = self.old_strips.count(id);
         if n > 0 && self.legacy_strip(id).is_some() {
             n
         } else {
@@ -1031,12 +1031,12 @@ fn safe_thumb_reason(msg: &str) -> String {
 impl App {
     /// Sees to the downloads once; if any finished placing into the library, refreshes
     /// the catalog and triggers TMDB sync immediately.
-    pub fn poll_ingest(&self) -> bool {
+    pub fn poll_filing(&self) -> bool {
         let placed = |job: &crate::saving::filing::Job, files: &[String]| {
             self.same_film(job, files);
             self.refresh(true);
         };
-        if self.ingest.poll_with_refresh(placed) {
+        if self.filing.poll_with_refresh(placed) {
             self.markers.nudge();
             self.sync_tmdb();
             return true;
@@ -1313,7 +1313,7 @@ mod tests {
                 (k == "MEDIA_CORE_CACHE").then(|| off.to_string())
             });
             assert!(!s.enabled, "{off}");
-            assert!(s.house(Some(Path::new("/srv/state"))).is_none());
+            assert!(s.streamer(Some(Path::new("/srv/state"))).is_none());
         }
         let s = CacheSettings::from_lookup(env(&[
             ("MEDIA_CORE_CACHE", "1"),
@@ -1326,6 +1326,6 @@ mod tests {
         assert_eq!(s.max_bytes, GIB + GIB / 2);
         assert_eq!(s.min_free_bytes, 20 * GIB);
         // No state folder and no folder named: nowhere to cache.
-        assert!(CacheSettings::default().house(None).is_none());
+        assert!(CacheSettings::default().streamer(None).is_none());
     }
 }

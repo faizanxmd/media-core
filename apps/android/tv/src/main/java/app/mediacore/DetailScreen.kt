@@ -58,7 +58,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import app.mediacore.common.Api
 import app.mediacore.common.Item
 import app.mediacore.common.objects
-import app.mediacore.player.CorePrewarm
+import app.mediacore.player.HeadStart
 import coil3.compose.AsyncImage
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
@@ -129,9 +129,9 @@ fun TitlePage(nav: Nav, id: String) {
     // Instant start: what Play would start is made ready while the page is open; Play takes it over, leaving lets it go
     val warmItem = target?.item
     LaunchedEffect(warmItem?.id, warmItem?.pos, warmItem?.watched) {
-        val warmed = warmItem?.let { PlayerActivity.prewarm(ctx, it) }
+        val warmed = warmItem?.let { PlayerActivity.giveHeadStart(ctx, it) }
         if (warmed != null) {
-            try { kotlinx.coroutines.awaitCancellation() } finally { CorePrewarm.cancel(warmed) }
+            try { kotlinx.coroutines.awaitCancellation() } finally { HeadStart.cancel(warmed) }
         }
     }
     // focus: on Resume (or Play) when the page opens or the player closes, else where it was

@@ -75,7 +75,7 @@ final class AppModel: ObservableObject {
         defaults.set(id, forKey: "profile")
         api?.profileID = id
         ItemStash.shared.clear()
-        PrewarmStore.shared.cancel()
+        HeadStarts.shared.cancel()
         reloadToken += 1
     }
 
@@ -98,7 +98,7 @@ final class AppModel: ObservableObject {
                 defaults.set("default", forKey: "profile")
                 api.profileID = "default"
                 ItemStash.shared.clear()
-                PrewarmStore.shared.cancel()
+                HeadStarts.shared.cancel()
             }
             if list.count <= 1 {
                 profilePicked = true
@@ -243,7 +243,7 @@ final class AppModel: ObservableObject {
         pairTask?.cancel()
         pairTask = nil
         ItemStash.shared.clear()
-        PrewarmStore.shared.cancel()
+        HeadStarts.shared.cancel()
         ProgressOutbox.shared.stopRetrying()
         if let base = api?.base { Keychain.removeKey(for: base.absoluteString) }
         defaults.removeObject(forKey: "server")
@@ -297,7 +297,7 @@ final class AppModel: ObservableObject {
         return api.streamURL(id).absoluteString
     }
 
-    /// The item's subtitle files as the engine takes them: "uri|mime|language|label|forced|sdh".
+    /// The item's subtitle files as the Rust player takes them: "uri|mime|language|label|forced|sdh".
     func sidecars(_ item: Item) -> [String] {
         guard let api else { return [] }
         return (item.subs ?? []).enumerated().map { n, s in

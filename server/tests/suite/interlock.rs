@@ -1,5 +1,5 @@
 //! The whole server working as one: the app opens an episode's page over HTTP, which parses
-//! its file on the `core://` side; the player prewarms that item by id, takes it over on Play,
+//! its file on the `core://` side; the player gets a head start on that item by id, takes it over on Play,
 //! scrubs and lets go near the end; the app reports the position; and Home's Continue Watching
 //! moves on to the next episode.
 
@@ -7,7 +7,7 @@ use crate::common;
 use crate::util;
 
 use common::*;
-use playback::player::{Options, Phase, Prewarm, PrewarmState, SeekMode};
+use playback::player::{HeadStart, HeadStartState, Options, Phase, SeekMode};
 use server::library::catalog::path_id;
 use server::{Config, Server};
 use shared::Us;
@@ -49,7 +49,7 @@ fn item_page_warms_play_scrub_report_and_continue_watching() {
     let manifest = core.manifest(&e1).unwrap();
     let duration = manifest.info.duration.unwrap();
 
-    // The player prewarms the item by id, with the device's key, then Play takes it over.
+    // The player gets a head start on the item by id, with the device's key, then Play takes it over.
     let opts = Options {
         http: shared::bytes::HttpOptions {
             headers: vec![("Authorization".into(), format!("Bearer {KEY}"))],
@@ -60,8 +60,8 @@ fn item_page_warms_play_scrub_report_and_continue_watching() {
     let url = core.url(&e1);
     assert!(url.ends_with(&format!("/{e1}")), "{url}");
     let dev = sim();
-    let pw = Prewarm::start(&url, dev.clone(), opts.clone());
-    assert_eq!(pw.wait(Duration::from_secs(5)), PrewarmState::Ready);
+    let pw = HeadStart::begin(&url, dev.clone(), opts.clone());
+    assert_eq!(pw.wait(Duration::from_secs(5)), HeadStartState::Ready);
     let s = core.stats();
     assert_eq!(s.opens_cold, 0, "the open found the film parsed: {s:?}");
     assert_eq!(s.opens_forked, 1, "{s:?}");

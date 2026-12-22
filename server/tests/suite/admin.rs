@@ -1,10 +1,10 @@
-//! The admin page's engine side: TMDB matching (strict on its own, by hand when asked),
+//! The admin page's server side: TMDB matching (strict on its own, by hand when asked),
 //! missing episodes, what's playing, recent problems, and the machine and release numbers.
 //! TMDB and GitHub are stand-ins on loopback; nothing leaves the machine.
 
 use crate::util;
 
-use playback::source::CoreStreamDemuxer;
+use playback::source::ProtocolDemuxer;
 use server::json::Value;
 use server::Config;
 use shared::bytes::HttpOptions;
@@ -286,7 +286,7 @@ fn playing_problems_machine_and_release() {
         headers: vec![("Authorization".into(), format!("Bearer {KEY}"))],
         ..HttpOptions::default()
     };
-    let mut d = CoreStreamDemuxer::open(&s.core.url(film), opts).unwrap();
+    let mut d = ProtocolDemuxer::open(&s.core.url(film), opts).unwrap();
     let _ = d.read();
     let playing = get(a, "/api/playing", Some(ADMIN)).json();
     let p = &playing.get("playing").unwrap().arr()[0];
@@ -317,13 +317,13 @@ fn playing_problems_machine_and_release() {
         headers: vec![("Authorization".into(), format!("Bearer {KEY}"))],
         ..HttpOptions::default()
     };
-    assert!(CoreStreamDemuxer::open(&missing, opts).is_err());
-    assert!(CoreStreamDemuxer::open(&s.core.url(film), HttpOptions::default()).is_err());
+    assert!(ProtocolDemuxer::open(&missing, opts).is_err());
+    assert!(ProtocolDemuxer::open(&s.core.url(film), HttpOptions::default()).is_err());
     let wrong = HttpOptions {
         headers: vec![("Authorization".into(), "Bearer wrong".into())],
         ..HttpOptions::default()
     };
-    assert!(CoreStreamDemuxer::open(&s.core.url(film), wrong).is_err());
+    assert!(ProtocolDemuxer::open(&s.core.url(film), wrong).is_err());
     let t = Instant::now();
     let events = loop {
         let e = get(a, "/api/events", Some(ADMIN)).json();
@@ -488,7 +488,7 @@ fn checking_a_link_reads_its_details_without_downloading() {
     let srv = range_server(clip, "Arrival.2016.1080p.WEB-DL.mkv");
     let body = format!(r#"{{"url":"http://{}/dl/123"}}"#, srv.addr);
 
-    // Only admins may make the engine fetch links.
+    // Only admins may make the server fetch links.
     assert_eq!(post_json(a, "/api/probe", Some(KEY), &body).status, 403);
 
     let r = post_json(a, "/api/probe", Some(ADMIN), &body);
@@ -546,7 +546,7 @@ fn a_replaced_film_is_noticed_with_its_size_and_mtime_kept() {
     assert_ne!(before, key());
 }
 
-/// Keep the downloader alive while the engine reopens its persisted queue.
+/// Keep the downloader alive while the server reopens its persisted queue.
 #[test]
 #[ignore = "requires aria2c"]
 fn real_download_survives_queue_reload_and_imports_once() {
@@ -597,7 +597,7 @@ fn real_download_survives_queue_reload_and_imports_once() {
     };
     let core = open();
     let deadline = Instant::now() + Duration::from_secs(10);
-    while !core.app().ingest.aria2_ok() {
+    while !core.app().filing.aria2_ok() {
         assert!(daemon.0.try_wait().unwrap().is_none(), "aria2c exited");
         assert!(Instant::now() < deadline, "aria2c did not become ready");
         std::thread::sleep(Duration::from_millis(50));
@@ -614,15 +614,15 @@ fn real_download_survives_queue_reload_and_imports_once() {
         episode: 0,
         source: String::new(),
     };
-    let job = core.app().ingest.add_job(request()).unwrap();
+    let job = core.app().filing.add_job(request()).unwrap();
     drop(core);
     let core = open();
-    let retry = core.app().ingest.add_job(request()).unwrap();
+    let retry = core.app().filing.add_job(request()).unwrap();
     assert_eq!(retry.id, job.id);
     assert_eq!(retry.gid, job.gid);
     let deadline = Instant::now() + Duration::from_secs(15);
-    while !core.app().poll_ingest() {
-        let jobs = core.app().ingest.list();
+    while !core.app().poll_filing() {
+        let jobs = core.app().filing.list();
         assert!(jobs[0].is_active() && Instant::now() < deadline, "{jobs:?}");
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -633,7 +633,7 @@ fn real_download_survives_queue_reload_and_imports_once() {
     );
     assert!(!lib.root.join(".incoming").join(&job.id).exists());
     drop(core);
-    let jobs = open().app().ingest.list();
+    let jobs = open().app().filing.list();
     assert_eq!(jobs.len(), 1);
     assert_eq!(jobs[0].state, "done");
     assert_eq!(jobs[0].placed, [FILM]);

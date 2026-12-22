@@ -1,4 +1,4 @@
-//! Independent snapshots let a connection outlive the engine even if its app never
+//! Independent snapshots let a connection outlive the server even if its app never
 //! reports. Only the live matcher decides ownership. Database reads never infer a
 //! match from two similar paths or from connection numbers reused after a restart.
 
@@ -119,7 +119,7 @@ fn redact(v: &mut Value) {
 }
 
 /// A link, a query string, a Windows path, or a `/` that isn't just a ratio of two numbers
-/// (the engine's cache figures read `cov=611717760/48904671872` and must survive).
+/// (the server's cache figures read `cov=611717760/48904671872` and must survive).
 fn looks_like_link_or_path(s: &str) -> bool {
     if s.contains("://") || s.contains('\\') || s.contains('?') {
         return true;

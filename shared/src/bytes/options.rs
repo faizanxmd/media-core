@@ -34,7 +34,7 @@ pub struct HttpOptions {
     pub halt: Option<Arc<Halt>>,
     /// Asked for a new link when the server refuses the one in use.
     pub renew: Option<Renew>,
-    /// Playback attempt id for explicit `core://` connection correlation (prewarm, play, reconnect).
+    /// Playback attempt id for explicit `core://` connection correlation (head start, play, reconnect).
     pub attempt: Option<String>,
 }
 
@@ -109,7 +109,7 @@ impl Halt {
         self.held.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Keeps the socket of an opening request to cut off; aborted at once if already halted.
+    /// Saving the socket of an opening request to cut off; aborted at once if already halted.
     pub fn watch_opening(&self, sock: &TcpStream) -> u64 {
         let mut h = self.held();
         h.next += 1;

@@ -1,5 +1,5 @@
 //! Live TMDB metadata and image caching, writing the exact same JSON files as
-//! `engine/tmdb.go` (`<state>/tmdb/{matches,movies,shows,seasons}.json` and
+//! the first server (`<state>/tmdb/{matches,movies,shows,seasons}.json` and
 //! `<state>/tmdb/img/{size}_{file}`).
 //!
 //! Zero external HTTP/TLS crates: `http://` (used by offline tests) runs over stdlib
@@ -19,7 +19,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const DEFAULT_API_BASE: &str = "https://api.themoviedb.org/3";
 const DEFAULT_IMG_BASE: &str = "https://image.tmdb.org/t/p";
-/// Matches `tmetaVersion` in `engine/tmdb.go`.
+/// The version the first server wrote (`tmetaVersion`).
 const TMETA_VERSION: i64 = 5;
 /// Shows also keep TMDB's season list and last aired episode (for missing episodes).
 const SHOW_VERSION: i64 = 6;

@@ -1,4 +1,4 @@
-//! The engine: one player, its threads, and the API the app uses.
+//! One player, its threads, and the API the app uses.
 //!
 //! ```text
 //!             ┌──────────── control (state machine, owns decisions) ◀── commands from the app
@@ -14,7 +14,7 @@
 //!
 //! Two things make it feel quicker than it is:
 //!
-//! - **Prewarm**: on a title page (or near the end of an episode) the app starts a `Prewarm`.
+//! - **HeadStart**: on a title page (or near the end of an episode) the app starts a `HeadStart`.
 //!   It opens the film, picks the tracks, seeks to where playing will start and loads the
 //!   first few seconds, all before Play. `Player::open_prepared` takes that live session
 //!   as it is, so Play goes straight to the decoders.
@@ -35,7 +35,7 @@ mod subs;
 mod video;
 
 pub use self::clock::Clock;
-pub use self::head_start::{Prewarm, PrewarmState};
+pub use self::head_start::{HeadStart, HeadStartState};
 pub use self::select::Prefs;
 pub use crate::subtitles::Cue;
 
@@ -97,7 +97,7 @@ impl Default for Options {
 }
 
 impl Options {
-    /// Shared by prewarm and cold landings. Leave headroom for interleaved
+    /// Shared by head start and cold landings. Leave headroom for interleaved
     /// audio before the loader stops at its video limit.
     fn start_reserve(&self) -> Us {
         self.resume_after
@@ -351,9 +351,9 @@ pub struct Stats {
     pub startup_ms: u32,
     pub last_seek_ms: u32,
     pub video_stalls: u32,
-    /// The player started from a `Prewarm`'s session (false: it opened the film itself).
+    /// The player started from a `HeadStart`'s session (false: it opened the film itself).
     pub prewarmed: bool,
-    /// The prewarm handed over before it had loaded all it meant to (Play came mid-load).
+    /// The head start handed over before it had loaded all it meant to (Play came mid-load).
     pub prewarm_early: bool,
     /// Sound switches that left the picture playing (the rest were seeks).
     pub seamless_audio_switches: u32,
@@ -390,23 +390,23 @@ impl Player {
         )
     }
 
-    /// Plays the session `prewarm` opened: no connecting, no opening, no seeking, and what it
+    /// Plays the session `head_start` opened: no connecting, no opening, no seeking, and what it
     /// loaded goes to the decoders at once. Still opening? This waits for it rather than
     /// starting over. If it failed on the network, the film is opened afresh; any other
     /// failure is the player's (`Phase::Failed`), as it would have been opening it here.
     ///
-    /// `opts` should be what the prewarm was started with: a different `start_at` or tracks
+    /// `opts` should be what the head start was started with: a different `start_at` or tracks
     /// keep the open session but seek it again.
     pub fn open_prepared(
-        prewarm: Prewarm,
+        head_start: HeadStart,
         platform: Arc<dyn Platform>,
         listener: Arc<dyn Listener>,
         opts: Options,
     ) -> Player {
-        // The prewarm's requests are the player's now: closing the player cuts them off.
-        let halt = prewarm.halt();
+        // The head start's requests are the player's now: closing the player cuts them off.
+        let halt = head_start.halt();
         Player::start(
-            control::Start::Prepared(prewarm),
+            control::Start::Prepared(head_start),
             halt,
             platform,
             listener,
@@ -526,7 +526,7 @@ impl Player {
     pub fn record_ui_event(&self, kind: &str, detail: &str) {
         self.core.diag.ui_event(kind, detail);
     }
-    /// This attempt's diagnostics as compact JSON (`diag`): for the app to send to its
+    /// This attempt's diagnostics as compact JSON (`report`): for the app to send to its
     /// server now and then, and once more as it closes.
     pub fn diagnostics(&self) -> String {
         self.core.diag.to_json(&self.core.snapshot())

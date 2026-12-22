@@ -1,4 +1,4 @@
-//! Plays pretend evenings through the real engine and the real player, and times what a viewer
+//! Plays pretend evenings through the real server and the real player, and times what a viewer
 //! would see. Nothing leaves this computer.
 //!
 //! `cargo run --release -p rehearsal` plays them all; add part of a scene's name to play only
@@ -94,7 +94,7 @@ impl Night<'_> {
     fn home(&self, film: &Arc<Film>, line: Line) -> (Home, String) {
         let h = Home::new(vec![film.clone()], line, None);
         let id = h.cloud_films().remove(0);
-        let url = h.engine.url(&id);
+        let url = h.server.url(&id);
         (h, url)
     }
 
@@ -183,7 +183,7 @@ impl Night<'_> {
     fn someone_joins(&mut self, router: bool) {
         let film = self.films.usual.clone();
         let h = Home::with_router(vec![film], USUAL_LINE, None, router);
-        let url = h.engine.url(&h.cloud_films()[0]);
+        let url = h.server.url(&h.cloud_films()[0]);
         let v = Viewer::play(&url, 0.0);
         v.started(0.0);
         v.sit(35.0);
@@ -262,7 +262,7 @@ impl Night<'_> {
         self.landing("let go", v.let_go(last));
     }
 
-    /// The engine's own thumbnail maker, run for `secs`; with someone watching, or not.
+    /// The server's own thumbnail maker, run for `secs`; with someone watching, or not.
     fn thumbnails(&mut self, secs: f64, watched: bool, silence: Option<f64>) {
         let film = self.films.usual.clone();
         let (h, url) = self.home(&film, USUAL_LINE);
@@ -302,7 +302,7 @@ impl Night<'_> {
             None,
         );
         let ids = h.cloud_films();
-        let v = Viewer::play(&h.engine.url(&ids[0]), 0.0);
+        let v = Viewer::play(&h.server.url(&ids[0]), 0.0);
         v.started(0.0);
         v.sit(5.0);
         let at = h.http();
@@ -332,9 +332,9 @@ impl Night<'_> {
     }
 }
 
-/// Runs the thumbnail maker as the engine does: again and again.
+/// Runs the thumbnail maker as the server does: again and again.
 fn maker(h: &Home, began: Instant, secs: f64) {
-    let app = h.engine.app().clone();
+    let app = h.server.app().clone();
     let done = move || began.elapsed().as_secs_f64() >= secs;
     while began.elapsed().as_secs_f64() < secs {
         app.generate_thumbs_v2(&done);
@@ -349,7 +349,7 @@ fn scenes() -> Vec<Scene> {
     vec![
         ("offline film", 2, |n| {
             let h = Home::new(Vec::new(), USUAL_LINE, Some(&n.films.offline));
-            let v = Viewer::play(&h.engine.url(OFFLINE), 0.0);
+            let v = Viewer::play(&h.server.url(OFFLINE), 0.0);
             n.landing("start", v.started(0.0));
             n.freezes("watching", v.sit(10.0));
             n.landing("skip 10 s", v.skip(10.0));
@@ -361,7 +361,7 @@ fn scenes() -> Vec<Scene> {
         }),
         ("offline film, dragging", 1, |n| {
             let h = Home::new(Vec::new(), USUAL_LINE, Some(&n.films.offline));
-            let url = h.engine.url(OFFLINE);
+            let url = h.server.url(OFFLINE);
             n.drag(&url, vec![50.0, 80.0, 110.0, 140.0, 170.0, 200.0]);
         }),
         ("TorBox film", 4, |n| {
@@ -579,7 +579,7 @@ mod tests {
         std::fs::create_dir_all(place()).unwrap();
         let film = Arc::new(Film::new(&clip, HOURS, USUAL));
         let h = Home::new(vec![film], USUAL_LINE, None);
-        let v = Viewer::play(&h.engine.url(&h.cloud_films()[0]), 0.0);
+        let v = Viewer::play(&h.server.url(&h.cloud_films()[0]), 0.0);
         assert!(v.started(0.0).moving.is_some());
         assert_eq!(v.said_late(), (false, false));
         h.torbox.go_silent(6.0);
@@ -595,7 +595,7 @@ mod tests {
         std::fs::create_dir_all(place()).unwrap();
         let film = Arc::new(Film::new(&clip, HOURS, 15.0));
         let h = Home::new(vec![film], USUAL_LINE, None);
-        let v = Viewer::play(&h.engine.url(&h.cloud_films()[0]), 0.0);
+        let v = Viewer::play(&h.server.url(&h.cloud_films()[0]), 0.0);
         v.started(0.0);
         assert_eq!(v.sit(5.0).times, 0);
         assert!(!v.said_saved().iter().any(Option::is_some));

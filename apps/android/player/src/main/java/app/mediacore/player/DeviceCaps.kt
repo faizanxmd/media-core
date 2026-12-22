@@ -12,10 +12,10 @@ import android.os.Build
 import android.view.Display
 
 /**
- * What this device can decode and pass through, as the engine reads it (player/android/src/device.rs):
+ * What this device can decode and pass through, as the Rust player reads it (player/android/src/device.rs):
  * `video|mime|name|maxW|maxH|profile:level;…|hw`, `audio|…`, `pass|encoding|channels`, `vsync|ns`,
  * `memory|bytes`, `pcm|channels`.
- * Hardware decoders come first; the engine takes the first that fits.
+ * Hardware decoders come first; the Rust player takes the first that fits.
  */
 object DeviceCaps {
     /** The decoders never change while the app runs; what the TV's audio output takes can. */

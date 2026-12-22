@@ -1,4 +1,4 @@
-//! Prewarm over `core://`: the film opened, sought and its start loaded before Play, then
+//! HeadStart over `core://`: the film opened, sought and its start loaded before Play, then
 //! handed to the player as it is.
 //!
 //! The tests here run one at a time: some count the process's threads.
@@ -7,7 +7,7 @@ use crate::common;
 use crate::util;
 
 use common::*;
-use playback::player::{Options, Phase, Prewarm, PrewarmState};
+use playback::player::{HeadStart, HeadStartState, Options, Phase};
 use shared::Us;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -35,7 +35,7 @@ fn until(secs: f64, what: &str, f: impl Fn() -> bool) {
     }
 }
 
-/// Threads a prewarm or its connection may leave behind.
+/// Threads a head start or its connection may leave behind.
 fn session_threads() -> usize {
     threads_named("cp-prewarm") + threads_named("cp-core-stream")
 }
@@ -56,8 +56,8 @@ fn play_takes_over_the_session_without_a_new_connection_or_seek() {
     let srv = lib.serve();
     let start = Us::from_ms(9_500); // mid-GOP: the keyframe is at 8.005 s
     let dev = sim();
-    let pw = Prewarm::start(&srv.url(FILM), dev.clone(), at(start));
-    assert_eq!(pw.wait(Duration::from_secs(5)), PrewarmState::Ready);
+    let pw = HeadStart::begin(&srv.url(FILM), dev.clone(), at(start));
+    assert_eq!(pw.wait(Duration::from_secs(5)), HeadStartState::Ready);
     assert!(pw.loaded() >= Us::from_ms(800), "loaded {}", pw.loaded());
     let before = srv.stats();
     assert_eq!((before.connections, before.seeks), (1, 1), "{before:?}");
@@ -84,7 +84,7 @@ fn play_takes_over_the_session_without_a_new_connection_or_seek() {
 
 #[test]
 #[ignore = "slow soak"]
-fn prewarmed_play_beats_a_cold_open() {
+fn play_with_a_head_start_beats_a_cold_open() {
     let _one = one_at_a_time();
     let lib = Library::new();
     lib.add("clip.mkv", FILM);
@@ -103,8 +103,8 @@ fn prewarmed_play_beats_a_cold_open() {
     cold.close();
 
     let dev = sim();
-    let pw = Prewarm::start(&url, dev.clone(), Options::default());
-    assert_eq!(pw.wait(Duration::from_secs(5)), PrewarmState::Ready);
+    let pw = HeadStart::begin(&url, dev.clone(), Options::default());
+    assert_eq!(pw.wait(Duration::from_secs(5)), HeadStartState::Ready);
     let pressed = Instant::now();
     let mut warm = start_prepared(pw, dev, Options::default());
     let (warm_ms, warm_seen) = first_picture(&warm, pressed);
@@ -134,9 +134,9 @@ fn play_pressed_mid_open_waits_for_it() {
         ..Leg::default()
     });
     let dev = sim();
-    let pw = Prewarm::start(&slow.url(&srv, FILM), dev.clone(), Options::default());
+    let pw = HeadStart::begin(&slow.url(&srv, FILM), dev.clone(), Options::default());
     std::thread::sleep(Duration::from_millis(50));
-    assert_eq!(pw.state(), PrewarmState::Opening);
+    assert_eq!(pw.state(), HeadStartState::Opening);
     let mut r = start_prepared(pw, dev, Options::default());
     r.wait(5.0, "ready", |r| r.phase() == Some(Phase::Ready));
     r.wait(5.0, "a second of pictures", |r| {
@@ -153,7 +153,7 @@ fn play_pressed_mid_open_waits_for_it() {
     r.close();
 }
 
-/// Play pressed while the prewarm is still loading its start: it hands over at once with what
+/// Play pressed while the head start is still loading its start: it hands over at once with what
 /// it has, and the player reads on from the same session, no picture lost or shown twice.
 #[test]
 fn play_pressed_mid_load_takes_over_at_once() {
@@ -167,8 +167,8 @@ fn play_pressed_mid_load_takes_over_at_once() {
         ..Leg::default()
     });
     let dev = sim();
-    let pw = Prewarm::start(&slow.url(&srv, FILM), dev.clone(), Options::default());
-    until(5.0, "loading", || pw.state() == PrewarmState::Loading);
+    let pw = HeadStart::begin(&slow.url(&srv, FILM), dev.clone(), Options::default());
+    until(5.0, "loading", || pw.state() == HeadStartState::Loading);
     until(5.0, "some loaded", || pw.loaded() > Us::ZERO);
     assert!(pw.loaded() < Us::from_ms(1500), "loaded {}", pw.loaded());
     let pressed = Instant::now();
@@ -208,21 +208,21 @@ fn play_pressed_mid_load_takes_over_at_once() {
 
 #[test]
 #[ignore = "slow soak"]
-fn dropping_a_prewarm_mid_open_lets_everything_go_at_once() {
+fn dropping_a_head_start_mid_open_lets_everything_go_at_once() {
     let _one = one_at_a_time();
     let lib = Library::new();
     lib.add("clip.mkv", FILM);
     let srv = lib.serve();
     let base = session_threads();
-    // The server never gets a word out in time: the prewarm sits in its handshake.
+    // The server never gets a word out in time: the head start sits in its handshake.
     let stuck = proxy(srv.addr(), |_| Leg {
         delay: Duration::from_secs(30),
         cut: None,
         ..Leg::default()
     });
-    let pw = Prewarm::start(&stuck.url(&srv, FILM), sim(), Options::default());
+    let pw = HeadStart::begin(&stuck.url(&srv, FILM), sim(), Options::default());
     until(2.0, "the connection", || srv.open_connections() == 1);
-    assert_eq!(pw.state(), PrewarmState::Opening);
+    assert_eq!(pw.state(), HeadStartState::Opening);
     let t = Instant::now();
     drop(pw);
     let took = t.elapsed();
@@ -237,14 +237,14 @@ fn dropping_a_prewarm_mid_open_lets_everything_go_at_once() {
 
 #[test]
 #[ignore = "slow soak"]
-fn dropping_a_ready_prewarm_closes_its_connection() {
+fn dropping_a_ready_head_start_closes_its_connection() {
     let _one = one_at_a_time();
     let lib = Library::new();
     lib.add("clip.mkv", FILM);
     let srv = lib.serve();
     let base = session_threads();
-    let pw = Prewarm::start(&srv.url(FILM), sim(), Options::default());
-    assert_eq!(pw.wait(Duration::from_secs(5)), PrewarmState::Ready);
+    let pw = HeadStart::begin(&srv.url(FILM), sim(), Options::default());
+    assert_eq!(pw.wait(Duration::from_secs(5)), HeadStartState::Ready);
     assert!(
         session_threads() > base,
         "its connection's reader is running"
@@ -265,7 +265,7 @@ fn dropping_a_ready_prewarm_closes_its_connection() {
 
 #[test]
 #[ignore = "slow soak"]
-fn closing_the_player_while_it_waits_for_the_prewarm_is_quick() {
+fn closing_the_player_while_it_waits_for_the_head_start_is_quick() {
     let _one = one_at_a_time();
     let lib = Library::new();
     lib.add("clip.mkv", FILM);
@@ -277,7 +277,7 @@ fn closing_the_player_while_it_waits_for_the_prewarm_is_quick() {
         ..Leg::default()
     });
     let dev = sim();
-    let pw = Prewarm::start(&stuck.url(&srv, FILM), dev.clone(), Options::default());
+    let pw = HeadStart::begin(&stuck.url(&srv, FILM), dev.clone(), Options::default());
     let mut r = start_prepared(pw, dev, Options::default());
     std::thread::sleep(Duration::from_millis(100));
     assert!(r.close() < Duration::from_millis(300));
@@ -291,7 +291,7 @@ fn closing_the_player_while_it_waits_for_the_prewarm_is_quick() {
 
 #[test]
 #[ignore = "slow soak"]
-fn a_prewarm_cut_off_by_the_network_falls_back_to_a_fresh_open() {
+fn a_head_start_cut_off_by_the_network_falls_back_to_a_fresh_open() {
     let _one = one_at_a_time();
     let lib = Library::new();
     lib.add("clip.mkv", FILM);
@@ -303,8 +303,8 @@ fn a_prewarm_cut_off_by_the_network_falls_back_to_a_fresh_open() {
         ..Leg::default()
     });
     let dev = sim();
-    let pw = Prewarm::start(&flaky.url(&srv, FILM), dev.clone(), Options::default());
-    assert_eq!(pw.wait(Duration::from_secs(5)), PrewarmState::Failed);
+    let pw = HeadStart::begin(&flaky.url(&srv, FILM), dev.clone(), Options::default());
+    assert_eq!(pw.wait(Duration::from_secs(5)), HeadStartState::Failed);
     assert!(pw.error().is_some());
     let mut r = start_prepared(pw, dev, Options::default());
     r.wait(5.0, "ready", |r| r.phase() == Some(Phase::Ready));
@@ -322,18 +322,18 @@ fn a_prewarm_cut_off_by_the_network_falls_back_to_a_fresh_open() {
 
 #[test]
 #[ignore = "slow soak"]
-fn a_refused_prewarm_fails_the_player_with_its_reason() {
+fn a_refused_head_start_fails_the_player_with_its_reason() {
     let _one = one_at_a_time();
     let lib = Library::new();
     lib.add("clip.mkv", FILM);
     let srv = lib.serve();
     let dev = sim();
-    let pw = Prewarm::start(
+    let pw = HeadStart::begin(
         &srv.url("Movies/missing.mkv"),
         dev.clone(),
         Options::default(),
     );
-    assert_eq!(pw.wait(Duration::from_secs(5)), PrewarmState::Failed);
+    assert_eq!(pw.wait(Duration::from_secs(5)), HeadStartState::Failed);
     let mut r = start_prepared(pw, dev, Options::default());
     r.wait(5.0, "failed", |r| r.phase() == Some(Phase::Failed));
     assert!(
@@ -354,8 +354,8 @@ fn a_different_start_reuses_the_connection_but_seeks_again() {
     lib.add("clip.mkv", FILM);
     let srv = lib.serve();
     let dev = sim();
-    let pw = Prewarm::start(&srv.url(FILM), dev.clone(), at(Us::ZERO));
-    assert_eq!(pw.wait(Duration::from_secs(5)), PrewarmState::Ready);
+    let pw = HeadStart::begin(&srv.url(FILM), dev.clone(), at(Us::ZERO));
+    assert_eq!(pw.wait(Duration::from_secs(5)), HeadStartState::Ready);
     // The app resumes from where the viewer stopped instead.
     let start = Us::from_secs(12);
     let mut r = start_prepared(pw, dev, at(start));
@@ -372,11 +372,11 @@ fn a_different_start_reuses_the_connection_but_seeks_again() {
 
 #[test]
 #[ignore = "slow soak"]
-fn prewarming_a_local_file_works_the_same() {
+fn a_head_start_on_a_local_file_works_the_same() {
     let _one = one_at_a_time();
     let dev = sim();
-    let pw = Prewarm::start(MKV_CLIP, dev.clone(), at(Us::from_secs(4)));
-    assert_eq!(pw.wait(Duration::from_secs(5)), PrewarmState::Ready);
+    let pw = HeadStart::begin(MKV_CLIP, dev.clone(), at(Us::from_secs(4)));
+    assert_eq!(pw.wait(Duration::from_secs(5)), HeadStartState::Ready);
     let mut r = start_prepared(pw, dev, at(Us::from_secs(4)));
     r.wait(5.0, "frames", |r| r.shown_from(Us::from_secs(4)) >= 24);
     assert!(r.p().snapshot().stats.prewarmed);
@@ -387,7 +387,7 @@ fn prewarming_a_local_file_works_the_same() {
 const MKV_CLIP: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../shared/tests/data/clip.mkv");
 
 #[test]
-fn idle_prewarm_releases_background_work_and_play_reuses_the_same_session() {
+fn an_idle_head_start_releases_background_work_and_play_reuses_the_same_session() {
     let _one = one_at_a_time();
     let lib = Library::new();
     lib.add("clip.mkv", FILM);
@@ -395,8 +395,8 @@ fn idle_prewarm_releases_background_work_and_play_reuses_the_same_session() {
     let gate = &srv.app().activity;
     let dev = sim();
     let pos = Us::from_ms(9_500);
-    let pw = Prewarm::start(&srv.url(FILM), dev.clone(), at(pos));
-    assert_eq!(pw.wait(Duration::from_secs(10)), PrewarmState::Ready);
+    let pw = HeadStart::begin(&srv.url(FILM), dev.clone(), at(pos));
+    assert_eq!(pw.wait(Duration::from_secs(10)), HeadStartState::Ready);
     assert!(pw.loaded() >= Options::default().resume_after);
     until(5.0, "idle session", || !gate.should_yield_background());
     let open = gate.all_sessions();

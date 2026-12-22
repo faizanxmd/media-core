@@ -37,12 +37,12 @@ import java.util.concurrent.Executors
 /**
  * Core Player behind the Media3 [Player] interface, so the app's screens, PlayerView and
  * SubtitleView drive it as they would any Media3 player. It opens `core://` (packets from
- * core-engine), `http://` and local files. A session [CorePrewarm] made ready for the same address
+ * core-engine), `http://` and local files. A session [HeadStart] made ready for the same address
  * is taken over instead of opening afresh.
  *
- * Everything that matters happens in the Rust engine (player/core): reading the file, timing,
- * A/V sync, subtitles. This class only translates: Media3 calls become engine calls, engine
- * events become Media3 state. One engine instance ("session") plays one item; moving to another
+ * Everything that matters happens in the Rust player (player/playback): reading the file, timing,
+ * A/V sync, subtitles. This class only translates: Media3 calls become calls to it, its
+ * events become Media3 state. One Rust player instance ("session") plays one item; moving to another
  * item, losing the surface or recovering from an error closes it and opens a fresh one.
  *
  * [headers] gives the HTTP headers for a stream (the device key); it runs off the main thread
@@ -86,8 +86,8 @@ class CorePlayer(
     private var autoAdvanced = false
 
     /**
-     * The network is failing under the engine (it keeps trying and plays what it has meanwhile): true from the
-     * engine's word until it says the network is back, or the session changes. A seek's ordinary loading never sets it.
+     * The network is failing under the Rust player (it keeps trying and plays what it has meanwhile): true from the
+     * Rust player's word until it says the network is back, or the session changes. A seek's ordinary loading never sets it.
      */
     var networkTrouble = false
         private set
@@ -137,7 +137,7 @@ class CorePlayer(
         runCatching { cb(j) }
     }
 
-    /** A session that never got an engine (it couldn't be made): reported here, the engine having no record. */
+    /** A session that never got a Rust player (it couldn't be made): reported here, the player having no record. */
     private fun reportNoEngine(message: String) {
         val cb = onDiagnostics ?: return
         val uri = items.getOrNull(index)?.localConfiguration?.uri ?: return
@@ -153,7 +153,7 @@ class CorePlayer(
         runCatching { cb(j.toString()) }
     }
 
-    /** The engine's live numbers (decoder, drops, buffer, network rate) for the stats panel. */
+    /** The Rust player's live numbers (decoder, drops, buffer, network rate) for the stats panel. */
     fun stats(): JSONObject? {
         val h = session?.handle?.takeIf { it != 0L } ?: return null
         return runCatching { JSONObject(NativePlayer.stats(h)) }.getOrNull()
@@ -162,7 +162,7 @@ class CorePlayer(
     // ---------- state ----------
     //
     // Media3 asks for the whole state after every call and whenever invalidateState() says it
-    // changed. invalidateState() is only called from engine events and surface callbacks, never
+    // changed. invalidateState() is only called from Rust player events and surface callbacks, never
     // inside a handle* call, so one-shot flags (first frame, auto-advance) reach listeners once.
 
     override fun getState(): State {
@@ -400,7 +400,7 @@ class CorePlayer(
         override fun surfaceChanged(h: SurfaceHolder, format: Int, width: Int, height: Int) {
             if (h.surface !== surface) surfaceNow(h.surface)
         }
-        // The decoder must stop drawing before this returns, so the engine closes right here.
+        // The decoder must stop drawing before this returns, so the Rust player closes right here.
         override fun surfaceDestroyed(h: SurfaceHolder) = surfaceNow(null)
     }
 
@@ -474,13 +474,13 @@ class CorePlayer(
         opener.execute {
             val caps = DeviceCaps.lines(app)
             // A session made ready on the title page: no connecting, opening or seeking.
-            val warm = if (NativePlayer.loaded) CorePrewarm.take(uri.toString()) else 0L
+            val warm = if (NativePlayer.loaded) HeadStart.take(uri.toString()) else 0L
             val hdr = if (warm != 0L) emptyArray() else runCatching { headers(uri) }.getOrDefault(emptyList()).toTypedArray()
             // Under the session's lock, so a close (the surface going away) either stops this
             // open or finds its handle to close: never a player left drawing on a dead surface.
             val h = synchronized(s) {
                 if (s.closed || !NativePlayer.loaded) {
-                    if (warm != 0L) NativePlayer.prewarmClose(warm)
+                    if (warm != 0L) NativePlayer.headStartClose(warm)
                     0L
                 } else if (warm != 0L) {
                     NativePlayer.openPrepared(warm, sf, caps, s, s.startUs, prefs, sidecars)
@@ -489,7 +489,7 @@ class CorePlayer(
                 }.also {
                     s.native = it
                     if (uiTelemetryEnabled && it != 0L) runCatching { NativePlayer.uiEvent(it, "ui_telemetry", "") }
-                    // The engine starts out playing; told at once, it never makes a sound first.
+                    // The Rust player starts out playing; told at once, it never makes a sound first.
                     if (startPaused && it != 0L) NativePlayer.pause(it)
                 }
             }
@@ -520,7 +520,7 @@ class CorePlayer(
 
     // ---------- play, volume and audio focus ----------
 
-    /** Plays or holds the engine: playWhenReady, unless audio focus says hold. */
+    /** Plays or holds the Rust player: playWhenReady, unless audio focus says hold. */
     private fun applyPlay() {
         noisy.listen(playWhenReady && !released)
         val h = session?.handle?.takeIf { it != 0L }
@@ -535,7 +535,7 @@ class CorePlayer(
     /**
      * Tracks live display refresh rate changes (e.g. 60 Hz <-> 24p mode switches) and lightly
      * samples Choreographer vsync phase timestamps (on open, display change, and every ~2 s while
-     * playing — never per frame) so the engine can snap frame release times to the vsync grid.
+     * playing — never per frame) so the Rust player can snap frame release times to the vsync grid.
      */
     private inner class VsyncTracker : DisplayManager.DisplayListener {
         private val dm: DisplayManager? = app.getSystemService(DisplayManager::class.java)
@@ -738,7 +738,7 @@ class CorePlayer(
         filmLate = false
         savedUntilMs = null
         main.removeCallbacks(diagTick)
-        // The attempt's last report, saying how it ended, while the engine can still tell.
+        // The attempt's last report, saying how it ended, while the Rust player can still tell.
         reportDiag(h, closing = true)
         // Returns once the decoders have let go of the surface (quick: it never waits on the network).
         if (h != 0L) NativePlayer.close(h)
@@ -752,7 +752,7 @@ class CorePlayer(
         invalidateState()
     }
 
-    /** The engine reached the end of this item: on to the next, or stop there. */
+    /** The Rust player reached the end of this item: on to the next, or stop there. */
     private fun finished() {
         if (index + 1 < items.size) {
             autoAdvanced = true
@@ -792,7 +792,7 @@ class CorePlayer(
         }
     }
 
-    // ---------- engine events ----------
+    // ---------- Rust player events ----------
 
     private fun event(s: Session, kind: Int, j: JSONObject) {
         when (kind) {
@@ -869,7 +869,7 @@ class CorePlayer(
     }
 
     /**
-     * One engine instance playing one item. The engine calls it from its own threads; everything
+     * One Rust player instance playing one item. The Rust player calls it from its own threads; everything
      * it hears is handed to the main thread and dropped if this session has been closed since.
      */
     private inner class Session(val startUs: Long) : Bridge {
@@ -889,7 +889,7 @@ class CorePlayer(
         var pendingSeekUs: Long? = null
         var lastError: Pair<String, String>? = null
         val snap = LongArray(7)
-        /** The selection the engine was opened with: a change made while it opened applies after. */
+        /** The selection the Rust player was opened with: a change made while it opened applies after. */
         val openedWith = params
 
         override fun openAudio(encoding: Int, sampleRate: Int, channels: Int): AudioOut? =
@@ -961,7 +961,7 @@ class CorePlayer(
         /** Whether Core Player can open this address: core-engine's packets, plain HTTP or a local file. */
         fun canOpen(uri: Uri): Boolean = uri.scheme == "core" || uri.scheme == "http" || uri.scheme == "file"
 
-        /** The app's language choices as the engine reads them when it picks tracks for a file. */
+        /** The app's language choices as the Rust player reads them when it picks tracks for a file. */
         fun prefLines(p: TrackSelectionParameters): Array<String> {
             val textOff = C.TRACK_TYPE_TEXT in p.disabledTrackTypes
             val audio = p.preferredAudioLanguages.ifEmpty { listOf("en") }
@@ -977,7 +977,7 @@ class CorePlayer(
             )
         }
 
-        /** An item's subtitle files as the engine takes them: "uri|mime|language|label|forced|sdh". */
+        /** An item's subtitle files as the Rust player takes them: "uri|mime|language|label|forced|sdh". */
         fun sidecarLines(item: MediaItem): Array<String> =
             item.localConfiguration?.subtitleConfigurations.orEmpty().map {
                 val sdh = it.roleFlags and C.ROLE_FLAG_DESCRIBES_MUSIC_AND_SOUND != 0

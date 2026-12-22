@@ -48,7 +48,7 @@ import app.mediacore.common.ThumbStore
 import app.mediacore.common.mins
 import app.mediacore.common.objects
 import app.mediacore.player.CorePlayer
-import app.mediacore.player.CorePrewarm
+import app.mediacore.player.HeadStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.cancel
@@ -62,9 +62,9 @@ import java.util.Locale
 import kotlin.math.abs
 
 /**
- * Direct play with Core Player (our own Rust engine, player/): streams packets over core://
+ * Direct play with Core Player (our own, in Rust: player/): streams packets over core://
  * (or reads offline file:// copies directly) on hardware decoders, with in-flight DV P7->8.1,
- * server-side audio->PCM for unsupported codecs, instant prewarm, and live keyframe scrubbing.
+ * server-side audio->PCM for unsupported codecs, instant start, and live keyframe scrubbing.
  */
 @OptIn(UnstableApi::class)
 class PlayerActivity : ComponentActivity(), PlayerActions {
@@ -97,7 +97,7 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         }
     }
 
-    /** Keeps the clock, offers, next-episode prewarm and countdown current. Cheap when hidden. */
+    /** Keeps the clock, offers, next-episode head start and countdown current. Cheap when hidden. */
     private val tick = object : Runnable {
         override fun run() {
             refresh()
@@ -167,7 +167,7 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         val left = durMs - posMs
         warmedNext?.let {
             if (left > NEXT_WARM_MS + 30_000L) {
-                CorePrewarm.cancel(it)
+                HeadStart.cancel(it)
                 warmedNext = null
             }
             return
@@ -177,7 +177,7 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         val uri = media.localConfiguration?.uri ?: return
         if (uri.scheme == "file" || !CorePlayer.canOpen(uri)) return
         warmedNext = uri.toString()
-        CorePrewarm.warm(
+        HeadStart.warm(
             this,
             uri.toString(),
             0,
@@ -190,7 +190,7 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
     private fun dropWarmedNext(keep: String? = null) {
         val w = warmedNext ?: return
         warmedNext = null
-        if (w != keep) CorePrewarm.cancel(w)
+        if (w != keep) HeadStart.cancel(w)
     }
 
     /** Skip Intro inside the intro; the next-episode card in the credits / last 40 s of an episode. */
@@ -1065,13 +1065,13 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         }
 
         /** Warms [item] in the background while its title page is open so Play starts immediately. */
-        suspend fun prewarm(ctx: Context, item: Item, fromStart: Boolean = false): String? {
+        suspend fun giveHeadStart(ctx: Context, item: Item, fromStart: Boolean = false): String? {
             if (Api.base.isEmpty() || withContext(Dispatchers.IO) { Offline.localVideo(item.id) != null }) return null
             val media = itemFor(item.raw, null)
             val uri = media.localConfiguration?.uri ?: return null
             if (!CorePlayer.canOpen(uri)) return null
             val params = languageParams(ctx, item.raw, TrackSelectionParameters.getDefaults(ctx))
-            CorePrewarm.warm(ctx, uri.toString(), startPos(item, fromStart), { authLines(uri) }, CorePlayer.prefLines(params), CorePlayer.sidecarLines(media))
+            HeadStart.warm(ctx, uri.toString(), startPos(item, fromStart), { authLines(uri) }, CorePlayer.prefLines(params), CorePlayer.sidecarLines(media))
             return uri.toString()
         }
 

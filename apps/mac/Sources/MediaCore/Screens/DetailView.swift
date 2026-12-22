@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// A film or show: backdrop, Play, details, cast, seasons and episodes. While it is open, what
-/// Play would start is made ready (`PrewarmStore`), so the player starts at once.
+/// Play would start is made ready (`HeadStarts`), so the player starts at once.
 struct DetailView: View {
     @EnvironmentObject private var app: AppModel
     @Environment(\.openWindow) private var openWindow
@@ -12,7 +12,7 @@ struct DetailView: View {
     @State private var showSpecs = false
     /// Whether the page is on screen: a load that finishes after leaving starts no warm-up.
     @State private var visible = true
-    /// This page's claim on its prewarm, let go when it leaves.
+    /// This page's claim on its head start, let go when it leaves.
     @State private var warmOwner = UUID()
 
     private var item: Item? { page?.item }
@@ -51,7 +51,7 @@ struct DetailView: View {
                 page = try await api.item(id)
                 failed = nil
                 if season == nil { season = defaultSeason() }
-                prewarm()
+                giveHeadStart()
             } catch {
                 failed = error.localizedDescription
                 throw error
@@ -60,7 +60,7 @@ struct DetailView: View {
         .onAppear { visible = true }
         .onDisappear {
             visible = false
-            PrewarmStore.shared.release(owner: warmOwner)
+            HeadStarts.shared.release(owner: warmOwner)
         }
     }
 
@@ -72,9 +72,9 @@ struct DetailView: View {
         return item.seasons?.first?.id
     }
 
-    private func prewarm() {
+    private func giveHeadStart() {
         guard visible, let t = playTarget else { return }
-        PlayerModel.prewarm(app: app, item: t, owner: warmOwner)
+        PlayerModel.giveHeadStart(app: app, item: t, owner: warmOwner)
     }
 
     private func play(_ t: Item, fromStart: Bool = false) {
@@ -189,7 +189,7 @@ struct DetailView: View {
             do {
                 if let updated = try await api.setWatched(item.id, !item.watched) { page?.item = updated }
                 if let p = try? await api.item(id) { page = p }
-                prewarm()
+                giveHeadStart()
             } catch { app.handle(error) }
         }
     }

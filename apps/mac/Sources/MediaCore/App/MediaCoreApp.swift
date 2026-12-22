@@ -120,7 +120,7 @@ struct SettingsView: View {
             }
             Section("Playback") {
                 Toggle("Show subtitles", isOn: $subtitlesOn)
-                LabeledContent("Core Player", value: CoreEngine.version)
+                LabeledContent("Core Player", value: RustPlayer.version)
             }
         }
         .formStyle(.grouped)

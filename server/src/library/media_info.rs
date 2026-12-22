@@ -1,5 +1,5 @@
 //! Picture, sound and chapter details read straight from the file via `coreplayer`
-//! (no `ffprobe` needed). Produces the same `MInfo` JSON shape as `engine/mediainfo.go`
+//! (no `ffprobe` needed). Produces the same `MInfo` JSON shape as the first server
 //! and caches entries in `<state>/mediainfo.json` keyed by path, size and mtime.
 //!
 //! Probing is pure container parsing plus a look at the first packet of the main picture and
@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
-/// Matches `miVersion` in `engine/mediainfo.go` (bumped to 8 for 10-bit/HDR/Atmos/full-lang).
+/// The version the first server wrote, `miVersion` (bumped to 8 for 10-bit/HDR/Atmos/full-lang).
 pub const MI_VERSION: i64 = 8;
 /// Entries of this older version are still shown while the background worker re-reads them.
 pub const MI_LEGACY: i64 = 7;

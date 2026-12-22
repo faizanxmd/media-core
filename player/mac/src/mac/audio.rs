@@ -1,4 +1,4 @@
-//! The engine's `AudioOutput` on CoreAudio: the default output unit (AUHAL) pulls 16-bit PCM
+//! The player's `AudioOutput` on CoreAudio: the default output unit (AUHAL) pulls 16-bit PCM
 //! from a `Ring` in its render callback. The render's host time plus the active output device's
 //! hardware/safety/stream latency is when its first sample is heard, which keeps the picture in
 //! step (`Ring::played`) even over Bluetooth or HDMI.
@@ -220,7 +220,7 @@ extern "C" fn render(
         .filter(|t| t.flags & kAudioTimeStampHostTimeValid != 0)
         .map_or_else(mono_ns, |t| host_ticks_to_ns(t.host_time));
     let host = base_host.saturating_add(shared.latency_ns.load(Ordering::Relaxed));
-    // Never block the audio thread: if the engine holds the lock this instant, play silence.
+    // Never block the audio thread: if the player holds the lock this instant, play silence.
     match shared.ring.try_lock() {
         Ok(mut r) => {
             r.render(out, host);

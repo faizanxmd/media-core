@@ -5,7 +5,7 @@ in the commits and the code.
 
 Rules for all of it: nothing leaves the server (no outside analytics), nothing blocks
 playback, behavioural data is opt-in per profile, unknown failures stay "unknown" (never
-blamed on Wi-Fi), and bytes the engine sent are never read as "watched".
+blamed on Wi-Fi), and bytes the server sent are never read as "watched".
 
 ## 1. Playback diagnostics
 
@@ -15,8 +15,8 @@ blamed on Wi-Fi), and bytes the engine sent are never read as "watched".
 - [x] Engine connection records and `/api/v1/diag` + `/api/v2/diag`, matched by device, path, time
 - [x] Android TV and phone, Mac send reports (web is admin-only: no playback to cover)
 - [x] Web manager System list and `core-engine diag`
-- [x] HTTP (`/api/v1/stream`) sessions in the engine records (range requests folded per device and film)
-- [x] One owner per engine record; device-less records with several candidates marked ambiguous
+- [x] HTTP (`/api/v1/stream`) sessions in the server records (range requests folded per device and film)
+- [x] One owner per server record; device-less records with several candidates marked ambiguous
 - [x] Decoder and audio-output failures as their own causes (`video_decoder`, `audio_decoder`, `audio_output`)
 
 ## 2. Local telemetry
@@ -31,7 +31,7 @@ blamed on Wi-Fi), and bytes the engine sent are never read as "watched".
 ## 3. Reproduce and measure
 
 - [x] Failure report → simulator scenario (commands and timing; network conditions are comments only)
-- [x] Release metrics: startup, seek, engine open, rebuffer ratio, failures; version regressions
+- [x] Release metrics: startup, seek, server open, rebuffer ratio, failures; version regressions
 - [x] Fast targeted check script (`scripts/check-fast.sh`) and agent evals (`scripts/agent-evals.sh`)
 
 ## 4. Data-informed playback

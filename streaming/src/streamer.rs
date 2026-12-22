@@ -47,7 +47,7 @@ const REFUSED_FOR: Duration = Duration::from_secs(10);
 const NEARBY: u64 = 8 << 20;
 
 #[derive(Clone, Debug)]
-pub struct HouseConfig {
+pub struct StreamerConfig {
     /// Where films are kept. None: in memory only.
     pub dir: Option<PathBuf>,
     /// The most the films there may take.
@@ -68,9 +68,9 @@ pub struct HouseConfig {
 /// hour. (Someone measured it; TorBox doesn't say so.)
 const REQUESTS_A_MINUTE: usize = 240;
 
-impl HouseConfig {
-    pub fn new(dir: impl Into<PathBuf>) -> HouseConfig {
-        HouseConfig {
+impl StreamerConfig {
+    pub fn new(dir: impl Into<PathBuf>) -> StreamerConfig {
+        StreamerConfig {
             dir: Some(dir.into()),
             max_bytes: 32 << 30,
             min_free_bytes: 4 << 30,
@@ -82,8 +82,8 @@ impl HouseConfig {
         }
     }
 
-    pub fn in_memory(memory: usize) -> HouseConfig {
-        HouseConfig {
+    pub fn in_memory(memory: usize) -> StreamerConfig {
+        StreamerConfig {
             dir: None,
             max_bytes: 0,
             min_free_bytes: 0,
@@ -107,7 +107,7 @@ pub struct Coverage {
 }
 
 pub(crate) struct Shared {
-    pub cfg: HouseConfig,
+    pub cfg: StreamerConfig,
     state: Mutex<State>,
     /// Something arrived, or a reader has to look again.
     pub arrived: Condvar,
@@ -489,8 +489,8 @@ fn look(shared: &Arc<Shared>, s: &mut State) {
     // Waiting for a reply should take a fifth of a download's time, not most of it.
     let in_time = |secs: f64| secs * s.line.per_hand * 1e6 / 8.0 / PIECE as f64;
     let bite = in_time(s.line.reply) * 4.0;
-    let head_start = in_time(s.line.hello).ceil();
-    let plan = decide::plan(&decide::House {
+    let meanwhile = in_time(s.line.hello).ceil();
+    let plan = decide::plan(&decide::Home {
         films: &films,
         coming: &coming,
         hands: shared.cfg.hands,
@@ -500,7 +500,7 @@ fn look(shared: &Arc<Shared>, s: &mut State) {
         room: space.free,
         closed: space.closed,
         good_bite: (bite as Piece).clamp(1, BIGGEST_BITE),
-        head_start: (head_start as Piece).clamp(1, BIGGEST_BITE),
+        meanwhile: (meanwhile as Piece).clamp(1, BIGGEST_BITE),
     });
     let in_hand: Vec<f64> = films
         .iter()
@@ -572,11 +572,11 @@ fn look(shared: &Arc<Shared>, s: &mut State) {
 
 /// Films from the network, and everyone reading them.
 #[derive(Clone)]
-pub struct House {
+pub struct Streamer {
     shared: Arc<Shared>,
 }
 
-impl House {
+impl Streamer {
     /// Something is on its way, so it matters what the others at home are doing.
     pub fn is_downloading(&self) -> bool {
         !self.shared.lock().jobs.is_empty()
@@ -619,10 +619,10 @@ impl House {
     }
 
     /// A folder that can't be written still gives a house: its films then stay in memory.
-    pub fn new(cfg: HouseConfig) -> House {
+    pub fn new(cfg: StreamerConfig) -> Streamer {
         let now = Instant::now();
         let room = Room::new(cfg.dir.as_deref());
-        House {
+        Streamer {
             shared: Arc::new(Shared {
                 cfg,
                 state: Mutex::new(State {
@@ -657,7 +657,7 @@ impl House {
         }
     }
 
-    pub fn config(&self) -> &HouseConfig {
+    pub fn config(&self) -> &StreamerConfig {
         &self.shared.cfg
     }
 
@@ -1277,10 +1277,10 @@ mod tests {
     #[test]
     fn what_the_viewer_says_goes_before_what_we_would_guess() {
         const MB: u64 = 1 << 20;
-        let house = House::new(HouseConfig::in_memory(1 << 20));
+        let streamer = Streamer::new(StreamerConfig::in_memory(1 << 20));
         let nowhere = "http://127.0.0.1:1/film";
         let key = CacheKey::new("a film", 100 * MB);
-        let film = house.open(key, nowhere, HttpOptions::default()).unwrap();
+        let film = streamer.open(key, nowhere, HttpOptions::default()).unwrap();
         // A key picture every second, a MB each.
         let pictures = (0..100).map(|s| KeyPicture {
             at: s as f64,

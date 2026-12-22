@@ -1,6 +1,6 @@
 //! Just enough JSON for the state files and the apps' API: a value tree, a strict parser and
-//! a compact writer. Objects keep their keys in order, so what goes out reads the way the Go
-//! engine writes it.
+//! a compact writer. Objects keep their keys in order, so what goes out reads the way the
+//! first server wrote it.
 
 use std::fmt::Write as _;
 

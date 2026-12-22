@@ -1,4 +1,4 @@
-//! The sound between the engine and CoreAudio: a bounded queue of 16-bit PCM the engine writes
+//! The sound between the player and CoreAudio: a bounded queue of 16-bit PCM the player writes
 //! into and CoreAudio's render callback reads from, mixed down when the Mac has fewer speakers
 //! than the film has channels.
 //!

@@ -1,4 +1,4 @@
-//! The whole engine on simulated hardware, against a tiny generated clip
+//! The whole player on simulated hardware, against a tiny generated clip
 //! (20 s, 96x64 H.264 with B-frames, 2 s GOPs, AC-3 stereo; `shared/tests/data`).
 
 use crate::common;

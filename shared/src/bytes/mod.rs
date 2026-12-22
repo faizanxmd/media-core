@@ -119,6 +119,6 @@ pub enum Who {
     Copying,
     /// All of it is wanted here, for good. It reads nothing.
     Keeping,
-    /// The engine wants to know something about it, or makes its scrub pictures.
+    /// The server wants to know something about it, or makes its scrub pictures.
     Looking,
 }

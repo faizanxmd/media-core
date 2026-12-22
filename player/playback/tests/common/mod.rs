@@ -3,7 +3,7 @@
 // Each test file uses only some of this.
 #![allow(dead_code)]
 
-use playback::player::{Event, Options, Phase, Player, Prewarm};
+use playback::player::{Event, HeadStart, Options, Phase, Player};
 use playback::sim::{SimConfig, SimPlatform, World};
 use shared::Us;
 use std::sync::{Arc, Mutex};
@@ -38,13 +38,13 @@ pub fn start_on(uri: &str, opts: Options, cfg: SimConfig) -> Run {
     }
 }
 
-/// A simulated device to prewarm on, then play on with `start_prepared`.
+/// A simulated device to get a head start on, then play on with `start_prepared`.
 pub fn sim() -> Arc<SimPlatform> {
     Arc::new(SimPlatform::new(SimConfig::default()))
 }
 
-/// Presses Play on a prewarmed session, on the device it was prewarmed for.
-pub fn start_prepared(pw: Prewarm, platform: Arc<SimPlatform>, opts: Options) -> Run {
+/// Presses Play on a session with a head start, on the device it was opened for.
+pub fn start_prepared(pw: HeadStart, platform: Arc<SimPlatform>, opts: Options) -> Run {
     let world = platform.world.clone();
     let events = Arc::new(Mutex::new(Vec::new()));
     let e = events.clone();

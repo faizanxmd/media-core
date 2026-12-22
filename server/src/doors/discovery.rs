@@ -1,6 +1,6 @@
 //! Finding the server: the apps broadcast `media-core?` over UDP to the API's port, and the
 //! server answers home-network senders with the same JSON as `/api/v1/hello`
-//! (`engine/discover.go`). At most 10 answers a second: a sender's address can be faked.
+//!. At most 10 answers a second: a sender's address can be faked.
 
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};

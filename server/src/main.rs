@@ -51,7 +51,7 @@ fn usage() -> ! {
     exit(2)
 }
 
-/// `core-engine diag [--http addr:port] [--json]`: the playback attempts the engine on this
+/// `core-engine diag [--http addr:port] [--json]`: the playback attempts the server on this
 /// computer knows of, a line each (`CORE_ENGINE_TOKEN` when it needs a key).
 fn diag(mut args: impl Iterator<Item = String>) -> ! {
     let mut addr = "127.0.0.1:8790".to_string();
@@ -193,13 +193,13 @@ fn main() {
                 std::thread::sleep(std::time::Duration::from_secs(12 * 3600));
             });
     }
-    if core.app().ingest.works() {
+    if core.app().filing.works() {
         let bg = core.clone();
         let _ = std::thread::Builder::new()
             .name("core-engine-ingest".into())
             .spawn(move || loop {
                 std::thread::sleep(std::time::Duration::from_secs(1));
-                bg.app().poll_ingest();
+                bg.app().poll_filing();
             });
     }
     if core.app().state.is_some() {

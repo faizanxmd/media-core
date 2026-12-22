@@ -1,5 +1,5 @@
-//! Reading titles, years, seasons and episode numbers out of library names, exactly as the Go
-//! engine does (`engine/catalog.go`, `engine/naming.go`), written without regular expressions.
+//! Reading titles, years, seasons and episode numbers out of library names, exactly as the
+//! first server did, written without regular expressions.
 
 /// Go's `\b` word characters (ASCII).
 fn word(b: u8) -> bool {
@@ -76,7 +76,7 @@ fn opt_sep(s: &[u8], i: usize) -> impl Iterator<Item = usize> {
 }
 
 /// Season and episode from a file name; `named` when the season came from the name
-/// (S00 specials included). See `epParts` in `engine/naming.go`.
+/// (S00 specials included).
 pub fn ep_parts(name: &str) -> (i32, i32, bool) {
     let s: Vec<u8> = name
         .bytes()

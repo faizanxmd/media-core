@@ -21,7 +21,7 @@ struct PendingProgress: Codable, Equatable {
         ["id": id, "pos": pos, "dur": dur, "ended": ended, "session": session, "seq": seq, "at": at]
     }
 
-    /// The final engine snapshot can be a fraction of a second ahead of the pause.
+    /// The player's final snapshot can be a fraction of a second ahead of the pause.
     func matchesStop(id: String, position: Int64, ended: Bool) -> Bool {
         self.id == id && self.ended == ended && (ended || abs(pos - position) < 1_000)
     }

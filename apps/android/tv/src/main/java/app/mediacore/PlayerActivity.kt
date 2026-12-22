@@ -44,7 +44,7 @@ import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
 import androidx.media3.ui.SubtitleView
 import app.mediacore.player.CorePlayer
-import app.mediacore.player.CorePrewarm
+import app.mediacore.player.HeadStart
 import app.mediacore.common.Api
 import app.mediacore.common.PlaybackReports
 import app.mediacore.common.Viewer
@@ -64,7 +64,7 @@ import java.util.Locale
 import kotlin.math.abs
 
 /**
- * Direct play only, with Core Player (our own engine, player/): the original file comes from the
+ * Direct play only, with Core Player (our own, player/): the original file comes from the
  * server as packets over core:// (or as bytes over HTTP from a server without core-engine) and is
  * decoded on the device. The server never transcodes. If Core Player can't play a file, the error
  * says so: there is no other player behind it.
@@ -117,7 +117,7 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
     private var uiWarningSince = 0L // when a TV warning note became visible (0 when hidden)
     private var uiWarningKind: String? = null
     private var uiFreezeSince = 0L // when silentFreeze became active (0 when not frozen)
-    private var warmedNext: String? = null // the next episode's address, made ready near the end (CorePrewarm)
+    private var warmedNext: String? = null // the next episode's address, made ready near the end (HeadStart)
     private val retryRun = Runnable {
         if (released || st.error != null) return@Runnable
         val pos = player.currentPosition.coerceAtLeast(0L)
@@ -234,7 +234,7 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
             if (bufferSince == 0L) bufferSince = now
             val waited = now - bufferSince
             // Never blame "slow connection" or "can't reach" from elapsed buffering alone:
-            // only confirmed network trouble from the engine names the network, and only the server's own word the internet.
+            // only confirmed network trouble from the Rust player names the network, and only the server's own word the internet.
             val (note, kind) = when {
                 player.networkTrouble -> if (waited >= 10_000L) {
                     "Can't reach ${Api.name} · Retrying…" to "unreachable"
@@ -312,7 +312,7 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         if (dur <= 0 || !st.firstFrame || st.error != null) return
         val left = dur - pos
         warmedNext?.let {
-            if (left > NEXT_WARM_MS + 30_000L) { CorePrewarm.cancel(it); warmedNext = null }
+            if (left > NEXT_WARM_MS + 30_000L) { HeadStart.cancel(it); warmedNext = null }
             return
         }
         if (left > NEXT_WARM_MS || !player.hasNextMediaItem()) return
@@ -323,14 +323,14 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         if (uri.scheme == "file" || !CorePlayer.canOpen(uri)) return // a downloaded copy needs no warming
         warmedNext = uri.toString()
         // the next episode opens with these same choices (CorePlayer clears only the per-track overrides)
-        CorePrewarm.warm(this, uri.toString(), 0, { authLines(uri) }, CorePlayer.prefLines(player.trackSelectionParameters), CorePlayer.sidecarLines(media))
+        HeadStart.warm(this, uri.toString(), 0, { authLines(uri) }, CorePlayer.prefLines(player.trackSelectionParameters), CorePlayer.sidecarLines(media))
     }
 
     /** Lets the next episode's session go, unless [keep] is the address now playing (the player took it over). */
     private fun dropWarmNext(keep: String? = null) {
         val w = warmedNext ?: return
         warmedNext = null
-        if (w != keep) CorePrewarm.cancel(w)
+        if (w != keep) HeadStart.cancel(w)
     }
 
     /** Skip Intro inside the intro; the next-episode card in the credits / last 40 s of an episode. */
@@ -1599,15 +1599,15 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         /**
          * Instant start: makes [item] ready to play from where Play would start it, in the background, so pressing
          * Play brings the picture up at once (the player takes this session over). Returns the address warmed, for
-         * [CorePrewarm.cancel] when the page closes without Play; null when there's nothing to warm (a downloaded copy).
+         * [HeadStart.cancel] when the page closes without Play; null when there's nothing to warm (a downloaded copy).
          */
-        suspend fun prewarm(ctx: Context, item: Item, fromStart: Boolean = false): String? {
+        suspend fun giveHeadStart(ctx: Context, item: Item, fromStart: Boolean = false): String? {
             if (Api.base.isEmpty() || kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { Offline.localVideo(item.id) != null }) return null
             val media = itemFor(item.raw, null)
             val uri = media.localConfiguration?.uri ?: return null
             if (!CorePlayer.canOpen(uri)) return null
             val params = languageParams(ctx, item.raw, TrackSelectionParameters.getDefaults(ctx))
-            CorePrewarm.warm(ctx, uri.toString(), startPos(item, fromStart), { authLines(uri) }, CorePlayer.prefLines(params), CorePlayer.sidecarLines(media))
+            HeadStart.warm(ctx, uri.toString(), startPos(item, fromStart), { authLines(uri) }, CorePlayer.prefLines(params), CorePlayer.sidecarLines(media))
             return uri.toString()
         }
 

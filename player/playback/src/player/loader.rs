@@ -30,7 +30,7 @@ impl Roles {
     }
 }
 
-/// A seek a `Prewarm` already made: the keyframe it landed on and what it read from there.
+/// A seek a `HeadStart` already made: the keyframe it landed on and what it read from there.
 pub(super) struct Primed {
     pub keyframe: Us,
     pub packets: Vec<Packet>,

@@ -6,7 +6,7 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
-// What both apps need to talk to the engine: its API, the data it returns, offline copies, scrub pictures.
+// What both apps need to talk to the server: its API, the data it returns, offline copies, scrub pictures.
 // Screens and the player stay in each app.
 android {
     namespace = "app.mediacore.common"

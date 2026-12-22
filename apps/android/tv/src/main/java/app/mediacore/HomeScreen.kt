@@ -638,7 +638,7 @@ fun span(ms: Long): String {
 /** "44 m left", "2 h 4 m left". */
 fun leftWords(ms: Long): String = if (ms < 60_000) "less than a minute left" else span(ms) + " left"
 
-/** The engine's ETA ("1h05m", "12m30s", "40s") the way the boards say it: "about 12 m left". */
+/** The server's ETA ("1h05m", "12m30s", "40s") the way the boards say it: "about 12 m left". */
 fun etaText(eta: String): String? {
     if (eta.isBlank()) return null
     val h = Regex("(\\d+)h").find(eta)?.groupValues?.get(1)?.toLong() ?: 0

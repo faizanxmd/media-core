@@ -184,7 +184,7 @@ The check compares SVG content and decoded PNG pixels. Different system Cairo ve
 
 - Android TV and phone share the core library resources. The adaptive foreground uses a 62 dp canvas within 108 dp, with a separate graphite background. The five launcher aliases link to the same MainActivity. Keep their names aligned with the Android Accent enum. Only Mulberry starts enabled. Deep links and sharing stay on the activity. Changes wait half a second for TV navigation to settle. Android 13 and later switch aliases together. Earlier versions enable the new alias first. Launcher caching can delay updates, some home screens may remove a pinned shortcut, and some TV launchers use the packaged banner.
 - Mac uses the same PNGs through SwiftPM during development and the application resources when packaged. The Mac build turns the 1024 px icon into an icon set with the system tools. AppKit changes the running Dock tile. Finder and the pinned icon after quitting use the packaged Mulberry artwork. Run `swift macos/scripts/preview-dock.swift` on a Mac to cycle through all five colours in the Dock without building or installing the app.
-- The Rust server embeds the palette, Horizon and Studio in the manager response. No external asset host or additional request is needed. Rebuild the engine after changing those files.
+- The Rust server embeds the palette, Horizon and Studio in the manager response. No external asset host or additional request is needed. Rebuild the server after changing those files.
 
 ## Release checks
 

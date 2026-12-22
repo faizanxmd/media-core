@@ -1,7 +1,7 @@
 //! The Film Store: the pieces of films that are here, on disk or waiting in memory to be
 //! written, and the room there is for more.
 //!
-//! A film being open or closed makes no difference to its files (`sparse`): what arrived once
+//! A film being open or closed makes no difference to its files (`film_file`): what arrived once
 //! is there the next time. Films nobody has open give up their room when it is needed, the one
 //! unused for longest first, its scrub picture bytes before anything watched.
 

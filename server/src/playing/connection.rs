@@ -40,7 +40,7 @@ struct Tracker {
     stored: Option<Stored>,
     last: Option<Instant>,
     /// Picked keyframes for the scrub strip, kept as they pass (cloud files).
-    thumbs: Option<capture::Session>,
+    pictures: Option<capture::Session>,
 }
 
 /// How often a stream tells the gate where its viewer is.
@@ -53,7 +53,7 @@ impl Tracker {
     }
 
     fn packet(&mut self, p: &Packet) {
-        if let Some(t) = &mut self.thumbs {
+        if let Some(t) = &mut self.pictures {
             t.packet(p);
         }
         if self.last.is_some_and(|t| t.elapsed() < TRACK_EVERY) {
@@ -66,7 +66,7 @@ impl Tracker {
 
     /// After a seek the next packet is reported at once.
     fn seeked(&mut self) {
-        if let Some(t) = &mut self.thumbs {
+        if let Some(t) = &mut self.pictures {
             t.seeked();
         }
         self.last = None;
@@ -106,7 +106,7 @@ pub fn features() -> u32 {
     let mut f = protocol::FEATURE_SEEK_EXACT
         | protocol::FEATURE_DV_P81
         | protocol::FEATURE_REREAD
-        | protocol::FEATURE_PREWARM_IDLE
+        | protocol::FEATURE_HEAD_START_IDLE
         | protocol::FEATURE_SCRUB_HINT
         | protocol::FEATURE_WAITS
         | protocol::FEATURE_VIEWER_AT;
@@ -186,7 +186,7 @@ impl Reread {
 /// What the request reader hands the sender.
 #[derive(Default)]
 struct Requests {
-    prewarm_idle: bool,
+    head_start_idle: bool,
     /// Only the latest seek or scrub matters.
     seek: Option<(u64, Us, Ask)>,
     /// What the latest seek re-reads, when it was a REREAD.
@@ -208,7 +208,7 @@ struct Requests {
 
 impl Requests {
     fn asked(&self) -> bool {
-        self.prewarm_idle
+        self.head_start_idle
             || self.seek.is_some()
             || self.select.is_some()
             || !self.transforms.is_empty()
@@ -350,7 +350,7 @@ fn serve(shared: &Arc<Shared>, conn_id: u64, sock: &TcpStream) -> Result<()> {
         entry.film = Some(film.name.clone());
     }
     let from_torbox = film.place.is_torbox();
-    // A stream counts as playing while loading or playing, except at a ready prewarm boundary.
+    // A stream counts as playing while loading or playing, except at a ready head start boundary.
     let kind = if from_torbox {
         StreamKind::CloudCore
     } else {
@@ -403,8 +403,8 @@ fn serve(shared: &Arc<Shared>, conn_id: u64, sock: &TcpStream) -> Result<()> {
     start.warmth = warmth.name();
     start.source_ms = Some(source_at.elapsed().as_millis() as u64);
     // The keyframes playback reads of a TorBox film also make its scrub strip.
-    let thumbs = film.file_id.as_ref().filter(|_| stored.is_some());
-    let thumbs = thumbs.and_then(|file_id| {
+    let pictures = film.file_id.as_ref().filter(|_| stored.is_some());
+    let pictures = pictures.and_then(|file_id| {
         let man = &media.manifest;
         let len = src.len().unwrap_or(0);
         app.thumb_capture
@@ -415,7 +415,7 @@ fn serve(shared: &Arc<Shared>, conn_id: u64, sock: &TcpStream) -> Result<()> {
         from_torbox,
         stored,
         last: None,
-        thumbs,
+        pictures,
     };
     let manifest = media.manifest.clone();
     let n = protocol::write_server(
@@ -576,7 +576,7 @@ fn requests(
                     q.outage = Some(saved);
                 }
                 Ok(ClientMsg::TellWaits) => wants_waits.store(true, Ordering::Relaxed),
-                Ok(ClientMsg::PrewarmIdle(idle)) => q.prewarm_idle = idle,
+                Ok(ClientMsg::HeadStartIdle(idle)) => q.head_start_idle = idle,
                 Ok(ClientMsg::Select { tracks }) => q.select = Some(tracks),
                 Ok(ClientMsg::Transform { track, kind }) => q.transforms.push((track, kind)),
                 Ok(ClientMsg::Ack { received }) => {
@@ -605,7 +605,7 @@ fn requests(
 }
 
 /// Streams packets, looking at the inbox between every two, and only while the window has
-/// room (`flow`).
+/// room (`pace`).
 fn send(
     shared: &Shared,
     conn_id: u64,
@@ -635,7 +635,7 @@ fn send(
     // The furthest file position read in the current stream: a REREAD carries it on past
     // there, the player having kept everything up to it.
     let mut read_upto = 0u64;
-    let mut flow = pace::Flow::new(shared.window, Instant::now());
+    let mut pace = pace::Pace::new(shared.window, Instant::now());
     // Counted locally, added to the shared stats now and then.
     let mut local = Stats::default();
     let flush_stats = |local: &mut Stats| {
@@ -680,9 +680,9 @@ fn send(
             let (seek, select, transforms, pcm_ready, rereads, outage) = {
                 let mut q = inbox.lock();
                 if let Some((n, at)) = q.ack.take() {
-                    flow.ack(n, at);
+                    pace.ack(n, at);
                 }
-                let blocked = streaming && !flow.open();
+                let blocked = streaming && !pace.open();
                 if !q.asked() && (!streaming || blocked) {
                     // Nothing to send, or no room: what is gathered goes out (the player
                     // can't acknowledge bytes still here), then wait for a request or an ACK.
@@ -705,26 +705,26 @@ fn send(
                     w.flush()?;
                     return Ok(());
                 }
-                if q.prewarm_idle {
+                if q.head_start_idle {
                     // Flush before releasing the playback gate. Keep the demuxer,
                     // transforms and flow window intact, including any pending ACK.
                     drop(q);
                     w.flush()?;
                     flush_stats(&mut local);
                     q = inbox.lock();
-                    if q.prewarm_idle && !q.closed {
+                    if q.head_start_idle && !q.closed {
                         src.reads_as(Who::Ready);
-                        tracker.guard.prewarm_idle(true);
+                        tracker.guard.head_start_idle(true);
                         shared
                             .app
                             .diag
                             .engine_event(conn_id, "prewarm_idle", String::new());
-                        while q.prewarm_idle && !q.closed {
+                        while q.head_start_idle && !q.closed {
                             q = inbox.cv.wait(q).unwrap_or_else(|p| p.into_inner());
                         }
                         if !q.closed {
                             src.reads_as(Who::Watching);
-                            tracker.guard.prewarm_idle(false);
+                            tracker.guard.head_start_idle(false);
                             shared.app.diag.engine_event(
                                 conn_id,
                                 "prewarm_takeover",
@@ -748,13 +748,13 @@ fn send(
             if let Some(saved) = outage {
                 let n = protocol::write_server(w, &ServerMsg::Outage { saved })? as u64;
                 w.flush()?;
-                flow.sent_bytes(n, Instant::now());
+                pace.sent_bytes(n, Instant::now());
                 local.bytes_out += n;
             }
             for (track, kind) in transforms {
                 match changes.add(media, track, kind) {
                     Ok(()) => local.transforms += 1,
-                    Err(e) => error(w, gen, &e, &mut local, &mut flow)?,
+                    Err(e) => error(w, gen, &e, &mut local, &mut pace)?,
                 }
             }
             if let Some(tracks) = select {
@@ -778,7 +778,7 @@ fn send(
                 // Sound decoded since: it goes now, whatever the window says (it is what
                 // was read within it, coming out a little later).
                 for p in changes.ready(&mut local) {
-                    put(w, gen, &p, &mut flow, &mut local, &media_bytes)?;
+                    put(w, gen, &p, &mut pace, &mut local, &media_bytes)?;
                 }
             }
             if let Some((g, to, Ask::Scrub)) = seek {
@@ -818,11 +818,11 @@ fn send(
                             None => n += protocol::write_server(w, &ServerMsg::Eof { gen })? as u64,
                         }
                         w.flush()?;
-                        flow.sent_bytes(n, Instant::now());
-                        local.max_in_flight = local.max_in_flight.max(flow.in_flight());
+                        pace.sent_bytes(n, Instant::now());
+                        local.max_in_flight = local.max_in_flight.max(pace.in_flight());
                         local.bytes_out += n;
                     }
-                    Err(e) => error(w, gen, &e, &mut local, &mut flow)?,
+                    Err(e) => error(w, gen, &e, &mut local, &mut pace)?,
                 }
                 flush_stats(&mut local);
                 continue;
@@ -852,7 +852,7 @@ fn send(
                         // The answer never waits for the window, and goes out at once.
                         let n = protocol::write_server(w, &msg)? as u64;
                         w.flush()?;
-                        flow.sent_bytes(n, Instant::now());
+                        pace.sent_bytes(n, Instant::now());
                         local.bytes_out += n;
                         streaming = true;
                     }
@@ -862,11 +862,11 @@ fn send(
                             continue;
                         }
                         drop(q);
-                        error(w, gen, &Error::Cancelled, &mut local, &mut flow)?;
+                        error(w, gen, &Error::Cancelled, &mut local, &mut pace)?;
                         streaming = false;
                     }
                     Err(e) => {
-                        error(w, gen, &e, &mut local, &mut flow)?;
+                        error(w, gen, &e, &mut local, &mut pace)?;
                         streaming = false;
                     }
                 }
@@ -874,7 +874,7 @@ fn send(
                 flush_stats(&mut local);
                 continue;
             }
-            if !streaming || !flow.open() {
+            if !streaming || !pace.open() {
                 continue;
             }
             match media.read() {
@@ -904,7 +904,7 @@ fn send(
                         }
                     }
                     for p in changes.pass(p, &mut local) {
-                        put(w, gen, &p, &mut flow, &mut local, &media_bytes)?;
+                        put(w, gen, &p, &mut pace, &mut local, &media_bytes)?;
                     }
                     if local.packets_out >= 256 {
                         flush_stats(&mut local);
@@ -913,10 +913,10 @@ fn send(
                 Err(Error::Eof) => {
                     // The decoders' last sound first.
                     for p in changes.finish(&mut local) {
-                        put(w, gen, &p, &mut flow, &mut local, &media_bytes)?;
+                        put(w, gen, &p, &mut pace, &mut local, &media_bytes)?;
                     }
                     let n = protocol::write_server(w, &ServerMsg::Eof { gen })? as u64;
-                    flow.sent_bytes(n, Instant::now());
+                    pace.sent_bytes(n, Instant::now());
                     local.bytes_out += n;
                     streaming = false;
                 }
@@ -926,11 +926,11 @@ fn send(
                         continue;
                     }
                     drop(q);
-                    error(w, gen, &Error::Cancelled, &mut local, &mut flow)?;
+                    error(w, gen, &Error::Cancelled, &mut local, &mut pace)?;
                     streaming = false;
                 }
                 Err(e) => {
-                    error(w, gen, &e, &mut local, &mut flow)?;
+                    error(w, gen, &e, &mut local, &mut pace)?;
                     streaming = false;
                 }
             }
@@ -993,14 +993,14 @@ fn put(
     w: &mut Out,
     gen: u64,
     p: &Packet,
-    flow: &mut pace::Flow,
+    pace: &mut pace::Pace,
     local: &mut Stats,
     media_bytes: &AtomicU64,
 ) -> Result<()> {
     let n = protocol::write_packet(w, gen, p)? as u64;
     media_bytes.fetch_add(p.data.len() as u64, Ordering::Relaxed);
-    flow.sent_bytes(n, Instant::now());
-    local.max_in_flight = local.max_in_flight.max(flow.in_flight());
+    pace.sent_bytes(n, Instant::now());
+    local.max_in_flight = local.max_in_flight.max(pace.in_flight());
     local.bytes_out += n;
     local.packets_out += 1;
     let e = local.by_track.entry(p.track).or_default();
@@ -1136,7 +1136,7 @@ impl Changes {
     }
 }
 
-fn error(w: &mut Out, gen: u64, e: &Error, local: &mut Stats, flow: &mut pace::Flow) -> Result<()> {
+fn error(w: &mut Out, gen: u64, e: &Error, local: &mut Stats, pace: &mut pace::Pace) -> Result<()> {
     let n = protocol::write_server(
         w,
         &ServerMsg::Error {
@@ -1146,7 +1146,7 @@ fn error(w: &mut Out, gen: u64, e: &Error, local: &mut Stats, flow: &mut pace::F
         },
     )? as u64;
     w.flush()?;
-    flow.sent_bytes(n, Instant::now());
+    pace.sent_bytes(n, Instant::now());
     local.bytes_out += n;
     Ok(())
 }

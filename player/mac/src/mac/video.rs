@@ -1,7 +1,7 @@
-//! The engine's `VideoDecoder` on VideoToolbox.
+//! The player's `VideoDecoder` on VideoToolbox.
 //!
 //! Pictures are decoded asynchronously and come back on VideoToolbox's thread into a queue
-//! the engine takes them from. Each picture is kept under an index until the engine shows it
+//! the player takes them from. Each picture is kept under an index until the player shows it
 //! (`release` with a time: the app gets the CVPixelBuffer and the host time to show it at) or
 //! drops it. A flush bumps a generation, so pictures still in flight from before it are thrown
 //! away when they arrive.
@@ -30,7 +30,7 @@ const REORDER_DEPTH: usize = 6;
 /// scrub or a short pause), flush whatever is in the reorder buffer. Well above normal
 /// 24 fps frame intervals (41.7 ms) and Wi-Fi jitter so future P-frames never flush early.
 const REORDER_IDLE: Duration = Duration::from_millis(300);
-/// Decode errors in a row before the decoder reports itself broken (the engine replaces it).
+/// Decode errors in a row before the decoder reports itself broken (the player replaces it).
 const MAX_ERRORS: u32 = 30;
 
 /// A decoded picture: one CVPixelBuffer reference, released on drop.

@@ -5,7 +5,7 @@ use crate::util;
 
 use common::*;
 use playback::player::{Options, Phase, Prefs, SeekMode};
-use playback::source::CoreStreamDemuxer;
+use playback::source::ProtocolDemuxer;
 use shared::bytes::{ByteSource, HttpOptions};
 use shared::container::Demuxer;
 use shared::{Error, Us};
@@ -180,7 +180,7 @@ fn select_filters_on_the_server() {
     let lib = Library::new();
     lib.add("clip.mkv", FILM);
     let srv = lib.serve();
-    let mut d = CoreStreamDemuxer::open(&srv.url(FILM), HttpOptions::default()).unwrap();
+    let mut d = ProtocolDemuxer::open(&srv.url(FILM), HttpOptions::default()).unwrap();
     d.select(&[1]);
     assert_eq!(d.seek(Us::ZERO).unwrap(), Us::from_ms(5));
     let mut n = 0;
@@ -292,7 +292,7 @@ fn a_reconnect_picks_up_the_same_packets() {
     let lib = Library::new();
     lib.add("clip.mkv", FILM);
     let srv = lib.serve();
-    let all = |d: &mut CoreStreamDemuxer| {
+    let all = |d: &mut ProtocolDemuxer| {
         let mut v = Vec::new();
         loop {
             match d.read() {
@@ -302,7 +302,7 @@ fn a_reconnect_picks_up_the_same_packets() {
             }
         }
     };
-    let mut d = CoreStreamDemuxer::open(&srv.url(FILM), HttpOptions::default()).unwrap();
+    let mut d = ProtocolDemuxer::open(&srv.url(FILM), HttpOptions::default()).unwrap();
     d.seek(Us::from_secs(6)).unwrap();
     let clean = all(&mut d);
     d.seek(Us::from_secs(6)).unwrap();
@@ -347,14 +347,14 @@ fn a_reconnect_to_a_swapped_file_fails() {
         eprintln!("no ffmpeg here: skipped");
         return;
     }
-    let mut d = CoreStreamDemuxer::open(&srv.url(FILM), HttpOptions::default()).unwrap();
+    let mut d = ProtocolDemuxer::open(&srv.url(FILM), HttpOptions::default()).unwrap();
     let before = d.info().clone();
     d.seek(Us::from_secs(2)).unwrap();
     d.read().unwrap();
     std::thread::sleep(Duration::from_millis(20));
     std::fs::rename(&swapped, lib.root.join(FILM)).unwrap();
     // What the old check looked at is the same.
-    let other = CoreStreamDemuxer::open(&srv.url(FILM), HttpOptions::default()).unwrap();
+    let other = ProtocolDemuxer::open(&srv.url(FILM), HttpOptions::default()).unwrap();
     assert_eq!(other.info().tracks.len(), before.tracks.len());
     assert_eq!(other.info().duration, before.duration);
     assert_ne!(other.info().tracks[0].kind, before.tracks[0].kind);
@@ -386,7 +386,7 @@ fn a_wrong_key_is_refused() {
     };
     let t = Instant::now();
     for bad in [None, Some("Bearer wrong"), Some("made-up-token")] {
-        match CoreStreamDemuxer::open(&srv.url(FILM), with(bad)) {
+        match ProtocolDemuxer::open(&srv.url(FILM), with(bad)) {
             Err(Error::Refused(_)) => {}
             Err(e) => panic!("{bad:?}: {e}"),
             Ok(_) => panic!("{bad:?} was let in"),
@@ -396,7 +396,7 @@ fn a_wrong_key_is_refused() {
         t.elapsed() < Duration::from_secs(1),
         "refusals are not retried"
     );
-    assert!(CoreStreamDemuxer::open(&srv.url(FILM), with(Some("Bearer made-up-token"))).is_ok());
+    assert!(ProtocolDemuxer::open(&srv.url(FILM), with(Some("Bearer made-up-token"))).is_ok());
     assert_eq!(srv.stats().refused, 3);
 
     // The player says so and stops.
@@ -430,7 +430,7 @@ fn paths_outside_the_library_are_refused() {
         "/missing.mkv",
         "/Movies",
     ] {
-        match CoreStreamDemuxer::open(&format!("{base}{path}"), HttpOptions::default()) {
+        match ProtocolDemuxer::open(&format!("{base}{path}"), HttpOptions::default()) {
             Err(Error::Refused(_)) => {}
             Err(e) => panic!("{path}: {e}"),
             Ok(_) => panic!("{path} was served"),
@@ -440,7 +440,7 @@ fn paths_outside_the_library_are_refused() {
     {
         std::os::unix::fs::symlink(lib.dir.join("outside.mkv"), lib.root.join("link.mkv")).unwrap();
         assert!(matches!(
-            CoreStreamDemuxer::open(&format!("{base}/link.mkv"), HttpOptions::default()),
+            ProtocolDemuxer::open(&format!("{base}/link.mkv"), HttpOptions::default()),
             Err(Error::Refused(_))
         ));
     }
@@ -462,7 +462,7 @@ fn a_second_open_is_served_warm() {
     .unwrap()
     .pos;
     let t = Instant::now();
-    let mut d = CoreStreamDemuxer::open(&srv.url(FILM), HttpOptions::default()).unwrap();
+    let mut d = ProtocolDemuxer::open(&srv.url(FILM), HttpOptions::default()).unwrap();
     let cold = t.elapsed();
     // Used: sought and filtered.
     d.select(&[1]);
@@ -470,7 +470,7 @@ fn a_second_open_is_served_warm() {
     d.read().unwrap();
     drop(d);
     let t = Instant::now();
-    let mut d = CoreStreamDemuxer::open(&srv.url(FILM), HttpOptions::default()).unwrap();
+    let mut d = ProtocolDemuxer::open(&srv.url(FILM), HttpOptions::default()).unwrap();
     let warm = t.elapsed();
     eprintln!("open: cold {cold:?}, warm {warm:?}");
     let s = srv.stats();
@@ -505,7 +505,7 @@ fn no_server_fails_after_retrying() {
     let url = format!("core://{}/x.mkv", l.local_addr().unwrap());
     drop(l);
     let t = Instant::now();
-    let e = CoreStreamDemuxer::open(&url, HttpOptions::default())
+    let e = ProtocolDemuxer::open(&url, HttpOptions::default())
         .err()
         .unwrap();
     assert!(e.is_transient(), "{e}");
@@ -544,7 +544,7 @@ fn the_client_acks_its_way_through_a_tight_window() {
     )
     .unwrap();
     let want = every_packet(file.as_mut());
-    let mut d = CoreStreamDemuxer::open(&srv.url(FILM), HttpOptions::default()).unwrap();
+    let mut d = ProtocolDemuxer::open(&srv.url(FILM), HttpOptions::default()).unwrap();
     assert!(every_packet(&mut d) == want);
     // Again after seeks back and forth, on the same connection.
     for to in [12_000, 3_000, 17_000, 0] {
@@ -570,7 +570,7 @@ fn a_full_queue_holds_the_server_back_by_one_window() {
         read_ahead: 0,
         ..HttpOptions::default()
     };
-    let mut d = CoreStreamDemuxer::open(&srv.url(FILM), opts).unwrap();
+    let mut d = ProtocolDemuxer::open(&srv.url(FILM), opts).unwrap();
     d.seek(Us::ZERO).unwrap();
     std::thread::sleep(Duration::from_millis(400));
     let held = srv.stats().bytes_out;
@@ -617,7 +617,7 @@ fn a_reconnect_starts_a_fresh_window() {
     let lib = Library::new();
     lib.add("dual.mkv", FILM);
     let srv = lib.serve_with(tight);
-    let mut d = CoreStreamDemuxer::open(&srv.url(FILM), HttpOptions::default()).unwrap();
+    let mut d = ProtocolDemuxer::open(&srv.url(FILM), HttpOptions::default()).unwrap();
     d.seek(Us::ZERO).unwrap();
     for _ in 0..50 {
         d.read().unwrap();
@@ -636,9 +636,9 @@ fn a_second_viewer_gets_a_fork_and_reads_nothing_to_open() {
     let lib = Library::new();
     lib.add("clip.mkv", FILM);
     let srv = lib.serve();
-    let mut a = CoreStreamDemuxer::open(&srv.url(FILM), HttpOptions::default()).unwrap();
+    let mut a = ProtocolDemuxer::open(&srv.url(FILM), HttpOptions::default()).unwrap();
     // While the first holds its copy, a second viewer (or a reconnect) opens the film.
-    let mut b = CoreStreamDemuxer::open(&srv.url(FILM), HttpOptions::default()).unwrap();
+    let mut b = ProtocolDemuxer::open(&srv.url(FILM), HttpOptions::default()).unwrap();
     let s = srv.stats();
     assert_eq!((s.opens_cold, s.opens_forked), (1, 1), "{s:?}");
     assert_eq!(a.info(), b.info());
@@ -661,7 +661,7 @@ fn warming_a_film_makes_its_first_open_quick() {
         srv.warm("Movies/missing.mkv"),
         Err(Error::Refused(_))
     ));
-    let mut d = CoreStreamDemuxer::open(&srv.url(FILM), HttpOptions::default()).unwrap();
+    let mut d = ProtocolDemuxer::open(&srv.url(FILM), HttpOptions::default()).unwrap();
     let s = srv.stats();
     assert_eq!((s.opens_cold, s.opens_forked), (0, 1), "{s:?}");
     assert!(every_packet(&mut d).len() > 500);
@@ -677,7 +677,7 @@ fn a_changed_file_is_parsed_again() {
     // The file is replaced (a better copy downloaded): the cached parse must not be used.
     std::thread::sleep(Duration::from_millis(20));
     std::fs::copy(data("dual.mkv"), lib.root.join(FILM)).unwrap();
-    let d = CoreStreamDemuxer::open(&srv.url(FILM), HttpOptions::default()).unwrap();
+    let d = ProtocolDemuxer::open(&srv.url(FILM), HttpOptions::default()).unwrap();
     assert_eq!(d.info().tracks.len(), 3);
     let s = srv.stats();
     assert_eq!((s.opens_cold, s.opens_forked), (1, 0), "{s:?}");
@@ -703,7 +703,7 @@ fn a_reread_sends_the_new_sound_alone_then_carries_on() {
     lib.add("dual.mkv", FILM);
     let srv = lib.serve();
     let film = lib.root.join(FILM);
-    let mut d = CoreStreamDemuxer::open(&srv.url(FILM), HttpOptions::default()).unwrap();
+    let mut d = ProtocolDemuxer::open(&srv.url(FILM), HttpOptions::default()).unwrap();
     assert!(d.can_reread());
     // Playing with the English sound: the picture read to 9 s.
     d.select(&[0, 1]);
@@ -846,7 +846,7 @@ fn a_nested_reread_keeps_the_kept_pictures() {
     lib.add("dual.mkv", FILM);
     let srv = lib.serve();
     let film = lib.root.join(FILM);
-    let mut d = CoreStreamDemuxer::open(&srv.url(FILM), HttpOptions::default()).unwrap();
+    let mut d = ProtocolDemuxer::open(&srv.url(FILM), HttpOptions::default()).unwrap();
     d.select(&[0, 1]);
     d.seek(Us::ZERO).unwrap();
     let mut after = 0u64;

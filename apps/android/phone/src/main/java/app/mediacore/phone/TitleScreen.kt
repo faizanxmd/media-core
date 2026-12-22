@@ -73,7 +73,7 @@ import app.mediacore.common.Offline
 import app.mediacore.common.Person
 import app.mediacore.common.hm
 import app.mediacore.common.objects
-import app.mediacore.player.CorePrewarm
+import app.mediacore.player.HeadStart
 import coil3.compose.AsyncImage
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -116,9 +116,9 @@ fun TitleScreen(nav: Nav, id: String) {
     val queue = remember(main) { episodeQueue(main) }
     val target = if (show || main.type == "season") upNext ?: queue.firstOrNull() else main
     LaunchedEffect(target?.id) {
-        val warmed = target?.let { PlayerActivity.prewarm(ctx, it) }
+        val warmed = target?.let { PlayerActivity.giveHeadStart(ctx, it) }
         if (warmed != null) {
-            try { kotlinx.coroutines.awaitCancellation() } finally { CorePrewarm.cancel(warmed) }
+            try { kotlinx.coroutines.awaitCancellation() } finally { HeadStart.cancel(warmed) }
         }
     }
     val play = { fromStart: Boolean ->

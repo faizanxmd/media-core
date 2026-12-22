@@ -1,6 +1,6 @@
 #!/usr/bin/env swift
 // Run with "swift apps/mac/scripts/preview-dock.swift" from the checkout.
-// Only this process's Dock tile changes. No install, settings or engine required.
+// Only this process's Dock tile changes. No install, settings or server required.
 import AppKit
 
 let directory = URL(fileURLWithPath: #filePath).deletingLastPathComponent()

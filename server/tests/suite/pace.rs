@@ -1,4 +1,4 @@
-//! Flow control on the wire: a hand-driven client that ACKs exactly when told, against a
+//! Pace control on the wire: a hand-driven client that ACKs exactly when told, against a
 //! real server with the tightest window it allows.
 
 use crate::util;

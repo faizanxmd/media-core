@@ -1,4 +1,4 @@
-//! How much one connection may have in flight (`core-stream` flow control, see
+//! How much one connection may have in flight (the Protocol's flow control, see
 //! `shared::protocol`).
 //!
 //! Enough must be in flight to keep the network busy, and no more: everything in flight when
@@ -103,7 +103,7 @@ struct Mark {
 
 /// One connection's flow control.
 #[derive(Debug)]
-pub struct Flow {
+pub struct Pace {
     bounds: Window,
     window: u64,
     sent: u64,
@@ -148,10 +148,10 @@ struct Probe {
     active: Option<(u64, f64, u32)>,
 }
 
-impl Flow {
-    pub fn new(bounds: Window, now: Instant) -> Flow {
+impl Pace {
+    pub fn new(bounds: Window, now: Instant) -> Pace {
         let bounds = bounds.sane();
-        Flow {
+        Pace {
             bounds,
             window: bounds.min,
             sent: 0,
@@ -385,7 +385,7 @@ mod tests {
     /// A path of `rate` bytes/s and `rtt` round trip, as a list of when each byte arrives:
     /// the sender writes whenever the window allows, in `chunk`s; the client ACKs every
     /// `ACK_EVERY`. Returns the flow after `secs` of simulated time, and what was delivered.
-    fn simulate(bounds: Window, rate: f64, rtt: Duration, chunk: u64, secs: f64) -> (Flow, u64) {
+    fn simulate(bounds: Window, rate: f64, rtt: Duration, chunk: u64, secs: f64) -> (Pace, u64) {
         let rtt = rtt.as_secs_f64();
         simulate_path(bounds, rate, chunk, secs, |_, _| rtt)
     }
@@ -400,10 +400,10 @@ mod tests {
         chunk: u64,
         secs: f64,
         mut rtt: impl FnMut(f64, bool) -> f64,
-    ) -> (Flow, u64) {
+    ) -> (Pace, u64) {
         use shared::protocol::ACK_EVERY;
         let t0 = Instant::now();
-        let mut flow = Flow::new(bounds, t0);
+        let mut pace = Pace::new(bounds, t0);
         let one_way = rtt(0.0, false) / 2.0;
         // Bytes queued at the bottleneck: (end, time the last byte leaves it).
         let mut link_free = 0.0f64;
@@ -418,13 +418,13 @@ mod tests {
         while t < secs {
             while acks.front().is_some_and(|a| a.1 <= t) {
                 let (n, _) = acks.pop_front().unwrap();
-                flow.ack(n, at(t));
+                pace.ack(n, at(t));
             }
-            while flow.open() {
+            while pace.open() {
                 let leave = link_free.max(t) + chunk as f64 / rate;
                 link_free = leave;
-                flow.sent_bytes(chunk, at(t));
-                in_transit.push_back((flow.sent(), leave + one_way));
+                pace.sent_bytes(chunk, at(t));
+                in_transit.push_back((pace.sent(), leave + one_way));
             }
             while in_transit.front().is_some_and(|p| p.1 <= t) {
                 received = in_transit.pop_front().unwrap().0;
@@ -438,7 +438,7 @@ mod tests {
             }
             t += step;
         }
-        (flow, received)
+        (pace, received)
     }
 
     /// Loaded Wi-Fi: 3 ms round trip idle (and while the connection opens), 25–35 ms while it
@@ -467,19 +467,19 @@ mod tests {
     #[test]
     fn starts_at_the_minimum_and_never_under_the_floor() {
         let now = Instant::now();
-        let f = Flow::new(Window::default(), now);
+        let f = Pace::new(Window::default(), now);
         assert_eq!(f.window(), Window::default().min);
         assert!(f.open());
         let tiny = Window { min: 1, max: 2 }.sane();
         assert_eq!(tiny.min, WINDOW_FLOOR);
         assert_eq!(tiny.max, WINDOW_FLOOR);
-        assert_eq!(Flow::new(tiny, now).window(), WINDOW_FLOOR);
+        assert_eq!(Pace::new(tiny, now).window(), WINDOW_FLOOR);
     }
 
     #[test]
     fn closes_at_the_window_and_one_packet_may_go_over() {
         let now = Instant::now();
-        let mut f = Flow::new(Window::default(), now);
+        let mut f = Pace::new(Window::default(), now);
         let w = f.window();
         f.sent_bytes(w - 1, now);
         assert!(f.open(), "one byte of room is room for a packet");
@@ -491,7 +491,7 @@ mod tests {
     #[test]
     fn acks_reopen_it_and_stale_or_bogus_ones_change_nothing() {
         let now = Instant::now();
-        let mut f = Flow::new(Window::default(), now);
+        let mut f = Pace::new(Window::default(), now);
         let w = f.window();
         f.sent_bytes(w, now);
         assert!(!f.open());
@@ -511,7 +511,7 @@ mod tests {
     #[test]
     fn measures_round_trip_and_rate() {
         let t0 = Instant::now();
-        let mut f = Flow::new(Window::default(), t0);
+        let mut f = Pace::new(Window::default(), t0);
         // 100 KB written at once, acknowledged 10 ms later: 10 MB/s over a 10 ms trip.
         f.sent_bytes(100_000, t0);
         f.ack(100_000, t0 + Duration::from_millis(10));
@@ -624,7 +624,7 @@ mod tests {
         // Driven by hand: a 2 ms idle round trip that stretches to 20 ms under load, so
         // 2 × bw × min_rtt stays below the floor and only probes can lift the window.
         let t0 = Instant::now();
-        let mut f = Flow::new(low_floor(), t0);
+        let mut f = Pace::new(low_floor(), t0);
         let mut t = t0;
         // One small idle packet establishes min_rtt = 2 ms without filling the window.
         f.sent_bytes(16 * KB, t);
@@ -632,7 +632,7 @@ mod tests {
         f.ack(f.sent(), t);
         assert_eq!(f.estimate().0, Some(Duration::from_millis(2)));
 
-        let round = |f: &mut Flow, t: &mut Instant, rtt: Duration| {
+        let round = |f: &mut Pace, t: &mut Instant, rtt: Duration| {
             let w = f.window();
             f.sent_bytes(w, *t);
             *t += rtt;
@@ -685,7 +685,7 @@ mod tests {
     #[test]
     fn marks_stay_bounded() {
         let now = Instant::now();
-        let mut f = Flow::new(Window::default(), now);
+        let mut f = Pace::new(Window::default(), now);
         for _ in 0..(MARKS + 100) {
             f.sent_bytes(1, now);
         }

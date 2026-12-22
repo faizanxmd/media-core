@@ -1,4 +1,4 @@
-//! Device pairing and first-admin setup claim, matching `engine/pair.go`.
+//! Device pairing and first-admin setup claim, as the first server did it.
 //!
 //! A new device asks for a 6-character code (`POST /api/v1/pair/start`) and polls with a
 //! 32-byte secret (`POST /api/v1/pair/poll`). An admin approves or denies the code

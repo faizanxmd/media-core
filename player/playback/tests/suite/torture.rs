@@ -1,4 +1,4 @@
-//! The engine treated badly on purpose: a server that fails in every way at random, a file
+//! The player treated badly on purpose: a server that fails in every way at random, a file
 //! past 4 GiB, storms of seeks, pauses and track changes on badly behaved hardware, and
 //! players closed at random moments. Every run is seeded, so a failure repeats.
 

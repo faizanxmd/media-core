@@ -177,7 +177,7 @@ pub(super) struct Core {
 
 impl Core {
     /// `halt` cuts off the film's network requests when the player closes: a new one, or
-    /// the one a `Prewarm` opened the film under.
+    /// the one a `HeadStart` opened the film under.
     pub fn new(
         uri: &str,
         attempt: Option<String>,

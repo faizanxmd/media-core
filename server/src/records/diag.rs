@@ -1,12 +1,12 @@
-//! Playback diagnostics: what the engine saw of each `core://` connection, and what the apps
+//! Playback diagnostics: what the server saw of each `core://` connection, and what the apps
 //! report of each playback attempt, tied together for `/api/v2/diag`.
 //!
 //! Live records are bounded by `MAX_ENGINE` and `MAX_ATTEMPTS`. With playback health on,
-//! local snapshots survive restarts. The engine side is updated a few times
+//! local snapshots survive restarts. The server side is updated a few times
 //! per connection (open, start, every few hundred packets, close), never per packet.
 //!
-//! An attempt is matched to the engine's connections by device, the path asked for, and
-//! time. The bytes the engine sent are shown as sent, never as watched: what the viewer saw
+//! An attempt is matched to the server's connections by device, the path asked for, and
+//! time. The bytes the server sent are shown as sent, never as watched: what the viewer saw
 //! is the app's playhead.
 
 mod history;
@@ -20,13 +20,13 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use streaming::Coverage;
 
-/// Engine connections remembered (open and recent).
+/// Server connections remembered (open and recent).
 pub const MAX_ENGINE: usize = 200;
 /// App reports remembered.
 pub const MAX_ATTEMPTS: usize = 100;
 /// Events kept from one app report.
 const MAX_REPORT_EVENTS: usize = 200;
-/// Events kept per engine connection (seeks, scrubs, upstream waits/timeouts/reconnects).
+/// Events kept per server connection (seeks, scrubs, upstream waits/timeouts/reconnects).
 const MAX_ENGINE_EVENTS: usize = 1000;
 /// Sustained viewing window after navigation to count playback as recovered without stalling.
 const SUSTAINED_WINDOW_MS: i64 = 3_000;
@@ -38,17 +38,17 @@ fn unix_now_ms() -> i64 {
 }
 /// An attempt not heard from in this long is listed as recent, not live.
 const LIVE_FOR: Duration = Duration::from_secs(45);
-/// How far before an attempt's start its connections may have opened (a prewarm).
+/// How far before an attempt's start its connections may have opened (a head start).
 const MATCH_SLACK: Duration = Duration::from_secs(150);
 /// A connection may open a little after an attempt's latest report (a reconnect between
 /// reports is caught by the next one; a finished attempt's window closes here).
 const REPORT_GRACE: Duration = Duration::from_secs(5);
-/// A starting or playing attempt not heard from in this long, with none of its engine
+/// A starting or playing attempt not heard from in this long, with none of its server
 /// connections still open, is kept as `unfinished`. The apps report every 30 s while a
 /// session lives, paused or not, so this is twenty missed reports.
 pub const UNFINISHED_AFTER: Duration = Duration::from_secs(10 * 60);
 
-/// How a connection began on the engine.
+/// How a connection began on the server.
 #[derive(Clone, Debug, Default)]
 pub struct Start {
     pub kind: &'static str,
@@ -93,7 +93,7 @@ impl Upstream {
 }
 
 /// One connection's share of the cloud origin's figures (`UpstreamStats`), apart from the
-/// app's own reconnects to the engine.
+/// app's own reconnects to the server.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct UpShare {
     requests: i64,
@@ -156,7 +156,7 @@ struct EngineRec {
     conn: u64,
     device: Option<String>,
     path: String,
-    /// Explicit attempt id sent in `OPEN` by newer clients (prewarm, play, reconnect).
+    /// Explicit attempt id sent in `OPEN` by newer clients (head start, play, reconnect).
     attempt: Option<String>,
     opened: Instant,
     opened_unix_ms: i64,
@@ -531,7 +531,7 @@ impl Diag {
         });
     }
 
-    /// Records a timestamped engine event (seek, scrub, etc.) on connection `conn`.
+    /// Records a timestamped server event (seek, scrub, etc.) on connection `conn`.
     pub fn engine_event(&self, conn: u64, kind: &str, detail: String) {
         self.with(conn, |e| {
             e.drain_upstream();
@@ -675,7 +675,7 @@ impl Diag {
         Ok(reported(&mut g, i))
     }
 
-    /// Attempts that stopped reporting while starting or playing, with none of their engine
+    /// Attempts that stopped reporting while starting or playing, with none of their server
     /// connections still open, as `unfinished` health rows: once each, until heard from again.
     /// Not a crash: the app may have been closed, lost the network or the TV turned off.
     pub fn sweep_unfinished(&self) -> Vec<crate::records::telemetry::AttemptRow> {
@@ -712,8 +712,8 @@ impl Diag {
         rows
     }
 
-    /// Live and recent attempts, newest first, each with the engine connections it used;
-    /// then engine connections no report claimed (older apps, refusals, prewarms not played).
+    /// Live and recent attempts, newest first, each with the server connections it used;
+    /// then server connections no report claimed (older apps, refusals, head starts not played).
     pub fn to_json(&self) -> Value {
         let mut g = self.lock();
         let now = Instant::now();
@@ -903,7 +903,7 @@ pub fn scenario(v: &Value, id: &str) -> Option<String> {
     Some(out)
 }
 
-/// Asks the engine on this computer (`addr`, its HTTP API) for `/api/v2/diag`.
+/// Asks the server on this computer (`addr`, its HTTP API) for `/api/v2/diag`.
 pub fn fetch_local(addr: &str, token: Option<&str>) -> Result<Value, String> {
     use std::io::{Read, Write};
     let mut s = std::net::TcpStream::connect(addr).map_err(|e| format!("{addr}: {e}"))?;
@@ -928,7 +928,7 @@ pub fn fetch_local(addr: &str, token: Option<&str>) -> Result<Value, String> {
     crate::json::parse(body.trim()).map_err(|e| e.to_string())
 }
 
-/// Who an engine record belongs to.
+/// Who a server record belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Owner {
     None,
@@ -938,9 +938,9 @@ enum Owner {
 }
 
 /// Whether `e` could belong to `a` under the legacy heuristic: the same device and path,
-/// opened from a little before the attempt began (a prewarm) to just after its latest report.
+/// opened from a little before the attempt began (a head start) to just after its latest report.
 /// Finished attempts never claim connections opened after their final report (e.g. a next
-/// prewarm opened seconds after close).
+/// head start opened seconds after close).
 fn could_own(a: &Attempt, e: &EngineRec) -> bool {
     if let Some(aid) = &e.attempt {
         return a.id == *aid && (e.device.is_none() || a.device == e.device);
@@ -954,10 +954,10 @@ fn could_own(a: &Attempt, e: &EngineRec) -> bool {
     !a.path.is_empty() && e.path == a.path && e.device == a.device && near
 }
 
-/// Gives each engine record to at most one attempt. When the connection carried an explicit
+/// Gives each server record to at most one attempt. When the connection carried an explicit
 /// `attempt` id, it matches ONLY that attempt (or stays unclaimed if no report exists, e.g.
-/// an unplayed prewarm). Otherwise, the legacy fallback picks the candidate that began most
-/// recently before the connection opened (or the earliest candidate for a prewarm), without
+/// an unplayed head start). Otherwise, the legacy fallback picks the candidate that began most
+/// recently before the connection opened (or the earliest candidate for a head start), without
 /// attributing a connection opened after a closed attempt to that closed attempt.
 fn assign(g: &Inner) -> Vec<Owner> {
     g.engine.iter().map(|e| owner_of(g, e)).collect()
@@ -1047,7 +1047,7 @@ fn finished(g: &mut Inner, i: usize) -> Option<crate::records::telemetry::Attemp
     Some(row)
 }
 
-/// Attempt `i`'s health row from its latest report and the engine connection it used.
+/// Attempt `i`'s health row from its latest report and the server connection it used.
 /// Figures the report didn't carry stay unknown.
 fn health_row(
     g: &Inner,
@@ -1243,7 +1243,7 @@ fn p_sorted(sorted: &[i64], pct: usize) -> i64 {
 }
 
 /// Computes a deterministic Quality of Experience summary from an attempt's client report
-/// and linked engine connections. Never invents zeros for unavailable metrics: missing
+/// and linked server connections. Never invents zeros for unavailable metrics: missing
 /// signals stay omitted / `unknown`.
 pub(super) fn qoe_summary(client: &Value, engines: &[Value]) -> Value {
     let mut q = Value::obj();
@@ -1837,7 +1837,7 @@ mod tests {
         assert!(scenario(&d.to_json(), "nope").is_none());
     }
 
-    /// Sets when engine record `conn` opened and when attempt `id` began, `secs` ago.
+    /// Sets when server record `conn` opened and when attempt `id` began, `secs` ago.
     fn at(d: &Diag, conn: Option<(u64, u64)>, attempt: Option<(&str, u64)>) {
         let now = Instant::now();
         let mut g = d.lock();
@@ -1871,7 +1871,7 @@ mod tests {
     }
 
     #[test]
-    fn a_retry_owns_its_own_connections_and_a_prewarm_goes_to_the_first() {
+    fn a_retry_owns_its_own_connections_and_a_head_start_goes_to_the_first() {
         let d = Diag::default();
         let tv = Some("tv".to_string());
         for c in [1, 2, 3] {
@@ -1881,7 +1881,7 @@ mod tests {
             .unwrap();
         d.report(tv.clone(), &body("attempt-retry-2", "film", "playing"))
             .unwrap();
-        // conn 1: a prewarm 100 s ago; conn 2: the first attempt's, 60 s ago; conn 3: the retry's.
+        // conn 1: a head start 100 s ago; conn 2: the first attempt's, 60 s ago; conn 3: the retry's.
         at(&d, Some((1, 100)), Some(("attempt-first-1", 60)));
         at(&d, Some((2, 59)), Some(("attempt-retry-2", 20)));
         at(&d, Some((3, 19)), None);
@@ -1931,7 +1931,7 @@ mod tests {
         d.engine_open(1, tv.clone(), "film");
         assert_eq!(d.report(tv.clone(), &playing).unwrap().health, None);
         let later = Instant::now() + UNFINISHED_AFTER + Duration::from_secs(1);
-        // Still streaming from the engine: active playback, not lost.
+        // Still streaming from the server: active playback, not lost.
         assert!(d.sweep_unfinished_at(later).is_empty());
         assert!(d.sweep_unfinished_at(Instant::now()).is_empty());
         d.engine_closed(1, Ok(()));
@@ -1994,7 +1994,7 @@ mod tests {
             }),
             ..Default::default()
         };
-        // A prewarm already met the origin once: only what came after is this connection's.
+        // A head start already met the origin once: only what came after is this connection's.
         let src = Arc::new(Upstreamed(Mutex::new(at(1, 900, 900, 0, 0, 0))));
         let dyn_src: Arc<dyn ByteSource> = src.clone();
         let d = Diag::default();
@@ -2071,10 +2071,10 @@ mod tests {
     }
 
     #[test]
-    fn regression_reopened_film_with_prewarm_and_unplayed_trailing_prewarm() {
+    fn regression_reopened_film_with_head_start_and_unplayed_trailing_head_start() {
         // Synthetic fixture matching diag-log:
-        // Play 1 (28s, cold) closes; 2s later prewarm conn 1 opens; 11s later Play 2 (199s,
-        // prewarmed) runs on conn 1 and closes; 2s later unplayed prewarm conn 2 opens.
+        // Play 1 (28s, cold) closes; 2s later head start conn 1 opens; 11s later Play 2 (199s,
+        // with a head start) runs on conn 1 and closes; 2s later unplayed head start conn 2 opens.
         // Verify BOTH explicit attempt correlation AND legacy fallback.
         for explicit in [true, false] {
             let d = Diag::default();
@@ -2100,7 +2100,7 @@ mod tests {
             );
             d.engine_closed(10, Ok(()));
 
-            // conn 1: Prewarm for Play 2, opened 270s ago (2s after Play 1 closed)
+            // conn 1: HeadStart for Play 2, opened 270s ago (2s after Play 1 closed)
             d.engine_open_attempt(
                 11,
                 tv.clone(),
@@ -2134,7 +2134,7 @@ mod tests {
             );
             d.engine_closed(11, Ok(()));
 
-            // conn 2: Trailing unplayed prewarm opened 58s ago (2s after Play 2 closed)
+            // conn 2: Trailing unplayed head start opened 58s ago (2s after Play 2 closed)
             d.engine_open_attempt(
                 12,
                 tv.clone(),
