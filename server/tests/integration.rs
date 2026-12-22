@@ -6,10 +6,10 @@ mod util;
 mod admin;
 #[path = "suite/api.rs"]
 mod api;
-#[path = "suite/catalog.rs"]
-mod catalog;
 #[path = "suite/evals.rs"]
 mod evals;
+#[path = "suite/folder.rs"]
+mod folder;
 #[path = "suite/head_start.rs"]
 mod head_start;
 #[path = "suite/interlock.rs"]
@@ -32,5 +32,3 @@ mod scrub;
 mod stream;
 #[path = "suite/transform.rs"]
 mod transform;
-#[path = "suite/watch.rs"]
-mod watch;

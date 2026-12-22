@@ -8,7 +8,7 @@ use crate::util;
 
 use common::*;
 use playback::player::{HeadStart, HeadStartState, Options, Phase, SeekMode};
-use server::library::catalog::path_id;
+use server::library::folder::path_id;
 use server::{Config, Server};
 use shared::Us;
 use std::time::{Duration, Instant};
@@ -125,8 +125,7 @@ fn item_page_warms_play_scrub_report_and_continue_watching() {
     // It's in the v2 library for the other apps (v1's `watch.json` is never written).
     core.shutdown();
     let db = server::library::Library::open(&state.join("v2")).unwrap();
-    let saved = db.v1_watch_states("default").unwrap();
-    assert!(saved.iter().any(|(id, s)| id == &e1 && s.watched));
+    assert!(db.latest_progress(&e1).unwrap().unwrap().watched);
     assert!(!state.join("watch.json").exists());
     http.shutdown();
 }

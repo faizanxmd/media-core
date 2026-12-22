@@ -8,10 +8,10 @@ pub mod finding;
 pub mod releases;
 pub mod taking;
 
+use crate::disk::save_whole;
 use crate::json::{self, Value};
-use crate::library::catalog::{ext, write_atomic_private, VIDEO_EXT};
+use crate::library::folder::{ext, VIDEO_EXT};
 use crate::library::names::guess_release;
-use crate::library::old_watch::Watch;
 use crate::library::tmdb::Tmdb;
 use crate::playing::films::{Bytes, Stored};
 use shared::bytes::{HttpOptions, Renew, Who};
@@ -162,9 +162,6 @@ pub struct LibraryItem {
     pub title: String,
     pub year: i32,
     pub file_name: String,
-    pub size: u64,
-    pub res: String,
-    pub hdr: String,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -203,89 +200,6 @@ impl EnrichedMeta {
             tmdb: v.get("tmdb").cloned(),
             media: v.get("media").cloned(),
         }
-    }
-}
-
-impl LibraryItem {
-    /// Formats this TorBox cloud video as a standard Media Core catalog item JSON object
-    /// so Android TV, Android, macOS, and the web UI can display and play it over `core://`.
-    pub fn to_api_json(
-        &self,
-        watch: &Watch,
-        admin: bool,
-        enriched: &EnrichedMeta,
-        slim: bool,
-    ) -> Value {
-        let clean_title = enriched
-            .tmdb
-            .as_ref()
-            .map(|m| m.s("title"))
-            .filter(|s| !s.is_empty())
-            .or(enriched.title.as_deref())
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&self.title);
-        let clean_year = if enriched.year > 0 {
-            enriched.year
-        } else {
-            self.year
-        };
-        let mut v = Value::obj();
-        v.push("id", self.id.as_str());
-        v.push("type", "movie");
-        v.push("source", "torbox");
-        v.push("torrent_id", self.torrent_id as i64);
-        v.push("file_id", self.file_id as i64);
-        v.push("title", clean_title);
-        if clean_year > 0 {
-            v.push("year", clean_year as i64);
-        }
-        v.push("added", self.torrent_id as i64);
-        if self.size > 0 {
-            v.push("size", self.size as i64);
-        }
-        if let Some(ref probed_info) = enriched.media {
-            v.push("info", probed_info.clone());
-        } else if !self.res.is_empty() || !self.hdr.is_empty() {
-            let mut info = Value::obj();
-            if !self.res.is_empty() {
-                info.push("res", self.res.as_str());
-            }
-            if !self.hdr.is_empty() {
-                info.push("hdr", self.hdr.as_str());
-            }
-            v.push("info", info);
-        }
-        let has_tmdb = enriched.tmdb.is_some();
-        let meta = match enriched.tmdb.clone() {
-            Some(mut m) => {
-                if slim {
-                    m.remove("cast");
-                }
-                m
-            }
-            None => {
-                let mut m = Value::obj();
-                m.push("title", clean_title);
-                m.push("overview", format!("TorBox Cloud · {}", self.file_name));
-                m
-            }
-        };
-        v.push("meta", meta);
-        if let Some(s) = watch.get(&self.id) {
-            v.push("watch", s.to_json());
-        }
-        if admin {
-            v.push("file", self.file_name.as_str());
-            v.push(
-                "match",
-                if has_tmdb && enriched.media.is_some() {
-                    "ok"
-                } else {
-                    "pending"
-                },
-            );
-        }
-        v
     }
 }
 
@@ -687,7 +601,7 @@ impl TorBox {
                 root.push(k, v.to_json());
             }
         }
-        let _ = write_atomic_private(path, root.to_json().as_bytes());
+        let _ = save_whole(path, root.to_json().as_bytes());
     }
 
     /// Sends one short text exchange to DeepSeek and returns the reply's content. Only the
@@ -1111,8 +1025,8 @@ impl TorBox {
         self.my_list()
     }
 
-    /// Playable video files from ready TorBox cloud torrents, formatted for the unified Library.
-    pub fn library_items(self: &Arc<TorBox>) -> Vec<LibraryItem> {
+    /// The account's films and episodes that are ready to play.
+    fn library_items(self: &Arc<TorBox>) -> Vec<LibraryItem> {
         let mut out = Vec::new();
         for t in self.list_cached() {
             if !t.ready {
@@ -1133,7 +1047,6 @@ impl TorBox {
                 } else {
                     g.title
                 };
-                let (res, hdr) = parse_quality("", raw_name);
                 out.push(LibraryItem {
                     id: format!("tb_{}_{}", t.id, f.id),
                     torrent_id: t.id,
@@ -1141,31 +1054,10 @@ impl TorBox {
                     title,
                     year: g.year,
                     file_name: raw_name.to_string(),
-                    size: f.size,
-                    res,
-                    hdr,
                 });
             }
         }
         out
-    }
-
-    /// Looks up a single TorBox virtual library item by `tb_<tid>_<fid>`.
-    pub fn library_item(self: &Arc<TorBox>, id: &str) -> Option<LibraryItem> {
-        let (tid, fid) = parse_stream_path(id)?;
-        self.library_items()
-            .into_iter()
-            .find(|it| it.torrent_id == tid && it.file_id == fid)
-    }
-
-    /// Looks up cached file size without making a blocking `get_torrent` API round-trip.
-    pub fn cached_file_size(self: &Arc<TorBox>, torrent_id: u64, file_id: u64) -> Option<u64> {
-        self.list_cached()
-            .into_iter()
-            .find(|t| t.id == torrent_id)
-            .and_then(|t| t.files.into_iter().find(|f| f.id == file_id))
-            .map(|f| f.size)
-            .filter(|&n| n > 0)
     }
 
     /// Asks TorBox for a new link to a file, which may lead to another server than the last.

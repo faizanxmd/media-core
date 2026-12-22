@@ -158,7 +158,7 @@ pub fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
         tx.execute_batch(sql)?;
         tx.execute(
             "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
-            (version, super::now_secs()),
+            (version, crate::unix_now()),
         )?;
         tx.commit()?;
     }

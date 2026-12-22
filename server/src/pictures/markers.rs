@@ -12,8 +12,9 @@
 //! fingerprints to `<state>/markers/<id>.fp`, so a file is listened to once. The catalog
 //! reads the results; chapters named "Intro"/"Credits" always win.
 
+use crate::disk::save_whole;
 use crate::json::{self, Value};
-use crate::library::catalog::{write_atomic_private, Catalog, Item, Kind};
+use crate::library::folder::{Catalog, Item, Kind};
 use crate::pictures::strip::{polite_ffmpeg, run_preemptible, RunOutcome};
 use crate::playing::audio_decode;
 use std::collections::HashMap;
@@ -410,7 +411,7 @@ pub fn save(state: &Path, entries: &HashMap<String, Entry>) -> std::io::Result<(
         })
         .collect();
     pairs.sort_by(|a, b| a.0.cmp(&b.0));
-    write_atomic_private(
+    save_whole(
         &state.join("markers.json"),
         Value::Obj(pairs).to_json().as_bytes(),
     )
@@ -865,7 +866,7 @@ fn print_of_unless(it: &Item, dir: &Path, busy: &dyn Fn() -> bool) -> Step<Print
         tail_start,
         dur,
     };
-    let _ = write_atomic_private(&path, &encode_print(it.size, it.added, &p));
+    let _ = save_whole(&path, &encode_print(it.size, it.added, &p));
     Step::Ok(p)
 }
 
@@ -1168,7 +1169,7 @@ frame= 10 fps=0.0 q=-0.0 size=N/A time=00:00:01.00
         let dir = std::env::temp_dir().join(format!("markers-prune-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let root = dir.join("lib");
-        let state = dir.join("state");
+        let state = dir.join("state/v2");
         let movie = root.join("Movies/Old Film (2020)/Old Film (2020).mkv");
         let ep = root.join("TV Shows/Show/Season 01/Show - S01E01.mkv");
         std::fs::create_dir_all(movie.parent().unwrap()).unwrap();
@@ -1178,12 +1179,12 @@ frame= 10 fps=0.0 q=-0.0 size=N/A time=00:00:01.00
 
         let cat = Catalog::scan(&root, None);
         let movie_item = cat
-            .get(&crate::library::catalog::path_id(
+            .get(&crate::library::folder::path_id(
                 "Movies/Old Film (2020)/Old Film (2020).mkv",
             ))
             .unwrap();
         let ep_item = cat
-            .get(&crate::library::catalog::path_id(
+            .get(&crate::library::folder::path_id(
                 "TV Shows/Show/Season 01/Show - S01E01.mkv",
             ))
             .unwrap();
@@ -1214,7 +1215,7 @@ frame= 10 fps=0.0 q=-0.0 size=N/A time=00:00:01.00
         save(&state, &entries).unwrap();
 
         // Catalog ignores stale v1 movie markers while still applying episode markers.
-        let cat_with_state = Catalog::scan(&root, Some(&state));
+        let cat_with_state = Catalog::scan(&root, state.parent());
         assert_eq!(
             cat_with_state.get(&movie_item.id).unwrap().credits,
             None,

@@ -1,13 +1,16 @@
 //! The library as the apps see it: films, shows, seasons and episodes, read from
 //! `Movies/<Title> (<Year>)/…` and `TV Shows/<Show>/Season NN/<Show> - S01E01.ext`.
 //!
-//! It follows the first server (written in Go) rule for rule, so item ids (the first 6 bytes of the SHA-1
-//! of the path inside the library), watch progress and the apps' bookmarks carry over between
-//! the two servers. Folders and files whose names start with a dot are skipped, as are links.
+//! An item's id comes from its path (the first 6 bytes of the SHA-1 of the path inside the
+//! library). Watch progress and the apps' bookmarks hang on those ids, so the rules for names
+//! and ids must stay as they are. Folders and files whose names start with a dot are skipped,
+//! as are links.
 //!
-//! What the first server has learnt and saved in the state folder is read, never written: picture
-//! and sound details (`mediainfo.json`) and TMDB's artwork and text (`tmdb/*.json`).
+//! What other parts learnt about the files is only read here: picture and sound details
+//! (`media_info.rs`), intros and credits (`pictures/markers.rs`), TMDB's artwork and text
+//! (`tmdb.rs`).
 
+use crate::disk::save_whole;
 use crate::hash::{hex, sha1};
 use crate::json::{self, Value};
 use crate::library::names::{clean, ep_parts, lang_name, season_dir, sort_key, split_title_year};
@@ -64,7 +67,7 @@ pub struct Item {
     /// Unix seconds: the file's time; for shows and seasons their newest episode's.
     pub added: i64,
     pub size: i64,
-    /// Picture and sound details, as the first server cached them (`MInfo`).
+    /// Picture and sound details, as `media_info.rs` saved them.
     pub info: Option<Value>,
     pub subs: Vec<Sub>,
     /// Seconds, from the file's chapters or, without them, found by listening (`markers`).
@@ -128,8 +131,8 @@ pub struct Catalog {
     pub shows: Vec<usize>,
 }
 
-/// An item's id: the first 6 bytes of the SHA-1 of its path in the library, in hex
-/// (`pathID` in Go). Seasons are `<show folder>#s<n>`.
+/// An item's id: the first 6 bytes of the SHA-1 of its path in the library, in hex.
+/// Seasons are `<show folder>#s<n>`.
 pub fn path_id(rel: &str) -> String {
     hex(&sha1(rel.as_bytes())[..6])
 }
@@ -223,14 +226,14 @@ fn season_name(n: i32) -> String {
     }
 }
 
-/// `TMeta`'s fields in the order Go writes them.
+/// The fields of TMDB's details, in the order the apps get them.
 const TMETA: &[&str] = &[
     "tmdb", "title", "year", "overview", "tagline", "poster", "backdrop", "logo", "still",
     "rating", "genres", "cast", "director", "music", "creator", "runtime", "cert", "date",
     "studio", "status", "v",
 ];
 
-/// `MInfo`'s fields in the order Go writes them.
+/// The fields of the picture and sound details, in the order the apps get them.
 const MINFO: &[&str] = &[
     "res",
     "hdr",
@@ -255,8 +258,7 @@ const MINFO: &[&str] = &[
     "pgs",
 ];
 
-/// An object as Go's struct would write it again: its fields in order, unknown and empty
-/// ones (`omitempty`) left out.
+/// An object with only the given fields, in that order, without the empty ones.
 fn as_struct(v: &Value, fields: &[&str]) -> Value {
     let empty = |x: &Value| match x {
         Value::Null => true,
@@ -275,15 +277,15 @@ fn as_struct(v: &Value, fields: &[&str]) -> Value {
     out
 }
 
-/// TMDB's details in Go's `TMeta` shape.
+/// TMDB's details as the apps get them.
 pub fn tmeta(v: &Value) -> Value {
     as_struct(v, TMETA)
 }
 
-/// What the first server saved about the library, read once per scan.
+/// What other parts saved about the library, read once per scan.
 #[derive(Default)]
 struct Saved {
-    /// Absolute path → (size, mtime, MInfo).
+    /// Absolute path → (size, mtime, details).
     media: HashMap<String, (i64, i64, Value)>,
     matches: HashMap<String, i64>,
     movies: HashMap<String, Value>,
@@ -313,11 +315,10 @@ fn tmetas(v: Option<Value>) -> HashMap<String, Value> {
 }
 
 impl Saved {
-    fn read(state: Option<&Path>, derived: Option<&Path>) -> Saved {
-        let Some(st) = state else {
+    fn read(state: Option<&Path>, own: Option<&Path>) -> Saved {
+        let (Some(st), Some(derived)) = (state, own) else {
             return Saved::default();
         };
-        let derived = derived.unwrap_or(st);
         let media = as_map(read_json(&derived.join("mediainfo.json")))
             .into_iter()
             .filter_map(|(k, e)| {
@@ -370,7 +371,7 @@ impl Saved {
 }
 
 /// Watched-for state files: a change to any of them, or to the library's folders, means a
-/// new scan (`folderSig` in Go, plus what the first server saves about the library).
+/// new scan.
 pub fn signature(root: &Path, state: Option<&Path>) -> u64 {
     let stamp = |p: &Path| -> u64 {
         std::fs::metadata(p)
@@ -416,17 +417,10 @@ pub fn signature(root: &Path, state: Option<&Path>) -> u64 {
 }
 
 impl Catalog {
-    /// Reads the library under `root` (and what the state folder knows about it).
+    /// Reads the films under `root`, and what the state folder knows about them.
     pub fn scan(root: &Path, state: Option<&Path>) -> Catalog {
-        Self::scan_with_state(root, state, state)
-    }
-
-    pub(crate) fn scan_v2(root: &Path, state: Option<&Path>) -> Catalog {
-        Self::scan_with_state(root, state, state.map(|s| s.join("v2")).as_deref())
-    }
-
-    fn scan_with_state(root: &Path, shared: Option<&Path>, state: Option<&Path>) -> Catalog {
-        let saved = Saved::read(shared, state);
+        let own = state.map(|s| s.join("v2"));
+        let saved = Saved::read(state, own.as_deref());
         let mut c = Catalog::default();
 
         let movies = scan_tree(&root.join("Movies"), "Movies");
@@ -585,7 +579,7 @@ impl Catalog {
                 it.credits = chapter_credits(chs.arr());
             }
             // Chapters that name them win; what listening found fills the gaps (episodes only:
-            // ignore any stale v1 movie entries in markers.json).
+            // markers.json may still hold old entries for films).
             if it.kind == Kind::Episode {
                 if let Some(m) = saved.markers(root, &it.rel, it.size, it.added) {
                     it.intro = it.intro.or(m.intro);
@@ -594,7 +588,7 @@ impl Catalog {
             }
         }
         if !new_media.is_empty() {
-            if let Some(st) = state {
+            if let Some(st) = &own {
                 save_mediainfo_entries(st, &new_media);
             }
         }
@@ -617,7 +611,7 @@ impl Catalog {
         i
     }
 
-    /// TMDB's text and artwork, as the first server matched and saved it (`TMDB.Attach`).
+    /// TMDB's text and artwork, as `tmdb.rs` matched and saved it.
     fn attach(&mut self, saved: &Saved) {
         for &m in &self.movies {
             let it = &mut self.items[m];
@@ -712,17 +706,9 @@ impl Catalog {
             }
         }
     }
-
-    /// What plays after an episode (autoplay).
-    pub fn next_episode(&self, i: usize) -> Option<usize> {
-        let show = self.index(&self.items[i].show_id)?;
-        let eps = self.episodes_of(show);
-        let at = eps.iter().position(|&e| e == i)?;
-        eps.get(at + 1).copied()
-    }
 }
 
-/// A folder's entries, sorted by name (as Go's `os.ReadDir`): (name, is a folder).
+/// A folder's entries, sorted by name : (name, is a folder).
 fn list_dir(dir: &Path) -> Vec<(String, bool)> {
     let mut v: Vec<(String, bool)> = std::fs::read_dir(dir)
         .into_iter()
@@ -860,45 +846,5 @@ pub(crate) fn save_mediainfo_entries(
     let mut pairs: Vec<(String, Value)> = map.into_iter().collect();
     pairs.sort_by(|a, b| a.0.cmp(&b.0));
     let raw = Value::Obj(pairs).to_json();
-    let _ = write_atomic_private(&path, raw.as_bytes());
-}
-
-/// Atomically writes `data` to `path` with mode `0600` (on Unix), using a unique temp file
-/// and `sync_all()` before renaming so concurrent writers never collide and power loss never
-/// leaves a truncated state file.
-pub(crate) fn write_atomic_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("state");
-    let tmp = path.with_file_name(format!(
-        ".{name}.tmp.{}.{}",
-        std::process::id(),
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    let res = write_private_file(&tmp, data).and_then(|()| std::fs::rename(&tmp, path));
-    if res.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    res
-}
-
-pub(crate) fn write_private_file(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-    #[cfg(unix)]
-    let mut f = {
-        use std::os::unix::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)?
-    };
-    #[cfg(not(unix))]
-    let mut f = std::fs::File::create(path)?;
-    f.write_all(data)?;
-    f.sync_all()
+    let _ = save_whole(&path, raw.as_bytes());
 }

@@ -1,5 +1,12 @@
-//! The v2 library: one SQLite file (`<state>/v2/library.db`) holding every film and show the
-//! server knows, wherever its bytes live, and every profile's watch progress.
+//! What there is to watch, and what was watched: one SQLite file (`<state>/v2/library.db`)
+//! holding every film and show the server knows, wherever its bytes live, and how far each
+//! person is.
+//!
+//! - `folder` reads the films on this disk, `tmdb` and `media_info` say more about them, and
+//!   `gather` brings those and TorBox's into the database.
+//! - `store` keeps titles, editions, files and places; `progress` where each person got to,
+//!   and `profiles` who there is.
+//! - `shelf` shows it all to the apps, `manager` to the manager's page.
 //!
 //! The model is `Title → Edition → File → StorageLocation`:
 //!
@@ -14,39 +21,36 @@
 //!
 //! Editions are never merged on a guess. A file only joins an existing edition when it *is*
 //! the same file (same `identity_key`), or when someone merges editions by hand;
-//! [`Library::suggested_edition_merges`] only points out likely pairs.
+//! the manager's page only points out likely pairs.
 //!
-//! Watch progress is per profile and per edition (`watch`), so local, TorBox, mixed and
+//! Watch progress is per profile and per edition (`progress`), so local, TorBox, mixed and
 //! offline playback all share one record, and `(session, seq)` ordering keeps a phone's late
 //! offline upload from undoing newer playback elsewhere.
 //!
-//! `app_answers` projects all of it back into the `/api/v1` item shapes the apps already read,
-//! keeping v1 ids (`path_id(rel)` for library files) through `v1_aliases`.
+//! Ids the apps were given keep their meaning for good (`v1_aliases`).
 
-pub mod catalog;
+pub mod folder;
 pub mod media_info;
 pub mod names;
-pub mod old_watch;
 pub mod profiles;
 pub mod tmdb;
 
-mod app_answers;
-mod bridge;
-mod import;
+mod gather;
+mod manager;
 mod model;
+mod old_progress;
+mod progress;
 mod schema;
+mod shelf;
 mod store;
-mod watch;
+mod strips;
 
-pub use app_answers::{V1Alias, V1Resolved};
-pub use bridge::{CloudFile, ThumbJob};
-pub use import::{LocalEntry, SyncReport, TitleHint};
-pub use model::{
-    Edition, MediaFile, MergeSuggestion, StorageChoice, StorageKind, StorageLocation, Title,
-    TitleKind,
-};
-pub use store::{edition_label, FileFacts, LocationUpsert, NewTitle, Timeline};
-pub use watch::{ContinueEntry, Report, TitleWatch, WatchState};
+pub use gather::{SyncReport, TitleHint};
+pub use model::{Edition, MediaFile, StorageKind, StorageLocation, Title, TitleKind};
+pub use progress::{Report, WatchState};
+pub use shelf::{AppId, Found};
+pub use store::{edition_label, CloudFile};
+pub use strips::ThumbJob;
 
 use rusqlite::Connection;
 use std::fmt;
@@ -54,7 +58,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// The database's file name inside the v2 state folder.
+/// The database's file name inside the state folder.
 pub const DB_FILE: &str = "library.db";
 
 #[derive(Debug)]
@@ -135,11 +139,6 @@ impl Library {
         self.path.as_deref()
     }
 
-    /// The schema version the database is at.
-    pub fn schema_version(&self) -> Result<i64> {
-        Ok(schema::current_version(&self.lock())?)
-    }
-
     fn lock(&self) -> MutexGuard<'_, Connection> {
         // A panic mid-call rolled its transaction back when the guard dropped: the connection
         // itself is still sound.
@@ -147,16 +146,10 @@ impl Library {
     }
 }
 
-/// Unix seconds.
-pub(crate) fn now_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64)
-}
-
-/// Unix seconds to the millisecond (as `watch::now`).
-pub(crate) fn now_f64() -> f64 {
-    crate::library::old_watch::now()
+/// Unix seconds, to the millisecond.
+fn now_f64() -> f64 {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    now.map_or(0.0, |d| d.as_millis() as f64 / 1000.0)
 }
 
 /// A short, stable, opaque id: `prefix` and 16 hex digits of the seed's SHA-1.

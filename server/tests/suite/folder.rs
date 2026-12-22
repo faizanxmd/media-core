@@ -1,14 +1,14 @@
-//! The library scan: films, shows, seasons, episodes, subtitles beside videos, what the
-//! first server saved about them, and item ids identical to the first server's.
+//! The library scan: films, shows, seasons, episodes, subtitles beside videos, what is
+//! saved about them, and item ids that must never change.
 
 use crate::util;
 
-use server::library::catalog::{path_id, Catalog, Kind};
+use server::library::folder::{path_id, Catalog, Kind};
 use util::*;
 
-/// Ids from the first server's own `pathID`, worked out with Go.
+/// Progress and bookmarks hang on these ids, so they are written down here.
 #[test]
-fn ids_match_the_first_server() {
+fn ids_never_change() {
     for (rel, id) in [
         ("Movies/A Film (2024)/A Film (2024).mkv", "1ac3856c5e97"),
         ("TV Shows/A Show", "6ef066be83c1"),
@@ -157,15 +157,13 @@ fn scans_films_and_shows_as_go_does() {
     assert_eq!(e1.subs.len(), 1);
     assert_eq!(e1.subs[0].mime, "text/x-ssa");
 
-    // Viewing order: the main run, then specials; and what comes next.
+    // Viewing order: the main run, then specials.
     let order: Vec<_> = c
         .episodes_of(c.shows[1])
         .iter()
         .map(|&e| (c.item(e).season, c.item(e).episode))
         .collect();
     assert_eq!(order, [(1, 1), (1, 2), (1, 3), (2, 1), (0, 1)]);
-    let next = c.next_episode(s1.eps[2]).unwrap();
-    assert_eq!((c.item(next).season, c.item(next).episode), (2, 1));
 
     let odd = c.item(c.shows[0]);
     assert_eq!((odd.title.as_str(), odd.year), ("Odd Show", 2010));
@@ -197,7 +195,7 @@ fn reads_what_the_first_server_saved() {
         r#"{{"{}":{{"size":300,"mtime":{mtime},"v":{v},"arv":{arv},"info":{{"res":"4K","vbits":10,"ar":2.39,"dur":5400,"chapters":[{{"start":0,"end":90,"title":"Intro"}},{{"start":90,"end":5000}},{{"start":5000,"end":5400,"title":"End Credits"}}]}}}}}}"#,
         film.display()
     );
-    touch(&state, "mediainfo.json", info.as_bytes());
+    touch(&state, "v2/mediainfo.json", info.as_bytes());
     touch(
         &state,
         "tmdb/matches.json",
@@ -246,7 +244,7 @@ fn reads_what_the_first_server_saved() {
         film.display(),
         server::library::media_info::MI_LEGACY
     );
-    touch(&state, "mediainfo.json", legacy.as_bytes());
+    touch(&state, "v2/mediainfo.json", legacy.as_bytes());
     let c = Catalog::scan(&lib.root, Some(&state));
     let f = c
         .get(&path_id("Movies/A Film (2024)/A Film (2024).mkv"))
@@ -260,7 +258,7 @@ fn reads_what_the_first_server_saved() {
         film.display(),
         server::library::media_info::MI_LEGACY - 1
     );
-    touch(&state, "mediainfo.json", stale_v.as_bytes());
+    touch(&state, "v2/mediainfo.json", stale_v.as_bytes());
     let c = Catalog::scan(&lib.root, Some(&state));
     let f = c
         .get(&path_id("Movies/A Film (2024)/A Film (2024).mkv"))
@@ -268,7 +266,7 @@ fn reads_what_the_first_server_saved() {
     assert!(f.info.is_none());
 
     // A changed file isn't described by details saved for the old one.
-    touch(&state, "mediainfo.json", info.as_bytes());
+    touch(&state, "v2/mediainfo.json", info.as_bytes());
     std::fs::write(&film, [0u8; 301]).unwrap();
     let c = Catalog::scan(&lib.root, Some(&state));
     let f = c

@@ -39,7 +39,7 @@
 //! - Records: 8 bytes BE i64 keyframe time (µs), 4 bytes BE u32 JPEG length (0: that
 //!   keyframe gave no picture), the JPEG. A record cut short at the end is dropped.
 
-use crate::library::catalog::write_atomic_private;
+use crate::disk::save_whole;
 use crate::pictures::strip::{self, INTERVAL_SECS};
 use crate::playing::audio_decode;
 use shared::bytes::Source;
@@ -166,7 +166,7 @@ pub fn generate(
     }
     let part = part_path(v2_dir, file_id);
     match generate_strip(src, file_id, Some(&part), opts, should_yield) {
-        Ok(g) => match write_atomic_private(&strip_path(v2_dir, file_id), &g.bin) {
+        Ok(g) => match save_whole(&strip_path(v2_dir, file_id), &g.bin) {
             Ok(()) => {
                 // Playback may have started one again before the strip landed.
                 let _g = checkpoint_lock();
@@ -439,7 +439,7 @@ impl Plan {
             return None;
         }
         let (bin, frames) = build_strip(&self.picks, &mut done).ok()?;
-        write_atomic_private(&strip_path(v2_dir, &self.file_id), &bin).ok()?;
+        save_whole(&strip_path(v2_dir, &self.file_id), &bin).ok()?;
         let _ = std::fs::remove_file(&part);
         Some(frames)
     }
@@ -1247,7 +1247,7 @@ fn append_checkpoint(
             std::io::Error::new(std::io::ErrorKind::AlreadyExists, "the strip is made"),
         ),
         _ => {
-            write_atomic_private(path, &[header, &buf].concat())?;
+            save_whole(path, &[header, &buf].concat())?;
             Ok(records.iter().cloned().collect())
         }
     }
@@ -1507,7 +1507,7 @@ mod tests {
 
         let dir = test_dir("hdr");
         let path = strip_path(&dir, "f1");
-        write_atomic_private(&path, &bin).unwrap();
+        save_whole(&path, &bin).unwrap();
         assert_eq!(read_mct2_header(&path).unwrap().frames, 3);
         assert!(read_mct2_header(&dir.join("missing.bin")).is_none());
         let _ = std::fs::remove_dir_all(&dir);

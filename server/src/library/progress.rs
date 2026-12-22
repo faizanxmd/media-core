@@ -1,24 +1,22 @@
-//! Watch progress, per profile and per edition, in the library database.
+//! Where each person got to: per profile and per edition, in the library database.
 //!
-//! The rules are `crate::library::old_watch`'s: an edition is not started (pos 0, not watched), part-way
-//! (pos > 0, not watched) or finished (pos 0, watched); a rewatch is part-way again and
-//! `plays` keeps the history; past 90% or a reported end counts as finished; opening and
-//! closing straight away records nothing. Reports carry `(session, seq)` from the player:
-//! within a session a sequence number at or below the last one seen is dropped, and any
-//! report older than what is known (`at`) is dropped, so a phone uploading offline progress
-//! late can't undo what was watched elsewhere since.
+//! An edition is not started (pos 0, not watched), part-way (pos > 0, not watched) or
+//! finished (pos 0, watched); a rewatch is part-way again and `plays` keeps the history. Past
+//! 90% or a reported end counts as finished; opening and closing straight away records
+//! nothing. Reports carry `(session, seq)` from the player: within a session a sequence
+//! number at or below the last one seen is dropped, and any report older than what is known
+//! (`at`) is dropped, so a phone uploading offline progress late can't undo what was watched
+//! elsewhere since.
 //!
 //! Titles roll up their editions: a film is watched if any edition is, and its progress is
 //! that of the edition played last. A show is worked through episode by episode the same
 //! way.
 
-use super::model::{Edition, Title, TitleKind};
-use super::store::{
-    editions_of, episodes_of_show, get_file, need_edition, need_title, title_available,
-};
+use super::model::{many, one, Edition, Stored, Title, TitleKind};
+use super::shelf::{need_app_id, Found};
+use super::store::{editions_of, episodes_of_show, need_edition, need_title, title_available};
 use super::{now_f64, Error, Library, Result};
 use crate::json::Value;
-use crate::library::old_watch::WState;
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use std::collections::{HashMap, HashSet};
 
@@ -38,16 +36,15 @@ pub struct WatchState {
     pub dur_ms: i64,
     pub watched: bool,
     pub plays: i64,
-    pub audio_pref: Option<String>,
-    pub sub_pref: Option<String>,
     pub last_file_id: Option<String>,
     /// Last activity, unix seconds.
     pub updated_at: f64,
 }
 
-impl WatchState {
-    const COLS: &'static str = "profile_id, edition_id, title_id, pos_ms, dur_ms, watched, plays, \
-         audio_pref, sub_pref, last_file_id, updated_at";
+impl Stored for WatchState {
+    const SELECT: &'static str =
+        "SELECT profile_id, edition_id, title_id, pos_ms, dur_ms, watched, \
+        plays, last_file_id, updated_at FROM watch_state";
 
     fn from_row(r: &Row) -> rusqlite::Result<WatchState> {
         Ok(WatchState {
@@ -58,13 +55,13 @@ impl WatchState {
             dur_ms: r.get(4)?,
             watched: r.get(5)?,
             plays: r.get(6)?,
-            audio_pref: r.get(7)?,
-            sub_pref: r.get(8)?,
-            last_file_id: r.get(9)?,
-            updated_at: r.get(10)?,
+            last_file_id: r.get(7)?,
+            updated_at: r.get(8)?,
         })
     }
+}
 
+impl WatchState {
     fn empty(profile_id: &str, e: &Edition) -> WatchState {
         WatchState {
             profile_id: profile_id.to_string(),
@@ -74,8 +71,6 @@ impl WatchState {
             dur_ms: 0,
             watched: false,
             plays: 0,
-            audio_pref: None,
-            sub_pref: None,
             last_file_id: None,
             updated_at: 0.0,
         }
@@ -86,27 +81,25 @@ impl WatchState {
         self.pos_ms > 0 && !self.watched
     }
 
-    /// The v1 record (`crate::library::old_watch::WState`).
-    pub fn to_wstate(&self) -> WState {
-        WState {
-            pos: self.pos_ms,
-            dur: self.dur_ms,
-            watched: self.watched,
-            plays: self.plays,
-            at: self.updated_at,
+    /// As the apps read it.
+    pub fn for_app(&self) -> Value {
+        let mut v = Value::obj();
+        v.push("pos", self.pos_ms);
+        if self.dur_ms != 0 {
+            v.push("dur", self.dur_ms);
         }
+        v.push("watched", self.watched);
+        if self.plays != 0 {
+            v.push("plays", self.plays);
+        }
+        v.push("at", self.updated_at);
+        v
     }
 
-    /// The v1 record's JSON, plus the edition and track choices.
+    /// The same, plus the edition.
     pub fn to_json(&self) -> Value {
-        let mut v = self.to_wstate().to_json();
+        let mut v = self.for_app();
         v.push("edition_id", self.edition_id.as_str());
-        if let Some(a) = &self.audio_pref {
-            v.push("audio", a.as_str());
-        }
-        if let Some(s) = &self.sub_pref {
-            v.push("sub", s.as_str());
-        }
         v
     }
 }
@@ -122,10 +115,6 @@ pub struct Report {
     pub at: f64,
     /// `(session, seq)`: the player's session and this report's number in it.
     pub order: Option<(String, i64)>,
-    /// The file that was playing.
-    pub file_id: Option<String>,
-    pub audio_pref: Option<String>,
-    pub sub_pref: Option<String>,
 }
 
 /// A title's progress, rolled up over its editions (or, for a show or season, episodes).
@@ -146,19 +135,6 @@ pub struct TitleWatch {
 }
 
 impl TitleWatch {
-    /// The title in the three-state v1 shape: the most recent activity decides (a rewatch
-    /// under way is part-way), plays add up. `None` when nothing was ever played.
-    pub fn v1_state(&self) -> Option<WState> {
-        let last = self.last.as_ref()?;
-        Some(WState {
-            pos: if last.part_way() { last.pos_ms } else { 0 },
-            dur: last.dur_ms,
-            watched: !last.part_way() && (last.watched || self.watched),
-            plays: self.plays,
-            at: last.updated_at,
-        })
-    }
-
     pub fn to_json(&self) -> Value {
         let mut v = Value::obj();
         v.push("watched", self.watched);
@@ -201,36 +177,26 @@ pub(super) fn get_state(
     profile: &str,
     edition: &str,
 ) -> Result<Option<WatchState>> {
-    let mut st = c.prepare_cached(
-        "SELECT profile_id, edition_id, title_id, pos_ms, dur_ms, watched, plays, \
-         audio_pref, sub_pref, last_file_id, updated_at FROM watch_state \
-         WHERE profile_id = ?1 AND edition_id = ?2",
-    )?;
-    Ok(st
-        .query_row([profile, edition], WatchState::from_row)
-        .optional()?)
+    one(
+        c,
+        "WHERE profile_id = ?1 AND edition_id = ?2",
+        [profile, edition],
+    )
 }
 
 fn states_of_title(c: &Connection, profile: &str, title_id: &str) -> Result<Vec<WatchState>> {
-    let mut st = c.prepare_cached(
-        "SELECT profile_id, edition_id, title_id, pos_ms, dur_ms, watched, plays, \
-         audio_pref, sub_pref, last_file_id, updated_at FROM watch_state \
-         WHERE profile_id = ?1 AND title_id = ?2 ORDER BY updated_at DESC",
-    )?;
-    let rows = st.query_map([profile, title_id], WatchState::from_row)?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    let rest = "WHERE profile_id = ?1 AND title_id = ?2 ORDER BY updated_at DESC";
+    many(c, rest, [profile, title_id])
 }
 
 /// Every state of a profile, by title, most recent first.
 fn states_by_title(c: &Connection, profile: &str) -> Result<HashMap<String, Vec<WatchState>>> {
-    let mut st = c.prepare_cached(
-        "SELECT profile_id, edition_id, title_id, pos_ms, dur_ms, watched, plays, \
-         audio_pref, sub_pref, last_file_id, updated_at FROM watch_state \
-         WHERE profile_id = ?1 ORDER BY updated_at DESC",
-    )?;
     let mut out: HashMap<String, Vec<WatchState>> = HashMap::new();
-    for s in st.query_map([profile], WatchState::from_row)? {
-        let s = s?;
+    for s in many::<WatchState>(
+        c,
+        "WHERE profile_id = ?1 ORDER BY updated_at DESC",
+        [profile],
+    )? {
         out.entry(s.title_id.clone()).or_default().push(s);
     }
     Ok(out)
@@ -261,12 +227,11 @@ fn write_state(c: &Connection, s: &WatchState) -> Result<()> {
     debug_assert!(!(s.watched && s.pos_ms > 0));
     c.execute(
         "INSERT INTO watch_state (profile_id, edition_id, title_id, pos_ms, dur_ms, watched,
-             plays, audio_pref, sub_pref, last_file_id, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             plays, last_file_id, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
          ON CONFLICT (profile_id, edition_id) DO UPDATE SET
              title_id = excluded.title_id, pos_ms = excluded.pos_ms,
              dur_ms = excluded.dur_ms, watched = excluded.watched, plays = excluded.plays,
-             audio_pref = excluded.audio_pref, sub_pref = excluded.sub_pref,
              last_file_id = excluded.last_file_id, updated_at = excluded.updated_at",
         params![
             s.profile_id,
@@ -276,8 +241,6 @@ fn write_state(c: &Connection, s: &WatchState) -> Result<()> {
             s.dur_ms,
             s.watched,
             s.plays,
-            s.audio_pref,
-            s.sub_pref,
             s.last_file_id,
             s.updated_at,
         ],
@@ -286,7 +249,13 @@ fn write_state(c: &Connection, s: &WatchState) -> Result<()> {
 }
 
 /// The state after a report (and whether anything was written).
-fn apply_report(c: &Connection, profile: &str, e: &Edition, r: &Report) -> Result<WatchState> {
+pub(super) fn apply_report(
+    c: &Connection,
+    profile: &str,
+    e: &Edition,
+    file_id: &str,
+    r: &Report,
+) -> Result<WatchState> {
     let existing = get_state(c, profile, &e.id)?.unwrap_or_else(|| WatchState::empty(profile, e));
     if let Some((session, seq)) = &r.order {
         let last: Option<i64> = c
@@ -326,20 +295,6 @@ fn apply_report(c: &Connection, profile: &str, e: &Edition, r: &Report) -> Resul
         // Opened and closed straight away: nothing to remember.
         return Ok(existing);
     }
-    // Only a file of this edition can be recorded as the one played; without one named, an
-    // edition of a single file can only have played that.
-    let file = match &r.file_id {
-        Some(f) => get_file(c, f)?
-            .filter(|f| f.edition_id == e.id)
-            .map(|f| f.id),
-        None => {
-            let files = super::store::files_of(c, &e.id)?;
-            match &files[..] {
-                [only] => Some(only.id.clone()),
-                _ => None,
-            }
-        }
-    };
     let mut s = existing;
     s.dur_ms = next_dur;
     s.updated_at = if r.at <= 0.0 { now_f64() } else { r.at };
@@ -353,9 +308,7 @@ fn apply_report(c: &Connection, profile: &str, e: &Edition, r: &Report) -> Resul
         s.watched = false;
         s.pos_ms = pos;
     }
-    s.last_file_id = file.or(s.last_file_id);
-    s.audio_pref = r.audio_pref.clone().or(s.audio_pref);
-    s.sub_pref = r.sub_pref.clone().or(s.sub_pref);
+    s.last_file_id = Some(file_id.to_string());
     write_state(c, &s)?;
     Ok(s)
 }
@@ -476,36 +429,23 @@ fn where_in_show(
 }
 
 impl Library {
-    /// A position report for an edition. Returns the edition's state after it (unchanged
-    /// when the report was stale or too short to count).
+    /// Where a player got to in the film or episode `app_id` names: recorded against its
+    /// file's edition, wherever that file is stored. Returns the edition's state after it
+    /// (unchanged when the report was stale or too short to count).
     pub fn report_progress(
         &self,
         profile_id: &str,
-        edition_id: &str,
+        app_id: &str,
         r: &Report,
     ) -> Result<WatchState> {
         let mut c = self.lock();
         let tx = c.transaction()?;
-        let e = need_edition(&tx, edition_id)?;
-        let s = apply_report(&tx, profile_id, &e, r)?;
-        tx.commit()?;
-        Ok(s)
-    }
-
-    /// A position report for a file: recorded against the file's edition.
-    pub fn report_file_progress(
-        &self,
-        profile_id: &str,
-        file_id: &str,
-        r: &Report,
-    ) -> Result<WatchState> {
-        let mut c = self.lock();
-        let tx = c.transaction()?;
-        let f = super::store::need_file(&tx, file_id)?;
-        let e = need_edition(&tx, &f.edition_id)?;
-        let mut r = r.clone();
-        r.file_id = Some(f.id);
-        let s = apply_report(&tx, profile_id, &e, &r)?;
+        let found = need_app_id(&tx, app_id)?;
+        let Some((file, edition)) = found.file.zip(found.edition) else {
+            let why = format!("{app_id} is not a film or episode");
+            return Err(Error::Invalid(why));
+        };
+        let s = apply_report(&tx, profile_id, &edition, &file.id, r)?;
         tx.commit()?;
         Ok(s)
     }
@@ -514,34 +454,34 @@ impl Library {
         get_state(&self.lock(), profile_id, edition_id)
     }
 
-    /// Marks editions finished or not started, by hand.
-    pub fn set_watched(&self, profile_id: &str, edition_ids: &[&str], watched: bool) -> Result<()> {
-        let mut c = self.lock();
-        let tx = c.transaction()?;
-        let at = now_f64();
-        for id in edition_ids {
-            let e = need_edition(&tx, id)?;
-            mark(&tx, profile_id, &e, watched, at)?;
-        }
-        tx.commit()?;
-        Ok(())
+    /// The most recent place any profile got to in the film or episode `app_id` names.
+    pub fn latest_progress(&self, app_id: &str) -> Result<Option<WatchState>> {
+        one(
+            &self.lock(),
+            "WHERE edition_id = (SELECT f.edition_id FROM v1_aliases a
+                 JOIN files f ON f.id = a.file_id WHERE a.v1_id = ?1)
+             ORDER BY updated_at DESC LIMIT 1",
+            [app_id],
+        )
     }
 
     /// Marks a film or episode, or every episode of a show or season, finished or not, by
-    /// hand. Finishing marks the edition the profile sees; unfinishing clears every edition.
-    pub fn set_title_watched(&self, profile_id: &str, title_id: &str, watched: bool) -> Result<()> {
+    /// hand. Finishing marks the edition `app_id` names, or the one the profile sees;
+    /// unfinishing clears every edition.
+    pub fn set_watched(&self, profile_id: &str, app_id: &str, watched: bool) -> Result<()> {
         let mut c = self.lock();
         let tx = c.transaction()?;
-        let t = need_title(&tx, title_id)?;
-        let targets: Vec<Title> = match t.kind {
-            TitleKind::Movie | TitleKind::Episode => vec![t],
-            TitleKind::Show => episodes_of_show(&tx, &t.id)?,
-            TitleKind::Season => super::store::children_of(&tx, &t.id)?,
+        let Found { title, edition, .. } = need_app_id(&tx, app_id)?;
+        let targets: Vec<Title> = match title.kind {
+            TitleKind::Movie | TitleKind::Episode => vec![title],
+            TitleKind::Show => episodes_of_show(&tx, &title.id)?,
+            TitleKind::Season => super::store::children_of(&tx, &title.id)?,
         };
         let at = now_f64();
         for t in &targets {
             if watched {
-                if let Some(e) = display_edition(&tx, Some(profile_id), &t.id)? {
+                let seen = || display_edition(&tx, Some(profile_id), &t.id);
+                if let Some(e) = edition.clone().map_or_else(seen, |e| Ok(Some(e)))? {
                     mark(&tx, profile_id, &e, true, at)?;
                 }
             } else {
@@ -553,22 +493,6 @@ impl Library {
         }
         tx.commit()?;
         Ok(())
-    }
-
-    /// A title's progress rolled up over its editions (or episodes).
-    pub fn title_watch_summary(&self, profile_id: &str, title_id: &str) -> Result<TitleWatch> {
-        let c = self.lock();
-        let t = need_title(&c, title_id)?;
-        title_summary(&c, profile_id, &t)
-    }
-
-    /// The edition a profile should see and play for a title.
-    pub fn display_edition(
-        &self,
-        profile_id: Option<&str>,
-        title_id: &str,
-    ) -> Result<Option<Edition>> {
-        display_edition(&self.lock(), profile_id, title_id)
     }
 
     /// Continue Watching: films whose latest activity is part-way, and where the profile is in
@@ -647,13 +571,10 @@ impl Library {
         Ok(out)
     }
 
-    /// What to play next in a show: where the profile is in it (`continue_watching`'s rule),
-    /// or its first episode if it hasn't started. `None` once it's caught up.
-    pub fn next_episode(&self, profile_id: &str, show_id: &str) -> Result<Option<Title>> {
-        self.episode_pick(profile_id, show_id, None, false)
-    }
-
-    /// The Play button stays usable for a finished show and respects the selected season.
+    /// What to play next in a show, or in one season of it: where the profile is in it
+    /// (`continue_watching`'s rule), or its first episode if it hasn't started. `None` once
+    /// it's caught up, unless it's to `replay`: the Play button of a finished show still
+    /// plays something.
     pub(crate) fn episode_pick(
         &self,
         profile_id: &str,
@@ -721,18 +642,30 @@ impl Library {
     }
 }
 
+impl Library {
+    /// Takes a profile's whole history out, unless `save` (writing the list of profiles
+    /// without it) fails.
+    pub(super) fn delete_history(
+        &self,
+        profile_id: &str,
+        save: impl FnOnce() -> std::result::Result<(), (u16, String)>,
+    ) -> std::result::Result<(), (u16, String)> {
+        let failed = |e: rusqlite::Error| (503, e.to_string());
+        let mut c = self.lock();
+        let tx = c.transaction().map_err(failed)?;
+        for table in ["watch_sequences", "watch_state"] {
+            let sql = format!("DELETE FROM {table} WHERE profile_id = ?1");
+            tx.execute(&sql, [profile_id]).map_err(failed)?;
+        }
+        save()?;
+        tx.commit().map_err(failed)
+    }
+}
+
 /// Folds one edition's progress into another's (`merge_editions`): where a profile has both,
 /// the more recent wins and plays add up.
 pub(super) fn merge_watch(c: &Connection, keep: &str, absorb: &str) -> Result<()> {
-    let sql = format!(
-        "SELECT {} FROM watch_state WHERE edition_id = ?1",
-        WatchState::COLS
-    );
-    let moving: Vec<WatchState> = {
-        let mut st = c.prepare(&sql)?;
-        let rows = st.query_map([absorb], WatchState::from_row)?;
-        rows.collect::<rusqlite::Result<_>>()?
-    };
+    let moving: Vec<WatchState> = many(c, "WHERE edition_id = ?1", [absorb])?;
     for a in moving {
         let merged = match get_state(c, &a.profile_id, keep)? {
             Some(k) => {
@@ -745,8 +678,6 @@ pub(super) fn merge_watch(c: &Connection, keep: &str, absorb: &str) -> Result<()
                     edition_id: keep.to_string(),
                     plays: newer.plays + older.plays,
                     dur_ms: newer.dur_ms.max(older.dur_ms),
-                    audio_pref: newer.audio_pref.clone().or(older.audio_pref),
-                    sub_pref: newer.sub_pref.clone().or(older.sub_pref),
                     last_file_id: newer.last_file_id.clone().or(older.last_file_id),
                     ..newer
                 }
@@ -779,15 +710,11 @@ pub(super) fn merge_watch(c: &Connection, keep: &str, absorb: &str) -> Result<()
 /// that file is copied to the new edition; the old edition keeps its history, and drops a
 /// part-way position that was on that file.
 pub(super) fn split_watch(c: &Connection, old: &str, new: &str, file_id: &str) -> Result<()> {
-    let sql = format!(
-        "SELECT {} FROM watch_state WHERE edition_id = ?1 AND last_file_id = ?2",
-        WatchState::COLS
-    );
-    let on_file: Vec<WatchState> = {
-        let mut st = c.prepare(&sql)?;
-        let rows = st.query_map([old, file_id], WatchState::from_row)?;
-        rows.collect::<rusqlite::Result<_>>()?
-    };
+    let on_file: Vec<WatchState> = many(
+        c,
+        "WHERE edition_id = ?1 AND last_file_id = ?2",
+        [old, file_id],
+    )?;
     // A delayed report for the split file must still respect the old sequence.
     c.execute("INSERT INTO watch_sequences(profile_id,edition_id,session_id,last_seq,updated_at)
         SELECT profile_id,?2,session_id,last_seq,updated_at FROM watch_sequences WHERE edition_id=?1",params![old,new])?;

@@ -1,7 +1,7 @@
 //! Deleting films from this server's disk, when the manager says so.
 
 use crate::app::App;
-use crate::library::catalog::{ext, Catalog, Item, Kind, Sub, VIDEO_EXT};
+use crate::library::folder::{ext, Catalog, Item, Kind, Sub, VIDEO_EXT};
 use crate::library::StorageKind;
 use crate::saving::{broken, no, Refused};
 use std::path::{Path, PathBuf};
@@ -165,7 +165,7 @@ mod tests {
     use crate::saving::tests::Folder;
 
     fn delete(lib: &Folder, title: &str) {
-        let catalog = Catalog::scan_v2(&lib.0, None);
+        let catalog = Catalog::scan(&lib.0, None);
         let film = catalog.items().iter().find(|it| it.title == title);
         delete_item(&lib.0, &catalog, &film.unwrap().id).unwrap();
     }

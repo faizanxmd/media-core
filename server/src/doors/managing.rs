@@ -5,169 +5,58 @@ use crate::app::App;
 use crate::doors::ask::{done, done_with, list, map, refuse, say, say_value};
 use crate::doors::ask::{Answer, Ask, Refusal};
 use crate::json::{self, Value};
-use crate::library::catalog::{Catalog, Item, Kind};
-use crate::library::old_watch::Watch;
+use crate::library::folder::{Catalog, Item, Kind};
 use crate::library::tmdb::Tmdb;
 use crate::saving::deleting;
 use crate::saving::jobs::Job;
-use std::collections::HashMap;
 
-// The folder's films and shows, as they are on disk.
+// The library's titles, their editions and copies.
 
-/// Each film and show, plus whether TMDB matched it (`match`: `ok`, `none` when nothing
-/// fitted, `pending` before the first lookup, `off` without a TMDB key), whether that was
-/// set by hand, a film's file name (`file`, no folders), and a show's aired episodes that
-/// aren't here (`missing`).
-pub fn library(ask: &Ask) -> Answer {
-    let app = ask.app;
-    let watch = app.watch_for(ask.viewer());
-    let c = app.catalog();
-    let (matches, missing) = match app.tmdb.as_ref().filter(|t| t.configured()) {
-        Some(t) => (Some(t.matches()), t.missing(&c)),
-        None => (None, Default::default()),
-    };
-    let strips = strip_counts(app);
-    let one = |&i: &usize| {
-        let it = c.item(i);
-        let mut v = item_json(app, &c, &watch, &strips, i, true);
-        let (state, by_hand) = match &matches {
-            None => ("off", false),
-            Some(m) => match m.get(it.folder()) {
-                Some(&(id, by_hand)) if id > 0 => ("ok", by_hand),
-                Some(_) => ("none", false),
-                None => ("pending", false),
-            },
+/// Every title, and for those with files in the folder what they are there (`on_server`).
+pub fn titles(ask: &Ask) -> Answer {
+    let folder = ask.app.catalog();
+    let on_server = on_server(ask.app, &folder);
+    let mut titles = ask
+        .app
+        .library
+        .titles_for_manager(ask.profile().as_deref())
+        .map_err(|e| (500, e.to_string()))?;
+    for t in &mut titles {
+        let ids = t.get("v1_ids").map(Value::arr).unwrap_or_default();
+        let here = ids.iter().find_map(|id| folder.get(id.str()?));
+        if let Some(it) = here.filter(|it| matches!(it.kind, Kind::Movie | Kind::Show)) {
+            t.push("on_server", on_server(it));
+        }
+    }
+    say(vec![("titles", titles.into())])
+}
+
+/// What a film or show of the folder is called and weighs, whether TMDB matched it (`ok`,
+/// `none` when nothing fitted, `pending` before the first lookup, `off` without a TMDB key),
+/// and how many of its episodes that aired aren't here.
+fn on_server(app: &App, folder: &Catalog) -> impl Fn(&Item) -> Value {
+    let tmdb = app.tmdb.as_ref().filter(|t| t.configured());
+    let known = tmdb.map(|t| (t.matches(), t.missing(folder)));
+    move |it| {
+        let (matched, missing) = match &known {
+            None => ("off", 0),
+            Some((matches, missing)) => {
+                let matched = match matches.get(it.folder()) {
+                    Some(&id) if id > 0 => "ok",
+                    Some(_) => "none",
+                    None => "pending",
+                };
+                (matched, missing.get(&it.id).copied().unwrap_or(0))
+            }
         };
-        v.push("match", state);
-        if let Some(name) = it.file.as_ref().and_then(|f| f.file_name()) {
-            v.push("file", name.to_string_lossy().as_ref());
-        }
-        if by_hand {
-            v.push("pinned", true);
-        }
-        if let Some(gaps) = missing.get(&it.id) {
-            let season = |(season, episodes): &(i32, Vec<i32>)| {
-                let episodes: Vec<Value> = episodes.iter().map(|&e| e.into()).collect();
-                map(vec![
-                    ("season", (*season).into()),
-                    ("episodes", episodes.into()),
-                ])
-            };
-            v.push("missing", gaps.iter().map(season).collect::<Vec<_>>());
-            let count: usize = gaps.iter().map(|(_, e)| e.len()).sum();
-            v.push("missing_count", count);
-        }
-        v
-    };
-    let mut movies: Vec<Value> = c.movies.iter().map(one).collect();
-    if let Some(tb) = app.torbox.as_ref() {
-        for t in tb.library_items() {
-            movies.push(t.to_api_json(&watch, true, &tb.enrich_for(&t), true));
-        }
+        map(vec![
+            ("id", it.id.as_str().into()),
+            ("title", it.title.as_str().into()),
+            ("size", it.size.into()),
+            ("match", matched.into()),
+            ("missing", missing.into()),
+        ])
     }
-    let shows: Vec<Value> = c.shows.iter().map(one).collect();
-    say(vec![("movies", movies.into()), ("shows", shows.into())])
-}
-
-/// How many scrub pictures each film has.
-fn strip_counts(app: &App) -> HashMap<String, usize> {
-    app.library.v1_thumb_counts().unwrap_or_default()
-}
-
-/// A film or show of the folder. `short` leaves out its cast and chapters.
-fn item_json(
-    app: &App,
-    c: &Catalog,
-    watch: &Watch,
-    strips: &HashMap<String, usize>,
-    i: usize,
-    short: bool,
-) -> Value {
-    let it: &Item = c.item(i);
-    let mut v = Value::obj();
-    v.push("id", it.id.as_str());
-    v.push("type", it.kind.name());
-    v.push("source", "local");
-    v.push("title", it.title.as_str());
-    if it.year != 0 {
-        v.push("year", it.year);
-    }
-    if !it.show_id.is_empty() {
-        v.push("show_id", it.show_id.as_str());
-    }
-    if !it.show.is_empty() {
-        v.push("show", it.show.as_str());
-    }
-    if it.season != 0 {
-        v.push("season", it.season);
-    }
-    if it.episode != 0 {
-        v.push("episode", it.episode);
-    }
-    v.push("added", it.added);
-    if it.size != 0 {
-        v.push("size", it.size);
-    }
-    let without = |v: &Value, what: &str| {
-        let mut v = v.clone();
-        if short {
-            v.remove(what);
-        }
-        v
-    };
-    if let Some(i) = &it.info {
-        v.push("info", without(i, "chapters"));
-    }
-    if !it.subs.is_empty() {
-        let subs = it
-            .subs
-            .iter()
-            .map(|s| {
-                let mut o = Value::obj();
-                if !s.lang.is_empty() {
-                    o.push("lang", s.lang.as_str());
-                }
-                o.push("label", s.label.as_str());
-                o.push("mime", s.mime);
-                if s.forced {
-                    o.push("forced", true);
-                }
-                o
-            })
-            .collect::<Vec<_>>();
-        v.push("subs", subs);
-    }
-    let span = |(a, b): (f64, f64)| map(vec![("start", a.into()), ("end", b.into())]);
-    if let Some(s) = it.intro {
-        v.push("intro", span(s));
-    }
-    if let Some(s) = it.credits {
-        v.push("credits", span(s));
-    }
-    if it.playable() {
-        let made = strips.get(&it.id).copied();
-        let n = made.unwrap_or_else(|| app.old_strips.count(&it.id));
-        if n > 0 {
-            v.push("thumbs", n as i64);
-        }
-    }
-    if it.count != 0 {
-        v.push("count", it.count);
-    }
-    if let Some(m) = &it.meta {
-        v.push("meta", without(m, "cast"));
-    }
-    if let Some(s) = watch.get(&it.id) {
-        v.push("watch", s.to_json());
-    }
-    if it.kind == Kind::Show {
-        let new = |&&e: &&usize| watch.get(&c.item(e).id).is_none_or(|s| !s.watched);
-        let unseen = c.episodes_of(i).iter().filter(new).count();
-        if unseen != 0 {
-            v.push("unseen", unseen);
-        }
-    }
-    v
 }
 
 pub fn rescan(ask: &Ask) -> Answer {
@@ -207,11 +96,9 @@ pub fn match_title(ask: &Ask) -> Answer {
     tmdb.pin(it.folder(), it.kind, b.n("tmdb") as i64, &seasons)
         .map_err(|why| (502, why))?;
     app.refresh(true);
-    let c = app.catalog();
-    let watch = app.watch_for(ask.viewer());
-    let strips = strip_counts(app);
-    let item = c.index(b.s("id"));
-    let item = item.map(|i| item_json(app, &c, &watch, &strips, i, false));
+    let item = app
+        .library
+        .item_for_app(ask.profile().as_deref(), b.s("id"))?;
     done_with(vec![("item", item.unwrap_or(Value::Null))])
 }
 
@@ -281,18 +168,8 @@ fn smart_search(app: &App, tmdb: &Tmdb, q: &str) -> Vec<Value> {
     })
 }
 
-// The library's titles, their editions and copies.
-
-pub fn titles(ask: &Ask) -> Answer {
-    let profile = ask.profile();
-    match ask.app.library.library_v2_json(profile.as_deref()) {
-        Ok(titles) => say(vec![("titles", titles.into())]),
-        Err(e) => refuse(500, e.to_string()),
-    }
-}
-
 fn title_json(ask: &Ask, id: &str) -> Result<Value, Refusal> {
-    Ok(ask.app.title_v2_json(id, ask.profile().as_deref())?)
+    Ok(ask.app.title_for_manager(id, ask.profile().as_deref())?)
 }
 
 pub fn title(ask: &Ask) -> Answer {

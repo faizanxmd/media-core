@@ -1,8 +1,9 @@
 //! The library's rows as Rust values, how they are read from SQLite, and their `/api/v2`
 //! JSON.
 
+use super::Result;
 use crate::json::{self, Value};
-use rusqlite::Row;
+use rusqlite::{Connection, OptionalExtension, Params, Row};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TitleKind {
@@ -72,6 +73,27 @@ impl StorageKind {
     }
 }
 
+/// What is kept as a row of its own table.
+pub(super) trait Stored: Sized {
+    /// Every column `from_row` reads, in its order.
+    const SELECT: &'static str;
+
+    fn from_row(r: &Row) -> rusqlite::Result<Self>;
+}
+
+/// The rows `rest` (its `WHERE` and `ORDER BY`) picks out.
+pub(super) fn many<T: Stored>(c: &Connection, rest: &str, with: impl Params) -> Result<Vec<T>> {
+    let mut st = c.prepare_cached(&format!("{} {rest}", T::SELECT))?;
+    let rows = st.query_map(with, T::from_row)?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// The first of them, if there is any.
+pub(super) fn one<T: Stored>(c: &Connection, rest: &str, with: impl Params) -> Result<Option<T>> {
+    let mut st = c.prepare_cached(&format!("{} {rest}", T::SELECT))?;
+    Ok(st.query_row(with, T::from_row).optional()?)
+}
+
 fn bad_text(col: usize, what: &str) -> rusqlite::Error {
     rusqlite::Error::FromSqlConversionFailure(
         col,
@@ -108,11 +130,11 @@ pub struct Title {
     pub updated_at: i64,
 }
 
-impl Title {
-    pub(crate) const COLS: &'static str = "id, kind, title, sort_key, year, parent_id, show_id, \
-         season_num, episode_num, tmdb_id, metadata_json, added_at, updated_at";
+impl Stored for Title {
+    const SELECT: &'static str = "SELECT id, kind, title, sort_key, year, parent_id, show_id, \
+        season_num, episode_num, tmdb_id, metadata_json, added_at, updated_at FROM titles";
 
-    pub(crate) fn from_row(r: &Row) -> rusqlite::Result<Title> {
+    fn from_row(r: &Row) -> rusqlite::Result<Self> {
         let kind: String = r.get(1)?;
         Ok(Title {
             id: r.get(0)?,
@@ -130,7 +152,9 @@ impl Title {
             updated_at: r.get(12)?,
         })
     }
+}
 
+impl Title {
     pub fn to_json(&self) -> Value {
         let mut v = Value::obj();
         v.push("id", self.id.as_str());
@@ -189,8 +213,11 @@ fn span_json((start, end): (f64, f64)) -> Value {
     o
 }
 
-impl Edition {
-    pub(crate) fn from_row(r: &Row) -> rusqlite::Result<Edition> {
+impl Stored for Edition {
+    const SELECT: &'static str = "SELECT id, title_id, label, duration_ms, chapters_json, \
+        intro_start_s, intro_end_s, credits_start_s, credits_end_s, is_default, created_at FROM editions";
+
+    fn from_row(r: &Row) -> rusqlite::Result<Self> {
         Ok(Edition {
             id: r.get(0)?,
             title_id: r.get(1)?,
@@ -203,7 +230,9 @@ impl Edition {
             created_at: r.get(10)?,
         })
     }
+}
 
+impl Edition {
     pub fn to_json(&self) -> Value {
         let mut v = Value::obj();
         v.push("id", self.id.as_str());
@@ -243,8 +272,11 @@ pub struct MediaFile {
     pub added_at: i64,
 }
 
-impl MediaFile {
-    pub(crate) fn from_row(r: &Row) -> rusqlite::Result<MediaFile> {
+impl Stored for MediaFile {
+    const SELECT: &'static str = "SELECT id, edition_id, identity_key, filename, size_bytes, \
+        duration_ms, mediainfo_json, manifest_json, thumb_count, added_at FROM files";
+
+    fn from_row(r: &Row) -> rusqlite::Result<Self> {
         Ok(MediaFile {
             id: r.get(0)?,
             edition_id: r.get(1)?,
@@ -258,7 +290,9 @@ impl MediaFile {
             added_at: r.get(9)?,
         })
     }
+}
 
+impl MediaFile {
     pub fn to_json(&self) -> Value {
         let mut v = Value::obj();
         v.push("id", self.id.as_str());
@@ -299,8 +333,12 @@ pub struct StorageLocation {
     pub updated_at: i64,
 }
 
-impl StorageLocation {
-    pub(crate) fn from_row(r: &Row) -> rusqlite::Result<StorageLocation> {
+impl Stored for StorageLocation {
+    const SELECT: &'static str = "SELECT id, file_id, kind, local_path, rel_path, infohash, \
+        torbox_torrent_id, torbox_file_id, cache_key, cached_bytes, device_id, available, \
+        updated_at FROM storage_locations";
+
+    fn from_row(r: &Row) -> rusqlite::Result<Self> {
         let kind: String = r.get(2)?;
         Ok(StorageLocation {
             id: r.get(0)?,
@@ -318,7 +356,9 @@ impl StorageLocation {
             updated_at: r.get(12)?,
         })
     }
+}
 
+impl StorageLocation {
     /// The location as the apps may see it: no absolute server paths.
     pub fn to_json(&self) -> Value {
         let mut v = Value::obj();
@@ -374,25 +414,6 @@ impl MergeSuggestion {
             "difference_ms",
             (self.keep_duration_ms - self.absorb_duration_ms).abs(),
         );
-        v
-    }
-}
-
-/// Where to read a file from: the best location, and the sparse cache that sits in front of
-/// TorBox when there is one.
-#[derive(Clone, Debug, PartialEq)]
-pub struct StorageChoice {
-    pub primary: StorageLocation,
-    pub cache: Option<StorageLocation>,
-}
-
-impl StorageChoice {
-    pub fn to_json(&self) -> Value {
-        let mut v = Value::obj();
-        v.push("primary", self.primary.to_json());
-        if let Some(c) = &self.cache {
-            v.push("cache", c.to_json());
-        }
         v
     }
 }

@@ -1,4 +1,4 @@
-//! Filling the library from its sources: the library folder (`crate::library::catalog::Catalog`) and
+//! Filling the library from its sources: the library folder (`crate::library::folder::Catalog`) and
 //! the TorBox account (`crate::torbox::Torrent`).
 //!
 //! Both are idempotent: run them after every scan or listing. A file is found again by its
@@ -17,7 +17,7 @@ use super::store::{
 };
 use super::{Library, Result};
 use crate::json::Value;
-use crate::library::catalog::{Catalog, Kind};
+use crate::library::folder::{Catalog, Kind};
 use crate::library::names::{ep_parts, guess_release};
 use crate::torbox::Torrent;
 use rusqlite::{params, Connection};
@@ -29,14 +29,14 @@ const MIN_TORBOX_VIDEO_BYTES: u64 = 50 * 1024 * 1024;
 /// One film, show, season or episode of the library folder, as the catalog read it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LocalEntry {
-    /// The v1 id: `path_id(rel)` for a video, of the folder for a show, `folder#sN` a season.
-    pub v1_id: String,
+    /// The id the apps know it by: `path_id(rel)` for a video, of the folder for a show, `folder#sN` a season.
+    pub app_id: String,
     pub kind: TitleKind,
     pub title: String,
     pub year: i32,
-    /// Seasons and episodes: their show's and season's v1 ids.
-    pub show_v1_id: String,
-    pub season_v1_id: String,
+    /// Seasons and episodes: their show's and season's ids.
+    pub show_app_id: String,
+    pub season_app_id: String,
     pub season: i32,
     pub episode: i32,
     /// Unix seconds: the file's time.
@@ -58,14 +58,14 @@ pub struct LocalEntry {
 }
 
 impl LocalEntry {
-    fn blank(v1_id: &str, kind: TitleKind, title: &str) -> LocalEntry {
+    fn blank(app_id: &str, kind: TitleKind, title: &str) -> LocalEntry {
         LocalEntry {
-            v1_id: v1_id.to_string(),
+            app_id: app_id.to_string(),
             kind,
             title: title.to_string(),
             year: 0,
-            show_v1_id: String::new(),
-            season_v1_id: String::new(),
+            show_app_id: String::new(),
+            season_app_id: String::new(),
             season: 0,
             episode: 0,
             added: 0,
@@ -81,10 +81,10 @@ impl LocalEntry {
         }
     }
 
-    fn from_item(it: &crate::library::catalog::Item, kind: TitleKind) -> LocalEntry {
+    fn from_item(it: &crate::library::folder::Item, kind: TitleKind) -> LocalEntry {
         let mut e = LocalEntry::blank(&it.id, kind, &it.title);
         e.year = it.year;
-        e.show_v1_id = it.show_id.clone();
+        e.show_app_id = it.show_id.clone();
         e.season = it.season;
         e.episode = it.episode;
         e.added = it.added;
@@ -150,15 +150,15 @@ impl LocalEntry {
             for &sn in &show.seasons {
                 let season = cat.item(sn);
                 let mut se = LocalEntry::from_item(season, TitleKind::Season);
-                se.show_v1_id = show.id.clone();
-                // What its v1 id is the `path_id` of.
+                se.show_app_id = show.id.clone();
+                // What its id is the `path_id` of.
                 se.rel = format!("{}#s{}", show.folder(), season.season);
                 out.push(se);
                 for &ep in &season.eps {
                     let it = cat.item(ep);
                     debug_assert_eq!(it.kind, Kind::Episode);
                     let mut ee = LocalEntry::from_item(it, TitleKind::Episode);
-                    ee.season_v1_id = season.id.clone();
+                    ee.season_app_id = season.id.clone();
                     out.push(ee);
                 }
             }
@@ -247,7 +247,7 @@ fn mark_missing(c: &Connection, kind: StorageKind, seen: &HashSet<String>) -> Re
         if !seen.contains(&file) {
             c.execute(
                 "UPDATE storage_locations SET available = 0, updated_at = ?2 WHERE id = ?1",
-                params![id, super::now_secs()],
+                params![id, crate::unix_now()],
             )?;
             n += 1;
         }
@@ -255,11 +255,11 @@ fn mark_missing(c: &Connection, kind: StorageKind, seen: &HashSet<String>) -> Re
     Ok(n)
 }
 
-/// The title a v1 id was given to.
-fn aliased_title(c: &Connection, v1_id: &str) -> Result<Option<Title>> {
+/// The title an id was given to.
+fn aliased_title(c: &Connection, app_id: &str) -> Result<Option<Title>> {
     let id: Option<String> = rusqlite::OptionalExtension::optional(c.query_row(
         "SELECT title_id FROM v1_aliases WHERE v1_id = ?1",
-        [v1_id],
+        [app_id],
         |r| r.get(0),
     ))?;
     match id {
@@ -282,9 +282,9 @@ fn files_in_edition(c: &Connection, edition_id: &str) -> Result<i64> {
     )?)
 }
 
-/// The id a cloud-only title or file is known by in v1: stable, and never a library path id
+/// The id a cloud-only title or file is known by to the apps: stable, and never a library path id
 /// (those are 12 bare hex digits).
-pub(super) fn cloud_v1_id(seed: &str) -> String {
+pub(super) fn cloud_app_id(seed: &str) -> String {
     let h = crate::hash::sha1(seed.as_bytes());
     format!("cloud_{}", crate::hash::hex(&h[..6]))
 }
@@ -296,7 +296,7 @@ impl Library {
     }
 
     /// Records every film, show, season and episode of the library folder, each video as a
-    /// `LocalPermanent` file with the exact v1 id it had (`path_id(rel)`). Videos no longer
+    /// `LocalPermanent` file with the id it had (`path_id(rel)`). Videos no longer
     /// there keep their titles, editions and watch history, and their library location is
     /// marked unavailable; TorBox locations are untouched.
     ///
@@ -316,7 +316,7 @@ impl Library {
         for en in entries {
             match en.kind {
                 TitleKind::Show => {
-                    let t = match aliased_title(&tx, &en.v1_id)? {
+                    let t = match aliased_title(&tx, &en.app_id)? {
                         Some(t) => t,
                         None => match find_title(
                             &tx,
@@ -343,23 +343,23 @@ impl Library {
                         en.tmdb_id(),
                         en.meta.as_ref(),
                     )?;
-                    set_alias(&tx, &en.v1_id, &t.id, None, "show", Some(&en.rel))?;
-                    parents.insert(en.v1_id.clone(), t);
+                    set_alias(&tx, &en.app_id, &t.id, None, "show", Some(&en.rel))?;
+                    parents.insert(en.app_id.clone(), t);
                 }
                 TitleKind::Season => {
-                    let Some(show) = parents.get(&en.show_v1_id).cloned() else {
+                    let Some(show) = parents.get(&en.show_app_id).cloned() else {
                         report.skipped += 1;
                         continue;
                     };
-                    let t = match aliased_title(&tx, &en.v1_id)? {
+                    let t = match aliased_title(&tx, &en.app_id)? {
                         Some(t) if t.kind == TitleKind::Season => t,
                         _ => ensure_season(&tx, &show, en.season)?,
                     };
                     if en.meta.is_some() {
                         update_title_text(&tx, &t.id, &t.title, t.year, None, en.meta.as_ref())?;
                     }
-                    set_alias(&tx, &en.v1_id, &t.id, None, "season", Some(&en.rel))?;
-                    parents.insert(en.v1_id.clone(), t);
+                    set_alias(&tx, &en.app_id, &t.id, None, "season", Some(&en.rel))?;
+                    parents.insert(en.app_id.clone(), t);
                 }
                 TitleKind::Movie | TitleKind::Episode => {
                     if en.rel.is_empty() {
@@ -419,7 +419,7 @@ impl Library {
                             }
                         }
                         None => {
-                            let Some(season) = parents.get(&en.season_v1_id).cloned() else {
+                            let Some(season) = parents.get(&en.season_app_id).cloned() else {
                                 report.skipped += 1;
                                 continue;
                             };
@@ -473,7 +473,7 @@ impl Library {
                     upsert_location(&tx, &file.id, StorageKind::LocalPermanent, &loc)?;
                     set_alias(
                         &tx,
-                        &en.v1_id,
+                        &en.app_id,
                         &title.id,
                         Some((&file.id, &file.edition_id)),
                         en.kind.as_str(),
@@ -603,7 +603,7 @@ impl Library {
                 let pair = Some((file.id.as_str(), file.edition_id.as_str()));
                 set_alias(
                     &tx,
-                    &cloud_v1_id(&identity),
+                    &cloud_app_id(&identity),
                     &title.id,
                     pair,
                     title.kind.as_str(),
@@ -616,7 +616,7 @@ impl Library {
                             let seed = format!("{}:{}", p.kind.as_str(), p.id);
                             set_alias(
                                 &tx,
-                                &cloud_v1_id(&seed),
+                                &cloud_app_id(&seed),
                                 &p.id,
                                 None,
                                 p.kind.as_str(),
@@ -731,7 +731,7 @@ fn fill_title_meta(c: &Connection, title: &Title, h: &TitleHint) -> Result<()> {
             target,
             h.tmdb_id.filter(|&t| t > 0),
             h.metadata.as_ref().map(Value::to_json),
-            super::now_secs(),
+            crate::unix_now(),
         ],
     )?;
     Ok(())

@@ -3,7 +3,7 @@
 use crate::app::App;
 use crate::doors::ask::{done, done_with, list, map, refuse, say, say_value, Answer, Ask};
 use crate::json::Value;
-use crate::library::catalog::{Catalog, Item, Kind};
+use crate::library::folder::{Catalog, Item, Kind};
 use crate::library::StorageKind;
 use crate::playing::activity::{ActiveSession, StreamKind};
 use crate::records::events::Event;
@@ -102,10 +102,10 @@ pub fn playing(ask: &Ask) -> Answer {
         match by_rel.get(p.rel.as_str()) {
             Some(it) => {
                 say_title(&mut v, &c, it);
-                if let Some(w) = ask.app.latest_watch(&it.id) {
-                    v.push("pos", w.pos);
-                    if w.dur > 0 {
-                        v.push("dur", w.dur);
+                if let Ok(Some(w)) = ask.app.library.latest_progress(&it.id) {
+                    v.push("pos", w.pos_ms);
+                    if w.dur_ms > 0 {
+                        v.push("dur", w.dur_ms);
                     }
                 }
             }

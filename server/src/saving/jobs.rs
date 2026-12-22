@@ -2,9 +2,9 @@
 //! how the last ones went. It is in `jobs.json`, and nothing changes that isn't written
 //! there first, so a stopped server carries on where it was.
 
+use crate::disk::save_whole;
 use crate::doors::auth::rand_hex;
 use crate::json::{self, Value};
-use crate::library::catalog::write_atomic_private;
 use crate::records::events::Events;
 use crate::saving::keeping::{Keeper, Now};
 use crate::saving::{no, placing, Refused};
@@ -268,7 +268,7 @@ impl Jobs {
         };
         let mut v = Value::obj();
         v.push("jobs", Value::Arr(jobs.iter().map(Job::to_json).collect()));
-        write_atomic_private(path, v.to_json().as_bytes()).or_else(|e| {
+        save_whole(path, v.to_json().as_bytes()).or_else(|e| {
             let why = format!("Cannot save jobs.json: {e}");
             self.events.add("download", &why);
             no(500, why)

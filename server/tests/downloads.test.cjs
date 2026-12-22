@@ -37,7 +37,6 @@ for (const placing of [true, false]) {
     let state = 'downloading', refreshes = 0;
     const { ctx, get } = manager(async path => {
       if (path === '/api/v2/library') { refreshes++; return {}; }
-      if (path === '/api/library') return {};
       return { jobs: [{ id: 'one', title: 'Forest', state }] };
     });
     await ctx.loadJobs();
@@ -59,7 +58,6 @@ test('a failed library read is retried on the next poll', async () => {
   let state = 'placing', attempts = 0;
   const { ctx } = manager(async path => {
     if (path === '/api/jobs') return { jobs: [{ id: 'one', state }] };
-    if (path === '/api/library') return {};
     if (!attempts++) throw Error('offline');
     return {};
   });
@@ -91,7 +89,6 @@ test('mixed results refresh once and announce only successful imports', async ()
   }));
   const { ctx, get, notifications } = manager(async path => {
     if (path === '/api/jobs') return { jobs };
-    if (path === '/api/library') return {};
     assert.equal(path, '/api/v2/library');
     refreshes++;
     return {};

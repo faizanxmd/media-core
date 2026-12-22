@@ -5,9 +5,9 @@
 //! first server's pairing wrote it. This server reads it (again whenever it changes) and never
 //! writes it. A `--token` secret works too, for a server of its own or a test.
 
+use crate::disk::save_whole;
 use crate::hash::{hex, hmac_sha256, sha256};
 use crate::json::{self, Value};
-use crate::library::catalog::write_atomic_private;
 use std::io::Read;
 use std::net::IpAddr;
 use std::path::PathBuf;
@@ -397,7 +397,7 @@ impl Auth {
             "devices",
             Value::Arr(g.devices.iter().map(Device::to_stored_json).collect()),
         );
-        write_atomic_private(path, root.to_json().as_bytes())?;
+        save_whole(path, root.to_json().as_bytes())?;
         g.stamp = std::fs::metadata(path)
             .ok()
             .map(|m| (m.modified().unwrap_or(SystemTime::UNIX_EPOCH), m.len()));

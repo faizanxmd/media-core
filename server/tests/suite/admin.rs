@@ -159,11 +159,13 @@ fn setup() -> Setup {
     }
 }
 
-fn find<'a>(list: &'a Value, title: &str) -> &'a Value {
-    list.arr()
-        .iter()
-        .find(|v| v.s("title") == title)
-        .unwrap_or_else(|| panic!("{title} not in {}", list.to_json()))
+/// What the manager's page is told of a title's files on the server.
+fn on_server(at: SocketAddr, title: &str) -> Value {
+    let all = get(at, "/api/v2/library", Some(ADMIN)).json();
+    let titles = all.get("titles").unwrap().arr();
+    let it = titles.iter().find(|t| t.s("title") == title);
+    let it = it.unwrap_or_else(|| panic!("{title} not in {}", all.to_json()));
+    it.get("on_server").unwrap().clone()
 }
 
 #[test]
@@ -172,47 +174,19 @@ fn matching_strict_by_itself_by_hand_when_asked_and_missing_episodes() {
     let a = s.http.addr();
 
     // Before the first lookup everything is pending.
-    let lib = get(a, "/api/library", Some(ADMIN)).json();
-    assert_eq!(
-        find(lib.get("movies").unwrap(), "Arrival").s("match"),
-        "pending"
-    );
-
+    assert_eq!(on_server(a, "Arrival").s("match"), "pending");
     assert_eq!(
         post_json(a, "/api/tmdb/sync", Some(ADMIN), "{}").status,
         200
     );
-    let lib = get(a, "/api/library", Some(ADMIN)).json();
-    let movies = lib.get("movies").unwrap();
-    assert_eq!(find(movies, "Arrival").s("match"), "ok");
-    // The file name alone, never the folders above it.
-    assert_eq!(find(movies, "Arrival").s("file"), "Arrival (2016).mkv");
+    assert_eq!(on_server(a, "Arrival").s("match"), "ok");
     // TMDB's first answer for a home video is an unrelated film: left for a person.
-    let ghost = find(movies, "ghost.of.the.thing");
+    let ghost = on_server(a, "ghost.of.the.thing");
     assert_eq!(ghost.s("match"), "none");
-    assert!(ghost.get("meta").is_none());
 
     // Missing episodes: S1E2-3 (aired, not here) and S2E1 (S2E2 hasn't aired; S3 is to come).
-    let dark = find(lib.get("shows").unwrap(), "Dark");
-    assert_eq!(dark.s("match"), "ok");
-    assert_eq!(dark.n("missing_count"), 3.0);
-    let gaps: Vec<(f64, Vec<f64>)> = dark
-        .get("missing")
-        .unwrap()
-        .arr()
-        .iter()
-        .map(|g| {
-            let eps = g
-                .get("episodes")
-                .unwrap()
-                .arr()
-                .iter()
-                .map(|e| e.num().unwrap())
-                .collect();
-            (g.n("season"), eps)
-        })
-        .collect();
-    assert_eq!(gaps, vec![(1.0, vec![2.0, 3.0]), (2.0, vec![1.0])]);
+    let dark = on_server(a, "Dark");
+    assert_eq!((dark.s("match"), dark.n("missing")), ("ok", 3.0));
 
     // Search: candidates for a person, by an item's own title or a typed one.
     let ghost_id = ghost.s("id").to_string();
@@ -256,13 +230,10 @@ fn matching_strict_by_itself_by_hand_when_asked_and_missing_episodes() {
         post_json(a, "/api/tmdb/sync", Some(ADMIN), "{}").status,
         200
     );
-    let lib = get(a, "/api/library", Some(ADMIN)).json();
-    let ghost = find(lib.get("movies").unwrap(), "ghost.of.the.thing");
-    assert_eq!(
-        (ghost.s("match"), ghost.get("pinned").and_then(Value::bool)),
-        ("ok", Some(true))
-    );
-    assert_eq!(ghost.get("meta").unwrap().s("title"), "Star Wars");
+    assert_eq!(on_server(a, "ghost.of.the.thing").s("match"), "ok");
+    let page = get(a, &format!("/api/v1/item/{ghost_id}"), Some(KEY)).json();
+    let meta = page.get("item").unwrap().get("meta").unwrap();
+    assert_eq!(meta.s("title"), "Star Wars");
 
     // Only films and shows, and only known items.
     let r = post_json(
@@ -376,16 +347,17 @@ fn playing_problems_machine_and_release() {
     }
 
     // An HTTP `/api/v1/stream/{id}` response cleans up its active-stream counter when done.
-    let film_id = server::library::catalog::path_id(film);
-    assert_eq!(s.core.app().http_streams(), 0);
+    let film_id = server::library::folder::path_id(film);
+    let playing = || s.core.app().activity.is_playing();
+    assert!(!playing());
     let r = get(a, &format!("/api/v1/stream/{film_id}"), Some(KEY));
     assert_eq!(r.status, 200);
     assert!(!r.body.is_empty());
     let wait = Instant::now();
-    while s.core.app().http_streams() > 0 && wait.elapsed() < Duration::from_secs(2) {
+    while playing() && wait.elapsed() < Duration::from_secs(2) {
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert_eq!(s.core.app().http_streams(), 0);
+    assert!(!playing());
 }
 
 #[test]
@@ -393,13 +365,8 @@ fn a_deleted_film_is_no_longer_warm() {
     let s = setup();
     let a = s.http.addr();
 
-    let lib = get(a, "/api/library", Some(ADMIN)).json();
-    let arrival_id = find(lib.get("movies").unwrap(), "Arrival")
-        .s("id")
-        .to_string();
-    let ghost_id = find(lib.get("movies").unwrap(), "ghost.of.the.thing")
-        .s("id")
-        .to_string();
+    let arrival_id = on_server(a, "Arrival").s("id").to_string();
+    let ghost_id = on_server(a, "ghost.of.the.thing").s("id").to_string();
 
     s.core.warm(&arrival_id).unwrap();
     s.core.warm(&ghost_id).unwrap();
@@ -463,38 +430,31 @@ fn cache_evict_requires_confirm_refuses_active_and_preserves_watch_progress() {
     let cache = app.cache.as_ref().expect("cache enabled in setup");
     let lib = &app.library;
 
-    let title = lib
-        .create_title(&server::library::NewTitle {
-            kind: server::library::TitleKind::Movie,
-            title: "Cold Test Film".into(),
-            year: 2024,
-            parent_id: None,
-            show_id: None,
-            season_num: None,
-            episode_num: None,
-            tmdb_id: None,
-            metadata: None,
-            added_at: 0,
-        })
+    let size = 64 << 20;
+    let film = "Cold.Test.Film.2024.2160p.mkv";
+    let torrent = server::torbox::Torrent {
+        id: 9,
+        name: film.into(),
+        hash: "deadbeef".into(),
+        size,
+        progress: 1.0,
+        state: "cached".into(),
+        cached: true,
+        ready: true,
+        files: vec![server::torbox::TorrentFile {
+            id: 1,
+            name: film.into(),
+            short_name: film.into(),
+            size,
+            is_video: true,
+        }],
+    };
+    lib.sync_torbox_torrents(&[torrent], &Default::default())
         .unwrap();
-    let edition = lib.create_edition(&title.id, "4K").unwrap();
-    let size = 16 * 1024 * 1024i64;
-    let file = lib
-        .add_file(
-            &edition.id,
-            "torbox:deadbeef:1:16777216",
-            &server::library::FileFacts {
-                filename: "Cold.Test.2024.mkv".into(),
-                size_bytes: size,
-                duration_ms: Some(7_200_000),
-                mediainfo: None,
-                manifest: None,
-                added_at: 0,
-            },
-        )
-        .unwrap();
+    let found = lib.by_app_id("tb_9_1").unwrap().unwrap();
+    let (file, edition) = (found.file.unwrap(), found.edition.unwrap());
     let cache_key_str = "tb_deadbeef_1";
-    let key = streaming::CacheKey::new(cache_key_str.to_string(), size as u64);
+    let key = streaming::CacheKey::new(cache_key_str.to_string(), size);
     lib.upsert_sparse_cache(&file.id, cache_key_str, 4096)
         .unwrap();
     // Create synthetic sparse cache files on disk for this inactive movie.
@@ -506,21 +466,13 @@ fn cache_evict_requires_confirm_refuses_active_and_preserves_watch_progress() {
     std::fs::write(&map_file, vec![0u8; 64]).unwrap();
 
     // Save watch progress for this edition before eviction.
-    lib.report_progress(
-        "default",
-        &edition.id,
-        &server::library::Report {
-            pos_ms: 1_234_000,
-            dur_ms: 7_200_000,
-            ended: false,
-            at: 100.0,
-            order: None,
-            file_id: Some(file.id.clone()),
-            audio_pref: None,
-            sub_pref: None,
-        },
-    )
-    .unwrap();
+    let report = server::library::Report {
+        pos_ms: 1_234_000,
+        dur_ms: 7_200_000,
+        at: 100.0,
+        ..Default::default()
+    };
+    lib.report_progress("default", "tb_9_1", &report).unwrap();
 
     // Missing confirmation refused.
     assert_eq!(
@@ -577,9 +529,9 @@ fn diag_exposes_paused_thumb_checkpoint_and_thumbs_endpoint_serves_partial_strip
     let lib = &app.library;
 
     // Use the existing movie in `setup()` so it already has a bound v1 id.
-    let v1_id = server::library::catalog::path_id("Movies/Arrival (2016)/Arrival (2016).mkv");
+    let app_id = server::library::folder::path_id("Movies/Arrival (2016)/Arrival (2016).mkv");
     let file = lib
-        .resolve_v1_id(&v1_id)
+        .by_app_id(&app_id)
         .unwrap()
         .expect("v1 alias exists")
         .file
@@ -618,8 +570,8 @@ fn diag_exposes_paused_thumb_checkpoint_and_thumbs_endpoint_serves_partial_strip
     );
     assert_eq!(j.get("partial_available").and_then(Value::bool), Some(true));
 
-    // /api/v1/thumbs/{v1_id}?v=2 serves a valid partial MCT2 strip with X-Thumbs-Partial: 1.
-    let thumb_resp = get(a, &format!("/api/v1/thumbs/{v1_id}?v=2"), Some(KEY));
+    // /api/v1/thumbs/{app_id}?v=2 serves a valid partial MCT2 strip with X-Thumbs-Partial: 1.
+    let thumb_resp = get(a, &format!("/api/v1/thumbs/{app_id}?v=2"), Some(KEY));
     assert_eq!(thumb_resp.status, 200);
     assert_eq!(thumb_resp.header("x-thumbs-partial"), Some("1"));
     let strip = server::pictures::strip::decode(&thumb_resp.body).expect("valid MCT2 strip");
@@ -627,7 +579,7 @@ fn diag_exposes_paused_thumb_checkpoint_and_thumbs_endpoint_serves_partial_strip
 
     // An app that has them all is told there is nothing new; one that has fewer gets them.
     let have = |n: usize| {
-        let ask = format!("/api/v1/thumbs/{v1_id}?v=2&have={n}");
+        let ask = format!("/api/v1/thumbs/{app_id}?v=2&have={n}");
         get(a, &ask, Some(KEY)).status
     };
     assert_eq!((have(64), have(12)), (204, 200));

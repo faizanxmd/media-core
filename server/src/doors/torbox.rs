@@ -3,7 +3,7 @@
 use crate::app::App;
 use crate::doors::ask::{done, done_with, refuse, say, say_value, Answer, Ask, Refusal};
 use crate::json::Value;
-use crate::library::catalog::Kind;
+use crate::library::folder::Kind;
 use crate::saving::jobs::Job;
 use crate::torbox::releases::{self as rel, Prefs};
 use crate::torbox::{finding, taking, TorBox};

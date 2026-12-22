@@ -18,6 +18,7 @@ pub const VERSION: &str = match option_env!("CORE_ENGINE_VERSION") {
 };
 
 pub mod app;
+mod disk;
 pub mod doors;
 pub mod hash;
 pub mod json;

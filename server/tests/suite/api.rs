@@ -5,7 +5,7 @@ use crate::util;
 
 use server::doors::entrance::{May, DOORS};
 use server::hash::{hex, hmac_sha256};
-use server::library::catalog::path_id;
+use server::library::folder::path_id;
 use server::{Config, Handle, Server};
 use std::time::Duration;
 use util::*;
@@ -303,10 +303,9 @@ fn progress_and_watched() {
     // Saved in the v2 library (`<state>/v2/library.db`); the v1 `watch.json` is left alone.
     core.shutdown();
     let db = server::library::Library::open(&lib.dir.join("state/v2")).unwrap();
-    let saved = db.v1_watch_states("default").unwrap();
-    let of = |v1: &str| saved.iter().find(|(i, _)| i == v1).map(|(_, s)| *s);
-    assert_eq!(of(&id).map(|s| s.pos), Some(120000));
-    assert_eq!(of(&path_id(EP1)).map(|s| s.watched), Some(true));
+    let place = |id: &str| db.latest_progress(id).unwrap().unwrap();
+    assert_eq!(place(&id).pos_ms, 120000);
+    assert!(place(&path_id(EP1)).watched);
     assert!(!lib.dir.join("state/watch.json").exists());
 }
 
@@ -504,6 +503,14 @@ fn every_admin_route_rejects_player_key() {
     }
 }
 
+/// Where a profile is in a film, in the library's database.
+fn place(core: &server::Handle, profile: &str, id: &str) -> Option<i64> {
+    let library = &core.app().library;
+    let edition = library.by_app_id(id).unwrap()?.edition?;
+    let at = library.watch_state(profile, &edition.id).unwrap();
+    at.map(|w| w.pos_ms)
+}
+
 #[test]
 fn a_deleted_profile_cannot_write_to_default_or_its_namesake() {
     let (_lib, core, http) = setup(|_| {});
@@ -541,8 +548,8 @@ fn a_deleted_profile_cannot_write_to_default_or_its_namesake() {
             409
         );
     }
-    assert!(ps.watch_for(None).get(&id).is_none());
-    assert!(ps.watch_for(Some(&new)).get(&id).is_none());
+    assert!(place(&core, "default", &id).is_none());
+    assert!(place(&core, &new, &id).is_none());
 }
 
 #[test]
@@ -605,15 +612,9 @@ fn playback_sequences_are_scoped_to_the_viewer_and_episode() {
     assert_eq!(send(&river, &second, 1, 45000), 45000);
     // Late completion of the first episode must leave all three positions alone.
     assert_eq!(send(&river, &first, 7, 99000), 60000);
-    assert_eq!(
-        profiles.watch_for(Some(&sky)).get(&first).unwrap().pos,
-        30000
-    );
-    assert_eq!(
-        profiles.watch_for(Some(&river)).get(&second).unwrap().pos,
-        45000
-    );
-    assert!(profiles.watch_for(None).get(&first).is_none());
+    assert_eq!(place(&core, &sky, &first).unwrap(), 30000);
+    assert_eq!(place(&core, &river, &second).unwrap(), 45000);
+    assert!(place(&core, "default", &first).is_none());
 }
 
 /// The film's strip is made with each picture's time (`MCT2`); apps that ask for `v=2` get

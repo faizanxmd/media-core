@@ -1,7 +1,7 @@
 //! Where a film or an episode belongs in the library, and moving it there:
 //! `Movies/Title (Year)/Title (Year).mkv` or `TV Shows/Show/Season 01/Show - S01E02.mkv`.
 
-use crate::library::catalog::{ext, VIDEO_EXT};
+use crate::library::folder::{ext, VIDEO_EXT};
 use crate::library::names::{clean, ep_parts, guess_release, norm_title, split_title_year};
 use crate::saving::jobs::Job;
 use std::path::{Path, PathBuf};

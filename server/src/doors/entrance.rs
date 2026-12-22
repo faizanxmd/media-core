@@ -97,7 +97,6 @@ pub const DOORS: &[Door] = &[
     get("/api/v1/img/{size}/{file}", Paired, watching::poster),
 
     // Looking after the library
-    get("/api/library", Admin, managing::library),
     post("/api/library/match", Admin, managing::match_title),
     post("/api/library/delete", Admin, managing::delete_item),
     post("/api/library/rescan", Admin, managing::rescan),

@@ -22,7 +22,7 @@ fn look_for_news(app: &App) {
 
 fn shelf(ask: &Ask, kind: TitleKind, named: Option<&str>) -> library::Result<Vec<Value>> {
     let profile = ask.profile();
-    let mut items = ask.app.library.v1_list(profile.as_deref(), kind, named)?;
+    let mut items = ask.app.library.shelf(profile.as_deref(), kind, named)?;
     items.iter_mut().for_each(|i| count_in(ask.app, i));
     Ok(items)
 }
@@ -42,7 +42,7 @@ pub fn home(ask: &Ask) -> Answer {
     let movies = shelf(ask, TitleKind::Movie, None)?;
     let shows = shelf(ask, TitleKind::Show, None)?;
     let mut going_on = match ask.profile() {
-        Some(p) => ask.app.library.v1_continue_watching(&p, 40)?,
+        Some(p) => ask.app.library.continue_watching_for_app(&p, 40)?,
         None => vec![],
     };
     going_on.iter_mut().for_each(|i| count_in(ask.app, i));
@@ -84,40 +84,25 @@ fn browsed(ask: &Ask, what: &str, title: &str, found: bool) {
 pub fn item(ask: &Ask) -> Answer {
     let (app, id) = (ask.app, ask.parts[0]);
     app.catalog();
-    let page = match in_library(ask, id) {
-        Some(page) => page,
-        None => at_torbox(ask, id)?,
+    let mut page = page(ask, id);
+    if page.is_none() && app.torbox.is_some() {
+        // Perhaps it was only just added at TorBox.
+        app.sync_torbox_library();
+        page = self::page(ask, id);
+    }
+    let Some(page) = page else {
+        return refuse(404, "not in the library (rescanned?)");
     };
     browsed(ask, "page", id, true);
     say(page)
 }
 
-/// A film TorBox has, that isn't in the library yet.
-fn at_torbox(ask: &Ask, id: &str) -> Result<Vec<(&'static str, Value)>, (u16, &'static str)> {
-    let tb = ask.app.torbox.as_ref();
-    let Some((tb, film)) = tb.and_then(|tb| Some((tb, tb.library_item(id)?))) else {
-        return Err((404, "not in the library (rescanned?)"));
-    };
-    let key = crate::torbox::stream_key(film.torrent_id, film.file_id);
-    ask.core.make_ready(&key);
-    let watch = ask.app.watch_for(ask.viewer());
-    let known = tb.enrich_for(&film);
-    Ok(vec![(
-        "item",
-        film.to_api_json(&watch, false, &known, false),
-    )])
-}
-
-fn in_library(ask: &Ask, id: &str) -> Option<Vec<(&'static str, Value)>> {
+/// The page of a title that can be played, with what comes next.
+fn page(ask: &Ask, id: &str) -> Option<Vec<(&'static str, Value)>> {
     let (app, lib) = (ask.app, &ask.app.library);
     let profile = ask.profile();
     let p = profile.as_deref();
-    let mut r = lib.resolve_v1_id(id).ok().flatten();
-    if r.is_none() && app.torbox.is_some() {
-        app.sync_torbox_library();
-        r = lib.resolve_v1_id(id).ok().flatten();
-    }
-    let r = r?;
+    let r = lib.by_app_id(id).ok().flatten()?;
     let can_play = |l: &library::StorageLocation| {
         l.available
             && matches!(
@@ -129,11 +114,11 @@ fn in_library(ask: &Ask, id: &str) -> Option<Vec<(&'static str, Value)>> {
         return None;
     }
     let item_of = |id: &str| {
-        let mut v = lib.v1_item(p, id).ok().flatten()?;
+        let mut v = lib.item_for_app(p, id).ok().flatten()?;
         count_in(app, &mut v);
         Some(v)
     };
-    let page_of = |t: Title| item_of(&lib.v1_id_of(p, &t.id).ok()?);
+    let page_of = |t: Title| item_of(&lib.app_id_of(p, &t.id).ok()?);
 
     let mut out = vec![("item", item_of(id)?)];
     let title = &r.title;
@@ -161,7 +146,7 @@ fn in_library(ask: &Ask, id: &str) -> Option<Vec<(&'static str, Value)>> {
 pub fn copies(ask: &Ask) -> Answer {
     let profile = ask.profile();
     let id = ask.parts[0];
-    let mut copies = ask.app.library.v1_copies(profile.as_deref(), id)?;
+    let mut copies = ask.app.library.copies_for_app(profile.as_deref(), id)?;
     copies.iter_mut().for_each(|c| count_in(ask.app, c));
     list("copies", &copies, Value::clone)
 }
@@ -223,9 +208,8 @@ pub fn progress(ask: &Ask) -> Answer {
         ended: b.get("ended").and_then(Value::bool).unwrap_or(false),
         at: b.n("at"),
         order,
-        ..library::Report::default()
     };
-    let write = || lib.report_progress_v1(&profile, id, &report);
+    let write = || lib.report_progress(&profile, id, &report);
     let state = write_down(app, &profile, id, write)?;
 
     let (pos, dur) = (report.pos_ms, report.dur_ms);
@@ -233,14 +217,14 @@ pub fn progress(ask: &Ask) -> Answer {
     history.progress(&profile, &session, id, pos, dur, report.ended);
     // The next-episode prefetch rule, in shadow mode: scored, never acted on.
     history.prefetch(&profile, id, pos, dur, || {
-        let t = lib.resolve_v1_id(id).ok().flatten()?.title;
+        let t = lib.by_app_id(id).ok().flatten()?.title;
         if t.kind != TitleKind::Episode {
             return None;
         }
         let next = lib.episode_after(&t.id).ok().flatten()?;
-        lib.v1_id_of(Some(&profile), &next.id).ok()
+        lib.app_id_of(Some(&profile), &next.id).ok()
     });
-    say_value(&state.to_wstate().to_json())
+    say_value(&state.for_app())
 }
 
 pub fn watched(ask: &Ask) -> Answer {
@@ -250,10 +234,8 @@ pub fn watched(ask: &Ask) -> Answer {
     let id = b.s("id");
     let on = b.get("watched").and_then(Value::bool).unwrap_or(false);
     let profile = ask.profile().ok_or(NO_PROFILE)?;
-    write_down(app, &profile, id, || {
-        lib.set_watched_v1(&profile, &[id], on)
-    })?;
-    let Some(mut item) = lib.v1_item(Some(&profile), id)? else {
+    write_down(app, &profile, id, || lib.set_watched(&profile, id, on))?;
+    let Some(mut item) = lib.item_for_app(Some(&profile), id)? else {
         return not_found();
     };
     count_in(app, &mut item);
@@ -324,7 +306,7 @@ pub fn stream(ask: &Ask) -> Answer {
         src.cancel();
         return refuse(502, "TorBox didn't say how big the file is");
     };
-    let mime = video_mime(&library::catalog::ext(&film.name));
+    let mime = video_mime(&library::folder::ext(&film.name));
     let mut r = if req.method == "HEAD" {
         src.cancel();
         serve_source(req, src, size, mime, None)

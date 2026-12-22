@@ -1,25 +1,27 @@
-//! Live TMDB metadata and image caching, writing the exact same JSON files as
-//! the first server (`<state>/tmdb/{matches,movies,shows,seasons}.json` and
+//! Live TMDB metadata and image caching, kept as
+//! JSON (`<state>/tmdb/{matches,movies,shows,seasons}.json` and
 //! `<state>/tmdb/img/{size}_{file}`).
 //!
 //! Zero external HTTP/TLS crates: `http://` (used by offline tests) runs over stdlib
 //! `TcpStream`, and `https://` shells out to `curl` with a 20 s timeout.
 
+use crate::disk::save_whole;
 use crate::json::{self, Value};
-use crate::library::catalog::{write_atomic_private, Catalog, Kind};
+use crate::library::folder::{Catalog, Kind};
 use crate::library::names::norm_title;
-use std::collections::HashMap;
+use crate::unix_now;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 const DEFAULT_API_BASE: &str = "https://api.themoviedb.org/3";
 const DEFAULT_IMG_BASE: &str = "https://image.tmdb.org/t/p";
-/// The version the first server wrote (`tmetaVersion`).
+/// What a kept title is written as; an older one is looked up again.
 const TMETA_VERSION: i64 = 5;
 /// Shows also keep TMDB's season list and last aired episode (for missing episodes).
 const SHOW_VERSION: i64 = 6;
@@ -97,17 +99,13 @@ impl Tmdb {
         if bytes.is_empty() {
             return None;
         }
-        write_atomic_private(&dest, &bytes).ok()?;
+        save_whole(&dest, &bytes).ok()?;
         Some(dest)
     }
 
     /// Fetches missing or stale metadata for movies, shows and seasons in `catalog`,
     /// saving updated cache files atomically. Never holds `mu` across network calls, and
     /// never caches transient outages as `0`. Returns the number of titles/seasons fetched.
-    pub fn sync_catalog(&self, catalog: &Catalog) -> usize {
-        self.sync_catalog_unless(catalog, &|| false)
-    }
-
     pub(crate) fn sync_catalog_unless(&self, catalog: &Catalog, busy: &dyn Fn() -> bool) -> usize {
         if !self.configured() {
             return 0;
@@ -672,7 +670,7 @@ impl Tmdb {
             let saved = read_map(&path);
             if let Some(m) = saved.get(&key) {
                 if m.n("v") as i64 >= TMETA_VERSION {
-                    return Some(crate::library::catalog::tmeta(m));
+                    return Some(crate::library::folder::tmeta(m));
                 }
             }
         }
@@ -683,7 +681,7 @@ impl Tmdb {
             saved.insert(key, m.clone());
             save_map(&path, &saved);
         }
-        Some(crate::library::catalog::tmeta(&m))
+        Some(crate::library::folder::tmeta(&m))
     }
 
     /// Sets a film's or show's TMDB title by hand: its details (and the seasons given) are
@@ -747,21 +745,18 @@ impl Tmdb {
         Ok(())
     }
 
-    /// What each folder was matched to: (TMDB id, 0 when nothing fitted; set by hand).
-    pub fn matches(&self) -> HashMap<String, (i64, bool)> {
+    /// The TMDB id each folder was matched to (0 when nothing fitted).
+    pub fn matches(&self) -> HashMap<String, i64> {
         read_map(&self.dir.join("matches.json"))
             .into_iter()
-            .map(|(k, v)| {
-                let pinned = v.get("pinned").and_then(Value::bool).unwrap_or(false);
-                (k, (v.n("id") as i64, pinned))
-            })
+            .map(|(k, v)| (k, v.n("id") as i64))
             .collect()
     }
 
-    /// Episodes TMDB says have aired that aren't in the library, by show item id:
-    /// `[(season, [episode…])]`. Specials are left out. Shows whose details predate the
-    /// season list are skipped until the next sync.
-    pub fn missing(&self, catalog: &Catalog) -> HashMap<String, Vec<(i32, Vec<i32>)>> {
+    /// How many episodes TMDB says have aired that aren't in the library, by show item id.
+    /// Specials are left out. Shows whose details predate the season list are skipped until
+    /// the next sync.
+    pub fn missing(&self, catalog: &Catalog) -> HashMap<String, usize> {
         let matches = self.matches();
         let shows = read_map(&self.dir.join("shows.json"));
         let seasons = read_map(&self.dir.join("seasons.json"));
@@ -769,7 +764,7 @@ impl Tmdb {
         let mut out = HashMap::new();
         for &si in &catalog.shows {
             let show = catalog.item(si);
-            let Some(&(tid, _)) = matches.get(show.folder()).filter(|m| m.0 > 0) else {
+            let Some(&tid) = matches.get(show.folder()).filter(|&&id| id > 0) else {
                 continue;
             };
             let Some(meta) = shows.get(&tid.to_string()) else {
@@ -778,14 +773,14 @@ impl Tmdb {
             let Some(list) = meta.get("seasons_tmdb").map(Value::arr) else {
                 continue;
             };
-            let have: std::collections::HashSet<(i32, i32)> = catalog
+            let have: HashSet<(i32, i32)> = catalog
                 .episodes_of(si)
                 .iter()
                 .map(|&e| (catalog.item(e).season, catalog.item(e).episode))
                 .collect();
             let last = meta.get("last_aired");
             let (ls, le) = last.map_or((0, 0), |l| (l.n("s") as i32, l.n("e") as i32));
-            let mut gaps = Vec::new();
+            let mut gone = 0;
             for s in list {
                 let n = s.n("n") as i32;
                 if n <= 0 {
@@ -816,18 +811,11 @@ impl Tmdb {
                         (1..=count).collect()
                     }
                 };
-                let mut gone: Vec<i32> = aired
-                    .into_iter()
-                    .filter(|&e| !have.contains(&(n, e)))
-                    .collect();
-                gone.sort_unstable();
-                gone.dedup();
-                if !gone.is_empty() {
-                    gaps.push((n, gone));
-                }
+                let aired: HashSet<i32> = aired.into_iter().collect();
+                gone += aired.iter().filter(|&&e| !have.contains(&(n, e))).count();
             }
-            if !gaps.is_empty() {
-                out.insert(show.id.clone(), gaps);
+            if gone > 0 {
+                out.insert(show.id.clone(), gone);
             }
         }
         out
@@ -1218,13 +1206,7 @@ fn save_map(path: &Path, map: &HashMap<String, Value>) {
     let mut pairs: Vec<(String, Value)> = map.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
     pairs.sort_by(|a, b| a.0.cmp(&b.0));
     let raw = Value::Obj(pairs).to_json();
-    let _ = write_atomic_private(path, raw.as_bytes());
-}
-
-fn unix_now() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64)
+    let _ = save_whole(path, raw.as_bytes());
 }
 
 fn url_encode(s: &str) -> String {
@@ -1460,7 +1442,7 @@ mod tests {
 
         let tmdb = Tmdb::new(&state, "made-up-key".into())
             .with_bases(format!("http://{addr}/3"), format!("http://{addr}/img"));
-        assert_eq!(tmdb.sync_catalog(&cat), 0);
+        assert_eq!(tmdb.sync_catalog_unless(&cat, &|| false), 0);
         assert!(tmdb.take_failures() >= 1);
         assert!(
             tmdb.matches().is_empty(),

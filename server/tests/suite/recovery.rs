@@ -1,10 +1,7 @@
 //! Restore the actual backup without starting a server.
 use crate::util::Library;
 use rusqlite::Connection;
-use server::{
-    doors::auth::Auth, json::Value, library::catalog::path_id, library::old_watch::Watch,
-    library::Report, App,
-};
+use server::{doors::auth::Auth, json::Value, library::folder::path_id, library::Report, App};
 use std::{fs, path::Path, process::Command};
 
 #[test]
@@ -14,6 +11,9 @@ fn restore_committed_progress_and_device_access_during_a_write(
     let rel = "Movies/Night Train (2021)/Night Train (2021).mkv";
     fixture.add("clip.mkv", rel);
     let id = path_id(rel);
+    let rel = "Movies/Copper Sky (2022)/Copper Sky (2022).mkv";
+    fixture.add("clip.mkv", rel);
+    let id2 = path_id(rel);
     let source = fixture.dir.join("source");
     let data = source.join("data");
     let config = source.join("config");
@@ -27,15 +27,21 @@ fn restore_committed_progress_and_device_access_during_a_write(
         App::new(&fixture.root, state, auth, "Test".into(), None, None)
     };
 
-    // Startup imports V1 progress. A restore must not replay it over newer V2 progress.
-    let legacy = Watch::load(&data.join("watch.json"));
-    legacy.progress(&id, 45_000, 600_000, false, 0.0);
-    legacy.flush();
+    // Old progress comes in at each start. After a restore it must not undo anything newer.
+    let old = format!(r#"{{"{id}":{{"pos":45000,"dur":600000,"watched":false,"at":1700000000}}}}"#);
+    fs::write(data.join("watch.json"), old)?;
     let app = open(&source);
     let lib = &app.library;
-    let film = lib.resolve_v1_id(&id)?.unwrap();
-    let first = film.edition.unwrap().id;
-    let other = lib.create_edition(&film.title.id, "Extended")?.id;
+    let edition = |app: &App, id: &str| {
+        app.library
+            .by_app_id(id)
+            .unwrap()
+            .unwrap()
+            .edition
+            .unwrap()
+            .id
+    };
+    let (first, other) = (edition(&app, &id), edition(&app, &id2));
     let guest = app.profiles.create("Sam").unwrap();
     let profiles = app.profiles.list();
     assert_eq!(lib.watch_state("default", &first)?.unwrap().pos_ms, 45_000);
@@ -49,17 +55,17 @@ fn restore_committed_progress_and_device_access_during_a_write(
     let mut writer = Connection::open(data.join("v2/library.db"))?;
     writer.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
     let positions = [
-        ("default", &first, 90_000),
-        (guest.id.as_str(), &first, 120_000),
-        (guest.id.as_str(), &other, 150_000),
+        ("default", &id, &first, 90_000),
+        (guest.id.as_str(), &id, &first, 120_000),
+        (guest.id.as_str(), &id2, &other, 150_000),
     ];
-    for (profile, edition, pos_ms) in positions {
+    for (profile, id, _, pos_ms) in positions {
         let report = Report {
             pos_ms,
             dur_ms: 600_000,
             ..Report::default()
         };
-        lib.report_progress(profile, edition, &report)?;
+        lib.report_progress(profile, id, &report)?;
     }
     // Include committed WAL records but exclude the transaction open during backup.
     assert!(fs::metadata(data.join("v2/library.db-wal"))?.len() > 32);
@@ -92,9 +98,8 @@ fn restore_committed_progress_and_device_access_during_a_write(
     assert!(restore.join("data/watch.json").is_file());
     let app = open(&restore);
     assert_eq!(app.profiles.list(), profiles);
-    let film = app.library.resolve_v1_id(&id)?.unwrap();
-    assert_eq!(film.edition.unwrap().id, first);
-    for (profile, edition, expected) in positions {
+    assert_eq!(edition(&app, &id), first);
+    for (profile, _, edition, expected) in positions {
         let state = app.library.watch_state(profile, edition)?.unwrap();
         assert_eq!(state.pos_ms, expected);
     }

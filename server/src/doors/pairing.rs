@@ -5,9 +5,9 @@
 //! (`POST /api/pair/approve`, `POST /api/pair/deny`). Seeing the code on a screen is never
 //! enough to collect the key.
 
+use crate::disk::save_whole;
 use crate::doors::auth::{hash_token, rand_bytes, rand_hex, same_secret, Auth};
 use crate::json::{self, Value};
-use crate::library::catalog::write_atomic_private;
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -352,7 +352,7 @@ pub fn create_setup_code(path: &Path) -> std::io::Result<String> {
     let mut obj = Value::obj();
     obj.push("hash", hash_token(&code));
     obj.push("expires", expires);
-    write_atomic_private(path, obj.to_json().as_bytes())?;
+    save_whole(path, obj.to_json().as_bytes())?;
     Ok(show_code(&code))
 }
 

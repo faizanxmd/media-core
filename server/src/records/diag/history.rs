@@ -19,7 +19,7 @@ pub(crate) struct Snapshot {
 }
 
 fn attempt_key(a: &Attempt) -> String {
-    let device = crate::library::catalog::path_id(a.device.as_deref().unwrap_or_default());
+    let device = crate::library::folder::path_id(a.device.as_deref().unwrap_or_default());
     format!("a:{device}:{}", a.id)
 }
 

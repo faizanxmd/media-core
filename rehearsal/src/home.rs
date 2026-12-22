@@ -132,7 +132,7 @@ impl Home {
     pub fn pictures(&self, film: &str) -> (usize, usize) {
         let app = self.server.app();
         let v2 = app.v2_dir().unwrap();
-        let file = app.library.resolve_v1_id(film).unwrap().unwrap().file;
+        let file = app.library.by_app_id(film).unwrap().unwrap().file;
         let id = file.unwrap().id;
         if let Some(h) = server::pictures::making::read_mct2_header(
             &server::pictures::making::strip_path(&v2, &id),

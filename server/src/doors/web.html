@@ -613,7 +613,7 @@ $('pairBtn').onclick = async () => {
 };
 
 /* ---------- state ---------- */
-let titles = [], v1 = new Map(), jobs = [], sys = null, tools = null, waiting = [], devices = [];
+let titles = [], jobs = [], sys = null, tools = null, waiting = [], devices = [];
 let view = { filter: 'all', sort: 'added' };
 try { Object.assign(view, JSON.parse(localStorage.getItem('mc_view') || '{}')); } catch {}
 let page = { name: 'titles' };
@@ -665,18 +665,16 @@ function render() {
 
 /* ---------- loading ---------- */
 async function loadLibrary() {
-  const [v2, old] = await Promise.all([api('/api/v2/library'), api('/api/library').catch(() => ({}))]);
-  titles = v2.titles || [];
-  v1 = new Map([...(old.movies || []), ...(old.shows || [])].map(it => [it.id, it]));
+  titles = (await api('/api/v2/library')).titles || [];
   libraryLoaded = true;
   if (page.name === 'titles') paintTitles();
   else if (page.name === 'settings' && page.section === 'storage') paintSettings();
   else if (page.name === 'title') titleCache.clear(), paintTitle(true);
 }
-// Admin-library facts for a title: its TMDB match state and missing episodes.
-const oldOf = t => (t.v1_ids || []).map(id => v1.get(id)).find(Boolean) || null;
-const needsMatch = t => { const o = oldOf(t); return !!o && o.source !== 'torbox' && (o.match === 'none' || o.match === 'pending'); };
-const missingOf = t => oldOf(t)?.missing_count || 0;
+// What a title is in the server's own folder, if it is there: its TMDB match, missing episodes.
+const hereOf = t => titles.find(x => x.id === t?.id)?.on_server || null;
+const needsMatch = t => ['none', 'pending'].includes(hereOf(t)?.match);
+const missingOf = t => hereOf(t)?.missing || 0;
 
 async function loadStrip() {
   sys = await api('/api/system');
@@ -1080,12 +1078,11 @@ function paintTitlePage(d) {
   const name = t?.title || m.title || 'Untitled';
   document.title = name + ' · Media Core';
   const where = d.kind === 'show' ? `S${pad(d.season)}E${pad(d.episode)} · ` : '';
-  const old = t ? oldOf(titles.find(x => x.id === t.id) || t) : null;
   const settings = t ? btn(icon('adjust') + 'Title settings', 'title:settings', 'muted') : '';
   let html = `<article class="movie">${btn(icon('back') + (searchFor && $('q').value.trim() ? 'Search results' : 'Titles'), 'back', 'crumb')}
     <div class="identity">${poster(t?.meta?.poster || m.poster, 'cover', 'w342')}<div class="synopsis"><div class="heading"><h1 tabindex="-1">${esc(name)}</h1>${settings}</div>
     <div class="credits">${esc(credits(d))}</div>${m.overview ? `<p>${esc(m.overview)}</p>` : ''}
-    ${old && needsMatch(titles.find(x => x.id === t.id) || t) ? `<p class="warning" style="margin-top:10px">This title isn't matched on TMDB yet. ${btn('Fix match', 'title:match', 'minor')}</p>` : ''}</div></div>`;
+    ${needsMatch(t) ? `<p class="warning" style="margin-top:10px">This title isn't matched on TMDB yet. ${btn('Fix match', 'title:match', 'minor')}</p>` : ''}</div></div>`;
   if (d.kind === 'show') html += episodesHtml(d);
   if (d.editions.length) html += copiesHtml(d, where);
   html += d.kind === 'show' && !d.episode ? seasonHtml(d) : releasesHtml(d);
@@ -1692,17 +1689,16 @@ async function linkPick(keep, absorb) {
 
 /* ---------- title settings: match, delete from server ---------- */
 function titleSettings(d) {
-  const t = titles.find(x => x.id === d.t?.id) || d.t, old = oldOf(t);
-  const local = old && old.source !== 'torbox';
+  const here = hereOf(d.t);
   show(d.t.title, `${line('Release preferences', btn(icon('adjust') + 'Edit', 'prefs:title', 'muted'))}
-    ${local && old.match !== 'off' ? line('TMDB match', btn('Fix match', 'title:match', 'muted')) : ''}
-    ${local && old.size ? line(`Server copies <small>${bytes(old.size)}</small>`, btn('Delete from server', 'title:delete', 'dangerText')) : ''}
+    ${here && here.match !== 'off' ? line('TMDB match', btn('Fix match', 'title:match', 'muted')) : ''}
+    ${here?.size ? line(`Server copies <small>${bytes(here.size)}</small>`, btn('Delete from server', 'title:delete', 'dangerText')) : ''}
     <p class="faint">TorBox copies are removed one at a time under Copies.</p>`);
 }
 function fixMatch(d) {
-  const t = titles.find(x => x.id === d.t?.id) || d.t, old = oldOf(t);
-  if (!old) return toast("This title can't be matched by hand.", { bad: true });
-  show('Match on TMDB', `<form id="mFind" class="who" autocomplete="off"><input class="field t" id="mQ" value="${esc(old.title || t.title)}" aria-label="Title"><input class="field y" id="mY" inputmode="numeric" placeholder="Year" value="${esc(old.year || t.year || '')}" aria-label="Year"><button class="muted" type="submit">Search</button></form><div class="cands" id="mHits"></div><div class="end" id="mPick"></div>`);
+  const t = d.t, here = hereOf(t);
+  if (!here) return toast("This title can't be matched by hand.", { bad: true });
+  show('Match on TMDB', `<form id="mFind" class="who" autocomplete="off"><input class="field t" id="mQ" value="${esc(here.title)}" aria-label="Title"><input class="field y" id="mY" inputmode="numeric" placeholder="Year" value="${esc(old.year || t.year || '')}" aria-label="Year"><button class="muted" type="submit">Search</button></form><div class="cands" id="mHits"></div><div class="end" id="mPick"></div>`);
   const search = async () => {
     const hits = $('mHits'); $('mPick').innerHTML = '';
     hits.innerHTML = '<div class="skel"></div>';
@@ -1717,7 +1713,7 @@ function fixMatch(d) {
         $('mPick').innerHTML = `<button class="primary" type="button" id="mUse">Match as ${esc(b.dataset.n)}</button>`;
         $('mUse').onclick = async () => {
           $('mUse').disabled = true;
-          try { await api('/api/library/match', 'POST', { id: old.id, tmdb: Number(b.dataset.t) }); closeModal(); detailsCache.clear(); await afterChange('Matched'); }
+          try { await api('/api/library/match', 'POST', { id: here.id, tmdb: Number(b.dataset.t) }); closeModal(); detailsCache.clear(); await afterChange('Matched'); }
           catch (err) { if ($('mUse')) $('mUse').disabled = false; fail(err); }
         };
       });
@@ -1727,10 +1723,10 @@ function fixMatch(d) {
   search();
 }
 function deleteFromServer(d) {
-  const t = titles.find(x => x.id === d.t?.id) || d.t, old = oldOf(t);
-  if (!old) return;
-  confirmDo('Delete from server', `Deletes every server copy of ${t.title} (${bytes(old.size)}) from disk. TorBox copies stay. This can't be undone.`, async () => {
-    try { await api('/api/library/delete', 'POST', { id: old.id }); await afterChange(`Deleted ${t.title} · ${bytes(old.size)} freed`); loadStrip().catch(() => {}); go('titles'); }
+  const t = d.t, here = hereOf(t);
+  if (!here) return;
+  confirmDo('Delete from server', `Deletes every server copy of ${t.title} (${bytes(here.size)}) from disk. TorBox copies stay. This can't be undone.`, async () => {
+    try { await api('/api/library/delete', 'POST', { id: here.id }); await afterChange(`Deleted ${t.title} · ${bytes(here.size)} freed`); loadStrip().catch(() => {}); go('titles'); }
     catch (err) { fail(err); }
   });
 }

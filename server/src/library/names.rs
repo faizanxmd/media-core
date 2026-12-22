@@ -1,7 +1,7 @@
-//! Reading titles, years, seasons and episode numbers out of library names, exactly as the
-//! first server did, written without regular expressions.
+//! Reading titles, years, seasons and episode numbers out of library names. Item ids
+//! hang on these rules, so changing one can lose the progress of films already watched.
 
-/// Go's `\b` word characters (ASCII).
+/// A letter, digit or underscore (ASCII).
 fn word(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
@@ -177,7 +177,7 @@ fn episode_word(s: &[u8], i: usize) -> Option<i32> {
     None
 }
 
-/// Drops characters a file name can't hold, trims and squeezes spaces (`clean` in Go).
+/// Drops characters a file name can't hold, trims and squeezes spaces.
 pub fn clean(s: &str) -> String {
     let kept: String = s
         .chars()

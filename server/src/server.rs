@@ -29,8 +29,8 @@ pub struct Config {
     pub root: PathBuf,
     /// A secret a player may send as `Bearer <token>`.
     pub token: Option<String>,
-    /// The state folder: `watch.json`, and what the first server saved about the library
-    /// (`mediainfo.json`, `tmdb/`). Without one, progress lives in memory.
+    /// The state folder: the library database, and everything else the server remembers.
+    /// Without one, it all lives in memory.
     pub state: Option<PathBuf>,
     /// The paired devices' keys (default: `devices.json` in the state folder).
     pub devices: Option<PathBuf>,

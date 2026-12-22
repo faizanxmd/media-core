@@ -2,16 +2,17 @@
 //! the library folder; and the hand-made edition changes (merge, split).
 //!
 //! The `pub(super)` helpers take a `&Connection` (a `Transaction` derefs to one) so the
-//! importers and the watch store can compose them inside one transaction; the `Library`
+//! rest of the library can compose them inside one transaction; the `Library`
 //! methods take the lock once and call them.
 
 use super::model::{
-    json_text, Edition, MediaFile, MergeSuggestion, StorageChoice, StorageKind, StorageLocation,
-    Title, TitleKind,
+    json_text, many, one, Edition, MediaFile, MergeSuggestion, StorageKind, StorageLocation, Title,
+    TitleKind,
 };
-use super::{now_secs, opaque_id, Error, Library, Result};
+use super::{opaque_id, Error, Library, Result};
 use crate::json::Value;
 use crate::library::names::{norm_title, sort_key};
+use crate::unix_now;
 use rusqlite::{params, Connection, OptionalExtension};
 
 /// Editions within this much of each other are suggested as one cut: 3% of the longer, but
@@ -97,6 +98,15 @@ pub struct Timeline {
     pub credits: Option<(f64, f64)>,
 }
 
+/// A TorBox file the library knows: its id here, identity and a name for people.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CloudFile {
+    pub file_id: String,
+    pub identity_key: String,
+    pub label: String,
+    pub filename: String,
+}
+
 /// A cut named in a file name (`Film.2019.Directors.Cut.2160p…`), or "Default".
 pub fn edition_label(name: &str) -> String {
     let words = format!(" {} ", norm_title(name));
@@ -123,11 +133,7 @@ pub fn edition_label(name: &str) -> String {
 // Reads.
 
 pub(super) fn get_title(c: &Connection, id: &str) -> Result<Option<Title>> {
-    let mut st = c.prepare_cached(
-        "SELECT id, kind, title, sort_key, year, parent_id, show_id, season_num, episode_num, \
-         tmdb_id, metadata_json, added_at, updated_at FROM titles WHERE id = ?1",
-    )?;
-    Ok(st.query_row([id], Title::from_row).optional()?)
+    one(c, "WHERE id = ?1", [id])
 }
 
 pub(super) fn need_title(c: &Connection, id: &str) -> Result<Title> {
@@ -135,11 +141,7 @@ pub(super) fn need_title(c: &Connection, id: &str) -> Result<Title> {
 }
 
 pub(super) fn get_edition(c: &Connection, id: &str) -> Result<Option<Edition>> {
-    let mut st = c.prepare_cached(
-        "SELECT id, title_id, label, duration_ms, chapters_json, intro_start_s, intro_end_s, \
-         credits_start_s, credits_end_s, is_default, created_at FROM editions WHERE id = ?1",
-    )?;
-    Ok(st.query_row([id], Edition::from_row).optional()?)
+    one(c, "WHERE id = ?1", [id])
 }
 
 pub(super) fn need_edition(c: &Connection, id: &str) -> Result<Edition> {
@@ -147,11 +149,7 @@ pub(super) fn need_edition(c: &Connection, id: &str) -> Result<Edition> {
 }
 
 pub(super) fn get_file(c: &Connection, id: &str) -> Result<Option<MediaFile>> {
-    let mut st = c.prepare_cached(
-        "SELECT id, edition_id, identity_key, filename, size_bytes, duration_ms, mediainfo_json, \
-         manifest_json, thumb_count, added_at FROM files WHERE id = ?1",
-    )?;
-    Ok(st.query_row([id], MediaFile::from_row).optional()?)
+    one(c, "WHERE id = ?1", [id])
 }
 
 pub(super) fn need_file(c: &Connection, id: &str) -> Result<MediaFile> {
@@ -159,11 +157,7 @@ pub(super) fn need_file(c: &Connection, id: &str) -> Result<MediaFile> {
 }
 
 pub(super) fn file_by_identity(c: &Connection, key: &str) -> Result<Option<MediaFile>> {
-    let mut st = c.prepare_cached(
-        "SELECT id, edition_id, identity_key, filename, size_bytes, duration_ms, mediainfo_json, \
-         manifest_json, thumb_count, added_at FROM files WHERE identity_key = ?1",
-    )?;
-    Ok(st.query_row([key], MediaFile::from_row).optional()?)
+    one(c, "WHERE identity_key = ?1", [key])
 }
 
 /// The file whose library copy is at `rel`.
@@ -175,66 +169,45 @@ pub(super) fn file_at_local_rel(c: &Connection, rel: &str) -> Result<Option<Stri
 }
 
 pub(super) fn editions_of(c: &Connection, title_id: &str) -> Result<Vec<Edition>> {
-    let mut st = c.prepare_cached(
-        "SELECT id, title_id, label, duration_ms, chapters_json, intro_start_s, intro_end_s, \
-         credits_start_s, credits_end_s, is_default, created_at FROM editions \
-         WHERE title_id = ?1 ORDER BY is_default DESC, created_at, rowid",
-    )?;
-    let rows = st.query_map([title_id], Edition::from_row)?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    many(
+        c,
+        "WHERE title_id = ?1 ORDER BY is_default DESC, created_at, rowid",
+        [title_id],
+    )
 }
 
 pub(super) fn files_of(c: &Connection, edition_id: &str) -> Result<Vec<MediaFile>> {
-    let mut st = c.prepare_cached(
-        "SELECT id, edition_id, identity_key, filename, size_bytes, duration_ms, mediainfo_json, \
-         manifest_json, thumb_count, added_at FROM files WHERE edition_id = ?1 \
-         ORDER BY added_at, rowid",
-    )?;
-    let rows = st.query_map([edition_id], MediaFile::from_row)?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    many(
+        c,
+        "WHERE edition_id = ?1 ORDER BY added_at, rowid",
+        [edition_id],
+    )
 }
 
 pub(super) fn locations_of(c: &Connection, file_id: &str) -> Result<Vec<StorageLocation>> {
-    let mut st = c.prepare_cached(
-        "SELECT id, file_id, kind, local_path, rel_path, infohash, torbox_torrent_id, \
-         torbox_file_id, cache_key, cached_bytes, device_id, available, updated_at \
-         FROM storage_locations WHERE file_id = ?1 ORDER BY id",
-    )?;
-    let rows = st.query_map([file_id], StorageLocation::from_row)?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    many(c, "WHERE file_id = ?1 ORDER BY id", [file_id])
 }
 
 /// Seasons of a show (specials last) or episodes of a season, in order.
 pub(super) fn children_of(c: &Connection, parent_id: &str) -> Result<Vec<Title>> {
-    let mut st = c.prepare_cached(
-        "SELECT id, kind, title, sort_key, year, parent_id, show_id, season_num, episode_num, \
-         tmdb_id, metadata_json, added_at, updated_at FROM titles WHERE parent_id = ?1 \
-         ORDER BY season_num = 0, season_num, episode_num, sort_key, rowid",
-    )?;
-    let rows = st.query_map([parent_id], Title::from_row)?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    many(
+        c,
+        "WHERE parent_id = ?1 ORDER BY season_num = 0, season_num, episode_num, sort_key, rowid",
+        [parent_id],
+    )
 }
 
 /// A show's episodes in viewing order: the main run, then specials.
 pub(super) fn episodes_of_show(c: &Connection, show_id: &str) -> Result<Vec<Title>> {
-    let mut st = c.prepare_cached(
-        "SELECT id, kind, title, sort_key, year, parent_id, show_id, season_num, episode_num, \
-         tmdb_id, metadata_json, added_at, updated_at FROM titles \
-         WHERE show_id = ?1 AND kind = 'episode' \
-         ORDER BY season_num = 0, season_num, episode_num, sort_key, rowid",
-    )?;
-    let rows = st.query_map([show_id], Title::from_row)?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    many(c, "WHERE show_id = ?1 AND kind = 'episode' ORDER BY season_num = 0, season_num, episode_num, sort_key, rowid", [show_id])
 }
 
 pub(super) fn titles_of_kind(c: &Connection, kind: TitleKind) -> Result<Vec<Title>> {
-    let mut st = c.prepare_cached(
-        "SELECT id, kind, title, sort_key, year, parent_id, show_id, season_num, episode_num, \
-         tmdb_id, metadata_json, added_at, updated_at FROM titles WHERE kind = ?1 \
-         ORDER BY sort_key, year, rowid",
-    )?;
-    let rows = st.query_map([kind.as_str()], Title::from_row)?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    many(
+        c,
+        "WHERE kind = ?1 ORDER BY sort_key, year, rowid",
+        [kind.as_str()],
+    )
 }
 
 /// The server can play some file of this edition now.
@@ -260,24 +233,15 @@ pub(super) fn title_available(c: &Connection, title_id: &str) -> Result<bool> {
     Ok(st.query_row([title_id], |r| r.get(0))?)
 }
 
-/// The best place to play a file from: the library folder, else TorBox (with the sparse
-/// cache in front when there is one). Phone copies and a cache alone can't serve it.
-pub(super) fn best_storage(c: &Connection, file_id: &str) -> Result<Option<StorageChoice>> {
-    let locs: Vec<StorageLocation> = locations_of(c, file_id)?
-        .into_iter()
-        .filter(|l| l.available)
-        .collect();
-    let find = |k: StorageKind| locs.iter().find(|l| l.kind == k).cloned();
-    if let Some(local) = find(StorageKind::LocalPermanent) {
-        return Ok(Some(StorageChoice {
-            primary: local,
-            cache: None,
-        }));
-    }
-    Ok(find(StorageKind::TorBoxRemote).map(|remote| StorageChoice {
-        primary: remote,
-        cache: find(StorageKind::ManagedSparseCache),
-    }))
+/// The best place to play a file from: the library folder, else TorBox. Phone copies and a
+/// cache alone can't serve it.
+pub(super) fn best_storage(c: &Connection, file_id: &str) -> Result<Option<StorageLocation>> {
+    one(
+        c,
+        "WHERE file_id = ?1 AND available = 1 AND kind IN ('local_permanent', 'torbox_remote')
+         ORDER BY kind = 'torbox_remote', id LIMIT 1",
+        [file_id],
+    )
 }
 
 /// The file to play for an edition: the first with a whole copy the server can read, local
@@ -285,14 +249,14 @@ pub(super) fn best_storage(c: &Connection, file_id: &str) -> Result<Option<Stora
 pub(super) fn best_file_of_edition(
     c: &Connection,
     edition_id: &str,
-) -> Result<Option<(MediaFile, StorageChoice)>> {
-    let mut best: Option<(MediaFile, StorageChoice)> = None;
+) -> Result<Option<(MediaFile, StorageLocation)>> {
+    let mut best: Option<(MediaFile, StorageLocation)> = None;
     for f in files_of(c, edition_id)? {
         if let Some(choice) = best_storage(c, &f.id)? {
-            let local = choice.primary.kind == StorageKind::LocalPermanent;
+            let local = choice.kind == StorageKind::LocalPermanent;
             let had_local = best
                 .as_ref()
-                .is_some_and(|(_, b)| b.primary.kind == StorageKind::LocalPermanent);
+                .is_some_and(|(_, b)| b.kind == StorageKind::LocalPermanent);
             if best.is_none() || (local && !had_local) {
                 best = Some((f, choice));
             }
@@ -312,7 +276,7 @@ pub(super) fn insert_title(c: &Connection, t: &NewTitle) -> Result<Title> {
         n += 1;
         id = opaque_id("t", &format!("{}#{n}", t.seed()));
     }
-    let now = now_secs();
+    let now = unix_now();
     let added = if t.added_at > 0 { t.added_at } else { now };
     c.execute(
         "INSERT INTO titles (id, kind, title, sort_key, norm_title, year, parent_id, show_id,
@@ -363,7 +327,7 @@ pub(super) fn update_title_text(
             year,
             tmdb_id,
             json_text(metadata),
-            now_secs(),
+            unix_now(),
         ],
     )?;
     Ok(())
@@ -379,14 +343,8 @@ pub(super) fn find_title(
     tmdb_id: Option<i64>,
 ) -> Result<Option<Title>> {
     if let Some(tmdb) = tmdb_id.filter(|&t| t > 0) {
-        let sql = format!(
-            "SELECT {} FROM titles WHERE kind = ?1 AND tmdb_id = ?2 ORDER BY rowid LIMIT 1",
-            Title::COLS
-        );
-        if let Some(t) = c
-            .query_row(&sql, params![kind.as_str(), tmdb], Title::from_row)
-            .optional()?
-        {
+        let rest = "WHERE kind = ?1 AND tmdb_id = ?2 ORDER BY rowid LIMIT 1";
+        if let Some(t) = one(c, rest, params![kind.as_str(), tmdb])? {
             return Ok(Some(t));
         }
     }
@@ -395,31 +353,20 @@ pub(super) fn find_title(
         return Ok(None);
     }
     let loose_year = kind == TitleKind::Show;
-    let sql = format!(
-        "SELECT {} FROM titles WHERE kind = ?1 AND norm_title = ?2
+    one(
+        c,
+        "WHERE kind = ?1 AND norm_title = ?2
            AND (year = ?3 OR (?4 AND (year = 0 OR ?3 = 0)))
            AND (?5 IS NULL OR tmdb_id IS NULL OR tmdb_id = ?5)
          ORDER BY year = ?3 DESC, rowid LIMIT 1",
-        Title::COLS
-    );
-    Ok(c.query_row(
-        &sql,
         params![kind.as_str(), norm, year, loose_year, tmdb_id],
-        Title::from_row,
     )
-    .optional()?)
 }
 
 /// A season of a show, made if it isn't there yet.
 pub(super) fn ensure_season(c: &Connection, show: &Title, season: i32) -> Result<Title> {
-    let sql = format!(
-        "SELECT {} FROM titles WHERE kind = 'season' AND parent_id = ?1 AND season_num = ?2",
-        Title::COLS
-    );
-    if let Some(t) = c
-        .query_row(&sql, params![show.id, season], Title::from_row)
-        .optional()?
-    {
+    let rest = "WHERE kind = 'season' AND parent_id = ?1 AND season_num = ?2";
+    if let Some(t) = one(c, rest, params![show.id, season])? {
         return Ok(t);
     }
     let mut nt = NewTitle::new(TitleKind::Season, &season_name(season), 0);
@@ -436,15 +383,9 @@ pub(super) fn ensure_episode(
     episode: i32,
     title: &str,
 ) -> Result<Title> {
-    let sql = format!(
-        "SELECT {} FROM titles WHERE kind = 'episode' AND parent_id = ?1 AND episode_num = ?2
-         ORDER BY rowid LIMIT 1",
-        Title::COLS
-    );
-    if let Some(t) = c
-        .query_row(&sql, params![season.id, episode], Title::from_row)
-        .optional()?
-    {
+    let rest = "WHERE kind = 'episode' AND parent_id = ?1 AND episode_num = ?2
+         ORDER BY rowid LIMIT 1";
+    if let Some(t) = one(c, rest, params![season.id, episode])? {
         return Ok(t);
     }
     let mut nt = NewTitle::new(TitleKind::Episode, title, 0);
@@ -497,7 +438,7 @@ pub(super) fn insert_edition(
             timeline.credits.map(|s| s.0),
             timeline.credits.map(|s| s.1),
             first,
-            now_secs(),
+            unix_now(),
         ],
     )?;
     need_edition(c, &id)
@@ -565,7 +506,7 @@ pub(super) fn insert_file(
     let added = if facts.added_at > 0 {
         facts.added_at
     } else {
-        now_secs()
+        unix_now()
     };
     c.execute(
         "INSERT INTO files (id, edition_id, identity_key, filename, size_bytes, duration_ms,
@@ -639,17 +580,17 @@ pub(super) fn upsert_location(
             l.cached_bytes,
             l.device_id,
             l.available,
-            now_secs(),
+            unix_now(),
         ],
     )?;
     Ok(())
 }
 
-/// Points a v1 id at a title (and file). An id once given keeps meaning the same thing:
+/// Points an id the apps know at a title (and file). An id once given keeps meaning the same thing:
 /// only its edition (after a merge or split) and path are refreshed.
 pub(super) fn set_alias(
     c: &Connection,
-    v1_id: &str,
+    app_id: &str,
     title_id: &str,
     file: Option<(&str, &str)>,
     kind: &str,
@@ -664,7 +605,7 @@ pub(super) fn set_alias(
              file_id = excluded.file_id,
              rel_path = COALESCE(excluded.rel_path, rel_path)",
         params![
-            v1_id,
+            app_id,
             title_id,
             file.map(|f| f.1),
             file.map(|f| f.0),
@@ -772,47 +713,49 @@ impl Library {
         titles_of_kind(&self.lock(), kind)
     }
 
-    /// The server can play this title (or some episode of it) now.
-    pub fn is_available(&self, title_id: &str) -> Result<bool> {
-        title_available(&self.lock(), title_id)
-    }
-
-    pub fn create_title(&self, t: &NewTitle) -> Result<Title> {
+    /// The file a TorBox `(torrent id, file id)` currently holds.
+    pub fn cloud_file(&self, torrent_id: u64, file_id: u64) -> Result<Option<CloudFile>> {
         let c = self.lock();
-        if let Some(p) = &t.parent_id {
-            need_title(&c, p)?;
-        }
-        insert_title(&c, t)
-    }
-
-    pub fn create_edition(&self, title_id: &str, label: &str) -> Result<Edition> {
-        let c = self.lock();
-        let t = need_title(&c, title_id)?;
-        if !t.kind.playable() {
-            return Err(Error::Invalid(format!(
-                "a {} has no editions",
-                t.kind.as_str()
-            )));
-        }
-        let seed = format!("{title_id}:{label}:{}", crate::library::old_watch::now());
-        insert_edition(&c, title_id, label, &seed, &Timeline::default())
-    }
-
-    /// Records a file of an edition. Its `identity_key` must be new.
-    pub fn add_file(
-        &self,
-        edition_id: &str,
-        identity_key: &str,
-        facts: &FileFacts,
-    ) -> Result<MediaFile> {
-        let c = self.lock();
-        need_edition(&c, edition_id)?;
-        if file_by_identity(&c, identity_key)?.is_some() {
-            return Err(Error::Invalid(format!(
-                "file {identity_key} is already in the library"
-            )));
-        }
-        insert_file(&c, edition_id, identity_key, facts)
+        let id: Option<String> = c
+            .query_row(
+                "SELECT file_id FROM storage_locations
+                 WHERE kind = 'torbox_remote' AND torbox_torrent_id = ?1 AND torbox_file_id = ?2
+                 ORDER BY available DESC LIMIT 1",
+                params![torrent_id as i64, file_id as i64],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(f) = id.and_then(|id| get_file(&c, &id).ok().flatten()) else {
+            return Ok(None);
+        };
+        let title: Option<Title> = c
+            .query_row(
+                "SELECT title_id FROM editions WHERE id = ?1",
+                [&f.edition_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .and_then(|t| need_title(&c, &t).ok());
+        let label = match &title {
+            Some(t) => match (t.kind, &t.show_id) {
+                (TitleKind::Episode, Some(show)) => {
+                    let show = need_title(&c, show).map(|s| s.title).unwrap_or_default();
+                    format!(
+                        "{show} S{:02}E{:02}",
+                        t.season_num.unwrap_or(0),
+                        t.episode_num.unwrap_or(0)
+                    )
+                }
+                _ => t.title.clone(),
+            },
+            None => f.filename.clone(),
+        };
+        Ok(Some(CloudFile {
+            file_id: f.id,
+            identity_key: f.identity_key,
+            label,
+            filename: f.filename,
+        }))
     }
 
     pub fn upsert_location(
@@ -824,29 +767,6 @@ impl Library {
         let c = self.lock();
         need_file(&c, file_id)?;
         upsert_location(&c, file_id, kind, loc)
-    }
-
-    /// How many seek thumbnails exist for a file.
-    pub fn set_thumb_count(&self, file_id: &str, count: i64) -> Result<()> {
-        let n = self.lock().execute(
-            "UPDATE files SET thumb_count = ?2 WHERE id = ?1",
-            params![file_id, count.max(0)],
-        )?;
-        if n == 0 {
-            return Err(Error::NotFound(format!("file {file_id}")));
-        }
-        Ok(())
-    }
-
-    pub fn set_edition_label(&self, edition_id: &str, label: &str) -> Result<()> {
-        let n = self.lock().execute(
-            "UPDATE editions SET label = ?2 WHERE id = ?1",
-            params![edition_id, label],
-        )?;
-        if n == 0 {
-            return Err(Error::NotFound(format!("edition {edition_id}")));
-        }
-        Ok(())
     }
 
     /// Makes an edition the one its title shows and plays by default.
@@ -898,32 +818,8 @@ impl Library {
         Ok(())
     }
 
-    /// Records a phone's offline copy of a file.
-    pub fn upsert_device_offline(&self, file_id: &str, device_id: &str) -> Result<()> {
-        if device_id.is_empty() {
-            return Err(Error::Invalid("a device id is needed".into()));
-        }
-        let c = self.lock();
-        need_file(&c, file_id)?;
-        let loc = LocationUpsert {
-            device_id: device_id.to_string(),
-            available: true,
-            ..LocationUpsert::default()
-        };
-        upsert_location(&c, file_id, StorageKind::DeviceOffline, &loc)
-    }
-
-    pub fn remove_device_offline(&self, file_id: &str, device_id: &str) -> Result<()> {
-        self.lock().execute(
-            "DELETE FROM storage_locations
-             WHERE file_id = ?1 AND kind = 'device_offline' AND device_id = ?2",
-            params![file_id, device_id],
-        )?;
-        Ok(())
-    }
-
     /// A file now also lives in the library folder (downloaded from TorBox, say): it gains a
-    /// `LocalPermanent` location and the v1 id of its path, and stays the same file in the
+    /// `LocalPermanent` location and the id of its path, and stays the same file in the
     /// same edition, so watch progress and thumbnails carry over. A different file that held
     /// that path gives it up.
     pub fn promote_file_to_local_permanent(
@@ -949,7 +845,7 @@ impl Library {
             ..LocationUpsert::default()
         };
         upsert_location(&tx, file_id, StorageKind::LocalPermanent, &loc)?;
-        let alias = crate::library::catalog::path_id(rel_path);
+        let alias = crate::library::folder::path_id(rel_path);
         set_alias(
             &tx,
             &alias,
@@ -962,19 +858,7 @@ impl Library {
         Ok(())
     }
 
-    /// Where to play a file from: the library folder, else TorBox with the sparse cache in
-    /// front when there is one.
-    pub fn best_storage_for_file(&self, file_id: &str) -> Result<Option<StorageChoice>> {
-        best_storage(&self.lock(), file_id)
-    }
-
-    /// Pairs of this title's editions that run about as long (within 3%, or 2 minutes):
-    /// hints for someone to merge by hand. Nothing is merged.
-    pub fn suggested_edition_merges(&self, title_id: &str) -> Result<Vec<MergeSuggestion>> {
-        merge_suggestions(&self.lock(), title_id)
-    }
-
-    /// Folds one edition into another of the same title, by hand: its files, v1 ids and every
+    /// Folds one edition into another of the same title, by hand: its files, ids and every
     /// profile's progress move over (the more recent progress wins, plays add up), then it
     /// is deleted. One transaction.
     pub fn merge_editions(&self, keep_edition_id: &str, absorb_edition_id: &str) -> Result<()> {
@@ -1000,7 +884,7 @@ impl Library {
             "UPDATE v1_aliases SET edition_id = ?1 WHERE edition_id = ?2",
             params![keep.id, absorb.id],
         )?;
-        super::watch::merge_watch(&tx, &keep.id, &absorb.id)?;
+        super::progress::merge_watch(&tx, &keep.id, &absorb.id)?;
         // What the kept edition doesn't know, it learns from the other.
         let timeline = Timeline {
             duration_ms: absorb.duration_ms,
@@ -1042,18 +926,14 @@ impl Library {
             duration_ms: f.duration_ms,
             ..Timeline::default()
         };
-        let seed = format!(
-            "{}:split:{}",
-            f.identity_key,
-            crate::library::old_watch::now()
-        );
+        let seed = format!("{}:split:{}", f.identity_key, super::now_f64());
         let new = insert_edition(&tx, &old.title_id, label, &seed, &timeline)?;
         tx.execute(
             "UPDATE files SET edition_id = ?1 WHERE id = ?2",
             params![new.id, f.id],
         )?;
         realign_aliases(&tx, &f.id)?;
-        super::watch::split_watch(&tx, &old.id, &new.id, &f.id)?;
+        super::progress::split_watch(&tx, &old.id, &new.id, &f.id)?;
         tx.commit()?;
         Ok(new)
     }
@@ -1148,93 +1028,5 @@ impl Library {
         let n = tx.execute("DELETE FROM titles WHERE id = ?1", [title_id])?;
         tx.commit()?;
         Ok(n > 0)
-    }
-
-    /// A title as `/api/v2` shows it: its editions with their files and where each is
-    /// stored, merge hints, children, and (with a profile) watch progress.
-    pub fn title_v2_json(&self, title_id: &str, profile_id: Option<&str>) -> Result<Value> {
-        self.title_with_coverage(title_id, profile_id, &Default::default())
-    }
-
-    pub(crate) fn title_with_coverage(
-        &self,
-        title_id: &str,
-        profile_id: Option<&str>,
-        coverage: &std::collections::HashMap<String, i64>,
-    ) -> Result<Value> {
-        let c = self.lock();
-        let t = need_title(&c, title_id)?;
-        let mut v = t.to_json();
-        v.push("available", title_available(&c, &t.id)?);
-        if t.kind.playable() {
-            let mut eds = Vec::new();
-            for e in editions_of(&c, &t.id)? {
-                let mut ev = e.to_json();
-                ev.push("available", edition_available(&c, &e.id)?);
-                let mut files = Vec::new();
-                for f in files_of(&c, &e.id)? {
-                    let mut fv = f.to_json();
-                    let mut locs = locations_of(&c, &f.id)?;
-                    let current = coverage.get(&f.id).copied();
-                    if let Some(bytes) = current {
-                        for loc in locs
-                            .iter_mut()
-                            .filter(|l| l.kind == StorageKind::ManagedSparseCache)
-                        {
-                            loc.cached_bytes = Some(bytes);
-                            loc.available = bytes > 0;
-                        }
-                    }
-                    let cached = current.or_else(|| {
-                        locs.iter()
-                            .filter(|l| l.kind == StorageKind::ManagedSparseCache && l.available)
-                            .filter_map(|l| l.cached_bytes)
-                            .max()
-                    });
-                    if let Some(b) = cached.filter(|_| f.size_bytes > 0) {
-                        let ratio = (b as f64 / f.size_bytes as f64).clamp(0.0, 1.0);
-                        fv.push("cache_coverage", (ratio * 1000.0).round() / 1000.0);
-                    }
-                    fv.push(
-                        "locations",
-                        locs.iter()
-                            .map(StorageLocation::to_json)
-                            .collect::<Vec<_>>(),
-                    );
-                    if let Some(best) = best_storage(&c, &f.id)? {
-                        fv.push("best", best.primary.kind.as_str());
-                    }
-                    files.push(fv);
-                }
-                ev.push("files", files);
-                if let Some(p) = profile_id {
-                    if let Some(w) = super::watch::get_state(&c, p, &e.id)? {
-                        ev.push("watch", w.to_json());
-                    }
-                }
-                eds.push(ev);
-            }
-            v.push("editions", eds);
-            let hints = merge_suggestions(&c, &t.id)?;
-            if !hints.is_empty() {
-                v.push(
-                    "merge_suggestions",
-                    hints
-                        .iter()
-                        .map(MergeSuggestion::to_json)
-                        .collect::<Vec<_>>(),
-                );
-            }
-        } else {
-            let kids = children_of(&c, &t.id)?;
-            v.push(
-                "children",
-                kids.iter().map(Title::to_json).collect::<Vec<_>>(),
-            );
-        }
-        if let Some(p) = profile_id {
-            v.push("watch", super::watch::title_summary(&c, p, &t)?.to_json());
-        }
-        Ok(v)
     }
 }

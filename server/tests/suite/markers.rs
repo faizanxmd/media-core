@@ -3,7 +3,7 @@
 //! fingerprint sound.
 
 use crate::util::Library;
-use server::library::catalog::path_id;
+use server::library::folder::path_id;
 use server::pictures::markers;
 use server::{Config, Server};
 use std::path::Path;
@@ -207,7 +207,7 @@ fn episodes_get_markers_while_films_and_chaptered_episodes_are_skipped() {
     assert!(state.join("markers.json").is_file());
     let again = app.detect_markers(&|| false, Duration::from_secs(600));
     assert_eq!(again.done, 0);
-    let fresh = server::library::catalog::Catalog::scan(&lib.root, Some(&state));
+    let fresh = server::library::folder::Catalog::scan(&lib.root, state.parent());
     assert_eq!(fresh.get(&path_id(lone)).unwrap().credits, l.credits);
 
     // A new episode: it is listened to, and the others compared with it once more.

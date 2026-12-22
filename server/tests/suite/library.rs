@@ -8,7 +8,8 @@ use crate::util;
 
 use playback::source::ProtocolDemuxer;
 use server::json::Value;
-use server::library::catalog::path_id;
+use server::library::folder::path_id;
+use server::library::TitleKind;
 use server::playing::films::Place;
 use server::saving::jobs::State;
 use server::{CacheSettings, Config, Handle};
@@ -297,11 +298,9 @@ fn torbox_progress_lands_in_the_v2_library_and_never_in_watch_json() {
     s.core.shutdown();
     // All of it is in the v2 library...
     let db = server::library::Library::open(&s.state.join("v2")).unwrap();
-    let states = db.v1_watch_states("default").unwrap();
-    let of = |v1: &str| states.iter().find(|(i, _)| i == v1).map(|(_, s)| *s);
-    assert_eq!(of(&id).map(|s| s.watched), Some(true));
-    assert_eq!(of("tb_7_3").map(|s| s.watched), Some(true));
-    assert_eq!(of(&film).map(|s| s.watched), Some(true));
+    for id in [id.as_str(), "tb_7_3", &film] {
+        assert!(db.latest_progress(id).unwrap().unwrap().watched, "{id}");
+    }
     // ...and the v1 file is just as it was.
     assert_eq!(
         std::fs::read_to_string(s.state.join("watch.json")).unwrap(),
@@ -335,7 +334,7 @@ fn a_copy_on_this_disk_goes_before_torbox() {
     let rel = "Movies/Kept Film (2021)/Kept Film (2021).mkv";
     s.lib.add("clip.mkv", rel);
     let path = s.lib.root.join(rel);
-    let film = app.library.resolve_v1_id(&id).unwrap().unwrap().file;
+    let film = app.library.by_app_id(&id).unwrap().unwrap().file;
     app.library
         .promote_file_to_local_permanent(&film.unwrap().id, path.to_str().unwrap(), rel)
         .unwrap();
@@ -656,7 +655,7 @@ fn a_kept_film_is_the_same_film_once_it_is_in_the_library() {
     let s = setup(true, |_| {});
     let app = s.core.app();
     let id = cloud_film(&s).s("id").to_string();
-    let before = app.library.resolve_v1_id(&id).unwrap().unwrap().file;
+    let before = app.library.by_app_id(&id).unwrap().unwrap().file;
     let before = before.unwrap().id;
     let body = format!(r#"{{"id":"{id}","pos":600000,"dur":6000000}}"#);
     post_json(s.api(), "/api/v1/progress", Some(KEY), &body);
@@ -697,7 +696,7 @@ fn a_kept_film_is_the_same_film_once_it_is_in_the_library() {
     assert!(std::fs::read(&file).unwrap() == s.padded.bytes(0, CLOUD_SIZE - 1));
     assert!(!s.lib.root.join(".incoming").join(&job).exists());
     // The same film, on this disk now, where they were in it.
-    let now = app.library.resolve_v1_id(&path_id(&done.placed)).unwrap();
+    let now = app.library.by_app_id(&path_id(&done.placed)).unwrap();
     assert_eq!(now.unwrap().file.unwrap().id, before);
     let canon = file.canonicalize().unwrap();
     assert_eq!(app.place(&id).unwrap(), Place::Disk(canon));
@@ -740,8 +739,8 @@ fn audit_edition_resume() {
     let s = setup(true, |_| {});
     let _ = cloud_film(&s);
     let db = &s.core.app().library;
-    let l = db.resolve_v1_id(&path_id(LOCAL)).unwrap().unwrap();
-    let t = db.resolve_v1_id("tb_8_3").unwrap().unwrap();
+    let l = db.by_app_id(&path_id(LOCAL)).unwrap().unwrap();
+    let t = db.by_app_id("tb_8_3").unwrap().unwrap();
     assert_eq!(l.title.id, t.title.id);
     assert_ne!(l.edition, t.edition);
     audit_post(&s, &path_id(LOCAL), 600000);
@@ -764,9 +763,9 @@ fn audit_edition_default() {
     let s = setup(true, |_| {});
     let _ = cloud_film(&s);
     let db = &s.core.app().library;
-    let t = db.resolve_v1_id("tb_8_3").unwrap().unwrap();
+    let t = db.by_app_id("tb_8_3").unwrap().unwrap();
     db.set_default_edition(&t.edition.unwrap().id).unwrap();
-    let expected = db.v1_id_of(Some("default"), &t.title.id).unwrap();
+    let expected = db.app_id_of(Some("default"), &t.title.id).unwrap();
     assert!(expected.starts_with("cloud_"));
     let grid = get(s.api(), "/api/v1/movies", Some(KEY)).json();
     let item = grid
@@ -787,7 +786,7 @@ fn audit_delete_profile() {
     let file = s.state.join(format!("watch-{id}.json"));
     std::fs::write(&file, b"{}").unwrap();
     app.library
-        .report_progress_v1(
+        .report_progress(
             &id,
             &path_id(LOCAL),
             &server::library::Report {
@@ -822,11 +821,21 @@ fn audit_delete_profile() {
 #[test]
 fn audit_v1_replay() {
     let id = path_id(LOCAL);
+    // A rewatch the old server had saved as both watched and part-way, and an empty entry.
     let v1 = format!(
-        r#"{{"{id}":{{"pos":900000,"dur":6000000,"watched":false,"at":1700000000,"sequences":{{"audit":5}}}}}}"#
+        r#"{{"{id}":{{"pos":900000,"dur":6000000,"watched":true,"at":1700000000,"sequences":{{"audit":5}}}},"cccccccccccc":null}}"#
     );
     let s = setup(true, |state| touch(state, "watch.json", v1.as_bytes()));
-    assert_eq!(s.core.app().watch_for(None).get(&id).unwrap().pos, 900000);
+    assert_eq!(
+        s.core
+            .app()
+            .library
+            .latest_progress(&id)
+            .unwrap()
+            .unwrap()
+            .pos_ms,
+        900000
+    );
     assert_eq!(
         audit_post(&s, &id, 300000).n("pos"),
         900000.,
@@ -850,7 +859,7 @@ fn replacement_keeps_progress_only_after_confirming_the_cut() {
     };
     let other = app.profiles.create("Morgan").unwrap().id;
     app.library
-        .report_progress_v1(
+        .report_progress(
             &other,
             &id,
             &server::library::Report {
@@ -882,7 +891,11 @@ fn replacement_keeps_progress_only_after_confirming_the_cut() {
     report("tv", 300, 300000);
     report("offline", 200, 900000);
     assert_eq!(position(), 300000.0, "an older retry undid a TV rewind");
-    let watched = app.library.v1_item(Some(&other), &id).unwrap().unwrap();
+    let watched = app
+        .library
+        .item_for_app(Some(&other), &id)
+        .unwrap()
+        .unwrap();
     assert_eq!(
         watched.get("watch").unwrap().get("watched").unwrap().bool(),
         Some(true)
@@ -894,14 +907,7 @@ fn audit_replaced_file() {
     let s = setup(true, |_| {});
     let app = s.core.app();
     let id = path_id(LOCAL);
-    let file = || {
-        app.library
-            .resolve_v1_id(&id)
-            .unwrap()
-            .unwrap()
-            .file
-            .unwrap()
-    };
+    let file = || app.library.by_app_id(&id).unwrap().unwrap().file.unwrap();
     let old = file();
     let saved = server::pictures::making::strip_path(&s.state.join("v2"), &old.id);
     std::fs::create_dir_all(saved.parent().unwrap()).unwrap();
@@ -970,7 +976,7 @@ fn audit_show(s: &Setup, local: bool) -> Value {
     };
     let db = &s.core.app().library;
     db.sync_torbox_torrents(&[t], &Default::default()).unwrap();
-    let shows = db.v1_shows(Some("default")).unwrap();
+    let shows = db.shelf(Some("default"), TitleKind::Show, None).unwrap();
     assert_eq!(shows.len(), 1);
     assert_eq!(shows[0].n("count"), if local { 2. } else { 1. });
     let grid = get(s.api(), "/api/v1/shows", Some(KEY)).json();
@@ -1093,12 +1099,12 @@ fn audit_split_sequence() {
     let s = setup(true, |_| {});
     let _ = cloud_film(&s);
     let db = &s.core.app().library;
-    let a = db.resolve_v1_id(&path_id(LOCAL)).unwrap().unwrap();
-    let b = db.resolve_v1_id("tb_8_3").unwrap().unwrap();
+    let a = db.by_app_id(&path_id(LOCAL)).unwrap().unwrap();
+    let b = db.by_app_id("tb_8_3").unwrap().unwrap();
     db.merge_editions(&a.edition.unwrap().id, &b.edition.unwrap().id)
         .unwrap();
     let report = |pos_ms, seq| {
-        db.report_progress_v1(
+        db.report_progress(
             "default",
             "tb_8_3",
             &server::library::Report {
@@ -1133,11 +1139,14 @@ fn audit_first_refresh_outage() {
         let unused = TcpListener::bind("127.0.0.1:0").unwrap();
         cfg.torbox_api_base = Some(format!("http://{}", unused.local_addr().unwrap()));
     });
-    let db = &core.app().library;
-    assert!(db.is_available(title).unwrap());
+    let on_the_shelf = || {
+        let films = core.app().library.shelf(None, TitleKind::Movie, None);
+        films.unwrap().iter().any(|f| f.s("title_id") == title)
+    };
+    assert!(on_the_shelf());
     let report = core.app().sync_torbox_library();
     assert!(
-        db.is_available(title).unwrap(),
+        on_the_shelf(),
         "outage committed as an empty library: {report:?}"
     );
 }
@@ -1206,7 +1215,7 @@ fn stale_cache_snapshot_is_not_shown_as_available() {
     let s = setup(false, |_| {});
     let item = cloud_film(&s);
     let app = s.core.app();
-    let resolved = app.library.resolve_v1_id(item.s("id")).unwrap().unwrap();
+    let resolved = app.library.by_app_id(item.s("id")).unwrap().unwrap();
     let file = resolved.file.unwrap();
     app.library
         .upsert_sparse_cache(&file.id, "gone", file.size_bytes)

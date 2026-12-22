@@ -1,6 +1,9 @@
+use super::model::StorageLocation;
+use super::progress::{apply_report, title_summary, TitleWatch};
+use super::store::*;
 use super::*;
 use crate::json::Value;
-use crate::library::catalog::{path_id, Catalog};
+use crate::library::folder::{path_id, Catalog};
 use crate::torbox::{Torrent, TorrentFile};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -72,6 +75,27 @@ fn progress(pos_ms: i64, dur_ms: i64, at: f64) -> Report {
     }
 }
 
+/// A report on an edition's (first) file.
+fn report(lib: &Library, profile: &str, edition: &str, r: &Report) -> WatchState {
+    let c = lib.lock();
+    let e = need_edition(&c, edition).unwrap();
+    let file = files_of(&c, &e.id).unwrap().remove(0);
+    apply_report(&c, profile, &e, &file.id, r).unwrap()
+}
+
+fn rolled_up(lib: &Library, profile: &str, title: &str) -> TitleWatch {
+    let c = lib.lock();
+    title_summary(&c, profile, &need_title(&c, title).unwrap()).unwrap()
+}
+
+fn playable(lib: &Library, title: &str) -> bool {
+    title_available(&lib.lock(), title).unwrap()
+}
+
+fn best(lib: &Library, file: &str) -> StorageLocation {
+    best_storage(&lib.lock(), file).unwrap().unwrap()
+}
+
 /// The only file of a title's only (or default) edition.
 fn sole_file(lib: &Library, title_id: &str) -> MediaFile {
     let eds = lib.editions(title_id).unwrap();
@@ -92,7 +116,7 @@ fn migrates_once_and_reopens_in_wal_mode() {
     let film_id;
     {
         let lib = Library::open(&v2).unwrap();
-        assert_eq!(lib.schema_version().unwrap(), 1);
+        assert_eq!(schema::current_version(&lib.lock()).unwrap(), 1);
         assert_eq!(lib.path().unwrap(), v2.join(DB_FILE));
         let mode: String = lib
             .lock()
@@ -104,13 +128,15 @@ fn migrates_once_and_reopens_in_wal_mode() {
             .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
             .unwrap();
         assert_eq!(fk, 1);
-        film_id = lib
-            .create_title(&NewTitle::new(TitleKind::Movie, "Night Train", 2021))
-            .unwrap()
-            .id;
+        film_id = insert_title(
+            &lib.lock(),
+            &NewTitle::new(TitleKind::Movie, "Night Train", 2021),
+        )
+        .unwrap()
+        .id;
     }
     let lib = Library::open(&v2).unwrap();
-    assert_eq!(lib.schema_version().unwrap(), 1);
+    assert_eq!(schema::current_version(&lib.lock()).unwrap(), 1);
     let runs: i64 = lib
         .lock()
         .query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
@@ -125,20 +151,25 @@ fn title_edition_file_location_crud_and_foreign_keys() {
     let lib = Library::open_in_memory().unwrap();
     let mut nt = NewTitle::new(TitleKind::Movie, "The Quiet Harbour", 2018);
     nt.tmdb_id = Some(4242);
-    let t = lib.create_title(&nt).unwrap();
+    let t = insert_title(&lib.lock(), &nt).unwrap();
     assert_eq!(t.sort_key, "quiet harbour");
-    let e = lib.create_edition(&t.id, "Theatrical").unwrap();
+    let e = insert_edition(
+        &lib.lock(),
+        &t.id,
+        "Theatrical",
+        "Theatrical",
+        &Timeline::default(),
+    )
+    .unwrap();
     assert!(e.is_default, "a title's first edition is its default");
     let facts = FileFacts {
         filename: "The Quiet Harbour (2018).mkv".into(),
         size_bytes: 12 * GB as i64,
         ..FileFacts::default()
     };
-    let f = lib.add_file(&e.id, "local:Movies/qh.mkv", &facts).unwrap();
-    assert!(matches!(
-        lib.add_file(&e.id, "local:Movies/qh.mkv", &facts),
-        Err(Error::Invalid(_))
-    ));
+    let f = insert_file(&lib.lock(), &e.id, "local:Movies/qh.mkv", &facts).unwrap();
+    let again = insert_file(&lib.lock(), &e.id, "local:Movies/qh.mkv", &facts);
+    assert!(again.is_err(), "one file is in the library once");
     let loc = LocationUpsert {
         local_path: Some("/srv/media/Movies/qh.mkv".into()),
         rel_path: Some("Movies/qh.mkv".into()),
@@ -160,19 +191,7 @@ fn title_edition_file_location_crud_and_foreign_keys() {
             .id,
         f.id
     );
-    assert!(lib.is_available(&t.id).unwrap());
-
-    // Shows hold no editions; a missing parent is refused.
-    let show = lib
-        .create_title(&NewTitle::new(TitleKind::Show, "Harbour Lights", 0))
-        .unwrap();
-    assert!(matches!(
-        lib.create_edition(&show.id, "x"),
-        Err(Error::Invalid(_))
-    ));
-    let mut orphan = NewTitle::new(TitleKind::Season, "Season 1", 0);
-    orphan.parent_id = Some("t-missing".into());
-    assert!(matches!(lib.create_title(&orphan), Err(Error::NotFound(_))));
+    assert!(playable(&lib, &t.id));
 
     // Foreign keys hold in SQL itself.
     let bad = lib.lock().execute(
@@ -224,7 +243,7 @@ fn local_sync_keeps_v1_ids_and_marks_removed_files_unavailable() {
     assert_eq!(r.titles_created, 8);
 
     let film_rel = "Movies/Paper Moon Rising (2020)/Paper Moon Rising (2020).mkv";
-    let film = lib.resolve_v1_id(&path_id(film_rel)).unwrap().unwrap();
+    let film = lib.by_app_id(&path_id(film_rel)).unwrap().unwrap();
     assert_eq!(film.title.kind, TitleKind::Movie);
     assert_eq!(
         (film.title.title.as_str(), film.title.year),
@@ -237,13 +256,13 @@ fn local_sync_keeps_v1_ids_and_marks_removed_files_unavailable() {
     assert!(film.locations[0].available);
 
     let show = lib
-        .resolve_v1_id(&path_id("TV Shows/Lantern Bay (2019)"))
+        .by_app_id(&path_id("TV Shows/Lantern Bay (2019)"))
         .unwrap()
         .unwrap();
     assert_eq!(show.title.kind, TitleKind::Show);
     assert!(show.file.is_none());
     let s1 = lib
-        .resolve_v1_id(&path_id("TV Shows/Lantern Bay (2019)#s1"))
+        .by_app_id(&path_id("TV Shows/Lantern Bay (2019)#s1"))
         .unwrap()
         .unwrap();
     assert_eq!(s1.title.kind, TitleKind::Season);
@@ -253,7 +272,7 @@ fn local_sync_keeps_v1_ids_and_marks_removed_files_unavailable() {
         Some("TV Shows/Lantern Bay (2019)#s1")
     );
     let e2_rel = "TV Shows/Lantern Bay (2019)/Season 01/Lantern Bay - S01E02.mkv";
-    let e2 = lib.resolve_v1_id(&path_id(e2_rel)).unwrap().unwrap();
+    let e2 = lib.by_app_id(&path_id(e2_rel)).unwrap().unwrap();
     assert_eq!(e2.title.kind, TitleKind::Episode);
     assert_eq!(
         (e2.title.season_num, e2.title.episode_num),
@@ -275,17 +294,17 @@ fn local_sync_keeps_v1_ids_and_marks_removed_files_unavailable() {
     );
 
     // Watch an episode, then delete its file.
-    lib.report_progress_v1("pat", &path_id(e2_rel), &progress(600_000, 1_500_000, 0.0))
+    lib.report_progress("pat", &path_id(e2_rel), &progress(600_000, 1_500_000, 0.0))
         .unwrap();
     // Move the original away and back. Recreating the path would be a new revision.
     let offline = dir.0.join("offline");
     std::fs::rename(root.join(e2_rel), &offline).unwrap();
     let r = lib.sync_local_catalog(&Catalog::scan(&root, None)).unwrap();
     assert_eq!(r.marked_unavailable, 1);
-    let gone = lib.resolve_v1_id(&path_id(e2_rel)).unwrap().unwrap();
+    let gone = lib.by_app_id(&path_id(e2_rel)).unwrap().unwrap();
     assert!(!gone.locations[0].available);
-    assert!(!lib.is_available(&gone.title.id).unwrap());
-    let w = lib.title_watch_summary("pat", &gone.title.id).unwrap();
+    assert!(!playable(&lib, &gone.title.id));
+    let w = rolled_up(&lib, "pat", &gone.title.id);
     assert_eq!(
         w.active.unwrap().pos_ms,
         600_000,
@@ -294,12 +313,11 @@ fn local_sync_keeps_v1_ids_and_marks_removed_files_unavailable() {
     // Back again: the same file, edition and progress.
     std::fs::rename(offline, root.join(e2_rel)).unwrap();
     lib.sync_local_catalog(&Catalog::scan(&root, None)).unwrap();
-    let back = lib.resolve_v1_id(&path_id(e2_rel)).unwrap().unwrap();
+    let back = lib.by_app_id(&path_id(e2_rel)).unwrap().unwrap();
     assert_eq!(back.file.unwrap().id, gone.file.unwrap().id);
     assert!(back.locations[0].available);
     assert_eq!(
-        lib.title_watch_summary("pat", &back.title.id)
-            .unwrap()
+        rolled_up(&lib, "pat", &back.title.id)
             .active
             .unwrap()
             .pos_ms,
@@ -361,7 +379,7 @@ fn torbox_sync_survives_removal_and_readd_with_a_new_torrent_id() {
     let key = format!("torbox:{}:0:{}", FILM_HASH.to_ascii_lowercase(), 18 * GB);
     let film_file = lib.file_by_identity(&key).unwrap().unwrap();
     assert_eq!(film_file.duration_ms, Some(7_000_000));
-    let legacy = lib.resolve_v1_id("tb_501_0").unwrap().unwrap();
+    let legacy = lib.by_app_id("tb_501_0").unwrap().unwrap();
     assert_eq!(legacy.title.title, "Copper Sky");
     assert_eq!(legacy.title.tmdb_id, Some(9001));
     assert_eq!(legacy.file.as_ref().unwrap().id, film_file.id);
@@ -385,14 +403,17 @@ fn torbox_sync_survives_removal_and_readd_with_a_new_torrent_id() {
     );
 
     // Half-watch the film on the TV, then the torrent is deleted from TorBox.
-    let film_v1 = lib.v1_id_of(Some("pat"), &legacy.title.id).unwrap();
+    let film_v1 = lib.app_id_of(Some("pat"), &legacy.title.id).unwrap();
     assert!(film_v1.starts_with("cloud_"), "{film_v1}");
-    lib.report_progress_v1("pat", &film_v1, &progress(1_800_000, 7_000_000, 0.0))
+    lib.report_progress("pat", &film_v1, &progress(1_800_000, 7_000_000, 0.0))
         .unwrap();
     lib.set_thumb_count(&film_file.id, 120).unwrap();
     let r = lib.sync_torbox_torrents(&[], &HashMap::new()).unwrap();
     assert_eq!(r.marked_unavailable, 3);
-    assert!(lib.v1_movies(Some("pat")).unwrap().is_empty());
+    assert!(lib
+        .shelf(Some("pat"), TitleKind::Movie, None)
+        .unwrap()
+        .is_empty());
     assert!(lib.continue_watching("pat", 10).unwrap().is_empty());
 
     // Added again: TorBox hands out a new torrent id, the file is the same.
@@ -407,32 +428,22 @@ fn torbox_sync_survives_removal_and_readd_with_a_new_torrent_id() {
     assert_eq!(again.id, film_file.id);
     assert_eq!(again.edition_id, film_file.edition_id);
     assert_eq!(again.thumb_count, 120);
-    let r = lib.resolve_v1_id(&film_v1).unwrap().unwrap();
+    let r = lib.by_app_id(&film_v1).unwrap().unwrap();
     assert_eq!(r.locations[0].torbox_torrent_id, Some(777));
     assert!(r.locations[0].available);
     // The old and new TorBox ids both reach it.
     assert_eq!(
-        lib.resolve_v1_id("tb_777_0")
-            .unwrap()
-            .unwrap()
-            .file
-            .unwrap()
-            .id,
+        lib.by_app_id("tb_777_0").unwrap().unwrap().file.unwrap().id,
         film_file.id
     );
     assert_eq!(
-        lib.resolve_v1_id("tb_501_0")
-            .unwrap()
-            .unwrap()
-            .file
-            .unwrap()
-            .id,
+        lib.by_app_id("tb_501_0").unwrap().unwrap().file.unwrap().id,
         film_file.id
     );
     let cw = lib.continue_watching("pat", 10).unwrap();
     assert_eq!(cw.len(), 1);
     assert_eq!(cw[0].state.as_ref().unwrap().pos_ms, 1_800_000);
-    let movies = lib.v1_movies(Some("pat")).unwrap();
+    let movies = lib.shelf(Some("pat"), TitleKind::Movie, None).unwrap();
     let m = find(&movies, &film_v1);
     assert_eq!(m.s("source"), "torbox");
     assert_eq!(m.n("torrent_id") as u64, 777);
@@ -492,7 +503,7 @@ fn editions_are_never_merged_on_a_guess() {
     let (theatrical, dc, bluray) = (&eds[0], &eds[1], &eds[2]);
 
     // Only the close pair is suggested; the 30-minute longer cut is not.
-    let hints = lib.suggested_edition_merges(&title.id).unwrap();
+    let hints = merge_suggestions(&lib.lock(), &title.id).unwrap();
     assert_eq!(hints.len(), 1);
     assert_eq!(hints[0].keep_edition_id, theatrical.id);
     assert_eq!(hints[0].absorb_edition_id, bluray.id);
@@ -503,21 +514,25 @@ fn editions_are_never_merged_on_a_guess() {
     );
 
     // Separate timelines.
-    let now = watch_now();
-    lib.report_progress(
+    let now = now_f64();
+    report(
+        &lib,
         "pat",
         &theatrical.id,
         &progress(7_000_000, 7_200_000, now - 500.0),
-    )
-    .unwrap();
-    lib.report_progress("pat", &dc.id, &progress(3_000_000, 9_000_000, now - 400.0))
-        .unwrap();
-    lib.report_progress(
+    );
+    report(
+        &lib,
+        "pat",
+        &dc.id,
+        &progress(3_000_000, 9_000_000, now - 400.0),
+    );
+    report(
+        &lib,
         "pat",
         &bluray.id,
         &progress(1_000_000, 7_290_000, now - 300.0),
-    )
-    .unwrap();
+    );
     assert!(
         lib.watch_state("pat", &theatrical.id)
             .unwrap()
@@ -528,7 +543,7 @@ fn editions_are_never_merged_on_a_guess() {
         lib.watch_state("pat", &dc.id).unwrap().unwrap().pos_ms,
         3_000_000
     );
-    let sum = lib.title_watch_summary("pat", &title.id).unwrap();
+    let sum = rolled_up(&lib, "pat", &title.id);
     assert!(sum.watched, "watched if any edition is");
     assert_eq!(
         sum.active.as_ref().unwrap().edition_id,
@@ -545,7 +560,9 @@ fn editions_are_never_merged_on_a_guess() {
         (merged.pos_ms, merged.watched, merged.plays),
         (1_000_000, false, 1)
     );
-    assert!(lib.suggested_edition_merges(&title.id).unwrap().is_empty());
+    assert!(merge_suggestions(&lib.lock(), &title.id)
+        .unwrap()
+        .is_empty());
     assert!(matches!(
         lib.merge_editions(&theatrical.id, &theatrical.id),
         Err(Error::Invalid(_))
@@ -560,7 +577,7 @@ fn editions_are_never_merged_on_a_guess() {
         .unwrap()
         .unwrap();
     assert_eq!(bluray_file.edition_id, theatrical.id);
-    let r = lib.resolve_v1_id("tb_13_0").unwrap().unwrap();
+    let r = lib.by_app_id("tb_13_0").unwrap().unwrap();
     assert_eq!(r.edition.unwrap().id, theatrical.id);
 
     // Splitting it back out: a new edition, and the part-way position made on it goes too.
@@ -579,7 +596,7 @@ fn editions_are_never_merged_on_a_guess() {
     );
     let old = lib.watch_state("pat", &theatrical.id).unwrap().unwrap();
     assert_eq!((old.pos_ms, old.plays), (0, 1), "history stays");
-    let r = lib.resolve_v1_id("tb_13_0").unwrap().unwrap();
+    let r = lib.by_app_id("tb_13_0").unwrap().unwrap();
     assert_eq!(r.edition.unwrap().id, split.id);
     let theatrical_file = lib.files(&theatrical.id).unwrap().remove(0);
     assert!(matches!(
@@ -588,18 +605,23 @@ fn editions_are_never_merged_on_a_guess() {
     ));
 
     // Editions of different titles never merge.
-    let other = lib
-        .create_title(&NewTitle::new(TitleKind::Movie, "Other Film", 2001))
-        .unwrap();
-    let oe = lib.create_edition(&other.id, "Default").unwrap();
+    let other = insert_title(
+        &lib.lock(),
+        &NewTitle::new(TitleKind::Movie, "Other Film", 2001),
+    )
+    .unwrap();
+    let oe = insert_edition(
+        &lib.lock(),
+        &other.id,
+        "Default",
+        "Default",
+        &Timeline::default(),
+    )
+    .unwrap();
     assert!(matches!(
         lib.merge_editions(&oe.id, &dc.id),
         Err(Error::Invalid(_))
     ));
-}
-
-fn watch_now() -> f64 {
-    crate::library::old_watch::now()
 }
 
 #[test]
@@ -609,16 +631,16 @@ fn promoting_a_torbox_file_keeps_file_edition_thumbs_and_progress() {
         .unwrap();
     let film = lib.titles(TitleKind::Movie).unwrap().remove(0);
     let file = sole_file(&lib, &film.id);
-    let cloud_id = lib.v1_id_of(None, &film.id).unwrap();
-    lib.report_file_progress("pat", &file.id, &progress(2_000_000, 7_000_000, 0.0))
+    let cloud_id = lib.app_id_of(None, &film.id).unwrap();
+    lib.report_progress("pat", &cloud_id, &progress(2_000_000, 7_000_000, 0.0))
         .unwrap();
     lib.set_thumb_count(&file.id, 80).unwrap();
     lib.upsert_sparse_cache(&file.id, "cache/copper", 4 * GB as i64)
         .unwrap();
-    let best = lib.best_storage_for_file(&file.id).unwrap().unwrap();
-    assert_eq!(best.primary.kind, StorageKind::TorBoxRemote);
-    assert_eq!(best.cache.unwrap().cached_bytes, Some(4 * GB as i64));
-    let v2 = lib.title_v2_json(&film.id, Some("pat")).unwrap();
+    assert_eq!(best(&lib, &file.id).kind, StorageKind::TorBoxRemote);
+    let v2 = lib
+        .title_for_manager(&film.id, Some("pat"), &HashMap::new())
+        .unwrap();
     let f0 = &v2.get("editions").unwrap().arr()[0]
         .get("files")
         .unwrap()
@@ -629,10 +651,8 @@ fn promoting_a_torbox_file_keeps_file_edition_thumbs_and_progress() {
     let rel = "Movies/Copper Sky (2022)/Copper Sky (2022).mkv";
     lib.promote_file_to_local_permanent(&file.id, &format!("/srv/media/{rel}"), rel)
         .unwrap();
-    let best = lib.best_storage_for_file(&file.id).unwrap().unwrap();
-    assert_eq!(best.primary.kind, StorageKind::LocalPermanent);
-    assert!(best.cache.is_none());
-    let r = lib.resolve_v1_id(&path_id(rel)).unwrap().unwrap();
+    assert_eq!(best(&lib, &file.id).kind, StorageKind::LocalPermanent);
+    let r = lib.by_app_id(&path_id(rel)).unwrap().unwrap();
     let f = r.file.unwrap();
     assert_eq!(
         (f.id.as_str(), f.edition_id.as_str()),
@@ -648,8 +668,8 @@ fn promoting_a_torbox_file_keeps_file_edition_thumbs_and_progress() {
         2_000_000
     );
     // Still shown under the id it was first given (a phone's offline copy matches).
-    assert_eq!(lib.v1_id_of(None, &film.id).unwrap(), cloud_id);
-    let movies = lib.v1_movies(Some("pat")).unwrap();
+    assert_eq!(lib.app_id_of(None, &film.id).unwrap(), cloud_id);
+    let movies = lib.shelf(Some("pat"), TitleKind::Movie, None).unwrap();
     assert_eq!(find(&movies, &cloud_id).s("source"), "local");
 
     // The library scan then finds that file at that path: no new file or edition.
@@ -668,7 +688,7 @@ fn promoting_a_torbox_file_keeps_file_edition_thumbs_and_progress() {
     assert_eq!(lib.editions(&film.id).unwrap().len(), 1);
     // TorBox dropping the torrent leaves it playable from the library.
     lib.sync_torbox_torrents(&[], &HashMap::new()).unwrap();
-    assert!(lib.is_available(&film.id).unwrap());
+    assert!(playable(&lib, &film.id));
     lib.remove_sparse_cache(&file.id).unwrap();
     assert!(lib
         .locations(&file.id)
@@ -684,12 +704,10 @@ fn watch_rules_profiles_and_stale_offline_reports() {
         .unwrap();
     let film = lib.titles(TitleKind::Movie).unwrap().remove(0);
     let ed = lib.editions(&film.id).unwrap().remove(0).id;
-    let now = watch_now();
+    let now = now_f64();
 
     // Opened and closed straight away: nothing recorded.
-    let s = lib
-        .report_progress("pat", &ed, &progress(5_000, 7_000_000, 0.0))
-        .unwrap();
+    let s = report(&lib, "pat", &ed, &progress(5_000, 7_000_000, 0.0));
     assert_eq!(s.pos_ms, 0);
     assert!(lib.watch_state("pat", &ed).unwrap().is_none());
 
@@ -698,57 +716,47 @@ fn watch_rules_profiles_and_stale_offline_reports() {
         order: Some(("tv-1".into(), seq)),
         ..progress(pos, 7_000_000, at)
     };
-    lib.report_progress("pat", &ed, &tv(1, 1_000_000, now - 60.0))
-        .unwrap();
-    lib.report_progress("pat", &ed, &tv(3, 3_000_000, now - 30.0))
-        .unwrap();
+    report(&lib, "pat", &ed, &tv(1, 1_000_000, now - 60.0));
+    report(&lib, "pat", &ed, &tv(3, 3_000_000, now - 30.0));
     // A late duplicate of an earlier report in the same session is dropped.
-    let s = lib
-        .report_progress("pat", &ed, &tv(2, 2_000_000, now - 20.0))
-        .unwrap();
+    let s = report(&lib, "pat", &ed, &tv(2, 2_000_000, now - 20.0));
     assert_eq!(s.pos_ms, 3_000_000);
     // A phone's offline viewing from yesterday, uploaded now, can't undo it.
     let phone = Report {
         order: Some(("phone-9".into(), 1)),
         ..progress(500_000, 7_000_000, now - 86_400.0)
     };
-    let s = lib.report_progress("pat", &ed, &phone).unwrap();
+    let s = report(&lib, "pat", &ed, &phone);
     assert_eq!(s.pos_ms, 3_000_000);
     // Other profiles are untouched.
     assert!(lib.watch_state("sam", &ed).unwrap().is_none());
-    lib.report_progress("sam", &ed, &progress(100_000, 7_000_000, 0.0))
-        .unwrap();
+    report(&lib, "sam", &ed, &progress(100_000, 7_000_000, 0.0));
     assert_eq!(
         lib.watch_state("pat", &ed).unwrap().unwrap().pos_ms,
         3_000_000
     );
 
     // Past 90%: finished, one play; a rewatch is part-way again and keeps the play.
-    let s = lib
-        .report_progress("pat", &ed, &tv(4, 6_400_000, now - 10.0))
-        .unwrap();
+    let s = report(&lib, "pat", &ed, &tv(4, 6_400_000, now - 10.0));
     assert!(s.watched && s.pos_ms == 0 && s.plays == 1);
-    let s = lib
-        .report_progress("pat", &ed, &tv(5, 600_000, now - 5.0))
-        .unwrap();
+    let s = report(&lib, "pat", &ed, &tv(5, 600_000, now - 5.0));
     assert!(!s.watched && s.pos_ms == 600_000 && s.plays == 1);
-    let s = lib
-        .report_progress(
-            "pat",
-            &ed,
-            &Report {
-                ended: true,
-                ..tv(6, 0, now)
-            },
-        )
-        .unwrap();
+    let s = report(
+        &lib,
+        "pat",
+        &ed,
+        &Report {
+            ended: true,
+            ..tv(6, 0, now)
+        },
+    );
     assert!(s.watched && s.plays == 2);
 
     // By hand.
-    lib.set_title_watched("pat", &film.id, false).unwrap();
+    lib.set_watched("pat", "tb_501_0", false).unwrap();
     let s = lib.watch_state("pat", &ed).unwrap().unwrap();
     assert!(!s.watched && s.pos_ms == 0 && s.plays == 2);
-    lib.set_watched_v1("sam", &["tb_501_0"], true).unwrap();
+    lib.set_watched("sam", "tb_501_0", true).unwrap();
     assert!(lib.watch_state("sam", &ed).unwrap().unwrap().watched);
     // Sequences stay bounded.
     for n in 0..20 {
@@ -756,7 +764,7 @@ fn watch_rules_profiles_and_stale_offline_reports() {
             order: Some((format!("s{n}"), 1)),
             ..progress(1_000_000 + n, 7_000_000, 0.0)
         };
-        lib.report_progress("pat", &ed, &r).unwrap();
+        report(&lib, "pat", &ed, &r);
     }
     let kept: i64 = lib
         .lock()
@@ -792,34 +800,40 @@ fn continue_watching_and_next_episode_roll_up_editions() {
 
     // Not started: the first episode is next.
     assert_eq!(
-        lib.next_episode("pat", &show.id).unwrap().unwrap().id,
+        lib.episode_pick("pat", &show.id, None, false)
+            .unwrap()
+            .unwrap()
+            .id,
         e1.id
     );
-    let now = watch_now();
+    let now = now_f64();
     // Finish E01 in its 4K edition.
-    lib.report_progress(
+    report(
+        &lib,
         "pat",
         &e1_eds[1].id,
         &Report {
             ended: true,
             ..progress(0, 3_000_000, now - 100.0)
         },
-    )
-    .unwrap();
-    assert!(lib.title_watch_summary("pat", &e1.id).unwrap().watched);
+    );
+    assert!(rolled_up(&lib, "pat", &e1.id).watched);
     assert_eq!(
-        lib.next_episode("pat", &show.id).unwrap().unwrap().id,
+        lib.episode_pick("pat", &show.id, None, false)
+            .unwrap()
+            .unwrap()
+            .id,
         e2.id
     );
     // The film part-way, more recently.
     let film = lib.titles(TitleKind::Movie).unwrap().remove(0);
     let film_ed = lib.editions(&film.id).unwrap().remove(0);
-    lib.report_progress(
+    report(
+        &lib,
         "pat",
         &film_ed.id,
         &progress(1_000_000, 7_000_000, now - 50.0),
-    )
-    .unwrap();
+    );
     let cw = lib.continue_watching("pat", 10).unwrap();
     assert_eq!(cw.len(), 2);
     assert_eq!(cw[0].title_id, film.id);
@@ -832,32 +846,43 @@ fn continue_watching_and_next_episode_roll_up_editions() {
     assert_eq!(lib.continue_watching("pat", 1).unwrap().len(), 1);
     // Part-way through E02: it is the entry, with its position.
     let e2_ed = lib.editions(&e2.id).unwrap().remove(0);
-    lib.report_progress("pat", &e2_ed.id, &progress(900_000, 3_000_000, now - 10.0))
-        .unwrap();
+    report(
+        &lib,
+        "pat",
+        &e2_ed.id,
+        &progress(900_000, 3_000_000, now - 10.0),
+    );
     let cw = lib.continue_watching("pat", 10).unwrap();
     assert_eq!(cw[0].title_id, e2.id);
     assert_eq!(cw[0].state.as_ref().unwrap().pos_ms, 900_000);
     assert_eq!(
-        lib.next_episode("pat", &show.id).unwrap().unwrap().id,
+        lib.episode_pick("pat", &show.id, None, false)
+            .unwrap()
+            .unwrap()
+            .id,
         e2.id
     );
     // Finished: caught up.
-    lib.set_title_watched("pat", &e2.id, true).unwrap();
-    assert!(lib.next_episode("pat", &show.id).unwrap().is_none());
-    let sum = lib.title_watch_summary("pat", &show.id).unwrap();
+    lib.set_watched("pat", &lib.app_id_of(None, &e2.id).unwrap(), true)
+        .unwrap();
+    assert!(lib
+        .episode_pick("pat", &show.id, None, false)
+        .unwrap()
+        .is_none());
+    let sum = rolled_up(&lib, "pat", &show.id);
     assert!(sum.watched);
     assert_eq!((sum.unseen, sum.total), (0, 2));
     assert_eq!(lib.episode_after(&e1.id).unwrap().unwrap().id, e2.id);
     assert!(lib.episode_after(&e2.id).unwrap().is_none());
     // Another profile sees none of it.
     assert!(lib.continue_watching("sam", 10).unwrap().is_empty());
-    let v1 = lib.v1_continue_watching("pat", 10).unwrap();
+    let v1 = lib.continue_watching_for_app("pat", 10).unwrap();
     assert_eq!(v1.len(), 1);
     assert_eq!(v1[0].s("type"), "movie");
 }
 
 #[test]
-fn v1_projection_matches_the_catalog() {
+fn the_shelf_shows_what_the_folder_holds() {
     let dir = TempDir::new("parity");
     let root = dir.0.join("lib");
     sample_library(&root);
@@ -865,7 +890,7 @@ fn v1_projection_matches_the_catalog() {
     let lib = Library::open_in_memory().unwrap();
     lib.sync_local_catalog(&cat).unwrap();
 
-    let movies = lib.v1_movies(Some("pat")).unwrap();
+    let movies = lib.shelf(Some("pat"), TitleKind::Movie, None).unwrap();
     assert_eq!(movies.len(), cat.movies.len());
     for (&i, v) in cat.movies.iter().zip(&movies) {
         let it = cat.item(i);
@@ -877,7 +902,7 @@ fn v1_projection_matches_the_catalog() {
         assert_eq!(v.n("size") as i64, it.size);
         assert_eq!(v.n("added") as i64, it.added);
     }
-    let shows = lib.v1_shows(Some("pat")).unwrap();
+    let shows = lib.shelf(Some("pat"), TitleKind::Show, None).unwrap();
     assert_eq!(shows.len(), cat.shows.len());
     let show_item = cat.item(cat.shows[0]);
     let show = find(&shows, &show_item.id);
@@ -886,7 +911,10 @@ fn v1_projection_matches_the_catalog() {
     assert_eq!(show.n("size") as i64, show_item.size);
     assert_eq!(show.n("unseen") as usize, 3);
 
-    let deep = lib.v1_item(Some("pat"), &show_item.id).unwrap().unwrap();
+    let deep = lib
+        .item_for_app(Some("pat"), &show_item.id)
+        .unwrap()
+        .unwrap();
     let seasons = deep.get("seasons").unwrap().arr();
     assert_eq!(seasons.len(), show_item.seasons.len());
     for (s, &si) in seasons.iter().zip(&show_item.seasons) {
@@ -897,7 +925,7 @@ fn v1_projection_matches_the_catalog() {
         assert_eq!(s.n("count") as usize, sit.count);
     }
     let s1 = cat.item(show_item.seasons[0]);
-    let season = lib.v1_item(Some("pat"), &s1.id).unwrap().unwrap();
+    let season = lib.item_for_app(Some("pat"), &s1.id).unwrap().unwrap();
     let eps = season.get("episodes").unwrap().arr();
     assert_eq!(eps.len(), s1.eps.len());
     for (e, &ei) in eps.iter().zip(&s1.eps) {
@@ -913,24 +941,24 @@ fn v1_projection_matches_the_catalog() {
 
     // Progress through v1 ids shows up in v1 items.
     let ep = cat.item(s1.eps[0]);
-    lib.report_progress_v1("pat", &ep.id, &progress(700_000, 1_400_000, 0.0))
+    lib.report_progress("pat", &ep.id, &progress(700_000, 1_400_000, 0.0))
         .unwrap();
-    let item = lib.v1_item(Some("pat"), &ep.id).unwrap().unwrap();
+    let item = lib.item_for_app(Some("pat"), &ep.id).unwrap().unwrap();
     let w = item.get("watch").unwrap();
     assert_eq!(w.n("pos") as i64, 700_000);
     assert_eq!(w.get("watched").and_then(Value::bool), Some(false));
     assert!(lib
-        .v1_item(None, &ep.id)
+        .item_for_app(None, &ep.id)
         .unwrap()
         .unwrap()
         .get("watch")
         .is_none());
-    let cw = lib.v1_continue_watching("pat", 10).unwrap();
+    let cw = lib.continue_watching_for_app("pat", 10).unwrap();
     assert_eq!(cw.len(), 1);
     assert_eq!(cw[0].s("id"), ep.id);
-    assert!(lib.v1_item(Some("pat"), "nope").unwrap().is_none());
+    assert!(lib.item_for_app(Some("pat"), "nope").unwrap().is_none());
     assert!(matches!(
-        lib.report_progress_v1("pat", &show_item.id, &progress(1, 1, 0.0)),
+        lib.report_progress("pat", &show_item.id, &progress(1, 1, 0.0)),
         Err(Error::Invalid(_))
     ));
 }
@@ -948,7 +976,7 @@ fn a_local_film_and_its_torbox_copy_share_a_title_not_an_edition() {
     assert_eq!(films.len(), 1);
     assert_eq!(lib.editions(&films[0].id).unwrap().len(), 2);
     // One grid item, shown from the library.
-    let movies = lib.v1_movies(None).unwrap();
+    let movies = lib.shelf(None, TitleKind::Movie, None).unwrap();
     assert_eq!(movies.len(), 1);
     assert_eq!(
         movies[0].s("id"),
@@ -956,13 +984,13 @@ fn a_local_film_and_its_torbox_copy_share_a_title_not_an_edition() {
     );
     assert_eq!(movies[0].s("source"), "local");
     // The TorBox copy's own id still plays that exact file.
-    let tb = lib.v1_item(None, "tb_501_0").unwrap().unwrap();
+    let tb = lib.item_for_app(None, "tb_501_0").unwrap().unwrap();
     assert_eq!(tb.s("source"), "torbox");
     assert!(tb.s("id").starts_with("cloud_"));
     // Playing the TorBox edition makes it the one this profile sees.
-    lib.report_progress_v1("pat", "tb_501_0", &progress(900_000, 7_000_000, 0.0))
+    lib.report_progress("pat", "tb_501_0", &progress(900_000, 7_000_000, 0.0))
         .unwrap();
-    let movies = lib.v1_movies(Some("pat")).unwrap();
+    let movies = lib.shelf(Some("pat"), TitleKind::Movie, None).unwrap();
     assert_eq!(movies[0].s("source"), "torbox");
     assert_eq!(movies[0].get("watch").unwrap().n("pos") as i64, 900_000);
 }
@@ -999,8 +1027,9 @@ fn concurrent_callers_share_one_connection() {
                         order: Some((format!("dev{n}"), k)),
                         ..progress(100_000 + k * 1000, 7_000_000, 0.0)
                     };
-                    lib.report_progress(&format!("p{n}"), &ed, &r).unwrap();
-                    lib.v1_movies(Some(&format!("p{n}"))).unwrap();
+                    report(&lib, &format!("p{n}"), &ed, &r);
+                    lib.shelf(Some(&format!("p{n}")), TitleKind::Movie, None)
+                        .unwrap();
                 }
             })
         })
@@ -1070,23 +1099,23 @@ fn every_playable_copy_of_a_film_is_listed_heaviest_first() {
     };
     lib.sync_torbox_torrents(&cloud(true), &HashMap::new())
         .unwrap();
-    let light = lib.resolve_v1_id("tb_11_0").unwrap().unwrap().title;
-    let heavy = lib.resolve_v1_id("tb_12_0").unwrap().unwrap().title;
+    let light = lib.by_app_id("tb_11_0").unwrap().unwrap().title;
+    let heavy = lib.by_app_id("tb_12_0").unwrap().unwrap().title;
     assert_eq!(light.id, heavy.id);
 
-    let copies = lib.v1_copies(Some("pat"), "tb_11_0").unwrap();
+    let copies = lib.copies_for_app(Some("pat"), "tb_11_0").unwrap();
     let sizes: Vec<_> = copies.iter().map(|c| c.n("size") as u64).collect();
     assert_eq!(sizes, [24 * GB, 4 * GB]);
     let asked: Vec<_> = copies.iter().map(|c| c.get("asked").is_some()).collect();
     assert_eq!(asked, [false, true]);
     // Each is asked for, and played, by an id of its own.
     for c in &copies {
-        let same = lib.resolve_v1_id(c.s("id")).unwrap().unwrap();
+        let same = lib.by_app_id(c.s("id")).unwrap().unwrap();
         assert_eq!(same.file.unwrap().size_bytes as f64, c.n("size"));
     }
 
     lib.sync_torbox_torrents(&cloud(false), &HashMap::new())
         .unwrap();
-    assert_eq!(lib.v1_copies(None, "tb_12_0").unwrap().len(), 1);
-    assert!(lib.v1_copies(None, "nothing").unwrap().is_empty());
+    assert_eq!(lib.copies_for_app(None, "tb_12_0").unwrap().len(), 1);
+    assert!(lib.copies_for_app(None, "nothing").unwrap().is_empty());
 }

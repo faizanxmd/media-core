@@ -13,8 +13,8 @@
 //! preferences met, then perceptible quality (resolution, HDR, source, a starved bitrate
 //! ranked lower), then the smaller file. Nothing here asks a model for facts.
 
+use crate::disk::save_whole;
 use crate::json::{self, Value};
-use crate::library::catalog::write_atomic_private;
 use crate::torbox::Release;
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
@@ -260,7 +260,7 @@ impl Store {
             t.push(k, p.to_json());
         }
         v.push("titles", t);
-        write_atomic_private(path, v.to_json().as_bytes())
+        save_whole(path, v.to_json().as_bytes())
             .map_err(|e| format!("Couldn't save preferences: {e}"))
     }
 

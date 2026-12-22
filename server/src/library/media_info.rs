@@ -1,6 +1,6 @@
 //! Picture, sound and chapter details read straight from the file via `shared::container`
-//! (no `ffprobe` needed). Produces the same `MInfo` JSON shape as the first server
-//! and caches entries in `<state>/mediainfo.json` keyed by path, size and mtime.
+//! (no `ffprobe` needed). Entries are kept in `<state>/mediainfo.json`, keyed by
+//! path, size and mtime.
 //!
 //! Probing is pure container parsing plus a look at the first packet of the main picture and
 //! of each Dolby/DTS sound track: it never runs `ffmpeg`, so a library scan stays fast. A
@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
-/// The version the first server wrote, `miVersion` (bumped to 8 for 10-bit/HDR/Atmos/full-lang).
+/// The version of an entry. Raise it when entries say more than before and files must be read again.
 pub const MI_VERSION: i64 = 8;
 /// Entries of this older version are still shown while the background worker re-reads them.
 pub const MI_LEGACY: i64 = 7;
@@ -753,7 +753,7 @@ pub struct AspectPass {
 /// per file and invoking `on_update` whenever visible catalog metadata changed.
 pub fn fill_missing(
     state: &Path,
-    cat: &crate::library::catalog::Catalog,
+    cat: &crate::library::folder::Catalog,
     busy: &dyn Fn() -> bool,
     on_update: &dyn Fn(),
 ) -> AspectPass {
@@ -770,7 +770,7 @@ pub fn fill_missing(
         }
     };
     let ffmpeg_ok = crate::playing::audio_decode::available();
-    let saved = crate::library::catalog::read_mediainfo_map(state);
+    let saved = crate::library::folder::read_mediainfo_map(state);
 
     for it in cat.items() {
         let Some(file) = it.file.as_deref() else {
@@ -786,7 +786,7 @@ pub fn fill_missing(
         let entry_arv = entry.map_or(0, |e| e.n("arv") as i64);
 
         let need_upgrade = entry.is_none() || entry_v != MI_VERSION;
-        let is_movie = it.kind == crate::library::catalog::Kind::Movie;
+        let is_movie = it.kind == crate::library::folder::Kind::Movie;
         let need_ar = is_movie && ffmpeg_ok && entry_arv != AR_VERSION;
 
         if !need_upgrade && !need_ar {
@@ -825,7 +825,7 @@ pub fn fill_missing(
         if !need_ar {
             if upgraded {
                 let keep_arv = (entry_arv == AR_VERSION).then_some(AR_VERSION);
-                crate::library::catalog::save_mediainfo_entries(
+                crate::library::folder::save_mediainfo_entries(
                     state,
                     &[(key.to_string(), it.size, it.added, info, keep_arv)],
                 );
@@ -841,7 +841,7 @@ pub fn fill_missing(
         match detect_active_aspect(file, w, h, dur, busy) {
             Aspect::Preempted => {
                 if upgraded {
-                    crate::library::catalog::save_mediainfo_entries(
+                    crate::library::folder::save_mediainfo_entries(
                         state,
                         &[(key.to_string(), it.size, it.added, info, None)],
                     );
@@ -853,7 +853,7 @@ pub fn fill_missing(
             }
             Aspect::Ratio(ar) => {
                 info.set("ar", ar);
-                crate::library::catalog::save_mediainfo_entries(
+                crate::library::folder::save_mediainfo_entries(
                     state,
                     &[(key.to_string(), it.size, it.added, info, Some(AR_VERSION))],
                 );
@@ -863,7 +863,7 @@ pub fn fill_missing(
             Aspect::Container => {
                 let had_ar = info.get("ar").is_some();
                 info.remove("ar");
-                crate::library::catalog::save_mediainfo_entries(
+                crate::library::folder::save_mediainfo_entries(
                     state,
                     &[(key.to_string(), it.size, it.added, info, Some(AR_VERSION))],
                 );
@@ -1421,7 +1421,7 @@ mod tests {
         // Background worker: checks movies only, upgrades v7 entries, sets arv so a second
         // pass is a no-op, and never aspect-scans TV episodes.
         let root = dir.join("lib");
-        let state = dir.join("state");
+        let state = dir.join("state/v2");
         let movie = root.join("Movies/Scope Film (2024)/Scope Film (2024).mkv");
         let episode = root.join("TV Shows/Some Show/Season 01/Some Show - S01E01.mkv");
         std::fs::create_dir_all(movie.parent().unwrap()).unwrap();
@@ -1429,12 +1429,12 @@ mod tests {
         std::fs::copy(&file, &movie).unwrap();
         std::fs::copy(&file, &episode).unwrap();
 
-        let cat = crate::library::catalog::Catalog::scan(&root, Some(&state));
+        let cat = crate::library::folder::Catalog::scan(&root, state.parent());
         // Scan never runs ffmpeg: neither movie nor episode has `ar`.
         let movie_id =
-            crate::library::catalog::path_id("Movies/Scope Film (2024)/Scope Film (2024).mkv");
+            crate::library::folder::path_id("Movies/Scope Film (2024)/Scope Film (2024).mkv");
         let ep_id =
-            crate::library::catalog::path_id("TV Shows/Some Show/Season 01/Some Show - S01E01.mkv");
+            crate::library::folder::path_id("TV Shows/Some Show/Season 01/Some Show - S01E01.mkv");
         assert!(cat
             .get(&movie_id)
             .unwrap()
@@ -1476,7 +1476,7 @@ mod tests {
         );
         assert_eq!(updates.load(std::sync::atomic::Ordering::Relaxed), 1);
 
-        let cat2 = crate::library::catalog::Catalog::scan(&root, Some(&state));
+        let cat2 = crate::library::folder::Catalog::scan(&root, state.parent());
         assert_eq!(
             cat2.get(&movie_id).unwrap().info.as_ref().unwrap().n("ar"),
             2.39

@@ -1,23 +1,20 @@
 //! What the `core://` server and the apps' API share: the library's catalog, watch progress,
 //! who may come in, and the server's name.
 //!
-//! v2 state lives only under `<state>/v2/`: the library database (`library.db`, which holds
-//! every profile's watch progress), scrub strips (`thumbs/`) and the cloud cache (`cache/`,
-//! unless `MEDIA_CORE_CACHE_DIR` says elsewhere). The v1 files (`watch.json`,
-//! `watch-<id>.json`, `thumbs/`) are read once at start to bring their progress in and are
-//! never written again, so going back to a v1 build finds them as they were.
+//! What the server saves is in `<state>/v2/`: the library's database (`library.db`), the scrub
+//! strips (`thumbs/`) and the cloud cache (`cache/`, unless `MEDIA_CORE_CACHE_DIR` says
+//! elsewhere). Older files beside that folder are read, never written.
 
 use crate::doors::auth::Auth;
 use crate::doors::pairing::Pairing;
-use crate::library::catalog::{signature, Catalog};
+use crate::library::folder::{signature, Catalog};
 use crate::library::media_info::AspectPass;
-use crate::library::old_watch::{WState, Watch};
-use crate::library::profiles::Profiles;
+use crate::library::profiles::{Profiles, DEFAULT_ID};
 use crate::library::tmdb::Tmdb;
 use crate::library::Library;
 use crate::pictures::markers::{Markers, Pass};
 use crate::pictures::strip::OldStrips;
-use crate::playing::activity::{ActivityGate, PlaybackGuard, StreamKind};
+use crate::playing::activity::ActivityGate;
 use crate::playing::films::{Bytes, Place};
 use crate::records::events::Events;
 use crate::saving::jobs::{Job, Jobs};
@@ -139,7 +136,7 @@ impl CatalogState {
             }
             l.0 = sig;
         }
-        let fresh = Arc::new(Catalog::scan_v2(&self.root, self.state.as_deref()));
+        let fresh = Arc::new(Catalog::scan(&self.root, self.state.as_deref()));
         *self.catalog.write().unwrap_or_else(|p| p.into_inner()) = fresh.clone();
         sync_local(&self.library, &fresh, &self.events, &self.markers);
     }
@@ -216,7 +213,6 @@ pub struct App {
     pub torbox: Option<Arc<TorBox>>,
     /// The films being saved into the library.
     pub jobs: Jobs,
-    pub watch: Arc<Watch>,
     pub profiles: Profiles,
     pub old_strips: OldStrips,
     /// Intros and credits found by listening.
@@ -298,19 +294,13 @@ impl App {
                 let target = st.join("v2").join(name);
                 if !target.exists() {
                     if let Ok(data) = std::fs::read(st.join(name)) {
-                        let _ = crate::library::catalog::write_atomic_private(&target, &data);
+                        let _ = crate::disk::save_whole(&target, &data);
                     }
                 }
             }
         }
         let sig = signature(root, state.as_deref());
-        let catalog = Catalog::scan_v2(root, state.as_deref());
-        // Read once, to bring v1 progress into the library; never written by v2.
-        let watch = Arc::new(match &state {
-            Some(s) => Watch::load(&s.join("watch.json")),
-            None => Watch::memory(),
-        });
-        let profiles = Profiles::load(state.as_deref(), watch.clone());
+        let catalog = Catalog::scan(root, state.as_deref());
         let old_strips = OldStrips::new(state.as_deref());
         let markers = Arc::new(Markers::new(
             state.as_ref().map(|s| s.join("v2")).as_deref(),
@@ -326,13 +316,22 @@ impl App {
                 .unwrap_or_default(),
         );
         sync_local(&library, &catalog, &events, &markers);
-        profiles.attach_library(library.clone());
+        let profiles = Profiles::load(state.as_deref(), library.clone());
         let thumb_capture = thumb_capture(state.as_deref(), &library);
-        for (profile, w) in profiles.v1_watches() {
-            if let Err(e) = library.import_v1_watch(&profile, &w) {
+        for (dir, profile) in state
+            .iter()
+            .flat_map(|s| profiles.list().into_iter().map(move |p| (s, p)))
+        {
+            let file = match profile.id.as_str() {
+                DEFAULT_ID => "watch.json".to_string(),
+                id => format!("watch-{id}.json"),
+            };
+            let file = dir.join(file);
+            if let Err(e) = library.bring_in_old_progress(&profile.id, &file) {
+                let who = &profile.name;
                 events.add(
                     "library",
-                    format!("Couldn't bring v1 watch progress in for profile {profile}: {e}"),
+                    format!("Couldn't bring in {who}'s old progress: {e}"),
                 );
             }
         }
@@ -346,7 +345,6 @@ impl App {
             tmdb,
             torbox,
             jobs,
-            watch,
             profiles,
             old_strips,
             markers: markers.clone(),
@@ -401,7 +399,7 @@ impl App {
 
     /// Inspect cache maps outside the library lock. A stream's close-time
     /// snapshot can predate both the last writes and subsequent eviction.
-    pub(crate) fn title_v2_json(
+    pub(crate) fn title_for_manager(
         &self,
         id: &str,
         profile: Option<&str>,
@@ -419,7 +417,7 @@ impl App {
                 coverage.insert(file.id, bytes as i64);
             }
         }
-        self.library.title_with_coverage(id, profile, &coverage)
+        self.library.title_for_manager(id, profile, &coverage)
     }
 
     /// `<state>/v2`, where all v2 state lives.
@@ -498,31 +496,9 @@ impl App {
         self.profiles.resolve_id(asked)
     }
 
-    /// A profile's v2 progress as a v1 `Watch` keyed by v1 id (read only): what the v1
-    /// listing code reads. An unknown profile reads as the default one.
-    pub fn watch_view(&self, profile: Option<&str>) -> Arc<Watch> {
-        self.profiles.watch_for(profile)
-    }
-
-    /// The most recent progress any profile has for a v1 id (admin Now Playing).
-    pub fn latest_watch(&self, v1_id: &str) -> Option<WState> {
-        self.profiles
-            .list()
-            .iter()
-            .filter_map(|p| {
-                self.library
-                    .v1_watch_states(&p.id)
-                    .ok()?
-                    .into_iter()
-                    .find(|(id, _)| id == v1_id)
-                    .map(|(_, s)| s)
-            })
-            .max_by(|a, b| a.at.total_cmp(&b.at))
-    }
-
     pub(crate) fn legacy_strip(&self, id: &str) -> Option<PathBuf> {
         let path = self.old_strips.file_of(id)?;
-        let r = self.library.resolve_v1_id(id).ok()??;
+        let r = self.library.by_app_id(id).ok()??;
         let file = r.file?;
         (file.identity_key.starts_with("local:") && r.locations.iter().any(|l| l.available))
             .then_some(path)
@@ -538,9 +514,9 @@ impl App {
     }
 
     /// The v2 scrub strip for a v1 id, when one has been made.
-    pub fn thumb_strip_v2(&self, v1_id: &str) -> Option<PathBuf> {
+    pub fn thumb_strip_v2(&self, app_id: &str) -> Option<PathBuf> {
         let v2 = self.v2_dir()?;
-        let file = self.library.resolve_v1_id(v1_id).ok()??.file?;
+        let file = self.library.by_app_id(app_id).ok()??.file?;
         let p = crate::pictures::making::strip_path(&v2, &file.id);
         if p.is_file() {
             return Some(p);
@@ -553,25 +529,25 @@ impl App {
 
     /// The v2 scrub strip for a v1 id, falling back to a partial strip assembled from an
     /// in-progress `MCK2` checkpoint when no complete strip exists yet.
-    pub fn thumb_strip_v2_or_partial(&self, v1_id: &str) -> Option<ThumbPayload> {
-        if let Some(p) = self.thumb_strip_v2(v1_id) {
+    pub fn thumb_strip_v2_or_partial(&self, app_id: &str) -> Option<ThumbPayload> {
+        if let Some(p) = self.thumb_strip_v2(app_id) {
             return Some(ThumbPayload::Complete(p));
         }
         let v2 = self.v2_dir()?;
-        let file = self.library.resolve_v1_id(v1_id).ok()??.file?;
+        let file = self.library.by_app_id(app_id).ok()??.file?;
         let part = crate::pictures::making::part_path(&v2, &file.id);
         crate::pictures::making::partial_strip(&part, &file.id)
             .map(|(bin, pictures)| ThumbPayload::Partial(bin, pictures))
     }
 
-    /// Number of decoded frames available in an in-progress checkpoint for `v1_id` (0 if none).
-    pub fn partial_thumb_count_v1(&self, v1_id: &str) -> usize {
+    /// Number of decoded frames available in an in-progress checkpoint for `app_id` (0 if none).
+    pub fn partial_thumb_count_v1(&self, app_id: &str) -> usize {
         let Some(v2) = self.v2_dir() else {
             return 0;
         };
         let Some(file) = self
             .library
-            .resolve_v1_id(v1_id)
+            .by_app_id(app_id)
             .ok()
             .flatten()
             .and_then(|r| r.file)
@@ -792,7 +768,8 @@ impl App {
                 let _ = self.library.set_thumb_count(&job.file_id, h.frames as i64);
                 continue;
             }
-            if !job.place.is_torbox() && job.v1_ids.iter().any(|id| self.legacy_thumb_count(id) > 0)
+            if !job.place.is_torbox()
+                && job.app_ids.iter().any(|id| self.legacy_thumb_count(id) > 0)
             {
                 self.skip_thumbs(&job.file_id, NOT_SOON);
                 continue;
@@ -897,7 +874,7 @@ impl App {
             // A library film is known by its path there, a TorBox one by its file id.
             let known = self
                 .library
-                .resolve_v1_id(&crate::library::catalog::path_id(&s.file_key));
+                .by_app_id(&crate::library::folder::path_id(&s.file_key));
             let id = known.ok().flatten().and_then(|r| r.file).map(|f| f.id);
             let id = id.unwrap_or(s.file_key);
             if let Ok(Some(job)) = self.library.file_needing_thumbs(&id) {
@@ -1086,22 +1063,6 @@ impl App {
         self.cat.refresh_sync(always);
     }
 
-    /// Registers an HTTP `/api/v1/stream` response of an unnamed file until the guard drops
-    /// (`activity.register_with` names the file).
-    pub fn track_http_stream(&self) -> PlaybackGuard {
-        self.activity
-            .register(StreamKind::HttpStream, "", "HTTP stream", None)
-    }
-
-    /// Active HTTP video stream responses right now.
-    pub fn http_streams(&self) -> usize {
-        self.activity
-            .all_sessions()
-            .iter()
-            .filter(|s| s.kind == StreamKind::HttpStream)
-            .count()
-    }
-
     /// Upgrades legacy mediainfo entries and computes active aspect ratios for movies
     /// (never TV episodes), yielding immediately whenever `busy()` reports active playback.
     pub fn detect_aspects(&self, busy: &dyn Fn() -> bool) -> AspectPass {
@@ -1112,12 +1073,6 @@ impl App {
         crate::library::media_info::fill_missing(&state, &self.catalog(), busy, &|| {
             self.refresh(true)
         })
-    }
-
-    /// Watch progress for the requested profile id (defaulting to the primary profile), read
-    /// from the v2 library (`watch_view`).
-    pub fn watch_for(&self, profile: Option<&str>) -> Arc<Watch> {
-        self.watch_view(profile)
     }
 
     /// Looks for intros and credits in files not looked at yet (for up to `budget`, never
@@ -1253,34 +1208,6 @@ mod tests {
         assert!(app.markers.wait(Duration::ZERO));
         app.refresh(true);
         assert!(!app.markers.wait(Duration::ZERO));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn http_stream_guard_tracks_active_streams() {
-        let dir = std::env::temp_dir().join(format!("app-stream-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let app = App::new(
-            &dir,
-            None,
-            Auth::new(None, None, true),
-            "Test".into(),
-            None,
-            None,
-        );
-        assert_eq!(app.http_streams(), 0);
-        {
-            let _g1 = app.track_http_stream();
-            assert_eq!(app.http_streams(), 1);
-            {
-                let _g2 = app.track_http_stream();
-                assert_eq!(app.http_streams(), 2);
-            }
-            assert_eq!(app.http_streams(), 1);
-        }
-        assert_eq!(app.http_streams(), 0);
-        assert!(!app.activity.is_playing());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -1,8 +1,8 @@
 //! Recent problems, in plain words, for the admin page: a download that failed, a film that
 //! wouldn't open, TMDB out of reach. The newest `KEEP` are kept in `<state>/events.json`.
 
+use crate::disk::save_whole;
 use crate::json::{self, Value};
-use crate::library::catalog::write_atomic_private;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -81,7 +81,7 @@ impl Events {
         if let Some(p) = &self.path {
             let mut root = Value::obj();
             root.push("events", Value::Arr(l.iter().map(Event::to_json).collect()));
-            let _ = write_atomic_private(p, root.to_json().as_bytes());
+            let _ = save_whole(p, root.to_json().as_bytes());
         }
     }
 

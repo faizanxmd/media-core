@@ -3,7 +3,7 @@
 //! one at TorBox.
 
 use crate::app::{is_item_id, App};
-use crate::library::catalog::path_id;
+use crate::library::folder::path_id;
 use crate::library::{Library, StorageKind};
 use crate::torbox;
 use shared::bytes::{FileSource, Source, Who};
@@ -112,7 +112,7 @@ impl App {
             }
         }
         let known = (!id.contains('/'))
-            .then(|| self.library.resolve_v1_id(id).ok().flatten())
+            .then(|| self.library.by_app_id(id).ok().flatten())
             .flatten();
         let here = || {
             known
