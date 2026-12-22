@@ -30,7 +30,7 @@ pub fn system(ask: &Ask) -> Answer {
     }
     let titles = c.movies.iter().chain(&c.shows);
     let size: i64 = titles.map(|&i| c.item(i).size).sum();
-    let tmdb = app.tmdb.as_ref().is_some_and(|t| t.configured());
+    let tmdb = app.tmdb.is_some();
     say(vec![
         ("name", app.name.as_str().into()),
         ("version", crate::VERSION.into()),

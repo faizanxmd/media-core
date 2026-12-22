@@ -12,8 +12,8 @@
 //! fingerprints to `<state>/markers/<id>.fp`, so a file is listened to once. The catalog
 //! reads the results; chapters named "Intro"/"Credits" always win.
 
-use crate::disk::save_whole;
-use crate::json::{self, Value};
+use crate::disk::{read_map, save_map, save_whole};
+use crate::json::Value;
 use crate::library::folder::{Catalog, Item, Kind};
 use crate::pictures::ffmpeg;
 use crate::playing::audio_decode;
@@ -373,13 +373,8 @@ fn span_of(v: Option<&Value>) -> Option<Span> {
 
 /// Reads `<state>/markers.json`: path → entry (entries of another version are left out).
 pub fn load(state: &Path) -> HashMap<String, Entry> {
-    let Some(Value::Obj(m)) = std::fs::read_to_string(state.join("markers.json"))
-        .ok()
-        .and_then(|s| json::parse(&s).ok())
-    else {
-        return HashMap::new();
-    };
-    m.into_iter()
+    read_map(&state.join("markers.json"))
+        .into_iter()
         .filter(|(_, e)| e.n("v") as i64 == VERSION)
         .map(|(k, e)| {
             let entry = Entry {
@@ -396,7 +391,7 @@ pub fn load(state: &Path) -> HashMap<String, Entry> {
 
 /// Writes `entries` to `<state>/markers.json`, leaving out files that are gone.
 pub fn save(state: &Path, entries: &HashMap<String, Entry>) -> std::io::Result<()> {
-    let mut pairs: Vec<(String, Value)> = entries
+    let entries = entries
         .iter()
         .filter(|(k, _)| Path::new(k).exists())
         .map(|(k, e)| {
@@ -410,11 +405,7 @@ pub fn save(state: &Path, entries: &HashMap<String, Entry>) -> std::io::Result<(
             (k.clone(), o)
         })
         .collect();
-    pairs.sort_by(|a, b| a.0.cmp(&b.0));
-    save_whole(
-        &state.join("markers.json"),
-        Value::Obj(pairs).to_json().as_bytes(),
-    )
+    save_map(&state.join("markers.json"), entries)
 }
 
 const FP_MAGIC: &[u8; 4] = b"MCF1";
@@ -653,10 +644,9 @@ impl Markers {
         std::mem::take(&mut *g)
     }
 
-    /// Looks for intros and credits in TV episodes not looked at yet, for up to `budget`,
-    /// yielding immediately whenever `busy()` reports active playback. Movies are skipped
-    /// (only TV episodes use Skip Intro / Next Episode) and items whose chapters already
-    /// supply what is needed are never re-scanned.
+    /// Looks for intros and credits in episodes not looked at yet, for up to `budget`, standing
+    /// aside as soon as `busy()`. Films have no use for them, and an episode whose chapters say
+    /// both is left alone.
     pub fn detect_missing(&self, cat: &Catalog, busy: &dyn Fn() -> bool, budget: Duration) -> Pass {
         let mut pass = Pass::default();
         let (Some(state), Some(dir)) = (self.state.clone(), self.dir()) else {
@@ -665,136 +655,125 @@ impl Markers {
         if !audio_decode::available() {
             return pass;
         }
-        let _g = self.gen_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let _one_at_a_time = self.gen_lock.lock().unwrap_or_else(|p| p.into_inner());
         let started = Instant::now();
-        let fp_ok = chromaprint_available();
         let mut entries = load(&state);
-        let mut dirty = prune_non_episodes(&mut entries, cat);
-
-        let groups: Vec<Vec<&Item>> = cat
-            .items()
-            .iter()
-            .filter(|s| s.kind == Kind::Season)
-            .map(|s| {
-                s.eps
-                    .iter()
-                    .map(|&i| cat.item(i))
-                    .filter(|e| e.file.is_some())
-                    .collect()
-            })
-            .collect();
-        for eps in groups {
+        if prune_non_episodes(&mut entries, cat) {
+            let _ = save(&state, &entries);
+        }
+        for season in cat.items().iter().filter(|s| s.kind == Kind::Season) {
+            let eps = season.eps.iter().map(|&i| cat.item(i));
+            let eps: Vec<&Item> = eps.filter(|e| e.file.is_some()).collect();
             let peers = peers_in(eps.len());
-            let todo: Vec<bool> = eps
-                .iter()
-                .map(|e| {
-                    if e.intro.is_some() && e.credits.is_some() {
-                        return false;
-                    }
-                    let k = key_of(e).unwrap_or_default();
-                    !entries
-                        .get(&k)
-                        .is_some_and(|en| en.fresh(e.size, e.added, peers))
-                })
-                .collect();
+            let todo = |e: &&Item| {
+                let known = key_of(e).and_then(|key| entries.get(&key));
+                let heard = known.is_some_and(|en| en.fresh(e.size, e.added, peers));
+                !heard && (e.intro.is_none() || e.credits.is_none())
+            };
+            let todo: Vec<bool> = eps.iter().map(todo).collect();
             if !todo.contains(&true) {
                 continue;
             }
-            if busy() || started.elapsed() >= budget {
+            let time = started.elapsed() < budget && !busy();
+            let prints = time.then(|| prints_of(&eps, &todo, &dir, busy)).flatten();
+            let Some(prints) = prints else {
                 pass.more = true;
                 break;
-            }
-            // Only fingerprint episodes that need detection or sit within NEIGHBOURS of one.
-            let need_fp: Vec<bool> = (0..eps.len())
-                .map(|i| {
-                    fp_ok
-                        && peers > 0
-                        && (0..eps.len()).any(|j| todo[j] && i.abs_diff(j) <= NEIGHBOURS)
-                })
-                .collect();
-            let mut prints: Vec<Option<Print>> = vec![None; eps.len()];
-            let mut preempted = false;
-            for (i, e) in eps.iter().enumerate() {
-                if !need_fp[i] {
-                    continue;
-                }
-                match print_of(e, &dir, busy) {
-                    Step::Ok(p) => prints[i] = Some(p),
-                    Step::Failed => {}
-                    Step::Preempted => {
-                        preempted = true;
-                        break;
-                    }
-                }
-            }
-            if preempted {
-                pass.more = true;
-                break;
-            }
-            let refs: Vec<Option<&Print>> = prints.iter().map(Option::as_ref).collect();
-            let shared = if peers > 0 {
-                season_markers(&refs)
-            } else {
-                vec![(None, None); eps.len()]
             };
-            for (k, e) in eps.iter().enumerate() {
-                if !todo[k] {
-                    continue;
-                }
-                if busy() {
-                    preempted = true;
-                    break;
-                }
-                let Some(key) = key_of(e) else { continue };
-                let (intro, mut credits) = shared[k];
-                let old = entries
-                    .get(&key)
-                    .filter(|o| o.size == e.size && o.mtime == e.added);
-                if credits.is_none() {
-                    credits = old.and_then(|o| o.credits);
-                }
-                if credits.is_none() && e.credits.is_none() {
-                    let dur = prints[k].as_ref().map(|p| p.dur).or_else(|| duration(e));
-                    if let Some(dur) = dur {
-                        let from = (dur - cue_window(e.kind, dur)).max(0.0);
-                        if let Some(f) = e.file.as_deref() {
-                            match cues(f, from, busy) {
-                                Step::Ok((b, s)) => {
-                                    credits = credits_from_cues(&b, &s, from, dur);
-                                }
-                                Step::Failed => {}
-                                Step::Preempted => {
-                                    preempted = true;
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-                let intro = intro.or_else(|| old.and_then(|o| o.intro));
-                entries.insert(
-                    key,
-                    Entry {
-                        size: e.size,
-                        mtime: e.added,
-                        peers,
-                        intro,
-                        credits,
-                    },
-                );
-                pass.done += 1;
-            }
+            let done = listen(&eps, &todo, &prints, &mut entries, busy);
+            pass.done += done;
             let _ = save(&state, &entries);
-            dirty = false;
-            if preempted {
+            if done < todo.iter().filter(|&&t| t).count() {
                 pass.more = true;
                 break;
             }
-        }
-        if dirty && !busy() {
-            let _ = save(&state, &entries);
         }
         pass
+    }
+}
+
+/// The fingerprints of the episodes to do and of those they are compared with. None when
+/// `busy`.
+fn prints_of(
+    eps: &[&Item],
+    todo: &[bool],
+    dir: &Path,
+    busy: &dyn Fn() -> bool,
+) -> Option<Vec<Option<Print>>> {
+    let mut prints = vec![None; eps.len()];
+    if eps.len() < 2 || !chromaprint_available() {
+        return Some(prints);
+    }
+    for (i, e) in eps.iter().enumerate() {
+        let near = |(j, &todo): (usize, &bool)| todo && i.abs_diff(j) <= NEIGHBOURS;
+        if todo.iter().enumerate().any(near) {
+            match print_of(e, dir, busy) {
+                Step::Ok(p) => prints[i] = Some(p),
+                Step::Failed => {}
+                Step::Preempted => return None,
+            }
+        }
+    }
+    Some(prints)
+}
+
+/// Finds the intro and credits of the episodes to do, by what the season shares and else by
+/// where the picture is black and the sound silent. Stops when `busy`. Says how many it did.
+fn listen(
+    eps: &[&Item],
+    todo: &[bool],
+    prints: &[Option<Print>],
+    entries: &mut HashMap<String, Entry>,
+    busy: &dyn Fn() -> bool,
+) -> usize {
+    let refs: Vec<Option<&Print>> = prints.iter().map(Option::as_ref).collect();
+    let peers = peers_in(eps.len());
+    let shared = if peers > 0 {
+        season_markers(&refs)
+    } else {
+        vec![(None, None); eps.len()]
+    };
+    let mut done = 0;
+    for (i, e) in eps.iter().enumerate().filter(|&(i, _)| todo[i]) {
+        if busy() {
+            break;
+        }
+        let key = key_of(e).unwrap_or_default();
+        let before = entries.get(&key);
+        let before = before.filter(|o| o.size == e.size && o.mtime == e.added);
+        let intro = shared[i].0.or(before.and_then(|o| o.intro));
+        let mut credits = shared[i].1.or(before.and_then(|o| o.credits));
+        if credits.is_none() && e.credits.is_none() {
+            credits = match quiet_credits(e, prints[i].as_ref(), busy) {
+                Step::Ok(credits) => credits,
+                Step::Failed => None,
+                Step::Preempted => break,
+            };
+        }
+        let entry = Entry {
+            size: e.size,
+            mtime: e.added,
+            peers,
+            intro,
+            credits,
+        };
+        entries.insert(key, entry);
+        done += 1;
+    }
+    done
+}
+
+/// Credits by the black and silent moments near the end.
+fn quiet_credits(e: &Item, print: Option<&Print>, busy: &dyn Fn() -> bool) -> Step<Option<Span>> {
+    let dur = print.map(|p| p.dur).or_else(|| duration(e));
+    let (Some(dur), Some(file)) = (dur, e.file.as_deref()) else {
+        return Step::Failed;
+    };
+    let from = (dur - cue_window(e.kind, dur)).max(0.0);
+    match cues(file, from, busy) {
+        Step::Ok((black, silent)) => Step::Ok(credits_from_cues(&black, &silent, from, dur)),
+        Step::Failed => Step::Failed,
+        Step::Preempted => Step::Preempted,
     }
 }
 

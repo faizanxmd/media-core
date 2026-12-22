@@ -8,14 +8,17 @@
 //! finds it later with [`detect_active_aspect`] and keeps it beside the entry (`arv`).
 
 use crate::json::Value;
+use crate::library::folder::{read_mediainfo_map, save_mediainfo_entries};
 use crate::pictures::ffmpeg;
 use shared::bytes::FileSource;
 use shared::codec::{audio, nal};
 use shared::container::{self, Demuxer};
 use shared::media::{Codec, Color, Kind, MediaInfo, Track, TrackId};
+use shared::Us;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// The version of an entry. Raise it when entries say more than before and files must be read again.
 pub const MI_VERSION: i64 = 8;
@@ -90,167 +93,120 @@ fn from_media_info_with(
     first: &HashMap<TrackId, Vec<u8>>,
 ) -> Value {
     let mut out = Value::obj();
-    let first_of = |t: &Track| first.get(&t.id).map(Vec::as_slice);
-
-    let video = info.of_kind(Kind::Video).next();
-    let audios: Vec<&Track> = info.of_kind(Kind::Audio).collect();
-    let subs: Vec<&Track> = info.of_kind(Kind::Subtitle).collect();
-
-    if let Some(vt) = video {
-        if let Some(vp) = &vt.video {
-            let res = resolution_label(vp.width, vp.height);
-            if !res.is_empty() {
-                out.push("res", res);
-            }
-            let plus = first_of(vt).is_some_and(hdr10_plus) || hdr10_plus(&vt.private);
-            if let Some(hdr) = hdr_label(vp.color, vp.dovi.as_ref().map(|d| d.label()), plus) {
-                out.push("hdr", hdr);
-            }
-        }
-    }
-
-    let dur = info
-        .duration
-        .map(|u| u.0 as f64 / 1_000_000.0)
-        .filter(|&d| d > 0.0);
-
+    let dur = info.duration.map(seconds).filter(|&d| d > 0.0);
     if let Some(d) = dur {
-        if size > 0 {
-            let mbps = ((size as f64 * 8.0) / (d * 1_000_000.0) * 10.0).round() / 10.0;
-            if mbps > 0.0 {
-                out.push("mbps", mbps);
-            }
+        let mbps = (size as f64 * 8.0 / (d * 1e6) * 10.0).round() / 10.0;
+        if mbps > 0.0 {
+            out.push("mbps", mbps);
         }
+        out.push("dur", d);
     }
-
-    if let Some(def_audio) = audios.iter().find(|t| t.default).or_else(|| audios.first()) {
-        let label = audio_summary(def_audio, first_of(def_audio));
-        if !label.is_empty() {
-            out.push("audio", label);
-        }
+    let kind = path.extension().and_then(|e| e.to_str());
+    let kind = kind.map_or_else(|| info.container.to_string(), str::to_ascii_lowercase);
+    if !kind.is_empty() {
+        out.push("container", kind);
     }
-
-    if let Some(vt) = video {
-        let (vc, vbits) = video_codec_and_bits(vt);
-        if !vc.is_empty() {
-            out.push("vcodec", vc);
-        }
-        if let Some(bits) = vbits {
-            out.push("vbits", bits);
-        }
-    }
-
-    if !audios.is_empty() {
-        let tracks: Vec<Value> = audios
-            .iter()
-            .map(|t| {
-                let s = audio_summary(t, first_of(t));
-                let lang = crate::library::names::lang_name(&t.language);
-                if lang.is_empty() || lang.eq_ignore_ascii_case("Unknown") {
-                    Value::from(s)
-                } else {
-                    Value::from(format!("{s} · {lang}"))
-                }
-            })
-            .collect();
-        out.push("tracks", Value::Arr(tracks));
-
-        if audios.iter().any(|t| !t.name.is_empty()) {
-            let titles: Vec<Value> = audios
-                .iter()
-                .map(|t| Value::from(t.name.as_str()))
-                .collect();
-            out.push("track_titles", Value::Arr(titles));
-        }
-    }
-
-    if !subs.is_empty() {
-        let mut langs: Vec<String> = Vec::new();
-        for s in &subs {
-            let name = crate::library::names::lang_name(&s.language);
-            if name.is_empty() || name.eq_ignore_ascii_case("Unknown") {
-                continue;
-            }
-            let l = name.to_string();
-            if !langs.contains(&l) {
-                langs.push(l);
-            }
-        }
-        if !langs.is_empty() {
-            out.push(
-                "subs",
-                Value::Arr(langs.into_iter().map(Value::from).collect()),
-            );
-        }
-    }
-
-    if let Some(d) = dur {
-        out.push("dur", (d * 1000.0).round() / 1000.0);
-    }
-
-    if let Some(vt) = video {
-        if let Some(vp) = &vt.video {
-            if let Some(fps) = vp.fps.filter(|&f| f > 0.0) {
-                out.push("fps", (fps * 1000.0).round() / 1000.0);
-            }
-            if vp.width > 0 {
-                out.push("w", vp.width as i64);
-            }
-            if vp.height > 0 {
-                out.push("h", vp.height as i64);
-            }
-        }
-    }
-
     if !info.chapters.is_empty() {
-        let chs: Vec<Value> = info
-            .chapters
-            .iter()
-            .enumerate()
-            .map(|(i, c)| {
-                let start = (c.start.0 as f64 / 1_000_000.0 * 1000.0).round() / 1000.0;
-                let end = info
-                    .chapters
-                    .get(i + 1)
-                    .map(|n| (n.start.0 as f64 / 1_000_000.0 * 1000.0).round() / 1000.0)
-                    .or_else(|| dur.map(|d| (d * 1000.0).round() / 1000.0))
-                    .unwrap_or(start);
-                let mut o = Value::obj();
-                o.push("start", start);
-                o.push("end", end);
-                o.push("title", c.title.as_str());
-                o
-            })
-            .collect();
-        out.push("chapters", Value::Arr(chs));
+        let starts = info.chapters.iter().map(|c| seconds(c.start));
+        let ends = starts.clone().skip(1).map(Some).chain([dur]);
+        let chapters = info.chapters.iter().zip(starts.zip(ends));
+        let chapters = chapters.map(|(c, (start, end))| {
+            let mut o = Value::obj();
+            o.push("start", start);
+            o.push("end", end.unwrap_or(start));
+            o.push("title", c.title.as_str());
+            o
+        });
+        out.push("chapters", chapters.collect::<Vec<_>>());
     }
-
-    let container_ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_else(|| info.container.to_string());
-    if !container_ext.is_empty() {
-        out.push("container", container_ext);
+    if let Some(picture) = info.of_kind(Kind::Video).next() {
+        let first = first.get(&picture.id).map(Vec::as_slice);
+        push_picture(&mut out, picture, first);
     }
+    let sound: Vec<&Track> = info.of_kind(Kind::Audio).collect();
+    push_sound(&mut out, &sound, first);
+    push_subtitles(&mut out, info.of_kind(Kind::Subtitle));
+    out
+}
 
-    if let Some(first) = audios.first() {
-        out.push("acodec", codec_short(&first.codec));
-        let acodecs: Vec<Value> = audios
-            .iter()
-            .map(|t| Value::from(codec_short(&t.codec)))
-            .collect();
-        out.push("acodecs", Value::Arr(acodecs));
+/// In seconds, to the millisecond.
+fn seconds(t: Us) -> f64 {
+    (t.0 as f64 / 1000.0).round() / 1000.0
+}
+
+fn push_picture(out: &mut Value, t: &Track, first: Option<&[u8]>) {
+    if let Some(v) = &t.video {
+        let res = resolution_label(v.width, v.height);
+        if !res.is_empty() {
+            out.push("res", res);
+        }
+        let plus = first.is_some_and(hdr10_plus) || hdr10_plus(&t.private);
+        if let Some(hdr) = hdr_label(v.color, v.dovi.as_ref().map(|d| d.label()), plus) {
+            out.push("hdr", hdr);
+        }
+        if let Some(fps) = v.fps.filter(|&f| f > 0.0) {
+            out.push("fps", (fps * 1000.0).round() / 1000.0);
+        }
+        for (key, pixels) in [("w", v.width), ("h", v.height)] {
+            if pixels > 0 {
+                out.push(key, pixels as i64);
+            }
+        }
     }
+    let (codec, bits) = video_codec_and_bits(t);
+    if !codec.is_empty() {
+        out.push("vcodec", codec);
+    }
+    if let Some(bits) = bits {
+        out.push("vbits", bits);
+    }
+}
 
-    if subs
-        .iter()
-        .any(|s| matches!(s.codec, Codec::Pgs | Codec::VobSub))
-    {
+fn push_sound(out: &mut Value, tracks: &[&Track], first: &HashMap<TrackId, Vec<u8>>) {
+    let Some(main) = tracks.iter().find(|t| t.default).or(tracks.first()) else {
+        return;
+    };
+    let label = |t: &Track| audio_summary(t, first.get(&t.id).map(Vec::as_slice));
+    let summary = label(main);
+    if !summary.is_empty() {
+        out.push("audio", summary);
+    }
+    let all = |of: &dyn Fn(&Track) -> Value| tracks.iter().map(|t| of(t)).collect::<Vec<_>>();
+    let labelled = |t: &Track| match language(t) {
+        Some(language) => format!("{} · {language}", label(t)).into(),
+        None => label(t).into(),
+    };
+    out.push("tracks", all(&labelled));
+    if tracks.iter().any(|t| !t.name.is_empty()) {
+        out.push("track_titles", all(&|t| t.name.as_str().into()));
+    }
+    out.push("acodec", codec_short(&tracks[0].codec));
+    out.push("acodecs", all(&|t| codec_short(&t.codec).into()));
+}
+
+fn push_subtitles<'a>(out: &mut Value, tracks: impl Iterator<Item = &'a Track>) {
+    let mut languages: Vec<String> = Vec::new();
+    let mut pictures = false;
+    for t in tracks {
+        pictures |= matches!(t.codec, Codec::Pgs | Codec::VobSub);
+        if let Some(l) = language(t).filter(|l| !languages.contains(l)) {
+            languages.push(l);
+        }
+    }
+    if !languages.is_empty() {
+        let languages = languages.into_iter().map(Value::from);
+        out.push("subs", languages.collect::<Vec<_>>());
+    }
+    if pictures {
         out.push("pgs", true);
     }
+}
 
-    out
+/// The name of a track's language, when it says one.
+fn language(t: &Track) -> Option<String> {
+    let name = crate::library::names::lang_name(&t.language).to_string();
+    let known = !name.is_empty() && !name.eq_ignore_ascii_case("Unknown");
+    known.then_some(name)
 }
 
 fn resolution_label(w: u32, h: u32) -> String {
@@ -748,9 +704,9 @@ pub struct AspectPass {
     pub more: bool,
 }
 
-/// Upgrades legacy (`MI_LEGACY`) mediainfo entries to `MI_VERSION` and computes active
-/// aspect ratio (`ar` + `arv`) for **movies only** (never TV episodes), saving incrementally
-/// per file and invoking `on_update` whenever visible catalog metadata changed.
+/// Reads the picture and sound details of videos that have none, or old ones, and measures the
+/// real picture shape of films (an episode's black bars are left as they are). `on_update` shows
+/// what is new in the library.
 pub fn fill_missing(
     state: &Path,
     cat: &crate::library::folder::Catalog,
@@ -759,19 +715,10 @@ pub fn fill_missing(
 ) -> AspectPass {
     let mut pass = AspectPass::default();
     // Each update rescans the library: done at most once a minute, and once at the end.
-    let mut dirty = false;
-    let mut shown = std::time::Instant::now();
-    let changed = |dirty: &mut bool, shown: &mut std::time::Instant| {
-        *dirty = true;
-        if shown.elapsed() >= std::time::Duration::from_secs(60) {
-            on_update();
-            *dirty = false;
-            *shown = std::time::Instant::now();
-        }
-    };
+    let mut unshown = false;
+    let mut shown = Instant::now();
     let ffmpeg_ok = crate::playing::audio_decode::available();
-    let saved = crate::library::folder::read_mediainfo_map(state);
-
+    let saved = read_mediainfo_map(state);
     for it in cat.items() {
         let Some(file) = it.file.as_deref() else {
             continue;
@@ -779,103 +726,63 @@ pub fn fill_missing(
         let Some(key) = file.to_str() else {
             continue;
         };
-        let entry = saved
-            .get(key)
-            .filter(|e| e.n("size") as i64 == it.size && e.n("mtime") as i64 == it.added);
-        let entry_v = entry.map_or(0, |e| e.n("v") as i64);
-        let entry_arv = entry.map_or(0, |e| e.n("arv") as i64);
-
-        let need_upgrade = entry.is_none() || entry_v != MI_VERSION;
-        let is_movie = it.kind == crate::library::folder::Kind::Movie;
-        let need_ar = is_movie && ffmpeg_ok && entry_arv != AR_VERSION;
-
-        if !need_upgrade && !need_ar {
+        let entry = saved.get(key);
+        let entry =
+            entry.filter(|e| e.n("size") as i64 == it.size && e.n("mtime") as i64 == it.added);
+        let current = entry.filter(|e| e.n("v") as i64 == MI_VERSION);
+        let before = current.and_then(|e| e.get("info"));
+        let before = before.filter(|i| matches!(i, Value::Obj(_)));
+        let mut measured = entry.is_some_and(|e| e.n("arv") as i64 == AR_VERSION);
+        let measure = it.kind == crate::library::folder::Kind::Movie && ffmpeg_ok && !measured;
+        if current.is_some() && !measure {
             continue;
         }
         if busy() {
             pass.more = true;
             break;
         }
-
-        let mut upgraded = false;
-        let mut info = if need_upgrade {
-            match probe_file(file, it.size) {
-                Some(fresh) => {
-                    upgraded = true;
-                    fresh
-                }
-                None => continue,
-            }
-        } else {
-            match entry
-                .and_then(|e| e.get("info"))
-                .filter(|v| matches!(v, Value::Obj(_)))
-            {
-                Some(v) => v.clone(),
-                None => match probe_file(file, it.size) {
-                    Some(fresh) => {
-                        upgraded = true;
-                        fresh
-                    }
-                    None => continue,
-                },
-            }
-        };
-
-        if !need_ar {
-            if upgraded {
-                let keep_arv = (entry_arv == AR_VERSION).then_some(AR_VERSION);
-                crate::library::folder::save_mediainfo_entries(
-                    state,
-                    &[(key.to_string(), it.size, it.added, info, keep_arv)],
-                );
-                changed(&mut dirty, &mut shown);
-                pass.done += 1;
-            }
+        let Some(mut info) = before.cloned().or_else(|| probe_file(file, it.size)) else {
             continue;
+        };
+        if let Some(shape) = entry
+            .filter(|_| measured)
+            .and_then(|e| e.get("info")?.get("ar"))
+        {
+            info.set("ar", shape.clone());
         }
-
-        let w = info.n("w") as u32;
-        let h = info.n("h") as u32;
-        let dur = info.n("dur");
-        match detect_active_aspect(file, w, h, dur, busy) {
-            Aspect::Preempted => {
-                if upgraded {
-                    crate::library::folder::save_mediainfo_entries(
-                        state,
-                        &[(key.to_string(), it.size, it.added, info, None)],
-                    );
-                    changed(&mut dirty, &mut shown);
-                    pass.done += 1;
+        let mut interrupted = false;
+        if measure {
+            let (w, h) = (info.n("w") as u32, info.n("h") as u32);
+            match detect_active_aspect(file, w, h, info.n("dur"), busy) {
+                Aspect::Preempted => interrupted = true,
+                Aspect::Ratio(ar) => {
+                    info.set("ar", ar);
+                    measured = true;
                 }
-                pass.more = true;
-                break;
-            }
-            Aspect::Ratio(ar) => {
-                info.set("ar", ar);
-                crate::library::folder::save_mediainfo_entries(
-                    state,
-                    &[(key.to_string(), it.size, it.added, info, Some(AR_VERSION))],
-                );
-                changed(&mut dirty, &mut shown);
-                pass.done += 1;
-            }
-            Aspect::Container => {
-                let had_ar = info.get("ar").is_some();
-                info.remove("ar");
-                crate::library::folder::save_mediainfo_entries(
-                    state,
-                    &[(key.to_string(), it.size, it.added, info, Some(AR_VERSION))],
-                );
-                if upgraded || had_ar {
-                    changed(&mut dirty, &mut shown);
+                Aspect::Container => {
+                    info.remove("ar");
+                    measured = true;
                 }
-                pass.done += 1;
             }
+        }
+        if before.is_none() || !interrupted {
+            unshown |= before != Some(&info);
+            let measured = measured.then_some(AR_VERSION);
+            let entry = (key.to_string(), it.size, it.added, info, measured);
+            save_mediainfo_entries(state, &[entry]);
+            pass.done += 1;
+        }
+        if interrupted {
+            pass.more = true;
+            break;
+        }
+        if unshown && shown.elapsed() >= Duration::from_secs(60) {
+            on_update();
+            unshown = false;
+            shown = Instant::now();
         }
     }
-
-    if dirty {
+    if unshown {
         on_update();
     }
     pass

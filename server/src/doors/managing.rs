@@ -35,7 +35,7 @@ pub fn titles(ask: &Ask) -> Answer {
 /// `none` when nothing fitted, `pending` before the first lookup, `off` without a TMDB key),
 /// and how many of its episodes that aired aren't here.
 fn on_server(app: &App, folder: &Catalog) -> impl Fn(&Item) -> Value {
-    let tmdb = app.tmdb.as_ref().filter(|t| t.configured());
+    let tmdb = app.tmdb.as_ref();
     let known = tmdb.map(|t| (t.matches(), t.missing(folder)));
     move |it| {
         let (matched, missing) = match &known {
@@ -72,7 +72,7 @@ pub fn delete_item(ask: &Ask) -> Answer {
 // Matching to TMDB.
 
 fn tmdb<'a>(app: &'a App, missing: &'static str) -> Result<&'a Tmdb, Refusal> {
-    let tmdb = app.tmdb.as_deref().filter(|t| t.configured());
+    let tmdb = app.tmdb.as_deref();
     Ok(tmdb.ok_or((503, missing))?)
 }
 

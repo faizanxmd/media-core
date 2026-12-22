@@ -37,7 +37,7 @@ struct Search<'a> {
 /// quick answer that looks into nothing.
 pub fn find(app: &App, tb: &TorBox, asked: &Value) -> Result<Value, Refused> {
     let show = asked.s("kind") == "show";
-    let tmdb = app.tmdb.as_ref().filter(|t| t.configured());
+    let tmdb = app.tmdb.as_ref();
     let details = tmdb.and_then(|t| t.details(show, asked.n("tmdb") as i64));
     let details = details.unwrap_or(Value::Null);
     let imdb = match asked.s("imdb").trim() {

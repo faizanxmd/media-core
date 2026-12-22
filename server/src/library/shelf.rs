@@ -11,7 +11,7 @@ use super::model::{Edition, MediaFile, StorageKind, StorageLocation, Title, Titl
 use super::progress::{available_titles, display_edition, watched_titles};
 use super::store::{
     best_file_of_edition, children_of, editions_of, episodes_of_show, files_of, get_edition,
-    get_file, get_title, locations_of, need_title, titles_of_kind,
+    get_file, locations_of, need_title, titles_of_kind,
 };
 use super::{Error, Library, Result};
 use crate::json::Value;
@@ -169,6 +169,40 @@ fn span(start: f64, end: f64) -> Value {
     o
 }
 
+/// The show a season or episode is of, and the id the apps know it by.
+type Show = (String, Title);
+
+fn show_of(c: &Connection, t: &Title) -> Result<Option<Show>> {
+    match &t.show_id {
+        Some(id) => Ok(Some((title_app_id(c, id)?, need_title(c, id)?))),
+        None => Ok(None),
+    }
+}
+
+/// What every title says first.
+fn begin(id: &str, t: &Title, local: bool, show: Option<&Show>) -> Value {
+    let mut v = Value::obj();
+    v.push("id", id);
+    v.push("type", t.kind.as_str());
+    v.push("source", if local { "local" } else { "torbox" });
+    v.push("title", t.title.as_str());
+    if t.year != 0 {
+        v.push("year", t.year);
+    }
+    if let Some((id, show)) = show {
+        v.push("show_id", id.as_str());
+        v.push("show", show.title.as_str());
+    }
+    if let Some(s) = t.season_num.filter(|&s| s != 0) {
+        v.push("season", s);
+    }
+    v
+}
+
+fn is_local(place: &StorageLocation) -> bool {
+    place.kind == StorageKind::LocalPermanent
+}
+
 /// Options: `deep` nests a show's seasons and a season's episodes; `slim` drops the cast
 /// and chapters (poster rows and grids).
 #[derive(Clone, Copy, Debug, Default)]
@@ -184,45 +218,15 @@ fn playable_json(
     t: &Title,
     p: &Pick,
     shape: Shape,
-    parent_show: Option<(&str, &Title)>,
+    show: Option<&Show>,
 ) -> Result<Value> {
-    let mut v = Value::obj();
-    v.push("id", p.app_id.as_str());
-    v.push("type", t.kind.as_str());
-    let local = p
-        .storage
-        .as_ref()
-        .is_some_and(|s| s.kind == StorageKind::LocalPermanent);
-    v.push(
-        "source",
-        if local || p.storage.is_none() {
-            "local"
-        } else {
-            "torbox"
-        },
-    );
-    v.push("title", t.title.as_str());
-    if t.year != 0 {
-        v.push("year", t.year);
-    }
-    let loaded_show = match (&t.show_id, parent_show) {
-        (Some(_), Some(_)) | (None, _) => None,
-        (Some(show_id), None) => Some((title_app_id(c, show_id)?, get_title(c, show_id)?)),
+    let found = match show {
+        Some(_) => None,
+        None => show_of(c, t)?,
     };
-    let show_ref: Option<(&str, Option<&Title>)> = match (&t.show_id, parent_show, &loaded_show) {
-        (Some(_), Some((vid, s)), _) => Some((vid, Some(s))),
-        (Some(_), None, Some((vid, s))) => Some((vid.as_str(), s.as_ref())),
-        _ => None,
-    };
-    if let Some((show_vid, show)) = show_ref {
-        v.push("show_id", show_vid);
-        if let Some(show) = show {
-            v.push("show", show.title.as_str());
-        }
-    }
-    if let Some(s) = t.season_num.filter(|&s| s != 0) {
-        v.push("season", s);
-    }
+    let show = show.or(found.as_ref());
+    let local = p.storage.as_ref().is_none_or(is_local);
+    let mut v = begin(&p.app_id, t, local, show);
     if let Some(e) = t.episode_num.filter(|&e| e != 0) {
         v.push("episode", e);
     }
@@ -237,21 +241,11 @@ fn playable_json(
             }
             v.push("info", info);
         }
-        let subs: Vec<Value> = f
-            .manifest
-            .as_ref()
-            .and_then(|m| m.get("subs"))
-            .map(|s| {
-                s.arr()
-                    .iter()
-                    .map(|s| {
-                        let mut s = s.clone();
-                        s.remove("file");
-                        s
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        let subs = f.manifest.as_ref().and_then(|m| m.get("subs"));
+        let mut subs = subs.map_or(Vec::new(), |s| s.arr().to_vec());
+        for sub in &mut subs {
+            sub.remove("file");
+        }
         if !subs.is_empty() {
             v.push("subs", subs);
         }
@@ -266,7 +260,7 @@ fn playable_json(
         v.push("thumbs", n);
     }
     let mut meta = t.metadata.clone();
-    if let Some((_, Some(show))) = show_ref {
+    if let Some((_, show)) = show {
         if let Some(show_meta) = &show.metadata {
             let m = meta.get_or_insert_with(Value::obj);
             for key in ["poster", "backdrop", "cert", "logo"] {
@@ -313,78 +307,32 @@ fn group_json(
     avail: &HashSet<String>,
     watched: Option<&HashSet<String>>,
     shape: Shape,
-    parent_show: Option<(&str, &Title)>,
+    show: Option<&Show>,
 ) -> Result<Value> {
-    let eps: Vec<Title> = match t.kind {
-        TitleKind::Show => episodes_of_show(c, &t.id)?,
-        _ => children_of(c, &t.id)?,
-    }
-    .into_iter()
-    .filter(|e| avail.contains(&e.id))
-    .collect();
-    let keep_picks = shape.deep && t.kind == TitleKind::Season;
-    let mut picks: Vec<Option<Pick>> = if keep_picks {
-        Vec::with_capacity(eps.len())
-    } else {
-        Vec::new()
+    let is_show = t.kind == TitleKind::Show;
+    let mut eps = match is_show {
+        true => episodes_of_show(c, &t.id)?,
+        false => children_of(c, &t.id)?,
     };
-    let mut added = 0i64;
-    let mut size = 0i64;
-    let mut unseen = 0usize;
-    let mut local = false;
+    eps.retain(|e| avail.contains(&e.id));
+    let mut picks = Vec::with_capacity(eps.len());
     for ep in &eps {
-        let picked = pick(c, profile, ep)?;
-        if let Some(p) = &picked {
-            if let Some(f) = &p.file {
-                local |= p
-                    .storage
-                    .as_ref()
-                    .is_some_and(|s| s.kind == StorageKind::LocalPermanent);
-                added = added.max(f.added_at);
-                size += f.size_bytes;
-            }
-        }
-        if keep_picks {
-            picks.push(picked);
-        }
-        if watched.is_none_or(|w| !w.contains(&ep.id)) {
-            unseen += 1;
-        }
+        picks.push(pick(c, profile, ep)?);
     }
-    let my_app_id = title_app_id(c, &t.id)?;
-    let mut v = Value::obj();
-    v.push("id", my_app_id.as_str());
-    v.push("type", t.kind.as_str());
-    v.push("source", if local { "local" } else { "torbox" });
-    v.push("title", t.title.as_str());
-    if t.year != 0 {
-        v.push("year", t.year);
-    }
-    let loaded_show = match (
-        t.show_id.as_ref().filter(|_| t.kind == TitleKind::Season),
-        parent_show,
-    ) {
-        (Some(_), Some(_)) | (None, _) => None,
-        (Some(show_id), None) => Some((title_app_id(c, show_id)?, get_title(c, show_id)?)),
-    };
-    let season_show: Option<(&str, &Title)> = match (
-        t.show_id.as_ref().filter(|_| t.kind == TitleKind::Season),
-        parent_show,
-        &loaded_show,
-    ) {
-        (Some(_), Some(ps), _) => Some(ps),
-        (Some(_), None, Some((vid, Some(s)))) => Some((vid.as_str(), s)),
+    let shown = || picks.iter().flatten();
+    let files = || shown().filter_map(|p| p.file.as_ref());
+    let local = shown().any(|p| p.storage.as_ref().is_some_and(is_local));
+    let added = files().map(|f| f.added_at).max().unwrap_or(0);
+    let size: i64 = files().map(|f| f.size_bytes).sum();
+    let seen = |ep: &&Title| watched.is_some_and(|w| w.contains(&ep.id));
+    let unseen = eps.len() - eps.iter().filter(seen).count();
+    let found = match show {
+        None if !is_show => show_of(c, t)?,
         _ => None,
     };
-    if let Some((show_vid, show)) = season_show {
-        v.push("show_id", show_vid);
-        v.push("show", show.title.as_str());
-    } else if let Some((show_vid, None)) = &loaded_show {
-        v.push("show_id", show_vid.as_str());
-    }
-    if let Some(s) = t.season_num.filter(|&s| s != 0) {
-        v.push("season", s);
-    }
+    let show = show.or(found.as_ref());
+    let id = title_app_id(c, &t.id)?;
+    let mut v = begin(&id, t, local, show);
     v.push("added", added);
     if size != 0 {
         v.push("size", size);
@@ -400,36 +348,21 @@ fn group_json(
         v.push("unseen", unseen);
     }
     v.push("title_id", t.id.as_str());
-    if shape.deep && t.kind == TitleKind::Show {
+    if shape.deep && is_show {
+        let me = (id, t.clone());
         let mut seasons = Vec::new();
         for s in children_of(c, &t.id)? {
-            let has = eps.iter().any(|e| e.parent_id.as_deref() == Some(&s.id));
-            if has {
-                seasons.push(group_json(
-                    c,
-                    profile,
-                    &s,
-                    avail,
-                    watched,
-                    shape,
-                    Some((my_app_id.as_str(), t)),
-                )?);
+            if eps.iter().any(|e| e.parent_id.as_deref() == Some(&s.id)) {
+                let season = group_json(c, profile, &s, avail, watched, shape, Some(&me))?;
+                seasons.push(season);
             }
         }
         v.push("seasons", seasons);
-    }
-    if shape.deep && t.kind == TitleKind::Season {
+    } else if shape.deep {
         let mut out = Vec::with_capacity(eps.len());
-        for (ep, picked) in eps.iter().zip(picks) {
-            if let Some(p) = picked {
-                out.push(playable_json(
-                    c,
-                    profile,
-                    ep,
-                    &p,
-                    Shape::default(),
-                    season_show,
-                )?);
+        for (ep, p) in eps.iter().zip(&picks) {
+            if let Some(p) = p {
+                out.push(playable_json(c, profile, ep, p, Shape::default(), show)?);
             }
         }
         v.push("episodes", out);

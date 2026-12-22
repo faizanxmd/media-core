@@ -6,7 +6,6 @@ use crate::choosing::instructions::understand;
 use crate::choosing::preferences::{valid_key, Prefs, CRITERIA};
 use crate::doors::ask::{done, done_with, map, refuse, say, say_value, Answer, Ask, Refusal};
 use crate::json::Value;
-use crate::library::folder::Kind;
 use crate::saving::jobs::Job;
 use crate::torbox::{taking, TorBox};
 use std::sync::Arc;
@@ -81,8 +80,9 @@ pub fn discover(ask: &Ask) -> Answer {
             return refuse(503, "TMDB is not configured");
         };
         let none = (404, "No IMDb ID found for this title on TMDB");
-        let kind = if show { Kind::Show } else { Kind::Movie };
-        tmdb.imdb_id(kind, id).ok_or(none)?
+        let details = tmdb.details(show, id);
+        let imdb = details.map(|d| d.s("imdb").to_string());
+        imdb.filter(|id| !id.is_empty()).ok_or(none)?
     } else {
         return refuse(400, "Pass tmdb or imdb query parameter");
     };

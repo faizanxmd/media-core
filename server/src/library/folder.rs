@@ -10,9 +10,9 @@
 //! (`media_info.rs`), intros and credits (`pictures/markers.rs`), TMDB's artwork and text
 //! (`tmdb.rs`).
 
-use crate::disk::save_whole;
+use crate::disk::{read_map, save_map};
 use crate::hash::{hex, sha1};
-use crate::json::{self, Value};
+use crate::json::Value;
 use crate::library::names::{clean, ep_parts, lang_name, season_dir, sort_key, split_title_year};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -295,19 +295,8 @@ struct Saved {
     markers: HashMap<String, crate::pictures::markers::Entry>,
 }
 
-fn read_json(p: &Path) -> Option<Value> {
-    json::parse(&std::fs::read_to_string(p).ok()?).ok()
-}
-
-fn as_map(v: Option<Value>) -> HashMap<String, Value> {
-    match v {
-        Some(Value::Obj(m)) => m.into_iter().collect(),
-        _ => HashMap::new(),
-    }
-}
-
-fn tmetas(v: Option<Value>) -> HashMap<String, Value> {
-    as_map(v)
+fn tmetas(path: &Path) -> HashMap<String, Value> {
+    read_map(path)
         .into_iter()
         .filter(|(_, m)| matches!(m, Value::Obj(_)))
         .map(|(k, m)| (k, as_struct(&m, TMETA)))
@@ -319,7 +308,7 @@ impl Saved {
         let (Some(st), Some(derived)) = (state, own) else {
             return Saved::default();
         };
-        let media = as_map(read_json(&derived.join("mediainfo.json")))
+        let media = read_map(&derived.join("mediainfo.json"))
             .into_iter()
             .filter_map(|(k, e)| {
                 let v = e.n("v") as i64;
@@ -339,13 +328,13 @@ impl Saved {
         let t = st.join("tmdb");
         Saved {
             media,
-            matches: as_map(read_json(&t.join("matches.json")))
+            matches: read_map(&t.join("matches.json"))
                 .into_iter()
                 .map(|(k, v)| (k, v.n("id") as i64))
                 .collect(),
-            movies: tmetas(read_json(&t.join("movies.json"))),
-            shows: tmetas(read_json(&t.join("shows.json"))),
-            seasons: as_map(read_json(&t.join("seasons.json"))),
+            movies: tmetas(&t.join("movies.json")),
+            shows: tmetas(&t.join("shows.json")),
+            seasons: read_map(&t.join("seasons.json")),
             markers: crate::pictures::markers::load(derived),
         }
     }
@@ -820,7 +809,7 @@ fn chapter_credits(chs: &[Value]) -> Option<(f64, f64)> {
 /// Reads `<state>/mediainfo.json` as a raw key → entry map.
 pub(crate) fn read_mediainfo_map(state: &Path) -> HashMap<String, Value> {
     let _g = MEDIAINFO_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    as_map(read_json(&state.join("mediainfo.json")))
+    read_map(&state.join("mediainfo.json"))
 }
 
 /// Atomically merges `MInfo` entries into `<state>/mediainfo.json`.
@@ -831,7 +820,7 @@ pub(crate) fn save_mediainfo_entries(
 ) {
     let _g = MEDIAINFO_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let path = state.join("mediainfo.json");
-    let mut map = as_map(read_json(&path));
+    let mut map = read_map(&path);
     for (k, size, mtime, info, arv) in entries {
         let mut e = Value::obj();
         e.push("size", *size);
@@ -843,8 +832,5 @@ pub(crate) fn save_mediainfo_entries(
         }
         map.insert(k.clone(), e);
     }
-    let mut pairs: Vec<(String, Value)> = map.into_iter().collect();
-    pairs.sort_by(|a, b| a.0.cmp(&b.0));
-    let raw = Value::Obj(pairs).to_json();
-    let _ = save_whole(&path, raw.as_bytes());
+    let _ = save_map(&path, map);
 }

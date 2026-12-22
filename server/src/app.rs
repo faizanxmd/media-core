@@ -466,7 +466,7 @@ impl App {
             return 0;
         };
         let cat = self.catalog();
-        let n = tmdb.sync_catalog_unless(&cat, &self.activity.yield_check());
+        let n = tmdb.sync(&cat, &self.activity.yield_check());
         if n > 0 {
             self.refresh(true);
         }

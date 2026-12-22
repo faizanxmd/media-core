@@ -10,12 +10,15 @@
 //! it out of the process list). `--open` lets this computer in without one. With none of
 //! these, the server refuses to start.
 
+use server::app::App;
 use server::doors::discovery::Discover;
 use server::doors::http::Http;
+use server::journal::telling;
 use server::pictures::worker::make_missing;
-use server::{Config, Server};
-use std::path::PathBuf;
+use server::{Config, Handle, Server, VERSION};
 use std::process::exit;
+use std::thread::sleep;
+use std::time::Duration;
 
 const USAGE: &str = "usage: core-engine --root <library> [--state <dir>] [--devices <file>]
                    [--listen <addr:port>] [--http <addr:port>|off] [--name <name>]
@@ -42,8 +45,6 @@ core-engine diag [--http addr:port] [--json | --scenario <attempt>]
 Cloud cache (environment): MEDIA_CORE_CACHE=0 turns it off (TorBox streams straight from
 TorBox); MEDIA_CORE_CACHE_DIR (default <state>/v2/cache), MEDIA_CORE_CACHE_MAX_GB (40),
 MEDIA_CORE_CACHE_MIN_FREE_GB (20).";
-
-use server::{journal::telling, VERSION};
 
 fn usage() -> ! {
     eprintln!("{USAGE}");
@@ -88,43 +89,47 @@ fn diag(mut args: impl Iterator<Item = String>) -> ! {
     exit(0)
 }
 
-fn main() {
+/// What the command line asks for.
+struct Asked {
+    cfg: Config,
+    listen: String,
+    /// None: no HTTP and no discovery.
+    http: Option<String>,
+    setup_code: bool,
+}
+
+fn read_args(mut args: impl Iterator<Item = String>) -> Asked {
+    let env = |name| std::env::var(name).ok();
     let mut root = None;
-    let mut cfg_state = None;
-    let mut devices = None;
     let mut listen = format!("0.0.0.0:{}", shared::protocol::DEFAULT_PORT);
     let mut http = Some("0.0.0.0:8790".to_string());
-    let mut name = None;
-    let mut token = std::env::var("CORE_ENGINE_TOKEN").ok();
-    let mut tmdb_key = std::env::var("TMDB_KEY").ok();
-    let mut torbox_key = std::env::var("TORBOX_KEY").ok();
-    let mut deepseek_key = std::env::var("DEEPSEEK_KEY").ok();
     let mut setup_code = false;
-    let mut open = false;
-    let mut tailnet_admin = false;
-    let mut args = std::env::args().skip(1);
-    if std::env::args().nth(1).as_deref() == Some("diag") {
-        diag(args.skip(1));
-    }
+    let mut cfg = Config::new("");
+    cfg.token = env("CORE_ENGINE_TOKEN");
+    cfg.tmdb_key = env("TMDB_KEY");
+    cfg.torbox_key = env("TORBOX_KEY");
+    cfg.deepseek_key = env("DEEPSEEK_KEY");
+    cfg.releases_url = Some(server::system::RELEASES.to_string());
+    // A seek or reconnect opens the next stream well within this: background work waits.
+    cfg.activity_cooldown = Duration::from_secs(2);
+    cfg.cache = server::CacheSettings::from_env();
+    cfg.router = server::Router::Find;
     while let Some(a) = args.next() {
         let mut value = || args.next().unwrap_or_else(|| usage());
         match a.as_str() {
             "--root" | "--library" => root = Some(value()),
-            "--state" => cfg_state = Some(PathBuf::from(value())),
-            "--devices" => devices = Some(PathBuf::from(value())),
+            "--state" => cfg.state = Some(value().into()),
+            "--devices" => cfg.devices = Some(value().into()),
             "--listen" => listen = value(),
-            "--http" => {
-                let v = value();
-                http = (v != "off").then_some(v);
-            }
-            "--name" => name = Some(value()),
-            "--token" => token = Some(value()),
-            "--tmdb-key" => tmdb_key = Some(value()),
-            "--torbox-key" => torbox_key = Some(value()),
-            "--deepseek-key" => deepseek_key = Some(value()),
+            "--http" => http = Some(value()).filter(|v| v != "off"),
+            "--name" => cfg.name = value(),
+            "--token" => cfg.token = Some(value()),
+            "--tmdb-key" => cfg.tmdb_key = Some(value()),
+            "--torbox-key" => cfg.torbox_key = Some(value()),
+            "--deepseek-key" => cfg.deepseek_key = Some(value()),
             "--setup-code" => setup_code = true,
-            "--open" => open = true,
-            "--tailnet-admin" => tailnet_admin = true,
+            "--open" => cfg.open = true,
+            "--tailnet-admin" => cfg.tailnet_admin = true,
             "-V" | "--version" => {
                 println!("core-engine {VERSION}");
                 exit(0)
@@ -136,30 +141,27 @@ fn main() {
             _ => usage(),
         }
     }
-    let Some(root) = root else { usage() };
-    token = token.filter(|t| !t.is_empty());
-    if token.is_none() && cfg_state.is_none() && devices.is_none() && !open {
+    cfg.root = root.unwrap_or_else(|| usage()).into();
+    cfg.token = cfg.token.filter(|t| !t.is_empty());
+    if cfg.token.is_none() && cfg.state.is_none() && cfg.devices.is_none() && !cfg.open {
         eprintln!("core-engine: give --state (paired devices), --token or --open");
         exit(2);
     }
-    let mut cfg = Config::new(root);
-    cfg.token = token;
-    cfg.tmdb_key = tmdb_key;
-    cfg.torbox_key = torbox_key;
-    cfg.deepseek_key = deepseek_key;
-    cfg.state = cfg_state;
-    cfg.devices = devices;
-    cfg.open = open;
-    cfg.tailnet_admin = tailnet_admin;
-    cfg.releases_url = Some(server::system::RELEASES.to_string());
-    // A seek or reconnect opens the next stream well within this: background work waits.
-    cfg.activity_cooldown = std::time::Duration::from_secs(2);
-    cfg.cache = server::CacheSettings::from_env();
-    cfg.router = server::Router::Find;
-    if let Some(n) = name {
-        cfg.name = n;
+    Asked {
+        cfg,
+        listen,
+        http,
+        setup_code,
     }
-    let server = match Server::bind(&listen, cfg) {
+}
+
+fn main() {
+    let mut args = std::env::args().skip(1).peekable();
+    if args.next_if(|a| a == "diag").is_some() {
+        diag(args);
+    }
+    let asked = read_args(args);
+    let server = match Server::bind(&asked.listen, asked.cfg) {
         Ok(s) => s.logging(),
         Err(e) => {
             eprintln!("core-engine: {e}");
@@ -167,111 +169,108 @@ fn main() {
         }
     };
     let core = server.handle();
-    if setup_code && !core.app().auth.claimed() {
-        match core.app().pairing.generate_setup_code() {
+    let app = core.app();
+    if asked.setup_code && !app.auth.claimed() {
+        match app.pairing.generate_setup_code() {
             Ok(code) => eprintln!("core-engine: setup code: {code}"),
             Err(e) => eprintln!("core-engine: setup code: {e}"),
         }
     }
-    if core.app().tmdb.as_ref().is_some_and(|t| t.configured()) {
-        let bg = core.clone();
-        let _ = std::thread::Builder::new()
-            .name("core-engine-tmdb".into())
-            .spawn(move || loop {
-                // At start, then twice a day: shows still airing get their new episodes.
-                let n = bg.app().sync_tmdb();
-                if n > 0 {
-                    eprintln!("core-engine: tmdb synced {n} entries");
-                }
-                std::thread::sleep(std::time::Duration::from_secs(12 * 3600));
-            });
+    let in_background = |name: &str, work: fn(&App)| {
+        let app = app.clone();
+        let thread = std::thread::Builder::new().name(name.into());
+        let _ = thread.spawn(move || work(&app));
+    };
+    if app.tmdb.is_some() {
+        in_background("core-engine-tmdb", look_up_titles);
     }
-    if core.app().jobs.can_save() {
-        let bg = core.clone();
-        let _ = std::thread::Builder::new()
-            .name("core-engine-ingest".into())
-            .spawn(move || loop {
-                std::thread::sleep(std::time::Duration::from_secs(1));
-                bg.app().carry_on_saving();
-            });
+    if app.jobs.can_save() {
+        in_background("core-engine-ingest", carry_on_saving);
     }
-    if core.app().state.is_some() {
-        let bg = core.clone();
-        let _ = std::thread::Builder::new()
-            .name("core-engine-thumbs".into())
-            .spawn(move || {
-                std::thread::sleep(std::time::Duration::from_secs(15));
-                // Every stream registers with the gate: local and TorBox `core://`, HTTP.
-                let busy = bg.app().activity.yield_check();
-                loop {
-                    let ar_pass = bg.app().detect_aspects(&busy);
-                    if ar_pass.done > 0 {
-                        eprintln!(
-                            "core-engine: updated mediainfo/aspect for {} item(s)",
-                            ar_pass.done
-                        );
-                    }
-                    // The film being watched gets its pictures; the rest wait until later.
-                    let n = make_missing(bg.app(), &|| false);
-                    if n > 0 {
-                        eprintln!("core-engine: generated scrub thumbs for {n} file(s)");
-                    }
-                    if busy() {
-                        std::thread::sleep(std::time::Duration::from_secs(5));
-                        continue;
-                    }
-                    // Intros and credits, a few minutes' work at a time so new films still
-                    // get their thumbs soon.
-                    let pass = bg
-                        .app()
-                        .detect_markers(&busy, std::time::Duration::from_secs(600));
-                    if pass.done > 0 {
-                        eprintln!(
-                            "core-engine: looked for intros and credits in {} file(s)",
-                            pass.done
-                        );
-                    }
-                    if busy() {
-                        continue;
-                    }
-                    if !pass.more && !ar_pass.more {
-                        // Until there is something new, or someone starts a film.
-                        for _ in 0..200 {
-                            let new = bg.app().markers.wait(std::time::Duration::from_secs(3));
-                            if new || busy() {
-                                break;
-                            }
-                        }
-                    }
-                }
-            });
+    if app.state.is_some() {
+        in_background("core-engine-thumbs", look_into_films);
     }
     eprintln!(
         "core-engine: core:// on {}, {} items in the library",
         core.addr(),
-        core.app().catalog().len()
+        app.catalog().len()
     );
-    let mut _discover = None;
-    if let Some(addr) = http {
-        let h = match Http::bind(&addr, core.clone()) {
-            Ok(h) => h,
-            Err(e) => {
-                eprintln!("core-engine: {addr}: {e}");
-                exit(1)
-            }
-        };
-        let at = h.local_addr();
-        eprintln!("core-engine: apps' API on http://{at}");
-        let info = {
-            let core = core.clone();
-            move || server::doors::coming_in::about(&core, at).to_json()
-        };
-        // Discovery is a nicety: the server carries on without it.
-        match Discover::spawn(at, info) {
-            Ok(d) => _discover = Some(d),
-            Err(e) => eprintln!("core-engine: discovery on {at}: {e}"),
-        }
-        h.spawn();
-    }
+    let _discover = asked.http.and_then(|addr| open_http(&addr, &core));
     server.run();
+}
+
+/// At start, then twice a day: shows still airing get their new episodes.
+fn look_up_titles(app: &App) {
+    loop {
+        let n = app.sync_tmdb();
+        if n > 0 {
+            eprintln!("core-engine: tmdb synced {n} entries");
+        }
+        sleep(Duration::from_secs(12 * 3600));
+    }
+}
+
+fn carry_on_saving(app: &App) {
+    loop {
+        sleep(Duration::from_secs(1));
+        app.carry_on_saving();
+    }
+}
+
+/// Picture details, scrub pictures, intros and credits, while nobody watches.
+fn look_into_films(app: &App) {
+    sleep(Duration::from_secs(15));
+    let busy = app.activity.yield_check();
+    loop {
+        let details = app.detect_aspects(&busy);
+        if details.done > 0 {
+            let n = details.done;
+            eprintln!("core-engine: updated mediainfo/aspect for {n} item(s)");
+        }
+        // The film being watched gets its pictures; the rest wait until later.
+        let n = make_missing(app, &|| false);
+        if n > 0 {
+            eprintln!("core-engine: generated scrub thumbs for {n} file(s)");
+        }
+        if busy() {
+            sleep(Duration::from_secs(5));
+            continue;
+        }
+        // A few minutes' work at a time, so new films still get their pictures soon.
+        let markers = app.detect_markers(&busy, Duration::from_secs(600));
+        if markers.done > 0 {
+            let n = markers.done;
+            eprintln!("core-engine: looked for intros and credits in {n} file(s)");
+        }
+        if !markers.more && !details.more {
+            // Until there is something new, or someone starts a film.
+            for _ in 0..200 {
+                if busy() || app.markers.wait(Duration::from_secs(3)) {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// The apps' API, and answering apps that look for a server. Without the second the server
+/// carries on.
+fn open_http(addr: &str, core: &Handle) -> Option<Discover> {
+    let http = match Http::bind(addr, core.clone()) {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!("core-engine: {addr}: {e}");
+            exit(1)
+        }
+    };
+    let at = http.local_addr();
+    eprintln!("core-engine: apps' API on http://{at}");
+    let info = {
+        let core = core.clone();
+        move || server::doors::coming_in::about(&core, at).to_json()
+    };
+    let discover =
+        Discover::spawn(at, info).inspect_err(|e| eprintln!("core-engine: discovery on {at}: {e}"));
+    http.spawn();
+    discover.ok()
 }
