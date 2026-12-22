@@ -4,13 +4,13 @@
 //! packets, so it never waits behind the rest of a stream.
 
 use crate::doors::auth::{self, home_addr};
+use crate::journal::sending;
 use crate::pictures::capture;
 use crate::playing::activity::{PlaybackGuard, StreamKind};
 use crate::playing::audio_decode::{PcmDecoder, Wake};
 use crate::playing::films::{Bytes, Stored};
 use crate::playing::media::{self, Key, Media, Warmth};
 use crate::playing::{audio_decode, pace};
-use crate::records::diag;
 use crate::server::{Conn, Shared, Stats};
 use shared::bytes::{ByteSource, Source, SourceStats, Who};
 use shared::codec::dovi::P7ToP81;
@@ -245,10 +245,8 @@ pub(crate) fn connection(shared: Arc<Shared>, sock: TcpStream) {
     shared.stats().connections += 1;
     let peer = sock.peer_addr().ok();
     let res = serve(&shared, id, &sock);
-    shared
-        .app
-        .diag
-        .engine_closed(id, res.as_ref().map(|_| ()).map_err(|e| e.to_string()));
+    let how = res.as_ref().map(|_| ()).map_err(|e| e.to_string());
+    shared.app.journal.plays.closed(id, how);
     if shared.log {
         match &res {
             Ok(()) => eprintln!("core-engine: {peer:?} done"),
@@ -277,7 +275,11 @@ pub(crate) fn connection(shared: Arc<Shared>, sock: TcpStream) {
                     (!name.is_empty()).then_some(name)
                 })
                 .unwrap_or_else(|| "A stream".into());
-            shared.app.events.add("stream", format!("{what}: {e}"));
+            shared
+                .app
+                .journal
+                .problems
+                .add("stream", format!("{what}: {e}"));
         }
     }
     let _ = sock.shutdown(Shutdown::Both);
@@ -306,12 +308,8 @@ fn serve(shared: &Arc<Shared>, conn_id: u64, sock: &TcpStream) -> Result<()> {
         entry.asked = path.clone();
     }
     let asked_at = Instant::now();
-    shared.app.diag.engine_open_attempt(
-        conn_id,
-        None,
-        &path,
-        (!attempt.is_empty()).then_some(attempt),
-    );
+    let plays = &shared.app.journal.plays;
+    plays.opened(conn_id, None, &path, &attempt);
     let refuse = |w: &mut Out, e: Error| -> Result<()> {
         shared.stats().refused += 1;
         protocol::write_server(
@@ -339,7 +337,7 @@ fn serve(shared: &Arc<Shared>, conn_id: u64, sock: &TcpStream) -> Result<()> {
     if let Some(entry) = shared.conns().get_mut(&conn_id) {
         entry.device = device.clone();
     }
-    shared.app.diag.engine_device(conn_id, device.clone());
+    plays.from_device(conn_id, device.clone());
     let app = &shared.app;
     let place = match app.place(&path) {
         Ok(p) => p,
@@ -371,7 +369,7 @@ fn serve(shared: &Arc<Shared>, conn_id: u64, sock: &TcpStream) -> Result<()> {
     // Dropped once the stream has ended, whichever way.
     let _note = app.stored_note(&film, &bytes);
     let Bytes { src, stored } = bytes;
-    let mut start = diag::Start {
+    let mut start = sending::Start {
         kind: if from_torbox {
             "cloud_core"
         } else {
@@ -380,7 +378,7 @@ fn serve(shared: &Arc<Shared>, conn_id: u64, sock: &TcpStream) -> Result<()> {
         session: guard.session_id(),
         media_bytes: Some(guard.media_bytes()),
         cached: from_torbox.then_some(stored.is_some()),
-        upstream: diag::Upstream::of(&src),
+        upstream: sending::Upstream::of(&src),
         cache_before: stored.as_ref().map(|s| s.file.coverage()),
         ..Default::default()
     };
@@ -430,7 +428,7 @@ fn serve(shared: &Arc<Shared>, conn_id: u64, sock: &TcpStream) -> Result<()> {
     w.flush()?;
     shared.stats().bytes_out += n as u64 + 4;
     start.open_ms = asked_at.elapsed().as_millis() as u64;
-    shared.app.diag.engine_started(conn_id, start);
+    plays.started(conn_id, start);
     sock.set_read_timeout(None)?;
 
     // Where a finger rests on the scrub bar of a film from TorBox is fetched before it lets go.
@@ -443,8 +441,8 @@ fn serve(shared: &Arc<Shared>, conn_id: u64, sock: &TcpStream) -> Result<()> {
             len,
             move |to, landing| {
                 stored.file.landing(&landing.ranges);
-                app.diag
-                    .engine_event(conn_id, "scrub_ahead", landing.detail(to));
+                let plays = &app.journal.plays;
+                plays.note(conn_id, "scrub_ahead", &landing.detail(to));
             },
             move || gone.landing(&[]),
         )
@@ -493,15 +491,9 @@ fn serve(shared: &Arc<Shared>, conn_id: u64, sock: &TcpStream) -> Result<()> {
     );
     // Any sound decoders went with `send`: their children are reaped by now.
     // The request reader ends with the socket.
-    shared.app.diag.engine_upstream(conn_id, src.stats());
+    let stored = tracker.stored.as_ref().map(|s| s.file.coverage());
+    plays.let_go(conn_id, src.stats(), stored);
     src.cancel();
-    // What the cache now holds of the film.
-    if let Some(stored) = &tracker.stored {
-        shared
-            .app
-            .diag
-            .engine_cache_after(conn_id, stored.file.coverage());
-    }
     let _ = sock.shutdown(Shutdown::Both);
     let _ = reader.join();
     // `send` fails only on the socket (the player left mid-write); the film itself is fine.
@@ -640,10 +632,8 @@ fn send(
     // Counted locally, added to the shared stats now and then.
     let mut local = Stats::default();
     let flush_stats = |local: &mut Stats| {
-        shared
-            .app
-            .diag
-            .engine_progress(conn_id, local.seeks, local.scrubs);
+        let plays = &shared.app.journal.plays;
+        plays.moved(conn_id, local.seeks, local.scrubs);
         let mut s = shared.stats();
         s.bytes_out += local.bytes_out;
         s.packets_out += local.packets_out;
@@ -716,21 +706,15 @@ fn send(
                     if q.head_start_idle && !q.closed {
                         src.reads_as(Who::Ready);
                         tracker.guard.head_start_idle(true);
-                        shared
-                            .app
-                            .diag
-                            .engine_event(conn_id, "prewarm_idle", String::new());
+                        let plays = &shared.app.journal.plays;
+                        plays.note(conn_id, "prewarm_idle", "");
                         while q.head_start_idle && !q.closed {
                             q = inbox.cv.wait(q).unwrap_or_else(|p| p.into_inner());
                         }
                         if !q.closed {
                             src.reads_as(Who::Watching);
                             tracker.guard.head_start_idle(false);
-                            shared.app.diag.engine_event(
-                                conn_id,
-                                "prewarm_takeover",
-                                String::new(),
-                            );
+                            plays.note(conn_id, "prewarm_takeover", "");
                             tracker.last = None;
                         }
                     }
@@ -803,7 +787,7 @@ fn send(
                             tracker.figures(src),
                             tracker.stored.as_ref().map(|s| s.file.coverage()),
                         );
-                        shared.app.diag.engine_event(conn_id, "scrub", detail);
+                        shared.app.journal.plays.note(conn_id, "scrub", &detail);
                         let mut n = protocol::write_server(w, &msg)? as u64;
                         match frame {
                             Some(mut p) => {
@@ -846,7 +830,7 @@ fn send(
                             tracker.figures(src),
                             tracker.stored.as_ref().map(|s| s.file.coverage()),
                         );
-                        shared.app.diag.engine_event(conn_id, "seek", detail);
+                        shared.app.journal.plays.note(conn_id, "seek", &detail);
                         if ask == Ask::Exact && to > kf {
                             thin = Thin::new(media, to);
                         }

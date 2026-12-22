@@ -490,7 +490,7 @@ fn saver(shared: Weak<Shared>) {
             if s.stop.load(Ordering::Acquire) {
                 return;
             }
-            s.app.diag.checkpoint();
+            s.app.journal.plays.checkpoint();
             s.app.sync_torbox_if_due();
         });
 }

@@ -43,7 +43,7 @@ Cloud cache (environment): MEDIA_CORE_CACHE=0 turns it off (TorBox streams strai
 TorBox); MEDIA_CORE_CACHE_DIR (default <state>/v2/cache), MEDIA_CORE_CACHE_MAX_GB (40),
 MEDIA_CORE_CACHE_MIN_FREE_GB (20).";
 
-use server::VERSION;
+use server::{journal::telling, VERSION};
 
 fn usage() -> ! {
     eprintln!("{USAGE}");
@@ -67,10 +67,10 @@ fn diag(mut args: impl Iterator<Item = String>) -> ! {
     let token = std::env::var("CORE_ENGINE_TOKEN")
         .ok()
         .filter(|t| !t.is_empty());
-    match server::records::diag::fetch_local(&addr, token.as_deref()) {
+    match telling::ask_server(&addr, token.as_deref()) {
         Ok(v) if scenario.is_some() => {
             let id = scenario.unwrap_or_default();
-            match server::records::diag::scenario(&v, &id) {
+            match telling::scenario(&v, &id) {
                 Some(s) => print!("{s}"),
                 None => {
                     eprintln!("core-engine diag: no attempt {id} (see core-engine diag)");
@@ -79,7 +79,7 @@ fn diag(mut args: impl Iterator<Item = String>) -> ! {
             }
         }
         Ok(v) if raw => println!("{}", v.to_json()),
-        Ok(v) => print!("{}", server::records::diag::summary(&v)),
+        Ok(v) => print!("{}", telling::summary(&v)),
         Err(e) => {
             eprintln!("core-engine diag: {e}");
             exit(1)

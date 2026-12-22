@@ -6,7 +6,7 @@
 //! - [`playing`]: sending a film to a player.
 //! - [`saving`]: bringing films into the library folder.
 //! - [`pictures`]: scrub pictures, and where intros and credits are.
-//! - [`records`]: what happened, for finding out why.
+//! - [`journal`]: what happened, for finding out why.
 //! - [`app`]: holds one of each of those, for all of them to use.
 //!
 //! Bringing films over the network is a package of its own, `streaming`.
@@ -21,11 +21,11 @@ pub mod app;
 mod disk;
 pub mod doors;
 pub mod hash;
+pub mod journal;
 pub mod json;
 pub mod library;
 pub mod pictures;
 pub mod playing;
-pub mod records;
 pub mod saving;
 mod server;
 pub mod system;

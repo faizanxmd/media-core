@@ -7,6 +7,7 @@
 
 use crate::doors::auth::Auth;
 use crate::doors::pairing::Pairing;
+use crate::journal::{problems::Problems, Journal};
 use crate::library::folder::{signature, Catalog};
 use crate::library::media_info::AspectPass;
 use crate::library::profiles::{Profiles, DEFAULT_ID};
@@ -15,7 +16,6 @@ use crate::library::Library;
 use crate::pictures::markers::{Markers, Pass};
 use crate::pictures::worker::ScrubPictures;
 use crate::playing::activity::ActivityGate;
-use crate::records::events::Events;
 use crate::saving::jobs::{Job, Jobs};
 use crate::system::{Cpu, Updates};
 use crate::torbox::TorBox;
@@ -119,7 +119,7 @@ struct CatalogState {
     refreshing: AtomicBool,
     /// The library database, brought up to date after every scan.
     library: Arc<Library>,
-    events: Arc<Events>,
+    problems: Arc<Problems>,
     markers: Arc<Markers>,
 }
 
@@ -136,7 +136,7 @@ impl CatalogState {
         }
         let fresh = Arc::new(Catalog::scan(&self.root, self.state.as_deref()));
         *self.catalog.write().unwrap_or_else(|p| p.into_inner()) = fresh.clone();
-        sync_local(&self.library, &fresh, &self.events, &self.markers);
+        sync_local(&self.library, &fresh, &self.problems, &self.markers);
     }
 
     fn refresh_sync(&self, always: bool) {
@@ -180,11 +180,11 @@ impl CatalogState {
 }
 
 /// Brings the library folder's catalog into the library database.
-fn sync_local(library: &Library, catalog: &Catalog, events: &Events, markers: &Markers) {
+fn sync_local(library: &Library, catalog: &Catalog, problems: &Problems, markers: &Markers) {
     match library.sync_local_catalog(catalog) {
         Ok(report) => wake_for_new_files(markers, &report),
         Err(e) => {
-            events.add(
+            problems.add(
                 "library",
                 format!("Couldn't update the library database: {e}"),
             );
@@ -216,7 +216,7 @@ pub struct App {
     pub markers: Arc<Markers>,
     pub scrub: ScrubPictures,
     /// Recent problems, for the admin page.
-    pub events: Arc<Events>,
+    pub journal: Journal,
     /// How busy the processors are (`/api/system`).
     pub cpu: Cpu,
     /// The newest release, looked up now and then (no URL: never).
@@ -231,10 +231,6 @@ pub struct App {
     /// Every stream (local and cloud `core://`, HTTP) registers here; background work
     /// stands aside while anything plays.
     pub activity: ActivityGate,
-    /// Live and recent playback diagnostics (`/api/v2/diag`).
-    pub diag: Arc<crate::records::diag::Diag>,
-    /// Playback health and opt-in viewing history, in `<state>/v2/telemetry.db`.
-    pub telemetry: Arc<crate::records::telemetry::Telemetry>,
     /// The disk cache cloud files are read through; `None` with `MEDIA_CORE_CACHE=0`.
     pub cache: Option<Streamer>,
     /// Release defaults and per-title overrides (`<state>/v2/release-prefs.json`).
@@ -272,16 +268,10 @@ impl App {
             state.as_ref().map(|s| s.join("v2")).as_deref(),
         ));
         let setup_path = state.as_ref().map(|s| s.join("setup.code"));
-        let events = Arc::new(Events::load(state.as_deref()));
-        let library = Arc::new(open_library(state.as_deref(), &events));
-        // Beside the library (whose opening made the folder); off without a state folder.
-        let telemetry = Arc::new(
-            state
-                .as_deref()
-                .map(|s| crate::records::telemetry::Telemetry::open(&s.join("v2")))
-                .unwrap_or_default(),
-        );
-        sync_local(&library, &catalog, &events, &markers);
+        let journal = Journal::open(state.as_deref());
+        let problems = journal.problems.clone();
+        let library = Arc::new(open_library(state.as_deref(), &problems));
+        sync_local(&library, &catalog, &problems, &markers);
         let profiles = Profiles::load(state.as_deref(), library.clone());
         for (dir, profile) in state
             .iter()
@@ -294,13 +284,13 @@ impl App {
             let file = dir.join(file);
             if let Err(e) = library.bring_in_old_progress(&profile.id, &file) {
                 let who = &profile.name;
-                events.add(
+                problems.add(
                     "library",
                     format!("Couldn't bring in {who}'s old progress: {e}"),
                 );
             }
         }
-        let jobs = Jobs::new(root.to_path_buf(), state.as_deref(), events.clone());
+        let jobs = Jobs::new(root.to_path_buf(), state.as_deref(), problems.clone());
         App {
             root: root.to_path_buf(),
             state: state.clone(),
@@ -313,15 +303,13 @@ impl App {
             profiles,
             markers: markers.clone(),
             scrub: ScrubPictures::new(state.as_ref().map(|s| s.join("v2")), &library),
-            events: events.clone(),
+            journal,
             cpu: Cpu::default(),
             updates: Arc::new(Updates::new("")),
             started: Instant::now(),
             tailnet_admin: false,
             library: library.clone(),
             activity: ActivityGate::new(),
-            diag: Arc::new(crate::records::diag::Diag::with_history(telemetry.clone())),
-            telemetry,
             cache: None,
             release_prefs: crate::torbox::releases::Store::open(
                 state
@@ -338,7 +326,7 @@ impl App {
                 refreshing: AtomicBool::new(false),
                 library,
                 markers,
-                events: events.clone(),
+                problems,
             }),
             aspect_lock: Mutex::new(()),
             torbox_synced: Mutex::new(None),
@@ -394,7 +382,7 @@ impl App {
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
-        sync_local(&self.library, &cat, &self.events, &self.markers);
+        sync_local(&self.library, &cat, &self.journal.problems, &self.markers);
     }
 
     /// Brings the TorBox account's videos into the library database, as
@@ -416,7 +404,7 @@ impl App {
                 Some(r)
             }
             Err(e) => {
-                self.events.add(
+                self.journal.problems.add(
                     "torbox",
                     format!("Couldn't bring TorBox files into the library: {e}"),
                 );
@@ -438,14 +426,6 @@ impl App {
         if due {
             self.sync_torbox_library();
         }
-    }
-
-    /// Hands attempts that went quiet without a final report to the records; true if any.
-    pub fn record_unfinished(&self) -> bool {
-        let rows = self.diag.sweep_unfinished();
-        let any = !rows.is_empty();
-        rows.into_iter().for_each(|row| self.telemetry.attempt(row));
-        any
     }
 
     pub fn storage_failed(&self) -> bool {
@@ -501,7 +481,7 @@ impl App {
         }
         let failed = tmdb.take_failures();
         if failed > 0 {
-            self.events.add(
+            self.journal.problems.add(
                 "tmdb",
                 format!(
                     "TMDB didn't answer {failed} lookups; some titles may lack posters and details"
@@ -579,13 +559,13 @@ impl App {
 
 /// `<state>/v2/library.db`, or one in memory without a state folder (or when the file can't
 /// be opened: the server still runs, and says so).
-fn open_library(state: Option<&Path>, events: &Events) -> Library {
+fn open_library(state: Option<&Path>, problems: &Problems) -> Library {
     if let Some(s) = state {
         match Library::open(&s.join("v2")) {
             Ok(l) => return l,
             Err(e) => {
                 eprintln!("core-engine: library database: {e}; keeping it in memory");
-                events.add(
+                problems.add(
                     "library",
                     format!("The library database could not be opened ({e}). Progress saves are disabled until storage recovers and the server restarts."),
                 );

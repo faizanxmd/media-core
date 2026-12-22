@@ -3,6 +3,7 @@
 use crate::app::App;
 use crate::doors::ask::{done, done_with, list, not_found, refuse, say, say_value, Answer, Ask};
 use crate::doors::http::{serve_file, serve_source, Response};
+use crate::journal::habits;
 use crate::json::Value;
 use crate::library::names::norm_title;
 use crate::library::{self, StorageKind, Title, TitleKind};
@@ -11,6 +12,7 @@ use crate::playing::activity::StreamKind;
 use shared::bytes::Who;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Instant;
 
 // The shelves.
 
@@ -63,19 +65,15 @@ pub fn search(ask: &Ask) -> Answer {
     let q = norm_title(ask.query("q").unwrap_or(""));
     let mut items = shelf(ask, TitleKind::Movie, Some(&q))?;
     items.extend(shelf(ask, TitleKind::Show, Some(&q))?);
-    // That a search happened, and whether it found anything: never what was typed.
-    browsed(ask, "search", "", !items.is_empty());
+    if let Some(p) = visitor(ask) {
+        ask.app.journal.habits.searched(&p, !items.is_empty());
+    }
     say(vec![("items", items.into())])
 }
 
-/// Notes what a viewer looked through, for a profile with viewing history on. The manager's
-/// own look-ups aren't browsing.
-fn browsed(ask: &Ask, what: &str, title: &str, found: bool) {
-    if ask.from_viewer_app() {
-        if let Some(p) = ask.profile() {
-            ask.app.telemetry.browse(&p, what, title, found);
-        }
-    }
+/// The profile that looks around, when it is one: the manager's own look-ups aren't.
+fn visitor(ask: &Ask) -> Option<String> {
+    ask.profile().filter(|_| ask.from_viewer_app())
 }
 
 // One title.
@@ -93,7 +91,9 @@ pub fn item(ask: &Ask) -> Answer {
     let Some(page) = page else {
         return refuse(404, "not in the library (rescanned?)");
     };
-    browsed(ask, "page", id, true);
+    if let Some(p) = visitor(ask) {
+        ask.app.journal.habits.looked_at(&p, id);
+    }
     say(page)
 }
 
@@ -212,18 +212,15 @@ pub fn progress(ask: &Ask) -> Answer {
     let write = || lib.report_progress(&profile, id, &report);
     let state = write_down(app, &profile, id, write)?;
 
-    let (pos, dur) = (report.pos_ms, report.dur_ms);
-    let history = &app.telemetry;
-    history.progress(&profile, &session, id, pos, dur, report.ended);
-    // The next-episode prefetch rule, in shadow mode: scored, never acted on.
-    history.prefetch(&profile, id, pos, dur, || {
-        let t = lib.by_app_id(id).ok().flatten()?.title;
-        if t.kind != TitleKind::Episode {
-            return None;
-        }
-        let next = lib.episode_after(&t.id).ok().flatten()?;
-        lib.app_id_of(Some(&profile), &next.id).ok()
-    });
+    let where_now = habits::Report {
+        profile: &profile,
+        session: &session,
+        title: id,
+        pos_ms: report.pos_ms,
+        dur_ms: report.dur_ms,
+        ended: report.ended,
+    };
+    app.journal.habits.progress(Instant::now(), &where_now);
     say_value(&state.for_app())
 }
 
@@ -247,22 +244,10 @@ pub fn report(ask: &Ask) -> Answer {
     if ask.req.body.len() > 64 << 10 {
         return refuse(413, "report too large");
     }
-    let app = ask.app;
     let b = ask.object()?;
-    let heard = app
-        .diag
-        .report(ask.device(), &b)
-        .map_err(|why| (400, why))?;
-    if let Some(row) = heard.health {
-        app.telemetry.attempt(row);
-    }
-    app.record_unfinished();
-    // Sound and subtitle choices: kept only for a profile with viewing history on.
-    if let Some(p) = ask.profile() {
-        for (kind, what, picked) in heard.choices {
-            app.telemetry.choice(&p, &heard.title, &kind, &what, picked);
-        }
-    }
+    let journal = &ask.app.journal;
+    let heard = journal.heard(ask.device(), ask.profile().as_deref(), &b);
+    heard.map_err(|why| (400, why))?;
     done()
 }
 
@@ -333,11 +318,9 @@ pub fn stream(ask: &Ask) -> Answer {
         return Ok(r.header_if_served("Content-Disposition", &save_as));
     }
     if r.status < 300 && req.method == "GET" {
-        // In diagnostics, one record a film.
         let cloud = app.catalog().get(id).is_none();
-        let kept = app
-            .diag
-            .http_request(ask.device(), &req.path, r.len(), cloud);
+        let plays = &app.journal.plays;
+        let kept = plays.asked(ask.device(), &req.path, r.len(), cloud);
         let before = r._guard.take();
         r = r.with_guard((before, kept));
     }

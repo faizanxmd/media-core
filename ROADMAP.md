@@ -12,11 +12,11 @@ blamed on Wi-Fi), and bytes the server sent are never read as "watched".
 - [x] Per-session media bytes in `/api/v2/cache` (core:// only, scrub pictures counted)
 - [x] Core Player attempt record (`playback::player::report`): first frame and sound, seeks,
       stalls, errors with a cause, outcome (failed and abandoned starts too); JNI and macOS C API
-- [x] Engine connection records and `/api/v1/diag` + `/api/v2/diag`, matched by device, path, time
+- [x] Engine connection records and `/api/v1/diag` + `/api/v2/diag`, matched by the attempt id the app sends
 - [x] Android TV and phone, Mac send reports (web is admin-only: no playback to cover)
 - [x] Web manager System list and `core-engine diag`
 - [x] HTTP (`/api/v1/stream`) sessions in the server records (range requests folded per device and film)
-- [x] One owner per server record; device-less records with several candidates marked ambiguous
+- [x] One owner per server record; one without an attempt id (plain HTTP) stands on its own
 - [x] Decoder and audio-output failures as their own causes (`video_decoder`, `audio_decoder`, `audio_output`)
 
 ## 2. Local telemetry
@@ -38,8 +38,6 @@ blamed on Wi-Fi), and bytes the server sent are never read as "watched".
 
 Shadow mode first wherever real data is missing; nothing switched on from a guess.
 
-- [x] Adaptive read-ahead in shadow mode (`shadow_read_ahead` in reports and health); **unvalidated**, not acting
-- [x] Next-episode prefetch in shadow mode (`shadow_prefetch` in health: precision, recall, lead); **unvalidated**, not acting
 - [ ] Backward buffer
 - [ ] Source ranking, per-device compatibility, smarter eviction (needs real cache traces)
 - [x] Proactive health alerts (failed-start share, worse versions, dropped telemetry)

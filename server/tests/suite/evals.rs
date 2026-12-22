@@ -1,8 +1,9 @@
 //! Agent evals: canned playback reports and what an agent reading `core-engine diag` must
 //! (and must not) conclude from them. Cheap and deterministic: `scripts/agent-evals.sh`.
 
+use server::journal::plays::Plays;
+use server::journal::telling::{scenario, summary};
 use server::json::parse;
-use server::records::diag::{scenario, summary, Diag};
 
 struct Case {
     name: &'static str,
@@ -48,12 +49,12 @@ const CASES: &[Case] = &[
 #[test]
 fn evals_diagnostics_read_correctly() {
     for (i, c) in CASES.iter().enumerate() {
-        let d = Diag::default();
+        let d = Plays::default();
         let body = format!(
             r#"{{"attempt":"evalcase{i:08}","platform":"tv","app_version":"1","path":"x","report":{}}}"#,
             c.report
         );
-        d.report(None, &parse(&body).unwrap()).unwrap();
+        d.heard(None, &parse(&body).unwrap()).unwrap();
         let v = d.to_json();
         let text = summary(&v);
         for want in c.says {

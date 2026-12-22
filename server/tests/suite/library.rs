@@ -1290,11 +1290,11 @@ fn a_players_report_joins_the_servers_record_in_diagnostics() {
         (0.0, 0.0, 0.0)
     );
     // The local command's view of the same.
-    let v = server::records::diag::fetch_local(&s.api().to_string(), Some(ADMIN)).unwrap();
-    let text = server::records::diag::summary(&v);
+    let v = server::journal::telling::ask_server(&s.api().to_string(), Some(ADMIN)).unwrap();
+    let text = server::journal::telling::summary(&v);
     assert!(text.starts_with("LIVE   test d_tv playing"), "{text}");
     assert!(text.contains("| engine cloud_core"), "{text}");
-    assert!(server::records::diag::fetch_local(&s.api().to_string(), Some(KEY)).is_err());
+    assert!(server::journal::telling::ask_server(&s.api().to_string(), Some(KEY)).is_err());
 
     // Closing: the last report says how it ended, and the server closes its record.
     let last = report(true);
@@ -1350,7 +1350,7 @@ fn telemetry_is_admin_only_opt_in_for_viewing_and_deletes_at_once() {
             post_json(a, "/api/v1/progress", Some(KEY), &body).status,
             200
         );
-        s.core.app().telemetry.flush();
+        s.core.app().journal.book.catch_up();
     };
     let viewing = || {
         get(
@@ -1394,7 +1394,7 @@ fn telemetry_is_admin_only_opt_in_for_viewing_and_deletes_at_once() {
         r#"{{"attempt":"0011223344556677","platform":"tv","path":"/api/v1/stream/{id}","report":{{"outcome":"playing","events":[[5,"choice_audio","eng|aac|auto"],[900,"choice_subtitle","off|picked"]]}}}}"#
     );
     assert_eq!(post_json(a, "/api/v1/diag", Some(KEY), &pick).status, 200);
-    s.core.app().telemetry.flush();
+    s.core.app().journal.book.catch_up();
     let v = viewing();
     assert!(!v.to_json().contains("zzqx"));
     let b = v.get("browsing").unwrap();
@@ -1416,7 +1416,7 @@ fn telemetry_is_admin_only_opt_in_for_viewing_and_deletes_at_once() {
     // A finished attempt's diagnostics land in playback health, without a path.
     let rep = r#"{"attempt":"abcdef0123456789","platform":"tv","app_version":"9.9","report":{"outcome":"failed_start","cause":"unknown","path":"x"}}"#;
     assert_eq!(post_json(a, "/api/v1/diag", Some(KEY), rep).status, 200);
-    s.core.app().telemetry.flush();
+    s.core.app().journal.book.catch_up();
     let h = get(a, "/api/v2/telemetry", Some(ADMIN));
     assert!(!h.text().contains("\"x\""), "{}", h.text());
     let hj = h.json();
@@ -1463,14 +1463,10 @@ fn an_attempt_that_went_quiet_is_kept_once_and_its_late_final_report_replaces_it
     );
     // Twenty missed reports later, with no server connection open: unfinished, once.
     let app = s.core.app();
-    let later = Instant::now() + server::records::diag::UNFINISHED_AFTER + Duration::from_secs(1);
-    let rows = app.diag.sweep_unfinished_at(later);
-    assert_eq!(rows.len(), 1);
-    for r in rows {
-        app.telemetry.attempt(r);
-    }
-    assert!(app.diag.sweep_unfinished_at(later).is_empty());
-    app.telemetry.flush();
+    let later = Instant::now() + server::journal::plays::LOST_AFTER + Duration::from_secs(1);
+    assert!(app.journal.write_lost(later));
+    assert!(!app.journal.write_lost(later));
+    app.journal.book.catch_up();
     let h = get(a, "/api/v2/telemetry", Some(ADMIN)).json();
     assert_eq!(h.n("unfinished"), 1.0, "{}", h.to_json());
     assert_eq!(h.n("write_failures"), 0.0);
@@ -1480,7 +1476,7 @@ fn an_attempt_that_went_quiet_is_kept_once_and_its_late_final_report_replaces_it
         post_json(a, "/api/v1/diag", Some(KEY), &rep("closed")).status,
         200
     );
-    app.telemetry.flush();
+    app.journal.book.catch_up();
     assert_eq!(get(a, "/api/v2/telemetry/attempts", Some(KEY)).status, 403);
     let v = get(a, "/api/v2/telemetry/attempts?days=7", Some(ADMIN)).json();
     let rows = v.get("attempts").unwrap().arr();
@@ -1577,7 +1573,7 @@ fn a_settled_scrub_warms_the_cache_where_it_rests() {
     let cloud = cloud_film(&s).s("id").to_string();
     let mut d = ProtocolDemuxer::open(&s.core.url(&cloud), opts(KEY)).unwrap();
     let hint = d.scrub_hints().expect("the server takes scrub hints");
-    let diag = || app.diag.to_json().to_json();
+    let diag = || app.journal.plays.to_json().to_json();
     let warmed = || diag().matches("scrub_ahead").count();
     // A drag over thumbnails, a hint every 50 ms: nothing fetched while it moves.
     for t in [2, 4, 6, 8] {

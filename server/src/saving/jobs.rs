@@ -4,8 +4,8 @@
 
 use crate::disk::save_whole;
 use crate::doors::auth::rand_hex;
+use crate::journal::problems::Problems;
 use crate::json::{self, Value};
-use crate::records::events::Events;
 use crate::saving::keeping::{Keeper, Now};
 use crate::saving::{no, placing, Refused};
 use crate::unix_now;
@@ -183,18 +183,18 @@ pub struct Jobs {
     /// None without TorBox or the Film Store: nothing can be saved.
     keeper: Option<Keeper>,
     list: Mutex<List>,
-    events: Arc<Events>,
+    problems: Arc<Problems>,
 }
 
 impl Jobs {
-    pub fn new(root: PathBuf, state: Option<&Path>, events: Arc<Events>) -> Jobs {
+    pub fn new(root: PathBuf, state: Option<&Path>, problems: Arc<Problems>) -> Jobs {
         let path = state.map(|s| s.join("jobs.json"));
         let read = path.as_deref().map_or(Ok(vec![]), read);
         let unreadable = read.as_ref().err().map(|e| {
             format!("Cannot read jobs.json ({e}). Repair it and restart to resume downloads.")
         });
         if let Some(e) = &unreadable {
-            events.add("download", e);
+            problems.add("download", e);
         }
         Jobs {
             root,
@@ -205,7 +205,7 @@ impl Jobs {
                 jobs: read.unwrap_or_default(),
                 written: None,
             }),
-            events,
+            problems,
         }
     }
 
@@ -270,7 +270,7 @@ impl Jobs {
         v.push("jobs", Value::Arr(jobs.iter().map(Job::to_json).collect()));
         save_whole(path, v.to_json().as_bytes()).or_else(|e| {
             let why = format!("Cannot save jobs.json: {e}");
-            self.events.add("download", &why);
+            self.problems.add("download", &why);
             no(500, why)
         })
     }
@@ -480,7 +480,7 @@ impl Jobs {
         let changed = changed.ok()?;
         if changed.state == State::Failed {
             let what = format!("{}: {}", changed.title, changed.error);
-            self.events.add("download", what);
+            self.problems.add("download", what);
         }
         Some(changed)
     }
@@ -512,7 +512,7 @@ mod tests {
     use crate::saving::tests::Folder;
 
     fn open(at: &Folder) -> Jobs {
-        Jobs::new(at.0.clone(), Some(&at.0), Arc::new(Events::load(None)))
+        Jobs::new(at.0.clone(), Some(&at.0), Arc::new(Problems::load(None)))
     }
 
     /// The list, with one job on it whose film has just arrived.

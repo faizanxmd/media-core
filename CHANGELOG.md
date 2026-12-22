@@ -5,6 +5,7 @@
 - Deleting a film from the server no longer takes another film along that is in the same folder.
 - Scrub pictures made by the very first server are no longer used. The server makes new ones for those films while nobody watches, and a scrub then lands exactly on the picture shown. Apps from before that need an update.
 - Web manager: a title that is both on the server and in TorBox now offers "Fix match" and "Delete from server" too. Watch progress lives in one place only, the library database; an older `watch.json` is read once and left alone.
+- Playback health no longer scores two fetching rules that were only ever on trial: the planner decides that now. A connection that doesn't say which playback it is for (plain HTTP) is listed on its own instead of being matched by time.
 - A film being saved carries on by itself when the server restarts while it moves into the library, and trying a failed one again uses what already arrived.
 - TorBox films: one planner now decides what to fetch for everyone in the house. The place on screen comes first, then what plays next, then scrub pictures and copies. Far jumps start in about a second instead of three on a 100 Mbps line, and a skip that is already on disk is instant.
 - TorBox films: when TorBox goes quiet, playback waits and keeps trying instead of stopping with an error, and the TV and Mac say they are waiting for the internet.

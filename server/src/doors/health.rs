@@ -2,13 +2,14 @@
 
 use crate::app::App;
 use crate::doors::ask::{done, done_with, list, map, refuse, say, say_value, Answer, Ask};
+use crate::journal::{problems::Problem, Journal};
 use crate::json::Value;
 use crate::library::folder::{Catalog, Item, Kind};
 use crate::library::StorageKind;
 use crate::playing::activity::{ActiveSession, StreamKind};
-use crate::records::events::Event;
 use crate::torbox;
 use std::collections::HashMap;
+use std::time::Instant;
 use streaming::CacheKey;
 
 pub fn system(ask: &Ask) -> Answer {
@@ -41,7 +42,7 @@ pub fn system(ask: &Ask) -> Answer {
         ("library_bytes", size.into()),
         ("playing", core.playing().len().into()),
         ("library_storage_ok", (!app.storage_failed()).into()),
-        ("problems", app.events.list().len().into()),
+        ("problems", app.journal.problems.list().len().into()),
         ("core_port", core.addr().port().into()),
         ("items", c.len().into()),
         ("jobs_active", app.jobs.active().into()),
@@ -72,11 +73,11 @@ pub fn tools(_: &Ask) -> Answer {
 }
 
 pub fn events(ask: &Ask) -> Answer {
-    list("events", &ask.app.events.list(), Event::to_json)
+    list("events", &ask.app.journal.problems.list(), Problem::to_json)
 }
 
 pub fn events_clear(ask: &Ask) -> Answer {
-    ask.app.events.clear();
+    ask.app.journal.problems.clear();
     done()
 }
 
@@ -254,67 +255,60 @@ pub fn cache_evict(ask: &Ask) -> Answer {
     ])
 }
 
-// What the records say.
+// What the Journal says.
+
+/// Takes in the playings that went quiet, so that what is read next has them.
+fn up_to_date(app: &App) -> &Journal {
+    if app.journal.write_lost(Instant::now()) {
+        app.journal.book.catch_up();
+    }
+    &app.journal
+}
 
 pub fn diagnostics(ask: &Ask) -> Answer {
-    ask.app.record_unfinished();
-    let mut v = ask.app.diag.to_json();
+    let mut v = up_to_date(ask.app).plays.to_json();
     v.push("thumbs", ask.app.scrub.report());
     say_value(&v)
 }
 
-/// Takes in the attempts that went quiet, so what is read next has them.
-fn up_to_date(app: &App) {
-    if app.record_unfinished() {
-        app.telemetry.flush();
-    }
-}
-
 pub fn telemetry(ask: &Ask) -> Answer {
-    up_to_date(ask.app);
-    say_value(&ask.app.telemetry.health())
+    say_value(&up_to_date(ask.app).book.health())
 }
 
 pub fn attempts(ask: &Ask) -> Answer {
-    up_to_date(ask.app);
     let num = |k: &str, def: u32| ask.query(k).and_then(|v| v.parse().ok()).unwrap_or(def);
     let (days, limit) = (num("days", 30), num("limit", 500));
-    say_value(&ask.app.telemetry.attempts(days, limit))
+    say_value(&up_to_date(ask.app).book.attempts(days, limit))
 }
 
 pub fn viewing(ask: &Ask) -> Answer {
     let Some(p) = ask.query("profile").filter(|p| !p.is_empty()) else {
         return refuse(400, "profile is needed");
     };
-    say_value(&ask.app.telemetry.viewing(p, ask.query("title")))
+    say_value(&ask.app.journal.habits.to_json(p, ask.query("title")))
 }
 
 pub fn telemetry_settings(ask: &Ask) -> Answer {
-    let app = ask.app;
+    let (app, book) = (ask.app, &ask.app.journal.book);
     let b = ask.object()?;
     let p = b.s("profile");
     if !p.is_empty() && app.profile_id(Some(p)).as_deref() != Some(p) {
         return refuse(404, "no such profile");
     }
-    app.telemetry.update(&b).map_err(|why| (400, why))?;
-    say_value(&app.telemetry.health())
+    book.change(&b).map_err(|why| (400, why))?;
+    say_value(&book.health())
 }
 
 pub fn telemetry_delete(ask: &Ask) -> Answer {
-    let app = ask.app;
     let b = ask.object()?;
-    let (diagnostics, viewing) = match b.s("what") {
+    let (plays, habits) = match b.s("what") {
         "diagnostics" => (true, false),
         "viewing" => (false, true),
         "all" => (true, true),
         _ => return refuse(400, "what must be diagnostics, viewing or all"),
     };
     let profile = Some(b.s("profile")).filter(|p| !p.is_empty());
-    app.telemetry
-        .delete(diagnostics, viewing, profile)
-        .map_err(|why| (500, why))?;
-    if diagnostics {
-        app.diag.clear_recent();
-    }
+    let forgotten = ask.app.journal.forget(plays, habits, profile);
+    forgotten.map_err(|why| (500, why))?;
     done()
 }

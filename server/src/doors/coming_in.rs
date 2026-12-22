@@ -238,11 +238,10 @@ pub fn profile_rename(ask: &Ask) -> Answer {
 pub fn profile_delete(ask: &Ask) -> Answer {
     let id = ask.parts[0];
     ask.app.profiles.delete(id)?;
-    let history = &ask.app.telemetry;
+    let journal = &ask.app.journal;
     let stop = map(vec![("profile", id.into()), ("viewing", false.into())]);
-    let gone = history
-        .update(&stop)
-        .and_then(|_| history.delete(false, true, Some(id)));
+    let stopped = journal.book.change(&stop);
+    let gone = stopped.and_then(|()| journal.forget(false, true, Some(id)));
     match gone {
         Ok(()) => done(),
         Err(e) => refuse(

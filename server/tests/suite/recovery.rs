@@ -47,7 +47,7 @@ fn restore_committed_progress_and_device_access_during_a_write(
     assert_eq!(lib.watch_state("default", &first)?.unwrap().pos_ms, 45_000);
     let mut settings = Value::obj();
     settings.push("diagnostics", false);
-    app.telemetry.update(&settings)?;
+    app.journal.book.change(&settings)?;
     let (key, _) = app.auth.add_device("Lounge", "tv", "player")?;
     let (old, device) = app.auth.add_device("Old", "tv", "player")?;
     assert!(app.auth.revoke_device(&device.id)?);
@@ -103,7 +103,7 @@ fn restore_committed_progress_and_device_access_during_a_write(
         let state = app.library.watch_state(profile, edition)?.unwrap();
         assert_eq!(state.pos_ms, expected);
     }
-    assert!(!app.telemetry.settings().diagnostics);
+    assert!(!app.journal.book.settings().diagnostics);
     let peer = "10.0.0.2".parse()?;
     assert!(app.auth.check(&format!("Bearer {key}"), peer).is_some());
     assert!(app.auth.check(&format!("Bearer {old}"), peer).is_none());
