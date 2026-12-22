@@ -221,6 +221,8 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
             lastPosAt = now
         }
 
+        st.outage = if (st.mode == Mode.Full) player.outageNote(rawPos) else null
+
         val stuck = loading || silentFreeze
         // Loading after a seek or skip is navigation, not trouble: quiet at first, then only a spinner. A big 4K
         // file can take a moment to land; that is no reason to blame the connection.

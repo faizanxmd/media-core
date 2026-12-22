@@ -198,8 +198,10 @@ impl House<'_> {
     /// counts requests, not bytes.
     fn bite(&self, wish: &Wish, film: &Film, open: usize) -> Piece {
         let quarters = (film.asked * 4.0).clamp(0.0, 3.0) as u32;
-        // Whoever looks at a still picture is spared that for as long as possible.
-        let often = quarters.saturating_sub(wish.is_still().into());
+        // Whoever has little film in hand is spared that for as long as possible: a skip lands where
+        // these are still on their way.
+        let little = wish.is_still() || (wish.why.is_urgent() && wish.in_hand < ON_SCREEN);
+        let often = quarters.saturating_sub(little.into());
         let bite = (wish.why.bite(wish.in_hand, self.good_bite) << often).min(BIGGEST_BITE);
         if wish.why.is_urgent() && open == 1 {
             return bite.max(self.head_start);

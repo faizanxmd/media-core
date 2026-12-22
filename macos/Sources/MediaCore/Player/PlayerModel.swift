@@ -33,6 +33,8 @@ final class PlayerModel: ObservableObject, CoreEngineDelegate {
     @Published var networkTrouble = false
     /// The server is there but waits for the film itself.
     @Published var filmLate = false
+    /// TorBox doesn't answer the engine, but up to here (ms) the engine has the film.
+    @Published var savedUntilMs: Int64?
     @Published var volume: Float = 1
     @Published var muted = false
     @Published var hudVisible = true
@@ -89,6 +91,13 @@ final class PlayerModel: ObservableObject, CoreEngineDelegate {
     }
 
     var shownMs: Int64 { scrubMs ?? positionMs }
+
+    var outageNote: String? {
+        guard let until = savedUntilMs else { return nil }
+        let left = (until - positionMs) / 1000
+        if left <= 0 { return "TorBox isn't answering" }
+        return "TorBox isn't answering · \(left >= 60 ? "\(left / 60) min" : "\(left) s") saved"
+    }
 
     var skipIntro: Span? {
         guard let s = item?.intro, scrubMs == nil else { return nil }
@@ -328,6 +337,7 @@ final class PlayerModel: ObservableObject, CoreEngineDelegate {
         case Int(CORE_EVENT_NETWORK):
             networkTrouble = j["trouble"] as? Bool ?? false
             filmLate = j["film_late"] as? Bool ?? false
+            savedUntilMs = (j["saved_until_ms"] as? NSNumber)?.int64Value
         case Int(CORE_EVENT_ERROR):
             error = j["message"] as? String ?? "Playback failed."
         case Int(CORE_EVENT_TRACKS):

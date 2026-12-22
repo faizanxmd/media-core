@@ -141,6 +141,8 @@ struct Ctl {
     /// The app was told of network trouble, and that the film is late at the server.
     trouble_shown: bool,
     late_shown: bool,
+    /// What the app heard last of an outage: up to where the film is saved.
+    outage_shown: Option<Us>,
     /// When whoever sends the film last heard what is on screen, and whether it moved then.
     told_viewer: Option<(Instant, bool)>,
     /// While waiting to start: when film was first seen coming, and how much there was.
@@ -541,6 +543,7 @@ fn open_with(core: &Arc<Core>, source: Source, demux: Box<dyn Demuxer>) -> Resul
         trouble: None,
         trouble_shown: false,
         late_shown: false,
+        outage_shown: None,
         told_viewer: None,
         coming: None,
         loader_dead: None,
@@ -1108,8 +1111,16 @@ impl Ctl {
     fn show_trouble(&mut self, trouble: bool, film_late: bool) {
         if (self.trouble_shown, self.late_shown) != (trouble, film_late) {
             (self.trouble_shown, self.late_shown) = (trouble, film_late);
-            self.core.emit(Event::Network { trouble, film_late });
+            self.tell_network();
         }
+    }
+
+    fn tell_network(&self) {
+        self.core.emit(Event::Network {
+            trouble: self.trouble_shown,
+            film_late: self.late_shown,
+            saved_until: self.outage_shown,
+        });
     }
 
     fn ahead(&self) -> Us {
@@ -1138,6 +1149,11 @@ impl Ctl {
         let src = lock(&self.core.source).clone();
         if let Some(src) = src {
             src.viewer_at(at, moving);
+            let outage = src.outage();
+            if self.outage_shown != outage {
+                self.outage_shown = outage;
+                self.tell_network();
+            }
         }
     }
 

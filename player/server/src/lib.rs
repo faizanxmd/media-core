@@ -782,6 +782,8 @@ struct Requests {
     transforms: Vec<(TrackId, Transform)>,
     /// A sound decoder has PCM ready.
     pcm_ready: bool,
+    /// The film's source stopped answering (up to here the film is saved), or answers again.
+    outage: Option<Option<Us>>,
     closed: bool,
     /// Where scrubs and hints settle is fetched ahead into the cache (a cached film only).
     /// The request reader drives it; the sender never waits for it.
@@ -795,6 +797,7 @@ impl Requests {
             || self.select.is_some()
             || !self.transforms.is_empty()
             || self.pcm_ready
+            || self.outage.is_some()
             || self.closed
     }
 }
@@ -1029,25 +1032,30 @@ fn serve(shared: &Arc<Shared>, conn_id: u64, sock: &TcpStream) -> Result<()> {
             move || gone.landing(&[]),
         )
     });
-    // The player hears when it is the film that is late, once it has asked to.
-    let wants_waits = Arc::new(AtomicBool::new(false));
-    src.tell_waits({
-        let (out, wants) = (w.clone(), wants_waits.clone());
-        Box::new(move || {
-            let mut out = out.clone();
-            if wants.load(Ordering::Relaxed)
-                && proto::write_server(&mut out, &ServerMsg::Waiting).is_ok()
-            {
-                let _ = out.flush();
-            }
-        })
-    });
     let inbox = Arc::new(Inbox {
         m: Mutex::new(Requests {
             ahead,
             ..Requests::default()
         }),
         cv: Condvar::new(),
+    });
+    // The player hears when it is the film that is late, once it has asked to.
+    let wants_waits = Arc::new(AtomicBool::new(false));
+    src.tell_waits({
+        let (out, wants) = (w.clone(), wants_waits.clone());
+        let inbox = Arc::downgrade(&inbox);
+        Box::new(move || {
+            let outage = inbox.upgrade().and_then(|i| i.lock().outage.take());
+            let outage = outage.map(|saved| ServerMsg::Outage { saved });
+            let waits = wants.load(Ordering::Relaxed).then_some(ServerMsg::Waiting);
+            let mut out = out.clone();
+            for msg in outage.iter().chain(&waits) {
+                if proto::write_server(&mut out, msg).is_err() {
+                    return;
+                }
+            }
+            let _ = out.flush();
+        })
     });
     let reader = {
         let inbox = inbox.clone();
@@ -1090,6 +1098,7 @@ fn requests(
     src: &dyn ByteSource,
     wants_waits: &AtomicBool,
 ) {
+    let mut outage = None;
     loop {
         let msg = proto::read_client(&mut r);
         let mut interrupt = false;
@@ -1143,7 +1152,12 @@ fn requests(
                 }
                 Ok(ClientMsg::ViewerAt { at, moving }) => {
                     src.viewer_at(at, moving);
-                    continue;
+                    let saved = src.outage();
+                    if saved == outage {
+                        continue;
+                    }
+                    outage = saved;
+                    q.outage = Some(saved);
                 }
                 Ok(ClientMsg::TellWaits) => wants_waits.store(true, Ordering::Relaxed),
                 Ok(ClientMsg::PrewarmIdle(idle)) => q.prewarm_idle = idle,
@@ -1247,7 +1261,7 @@ fn send(
     };
     let res = (|| -> Result<()> {
         loop {
-            let (seek, select, transforms, pcm_ready, rereads) = {
+            let (seek, select, transforms, pcm_ready, rereads, outage) = {
                 let mut q = inbox.lock();
                 if let Some((n, at)) = q.ack.take() {
                     flow.ack(n, at);
@@ -1312,8 +1326,15 @@ fn send(
                     std::mem::take(&mut q.transforms),
                     pcm_ready,
                     q.reread.take(),
+                    q.outage.take(),
                 )
             };
+            if let Some(saved) = outage {
+                let n = proto::write_server(w, &ServerMsg::Outage { saved })? as u64;
+                w.flush()?;
+                flow.sent_bytes(n, Instant::now());
+                local.bytes_out += n;
+            }
             for (track, kind) in transforms {
                 match changes.add(media, track, kind) {
                     Ok(()) => local.transforms += 1,

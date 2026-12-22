@@ -37,7 +37,7 @@ enum {
     CORE_EVENT_PHASE = 2,       /* {phase: "opening"|"buffering"|"ready"|"ended"|"failed"} */
     CORE_EVENT_VIDEO_SIZE = 3,  /* {width, height, aspect} */
     CORE_EVENT_FIRST_FRAME = 4, /* {} */
-    CORE_EVENT_NETWORK = 6,     /* {trouble} */
+    CORE_EVENT_NETWORK = 6,     /* {trouble, film_late, saved_until_ms|null} */
     CORE_EVENT_ERROR = 7,       /* {kind, message} */
     CORE_EVENT_TRACKS = 8,      /* {audio, text}: a track choice took effect */
 };

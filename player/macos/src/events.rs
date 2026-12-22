@@ -130,10 +130,19 @@ pub fn event(e: &Event) -> Option<(i32, String)> {
             ),
         ),
         Event::FirstFrame => (4, "{}".into()),
-        Event::Network { trouble, film_late } => (
-            6,
-            format!("{{\"trouble\":{trouble},\"film_late\":{film_late}}}"),
-        ),
+        Event::Network {
+            trouble,
+            film_late,
+            saved_until,
+        } => {
+            let saved = saved_until.map_or("null".into(), |t| (t.0 / 1000).to_string());
+            (
+                6,
+                format!(
+                    "{{\"trouble\":{trouble},\"film_late\":{film_late},\"saved_until_ms\":{saved}}}"
+                ),
+            )
+        }
         Event::Error { kind, message } => (
             7,
             format!("{{\"kind\":{},\"message\":{}}}", esc(kind), esc(message)),

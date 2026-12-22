@@ -24,6 +24,9 @@ pub struct Viewer {
     /// Each time it began or stopped saying that TorBox is slow.
     #[cfg_attr(not(test), allow(dead_code))]
     late: Arc<Mutex<Vec<bool>>>,
+    /// Up to where the film was saved during an outage, each time it said.
+    #[cfg_attr(not(test), allow(dead_code))]
+    saved: Arc<Mutex<Vec<Option<Us>>>>,
 }
 
 /// What someone saw after pressing something: ms until the first right picture, and until the
@@ -88,11 +91,19 @@ impl Viewer {
     ) -> Viewer {
         let error = Arc::new(Mutex::new(None));
         let late: Arc<Mutex<Vec<bool>>> = Arc::default();
-        let (heard, said) = (error.clone(), late.clone());
+        let saved: Arc<Mutex<Vec<Option<Us>>>> = Arc::default();
+        let (heard, said, told) = (error.clone(), late.clone(), saved.clone());
         let began = mono_ns();
         let player = open(Arc::new(move |e: Event| match e {
             Event::Error { message, .. } => *heard.lock().unwrap() = Some((mono_ns(), message)),
-            Event::Network { film_late, .. } => said.lock().unwrap().push(film_late),
+            Event::Network {
+                film_late,
+                saved_until,
+                ..
+            } => {
+                said.lock().unwrap().push(film_late);
+                told.lock().unwrap().push(saved_until);
+            }
             _ => {}
         }));
         player.play();
@@ -102,6 +113,7 @@ impl Viewer {
             error,
             began,
             late,
+            saved,
         }
     }
 
@@ -116,6 +128,16 @@ impl Viewer {
     pub fn said_late(&self) -> (bool, bool) {
         let said = self.late.lock().unwrap();
         (said.contains(&true), said.last() == Some(&true))
+    }
+
+    /// What it said about outages: up to which second the film was saved, or that it was over.
+    #[cfg(test)]
+    pub fn said_saved(&self) -> Vec<Option<f64>> {
+        let mut said = self.saved.lock().unwrap().clone();
+        said.dedup();
+        said.iter()
+            .map(|t| Some(t.as_ref()?.0 as f64 / 1e6))
+            .collect()
     }
 
     /// Seconds since Play.

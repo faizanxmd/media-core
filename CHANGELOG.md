@@ -6,9 +6,11 @@
 - TorBox films carry on sooner after the internet drops out: the engine remembers where TorBox's servers are instead of looking them up again each time.
 - TorBox films: when the server a film comes from stops answering, the engine gets a new link and carries on from another server within seconds. It also opens at most four connections per film, as TorBox asks, and no longer keeps knocking on a server that doesn't answer.
 - TorBox films: a link that expires while the internet is out no longer ends the film with an error.
-- TorBox films start sooner, and a far jump usually shows its first picture sooner: the first piece goes over a connection that is already open, one is kept free for the next jump, and downloads for the old place stop at once.
+- TorBox films start sooner, and a far jump usually shows its first picture sooner: the first piece goes over a connection that is already open, one is kept free for the next jump, and downloads for the old place stop at once unless they are nearly done.
 - TorBox films share the home line by what the router says the others use, when the router tells (UPnP). Copies and scrub pictures slow down as soon as somebody else needs the line. Without it, reply times decide as before.
 - The player tells the server what is on screen, so after a pause or a freeze the server knows how much film the viewer really has left.
+- While a film plays on and TorBox doesn't answer, the player's controls say so, and how much of the film is saved (TV, phone and Mac, with the new apps).
+- TorBox films need far fewer requests: small ones only while somebody waits for a picture, bigger ones after that, and never more than about 275 a minute to one server. Someone measured that TorBox's servers shut a home out for an hour above 300.
 - TV: the connection check in Settings says up to which bitrate files play well, instead of only "too slow".
 - Scrub pictures of TorBox films arrive roughly first, a few across the whole film and then the ones between, and show up while you watch. Until a place has its own picture, one from nearby stands in while you scrub.
 - Keeping a TorBox film on the server finishes the part already streamed instead of downloading it again, and it stays the same title with its progress and scrub pictures.

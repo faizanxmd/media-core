@@ -96,6 +96,16 @@ class CorePlayer(
     var filmLate = false
         private set
 
+    /** TorBox doesn't answer the server, but up to here (ms) the server has the film. Null while it answers. */
+    private var savedUntilMs: Long? = null
+
+    /** What to say about that while the film is at [atMs], if anything. */
+    fun outageNote(atMs: Long): String? {
+        val left = ((savedUntilMs ?: return null) - atMs) / 1000
+        if (left <= 0) return "TorBox isn't answering"
+        return "TorBox isn't answering · " + (if (left >= 60) "${left / 60} min" else "$left s") + " saved"
+    }
+
     /**
      * Receives Core Player's diagnostics report (JSON) for each playback attempt, on the main thread: at the first
      * picture, every [DIAG_EVERY_MS] while the session lives, and once more as it closes (failed or not). The app sends
@@ -726,6 +736,7 @@ class CorePlayer(
         s.handle = 0L
         networkTrouble = false
         filmLate = false
+        savedUntilMs = null
         main.removeCallbacks(diagTick)
         // The attempt's last report, saying how it ended, while the engine can still tell.
         reportDiag(h, closing = true)
@@ -822,6 +833,7 @@ class CorePlayer(
             EV_NETWORK -> {
                 networkTrouble = j.optBoolean("trouble")
                 filmLate = j.optBoolean("film_late")
+                savedUntilMs = if (j.isNull("saved_until_ms")) null else j.optLong("saved_until_ms")
             }
             EV_ERROR -> s.lastError = j.optString("kind") to j.optString("message")
             EV_TRACKS -> {

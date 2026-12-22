@@ -95,6 +95,8 @@ struct State {
     last_in: Instant,
     /// The server is waiting for the film itself.
     server_waits: bool,
+    /// The film's own source doesn't answer, and up to where the server has the film.
+    outage: Option<Us>,
     /// The server takes `ClientMsg::ViewerAt`.
     wants_viewer: bool,
     stats: SourceStats,
@@ -133,6 +135,7 @@ impl CoreStreamSource {
                 interrupts: 0,
                 last_in: now,
                 server_waits: false,
+                outage: None,
                 wants_viewer: false,
                 stats: SourceStats::default(),
                 rate_at: now,
@@ -253,6 +256,9 @@ impl State {
 impl ByteSource for CoreStreamSource {
     fn waits_upstream(&self) -> bool {
         self.lock().server_waits
+    }
+    fn outage(&self) -> Option<Us> {
+        self.lock().outage
     }
     /// Advice only, like a hint: a connection that is gone doesn't hear it.
     fn viewer_at(&self, at: Us, moving: bool) {
@@ -488,6 +494,7 @@ impl CoreStreamDemuxer {
             st.keep = None;
             st.last_in = Instant::now();
             st.server_waits = false;
+            st.outage = None;
             st.wants_viewer = features & proto::FEATURE_VIEWER_AT != 0;
             st.selected = self.selected.clone();
             if reconnect {
@@ -954,6 +961,10 @@ fn read_loop(src: Arc<CoreStreamSource>, epoch: u64, sock: TcpStream) {
             }
         };
         st.count(n);
+        if let ServerMsg::Outage { saved } = msg {
+            st.outage = saved;
+            continue;
+        }
         st.server_waits = matches!(msg, ServerMsg::Waiting);
         match msg {
             ServerMsg::Packet { gen, packet } => loop {

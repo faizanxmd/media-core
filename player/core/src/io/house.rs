@@ -1195,6 +1195,22 @@ impl ByteSource for FilmReader {
         self.seat(|r| r.viewer = Some((at.0 as f64 / 1e6, moving, Instant::now())));
     }
 
+    fn outage(&self) -> Option<Us> {
+        let until = |f: &mut Film, _| {
+            let silent = f.knocking.is_some_and(|t| t.elapsed() > fetcher::DEAD);
+            let at = f
+                .readers
+                .get(&self.id)?
+                .at
+                .filter(|_| silent && f.has_index)?;
+            let here = (at / PIECE) as Piece;
+            let gap = f.pieces.held.next_missing(here..f.map.pieces())?;
+            let until = f.map.time_at((gap as u64 * PIECE).max(at));
+            Some(Us((until * 1e6) as i64))
+        };
+        self.film.with(until)?
+    }
+
     fn tell_waits(&self, tell: Box<dyn Fn() + Send + Sync>) {
         *self.tell.lock().unwrap_or_else(|p| p.into_inner()) = Some(tell);
     }

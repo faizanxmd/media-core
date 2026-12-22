@@ -24,7 +24,7 @@ const AGAIN: (u64, u64) = (150, 1000);
 /// The same, at most, when the server itself says no.
 const AGAIN_AFTER_NO: u64 = 2000;
 /// A server that has been asked for this long without a byte: a new link may lead to another.
-const DEAD: Duration = Duration::from_secs(3);
+pub(super) const DEAD: Duration = Duration::from_secs(3);
 /// A new link is asked for at most this often.
 const RENEW_EVERY: Duration = Duration::from_secs(10);
 /// A connection's speed is taken over this many seconds.

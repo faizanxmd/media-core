@@ -376,6 +376,9 @@ private struct HUD: View {
                                     .foregroundStyle(.white.opacity(0.72))
                                     .lineLimit(1)
                             }
+                            if let s = model.outageNote {
+                                Text(s).font(.callout).foregroundStyle(.white.opacity(0.72))
+                            }
                         }
                         Spacer()
                         HStack(spacing: 4) {

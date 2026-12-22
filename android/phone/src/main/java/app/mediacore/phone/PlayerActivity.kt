@@ -141,6 +141,7 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         if (dur != st.dur) st.dur = dur
         st.playing = player.isPlaying
         st.buffering = player.playbackState == Player.STATE_BUFFERING
+        st.outage = if (st.mode != Mode.Hidden) player.outageNote(rawPos) else null
         st.hasNext = player.hasNextMediaItem()
         maybeWarmNext(rawPos, dur)
         val o = offer()

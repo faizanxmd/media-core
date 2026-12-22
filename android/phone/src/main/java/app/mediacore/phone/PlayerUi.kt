@@ -269,6 +269,7 @@ private fun Controls(st: PlayerState, a: PlayerActions) {
                     if (st.episodes.size > 1 && st.sub.isNotEmpty()) {
                         Text(st.sub, style = Type.Small, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
+                    st.outage?.let { Text(it, style = Type.Small, maxLines = 1) }
                 }
                 Row(Modifier.fillMaxWidth().padding(top = 5.dp), horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.CenterVertically) {
                     if (left) ThumbPlay(st, a, dragging)

@@ -61,7 +61,11 @@
 //!
 //! ```text
 //!  VIEWER_AT{at, moving}           ──▶     (nothing back)
+//!                                  ◀──     OUTAGE{saved}   …   OUTAGE{none}
 //! ```
+//!
+//! To a player that sends it, the server says when the film's own source stops answering, and
+//! up to which place the film is saved there; and again, with none, once it answers.
 //!
 //! A SEEK_EXACT is a SEEK for a player that will show nothing before `to` (it decodes from
 //! the keyframe only to reach `to`). The server answers as for SEEK, but leaves out the
@@ -202,6 +206,7 @@ const TAG_PACKET: u8 = 0x83;
 const TAG_EOF: u8 = 0x84;
 const TAG_ERROR: u8 = 0x85;
 const TAG_WAITING: u8 = 0x86;
+const TAG_OUTAGE: u8 = 0x87;
 
 /// gen u64, track u32, pts i64, dts i64, duration i64, pos u64, flags u8.
 const PACKET_HEAD: usize = 8 + 4 + 8 + 8 + 8 + 8 + 1;
@@ -340,6 +345,11 @@ pub enum ServerMsg {
     },
     /// The server is waiting for the film's own bytes. Only after `ClientMsg::TellWaits`.
     Waiting,
+    /// The film's own source doesn't answer, but up to `saved` the film is here. None: it answers
+    /// again. Only after a `ClientMsg::ViewerAt`.
+    Outage {
+        saved: Option<Us>,
+    },
 }
 
 // ---------- low-level buffer writer / reader ----------
@@ -967,6 +977,10 @@ pub fn write_server(w: &mut impl Write, msg: &ServerMsg) -> Result<usize> {
         }
         ServerMsg::Packet { gen, packet } => return write_packet(w, *gen, packet),
         ServerMsg::Waiting => TAG_WAITING,
+        ServerMsg::Outage { saved } => {
+            e.opt_us(*saved);
+            TAG_OUTAGE
+        }
         ServerMsg::Eof { gen } => {
             e.u64(*gen);
             TAG_EOF
@@ -1105,6 +1119,7 @@ pub fn read_server(r: &mut impl Read) -> Result<(ServerMsg, usize)> {
             cache_miss: !d.0.is_empty() && d.bool()?,
         },
         TAG_WAITING => ServerMsg::Waiting,
+        TAG_OUTAGE => ServerMsg::Outage { saved: d.opt_us()? },
         TAG_EOF => ServerMsg::Eof { gen: d.u64()? },
         TAG_ERROR => ServerMsg::Error {
             gen: d.u64()?,
@@ -1496,6 +1511,10 @@ mod tests {
                 cache_miss: true,
             },
             ServerMsg::Waiting,
+            ServerMsg::Outage {
+                saved: Some(Us::from_secs(90)),
+            },
+            ServerMsg::Outage { saved: None },
             ServerMsg::Eof { gen: 9 },
             ServerMsg::Error {
                 gen: 3,

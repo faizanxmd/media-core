@@ -288,6 +288,8 @@ pub enum Event {
         trouble: bool,
         /// The server is there, and is itself waiting for the film.
         film_late: bool,
+        /// The film's own source (TorBox) doesn't answer, but up to here the server has the film.
+        saved_until: Option<Us>,
     },
     Error {
         kind: &'static str,

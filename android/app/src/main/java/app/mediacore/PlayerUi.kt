@@ -133,6 +133,7 @@ class PlayerState {
     var nextLeft by mutableLongStateOf(0L) // ms until the next episode starts by itself
     var hasNext by mutableStateOf(false)
     var note by mutableStateOf<String?>(null)
+    var outage by mutableStateOf<String?>(null) // TorBox doesn't answer: how much film is saved, shown with the title
     var stallNote by mutableStateOf<String?>(null) // calm message under the spinner if buffering drags on
     var error by mutableStateOf<PlayError?>(null)
     var audio by mutableStateOf<List<TrackOption>>(emptyList())
@@ -423,6 +424,7 @@ private fun Chrome(st: PlayerState, a: PlayerActions, tv: Boolean) {
                     .fadeBy { words },
             ) {
                 HeaderTitle(st)
+                st.outage?.let { Text(it, style = ts(25, 32, 600, Pal.Muted), maxLines = 1, modifier = Modifier.padding(top = 6.px)) }
                 if (st.sub.isNotEmpty()) {
                     Text(
                         st.sub,

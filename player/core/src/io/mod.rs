@@ -51,6 +51,11 @@ pub trait ByteSource: Send + Sync {
     /// Calls `tell` now and then while a read here waits for bytes that are slow to come, on
     /// the thread that waits.
     fn tell_waits(&self, _tell: Box<dyn Fn() + Send + Sync>) {}
+    /// While the film's source doesn't answer: up to which place of it, from where the viewer is,
+    /// the film is saved all the same. None while it answers.
+    fn outage(&self) -> Option<Us> {
+        None
+    }
     /// Whoever sends us this film is itself waiting for it.
     fn waits_upstream(&self) -> bool {
         false

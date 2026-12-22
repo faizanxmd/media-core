@@ -119,10 +119,19 @@ pub fn event(e: &Event) -> Option<(i32, String)> {
         ),
         Event::FirstFrame => (4, "{}".into()),
         // The network is failing under the player (it keeps trying), or came back.
-        Event::Network { trouble, film_late } => (
-            6,
-            format!("{{\"trouble\":{trouble},\"film_late\":{film_late}}}"),
-        ),
+        Event::Network {
+            trouble,
+            film_late,
+            saved_until,
+        } => {
+            let saved = saved_until.map_or("null".into(), |t| (t.0 / 1000).to_string());
+            (
+                6,
+                format!(
+                    "{{\"trouble\":{trouble},\"film_late\":{film_late},\"saved_until_ms\":{saved}}}"
+                ),
+            )
+        }
         Event::Error { kind, message } => (
             7,
             format!("{{\"kind\":{},\"message\":{}}}", esc(kind), esc(message)),
@@ -188,18 +197,26 @@ mod tests {
         let (k, j) = event(&Event::Network {
             trouble: true,
             film_late: false,
+            saved_until: None,
         })
         .unwrap();
         assert_eq!(
             (k, j.as_str()),
-            (6, "{\"trouble\":true,\"film_late\":false}")
+            (
+                6,
+                "{\"trouble\":true,\"film_late\":false,\"saved_until_ms\":null}"
+            )
         );
         let (_, j) = event(&Event::Network {
             trouble: false,
             film_late: true,
+            saved_until: Some(coreplayer::Us::from_secs(90)),
         })
         .unwrap();
-        assert_eq!(j, "{\"trouble\":false,\"film_late\":true}");
+        assert_eq!(
+            j,
+            "{\"trouble\":false,\"film_late\":true,\"saved_until_ms\":90000}"
+        );
     }
 
     #[test]

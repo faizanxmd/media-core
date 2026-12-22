@@ -588,4 +588,22 @@ mod tests {
         assert_eq!(v.said_late(), (true, false));
         assert_eq!(v.gave_up(), None);
     }
+
+    #[test]
+    fn a_viewer_with_film_saved_hears_of_an_outage_and_of_its_end() {
+        let clip = Path::new(env!("CARGO_MANIFEST_DIR")).join("../core/tests/data/clip.mkv");
+        std::fs::create_dir_all(place()).unwrap();
+        let film = Arc::new(Film::new(&clip, HOURS, 15.0));
+        let h = Home::new(vec![film], USUAL_LINE, None);
+        let v = Viewer::play(&h.engine.url(&h.cloud_films()[0]), 0.0);
+        v.started(0.0);
+        assert_eq!(v.sit(5.0).times, 0);
+        assert!(!v.said_saved().iter().any(Option::is_some));
+        h.torbox.go_silent(8.0);
+        assert_eq!(v.sit(7.0).times, 0);
+        let until = v.said_saved().last().copied().flatten();
+        assert!(until.is_some_and(|s| s > 20.0), "{:?}", v.said_saved());
+        assert_eq!(v.sit(6.0).times, 0);
+        assert_eq!(v.said_saved().last(), Some(&None));
+    }
 }

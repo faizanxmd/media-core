@@ -33,6 +33,7 @@ class PlayerState {
     var inPip by mutableStateOf(false)
     var title by mutableStateOf("")
     var sub by mutableStateOf("") // year, or "S1, E2 · Its title"
+    var outage by mutableStateOf<String?>(null) // TorBox doesn't answer: how much film is saved, shown with the title
     var cover by mutableStateOf<String?>(null)
     var offer by mutableStateOf<Offer?>(null)
     var countdown by mutableIntStateOf(0)
