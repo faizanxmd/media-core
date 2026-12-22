@@ -10,8 +10,8 @@ use super::model::{
     Edition, MediaFile, StorageChoice, StorageKind, StorageLocation, Title, TitleKind,
 };
 use super::store::{
-    best_file_of_edition, children_of, episodes_of_show, files_of, get_edition, get_file,
-    get_title, locations_of, need_title, titles_of_kind,
+    best_file_of_edition, children_of, editions_of, episodes_of_show, files_of, get_edition,
+    get_file, get_title, locations_of, need_title, titles_of_kind,
 };
 use super::watch::{available_titles, display_edition, watched_titles, Report, WatchState};
 use super::{Error, Library, Result};
@@ -578,6 +578,37 @@ impl Library {
             _ => None,
         };
         title_json(&c, profile_id, &r.title, &avail, watched.as_ref(), deep)
+    }
+
+    /// Every copy of the film or episode `v1_id` names that the server can play, as v1 items,
+    /// the heaviest first. The one asked for says so (`asked`): it may have other ids too.
+    pub fn v1_copies(&self, profile_id: Option<&str>, v1_id: &str) -> Result<Vec<Value>> {
+        let c = self.lock();
+        let Some(r) = resolve(&c, v1_id)? else {
+            return Ok(Vec::new());
+        };
+        let shape = Shape {
+            deep: false,
+            slim: true,
+        };
+        let mut copies = Vec::new();
+        for e in editions_of(&c, &r.title.id)? {
+            for f in files_of(&c, &e.id)? {
+                let id = file_v1_id(&c, &f.id)?;
+                let Some(p) = id.map(|id| pick_file(&c, &id, &f)).transpose()?.flatten() else {
+                    continue;
+                };
+                if p.storage.is_some() {
+                    let mut item = playable_json(&c, profile_id, &r.title, &p, shape, None)?;
+                    if r.file.as_ref().is_some_and(|asked| asked.id == f.id) {
+                        item.push("asked", true);
+                    }
+                    copies.push((f.size_bytes, item));
+                }
+            }
+        }
+        copies.sort_by_key(|(size, _)| std::cmp::Reverse(*size));
+        Ok(copies.into_iter().map(|(_, item)| item).collect())
     }
 
     /// Continue Watching as v1 items, newest first.

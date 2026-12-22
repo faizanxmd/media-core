@@ -862,7 +862,8 @@ impl Library {
         Ok(())
     }
 
-    /// Records the server's sparse cache of a (TorBox) file.
+    /// Records the server's sparse cache of a (TorBox) file. Not for one that is gone from
+    /// TorBox: the part that was fetched can't be played without the rest.
     pub fn upsert_sparse_cache(
         &self,
         file_id: &str,
@@ -871,6 +872,15 @@ impl Library {
     ) -> Result<()> {
         let c = self.lock();
         need_file(&c, file_id)?;
+        let at_torbox: bool = c.query_row(
+            "SELECT EXISTS (SELECT 1 FROM storage_locations
+             WHERE file_id = ?1 AND kind = 'torbox_remote' AND available = 1)",
+            [file_id],
+            |r| r.get(0),
+        )?;
+        if !at_torbox {
+            return Ok(());
+        }
         let loc = LocationUpsert {
             cache_key: Some(cache_key.to_string()),
             cached_bytes: Some(cached_bytes.max(0)),
@@ -1070,6 +1080,14 @@ impl Library {
             tx.execute(
                 "DELETE FROM storage_locations WHERE file_id = ?1 AND kind = 'torbox_remote' AND torbox_torrent_id = ?2",
                 params![fid, torrent_id as i64],
+            )?;
+            // The part of it that was fetched is no copy: the rest is gone.
+            tx.execute(
+                "DELETE FROM storage_locations
+                 WHERE file_id = ?1 AND kind = 'managed_sparse_cache' AND NOT EXISTS (
+                     SELECT 1 FROM storage_locations
+                     WHERE file_id = ?1 AND kind = 'torbox_remote' AND available = 1)",
+                [&fid],
             )?;
             let other_avail: i64 = tx.query_row(
                 "SELECT COUNT(*) FROM storage_locations WHERE file_id = ?1 AND available = 1",

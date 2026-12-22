@@ -8,9 +8,10 @@ use super::store::{
 };
 use super::watch::title_summary;
 use super::{Library, Result};
+use crate::films::Place;
 use crate::json::Value;
 use crate::watch::WState;
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::HashMap;
 
 /// A file waiting for its scrub strip, and where its bytes can be read.
@@ -19,10 +20,8 @@ pub struct ThumbJob {
     pub file_id: String,
     /// The v1 ids the file is shown under (a library file's `path_id`, a cloud id).
     pub v1_ids: Vec<String>,
-    /// The library copy's absolute path, when there is one.
-    pub local_path: Option<String>,
-    /// TorBox's `(torrent id, file id)`, when the file is in the account.
-    pub torbox: Option<(u64, u64)>,
+    /// The library copy when there is one, else the file at TorBox.
+    pub place: Place,
 }
 
 /// A TorBox file the library knows: its v2 id, identity and a name for people.
@@ -31,6 +30,7 @@ pub struct CloudFile {
     pub file_id: String,
     pub identity_key: String,
     pub label: String,
+    pub filename: String,
 }
 
 impl Library {
@@ -181,30 +181,18 @@ impl Library {
         };
         let mut out = Vec::with_capacity(ids.len());
         for id in ids {
-            let mut job = ThumbJob {
-                file_id: id.clone(),
-                v1_ids: Vec::new(),
-                local_path: None,
-                torbox: None,
-            };
-            for l in locations_of(&c, &id)?.into_iter().filter(|l| l.available) {
-                match l.kind {
-                    StorageKind::LocalPermanent => job.local_path = l.local_path,
-                    StorageKind::TorBoxRemote => {
-                        if let (Some(t), Some(f)) = (l.torbox_torrent_id, l.torbox_file_id) {
-                            job.torbox = Some((t as u64, f as u64));
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            let mut st =
-                c.prepare_cached("SELECT v1_id FROM v1_aliases WHERE file_id = ?1 ORDER BY rowid")?;
-            let rows = st.query_map([&id], |r| r.get(0))?;
-            job.v1_ids = rows.collect::<rusqlite::Result<_>>()?;
-            out.push(job);
+            out.extend(thumb_job(&c, id)?);
         }
         Ok(out)
+    }
+
+    /// The same for one file; None when it has its strip, or can't be read now.
+    pub fn file_needing_thumbs(&self, id: &str) -> Result<Option<ThumbJob>> {
+        let c = self.lock();
+        match get_file(&c, id)? {
+            Some(f) if f.thumb_count == 0 => thumb_job(&c, f.id),
+            _ => Ok(None),
+        }
     }
 
     /// The file a TorBox `(torrent id, file id)` currently holds.
@@ -248,6 +236,7 @@ impl Library {
             file_id: f.id,
             identity_key: f.identity_key,
             label,
+            filename: f.filename,
         }))
     }
 
@@ -408,4 +397,33 @@ impl QualitySummary {
         }
         Some(o)
     }
+}
+
+fn thumb_job(c: &Connection, id: String) -> Result<Option<ThumbJob>> {
+    let (mut disk, mut cloud) = (None, None);
+    for l in locations_of(c, &id)?.into_iter().filter(|l| l.available) {
+        match l.kind {
+            StorageKind::LocalPermanent => disk = l.local_path.map(|p| Place::Disk(p.into())),
+            StorageKind::TorBoxRemote => {
+                if let (Some(t), Some(f)) = (l.torbox_torrent_id, l.torbox_file_id) {
+                    cloud = Some(Place::TorBox {
+                        torrent: t as u64,
+                        file: f as u64,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(place) = disk.or(cloud) else {
+        return Ok(None);
+    };
+    let mut st =
+        c.prepare_cached("SELECT v1_id FROM v1_aliases WHERE file_id = ?1 ORDER BY rowid")?;
+    let rows = st.query_map([&id], |r| r.get(0))?;
+    Ok(Some(ThumbJob {
+        v1_ids: rows.collect::<rusqlite::Result<_>>()?,
+        file_id: id,
+        place,
+    }))
 }

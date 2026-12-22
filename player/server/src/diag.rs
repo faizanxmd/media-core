@@ -13,7 +13,7 @@ mod history;
 pub(crate) use history::Snapshot;
 
 use crate::json::Value;
-use coreplayer::io::{ByteSource, CacheCoverage, SourceStats, UpstreamEvent};
+use coreplayer::io::{ByteSource, Coverage, SourceStats, UpstreamEvent};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
@@ -56,7 +56,7 @@ pub struct Start {
     pub media_bytes: Option<Arc<AtomicU64>>,
     /// OPEN to manifest sent.
     pub open_ms: u64,
-    /// Whether the parsed film was ready (`hot`, `forked`) or read afresh (`cold`).
+    /// Whether the parsed film was ready (`forked`) or read afresh (`cold`).
     pub warmth: &'static str,
     /// Cloud films: read through the disk cache.
     pub cached: Option<bool>,
@@ -65,7 +65,7 @@ pub struct Start {
     /// Cloud films read through the disk cache: what its upstream requests met.
     pub upstream: Option<Upstream>,
     /// Cloud films read through the disk cache: cache coverage when the connection opened.
-    pub cache_before: Option<CacheCoverage>,
+    pub cache_before: Option<Coverage>,
 }
 
 /// Where a connection's upstream figures are read, and what they were when it opened: the
@@ -174,7 +174,7 @@ struct EngineRec {
     /// The upstream figures as the connection ended (`engine_upstream`).
     upstream_final: Option<SourceStats>,
     /// Cloud cache coverage when the connection closed (if cached).
-    cache_after: Option<CacheCoverage>,
+    cache_after: Option<Coverage>,
     /// Timestamped engine/cache/upstream events (`ms` since `opened`, `kind`, `detail`).
     events: VecDeque<(u64, String, String)>,
     dropped_events: u64,
@@ -540,7 +540,7 @@ impl Diag {
     }
 
     /// Records the cloud cache coverage as the connection ends.
-    pub fn engine_cache_after(&self, conn: u64, cov: CacheCoverage) {
+    pub fn engine_cache_after(&self, conn: u64, cov: Coverage) {
         self.with(conn, |e| e.cache_after = Some(cov));
     }
 
@@ -1116,7 +1116,7 @@ fn health_row(
     }
 }
 
-fn coverage_json(c: CacheCoverage) -> Value {
+fn coverage_json(c: Coverage) -> Value {
     let mut o = Value::obj();
     o.push("cached_bytes", c.cached_bytes as i64);
     o.push("total_bytes", c.total_bytes as i64);
@@ -2113,28 +2113,22 @@ mod tests {
                     warmth: "forked",
                     cached: Some(true),
                     open_ms: 40,
-                    cache_before: Some(CacheCoverage {
+                    cache_before: Some(Coverage {
                         cached_bytes: 500_000_000,
                         total_bytes: 2_000_000_000,
-                        present_chunks: 100,
-                        total_chunks: 400,
                         mem_bytes: 0,
                         disk_degraded: false,
-                        punch_hole_supported: true,
                     }),
                     ..Default::default()
                 },
             );
             d.engine_cache_after(
                 11,
-                CacheCoverage {
+                Coverage {
                     cached_bytes: 1_500_000_000,
                     total_bytes: 2_000_000_000,
-                    present_chunks: 300,
-                    total_chunks: 400,
                     mem_bytes: 0,
                     disk_degraded: false,
-                    punch_hole_supported: true,
                 },
             );
             d.engine_closed(11, Ok(()));

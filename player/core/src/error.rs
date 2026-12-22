@@ -41,6 +41,20 @@ impl Error {
     pub fn is_transient(&self) -> bool {
         matches!(self, Error::Io(_) | Error::Http(_))
     }
+    /// The same error once more, for someone else who has to hear it.
+    pub(crate) fn again(&self) -> Error {
+        match self {
+            Error::Io(e) => Error::Io(std::io::Error::new(e.kind(), e.to_string())),
+            Error::Http(m) => Error::Http(m.clone()),
+            Error::Refused(m) => Error::Refused(m.clone()),
+            Error::Malformed(m) => Error::Malformed(m.clone()),
+            Error::Unsupported(m) => Error::Unsupported(m.clone()),
+            Error::Platform(m) => Error::Platform(m.clone()),
+            Error::Cancelled => Error::Cancelled,
+            Error::Eof => Error::Eof,
+            Error::Bug(m) => Error::Bug(m.clone()),
+        }
+    }
     /// Stable short name, used in logs and sent to the app.
     pub fn kind(&self) -> &'static str {
         match self {

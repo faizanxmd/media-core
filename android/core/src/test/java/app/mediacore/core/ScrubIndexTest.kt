@@ -15,6 +15,19 @@ class ScrubIndexTest {
         assertNull(index.slot(50_000))
     }
 
+    @Test fun roughPicturesStandInWithoutPretendingToCover() {
+        // A picture every two minutes, and all of them around the first minute.
+        val times = longArrayOf(0, 10_000_000, 20_000_000, 120_000_000, 240_000_000)
+        val index = ScrubIndex(10_000, 5, times, whole = false)
+        assertTrue(index.covers(12_000))
+        assertFalse(index.covers(120_000)) // it is there, but nothing around it
+        assertEquals(3, index.near(150_000))
+        assertEquals(4, index.near(200_000))
+        assertNull(index.near(320_000))
+        assertEquals(120_000_000L, index.key(3))
+        assertTrue(ScrubIndex(10_000, 5, times).covers(120_000))
+    }
+
     @Test fun legacyStripDoesNotSnapOrRepeatItsLastFrame() {
         val index = ScrubIndex(10_000, 2, null)
         assertEquals(1, index.slot(19_999))

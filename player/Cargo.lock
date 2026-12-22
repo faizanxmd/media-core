@@ -84,6 +84,7 @@ name = "coreplayer"
 version = "0.1.0"
 dependencies = [
  "miniz_oxide",
+ "planner",
  "rustls",
  "webpki-roots",
 ]
@@ -268,6 +269,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
+name = "planner"
+version = "0.1.0"
+
+[[package]]
 name = "proc-macro2"
 version = "1.0.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -290,6 +295,14 @@ name = "r-efi"
 version = "7.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
+
+[[package]]
+name = "rehearsal"
+version = "0.1.0"
+dependencies = [
+ "core-engine",
+ "coreplayer",
+]
 
 [[package]]
 name = "ring"

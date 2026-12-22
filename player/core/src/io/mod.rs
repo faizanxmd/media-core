@@ -4,32 +4,28 @@
 //! the engine read over HTTP. Demuxers read it through a `Reader`, which adds a cursor and
 //! a small buffer so parsing many tiny fields costs nothing.
 //!
-//! Sources keep the player's *back* buffer (bytes already read, kept for skipping back) and a
-//! short read-ahead. The forward buffer is the engine's packet queues, measured in time.
-//!
-//! A `CacheManager` adds a disk cache in front of the network: `CachedSource`s share one
-//! `CachedFile` per exact remote file, kept chunk by chunk in a sparse `SparseFile`.
+//! A film that comes over the network is read through a `House`: the part of the engine that
+//! fetches, keeps and drops films for everyone at once. A file on this disk is just read.
 
-mod cache;
-mod cached;
+mod fetcher;
 mod file;
+mod house;
 mod http;
-mod net;
-mod readahead;
+mod options;
 mod reader;
 mod sparse;
+mod store;
 
-pub use cache::BlockCache;
-pub use cached::{CacheConfig, CacheCoverage, CacheManager, CachedFile, CachedSource, ReadTier};
 pub use file::FileSource;
+pub use house::{rough_first, Coverage, FilmReader, House, HouseConfig, KeyPicture, OpenFilm, Who};
 pub use http::Url;
-pub use net::{Halt, HttpOptions, HttpSource, Renew};
-pub use readahead::FilmRateMeter;
+pub use options::{Halt, HttpOptions, Renew};
 pub use reader::Reader;
 pub use sparse::{free_space, probe_punch_hole, CacheKey, ChunkState, ChunkTier, SparseFile};
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 #[allow(clippy::len_without_is_empty)] // `len` is the file's size, when known
 pub trait ByteSource: Send + Sync {
@@ -41,14 +37,21 @@ pub trait ByteSource: Send + Sync {
     /// Says reading will continue in order from `offset` (after opening or a seek), so a
     /// network source can point its stream there before the first read asks.
     fn will_read(&self, _offset: u64) {}
-    /// A prepared reader is resting. Let other readers steer shared read-ahead
-    /// immediately, without cancelling this source or discarding cached data.
-    fn yield_read_ahead(&self) {}
+    /// Says what this reader reads for from now on, which decides how badly its bytes are
+    /// wanted and how far ahead they are fetched.
+    fn reads_as(&self, _who: Who) {}
     /// Wakes every blocked read with `Error::Cancelled`; the source is unusable afterwards.
     fn cancel(&self) {}
     /// Wakes the reads blocked right now with `Error::Cancelled`, and only those: the reader
     /// has moved on (a seek), and the source carries on.
     fn interrupt(&self) {}
+    /// Calls `tell` now and then while a read here waits for bytes that are slow to come, on
+    /// the thread that waits.
+    fn tell_waits(&self, _tell: Box<dyn Fn() + Send + Sync>) {}
+    /// Whoever sends us this film is itself waiting for it.
+    fn waits_upstream(&self) -> bool {
+        false
+    }
     fn stats(&self) -> SourceStats {
         SourceStats::default()
     }
@@ -110,9 +113,37 @@ pub type Source = Arc<dyn ByteSource>;
 /// Opens `uri`: `http://…` goes to the network, anything else is a file path.
 pub fn open(uri: &str, opts: HttpOptions) -> Result<Source> {
     if uri.starts_with("http://") || uri.starts_with("https://") {
-        Ok(Arc::new(HttpSource::open(uri, opts)?))
+        Ok(from_network(uri, opts)?)
     } else {
         let path = uri.strip_prefix("file://").unwrap_or(uri);
         Ok(Arc::new(FileSource::open(path)?))
     }
+}
+
+/// A server that fails outright (busy, restarting, unreachable) is tried again this long
+/// before opening fails.
+const RETRY_FOR: Duration = Duration::from_secs(8);
+
+/// A file at a link, held in memory as it is read: a house of its own, for one film.
+fn from_network(url: &str, http: HttpOptions) -> Result<Arc<FilmReader>> {
+    let link = options::Link::new(Url::parse(url)?, &http);
+    let halted = || http.halt.as_ref().is_some_and(|h| h.is_set());
+    let since = Instant::now();
+    let mut wait = Duration::from_millis(100);
+    let (link, size) = loop {
+        match link.clone().look(&http) {
+            _ if halted() => return Err(Error::Cancelled),
+            Err(e) if e.is_transient() && since.elapsed() < RETRY_FOR => {
+                wait = (wait * 2).min(Duration::from_millis(1600));
+                let until = Instant::now() + wait;
+                while Instant::now() < until && !halted() {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+            r => break r?,
+        }
+    };
+    let house = House::new(HouseConfig::in_memory(http.cache));
+    let film = house.open_link(CacheKey::new(url, size), link, http)?;
+    Ok(film.reader(Who::Watching))
 }

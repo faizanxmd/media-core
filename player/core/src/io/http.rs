@@ -9,7 +9,7 @@
 
 use crate::error::{Error, Result};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{Shutdown, TcpStream, ToSocketAddrs};
+use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -92,14 +92,12 @@ impl Url {
 
 /// A response whose body is being read from the socket.
 pub struct Response {
-    /// Offset of the body's first byte in the whole file.
-    pub start: u64,
-    /// Body length in bytes.
-    pub length: u64,
     /// Size of the whole file, from Content-Range (or Content-Length for a 200).
     pub total: Option<u64>,
     /// The server sends parts of the file (a 206, or `Accept-Ranges: bytes`).
     pub ranges: bool,
+    /// It came over a connection that was open already.
+    pub kept: bool,
     /// Taken back into the pool when the body was read to its end (see `Drop`).
     body: Option<BufReader<Conn>>,
     left: u64,
@@ -143,12 +141,6 @@ impl Response {
 
     pub fn remaining(&self) -> u64 {
         self.left
-    }
-
-    /// A handle that can abort this response from another thread.
-    pub fn aborter(&self) -> Result<TcpStream> {
-        let body = self.body.as_ref().ok_or(Error::Cancelled)?;
-        Ok(body.get_ref().tcp().try_clone()?)
     }
 }
 
@@ -234,18 +226,93 @@ fn tls_config() -> std::sync::Arc<rustls::ClientConfig> {
         .clone()
 }
 
-/// Opens a connection to `url`'s server: every address the name has, in order (an IPv6 one
-/// that doesn't answer falls to IPv4), then TLS for https. `connected` sees the TCP socket as
-/// soon as there is one, so a handshake that hangs can be cut off too.
-fn connect(url: &Url, timeout: Duration, connected: &mut dyn FnMut(&TcpStream)) -> Result<Conn> {
-    let mut sock = Err(Error::Http(format!("no address for {}", url.host)));
-    for addr in (url.host.as_str(), url.port).to_socket_addrs()? {
-        sock = TcpStream::connect_timeout(&addr, timeout).map_err(Error::from);
-        if sock.is_ok() {
-            break;
+/// Where a server was when a connection to it last worked.
+struct Known {
+    host: String,
+    port: u16,
+    addr: SocketAddr,
+    worked: Instant,
+    /// It didn't answer last time: the next connection asks for the name again.
+    doubt: bool,
+}
+
+/// How long an address is good for after it last worked, and how many are remembered.
+const KNOWN_FOR: Duration = Duration::from_secs(600);
+const KNOWN_MAX: usize = 32;
+
+static KNOWN: Mutex<Vec<Known>> = Mutex::new(Vec::new());
+
+fn known() -> std::sync::MutexGuard<'static, Vec<Known>> {
+    KNOWN.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// The address to try without asking for the name. While the internet is out, asking can hang
+/// for many seconds, and still does when the line is back.
+fn remembered(host: &str, port: u16) -> Option<SocketAddr> {
+    let mut all = known();
+    all.retain(|k| k.worked.elapsed() < KNOWN_FOR);
+    let k = all.iter_mut().find(|k| k.host == host && k.port == port)?;
+    (!std::mem::take(&mut k.doubt)).then_some(k.addr)
+}
+
+fn doubt(host: &str, port: u16) {
+    let mut all = known();
+    if let Some(k) = all.iter_mut().find(|k| k.host == host && k.port == port) {
+        k.doubt = true;
+    }
+}
+
+fn remember(host: &str, port: u16, addr: SocketAddr) {
+    let mut all = known();
+    all.retain(|k| k.host != host || k.port != port);
+    if all.len() >= KNOWN_MAX {
+        all.remove(0);
+    }
+    all.push(Known {
+        host: host.to_string(),
+        port,
+        addr,
+        worked: Instant::now(),
+        doubt: false,
+    });
+}
+
+/// A TCP connection to `url`'s server: where it was last time, else every address the name
+/// has, in order (an IPv6 one that doesn't answer falls to IPv4).
+fn reach(url: &Url, timeout: Duration) -> Result<TcpStream> {
+    let (host, port) = (url.host.as_str(), url.port);
+    if let Some(addr) = remembered(host, port) {
+        match TcpStream::connect_timeout(&addr, timeout) {
+            Ok(sock) => {
+                remember(host, port, addr);
+                return Ok(sock);
+            }
+            Err(e) => {
+                doubt(host, port);
+                // No answer at all: the line may be out. Whoever tries next asks for the name.
+                if e.kind() == std::io::ErrorKind::TimedOut {
+                    return Err(e.into());
+                }
+            }
         }
     }
-    let sock = sock?;
+    let mut last = Error::Http(format!("no address for {host}"));
+    for addr in (host, port).to_socket_addrs()? {
+        match TcpStream::connect_timeout(&addr, timeout) {
+            Ok(sock) => {
+                remember(host, port, addr);
+                return Ok(sock);
+            }
+            Err(e) => last = e.into(),
+        }
+    }
+    Err(last)
+}
+
+/// Opens a connection to `url`'s server, then TLS for https. `connected` sees the TCP socket
+/// as soon as there is one, so a handshake that hangs can be cut off too.
+fn connect(url: &Url, timeout: Duration, connected: &mut dyn FnMut(&TcpStream)) -> Result<Conn> {
+    let sock = reach(url, timeout)?;
     connected(&sock);
     sock.set_nodelay(true)?;
     if !url.tls {
@@ -302,12 +369,13 @@ fn pool_put(key: PoolKey, body: BufReader<Conn>) {
     p.push((key, body, Instant::now()));
 }
 
-/// The newest idle connection to `key`'s server that is still open.
+/// An idle connection to `key`'s server that is still open: the one unused for longest, so that
+/// they all stay in use and none grows too old.
 fn pool_take(key: &PoolKey) -> Option<BufReader<Conn>> {
     loop {
         let (body, at) = {
             let mut p = pool();
-            let i = p.iter().rposition(|(k, _, _)| k == key)?;
+            let i = p.iter().position(|(k, _, _)| k == key)?;
             let (_, body, at) = p.remove(i);
             (body, at)
         };
@@ -407,6 +475,8 @@ pub struct Request<'a> {
     pub to: Option<u64>,
     pub connect_timeout: Duration,
     pub read_timeout: Duration,
+    /// Only over a new connection: one kept open may have died without a word.
+    pub fresh: bool,
 }
 
 /// What a request got back: the body, or where the file moved to.
@@ -416,23 +486,14 @@ pub enum Reply {
 }
 
 impl Request<'_> {
-    /// Sends the request; a redirect is an error here (only opening follows them).
-    /// `connected` sees the socket as soon as there is one, to abort it from elsewhere.
-    pub fn send(&self, connected: impl FnMut(&TcpStream)) -> Result<Response> {
-        match self.exchange(connected)? {
-            Reply::Body(r) => Ok(r),
-            Reply::Moved(to) => Err(Error::Http(format!("moved to {to}"))),
-        }
-    }
-
     /// Sends the request on an idle connection to the server when there is one, else on a
     /// new one. An idle connection the server closed meanwhile fails before any answer; the
     /// request then goes again on a new connection.
     pub fn exchange(&self, mut connected: impl FnMut(&TcpStream)) -> Result<Reply> {
         let key = PoolKey::of(self.url);
-        if let Some(body) = pool_take(&key) {
+        if let Some(body) = pool_take(&key).filter(|_| !self.fresh) {
             connected(body.get_ref().tcp());
-            match self.exchange_on(body, &key) {
+            match self.exchange_on(body, &key, true) {
                 // Gone before answering: the server had closed it. A timeout is a slow server.
                 Err(Error::Io(e))
                     if !matches!(
@@ -445,10 +506,10 @@ impl Request<'_> {
             }
         }
         let conn = connect(self.url, self.connect_timeout, &mut connected)?;
-        self.exchange_on(BufReader::with_capacity(256 * 1024, conn), &key)
+        self.exchange_on(BufReader::with_capacity(256 * 1024, conn), &key, false)
     }
 
-    fn exchange_on(&self, mut body: BufReader<Conn>, key: &PoolKey) -> Result<Reply> {
+    fn exchange_on(&self, mut body: BufReader<Conn>, key: &PoolKey, kept: bool) -> Result<Reply> {
         let sock = body.get_ref().tcp();
         sock.set_read_timeout(Some(self.read_timeout))?;
         sock.set_write_timeout(Some(self.connect_timeout))?;
@@ -544,7 +605,7 @@ impl Request<'_> {
             return Err(Error::Http("chunked body on a media file".into()));
         }
         let length = length.ok_or_else(|| Error::Http("no Content-Length".into()))?;
-        let (start, total) = match (status, content_range) {
+        let total = match (status, content_range) {
             (206, Some((s, e, t))) => {
                 // Exactly the bytes asked for, or the reader would take one place for another.
                 let fits = s == self.from
@@ -559,16 +620,15 @@ impl Request<'_> {
                         self.from
                     )));
                 }
-                (s, t)
+                t
             }
             (206, None) => return Err(Error::Http("206 without Content-Range".into())),
-            _ => (0, Some(length)),
+            _ => Some(length),
         };
         Ok(Reply::Body(Response {
-            start,
-            length,
             total,
             ranges: status == 206 || accepts_ranges,
+            kept,
             body: Some(body),
             left: length,
             reuse: keep.then(|| key.clone()),
@@ -596,6 +656,22 @@ pub fn abort(sock: &TcpStream) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_server_reached_before_is_found_without_asking_for_its_name() {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = server.local_addr().unwrap();
+        // A name nobody can look up, as when the internet is out.
+        let url = Url::parse(&format!("http://films.invalid:{}/f", at.port())).unwrap();
+        let soon = Duration::from_secs(2);
+        remember(&url.host, url.port, at);
+        assert_eq!(reach(&url, soon).unwrap().peer_addr().unwrap(), at);
+        // It didn't answer: one connection asks for the name, the next tries there again.
+        doubt(&url.host, url.port);
+        assert_eq!(remembered(&url.host, url.port), None);
+        assert_eq!(remembered(&url.host, url.port), Some(at));
+        assert_eq!(remembered(&url.host, url.port + 1), None);
+    }
 
     #[test]
     fn parses_urls() {

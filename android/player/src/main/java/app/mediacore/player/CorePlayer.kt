@@ -92,6 +92,10 @@ class CorePlayer(
     var networkTrouble = false
         private set
 
+    /** The server is there but waits for the film itself (TorBox or the internet is slow or gone); it keeps trying. */
+    var filmLate = false
+        private set
+
     /**
      * Receives Core Player's diagnostics report (JSON) for each playback attempt, on the main thread: at the first
      * picture, every [DIAG_EVERY_MS] while the session lives, and once more as it closes (failed or not). The app sends
@@ -721,6 +725,7 @@ class CorePlayer(
         }
         s.handle = 0L
         networkTrouble = false
+        filmLate = false
         main.removeCallbacks(diagTick)
         // The attempt's last report, saying how it ended, while the engine can still tell.
         reportDiag(h, closing = true)
@@ -814,7 +819,10 @@ class CorePlayer(
                     reportDiag(s.handle, closing = false)
                 }
             }
-            EV_NETWORK -> networkTrouble = j.optBoolean("trouble")
+            EV_NETWORK -> {
+                networkTrouble = j.optBoolean("trouble")
+                filmLate = j.optBoolean("film_late")
+            }
             EV_ERROR -> s.lastError = j.optString("kind") to j.optString("message")
             EV_TRACKS -> {
                 s.audio = j.idOr("audio")

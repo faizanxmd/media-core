@@ -7,6 +7,7 @@ use crate::common;
 use crate::util;
 
 use core_engine::catalog::path_id;
+use core_engine::films::Place;
 use core_engine::json::Value;
 use core_engine::{CacheSettings, Config, Handle};
 use coreplayer::container::Demuxer;
@@ -305,8 +306,54 @@ fn torbox_progress_lands_in_the_v2_library_and_never_in_watch_json() {
         std::fs::read_to_string(s.state.join("watch.json")).unwrap(),
         v1
     );
-    assert!(!s.state.join("thumbs").read_dir().unwrap().any(|_| true));
+    assert!(!s.state.join("thumbs").exists());
     drop(s.lib);
+}
+
+/// Every id of a film finds the same place: the copy in the library once there is one, else
+/// TorBox. TorBox's exact place always means TorBox.
+#[test]
+fn a_copy_on_this_disk_goes_before_torbox() {
+    use core_engine::films::Place;
+    let s = setup(true, |_| {});
+    let app = s.core.app();
+    let id = cloud_film(&s).s("id").to_string();
+    let Place::TorBox { torrent, file } = app.place(&id).unwrap() else {
+        panic!("only TorBox has it");
+    };
+    let (tb, exact) = (
+        format!("tb_{torrent}_{file}"),
+        format!("torbox/{torrent}/{file}"),
+    );
+    let at_torbox = Place::TorBox { torrent, file };
+    for what in [&id, &tb, &exact] {
+        assert_eq!(app.place(what).unwrap(), at_torbox, "{what}");
+    }
+
+    // A copy arrives.
+    let rel = "Movies/Kept Film (2021)/Kept Film (2021).mkv";
+    s.lib.add("clip.mkv", rel);
+    let path = s.lib.root.join(rel);
+    let film = app.library.resolve_v1_id(&id).unwrap().unwrap().file;
+    app.library
+        .promote_file_to_local_permanent(&film.unwrap().id, path.to_str().unwrap(), rel)
+        .unwrap();
+    let here = Place::Disk(path.canonicalize().unwrap());
+    for what in [&id, &tb, rel] {
+        assert_eq!(app.place(what).unwrap(), here, "{what}");
+    }
+    assert_eq!(app.place(&exact).unwrap(), at_torbox);
+    let r = get(s.api(), &format!("/api/v1/stream/{id}?dl=1"), Some(KEY));
+    assert!(r.status == 200 && r.body == std::fs::read(data("clip.mkv")).unwrap());
+
+    // An id is never a path, and nothing outside the library has a place.
+    assert_eq!(app.place_of_id(rel), None);
+    for bad in ["../outside.mkv", "cloud_nothing", "Movies"] {
+        assert!(
+            matches!(app.place(bad), Err(coreplayer::Error::Refused(_))),
+            "{bad}"
+        );
+    }
 }
 
 #[test]
@@ -590,10 +637,99 @@ fn v2_scrub_strips_for_library_and_cloud_files() {
     }
     // Done once: the next pass has nothing to do.
     assert_eq!(app.generate_thumbs_v2(&|| false), 0);
-    // v1's strip folder is untouched.
-    assert!(!s.state.join("thumbs").read_dir().unwrap().any(|_| true));
+    // Nothing goes to v1's strip folder.
+    assert!(!s.state.join("thumbs").exists());
     drop(s.lib);
 }
+
+/// Asks for the film TorBox holds as 7/3 to be kept, and gives back the job's id.
+fn keep(s: &Setup) -> String {
+    let ask = r#"{"torrent_id":7,"file_id":3,"kind":"movie","title":"Made Up Film","year":2021}"#;
+    let r = post_json(s.api(), "/api/torbox/download", Some(ADMIN), ask);
+    assert_eq!(r.status, 200, "{}", r.text());
+    r.json().get("job").unwrap().s("id").to_string()
+}
+
+#[test]
+fn a_kept_film_is_the_same_film_once_it_is_in_the_library() {
+    let s = setup(true, |_| {});
+    let app = s.core.app();
+    let id = cloud_film(&s).s("id").to_string();
+    let before = app.library.resolve_v1_id(&id).unwrap().unwrap().file;
+    let before = before.unwrap().id;
+    let body = format!(r#"{{"id":"{id}","pos":600000,"dur":6000000}}"#);
+    post_json(s.api(), "/api/v1/progress", Some(KEY), &body);
+
+    let job = keep(&s);
+    assert_eq!(keep(&s), job, "asked twice, kept once");
+    let of = || app.ingest.list().into_iter().find(|j| j.id == job).unwrap();
+    // Paused, it waits; then it goes on. While somebody has it open it doesn't leave.
+    app.poll_ingest();
+    let act = |what: &str| {
+        let r = post_json(
+            s.api(),
+            &format!("/api/jobs/{job}/{what}"),
+            Some(ADMIN),
+            "{}",
+        );
+        assert_eq!(r.status, 200, "{}", r.text());
+    };
+    act("pause");
+    app.poll_ingest();
+    assert_eq!(of().state, "paused");
+    act("resume");
+    let place = app.place("torbox/7/3").unwrap();
+    let watching = app.open(&place, coreplayer::io::Who::Watching).unwrap();
+    let whole = || {
+        app.poll_ingest();
+        of().done_bytes == CLOUD_SIZE
+    };
+    wait_until("all of it", 60, whole);
+    app.poll_ingest();
+    assert_eq!(of().state, "downloading");
+    drop(watching);
+    wait_until("it is in the library", 20, || app.poll_ingest());
+
+    let done = of();
+    assert_eq!((done.state.as_str(), done.placed.len()), ("done", 1));
+    let file = s.lib.root.join(&done.placed[0]);
+    assert!(std::fs::read(&file).unwrap() == s.padded.bytes(0, CLOUD_SIZE - 1));
+    assert!(!s.lib.root.join(".incoming").join(&job).exists());
+    // The same film, on this disk now, where they were in it.
+    let now = app
+        .library
+        .resolve_v1_id(&path_id(&done.placed[0]))
+        .unwrap();
+    assert_eq!(now.unwrap().file.unwrap().id, before);
+    let canon = file.canonicalize().unwrap();
+    assert_eq!(app.place(&id).unwrap(), Place::Disk(canon));
+    let page = get(s.api(), &format!("/api/v1/item/{id}"), Some(KEY)).json();
+    let watch = page.get("item").unwrap().get("watch").unwrap();
+    assert_eq!(watch.n("pos"), 600000.0, "{}", page.to_json());
+    let movies = get(s.api(), "/api/v1/movies", Some(KEY)).json();
+    let items = movies.get("items").unwrap().arr();
+    let same = items.iter().filter(|v| v.s("title") == "Made Up Film");
+    assert_eq!(same.count(), 1);
+}
+
+#[test]
+fn a_cancelled_keep_leaves_nothing_behind() {
+    let s = setup(true, |_| {});
+    let app = s.core.app();
+    let job = keep(&s);
+    app.poll_ingest();
+    let r = post_json(
+        s.api(),
+        &format!("/api/jobs/{job}/cancel"),
+        Some(ADMIN),
+        "{}",
+    );
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert!(!app.poll_ingest());
+    assert_eq!(app.ingest.list()[0].state, "cancelled");
+    assert!(!s.lib.root.join(".incoming").join(&job).exists());
+}
+
 fn audit_post(s: &Setup, id: &str, pos: i64) -> Value {
     let body = format!(r#"{{"id":"{id}","pos":{pos},"dur":6000000,"session":"audit","seq":1}}"#);
     let r = post_json(s.api(), "/api/v1/progress", Some(KEY), &body);
@@ -875,20 +1011,25 @@ fn audit_cloud_show() {
 
 #[test]
 fn audit_cache_ownership() {
-    use coreplayer::io::{ByteSource, CacheConfig, CacheKey, CacheManager, ReadTier};
+    use coreplayer::io::{ByteSource, CacheKey, House, HouseConfig, HttpOptions, Who};
     let lib = Library::new();
     let dir = lib.dir.join("shared");
     touch(&dir, "notes.map", b"user map");
     touch(&dir, "archive.data", &vec![42; 524288]);
-    let mut cfg = CacheConfig::new(&dir);
-    cfg.max_bytes = 524288;
-    cfg.min_free_bytes = 0;
-    let m = CacheManager::new(cfg);
+    let m = House::new(HouseConfig {
+        max_bytes: 524288,
+        min_free_bytes: 0,
+        ..HouseConfig::new(&dir)
+    });
     let cdn = common::serve(Arc::new(vec![9u8; 524288]), common::Mood::Good);
-    let file = m.open(CacheKey::new("audit", 524288), &cdn.url).unwrap();
-    let src = file.open_source(ReadTier::ProbeOrThumb);
+    let key = CacheKey::new("audit", 524288);
+    let file = m
+        .open(key.clone(), &cdn.url, HttpOptions::default())
+        .unwrap();
+    let src = file.reader(Who::Looking);
     assert!(src.read_at(0, &mut [0u8; 1024]).unwrap() > 0);
-    file.flush(Duration::from_secs(3));
+    drop((src, file));
+    assert!(m.wait_closed(&key, Duration::from_secs(3)));
     assert_eq!(
         (
             dir.join("notes.map").exists(),
@@ -901,15 +1042,16 @@ fn audit_cache_ownership() {
 
 #[test]
 fn audit_cache_throughput() {
-    use coreplayer::io::{ByteSource, CacheConfig, CacheKey, CacheManager, ReadTier};
+    use coreplayer::io::{ByteSource, CacheKey, House, HouseConfig, HttpOptions, Who};
     let lib = Library::new();
-    let cfg = CacheConfig::new(lib.dir.join("speed"));
-    let m = CacheManager::new(cfg);
+    let m = House::new(HouseConfig::new(lib.dir.join("speed")));
     let pattern = Arc::new(common::pattern(48 << 20));
     let cdn = common::serve(pattern.clone(), common::Mood::Trickles(9_000_000));
     let key = CacheKey::new("speed", pattern.len() as u64);
-    let file = m.open(key.clone(), &cdn.url).unwrap();
-    let src = file.open_source(ReadTier::Playback);
+    let file = m
+        .open(key.clone(), &cdn.url, HttpOptions::default())
+        .unwrap();
+    let src = file.reader(Who::Watching);
     let start = Instant::now();
     let mut off = 0;
     let mut block = vec![0u8; 65536];
@@ -925,13 +1067,12 @@ fn audit_cache_throughput() {
         (off as f64) * 8. / start.elapsed().as_secs_f64() / 1e6,
         cdn.asked.lock().unwrap().len()
     );
-    assert!(file.flush(Duration::from_secs(5)));
     drop(src);
     drop(file);
     assert!(m.wait_closed(&key, Duration::from_secs(5)));
     let count = cdn.asked.lock().unwrap().len();
-    let file = m.open(key, &cdn.url).unwrap();
-    let src = file.open_source(ReadTier::ProbeOrThumb);
+    let file = m.open(key, &cdn.url, HttpOptions::default()).unwrap();
+    let src = file.reader(Who::Looking);
     let start = Instant::now();
     for mib in [22usize, 4, 30, 8, 2, 21, 17, 26] {
         let x = mib << 20;
@@ -1461,4 +1602,17 @@ fn a_settled_scrub_warms_the_cache_where_it_rests() {
     d.read().unwrap();
     std::thread::sleep(AHEAD_SETTLE * 3);
     assert_eq!(warmed(), 1);
+}
+
+#[test]
+fn the_player_can_ask_which_copies_a_film_has() {
+    let s = setup(false, |_| {});
+    let item = cloud_film(&s);
+    let ask = |id: &str| get(s.api(), &format!("/api/v1/copies/{id}"), Some(KEY)).json();
+    let copies = ask(item.s("id"));
+    let copies = copies.get("copies").unwrap().arr();
+    assert_eq!(copies.len(), 1);
+    assert_eq!(copies[0].s("id"), item.s("id"));
+    assert_eq!(copies[0].get("asked").and_then(Value::bool), Some(true));
+    assert!(ask("nothing").get("copies").unwrap().arr().is_empty());
 }

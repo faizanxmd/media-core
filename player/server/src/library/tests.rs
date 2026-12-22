@@ -1013,3 +1013,80 @@ fn concurrent_callers_share_one_connection() {
         assert_eq!(s.pos_ms, 124_000);
     }
 }
+
+#[test]
+fn a_film_deleted_from_torbox_leaves_no_ghost_of_its_cached_part() {
+    let lib = Library::open_in_memory().unwrap();
+    lib.sync_torbox_torrents(&cloud_torrents(501), &HashMap::new())
+        .unwrap();
+    let film = lib.titles(TitleKind::Movie).unwrap().remove(0);
+    let file = sole_file(&lib, &film.id);
+    lib.upsert_sparse_cache(&file.id, "cache/copper", 4 * GB as i64)
+        .unwrap();
+
+    let removed = lib.prune_torbox_torrent(501).unwrap();
+    assert!(removed.iter().any(|(id, _)| *id == file.id));
+    assert!(lib.titles(TitleKind::Movie).unwrap().is_empty());
+    // A player that still had it open says what it holds, too late.
+    assert!(lib
+        .upsert_sparse_cache(&file.id, "cache/copper", 1)
+        .is_err());
+
+    // One that is in the library too stays, without the cached part.
+    lib.sync_torbox_torrents(&cloud_torrents(501), &HashMap::new())
+        .unwrap();
+    let film = lib.titles(TitleKind::Movie).unwrap().remove(0);
+    let file = sole_file(&lib, &film.id);
+    lib.upsert_sparse_cache(&file.id, "cache/copper", 4 * GB as i64)
+        .unwrap();
+    let rel = "Movies/Copper Sky (2022)/Copper Sky (2022).mkv";
+    lib.promote_file_to_local_permanent(&file.id, &format!("/srv/media/{rel}"), rel)
+        .unwrap();
+    assert!(lib.prune_torbox_torrent(501).unwrap().is_empty());
+    lib.upsert_sparse_cache(&file.id, "cache/copper", 4 * GB as i64)
+        .unwrap();
+    let kinds: Vec<_> = lib.locations(&file.id).unwrap();
+    let kinds: Vec<_> = kinds.iter().map(|l| l.kind).collect();
+    assert_eq!(kinds, [StorageKind::LocalPermanent]);
+}
+
+#[test]
+fn every_playable_copy_of_a_film_is_listed_heaviest_first() {
+    let lib = Library::open_in_memory().unwrap();
+    let hd = "1111111111111111111111111111111111111111";
+    let uhd = "2222222222222222222222222222222222222222";
+    let cloud = |with_hd: bool| {
+        let mut all = vec![torrent(
+            12,
+            uhd,
+            "Iron Meadow 2019 2160p",
+            &[(0, "Iron.Meadow.2019.2160p.WEB-DL.mkv", 24 * GB)],
+        )];
+        if with_hd {
+            let file = (0, "Iron.Meadow.2019.1080p.WEB-DL.mkv", 4 * GB);
+            all.push(torrent(11, hd, "Iron Meadow 2019 1080p", &[file]));
+        }
+        all
+    };
+    lib.sync_torbox_torrents(&cloud(true), &HashMap::new())
+        .unwrap();
+    let light = lib.resolve_v1_id("tb_11_0").unwrap().unwrap().title;
+    let heavy = lib.resolve_v1_id("tb_12_0").unwrap().unwrap().title;
+    assert_eq!(light.id, heavy.id);
+
+    let copies = lib.v1_copies(Some("pat"), "tb_11_0").unwrap();
+    let sizes: Vec<_> = copies.iter().map(|c| c.n("size") as u64).collect();
+    assert_eq!(sizes, [24 * GB, 4 * GB]);
+    let asked: Vec<_> = copies.iter().map(|c| c.get("asked").is_some()).collect();
+    assert_eq!(asked, [false, true]);
+    // Each is asked for, and played, by an id of its own.
+    for c in &copies {
+        let same = lib.resolve_v1_id(c.s("id")).unwrap().unwrap();
+        assert_eq!(same.file.unwrap().size_bytes as f64, c.n("size"));
+    }
+
+    lib.sync_torbox_torrents(&cloud(false), &HashMap::new())
+        .unwrap();
+    assert_eq!(lib.v1_copies(None, "tb_12_0").unwrap().len(), 1);
+    assert!(lib.v1_copies(None, "nothing").unwrap().is_empty());
+}

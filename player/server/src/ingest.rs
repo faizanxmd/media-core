@@ -1,5 +1,5 @@
-//! Clean download ingest: `aria2c` download → optional `7z` unpack → atomic library
-//! placement with full rollback. Zero `ffmpeg`, zero Light copies, zero file rewrites:
+//! Clean download ingest: a link by `aria2c`, or a film from TorBox that finishes arriving
+//! (`keeps`) → optional `7z` unpack → atomic library placement with full rollback. Zero `ffmpeg`, zero Light copies, zero file rewrites:
 //! once a file lands, it plays immediately over `core://`.
 
 use crate::aria2::Aria2;
@@ -7,6 +7,7 @@ use crate::auth::rand_hex;
 use crate::catalog::{ext, write_atomic_private, Catalog, Kind, VIDEO_EXT};
 use crate::events::Events;
 use crate::json::{self, Value};
+use crate::keeps::Keeps;
 use crate::names::{ep_parts, guess_release, norm_title, split_title_year};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -19,6 +20,8 @@ const ARCHIVE_EXT: &[&str] = &["zip", "rar", "7z"];
 const SUB_EXT: &[&str] = &["srt", "vtt", "ass", "ssa"];
 /// Progress-only (bytes/speed) updates are persisted at most this often to avoid 1-Hz fsync storms.
 const PROGRESS_SAVE_EVERY: Duration = Duration::from_secs(30);
+/// Stands in a job's `gid` when `keeps` sees to it instead of aria2.
+const KEPT: &str = "kept";
 
 #[derive(Clone, Debug)]
 pub struct Job {
@@ -127,6 +130,10 @@ impl Job {
         )
     }
 
+    fn is_kept(&self) -> bool {
+        self.gid == KEPT
+    }
+
     fn pollable(&self) -> bool {
         !self.gid.is_empty() && matches!(self.state.as_str(), "queued" | "downloading" | "paused")
     }
@@ -161,6 +168,8 @@ pub struct Ingest {
     load_error: Option<String>,
     retry_save: AtomicBool,
     aria: Option<Aria2>,
+    /// Films from TorBox, when there is a cache to keep them from.
+    keeps: Option<Keeps>,
     /// Serialises atomic writes to `jobs.json` without holding `queue` across `fsync`.
     /// Lock ordering: always acquire `save_mu` before `queue`.
     save_mu: Mutex<()>,
@@ -202,6 +211,7 @@ impl Ingest {
             load_error,
             retry_save: AtomicBool::new(false),
             aria,
+            keeps: None,
             save_mu: Mutex::new(()),
             queue: Mutex::new(Queue {
                 jobs: loaded,
@@ -245,8 +255,14 @@ impl Ingest {
         self.load_error.as_deref()
     }
 
-    pub fn has_aria2(&self) -> bool {
-        self.aria.is_some()
+    /// Films from TorBox are kept from now on instead of downloaded by aria2.
+    pub fn keep_films(&mut self, keeps: Keeps) {
+        self.keeps = Some(keeps);
+    }
+
+    /// There is something that can download.
+    pub fn works(&self) -> bool {
+        self.aria.is_some() || self.keeps.is_some()
     }
 
     pub fn aria2_ok(&self) -> bool {
@@ -267,10 +283,11 @@ impl Ingest {
 
     /// Queues a download via `aria2c` into `<library>/.incoming/<job_id>/`.
     pub fn add_job(&self, req: NewJob) -> Result<Job, (u16, String)> {
-        let Some(aria) = &self.aria else {
+        let kept = self.keeps.is_some() && req.source.starts_with("torbox:");
+        if !kept && self.aria.is_none() {
             return Err((503, "aria2c is not configured".into()));
-        };
-        if req.url.trim().is_empty() {
+        }
+        if req.url.trim().is_empty() && !kept {
             return Err((400, "url is required".into()));
         }
         // Only a link: what it is gets worked out from the files once they're here.
@@ -302,11 +319,10 @@ impl Ingest {
             let _save = self.save_mu.lock().unwrap_or_else(|p| p.into_inner());
             let (job, incoming, bytes) = {
                 let mut g = self.lock();
-                if let Some(job) = g
-                    .jobs
-                    .iter()
-                    .find(|j| j.is_active() && j.url == req.url.trim())
-                {
+                if let Some(job) = g.jobs.iter().find(|j| {
+                    let same = !req.source.is_empty() && j.source == req.source;
+                    j.is_active() && (same || j.url == req.url.trim())
+                }) {
                     return Ok(job.clone());
                 }
                 let id = format!("j_{}", rand_hex(6));
@@ -315,6 +331,9 @@ impl Ingest {
                 // aria2 accepts a caller-chosen 16-digit hexadecimal GID. Record it
                 // before submission so a lost reply or restart needs only tellStatus.
                 let gid = loop {
+                    if kept {
+                        break KEPT.into();
+                    }
                     let id = rand_hex(8);
                     if id != "0000000000000000" {
                         break id;
@@ -357,6 +376,11 @@ impl Ingest {
             }
             (job, incoming)
         };
+        let Some(aria) = self.aria.as_ref().filter(|_| !kept) else {
+            // The next poll opens it.
+            self.lock().busy.remove(&job.id);
+            return Ok(job);
+        };
         let result = aria.submit(&job.url, &incoming, None, Some(&job.gid));
         self.lock().busy.remove(&job.id);
         match result {
@@ -379,9 +403,6 @@ impl Ingest {
 
     /// Runs an action (`pause`, `resume`, `cancel`) on a job.
     pub fn action(&self, id: &str, act: &str) -> Result<Job, (u16, String)> {
-        let Some(aria) = &self.aria else {
-            return Err((503, "aria2c is not configured".into()));
-        };
         if !matches!(act, "pause" | "resume" | "cancel") {
             return Err((400, "unknown action (use pause, resume or cancel)".into()));
         }
@@ -392,17 +413,35 @@ impl Ingest {
         if !job.pollable() {
             return Err((409, "download is already being imported or finished".into()));
         }
-        let gid = job.gid.clone();
+        let (gid, kept) = (job.gid.clone(), job.is_kept());
+        if !kept && self.aria.is_none() {
+            return Err((503, "aria2c is not configured".into()));
+        }
         if !g.busy.insert(id.to_string()) {
             return Err((409, "download command in progress".into()));
         }
         drop(g);
-        let result = match act {
-            "pause" => aria.pause(&gid).map(|_| "paused"),
-            "resume" => aria.unpause(&gid).map(|_| "downloading"),
-            "cancel" => aria.remove(&gid).map(|_| "cancelled"),
-            _ => unreachable!(),
+        let aria = self.aria.as_ref().filter(|_| !kept);
+        let done = match (act, aria, &self.keeps) {
+            ("pause", Some(aria), _) => aria.pause(&gid),
+            ("resume", Some(aria), _) => aria.unpause(&gid),
+            ("cancel", Some(aria), _) => aria.remove(&gid),
+            ("pause", _, Some(keeps)) => {
+                keeps.pause(id);
+                Ok(())
+            }
+            ("cancel", _, Some(keeps)) => {
+                keeps.cancel(id);
+                Ok(())
+            }
+            // The next poll carries it on.
+            _ => Ok(()),
         };
+        let result = done.map(|()| match act {
+            "pause" => "paused",
+            "resume" => "downloading",
+            _ => "cancelled",
+        });
         let out = {
             let _save = self.save_mu.lock().unwrap_or_else(|p| p.into_inner());
             let (out, bytes) = {
@@ -425,7 +464,9 @@ impl Ingest {
         };
         if act == "cancel" {
             let _ = std::fs::remove_dir_all(self.incoming_dir(&out.id));
-            let _ = aria.forget_result(&out.gid);
+            if let Some(aria) = aria {
+                let _ = aria.forget_result(&out.gid);
+            }
         }
         Ok(out)
     }
@@ -461,16 +502,14 @@ impl Ingest {
         Ok(removed)
     }
 
-    /// Polls `aria2` for active jobs and places any completed downloads into the library.
+    /// Asks how the active jobs are doing and places any completed downloads into the library.
     /// Returns `true` if at least one job finished placing new files (caller should refresh catalog).
     pub fn poll_once(&self) -> bool {
-        self.poll_with_refresh(|| {})
+        self.poll_with_refresh(|_, _| {})
     }
 
-    pub(crate) fn poll_with_refresh(&self, refresh: impl Fn()) -> bool {
-        let Some(aria) = &self.aria else {
-            return false;
-        };
+    /// `refresh` is told of each job whose files (paths inside the library) were just placed.
+    pub(crate) fn poll_with_refresh(&self, refresh: impl Fn(&Job, &[String])) -> bool {
         // Terminal jobs have no more status polls to trigger another save.
         if self.retry_save.load(Ordering::Relaxed) && self.save_current().is_err() {
             return false;
@@ -480,12 +519,20 @@ impl Ingest {
             g.jobs
                 .iter()
                 .filter(|j| j.pollable() && !g.busy.contains(&j.id))
-                .map(|j| (j.id.clone(), j.gid.clone(), j.state.clone()))
+                .cloned()
                 .collect()
         };
         let mut placed_any = false;
-        for (id, gid, state) in snapshot {
-            let st = match aria.tell_status(&gid) {
+        for job in snapshot {
+            let answer = match (&self.keeps, &self.aria) {
+                (Some(keeps), _) if job.is_kept() => {
+                    Ok(keeps.status(&job, &self.incoming_dir(&job.id)))
+                }
+                (_, Some(aria)) if !job.is_kept() => aria.tell_status(&job.gid),
+                _ => continue,
+            };
+            let Job { id, gid, state, .. } = job;
+            let st = match answer {
                 Ok(st) => st,
                 Err(e) if e == format!("GID {gid} is not found") => crate::aria2::AriaStatus {
                     status: "error".into(),
@@ -566,8 +613,8 @@ impl Ingest {
                 let incoming = self.incoming_dir(&job.id);
                 let result = place_downloaded_as(&self.root, &incoming, &job);
                 // Clients reload the catalog immediately on seeing "done".
-                if result.is_ok() {
-                    refresh();
+                if let Ok((placed, _)) = &result {
+                    refresh(&job, placed);
                 }
                 let done = {
                     let mut g = self.lock();
@@ -596,7 +643,9 @@ impl Ingest {
                 if let Some(done) = done {
                     if self.save_current().is_ok() && done {
                         let _ = std::fs::remove_dir_all(&incoming);
-                        let _ = aria.forget_result(&job.gid);
+                        if let Some(aria) = self.aria.as_ref().filter(|_| !job.is_kept()) {
+                            let _ = aria.forget_result(&job.gid);
+                        }
                     }
                 }
             }

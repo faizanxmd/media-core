@@ -93,6 +93,8 @@ struct State {
     interrupts: u64,
     /// When the last frame arrived.
     last_in: Instant,
+    /// The server is waiting for the film itself.
+    server_waits: bool,
     stats: SourceStats,
     rate_at: Instant,
     rate_bytes: u64,
@@ -128,6 +130,7 @@ impl CoreStreamSource {
                 cancelled: false,
                 interrupts: 0,
                 last_in: now,
+                server_waits: false,
                 stats: SourceStats::default(),
                 rate_at: now,
                 rate_bytes: 0,
@@ -245,6 +248,9 @@ impl State {
 }
 
 impl ByteSource for CoreStreamSource {
+    fn waits_upstream(&self) -> bool {
+        self.lock().server_waits
+    }
     fn len(&self) -> Option<u64> {
         None
     }
@@ -467,6 +473,7 @@ impl CoreStreamDemuxer {
             st.clear_kept();
             st.keep = None;
             st.last_in = Instant::now();
+            st.server_waits = false;
             st.selected = self.selected.clone();
             if reconnect {
                 st.stats.reconnects += 1;
@@ -485,6 +492,9 @@ impl CoreStreamDemuxer {
             .map_err(Error::Io)?;
         self.conn = Some(epoch);
         self.started = false;
+        if features & proto::FEATURE_WAITS != 0 {
+            self.send(&ClientMsg::TellWaits)?;
+        }
         Ok(())
     }
 
@@ -929,6 +939,7 @@ fn read_loop(src: Arc<CoreStreamSource>, epoch: u64, sock: TcpStream) {
             }
         };
         st.count(n);
+        st.server_waits = matches!(msg, ServerMsg::Waiting);
         match msg {
             ServerMsg::Packet { gen, packet } => loop {
                 if st.epoch != epoch || src.stopped(&st) {

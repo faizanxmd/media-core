@@ -485,7 +485,7 @@ fn cleanup_follows_a_durable_success_only() {
         std::thread::scope(|scope| {
             let poll = scope.spawn(|| {
                 let refreshed = std::cell::Cell::new(false);
-                let placed = ingest.poll_with_refresh(|| {
+                let placed = ingest.poll_with_refresh(|_, _| {
                     assert_eq!(ingest.list()[0].state, "placing");
                     refreshed.set(true);
                 });

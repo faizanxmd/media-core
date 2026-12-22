@@ -1,6 +1,15 @@
 # Changelog
 
 ## [Unreleased]
+- TorBox films: one planner now decides what to fetch for everyone in the house. The place on screen comes first, then what plays next, then scrub pictures and copies. Far jumps start in about a second instead of three on a 100 Mbps line, and a skip that is already on disk is instant.
+- TorBox films: when TorBox goes quiet, playback waits and keeps trying instead of stopping with an error, and the TV and Mac say they are waiting for the internet.
+- TorBox films carry on sooner after the internet drops out: the engine remembers where TorBox's servers are instead of looking them up again each time.
+- TV: the connection check in Settings says up to which bitrate files play well, instead of only "too slow".
+- Scrub pictures of TorBox films arrive roughly first, a few across the whole film and then the ones between, and show up while you watch. Until a place has its own picture, one from nearby stands in while you scrub.
+- Keeping a TorBox film on the server finishes the part already streamed instead of downloading it again, and it stays the same title with its progress and scrub pictures.
+- Phone: a quality button in the player lists the other copies of the title. Picking one carries on from the same place when it is the same cut.
+- A film deleted from TorBox no longer lingers in the library because part of it was cached.
+- Release checks no longer compete with the film being watched, and the black-bar check now measures (HDR films included); before, it never gave an answer.
 - Cloud films build their scrub previews from the keyframes playback already downloads, so watched parts need no second download and the background worker only fills in the rest.
 - New local and cloud files wake the background preview worker. TV and phone refresh partial previews on later plays and check for newly available pictures on the first scrub.
 - Core Player and engine keep prepared sessions ready for Play while letting background work and other viewers use the connection to the cloud. Playback diagnostics record when a prewarm rests and when Play takes over.
@@ -8,7 +17,6 @@
 - TV and phone: scrubbing now uses live previews in gaps in a partial strip, shows times for black frames, and snaps only to a decoded preview.
 - TV and phone: when a scrub through a cloud film rests for a moment, the engine fetches the part of the film where it rests into its cache in the background, including while you scrub with thumbnails, so landing there starts sooner. A later rest or a jump calls off what is left of the earlier fetch. It never moves the playhead or watch progress.
 - Core Player: after a confirmed cache miss or slow jump outside the player buffer, show the first picture immediately and load more before playing to reduce freezes just after the jump.
-- Engine: cloud playback reads further ahead when the film's measured bitrate is close to the connection's speed or after the player runs dry (up to 128 MB, or the memory buffer without a disk cache). When the disk cache is full, thumbnail and probe chunks are cleared first, keeping watched parts and resume points of older films longer.
 - Web manager: open shows by season, check season packs in TorBox and queue verified episodes together. Save cloud episodes in bulk or choose a single episode.
 - Web manager: Settings now links to separate pages for activity, release preferences, storage, appearance, devices, connections, playback health, viewing history and the engine.
 - Playback diagnostics & QoE: explicit attempt-to-connection correlation across prewarm handoff, reconnects and retries (with safe legacy fallback that avoids attributing a next prewarm to a closed play), distinguishing session prewarming, engine index warmth and disk cache warmth.
@@ -23,11 +31,9 @@
 - Engine: `/api/torbox/curate` and `/api/torbox/pick` are gone; `POST /api/releases/find`, `/api/releases/prefs`, `/api/releases/interpret`, `GET /api/tmdb/details` and `POST /api/v2/files/remove-local` replace them for the manager.
 - Library manager: use Link progress to confirm that two versions of a film or episode are the same cut. Each profile keeps its most recent position.
 - Mac: retry progress after pausing, closing or finishing playback, even after reopening the app. Mac and Android keep the original playback time so delayed updates cannot undo a newer resume point.
-- Engine: cached cloud playback no longer drops to small range requests when an origin is merely slow to answer (up to about 3 s) or pauses briefly mid-film. After a real silence it uses bounded ranges that grow, tries one request for the rest again once they work, and keeps ranges only if the origin goes silent a second time; a dropped range is retried as a range. Diagnostics and playback health record the origin's first-byte wait, timeouts, fallbacks and the engine's reconnects to it, apart from the app's own reconnects, and leave them empty when unknown.
 - Engine: playback health keeps each attempt's engine version and build, network rate and trouble, buffer ahead, frames shown and dropped, and the decoder and sound path, leaving unknown figures empty. An attempt that stops reporting is kept as `unfinished`, never as a crash, and a late final report replaces it. `GET /api/v2/telemetry/attempts?days=30` lists the rows. Telemetry deletes now say when they fail, and playback health counts rows the database refused.
 - Linux installer: keep the existing user service and configuration during upgrades. Run `sh install.sh --rollback` to restore the previous binary.
 - Server: `python3 scripts/backup.py` saves a daily V2 library snapshot with profiles, settings and paired devices.
-- Engine: If a TorBox stream goes silent during cached playback, retry from the first missing byte in smaller ranges so playback can start without reopening the film.
 - Engine: a next-episode prefetch rule runs in shadow mode. Near the end of an episode it notes that it would fetch the next one, and playback health scores that against what viewers did (how often right, how many binges it caught, how far ahead). Counts only, no titles; nothing is fetched. System shows it, with the read-ahead trial, under "On trial, not acting".
 - Viewing history (opt-in per profile) also keeps sound and subtitle choices (whether the viewer picked them or the player did), title pages opened, and searches made and whether they found anything; never what was typed, and nothing from the web manager. System › Viewing history › Show lists them, and Delete clears them with the rest.
 - Web manager: System › Viewing history › Show lists a profile's titles by time watched (finished, left, rewinds, skips) and draws a heatmap of how often each part of a picked title was watched. Only profiles that turned history on have any.

@@ -2,10 +2,12 @@
 # core    platform-free engine: reading bytes, containers, codecs, timing, subtitles
 # android the TV/phone binding: MediaCodec, AudioTrack and JNI
 # macos   the Mac binding: VideoToolbox, CoreAudio and a C API for the SwiftUI app
+# planner decides what to download, drop and when it is safe to start
+# rehearsal plays pretend evenings through the real engine and player, and times them
 # server  core-engine, the packet streaming server (core://) Core Player can read from
 [workspace]
 resolver = "2"
-members = ["core", "android", "macos", "server"]
+members = ["core", "android", "macos", "planner", "rehearsal", "server"]
 
 [workspace.package]
 version = "0.1.0"
@@ -23,4 +25,8 @@ strip = "symbols"
 debug = "line-tables-only"
 
 [profile.dev.package."*"]
+opt-level = 2
+
+# Its tests play through hours of pretend film.
+[profile.dev.package.planner]
 opt-level = 2

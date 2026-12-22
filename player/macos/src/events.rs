@@ -130,7 +130,10 @@ pub fn event(e: &Event) -> Option<(i32, String)> {
             ),
         ),
         Event::FirstFrame => (4, "{}".into()),
-        Event::Network { trouble } => (6, format!("{{\"trouble\":{trouble}}}")),
+        Event::Network { trouble, film_late } => (
+            6,
+            format!("{{\"trouble\":{trouble},\"film_late\":{film_late}}}"),
+        ),
         Event::Error { kind, message } => (
             7,
             format!("{{\"kind\":{},\"message\":{}}}", esc(kind), esc(message)),

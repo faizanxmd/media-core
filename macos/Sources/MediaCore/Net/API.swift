@@ -131,7 +131,15 @@ final class APIClient: @unchecked Sendable {
     func hello() async throws -> Hello { try await get("/api/v1/hello") }
     func me() async throws -> Me { try await get("/api/v1/me") }
     func profiles() async throws -> [ProfileInfo] { try await get("/api/v1/profiles", as: ProfileList.self).profiles }
-    func thumbsData(_ id: String) async throws -> Data { try await imageData(url("/api/v1/thumbs/\(escape(id))?v=2")) }
+    /// The scrub pictures there are by now, and whether that is all of them. Nil when the server has
+    /// no more than the `have` we got before: it makes them while the film plays.
+    func thumbs(_ id: String, have: Int) async throws -> (strip: Data, whole: Bool)? {
+        var r = URLRequest(url: url("/api/v1/thumbs/\(escape(id))?v=2&have=\(have)"))
+        if let a = authorization { r.setValue(a, forHTTPHeaderField: "Authorization") }
+        let (data, resp) = try await session.data(for: r)
+        guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else { return nil }
+        return (data, http.value(forHTTPHeaderField: "X-Thumbs-Partial") != "1")
+    }
     func home() async throws -> HomeFeed { try await get("/api/v1/home") }
     func item(_ id: String, profile: String? = nil) async throws -> ItemPage {
         try await get("/api/v1/item/\(escape(id))", profile: profile)

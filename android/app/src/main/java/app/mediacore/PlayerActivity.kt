@@ -232,13 +232,14 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
             if (bufferSince == 0L) bufferSince = now
             val waited = now - bufferSince
             // Never blame "slow connection" or "can't reach" from elapsed buffering alone:
-            // only confirmed network trouble from the engine names the network.
+            // only confirmed network trouble from the engine names the network, and only the server's own word the internet.
             val (note, kind) = when {
                 player.networkTrouble -> if (waited >= 10_000L) {
                     "Can't reach ${Api.name} · Retrying…" to "unreachable"
                 } else {
                     "Reconnecting to ${Api.name}…" to "reconnecting"
                 }
+                player.filmLate -> "Waiting for the internet · Still trying…" to "film_late"
                 navigating -> {
                     spinner = sinceNav >= NAV_QUIET_MS
                     null to null

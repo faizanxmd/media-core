@@ -1,23 +1,24 @@
 //! TorBox cloud-torrent client: the account's files, links to stream them, and release search.
 //!
 //! API calls go through `curl` with `--config -` on stdin so API keys never appear in process
-//! listings, matching `probe.rs` and `tmdb.rs`. Playing a file is Core Player's own network
-//! reader (`coreplayer::io::HttpSource`) on the link TorBox hands out, renewed when it expires.
+//! listings, matching `probe.rs` and `tmdb.rs`. Playing a file goes through the house
+//! (`coreplayer::io::House`) on the link TorBox hands out, renewed when it expires.
 
 use crate::catalog::{ext, write_atomic_private, VIDEO_EXT};
+use crate::films::{Bytes, Stored};
 use crate::json::{self, Value};
 use crate::names::guess_release;
 use crate::tmdb::Tmdb;
 use crate::watch::Watch;
+use coreplayer::container::{self, Demuxer};
 use coreplayer::error::{Error as CpError, Result as CpResult};
-use coreplayer::io::{
-    CacheKey, CacheManager, CachedFile, HttpOptions, HttpSource, ReadTier, Renew, Source,
-};
+use coreplayer::io::{self, CacheKey, House, HttpOptions, Renew, Who};
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -28,12 +29,13 @@ const DEEPSEEK_MODEL: &str = "deepseek-flash";
 const API_TIMEOUT_SECS: &str = "25";
 /// How long one instruction may take to read before the manager falls back to basic matching.
 const DEEPSEEK_TIMEOUT_SECS: &str = "20";
-/// One stream's blocks: the size the engine's demuxers read in.
-const STREAM_BLOCK: usize = 256 << 10;
-/// Bytes one stream keeps in memory: read-ahead plus what was just played.
-const STREAM_CACHE_BYTES: usize = 48 << 20;
-/// How far one stream reads ahead once playing is under way.
-const STREAM_READ_AHEAD: usize = 20 << 20;
+/// How much of a film is held in memory when it isn't kept on disk.
+const IN_MEMORY: usize = 96 << 20;
+/// How long a film waits while nothing at all comes from TorBox. Whoever watches is told long
+/// before, and may leave; the film itself carries on when TorBox does.
+const PATIENCE: Duration = Duration::from_secs(120);
+/// Longest one release is looked into while its finder waits.
+const RELEASE_CHECK: Duration = Duration::from_secs(30);
 const DL_URL_TTL: Duration = Duration::from_secs(20 * 60);
 const LIST_CACHE_TTL: Duration = Duration::from_secs(30);
 const MIN_LIBRARY_VIDEO_BYTES: u64 = 50 * 1024 * 1024; // skip tiny sample clips (< 50 MiB)
@@ -285,7 +287,7 @@ impl LibraryItem {
 
 struct BackgroundReads {
     gate: crate::activity::ActivityGate,
-    cache: Option<Arc<CacheManager>>,
+    cache: Option<House>,
 }
 
 type DiscoverCache = HashMap<(bool, String, i32, i32), (Vec<Release>, Instant)>;
@@ -312,7 +314,7 @@ impl TorBox {
     pub(crate) fn attach_playback(
         &self,
         gate: crate::activity::ActivityGate,
-        cache: Option<Arc<CacheManager>>,
+        cache: Option<House>,
     ) {
         let _ = self.background.set(BackgroundReads { gate, cache });
     }
@@ -569,14 +571,10 @@ impl TorBox {
 
                 if cur.media.is_none() && torrent_id > 0 && !tb.busy() {
                     let cache = tb.background.get().and_then(|b| b.cache.as_ref());
-                    if let Ok((src, ..)) = tb.open_cached_or_direct_source(
-                        cache,
-                        torrent_id,
-                        file_id,
-                        ReadTier::ProbeOrThumb,
-                    ) {
+                    if let Ok(Bytes { src, .. }) = tb.open(cache, torrent_id, file_id, Who::Looking)
+                    {
                         if !tb.busy() {
-                            if let Ok(d) = coreplayer::container::open_with_chunk(
+                            if let Ok(d) = container::open_with_chunk(
                                 src.clone(),
                                 crate::thumbs_v2::OPEN_CHUNK,
                             ) {
@@ -751,12 +749,14 @@ impl TorBox {
             .ok_or_else(|| "DeepSeek sent an empty reply".to_string())
     }
 
-    /// Temporarily adds a cached release to TorBox (using `add_only_if_cached=true`), probes its
-    /// header via `crate::probe::probe`, and deletes the temporary torrent at once if it wasn't
-    /// already in the account. With `spot`, a frame stored at about 16:9 also gets one
-    /// inexpensive look at a single position for black bars: a measurement, never a verdict.
+    /// Temporarily adds a cached release to TorBox (using `add_only_if_cached=true`), reads what
+    /// is in it, and deletes the temporary torrent at once if it wasn't already in the account.
+    /// It is opened like any other film, so it waits its turn behind whoever is watching, and a
+    /// release that is then picked has its beginning here already. With `spot`, a frame stored
+    /// at about 16:9 also gets one inexpensive look at a single position for black bars: a
+    /// measurement, never a verdict.
     pub(crate) fn probe_release(
-        &self,
+        self: &Arc<TorBox>,
         r: &Release,
         existing_hashes: &HashSet<String>,
         spot: bool,
@@ -822,10 +822,31 @@ impl TorBox {
             })
             .flatten()
             .or_else(|| t.files.iter().find(|f| f.is_video))?;
-        let dl_url = self.request_dl_resolved(tid, file.id, true).ok()?;
-        let probed = crate::probe::probe(&dl_url).ok()?;
-        let media = probed.get("media").cloned()?;
-        let ratio = spot.then(|| spot_ratio(&dl_url, &media)).flatten();
+        let identity = Some((t.hash.trim().to_ascii_lowercase(), file.size));
+        let cache = self.background.get().and_then(|b| b.cache.as_ref());
+        let src = self
+            .open_as(cache, tid, file.id, identity, Who::Looking)
+            .ok()?
+            .src;
+        // Someone is waiting for the list: a release that is slow to answer goes unmeasured.
+        let (done, slow) = mpsc::channel::<()>();
+        let late = src.clone();
+        std::thread::spawn(move || {
+            if slow.recv_timeout(RELEASE_CHECK) == Err(RecvTimeoutError::Timeout) {
+                late.cancel();
+            }
+        });
+        let mut film =
+            container::open_with_chunk(src.clone(), crate::thumbs_v2::OPEN_CHUNK).ok()?;
+        let mut media = crate::mediainfo::from_media_info(
+            film.info(),
+            Path::new(&file.short_name),
+            file.size as i64,
+        );
+        media.remove("chapters");
+        let ratio = spot.then(|| spot_ratio(film.as_mut(), &media)).flatten();
+        drop(done);
+        src.cancel();
         Some((media, ratio))
     }
 
@@ -958,24 +979,32 @@ impl TorBox {
     }
 
     /// Opens `(torrent_id, file_id)` for reading. With a cache and the file's exact identity
-    /// (infohash and size) known, through the shared disk cache (`tb_<infohash>_<file id>`),
-    /// so playback, thumbnails and prewarming fetch each byte once; returns the source, the
-    /// cached file and its cache key. Without a cache (`MEDIA_CORE_CACHE=0`) or an identity,
-    /// straight from TorBox's link as before.
-    pub fn open_cached_or_direct_source(
+    /// (infohash and size) known, it is kept on disk (as `tb_<infohash>_<file id>`) and shared
+    /// by everyone who reads it, so each byte comes once. Without a cache
+    /// (`MEDIA_CORE_CACHE=0`) or an identity, this reader has it to itself, in memory.
+    pub fn open(
         self: &Arc<TorBox>,
-        cache: Option<&Arc<CacheManager>>,
+        cache: Option<&House>,
         torrent_id: u64,
         file_id: u64,
-        tier: ReadTier,
-    ) -> CpResult<(Source, Option<Arc<CachedFile>>, Option<String>)> {
+        who: Who,
+    ) -> CpResult<Bytes> {
         let identity = self
             .file_identity(torrent_id, file_id)
-            .filter(|(hash, size, _)| !hash.is_empty() && *size > 0);
-        let (Some(cache), Some((hash, size, _))) = (cache, identity) else {
-            let src: Source = self.open_stream_source(torrent_id, file_id)?;
-            return Ok((src, None, None));
-        };
+            .map(|(hash, size, _)| (hash, size));
+        self.open_as(cache, torrent_id, file_id, identity, who)
+    }
+
+    /// `open`, for a file whose infohash and size the caller knows.
+    fn open_as(
+        self: &Arc<TorBox>,
+        cache: Option<&House>,
+        torrent_id: u64,
+        file_id: u64,
+        identity: Option<(String, u64)>,
+        who: Who,
+    ) -> CpResult<Bytes> {
+        let identity = identity.filter(|(hash, size)| !hash.is_empty() && *size > 0);
         let link = self
             .request_dl_resolved(torrent_id, file_id, false)
             .map_err(CpError::Refused)?;
@@ -985,13 +1014,22 @@ impl TorBox {
                 .map_err(CpError::Refused)
         }));
         let opts = HttpOptions {
+            cache: IN_MEMORY,
+            read_timeout: PATIENCE,
             renew: Some(renew),
-            ..cache.config().http.clone()
+            ..HttpOptions::default()
+        };
+        let (Some(cache), Some((hash, size))) = (cache, identity) else {
+            let src = io::open(&link, opts)?;
+            src.reads_as(who);
+            return Ok(Bytes { src, stored: None });
         };
         let key = format!("tb_{hash}_{file_id}");
-        let cf = cache.open_with(CacheKey::new(key.clone(), size), &link, opts)?;
-        let src: Source = cf.open_source(tier);
-        Ok((src, Some(cf), Some(key)))
+        let file = cache.open(CacheKey::new(key.clone(), size), &link, opts)?;
+        Ok(Bytes {
+            src: file.reader(who),
+            stored: Some(Stored { file, key }),
+        })
     }
 
     /// Lists all torrents on the TorBox account, newest first, with video files flagged.
@@ -1164,31 +1202,6 @@ impl TorBox {
             .unwrap_or_else(|p| p.into_inner())
             .insert((torrent_id, file_id), (link.clone(), Instant::now()));
         Ok(link)
-    }
-
-    /// Opens `(torrent_id, file_id)` for streaming: Core Player's network reader on the link
-    /// TorBox gives, which asks for a new one when it expires.
-    pub fn open_stream_source(
-        self: &Arc<TorBox>,
-        torrent_id: u64,
-        file_id: u64,
-    ) -> CpResult<Arc<HttpSource>> {
-        let link = self
-            .request_dl_resolved(torrent_id, file_id, false)
-            .map_err(CpError::Refused)?;
-        let tb = Arc::clone(self);
-        let renew = Renew(Arc::new(move || {
-            tb.request_dl_resolved(torrent_id, file_id, true)
-                .map_err(CpError::Refused)
-        }));
-        let opts = HttpOptions {
-            block: STREAM_BLOCK,
-            cache: STREAM_CACHE_BYTES,
-            read_ahead: STREAM_READ_AHEAD,
-            renew: Some(renew),
-            ..HttpOptions::default()
-        };
-        HttpSource::open(&link, opts).map(Arc::new)
     }
 
     fn invalidate_list(&self) {
@@ -1788,7 +1801,7 @@ fn res_rank(res: &str) -> u8 {
 /// One look at a single position (about a third of the way in) for black bars, on a frame
 /// stored at about 16:9. Returns the measured picture ratio and the second it was taken at.
 /// A frame stored wider than that already shows its shape, so it gets no look.
-fn spot_ratio(url: &str, media: &Value) -> Option<(f64, f64)> {
+fn spot_ratio(film: &mut dyn Demuxer, media: &Value) -> Option<(f64, f64)> {
     let (w, h) = (media.n("w"), media.n("h"));
     if w <= 0.0 || h <= 0.0 || w / h > 1.86 {
         return None;
@@ -1799,30 +1812,8 @@ fn spot_ratio(url: &str, media: &Value) -> Option<(f64, f64)> {
     } else {
         300.0
     };
-    let out = Command::new("ffmpeg")
-        .args([
-            "-hide_banner",
-            "-nostdin",
-            "-rw_timeout",
-            "7000000",
-            "-ss",
-            &format!("{at:.0}"),
-            "-i",
-            url,
-            "-frames:v",
-            "1",
-            "-vf",
-            "cropdetect=24:2:0",
-            "-f",
-            "null",
-            "-",
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()
-        .ok()?;
-    let ratio = parse_cropdetect(&String::from_utf8_lossy(&out.stderr))?;
-    Some((ratio, at))
+    let said = crate::thumbs_v2::crop_at(film, coreplayer::Us::from_secs(at as i64))?;
+    Some((parse_cropdetect(&said)?, at))
 }
 
 /// The last `crop=W:H:X:Y` ffmpeg's cropdetect printed, as a width-to-height ratio.
@@ -1930,6 +1921,142 @@ mod tests {
         assert_eq!(out[0].seeders, 120);
         assert_eq!(out[0].size_text, "42.5 GB");
         assert_eq!(out[0].source, "RARBG");
+    }
+
+    /// A pretend TorBox with one ready release, whose file it serves itself. Remembers what it
+    /// was asked for.
+    fn one_release(file: Vec<u8>, hash: &str) -> (String, Arc<Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+        let (size, link, log) = (file.len(), format!("{base}/film.mkv"), asked.clone());
+        let torrent = format!(
+            r#"{{"id":7,"name":"Film","hash":"{hash}","size":{size},"progress":1,"download_state":"cached","cached":true,"download_finished":true,"download_present":true,"files":[{{"id":3,"name":"Film/film.mkv","short_name":"film.mkv","size":{size}}}]}}"#
+        );
+        std::thread::spawn(move || {
+            for s in listener.incoming() {
+                let (mut s, file, log) = (s.unwrap(), file.clone(), log.clone());
+                let (link, torrent) = (link.clone(), torrent.clone());
+                std::thread::spawn(move || {
+                    let mut ask = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while !ask.ends_with(b"\r\n\r\n") && s.read(&mut byte).unwrap_or(0) == 1 {
+                        ask.push(byte[0]);
+                    }
+                    let ask = String::from_utf8_lossy(&ask).into_owned();
+                    let path = ask.split_whitespace().nth(1).unwrap_or("").to_string();
+                    let length = |l: &str| {
+                        let (name, v) = l.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())?
+                    };
+                    let mut body = vec![0u8; ask.lines().find_map(length).unwrap_or(0)];
+                    let _ = s.read_exact(&mut body);
+                    let body = String::from_utf8_lossy(&body).into_owned();
+                    log.lock().unwrap().push(format!("{path} {body}"));
+                    if path == "/film.mkv" {
+                        let range = ask.to_ascii_lowercase();
+                        let range = range.split("range: bytes=").nth(1).unwrap_or("0-");
+                        let mut ends = range.split(['-', '\r']);
+                        let from: usize = ends.next().unwrap().parse().unwrap();
+                        let last = ends.next().and_then(|n| n.parse().ok());
+                        let to = last.map_or(size, |n: usize| (n + 1).min(size));
+                        let _ = write!(
+                            s,
+                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {from}-{}/{size}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            to - 1,
+                            to - from
+                        );
+                        let _ = s.write_all(&file[from..to]);
+                        return;
+                    }
+                    let data = if path.contains("createtorrent") {
+                        r#"{"torrent_id":7}"#.to_string()
+                    } else if path.contains("requestdl") {
+                        format!("\"{link}\"")
+                    } else {
+                        torrent
+                    };
+                    let reply = format!(r#"{{"success":true,"data":{data}}}"#);
+                    let _ = write!(
+                        s,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                        reply.len()
+                    );
+                });
+            }
+        });
+        (base, asked)
+    }
+
+    /// Ten seconds of a 2.39:1 picture inside a 16:9 frame, 10-bit as HDR films are.
+    fn letterboxed() -> Option<Vec<u8>> {
+        let at = std::env::temp_dir().join(format!("letterboxed-{}.mkv", std::process::id()));
+        let made = Command::new(crate::audio_decode::ffmpeg())
+            .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y"])
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=1280x536:rate=24:duration=10",
+            ])
+            .args(["-vf", "pad=1280:720:0:92:black"])
+            .args(["-c:v", "libx264", "-pix_fmt", "yuv420p10le", "-g", "24"])
+            .arg(&at)
+            .status();
+        let film = made.is_ok_and(|s| s.success()).then(|| std::fs::read(&at));
+        let _ = std::fs::remove_file(&at);
+        film?.ok()
+    }
+
+    #[test]
+    fn a_release_is_looked_into_and_leaves_the_account_again() {
+        let Some(film) = letterboxed() else {
+            eprintln!("skipped: no ffmpeg that can make the film");
+            return;
+        };
+        let hash = "abababababababababababababababababababab";
+        let (base, asked) = one_release(film, hash);
+        let mut tb = TorBox::new("made-up-key".into());
+        tb.base = base;
+        let tb = Arc::new(tb);
+        let release = Release {
+            hash: hash.into(),
+            title: "Film".into(),
+            filename: "film.mkv".into(),
+            resolution: String::new(),
+            hdr: String::new(),
+            size_text: String::new(),
+            size_bytes: 0,
+            seeders: 0,
+            source: String::new(),
+            cached: true,
+        };
+        let (media, spot) = tb.probe_release(&release, &HashSet::new(), true).unwrap();
+        assert_eq!((media.n("w"), media.n("h")), (1280.0, 720.0));
+        let (ratio, _) = spot.expect("the black bars are measured");
+        assert!((ratio - 1280.0 / 536.0).abs() < 0.03, "{ratio}");
+        assert!(!tb.is_probing(hash));
+        let asked = asked.lock().unwrap();
+        let last = asked.last().unwrap();
+        assert!(
+            last.contains("controltorrent") && last.contains("delete"),
+            "{asked:?}"
+        );
+        drop(asked);
+
+        // One that is in the account already stays there.
+        let (base, asked) = one_release(letterboxed().unwrap(), hash);
+        let mut tb = TorBox::new("made-up-key".into());
+        tb.base = base;
+        let owned = HashSet::from([hash.to_string()]);
+        let (_, spot) = Arc::new(tb).probe_release(&release, &owned, false).unwrap();
+        assert!(spot.is_none());
+        assert!(!asked
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|a| a.contains("controltorrent")));
     }
 
     #[test]

@@ -133,15 +133,10 @@ pub trait Demuxer: Send {
         Ok((kf, None))
     }
 
-    /// A second demuxer over the same file that shares what opening this one parsed (tracks,
-    /// index), so it reads nothing to get going: at the start, every track selected. None
-    /// when this container can't (it learns its index as it reads).
-    fn fork(&self) -> Option<Box<dyn Demuxer>> {
-        None
-    }
-
-    /// `fork`, reading `src` instead: the same file opened again (a stream over the network
-    /// whose first connection has closed). `src` must be the very same bytes.
+    /// A second demuxer that shares what opening this one parsed (tracks, index) and reads
+    /// `src`, the same file opened again: at the start, every track selected, having read
+    /// nothing to get going. `src` must be the very same bytes. None when this container
+    /// can't (it learns its index as it reads).
     fn fork_onto(&self, _src: Source) -> Option<Box<dyn Demuxer>> {
         None
     }

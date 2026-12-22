@@ -11,9 +11,7 @@
 //! `yield_check` / `subscribe_yield_flag`) between steps. `is_playing()` is a single atomic
 //! load, so asking often costs nothing.
 //!
-//! Each session also carries where its viewer is (`PlaybackGuard::update_position`), so a
-//! cloud cache can keep `[earliest viewer - back window, read position + ahead]` of a file
-//! when several devices watch it (`min_play_offset_for_file`).
+//! Each session also carries where its viewer is (`PlaybackGuard::update_position`).
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -300,18 +298,6 @@ impl ActivityGate {
         all.sort_by_key(|s| (s.started_at, s.session_id));
         all
     }
-
-    /// The earliest byte offset any viewer of `file_key` is at: a cache keeps from there
-    /// (less its back window) so no viewer's position is thrown out under them.
-    pub fn min_play_offset_for_file(&self, file_key: &str) -> Option<u64> {
-        self.sessions()
-            .values()
-            .filter(|e| !e.idle)
-            .map(|e| &e.session)
-            .filter(|s| s.file_key == file_key)
-            .filter_map(|s| s.play_byte_offset)
-            .min()
-    }
 }
 
 /// A registered stream; dropping it unregisters the stream.
@@ -401,7 +387,6 @@ mod tests {
         viewer.update_position(Some(5000), Some(999));
         warm.prewarm_idle(true);
         warm.prewarm_idle(true);
-        assert_eq!(gate.min_play_offset_for_file("film"), Some(999));
         assert_eq!(gate.active_sessions()[0].session_id, viewer.session_id());
         assert!(gate.is_cloud_playing() && flag.load(Ordering::SeqCst));
         drop(viewer);
@@ -517,36 +502,16 @@ mod tests {
     }
 
     #[test]
-    fn the_earliest_viewer_of_a_file_pins_the_cache() {
+    fn a_partial_position_update_keeps_the_other_field() {
         let gate = ActivityGate::new();
-        assert_eq!(gate.min_play_offset_for_file("f1"), None);
-        let tv = gate.register(StreamKind::CloudCore, "f1", "F", Some("tv".into()));
         let phone = gate.register(StreamKind::CloudCore, "f1", "F", Some("phone".into()));
-        let other = gate.register(StreamKind::CloudCore, "f2", "G", Some("mac".into()));
-        // Positions not known yet.
-        assert_eq!(gate.min_play_offset_for_file("f1"), None);
-        tv.update_position(Some(600_000), Some(900_000_000));
-        assert_eq!(gate.min_play_offset_for_file("f1"), Some(900_000_000));
         phone.update_position(Some(60_000), Some(80_000_000));
-        other.update_position(None, Some(1_000));
-        assert_eq!(gate.min_play_offset_for_file("f1"), Some(80_000_000));
-        assert_eq!(gate.min_play_offset_for_file("f2"), Some(1_000));
-        // A partial update keeps the other field.
         phone.update_position(Some(61_000), None);
-        let s = gate
-            .all_sessions()
-            .into_iter()
-            .find(|s| s.session_id == phone.session_id())
-            .unwrap();
+        let s = &gate.all_sessions()[0];
         assert_eq!(
             (s.play_pos_ms, s.play_byte_offset),
             (Some(61_000), Some(80_000_000))
         );
-        drop(phone);
-        assert_eq!(gate.min_play_offset_for_file("f1"), Some(900_000_000));
-        drop(tv);
-        assert_eq!(gate.min_play_offset_for_file("f1"), None);
-        drop(other);
     }
 
     #[test]

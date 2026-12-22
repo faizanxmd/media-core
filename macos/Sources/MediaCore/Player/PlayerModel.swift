@@ -31,6 +31,8 @@ final class PlayerModel: ObservableObject, CoreEngineDelegate {
     var anamorphic: Bool { videoSizeKnown && abs(pixelAspect - 1) > 0.01 }
     @Published var error: String?
     @Published var networkTrouble = false
+    /// The server is there but waits for the film itself.
+    @Published var filmLate = false
     @Published var volume: Float = 1
     @Published var muted = false
     @Published var hudVisible = true
@@ -105,19 +107,24 @@ final class PlayerModel: ObservableObject, CoreEngineDelegate {
         thumbStrip?.image(atMs: ms)
     }
 
-    private func loadThumbs(_ id: String, count: Int? = nil) {
+    /// Gets the scrub pictures, and asks again now and then until the server has made them all.
+    private func loadThumbs(_ id: String) {
         thumbTask?.cancel()
         thumbStrip = nil
         thumbsReady = false
-        if let count, count <= 0 { return }
         guard let api = app.api else { return }
-        thumbTask = Task { [weak self] in
-            guard let data = try? await api.thumbsData(id), !Task.isCancelled else { return }
-            let strip = ThumbStrip(data: data)
-            await MainActor.run {
+        thumbTask = Task { @MainActor [weak self] in
+            var have = 0
+            while !Task.isCancelled {
+                let new = try? await api.thumbs(id, have: have)
                 guard let self, !self.closed, !Task.isCancelled, self.item?.id == id else { return }
-                self.thumbStrip = strip
-                self.thumbsReady = strip != nil
+                if let new, let strip = ThumbStrip(data: new.strip) {
+                    self.thumbStrip = strip
+                    self.thumbsReady = true
+                    if new.whole { return }
+                    have = strip.count
+                }
+                try? await Task.sleep(for: .seconds(have > 0 ? 15 : 30))
             }
         }
     }
@@ -132,7 +139,7 @@ final class PlayerModel: ObservableObject, CoreEngineDelegate {
         if let stashed {
             item = stashed
             open()
-            loadThumbs(stashed.id, count: stashed.thumbs)
+            loadThumbs(stashed.id)
             began()
         }
         do {
@@ -142,14 +149,10 @@ final class PlayerModel: ObservableObject, CoreEngineDelegate {
             if stashed == nil {
                 item = page.item
                 open()
-                loadThumbs(page.item.id, count: page.item.thumbs)
+                loadThumbs(page.item.id)
                 began()
             } else if item?.id == page.item.id {
-                let prevThumbs = item?.thumbs
                 item = page.item
-                if (prevThumbs ?? 0) <= 0, (page.item.thumbs ?? 0) > 0, thumbStrip == nil {
-                    loadThumbs(page.item.id, count: page.item.thumbs)
-                }
             }
         } catch {
             app.handle(error)
@@ -262,7 +265,7 @@ final class PlayerModel: ObservableObject, CoreEngineDelegate {
             item = page.item
             next = page.next
             open(prepared: options)
-            loadThumbs(id, count: page.item.thumbs)
+            loadThumbs(id)
         } catch {
             guard !closed, !Task.isCancelled else { return }
             if app.api === progressAPI { app.handle(error) }
@@ -324,6 +327,7 @@ final class PlayerModel: ObservableObject, CoreEngineDelegate {
             pixelAspect = aspect.isFinite && aspect > 0 ? aspect : 1
         case Int(CORE_EVENT_NETWORK):
             networkTrouble = j["trouble"] as? Bool ?? false
+            filmLate = j["film_late"] as? Bool ?? false
         case Int(CORE_EVENT_ERROR):
             error = j["message"] as? String ?? "Playback failed."
         case Int(CORE_EVENT_TRACKS):
@@ -600,6 +604,8 @@ private final class ThumbStrip {
     private let offsets: [Int]
     private let pts: [Int64]?
     private let cache = NSCache<NSNumber, NSImage>()
+    /// A picture never shows for a place further from it than this (µs).
+    private static let farthest: Int64 = 61_000_000
 
     init?(data: Data) {
         guard data.count >= 12,
@@ -632,9 +638,10 @@ private final class ThumbStrip {
         cache.countLimit = 48
     }
 
+    var count: Int { offsets.count - 1 }
+
     /// The picture shown for `ms`: the one nearest in time (MCT2), else the one of its step.
     private func slot(_ ms: Int64) -> Int {
-        let count = offsets.count - 1
         guard let p = pts else { return max(0, min(count - 1, Int(ms / 1000) / everySecs)) }
         let us = ms * 1000
         var lo = 0, hi = p.count // first index with p[i] >= us
@@ -651,13 +658,16 @@ private final class ThumbStrip {
     /// keyframe seek lands on it. Nil when the strip doesn't know its pictures' times (MCT1).
     func landing(atMs ms: Int64) -> Int64? {
         guard let p = pts, !p.isEmpty else { return nil }
-        return (p[slot(ms)] + 999) / 1000
+        let at = p[slot(ms)]
+        // While pictures are still being made, one from nearby stands in: that is no place to land.
+        guard abs(at - ms * 1000) <= Int64(everySecs) * 1_000_000 else { return nil }
+        return (at + 999) / 1000
     }
 
     func image(atMs ms: Int64) -> NSImage? {
-        let count = offsets.count - 1
         guard count > 0 else { return nil }
         let idx = slot(ms)
+        if let p = pts, abs(p[idx] - ms * 1000) > Self.farthest { return nil }
         let key = NSNumber(value: idx)
         if let hit = cache.object(forKey: key) { return hit }
         let start = offsets[idx], end = offsets[idx + 1]

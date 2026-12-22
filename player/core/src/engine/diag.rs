@@ -363,7 +363,7 @@ impl Log {
                     },
                 );
             }
-            Event::Network { trouble } => {
+            Event::Network { trouble, .. } => {
                 if *trouble {
                     st.network_trouble += 1;
                 }

@@ -1,0 +1,11 @@
+[package]
+name = "rehearsal"
+description = "Plays pretend evenings through the real engine and player, and times what a viewer would see"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+core-engine = { path = "../server" }
+coreplayer = { path = "../core", features = ["tls"] }

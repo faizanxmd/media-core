@@ -30,6 +30,12 @@ use std::time::{Duration, Instant};
 const AUDIO_START_GRACE: Duration = Duration::from_millis(800);
 /// Below this much loaded ahead while playing, stop and rebuffer.
 const UNDERRUN: Us = Us::from_ms(500);
+/// While film comes at least this many times as fast as it plays, a small reserve is enough
+/// to start on.
+const FAST_ENOUGH: f64 = 1.5;
+/// How long to watch it come before believing that, and that small reserve.
+const FAST_SEEN: Duration = Duration::from_millis(250);
+const FAST_START: Us = Us::from_ms(1200);
 /// With the network failing and nothing left to play, give up after this long.
 const GIVE_UP: Duration = Duration::from_secs(20);
 /// With the file gone, a seek that can't be served from what is loaded fails after this.
@@ -130,8 +136,11 @@ struct Ctl {
     stalls: VecDeque<Instant>,
     /// The network is failing under the loader (it keeps trying): the first error.
     trouble: Option<Error>,
-    /// The app was told of network trouble.
+    /// The app was told of network trouble, and that the film is late at the server.
     trouble_shown: bool,
+    late_shown: bool,
+    /// While waiting to start: when film was first seen coming, and how much there was.
+    coming: Option<(Instant, Us)>,
     /// The loader can't go on (the file is gone): what is loaded plays out, then this.
     loader_dead: Option<Error>,
     /// When the current wait for data began (entering Buffering).
@@ -527,6 +536,8 @@ fn open_with(core: &Arc<Core>, source: Source, demux: Box<dyn Demuxer>) -> Resul
         stalls: VecDeque::new(),
         trouble: None,
         trouble_shown: false,
+        late_shown: false,
+        coming: None,
         loader_dead: None,
         dry_since: Instant::now(),
         scrubbing: false,
@@ -660,9 +671,7 @@ impl Ctl {
             }
             Msg::LoaderOk { gen } if gen >= self.stream => {
                 self.trouble = None;
-                if std::mem::take(&mut self.trouble_shown) {
-                    self.core.emit(Event::Network { trouble: false });
-                }
+                self.show_trouble(false, self.late_shown);
             }
             Msg::LaneError { kind, gen, error } if gen == self.gen => match kind {
                 Kind::Audio
@@ -1048,6 +1057,9 @@ impl Ctl {
     fn enter(&mut self, p: Phase) {
         if p == Phase::Buffering {
             self.dry_since = Instant::now();
+            self.coming = None;
+        } else {
+            self.show_trouble(self.trouble_shown, false);
         }
         self.phase = p;
         set_phase(&self.core, p);
@@ -1068,6 +1080,33 @@ impl Ctl {
         self.started_at = None;
     }
 
+    /// Where playing goes on from. A seek to a keyframe starts on the picture it landed on.
+    fn start_at(&self) -> Us {
+        let starting = self.phase == Phase::Buffering && !self.rebuffering;
+        let landed = self
+            .video_ready
+            .filter(|_| starting && self.mode == SeekMode::Keyframe);
+        landed.unwrap_or_else(|| self.position())
+    }
+
+    /// Film is coming clearly faster than it plays.
+    fn comes_fast(&mut self) -> bool {
+        let ahead = self.ahead();
+        if ahead <= Us::ZERO {
+            return false;
+        }
+        let (since, had) = *self.coming.get_or_insert((Instant::now(), ahead));
+        let took = since.elapsed();
+        took >= FAST_SEEN && (ahead - had).0 as f64 / 1e6 >= took.as_secs_f64() * FAST_ENOUGH
+    }
+
+    fn show_trouble(&mut self, trouble: bool, film_late: bool) {
+        if (self.trouble_shown, self.late_shown) != (trouble, film_late) {
+            (self.trouble_shown, self.late_shown) = (trouble, film_late);
+            self.core.emit(Event::Network { trouble, film_late });
+        }
+    }
+
     fn ahead(&self) -> Us {
         let audio_active = self.has_audio()
             && !self.audio_absent
@@ -1075,7 +1114,7 @@ impl Ctl {
             && !self.loader_ended
             && !self.audio_switching;
         ahead_us(
-            self.position(),
+            self.start_at(),
             self.has_video().then(|| self.core.video.last()),
             audio_active,
             self.core.audio.last(),
@@ -1122,7 +1161,12 @@ impl Ctl {
                         self.core.opts.buffer_ahead,
                     )
                 } else {
-                    start_need(&self.core.opts, self.start_kind, self.seek_at.elapsed())
+                    let need = start_need(&self.core.opts, self.start_kind, self.seek_at.elapsed());
+                    if need > FAST_START && self.comes_fast() {
+                        FAST_START
+                    } else {
+                        need
+                    }
                 };
                 // A full byte budget also counts: the loader won't read more until playing
                 // takes some (a high-bitrate scene can fill it short of `need`).
@@ -1135,9 +1179,8 @@ impl Ctl {
                 } else {
                     if !self.rebuffering && self.mode == SeekMode::Keyframe {
                         // Start exactly on the picture the seek landed on.
-                        if let Some(pts) = self.video_ready {
-                            self.core.clock.set(pts, self.core.now_ns());
-                        }
+                        let at = self.start_at();
+                        self.core.clock.set(at, self.core.now_ns());
                     }
                     self.core.log(&format!(
                         "ready after {} ms, {} ms loaded ahead",
@@ -1226,14 +1269,16 @@ impl Ctl {
             let e = self.loader_dead.take().unwrap();
             self.fail(e);
         } else if self.trouble.is_some() {
-            if !self.trouble_shown {
-                self.trouble_shown = true;
-                self.core.emit(Event::Network { trouble: true });
-            }
+            self.show_trouble(true, false);
             if dry > GIVE_UP {
                 let e = self.trouble.take().unwrap();
                 self.fail(e);
             }
+        } else {
+            let late = lock(&self.core.source)
+                .as_ref()
+                .is_some_and(|s| s.waits_upstream());
+            self.show_trouble(self.trouble_shown, late);
         }
     }
 

@@ -10,9 +10,9 @@
 //! receives, and the server sends ahead of that by about the path's bandwidth-delay product,
 //! so a seek never queues behind megabytes of stale packets in TCP's buffers.
 //!
-//! Films stay warm in a small cache (`media::Cache`): a parsed film is forked for each new
-//! connection, so opening one again reads nothing from disk, and `Handle::warm` parses a film
-//! ahead of the player asking for it.
+//! Every film opens the same way, on this disk or at TorBox (`films`). Films as parsed stay
+//! on a small shelf (`media::Shelf`) to fork for each new connection, so opening one again
+//! reads nothing, and `Handle::warm` parses a film ahead of the player asking for it.
 //! A player may ask for a track changed as it is sent (`ClientMsg::Transform`): Dolby
 //! Vision 7 as 8.1 (`coreplayer::codec::dovi`, done here packet by packet), or sound it
 //! can't play decoded to PCM by an `ffmpeg` child (`audio_decode`).
@@ -42,11 +42,13 @@ pub mod catalog;
 pub mod diag;
 pub mod discover;
 pub mod events;
+pub mod films;
 pub mod flow;
 pub mod hash;
 pub mod http;
 pub mod ingest;
 pub mod json;
+pub mod keeps;
 pub mod library;
 pub mod markers;
 pub mod media;
@@ -74,11 +76,12 @@ use audio_decode::{PcmDecoder, Wake};
 use auth::{home_addr, Auth};
 use coreplayer::codec::dovi::P7ToP81;
 use coreplayer::codec::{nal, RefCheck, Transform};
-use coreplayer::io::{CachedFile, ReadTier, Source};
+use coreplayer::io::{ByteSource, Source, SourceStats, Who};
 use coreplayer::media::{Packet, Track, TrackId};
 use coreplayer::stream::proto::{self, ClientMsg, ErrCode, ServerMsg};
 use coreplayer::{Error, Result, Us};
-use media::{Cache, Media, Remote, Warmth};
+use films::{Bytes, Place, Stored};
+use media::{Key, Media, Shelf, Warmth};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
@@ -113,8 +116,6 @@ pub struct Config {
     pub name: String,
     /// Films whose manifest is kept warm.
     pub cache_films: usize,
-    /// Opened copies of each film kept ready for the next connection.
-    pub idle_per_film: usize,
     /// Bounds on how much each connection keeps in flight.
     pub window: flow::Window,
     /// Optional TMDB API key (v3 key or v4 Bearer token). Falls back to `<state>/tmdb.key`.
@@ -155,7 +156,6 @@ impl Config {
             open: false,
             name: "Media Core".into(),
             cache_films: 64,
-            idle_per_film: 2,
             window: flow::Window::default(),
             tmdb_key: None,
             tmdb_api_base: None,
@@ -183,8 +183,7 @@ pub struct Stats {
     pub packets_out: u64,
     /// Packets and bytes sent, by track.
     pub by_track: HashMap<TrackId, (u64, u64)>,
-    pub opens_hot: u64,
-    /// Opens served by forking a film already parsed (no disk reads for its header).
+    /// Opens served by forking a film already parsed (nothing read for its header).
     pub opens_forked: u64,
     pub opens_cold: u64,
     pub refused: u64,
@@ -210,14 +209,11 @@ pub struct Stats {
 }
 
 struct Shared {
-    /// The library, resolved (every file served is inside it).
-    root: PathBuf,
     app: Arc<App>,
-    cache: Cache,
-    /// TorBox films as parsed, to fork for each open.
-    remote: Remote,
+    /// Films as parsed, to fork for each open.
+    shelf: Shelf,
     /// Films being parsed ahead right now.
-    warming: Mutex<HashSet<PathBuf>>,
+    warming: Mutex<HashSet<Place>>,
     window: flow::Window,
     stats: Mutex<Stats>,
     /// Open connections, to cut them off and to show what's playing.
@@ -230,9 +226,9 @@ struct Shared {
 /// One open `core://` connection: whose, which film, since when.
 struct Conn {
     device: Option<String>,
-    /// What the player asked for, and the film it turned out to be.
+    /// What the player asked for, and the name of the film's file.
     asked: String,
-    film: Option<PathBuf>,
+    film: Option<String>,
     sock: TcpStream,
 }
 
@@ -321,7 +317,7 @@ impl Server {
             }
             tb.attach_deepseek(cfg.deepseek_key, cfg.state.as_deref());
         }
-        let cache = cfg.cache.manager(cfg.state.as_deref());
+        let cache = cfg.cache.house(cfg.state.as_deref());
         let mut app = App::new(&cfg.root, cfg.state, auth, cfg.name, tmdb, aria, torbox)
             .with_activity_cooldown(cfg.activity_cooldown)
             .with_cache(cache);
@@ -331,15 +327,17 @@ impl Server {
         app.tailnet_admin = cfg.tailnet_admin;
         if let Some(tb) = &app.torbox {
             tb.attach_playback(app.activity.clone(), app.cache.clone());
+            if let Some(house) = &app.cache {
+                let keeps = keeps::Keeps::new(tb.clone(), house.clone());
+                app.ingest.keep_films(keeps);
+            }
         }
         let app = Arc::new(app);
         Ok(Server {
             listener,
             shared: Arc::new(Shared {
-                root,
                 app,
-                cache: Cache::new(cfg.cache_films, cfg.idle_per_film),
-                remote: Remote::new(cfg.cache_films),
+                shelf: Shelf::new(cfg.cache_films),
                 warming: Mutex::default(),
                 window: cfg.window.sane(),
                 stats: Mutex::default(),
@@ -427,15 +425,9 @@ impl Handle {
         self.shared.conns().len()
     }
 
-    /// Films in the warm cache.
+    /// Films parsed and ready to fork.
     pub fn cached_films(&self) -> usize {
-        self.shared.cache.len()
-    }
-
-    /// Evicts cached films whose files were deleted or replaced on disk so their open file
-    /// descriptors are released.
-    pub fn prune_cache(&self) -> usize {
-        self.shared.cache.prune_missing()
+        self.shared.shelf.len()
     }
 
     /// The catalog, progress and keys this server shares with its HTTP API.
@@ -443,90 +435,39 @@ impl Handle {
         &self.shared.app
     }
 
-    /// Parses an item's film (`what`: its id, or a path inside the library) now, so the
+    /// Parses the film `what` names (its id, or a path inside the library) now, so the
     /// player's open of it finds it ready: for a title the player is about to start (its page
     /// is open, or it's next in a series).
     pub fn warm(&self, what: &str) -> Result<()> {
-        let film = self.shared.film(what)?;
-        self.shared.cache.warm(&film)
+        self.shared.warm(&self.shared.app.place(what)?)
     }
 
-    /// `warm` on a thread of its own, once at a time per film; returns at once.
+    /// `warm` on a thread of its own, once at a time per film; returns at once. Two TorBox
+    /// films at most at a time: each costs a header and an index read over the internet.
     pub fn prewarm(&self, what: &str) {
-        if let Ok(Target::Cloud(tid, fid)) = self.shared.target(what) {
-            return self.prewarm_remote(tid, fid);
-        }
-        let Ok(film) = self.shared.film(what) else {
+        let Ok(place) = self.shared.app.place(what) else {
             return;
         };
-        if !self.shared.warming().insert(film.clone()) {
-            return;
-        }
-        let shared = self.shared.clone();
-        let spawned = std::thread::Builder::new()
-            .name("core-engine-warm".into())
-            .spawn({
-                let film = film.clone();
-                move || {
-                    if let Err(e) = shared.cache.warm(&film) {
-                        if shared.log {
-                            eprintln!("core-engine: warming {}: {e}", film.display());
-                        }
-                    }
-                    shared.warming().remove(&film);
-                }
-            });
-        if spawned.is_err() {
-            self.shared.warming().remove(&film);
-        }
-    }
-
-    /// A TorBox film parsed ahead, over a connection of its own closed once done: two at
-    /// most at a time, each costing a header and an index read over the internet.
-    fn prewarm_remote(&self, tid: u64, fid: u64) {
-        let Some(tb) = self.shared.app.torbox.clone() else {
-            return;
-        };
-        let key = torbox::stream_key(tid, fid);
-        let mark = PathBuf::from(&key);
         {
             let mut w = self.shared.warming();
-            let remote_now = w.iter().filter(|p| p.starts_with("torbox")).count();
-            if self.shared.remote.has(&key) || remote_now >= 2 || !w.insert(mark.clone()) {
+            let from_torbox = w.iter().filter(|p| p.is_torbox()).count();
+            if place.is_torbox() && from_torbox >= 2 || !w.insert(place.clone()) {
                 return;
             }
         }
-        let shared = self.shared.clone();
+        let (shared, film) = (self.shared.clone(), place.clone());
         let spawned = std::thread::Builder::new()
             .name("core-engine-warm".into())
-            .spawn({
-                let mark = mark.clone();
-                move || {
-                    // Through the cache at the lowest tier: the header and index land on
-                    // disk for Play, and nothing reads on ahead.
-                    let cache = shared.app.cache.clone();
-                    match tb.open_cached_or_direct_source(
-                        cache.as_ref(),
-                        tid,
-                        fid,
-                        ReadTier::ProbeOrThumb,
-                    ) {
-                        Ok((src, _cf, _)) => {
-                            if let Err(e) = shared.remote.take(&key, src.clone()) {
-                                if shared.log {
-                                    eprintln!("core-engine: warming {key}: {e}");
-                                }
-                            }
-                            src.cancel();
-                        }
-                        Err(e) if shared.log => eprintln!("core-engine: warming {key}: {e}"),
-                        Err(_) => {}
+            .spawn(move || {
+                if let Err(e) = shared.warm(&film) {
+                    if shared.log {
+                        eprintln!("core-engine: warming {film:?}: {e}");
                     }
-                    shared.warming().remove(&mark);
                 }
+                shared.warming().remove(&film);
             });
         if spawned.is_err() {
-            self.shared.warming().remove(&mark);
+            self.shared.warming().remove(&place);
         }
     }
 
@@ -535,17 +476,15 @@ impl Handle {
         self.shared.warming().len()
     }
 
-    /// Whether `what`'s film is parsed and cached.
+    /// Whether `what`'s film is parsed and ready.
     pub fn is_warm(&self, what: &str) -> bool {
-        self.shared
-            .film(what)
-            .is_ok_and(|f| self.shared.cache.has(&f))
+        self.manifest(what).is_some()
     }
 
-    /// The details of `what`'s film, when it's cached (nothing is read for it).
+    /// The details of `what`'s film, when it's parsed already (nothing is read for it).
     pub fn manifest(&self, what: &str) -> Option<Arc<media::Manifest>> {
-        let film = self.shared.film(what).ok()?;
-        self.shared.cache.manifest(&film)
+        let key = Key::of(&self.shared.app.place(what).ok()?).ok()?;
+        self.shared.shelf.manifest(&key)
     }
 
     /// Cuts every open connection, as a network outage would.
@@ -599,126 +538,55 @@ impl Handle {
 }
 
 impl Shared {
-    fn warming(&self) -> MutexGuard<'_, HashSet<PathBuf>> {
+    fn warming(&self) -> MutexGuard<'_, HashSet<Place>> {
         self.warming.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// What `what` names: a TorBox file (`torbox/<torrent>/<file>`, `tb_<torrent>_<file>`,
-    /// or a v2 `cloud_…` id with no library copy), or a library film (`film`). A `cloud_…` id
-    /// of a file that also has a library copy plays the copy.
-    fn target(&self, what: &str) -> Result<Target> {
-        if let Some((tid, fid)) = torbox::parse_stream_path(what) {
-            return Ok(Target::Cloud(tid, fid));
+    fn warm(&self, place: &Place) -> Result<()> {
+        let key = Key::of(place)?;
+        if self.shelf.has(&key) {
+            return Ok(());
         }
-        let id = what.trim_start_matches('/');
-        if id.starts_with("cloud_") {
-            let refuse = || Error::Refused("no such file".into());
-            let r = self
-                .app
-                .library
-                .resolve_v1_id(id)
-                .ok()
-                .flatten()
-                .ok_or_else(refuse)?;
-            let avail = || r.locations.iter().filter(|l| l.available);
-            if let Some(rel) = avail()
-                .filter(|l| l.kind == library::StorageKind::LocalPermanent)
-                .find_map(|l| l.rel_path.clone())
-            {
-                return resolve(&self.root, &rel).map(Target::Local);
-            }
-            return avail()
-                .filter(|l| l.kind == library::StorageKind::TorBoxRemote)
-                .find_map(|l| Some((l.torbox_torrent_id?, l.torbox_file_id?)))
-                .map(|(t, f)| Target::Cloud(t as u64, f as u64))
-                .ok_or_else(refuse);
-        }
-        self.film(what).map(Target::Local)
+        // Only a look: a TorBox film's header and index land on this disk for Play, and
+        // nothing after them.
+        let bytes = self.app.open(place, Who::Looking)?;
+        let parsed = self.shelf.take(key, bytes.src.clone());
+        bytes.src.cancel();
+        parsed.map(|_| ())
     }
-
-    /// The file `what` names: an item id from the catalog, or a path inside the library.
-    fn film(&self, what: &str) -> Result<PathBuf> {
-        let id = what.trim_start_matches('/');
-        if app::is_item_id(id) {
-            if let Some(f) = self.app.file_of(id) {
-                return f
-                    .canonicalize()
-                    .ok()
-                    .filter(|r| r.starts_with(&self.root) && r.is_file())
-                    .ok_or_else(|| Error::Refused("no such file".into()));
-            }
-        }
-        resolve(&self.root, what)
-    }
-}
-
-/// Where a `core://` OPEN's film is.
-enum Target {
-    Local(PathBuf),
-    /// TorBox's `(torrent id, file id)`.
-    Cloud(u64, u64),
 }
 
 /// A stream's registration with the playback gate, and where its viewer is: kept up to date
-/// from the packets sent, and passed to the cloud cache so it keeps the window around them.
+/// from the packets sent.
 struct Tracker {
     guard: PlaybackGuard,
-    activity: activity::ActivityGate,
-    /// The key the stream registered under (a cloud file's v2 file id).
-    key: String,
-    cached: Option<Arc<CachedFile>>,
-    // First packet at the prepared start, before the sender reads ahead.
-    start_offset: Option<u64>,
+    from_torbox: bool,
+    /// The film's part on this disk, when it comes from TorBox.
+    stored: Option<Stored>,
     last: Option<Instant>,
     /// Picked keyframes for the scrub strip, kept as they pass (cloud files).
     thumbs: Option<thumbs_capture::Session>,
-    /// This connection's own measure of the film's byte rate, for the cache's read-ahead.
-    film: coreplayer::io::FilmRateMeter,
-    /// The one track `film` is fed (`Media::film_rate_track`): None measures nothing.
-    film_track: Option<TrackId>,
 }
 
-/// How often a stream tells the gate (and the cache) where its viewer is.
+/// How often a stream tells the gate where its viewer is.
 const TRACK_EVERY: Duration = Duration::from_millis(500);
 
 impl Tracker {
+    /// What reading a TorBox film has cost so far. None for a film on this disk.
+    fn figures(&self, src: &Source) -> Option<SourceStats> {
+        self.from_torbox.then(|| src.stats())
+    }
+
     fn packet(&mut self, p: &Packet) {
         if let Some(t) = &mut self.thumbs {
             t.packet(p);
         }
-        if let Some(cf) = self
-            .cached
-            .as_ref()
-            .filter(|_| self.film_track == Some(p.track))
-        {
-            // Bytes over media time, from this viewer's packets alone.
-            if let Some(rate) = self.film.packet(p.track, p.pos, p.pts.0, Instant::now()) {
-                cf.note_film_rate(rate);
-            }
-        }
         if self.last.is_some_and(|t| t.elapsed() < TRACK_EVERY) {
             return;
         }
-        self.start_offset.get_or_insert(p.pos);
         self.last = Some(Instant::now());
         self.guard
             .update_position(Some(p.pts.0 / 1000), Some(p.pos));
-        if let Some(cf) = &self.cached {
-            // The earliest viewer of this file anchors what the cache keeps.
-            let at = self
-                .activity
-                .min_play_offset_for_file(&self.key)
-                .unwrap_or(p.pos);
-            cf.set_play_pos(at);
-        }
-    }
-
-    /// The film's byte rate is timed on `track` from now on (a new selection).
-    fn time_film_on(&mut self, track: Option<TrackId>) {
-        if track != self.film_track {
-            self.film_track = track;
-            self.film.reset();
-        }
     }
 
     /// After a seek the next packet is reported at once.
@@ -726,8 +594,6 @@ impl Tracker {
         if let Some(t) = &mut self.thumbs {
             t.seeked();
         }
-        self.film.reset();
-        self.start_offset = None;
         self.last = None;
     }
 }
@@ -738,6 +604,33 @@ fn unix_now() -> i64 {
         .map_or(0, |d| d.as_secs() as i64)
 }
 
+/// The sending end of a connection. One thread writes whole messages to it, but from two
+/// places: the sender itself, and a read of the film that has to say it is still waiting.
+#[derive(Clone)]
+struct Out(Arc<Mutex<BufWriter<TcpStream>>>);
+
+impl Out {
+    fn new(sock: TcpStream) -> Out {
+        Out(Arc::new(Mutex::new(BufWriter::with_capacity(
+            WRITE_BUFFER,
+            sock,
+        ))))
+    }
+
+    fn lock(&self) -> MutexGuard<'_, BufWriter<TcpStream>> {
+        self.0.lock().unwrap_or_else(|p| p.into_inner())
+    }
+}
+
+impl Write for Out {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.lock().write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.lock().flush()
+    }
+}
+
 /// What this server takes beyond the first protocol version: exact seeks and Dolby Vision
 /// 8.1 always, decoding sound when ffmpeg is there.
 pub fn features() -> u32 {
@@ -745,7 +638,8 @@ pub fn features() -> u32 {
         | proto::FEATURE_DV_P81
         | proto::FEATURE_REREAD
         | proto::FEATURE_PREWARM_IDLE
-        | proto::FEATURE_SCRUB_HINT;
+        | proto::FEATURE_SCRUB_HINT
+        | proto::FEATURE_WAITS;
     if audio_decode::available() {
         f |= proto::FEATURE_AUDIO_PCM | proto::FEATURE_PCM_CHANNELS;
     }
@@ -935,7 +829,7 @@ fn connection(shared: Arc<Shared>, sock: TcpStream) {
         if worth {
             let what = gone
                 .map(|c| match c.film {
-                    Some(f) => f.to_string_lossy().into_owned(),
+                    Some(f) => f,
                     // Apps ask by item id: name the title's file instead.
                     None => shared
                         .app
@@ -958,7 +852,7 @@ fn serve(shared: &Arc<Shared>, conn_id: u64, sock: &TcpStream) -> Result<()> {
     sock.set_nodelay(true)?;
     sock.set_read_timeout(Some(HELLO_TIMEOUT))?;
     let mut r = BufReader::new(sock.try_clone()?);
-    let mut w = BufWriter::with_capacity(WRITE_BUFFER, sock.try_clone()?);
+    let mut w = Out::new(sock.try_clone()?);
     let mut magic = [0u8; 4];
     r.read_exact(&mut magic)?;
     if &magic != proto::MAGIC {
@@ -983,7 +877,7 @@ fn serve(shared: &Arc<Shared>, conn_id: u64, sock: &TcpStream) -> Result<()> {
         &path,
         (!attempt.is_empty()).then_some(attempt),
     );
-    let refuse = |w: &mut BufWriter<TcpStream>, e: Error| -> Result<()> {
+    let refuse = |w: &mut Out, e: Error| -> Result<()> {
         shared.stats().refused += 1;
         proto::write_server(
             w,
@@ -1011,133 +905,82 @@ fn serve(shared: &Arc<Shared>, conn_id: u64, sock: &TcpStream) -> Result<()> {
         entry.device = device.clone();
     }
     shared.app.diag.engine_device(conn_id, device.clone());
-    let target = match shared.target(&path) {
-        Ok(t) => t,
+    let app = &shared.app;
+    let place = match app.place(&path) {
+        Ok(p) => p,
         Err(e) => return refuse(&mut w, e),
     };
-    let app = &shared.app;
+    let film = app.film(place);
+    if let Some(entry) = shared.conns().get_mut(&conn_id) {
+        entry.film = Some(film.name.clone());
+    }
+    let from_torbox = film.place.is_torbox();
     // A stream counts as playing while loading or playing, except at a ready prewarm boundary.
-    let (mut media, remote_src, mut tracker, cache_note, mut start) = match target {
-        Target::Cloud(tid, fid) => {
-            let Some(tb) = app.torbox.as_ref() else {
-                return refuse(&mut w, Error::Refused("TorBox is not configured".into()));
-            };
-            let known = app.library.cloud_file(tid, fid).ok().flatten();
-            let (key, label) = match &known {
-                Some(f) => (f.file_id.clone(), f.label.clone()),
-                None => {
-                    let name = tb
-                        .file_identity(tid, fid)
-                        .map(|(_, _, n)| n)
-                        .unwrap_or_default();
-                    (torbox::stream_key(tid, fid), name)
-                }
-            };
-            let guard = app
-                .activity
-                .register(StreamKind::CloudCore, key.clone(), label, device);
-            let source_at = Instant::now();
-            let (src, cf, cache_key) = match tb.open_cached_or_direct_source(
-                app.cache.as_ref(),
-                tid,
-                fid,
-                ReadTier::Playback,
-            ) {
-                Ok(s) => s,
-                Err(e) => return refuse(&mut w, e),
-            };
-            let mut start = diag::Start {
-                kind: "cloud_core",
-                session: guard.session_id(),
-                media_bytes: Some(guard.media_bytes()),
-                cached: Some(cf.is_some()),
-                upstream: diag::Upstream::of(&src),
-                cache_before: cf.as_ref().map(|c| c.coverage()),
-                ..Default::default()
-            };
-            let note = match (&known, &cf, cache_key) {
-                (Some(f), Some(cf), Some(ck)) => Some((f.file_id.clone(), ck, cf.clone())),
-                _ => None,
-            };
-            let tracker = Tracker {
-                guard,
-                activity: app.activity.clone(),
-                key,
-                cached: cf,
-                start_offset: None,
-                last: None,
-                thumbs: None,
-                film: Default::default(),
-                film_track: None,
-            };
-            match shared
-                .remote
-                .take(&torbox::stream_key(tid, fid), src.clone())
-            {
-                Ok((m, warmth)) => {
-                    match warmth {
-                        Warmth::Forked => shared.stats().opens_forked += 1,
-                        _ => shared.stats().opens_cold += 1,
-                    }
-                    start.warmth = warmth.name();
-                    start.source_ms = Some(source_at.elapsed().as_millis() as u64);
-                    // The keyframes playback reads also make the scrub strip.
-                    let thumbs = note.as_ref().and_then(|(file_id, _, _)| {
-                        let man = &m.manifest;
-                        let len = src.len().unwrap_or(0);
-                        app.thumb_capture
-                            .session(file_id, &man.info, &man.keyframes, len)
-                    });
-                    let tracker = Tracker { thumbs, ..tracker };
-                    (m, Some(src), tracker, note, start)
-                }
-                Err(e) => {
-                    src.cancel();
-                    return refuse(&mut w, e);
-                }
-            }
+    let kind = if from_torbox {
+        StreamKind::CloudCore
+    } else {
+        StreamKind::LocalCore
+    };
+    let guard = app
+        .activity
+        .register(kind, film.key.clone(), film.label.clone(), device);
+    let source_at = Instant::now();
+    let opened = Key::of(&film.place).and_then(|key| {
+        let bytes = app.open(&film.place, Who::Watching)?;
+        Ok((key, bytes))
+    });
+    let (key, bytes) = match opened {
+        Ok(o) => o,
+        Err(e) => return refuse(&mut w, e),
+    };
+    // Dropped once the stream has ended, whichever way.
+    let _note = app.stored_note(&film, &bytes);
+    let Bytes { src, stored } = bytes;
+    let mut start = diag::Start {
+        kind: if from_torbox {
+            "cloud_core"
+        } else {
+            "local_core"
+        },
+        session: guard.session_id(),
+        media_bytes: Some(guard.media_bytes()),
+        cached: from_torbox.then_some(stored.is_some()),
+        upstream: diag::Upstream::of(&src),
+        cache_before: stored.as_ref().map(|s| s.file.coverage()),
+        ..Default::default()
+    };
+    let (mut media, warmth) = match shared.shelf.take(key, src.clone()) {
+        Ok(m) => m,
+        Err(e) => {
+            src.cancel();
+            return refuse(&mut w, e);
         }
-        Target::Local(film) => {
-            if let Some(entry) = shared.conns().get_mut(&conn_id) {
-                entry.film = Some(film.clone());
-            }
-            let rel = film
-                .strip_prefix(&shared.root)
-                .map(|p| p.to_string_lossy().replace('\\', "/"))
-                .unwrap_or_default();
-            let label = rel.rsplit('/').next().unwrap_or("").to_string();
-            let guard = app
-                .activity
-                .register(StreamKind::LocalCore, rel.clone(), label, device);
-            let (media, warmth) = match shared.cache.take(&film) {
-                Ok(m) => m,
-                Err(e) => return refuse(&mut w, e),
-            };
-            match warmth {
-                Warmth::Hot => shared.stats().opens_hot += 1,
-                Warmth::Forked => shared.stats().opens_forked += 1,
-                Warmth::Cold => shared.stats().opens_cold += 1,
-            }
-            let start = diag::Start {
-                kind: "local_core",
-                session: guard.session_id(),
-                media_bytes: Some(guard.media_bytes()),
-                warmth: warmth.name(),
-                ..Default::default()
-            };
-            let tracker = Tracker {
-                guard,
-                activity: app.activity.clone(),
-                key: rel,
-                cached: None,
-                start_offset: None,
-                last: None,
-                thumbs: None,
-                film: Default::default(),
-                film_track: None,
-            };
-            (media, None, tracker, None, start)
-        }
+    };
+    match warmth {
+        Warmth::Forked => shared.stats().opens_forked += 1,
+        Warmth::Cold => shared.stats().opens_cold += 1,
+    }
+    if let Some(stored) = &stored {
+        let man = &media.manifest;
+        let pictures = app.wants_scrub_strip(film.file_id.as_deref());
+        stored.indexed(&man.index, man.info.duration, pictures);
+    }
+    start.warmth = warmth.name();
+    start.source_ms = Some(source_at.elapsed().as_millis() as u64);
+    // The keyframes playback reads of a TorBox film also make its scrub strip.
+    let thumbs = film.file_id.as_ref().filter(|_| stored.is_some());
+    let thumbs = thumbs.and_then(|file_id| {
+        let man = &media.manifest;
+        let len = src.len().unwrap_or(0);
+        app.thumb_capture
+            .session(file_id, &man.info, &man.keyframes, len)
+    });
+    let mut tracker = Tracker {
+        guard,
+        from_torbox,
+        stored,
+        last: None,
+        thumbs,
     };
     let manifest = media.manifest.clone();
     let n = proto::write_server(
@@ -1154,21 +997,34 @@ fn serve(shared: &Arc<Shared>, conn_id: u64, sock: &TcpStream) -> Result<()> {
     shared.app.diag.engine_started(conn_id, start);
     sock.set_read_timeout(None)?;
 
-    // A cached film warms where scrubbing settles, in the background at prefetch priority.
-    let ahead = tracker.cached.clone().map(|cf| {
+    // Where a finger rests on the scrub bar of a film from TorBox is fetched before it lets go.
+    let ahead = tracker.stored.clone().map(|stored| {
         let app = shared.app.clone();
-        let len = cf.coverage().total_bytes;
-        let gone = cf.clone();
+        let len = stored.file.coverage().total_bytes;
+        let gone = stored.file.clone();
         media::ScrubAhead::new(
             manifest.clone(),
             len,
             move |to, landing| {
-                cf.prefetch_landing(&landing.ranges);
+                stored.file.landing(&landing.ranges);
                 app.diag
                     .engine_event(conn_id, "scrub_ahead", landing.detail(to));
             },
-            move || gone.cancel_landing(),
+            move || gone.landing(&[]),
         )
+    });
+    // The player hears when it is the film that is late, once it has asked to.
+    let wants_waits = Arc::new(AtomicBool::new(false));
+    src.tell_waits({
+        let (out, wants) = (w.clone(), wants_waits.clone());
+        Box::new(move || {
+            let mut out = out.clone();
+            if wants.load(Ordering::Relaxed)
+                && proto::write_server(&mut out, &ServerMsg::Waiting).is_ok()
+            {
+                let _ = out.flush();
+            }
+        })
     });
     let inbox = Arc::new(Inbox {
         m: Mutex::new(Requests {
@@ -1179,10 +1035,10 @@ fn serve(shared: &Arc<Shared>, conn_id: u64, sock: &TcpStream) -> Result<()> {
     });
     let reader = {
         let inbox = inbox.clone();
-        let remote_for_req = remote_src.clone();
+        let src = src.clone();
         std::thread::Builder::new()
             .name("core-engine-requests".into())
-            .spawn(move || requests(r, &inbox, remote_for_req))
+            .spawn(move || requests(r, &inbox, src.as_ref(), &wants_waits))
             .map_err(Error::Io)?
     };
     let res = send(
@@ -1192,39 +1048,36 @@ fn serve(shared: &Arc<Shared>, conn_id: u64, sock: &TcpStream) -> Result<()> {
         &mut media,
         &inbox,
         &mut tracker,
-        remote_src.as_ref(),
+        &src,
     );
     // Any sound decoders went with `send`: their children are reaped by now.
     // The request reader ends with the socket.
-    if let Some(src) = &remote_src {
-        shared.app.diag.engine_upstream(conn_id, src.stats());
-        src.cancel();
-    }
-    // What the cache now holds of the film, for `/api/v2/title` and diagnostics.
-    if let Some((file_id, cache_key, cf)) = cache_note {
-        let cov = cf.coverage();
-        shared.app.diag.engine_cache_after(conn_id, cov);
-        let held = cov.cached_bytes as i64;
-        let _ = app.library.upsert_sparse_cache(&file_id, &cache_key, held);
-    } else if let Some(cf) = &tracker.cached {
-        shared.app.diag.engine_cache_after(conn_id, cf.coverage());
+    shared.app.diag.engine_upstream(conn_id, src.stats());
+    src.cancel();
+    // What the cache now holds of the film.
+    if let Some(stored) = &tracker.stored {
+        shared
+            .app
+            .diag
+            .engine_cache_after(conn_id, stored.file.coverage());
     }
     let _ = sock.shutdown(Shutdown::Both);
     let _ = reader.join();
     // `send` fails only on the socket (the player left mid-write); the film itself is fine.
-    // A film that can't go back to its start is dropped by `give_back`.
-    if remote_src.is_none() {
-        shared.cache.give_back(media);
-    }
     res
 }
 
 /// Reads the player's requests until it closes or the connection breaks.
-fn requests(mut r: BufReader<TcpStream>, inbox: &Inbox, remote: Option<Source>) {
+fn requests(
+    mut r: BufReader<TcpStream>,
+    inbox: &Inbox,
+    src: &dyn ByteSource,
+    wants_waits: &AtomicBool,
+) {
     loop {
         let msg = proto::read_client(&mut r);
-        let mut interrupt_remote = false;
-        let mut cancel_remote = false;
+        let mut interrupt = false;
+        let mut cancel = false;
         {
             let mut q = inbox.lock();
             match msg {
@@ -1234,7 +1087,7 @@ fn requests(mut r: BufReader<TcpStream>, inbox: &Inbox, remote: Option<Source>) 
                     if let Some(a) = &q.ahead {
                         a.cancel();
                     }
-                    interrupt_remote = true;
+                    interrupt = true;
                 }
                 Ok(ClientMsg::Scrub { gen, to }) => {
                     q.seek = Some((gen, to, Ask::Scrub));
@@ -1242,7 +1095,7 @@ fn requests(mut r: BufReader<TcpStream>, inbox: &Inbox, remote: Option<Source>) 
                     if let Some(a) = &q.ahead {
                         a.hint(to);
                     }
-                    interrupt_remote = true;
+                    interrupt = true;
                 }
                 Ok(ClientMsg::SeekExact { gen, to }) => {
                     q.seek = Some((gen, to, Ask::Exact));
@@ -1250,7 +1103,7 @@ fn requests(mut r: BufReader<TcpStream>, inbox: &Inbox, remote: Option<Source>) 
                     if let Some(a) = &q.ahead {
                         a.cancel();
                     }
-                    interrupt_remote = true;
+                    interrupt = true;
                 }
                 // Advice only: no answer, no generation, the stream untouched.
                 Ok(ClientMsg::ScrubHint { to }) => {
@@ -1270,8 +1123,9 @@ fn requests(mut r: BufReader<TcpStream>, inbox: &Inbox, remote: Option<Source>) 
                     if let Some(a) = &q.ahead {
                         a.cancel();
                     }
-                    interrupt_remote = true;
+                    interrupt = true;
                 }
+                Ok(ClientMsg::TellWaits) => wants_waits.store(true, Ordering::Relaxed),
                 Ok(ClientMsg::PrewarmIdle(idle)) => q.prewarm_idle = idle,
                 Ok(ClientMsg::Select { tracks }) => q.select = Some(tracks),
                 Ok(ClientMsg::Transform { track, kind }) => q.transforms.push((track, kind)),
@@ -1284,21 +1138,17 @@ fn requests(mut r: BufReader<TcpStream>, inbox: &Inbox, remote: Option<Source>) 
                 Ok(ClientMsg::Open { .. }) | Ok(ClientMsg::Close) | Err(_) => {
                     q.closed = true;
                     q.ahead = None;
-                    cancel_remote = true;
+                    cancel = true;
                 }
             }
         }
-        if cancel_remote {
-            if let Some(ref src) = remote {
-                coreplayer::io::ByteSource::cancel(src.as_ref());
-            }
+        if cancel {
+            src.cancel();
             inbox.cv.notify_all();
             return;
         }
-        if interrupt_remote {
-            if let Some(ref src) = remote {
-                coreplayer::io::ByteSource::interrupt(src.as_ref());
-            }
+        if interrupt {
+            src.interrupt();
         }
         inbox.cv.notify_all();
     }
@@ -1309,14 +1159,13 @@ fn requests(mut r: BufReader<TcpStream>, inbox: &Inbox, remote: Option<Source>) 
 fn send(
     shared: &Shared,
     conn_id: u64,
-    w: &mut BufWriter<TcpStream>,
+    w: &mut Out,
     media: &mut Media,
     inbox: &Arc<Inbox>,
     tracker: &mut Tracker,
-    remote_src: Option<&Source>,
+    src: &Source,
 ) -> Result<()> {
     let mut gen = 0u64;
-    tracker.time_film_on(media.film_rate_track());
     let mut changes = Changes::new({
         let inbox = Arc::downgrade(inbox);
         Arc::new(move || {
@@ -1414,13 +1263,7 @@ fn send(
                     flush_stats(&mut local);
                     q = inbox.lock();
                     if q.prewarm_idle && !q.closed {
-                        if let Some(src) = remote_src {
-                            src.yield_read_ahead();
-                        }
-                        if let (Some(cf), Some(offset)) = (&tracker.cached, tracker.start_offset) {
-                            // This is a cache hint only. Never infer watch progress from sent bytes.
-                            cf.set_resume_pos(Some(offset));
-                        }
+                        src.reads_as(Who::Ready);
                         tracker.guard.prewarm_idle(true);
                         shared
                             .app
@@ -1430,6 +1273,7 @@ fn send(
                             q = inbox.cv.wait(q).unwrap_or_else(|p| p.into_inner());
                         }
                         if !q.closed {
+                            src.reads_as(Who::Watching);
                             tracker.guard.prewarm_idle(false);
                             shared.app.diag.engine_event(
                                 conn_id,
@@ -1458,7 +1302,6 @@ fn send(
             }
             if let Some(tracks) = select {
                 media.select(&tracks);
-                tracker.time_film_on(media.film_rate_track());
                 changes.keep_only(&tracks);
             }
             if seek.is_some() {
@@ -1487,7 +1330,8 @@ fn send(
                 // The answer and its one picture go at once, whatever the window says, and
                 // then nothing: the player is still dragging, or will seek when it lets go.
                 streaming = false;
-                let before_stats = remote_src.map(|s| s.stats());
+                src.reads_as(Who::Dragging);
+                let before = tracker.figures(src);
                 let t0 = Instant::now();
                 match media.scrub(to) {
                     Ok((kf, frame)) => {
@@ -1497,9 +1341,9 @@ fn send(
                             to,
                             kf,
                             wait_ms,
-                            before_stats,
-                            remote_src.map(|s| s.stats()),
-                            tracker.cached.as_ref().map(|cf| cf.coverage()),
+                            before,
+                            tracker.figures(src),
+                            tracker.stored.as_ref().map(|s| s.file.coverage()),
                         );
                         shared.app.diag.engine_event(conn_id, "scrub", detail);
                         let mut n = proto::write_server(w, &msg)? as u64;
@@ -1529,7 +1373,8 @@ fn send(
             if let Some((g, to, ask)) = seek {
                 gen = g;
                 local.seeks += 1;
-                let before_stats = remote_src.map(|s| s.stats());
+                src.reads_as(Who::Watching);
+                let before = tracker.figures(src);
                 let t0 = Instant::now();
                 match media.seek(to) {
                     Ok(kf) => {
@@ -1539,9 +1384,9 @@ fn send(
                             to,
                             kf,
                             wait_ms,
-                            before_stats,
-                            remote_src.map(|s| s.stats()),
-                            tracker.cached.as_ref().map(|cf| cf.coverage()),
+                            before,
+                            tracker.figures(src),
+                            tracker.stored.as_ref().map(|s| s.file.coverage()),
                         );
                         shared.app.diag.engine_event(conn_id, "seek", detail);
                         if ask == Ask::Exact && to > kf {
@@ -1645,9 +1490,9 @@ fn seek_response(
     to: Us,
     kf: Us,
     wait_ms: u64,
-    before: Option<coreplayer::io::SourceStats>,
-    after: Option<coreplayer::io::SourceStats>,
-    cached: Option<coreplayer::io::CacheCoverage>,
+    before: Option<SourceStats>,
+    after: Option<SourceStats>,
+    cached: Option<coreplayer::io::Coverage>,
 ) -> (ServerMsg, String) {
     let cache_miss = cached.is_some()
         && before
@@ -1688,7 +1533,7 @@ fn seek_response(
 
 /// Writes one packet and counts it.
 fn put(
-    w: &mut BufWriter<TcpStream>,
+    w: &mut Out,
     gen: u64,
     p: &Packet,
     flow: &mut flow::Flow,
@@ -1834,13 +1679,7 @@ impl Changes {
     }
 }
 
-fn error(
-    w: &mut BufWriter<TcpStream>,
-    gen: u64,
-    e: &Error,
-    local: &mut Stats,
-    flow: &mut flow::Flow,
-) -> Result<()> {
+fn error(w: &mut Out, gen: u64, e: &Error, local: &mut Stats, flow: &mut flow::Flow) -> Result<()> {
     let n = proto::write_server(
         w,
         &ServerMsg::Error {
@@ -1858,150 +1697,6 @@ fn error(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    mod film_rate {
-        use super::*;
-        use coreplayer::io::{CacheConfig, CacheKey, CacheManager};
-        use coreplayer::media::Kind;
-
-        const MB: u64 = 1 << 20;
-
-        fn clip() -> Media {
-            let p = format!("{}/../core/tests/data/clip.mkv", env!("CARGO_MANIFEST_DIR"));
-            let src: Source = Arc::new(coreplayer::io::FileSource::open(&p).unwrap());
-            Remote::new(1).take("torbox/9/9", src).unwrap().0
-        }
-
-        /// A stream's tracker as `open` makes it for a cloud film: a real gate's guard and a
-        /// real cache file (never read from here).
-        fn tracker(name: &str) -> (Tracker, Arc<CachedFile>, CacheManager) {
-            let dir = std::env::temp_dir().join(format!(
-                "core-engine-film-rate-{name}-{}",
-                std::process::id()
-            ));
-            let _ = std::fs::remove_dir_all(&dir);
-            let mut cfg = CacheConfig::new(&dir);
-            cfg.min_free_bytes = 0;
-            let mgr = CacheManager::new(cfg);
-            let cf = mgr
-                .open(CacheKey::new(name, 4096 * MB), "http://127.0.0.1:9/film")
-                .unwrap();
-            let gate = activity::ActivityGate::new();
-            let guard = gate.register(StreamKind::CloudCore, name, name, None);
-            let t = Tracker {
-                guard,
-                activity: gate,
-                key: name.into(),
-                cached: Some(cf.clone()),
-                start_offset: None,
-                last: None,
-                thumbs: None,
-                film: Default::default(),
-                film_track: None,
-            };
-            (t, cf, mgr)
-        }
-
-        fn packet(track: TrackId, t_us: i64, pos: u64) -> Packet {
-            Packet {
-                track,
-                pts: Us(t_us),
-                dts: None,
-                duration: None,
-                key: false,
-                data: vec![0; 16],
-                pos,
-            }
-        }
-
-        /// `rate` bytes per second of film, from `from_us` for `secs`: each of `tracks` every
-        /// 40 ms, at the bytes the film has reached by then.
-        fn play(t: &mut Tracker, tracks: &[TrackId], rate: u64, from_us: i64, secs: i64) {
-            let mut at = 0;
-            while at < secs * 1_000_000 {
-                let pos = rate * (at as u64) / 1_000_000;
-                for (i, &tr) in tracks.iter().enumerate() {
-                    t.packet(&packet(tr, from_us + at, pos + i as u64 * 100));
-                }
-                at += 40_000;
-            }
-        }
-
-        #[test]
-        fn a_subtitle_first_does_not_keep_the_picture_from_measuring() {
-            let mut media = clip();
-            let info = media.manifest.info.clone();
-            let video = info.of_kind(Kind::Video).next().unwrap().id;
-            let audio = info.of_kind(Kind::Audio).next().unwrap().id;
-            let sub = info.of_kind(Kind::Subtitle).next().unwrap().id;
-            media.select(&[video, audio, sub]);
-            let (mut t, cf, _mgr) = tracker("subfirst");
-            t.time_film_on(media.film_rate_track());
-            // The first packet out is a subtitle, then the film plays on.
-            t.packet(&packet(sub, 0, 0));
-            play(&mut t, &[audio, video], 2 * MB, 0, 30);
-            let got = cf.film_rate();
-            assert!(got.abs_diff(2 * MB) <= 2 * MB / 50, "{got}");
-            // Subtitles alone measure nothing.
-            let (mut t, cf, _mgr) = tracker("subonly");
-            media.select(&[sub]);
-            t.time_film_on(media.film_rate_track());
-            play(&mut t, &[sub], 2 * MB, 0, 30);
-            assert_eq!(cf.film_rate(), 0);
-        }
-
-        #[test]
-        fn sound_alone_is_measured_on_the_sound() {
-            let mut media = clip();
-            let info = media.manifest.info.clone();
-            let audio = info.of_kind(Kind::Audio).next().unwrap().id;
-            let sub = info.of_kind(Kind::Subtitle).next().unwrap().id;
-            let (mut t, cf, _mgr) = tracker("audioonly");
-            t.time_film_on(media.film_rate_track());
-            // The picture is switched off mid-stream: the sound times it from then on.
-            media.select(&[sub, audio]);
-            t.time_film_on(media.film_rate_track());
-            t.packet(&packet(sub, 0, 0));
-            play(&mut t, &[audio], MB / 4, 0, 30);
-            let got = cf.film_rate();
-            assert!(got.abs_diff(MB / 4) <= MB / 200, "{got}");
-        }
-
-        #[test]
-        fn each_connection_measures_alone_and_a_seek_restarts() {
-            let media = clip();
-            let video = media.film_rate_track().unwrap();
-            let (mut a, cf, _mgr) = tracker("twoviewers");
-            let mut b = Tracker {
-                guard: a
-                    .activity
-                    .register(StreamKind::CloudCore, "twoviewers", "b", None),
-                activity: a.activity.clone(),
-                key: "twoviewers".into(),
-                cached: Some(cf.clone()),
-                start_offset: None,
-                last: None,
-                thumbs: None,
-                film: Default::default(),
-                film_track: None,
-            };
-            a.time_film_on(Some(video));
-            b.time_film_on(Some(video));
-            // Two viewers far apart, packets alternating, plus seeks on one of them.
-            let mut at = 0i64;
-            while at < 40_000_000 {
-                let pos = 3 * MB * (at as u64) / 1_000_000;
-                a.packet(&packet(video, at, pos));
-                b.packet(&packet(video, 3_000_000_000 + at, 2000 * MB + pos));
-                if at % 10_000_000 == 0 {
-                    b.seeked();
-                }
-                at += 40_000;
-            }
-            let got = cf.film_rate();
-            assert!(got.abs_diff(3 * MB) <= 3 * MB / 50, "{got}");
-        }
-    }
 
     #[test]
     fn only_this_readers_misses_raise_the_landing_reserve() {

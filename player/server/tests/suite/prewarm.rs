@@ -70,7 +70,7 @@ fn play_takes_over_the_session_without_a_new_connection_or_seek() {
     let after = srv.stats();
     assert_eq!(after.connections, 1, "a second connection: {after:?}");
     assert_eq!(after.seeks, 1, "the player sought again: {after:?}");
-    assert_eq!(after.opens_cold + after.opens_forked + after.opens_hot, 1);
+    assert_eq!(after.opens_cold + after.opens_forked, 1);
     let s = r.p().snapshot();
     assert!(s.stats.prewarmed);
     assert_eq!(s.phase, Some(Phase::Ready));

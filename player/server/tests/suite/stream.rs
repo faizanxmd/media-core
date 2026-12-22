@@ -464,25 +464,19 @@ fn a_second_open_is_served_warm() {
     let t = Instant::now();
     let mut d = CoreStreamDemuxer::open(&srv.url(FILM), HttpOptions::default()).unwrap();
     let cold = t.elapsed();
-    // Used, then handed back: sought and filtered.
+    // Used: sought and filtered.
     d.select(&[1]);
     d.seek(Us::from_secs(9)).unwrap();
     d.read().unwrap();
     drop(d);
-    // The server hands the film back when it sees the connection close.
-    std::thread::sleep(Duration::from_millis(200));
     let t = Instant::now();
     let mut d = CoreStreamDemuxer::open(&srv.url(FILM), HttpOptions::default()).unwrap();
     let warm = t.elapsed();
     eprintln!("open: cold {cold:?}, warm {warm:?}");
     let s = srv.stats();
-    assert_eq!(
-        (s.opens_cold, s.opens_hot, s.opens_forked),
-        (1, 1, 0),
-        "{s:?}"
-    );
+    assert_eq!((s.opens_cold, s.opens_forked), (1, 1), "{s:?}");
     assert_eq!(srv.cached_films(), 1);
-    // A film handed back starts again at the very first packet, with every track.
+    // The next one starts again at the very first packet, with every track.
     let p = d.read().unwrap();
     assert_eq!((p.pos, p.track), (first_pos, 0));
 }
@@ -646,11 +640,7 @@ fn a_second_viewer_gets_a_fork_and_reads_nothing_to_open() {
     // While the first holds its copy, a second viewer (or a reconnect) opens the film.
     let mut b = CoreStreamDemuxer::open(&srv.url(FILM), HttpOptions::default()).unwrap();
     let s = srv.stats();
-    assert_eq!(
-        (s.opens_cold, s.opens_forked, s.opens_hot),
-        (1, 1, 0),
-        "{s:?}"
-    );
+    assert_eq!((s.opens_cold, s.opens_forked), (1, 1), "{s:?}");
     assert_eq!(a.info(), b.info());
     assert_eq!(a.keyframes(), b.keyframes());
     let pa = every_packet(&mut a);

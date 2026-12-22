@@ -8,6 +8,8 @@ mod corrupt;
 mod edges;
 #[path = "suite/engine.rs"]
 mod engine;
+#[path = "suite/house.rs"]
+mod house;
 #[path = "suite/http.rs"]
 mod http;
 #[path = "suite/torture.rs"]

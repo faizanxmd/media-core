@@ -630,8 +630,9 @@ private struct Loading: View {
     var body: some View {
         VStack(spacing: 14) {
             ProgressView().controlSize(.large)
-            if model.networkTrouble {
-                Text("The network is slow — still trying…").font(.callout).foregroundStyle(Theme.secondary)
+            if model.networkTrouble || model.filmLate {
+                Text(model.filmLate ? "Waiting for the internet · Still trying…" : "The network is slow · Still trying…")
+                    .font(.callout).foregroundStyle(Theme.secondary)
             }
         }
         .padding(24)

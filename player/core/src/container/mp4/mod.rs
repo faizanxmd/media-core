@@ -591,10 +591,6 @@ impl Demuxer for Mp4 {
         out
     }
 
-    fn fork(&self) -> Option<Box<dyn Demuxer>> {
-        self.fork_onto(self.r.source().clone())
-    }
-
     fn fork_onto(&self, src: Source) -> Option<Box<dyn Demuxer>> {
         if self.frags.is_some() {
             return None; // learnt fragment by fragment: a fork would have to learn it again

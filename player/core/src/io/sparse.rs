@@ -18,9 +18,6 @@ use std::io::{self, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
-/// Default chunk size: one HTTP block, one map entry.
-pub const DEFAULT_CHUNK: usize = 256 << 10;
-
 const MAP_MAGIC: &[u8; 8] = b"MCSPARSE";
 const MAP_VERSION: u32 = 1;
 /// Magic, version, chunk size, file size, chunk count.
@@ -372,6 +369,12 @@ impl SparseFile {
     /// Replaces the map on disk with `states`, all at once.
     fn write_map(&self, states: &[u8]) -> io::Result<()> {
         write_map_file(&self.map_path, states, self.size, self.chunk as u32)
+    }
+
+    /// Notes that the film was used now: the map's time says when, across restarts.
+    pub(super) fn touch(&self) {
+        let map = File::options().write(true).open(&self.map_path);
+        let _ = map.and_then(|f| f.set_modified(std::time::SystemTime::now()));
     }
 
     /// Deletes both files.

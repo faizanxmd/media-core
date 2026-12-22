@@ -1,6 +1,7 @@
 //! One opened film: its demuxer, the sidecar sound files beside it, and the merge of their
-//! packets into one stream. And the cache that keeps films warm between connections.
+//! packets into one stream. And the shelf that remembers films as parsed between connections.
 
+use crate::films::Place;
 use coreplayer::container::{self, Demuxer, IndexedKeyframe};
 use coreplayer::io::{ByteSource, FileSource, Source};
 use coreplayer::media::{normalise_language, Kind, MediaInfo, Packet, Track, TrackId};
@@ -220,6 +221,8 @@ fn ahead(inner: Arc<Ahead>, (manifest, file_len, fetch): (Arc<Manifest>, u64, Fe
 /// one more track of the film so a compatibility track needs no rewrite of the whole file.
 struct Side {
     demux: Box<dyn Demuxer>,
+    /// Its file's label (`SideFile::label`).
+    file: String,
     /// The track's id inside its own file, and the id it has in the film's manifest.
     inner: TrackId,
     id: TrackId,
@@ -280,81 +283,38 @@ fn label(film: &Path, side: &Path) -> String {
         .to_string()
 }
 
-fn open_file(p: &Path) -> Result<Box<dyn Demuxer>> {
-    let path = p
-        .to_str()
-        .ok_or_else(|| Error::Refused("the file's name isn't UTF-8".into()))?;
-    let src: Source = Arc::new(FileSource::open(path)?);
-    // 256 KiB read chunks: 4x fewer pread syscalls on 4K remuxes.
+/// A sidecar's file, open.
+struct SideFile {
+    label: String,
+    src: Source,
+}
+
+// 256 KiB read chunks: 4x fewer pread syscalls on 4K remuxes.
+fn parse(src: Source) -> Result<Box<dyn Demuxer>> {
     container::open_with_chunk(src, 256 * 1024)
 }
 
 impl Media {
-    /// Opens an already-constructed `Source` (e.g. a ranged HTTPS stream from TorBox) with
-    /// no local sidecars and builds its manifest.
-    pub fn open_source(src: Source) -> Result<Media> {
-        let main = container::open_with_chunk(src, 256 * 1024)?;
-        let info = main.info().clone();
-        let keyframes = main.keyframes().to_vec();
-        let index = main.keyframe_index();
-        let main_ids: Vec<TrackId> = info.tracks.iter().map(|t| t.id).collect();
-        Ok(Media {
-            manifest: Arc::new(Manifest {
-                info,
-                keyframes,
-                index,
-            }),
-            main,
-            main_sel: main_ids.clone(),
-            main_ids,
-            main_on: true,
-            main_next: None,
-            main_done: false,
-            sides: Vec::new(),
-            last_pos: 0,
-            fresh: true,
-        })
-    }
-
-    /// A copy of this film reading `src`, the same file opened again, sharing everything
-    /// parsed: for films from elsewhere, which have no sidecars. None when it can't fork.
-    pub fn fork_onto(&self, src: Source) -> Option<Media> {
-        if !self.sides.is_empty() {
-            return None;
-        }
-        Some(Media {
-            manifest: self.manifest.clone(),
-            main: self.main.fork_onto(src)?,
-            main_ids: self.main_ids.clone(),
-            main_sel: self.main_ids.clone(),
-            main_on: true,
-            main_next: None,
-            main_done: false,
-            sides: Vec::new(),
-            last_pos: 0,
-            fresh: true,
-        })
-    }
-
-    /// Opens `film` and the sidecars given (from `sidecars`), and builds the manifest.
-    pub fn open(film: &Path, side_paths: &[PathBuf]) -> Result<Media> {
-        let main = open_file(film)?;
+    /// Reads what a film is from `main`, and from the sidecars beside it.
+    fn open(main: Source, side_files: &[SideFile]) -> Result<Media> {
+        let main = parse(main)?;
         let mut info = main.info().clone();
         let keyframes = main.keyframes().to_vec();
         let index = main.keyframe_index();
         let main_ids: Vec<TrackId> = info.tracks.iter().map(|t| t.id).collect();
         let mut next_id = main_ids.iter().max().map_or(0, |m| m + 1);
         let mut sides = Vec::new();
-        for p in side_paths {
+        for f in side_files {
             // A broken sidecar never stops the film from playing.
-            let Ok(d) = open_file(p) else { continue };
-            let lab = label(film, p);
-            let lang = lab.split('.').next().unwrap_or("");
+            let Ok(d) = parse(f.src.clone()) else {
+                continue;
+            };
+            let lang = f.label.split('.').next().unwrap_or("");
             let lang_ok =
                 (2..=3).contains(&lang.len()) && lang.bytes().all(|b| b.is_ascii_lowercase());
             for t in d.info().of_kind(Kind::Audio) {
-                // Each sound track opens the file again: each has its own read position.
-                let Ok(mut demux) = open_file(p) else {
+                // Each sound track has a demuxer of its own: each has its own read position.
+                let Ok(mut demux) = parse(f.src.clone()) else {
                     continue;
                 };
                 demux.select(&[t.id]);
@@ -365,11 +325,12 @@ impl Media {
                     track.language = normalise_language(lang);
                 }
                 if track.name.is_empty() {
-                    track.name = lab.clone();
+                    track.name = f.label.clone();
                 }
                 info.tracks.push(track);
                 sides.push(Side {
                     demux,
+                    file: f.label.clone(),
                     inner: t.id,
                     id: next_id,
                     on: true,
@@ -379,12 +340,23 @@ impl Media {
                 next_id += 1;
             }
         }
-        Ok(Media {
-            manifest: Arc::new(Manifest {
-                info,
-                keyframes,
-                index,
-            }),
+        let manifest = Arc::new(Manifest {
+            info,
+            keyframes,
+            index,
+        });
+        Ok(Media::at_start(manifest, main, main_ids, sides))
+    }
+
+    /// Every track on, at the very first packet.
+    fn at_start(
+        manifest: Arc<Manifest>,
+        main: Box<dyn Demuxer>,
+        main_ids: Vec<TrackId>,
+        sides: Vec<Side>,
+    ) -> Media {
+        Media {
+            manifest,
             main,
             main_sel: main_ids.clone(),
             main_ids,
@@ -394,20 +366,20 @@ impl Media {
             sides,
             last_pos: 0,
             fresh: true,
-        })
+        }
     }
 
-    /// A second copy sharing everything opening this one parsed (the film's and sidecars'
-    /// headers and indexes), so it reads nothing from disk to start: every track on, at the
-    /// start. None when a container can't fork (a fragmented sidecar).
-    pub fn fork(&self) -> Option<Media> {
-        let main = self.main.fork()?;
+    /// A copy reading the same files opened again, sharing everything parsed, so it reads
+    /// nothing to start. None when a container can't fork (a fragmented file).
+    fn fork_onto(&self, main: Source, side_file: impl Fn(&str) -> Option<Source>) -> Option<Media> {
+        let main = self.main.fork_onto(main)?;
         let mut sides = Vec::with_capacity(self.sides.len());
         for s in &self.sides {
-            let mut demux = s.demux.fork()?;
+            let mut demux = s.demux.fork_onto(side_file(&s.file)?)?;
             demux.select(&[s.inner]);
             sides.push(Side {
                 demux,
+                file: s.file.clone(),
                 inner: s.inner,
                 id: s.id,
                 on: true,
@@ -415,18 +387,12 @@ impl Media {
                 done: false,
             });
         }
-        Some(Media {
-            manifest: self.manifest.clone(),
+        Some(Media::at_start(
+            self.manifest.clone(),
             main,
-            main_ids: self.main_ids.clone(),
-            main_sel: self.main_ids.clone(),
-            main_on: true,
-            main_next: None,
-            main_done: false,
+            self.main_ids.clone(),
             sides,
-            last_pos: 0,
-            fresh: true,
-        })
+        ))
     }
 
     /// Only these tracks are sent from now on.
@@ -504,20 +470,6 @@ impl Media {
             .find(|id| self.main_sel.contains(id))
     }
 
-    /// The track whose packets time the film's byte rate (`FilmRateMeter`): the selected
-    /// picture, else the first selected sound. Only the film's own tracks: a sidecar's packets
-    /// carry the film's last position, not bytes of their own. Never subtitles: too sparse.
-    pub fn film_rate_track(&self) -> Option<TrackId> {
-        if !self.main_on {
-            return None;
-        }
-        let info = &self.manifest.info;
-        info.of_kind(Kind::Video)
-            .chain(info.of_kind(Kind::Audio))
-            .map(|t| t.id)
-            .find(|id| self.main_sel.contains(id))
-    }
-
     fn keyframe_at_start(&self) -> Us {
         self.manifest
             .keyframes
@@ -579,15 +531,6 @@ impl Media {
             }
         }
     }
-
-    /// Ready for the next connection: every track on, back at the start.
-    fn reset(&mut self) -> Result<()> {
-        let all: Vec<TrackId> = self.manifest.info.tracks.iter().map(|t| t.id).collect();
-        self.select(&all);
-        self.seek(Us::MIN)?;
-        self.fresh = true;
-        Ok(())
-    }
 }
 
 /// Unix identity catches atomic replacement, and change time catches rewrites
@@ -614,55 +557,49 @@ impl FileStamp {
     }
 }
 
+/// One exact version of a film: where it is and, on this disk, the state of its files.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Key {
+    place: Place,
+    /// The film's own file, then its sidecars.
     files: Vec<(PathBuf, FileStamp)>,
 }
 
 impl Key {
-    pub fn of(film: &Path, sides: &[PathBuf]) -> Result<Key> {
+    pub fn of(place: &Place) -> Result<Key> {
         let mut files = Vec::new();
-        for p in std::iter::once(film).chain(sides.iter().map(PathBuf::as_path)) {
-            files.push((p.to_path_buf(), FileStamp::read(p)?));
+        if let Place::Disk(film) = place {
+            for p in std::iter::once(film.clone()).chain(sidecars(film)) {
+                let stamp = FileStamp::read(&p)?;
+                files.push((p, stamp));
+            }
         }
-        Ok(Key { files })
+        Ok(Key {
+            place: place.clone(),
+            files,
+        })
     }
 
-    fn still_present(&self) -> bool {
-        self.files
-            .iter()
-            .all(|(p, stamp)| FileStamp::read(p).is_ok_and(|current| current == *stamp))
+    fn side_files(&self) -> Vec<SideFile> {
+        let mut files = self.files.iter().map(|f| f.0.as_path());
+        let Some(film) = files.next() else {
+            return Vec::new();
+        };
+        files
+            .filter_map(|p| {
+                Some(SideFile {
+                    label: label(film, p),
+                    src: Arc::new(FileSource::open(p.to_str()?).ok()?),
+                })
+            })
+            .collect()
     }
-}
-
-struct Entry {
-    key: Key,
-    manifest: Arc<Manifest>,
-    /// The film as parsed, never streamed from: forked for each connection that finds no
-    /// idle copy, so a second viewer (or a reconnect while the first copy is still held)
-    /// costs no disk reads either.
-    seed: Option<Media>,
-    /// Opened films no connection is using, ready to stream at once.
-    idle: Vec<Media>,
-    used: u64,
-}
-
-/// Recently opened films, least recently used dropped first: a repeat open (the player
-/// reconnecting, or coming back to a film) skips reading and parsing the file's header and
-/// index. Each film's entry holds one parsed copy to fork from, and a few used ones handed
-/// back by connections that ended.
-pub struct Cache {
-    entries: Mutex<(Vec<Entry>, u64)>,
-    cap: usize,
-    idle_per_film: usize,
 }
 
 /// How an open was served.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Warmth {
-    /// A film already open, ready to go.
-    Hot,
-    /// Forked from the film as parsed earlier: no disk reads.
+    /// Forked from the film as parsed earlier: nothing read.
     Forked,
     /// Parsed from scratch.
     Cold,
@@ -671,160 +608,14 @@ pub enum Warmth {
 impl Warmth {
     pub fn name(self) -> &'static str {
         match self {
-            Warmth::Hot => "hot",
             Warmth::Forked => "forked",
             Warmth::Cold => "cold",
         }
     }
 }
 
-impl Cache {
-    pub fn new(cap: usize, idle_per_film: usize) -> Cache {
-        Cache {
-            entries: Mutex::new((Vec::new(), 0)),
-            cap: cap.max(1),
-            idle_per_film,
-        }
-    }
-
-    fn lock(&self) -> std::sync::MutexGuard<'_, (Vec<Entry>, u64)> {
-        self.entries.lock().unwrap_or_else(|p| p.into_inner())
-    }
-
-    /// An opened `film`: an idle one when there is one, else forked from the one parsed
-    /// before, else freshly opened.
-    pub fn take(&self, film: &Path) -> Result<(Media, Warmth)> {
-        let sides = sidecars(film);
-        let key = Key::of(film, &sides)?;
-        if let Some(got) = self.ready(&key) {
-            return Ok(got);
-        }
-        // Parsing happens outside the lock: other films stay quick to open meanwhile.
-        let media = Media::open(film, &sides)?;
-        let seed = media.fork();
-        self.insert(key, &media.manifest, seed);
-        Ok((media, Warmth::Cold))
-    }
-
-    /// Parses `film` now (when it isn't cached already), so the next `take` of it is quick.
-    pub fn warm(&self, film: &Path) -> Result<()> {
-        let sides = sidecars(film);
-        let key = Key::of(film, &sides)?;
-        {
-            let mut g = self.lock();
-            let (entries, clock) = &mut *g;
-            if let Some(e) = entries.iter_mut().find(|e| e.key == key) {
-                *clock += 1;
-                e.used = *clock;
-                return Ok(());
-            }
-        }
-        let media = Media::open(film, &sides)?;
-        let manifest = media.manifest.clone();
-        self.insert(key, &manifest, Some(media));
-        Ok(())
-    }
-
-    /// An idle copy of the film `key` names, or a fork of its seed.
-    fn ready(&self, key: &Key) -> Option<(Media, Warmth)> {
-        let mut g = self.lock();
-        let (entries, clock) = &mut *g;
-        *clock += 1;
-        let e = entries.iter_mut().find(|e| e.key == *key)?;
-        e.used = *clock;
-        if let Some(m) = e.idle.pop() {
-            return Some((m, Warmth::Hot));
-        }
-        e.seed.as_ref()?.fork().map(|m| (m, Warmth::Forked))
-    }
-
-    /// Remembers a parsed film (the newest version of its file wins).
-    fn insert(&self, key: Key, manifest: &Arc<Manifest>, seed: Option<Media>) {
-        let mut g = self.lock();
-        let (entries, clock) = &mut *g;
-        *clock += 1;
-        entries.retain(|e| e.key.files[0].0 != key.files[0].0 || e.key == key);
-        if let Some(e) = entries.iter_mut().find(|e| e.key == key) {
-            // Two first opens at once: keep the first, but give it a seed if it has none.
-            if e.seed.is_none() {
-                e.seed = seed.filter(|s| Arc::ptr_eq(&s.manifest, &e.manifest));
-            }
-            return;
-        }
-        if entries.len() >= self.cap {
-            if let Some(i) = entries
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, e)| e.used)
-                .map(|(i, _)| i)
-            {
-                entries.swap_remove(i);
-            }
-        }
-        entries.push(Entry {
-            key,
-            manifest: manifest.clone(),
-            seed,
-            idle: Vec::new(),
-            used: *clock,
-        });
-    }
-
-    /// Hands a film back after its connection closed, to serve the next one at once.
-    pub fn give_back(&self, mut media: Media) {
-        if self.idle_per_film == 0 || media.reset().is_err() {
-            return;
-        }
-        let mut g = self.lock();
-        if let Some(e) =
-            g.0.iter_mut()
-                .find(|e| Arc::ptr_eq(&e.manifest, &media.manifest))
-        {
-            if e.idle.len() < self.idle_per_film {
-                e.idle.push(media);
-            }
-        }
-    }
-
-    /// The details of `film` as parsed, when it's cached and unchanged since.
-    pub fn manifest(&self, film: &Path) -> Option<Arc<Manifest>> {
-        let key = Key::of(film, &sidecars(film)).ok()?;
-        let g = self.lock();
-        g.0.iter()
-            .find(|e| e.key == key)
-            .map(|e| e.manifest.clone())
-    }
-
-    pub fn has(&self, film: &Path) -> bool {
-        self.manifest(film).is_some()
-    }
-
-    /// Drops entries whose files were removed or replaced on disk, closing their open file
-    /// descriptors so the OS can reclaim the disk space immediately.
-    pub fn prune_missing(&self) -> usize {
-        let keys: Vec<Key> = self.lock().0.iter().map(|e| e.key.clone()).collect();
-        let stale: Vec<Key> = keys.into_iter().filter(|k| !k.still_present()).collect();
-        if stale.is_empty() {
-            return 0;
-        }
-        let mut g = self.lock();
-        let before = g.0.len();
-        g.0.retain(|e| !stale.contains(&e.key));
-        before - g.0.len()
-    }
-
-    /// Films cached right now.
-    pub fn len(&self) -> usize {
-        self.lock().0.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-}
-
-/// Stands in for the file under a parsed film no one streams from: holds no connection and
-/// no memory, and every read fails.
+/// Stands in for the file under a parsed film no one streams from: holds no file, no
+/// connection and no memory, and every read fails.
 struct Detached;
 
 impl ByteSource for Detached {
@@ -836,74 +627,94 @@ impl ByteSource for Detached {
     }
 }
 
-/// Films from elsewhere (TorBox), each parsed once: every later open forks the parsed film
-/// onto its own new connection to the file, so neither Play after a page's warm-up nor a
-/// reconnect reads the header and index over the internet again. Keyed by the film's id.
-pub struct Remote {
-    /// Each film as parsed, by id, with when it was last used; and the clock for that.
-    seeds: Mutex<(Vec<Seed>, u64)>,
+/// Recently opened films as parsed, wherever they are, least recently used dropped first.
+/// Every later open of the same film forks the parsed one onto its own opened file, so
+/// neither Play after a page's warm-up, a reconnect nor a second viewer reads the header and
+/// index again.
+pub struct Shelf {
+    /// The films, and the clock for when each was last used.
+    films: Mutex<(Vec<Parsed>, u64)>,
     cap: usize,
 }
 
-struct Seed {
-    key: String,
-    media: Media,
+struct Parsed {
+    key: Key,
+    film: Media,
     used: u64,
 }
 
-impl Remote {
-    pub fn new(cap: usize) -> Remote {
-        Remote {
-            seeds: Mutex::new((Vec::new(), 0)),
+impl Shelf {
+    pub fn new(cap: usize) -> Shelf {
+        Shelf {
+            films: Mutex::new((Vec::new(), 0)),
             cap: cap.max(1),
         }
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, (Vec<Seed>, u64)> {
-        self.seeds.lock().unwrap_or_else(|p| p.into_inner())
+    fn lock(&self) -> MutexGuard<'_, (Vec<Parsed>, u64)> {
+        self.films.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// The film `key` names, reading `src`: forked from the film as parsed before, else
-    /// parsed now (and kept for next time).
-    pub fn take(&self, key: &str, src: Source) -> Result<(Media, Warmth)> {
+    /// The film `key` names, reading `main`, its file opened after `key` was made: forked
+    /// from the film as parsed before, else parsed now (and kept for next time).
+    pub fn take(&self, key: Key, main: Source) -> Result<(Media, Warmth)> {
+        let sides = key.side_files();
         {
             let mut g = self.lock();
-            let (seeds, clock) = &mut *g;
+            let (films, clock) = &mut *g;
             *clock += 1;
-            if let Some(e) = seeds.iter_mut().find(|e| e.key == key) {
-                e.used = *clock;
-                if let Some(m) = e.media.fork_onto(src.clone()) {
+            if let Some(p) = films.iter_mut().find(|p| p.key == key) {
+                p.used = *clock;
+                let side = |file: &str| {
+                    let f = sides.iter().find(|s| s.label == file)?;
+                    Some(f.src.clone())
+                };
+                if let Some(m) = p.film.fork_onto(main.clone(), side) {
                     return Ok((m, Warmth::Forked));
                 }
             }
         }
-        let media = Media::open_source(src)?;
-        if let Some(seed) = media.fork_onto(Arc::new(Detached)) {
+        // Parsing happens outside the lock: other films stay quick to open meanwhile.
+        let media = Media::open(main, &sides)?;
+        if let Some(film) = media.fork_onto(Arc::new(Detached), |_| Some(Arc::new(Detached))) {
             let mut g = self.lock();
-            let (seeds, clock) = &mut *g;
+            let (films, clock) = &mut *g;
             *clock += 1;
-            seeds.retain(|e| e.key != key);
-            if seeds.len() >= self.cap {
-                if let Some(i) = seeds
-                    .iter()
-                    .enumerate()
-                    .min_by_key(|(_, e)| e.used)
-                    .map(|(i, _)| i)
-                {
-                    seeds.swap_remove(i);
+            // The newest version of a film's file wins.
+            films.retain(|p| p.key.place != key.place);
+            if films.len() >= self.cap {
+                let oldest = films.iter().enumerate().min_by_key(|(_, p)| p.used);
+                if let Some(i) = oldest.map(|(i, _)| i) {
+                    films.swap_remove(i);
                 }
             }
-            seeds.push(Seed {
-                key: key.to_string(),
-                media: seed,
+            films.push(Parsed {
+                key,
+                film,
                 used: *clock,
             });
         }
         Ok((media, Warmth::Cold))
     }
 
-    pub fn has(&self, key: &str) -> bool {
-        self.lock().0.iter().any(|e| e.key == key)
+    /// The details of the film `key` names, when it's here.
+    pub fn manifest(&self, key: &Key) -> Option<Arc<Manifest>> {
+        let g = self.lock();
+        let p = g.0.iter().find(|p| p.key == *key)?;
+        Some(p.film.manifest.clone())
+    }
+
+    pub fn has(&self, key: &Key) -> bool {
+        self.manifest(key).is_some()
+    }
+
+    /// Films here right now.
+    pub fn len(&self) -> usize {
+        self.lock().0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 }
 
@@ -917,6 +728,10 @@ mod tests {
         Arc::new(FileSource::open(&p).unwrap())
     }
 
+    fn torbox(file: u64) -> Key {
+        Key::of(&Place::TorBox { torrent: 1, file }).unwrap()
+    }
+
     fn packets(m: &mut Media, n: usize) -> Vec<(TrackId, Us, usize)> {
         (0..n)
             .map_while(|_| m.read().ok())
@@ -925,13 +740,13 @@ mod tests {
     }
 
     #[test]
-    fn a_remote_film_is_parsed_once_and_forked_onto_each_new_connection() {
+    fn a_film_is_parsed_once_and_forked_onto_each_new_connection() {
         for name in ["clip.mkv", "clip.mp4"] {
-            let remote = Remote::new(4);
-            let (mut first, w) = remote.take("torbox/1/1", clip(name)).unwrap();
+            let shelf = Shelf::new(4);
+            let (mut first, w) = shelf.take(torbox(1), clip(name)).unwrap();
             assert_eq!(w, Warmth::Cold, "{name}");
             // The first connection is gone: the next open forks onto its own.
-            let (mut again, w) = remote.take("torbox/1/1", clip(name)).unwrap();
+            let (mut again, w) = shelf.take(torbox(1), clip(name)).unwrap();
             assert_eq!(w, Warmth::Forked, "{name}");
             assert!(Arc::ptr_eq(&first.manifest, &again.manifest));
             assert_eq!(packets(&mut first, 200), packets(&mut again, 200), "{name}");
@@ -943,27 +758,20 @@ mod tests {
         }
     }
 
-    /// The film's byte rate is timed on its picture, else its sound, never on subtitles or
-    /// on nothing at all.
+    /// A deleted film's space comes back at once: nothing here keeps its file open.
     #[test]
-    fn the_film_rate_is_timed_on_the_picture_else_the_sound() {
-        let (mut m, _) = Remote::new(4).take("torbox/1/1", clip("clip.mkv")).unwrap();
-        let info = m.manifest.info.clone();
-        let video = info.of_kind(Kind::Video).next().unwrap().id;
-        let audio = info.of_kind(Kind::Audio).next().unwrap().id;
-        let subs: Vec<TrackId> = info.of_kind(Kind::Subtitle).map(|t| t.id).collect();
-        assert!(!subs.is_empty());
-        assert_eq!(m.film_rate_track(), Some(video));
-        let mut sel = subs.clone();
-        sel.push(audio);
-        m.select(&sel);
-        assert_eq!(m.film_rate_track(), Some(audio));
-        m.select(&subs);
-        assert_eq!(m.film_rate_track(), None);
-        m.select(&[]);
-        assert_eq!(m.film_rate_track(), None);
+    fn the_shelf_holds_no_file_open() {
+        let shelf = Shelf::new(4);
+        let src = clip("clip.mkv");
+        let file = Arc::downgrade(&src);
+        let (film, _) = shelf.take(torbox(1), src).unwrap();
+        assert!(file.upgrade().is_some());
+        drop(film);
+        assert!(shelf.has(&torbox(1)) && file.upgrade().is_none());
     }
 
+    /// The film's byte rate is timed on its picture, else its sound, never on subtitles or
+    /// on nothing at all.
     /// A file that notes every offset read.
     struct Noted {
         inner: Source,
@@ -1199,13 +1007,11 @@ mod tests {
     }
 
     #[test]
-    fn remote_films_past_the_cap_drop_the_least_recently_used() {
-        let remote = Remote::new(2);
-        for key in ["a", "b"] {
-            remote.take(key, clip("clip.mkv")).unwrap();
+    fn films_past_the_cap_drop_the_least_recently_used() {
+        let shelf = Shelf::new(2);
+        for film in [1, 2, 1, 3] {
+            shelf.take(torbox(film), clip("clip.mkv")).unwrap();
         }
-        remote.take("a", clip("clip.mkv")).unwrap();
-        remote.take("c", clip("clip.mkv")).unwrap();
-        assert!(remote.has("a") && remote.has("c") && !remote.has("b"));
+        assert!(shelf.has(&torbox(1)) && shelf.has(&torbox(3)) && !shelf.has(&torbox(2)));
     }
 }

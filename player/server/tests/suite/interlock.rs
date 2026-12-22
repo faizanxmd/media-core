@@ -64,7 +64,7 @@ fn item_page_warms_play_scrub_report_and_continue_watching() {
     assert_eq!(pw.wait(Duration::from_secs(5)), PrewarmState::Ready);
     let s = core.stats();
     assert_eq!(s.opens_cold, 0, "the open found the film parsed: {s:?}");
-    assert_eq!(s.opens_forked + s.opens_hot, 1, "{s:?}");
+    assert_eq!(s.opens_forked, 1, "{s:?}");
 
     let pressed = Instant::now();
     let mut r = start_prepared(pw, dev, opts);

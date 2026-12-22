@@ -398,7 +398,7 @@ fn playing_problems_machine_and_release() {
 }
 
 #[test]
-fn deleting_or_unlinking_a_warm_film_evicts_it_from_cache() {
+fn a_deleted_film_is_no_longer_warm() {
     let s = setup();
     let a = s.http.addr();
 
@@ -414,7 +414,6 @@ fn deleting_or_unlinking_a_warm_film_evicts_it_from_cache() {
     s.core.warm(&ghost_id).unwrap();
     assert_eq!(s.core.cached_films(), 2);
 
-    // Deleting through the API evicts the file from the warm cache right away.
     let del = post_json(
         a,
         "/api/library/delete",
@@ -422,13 +421,11 @@ fn deleting_or_unlinking_a_warm_film_evicts_it_from_cache() {
         &format!(r#"{{"id":"{arrival_id}"}}"#),
     );
     assert_eq!(del.status, 200, "{}", del.text());
-    assert_eq!(s.core.cached_films(), 1);
+    assert!(!s.core.is_warm(&arrival_id) && s.core.is_warm(&ghost_id));
 
-    // Unlinking a file outside the app is also pruned when checking /api/system.
+    // So does unlinking a file outside the app.
     std::fs::remove_file(s.lib.root.join("Movies/ghost.of.the.thing/ghost.mkv")).unwrap();
-    let sys = get(a, "/api/system", Some(ADMIN)).json();
-    assert_eq!(sys.n("cached_films"), 0.0);
-    assert_eq!(s.core.cached_films(), 0);
+    assert!(!s.core.is_warm(&ghost_id));
 }
 
 /// A file server on loopback that answers `Range` requests, as download hosts do.
@@ -515,14 +512,16 @@ fn checking_a_link_reads_its_details_without_downloading() {
 
 #[cfg(unix)]
 #[test]
-fn cache_rejects_replacement_with_preserved_size_and_mtime() {
-    use core_engine::media::{Cache, Key};
+fn a_replaced_film_is_noticed_with_its_size_and_mtime_kept() {
+    use core_engine::films::Place;
+    use core_engine::media::Key;
     use std::fs;
     let s = setup();
     let film = s.lib.root.join("Movies/ghost.of.the.thing/ghost.mkv");
-    let cache = Cache::new(4, 1);
-    cache.warm(&film).unwrap();
-    let (active, _) = cache.take(&film).unwrap();
+    let key = || Key::of(&Place::Disk(film.clone())).unwrap();
+    let ghost = "Movies/ghost.of.the.thing/ghost.mkv";
+    s.core.warm(ghost).unwrap();
+    assert!(s.core.is_warm(ghost));
     let m = fs::metadata(&film).unwrap();
     let new = film.with_extension("tmp");
     fs::write(&new, vec![0; m.len() as usize]).unwrap();
@@ -531,15 +530,12 @@ fn cache_rejects_replacement_with_preserved_size_and_mtime() {
         .set_modified(m.modified().unwrap())
         .unwrap();
     fs::rename(new, &film).unwrap();
-    assert!(!cache.has(&film));
-    assert_eq!(cache.prune_missing(), 1);
-    cache.give_back(active);
-    assert!(cache.take(&film).is_err());
+    assert!(!s.core.is_warm(ghost));
+    assert!(s.core.warm(ghost).is_err());
 
     let side = film.with_extension("mc.audio.m4a");
     fs::write(&side, b"old").unwrap();
     let stamp = fs::metadata(&side).unwrap().modified().unwrap();
-    let key = || Key::of(&film, std::slice::from_ref(&side)).unwrap();
     let before = key();
     std::thread::sleep(std::time::Duration::from_millis(20));
     fs::write(&side, b"new").unwrap();
@@ -687,8 +683,9 @@ fn cache_evict_requires_confirm_refuses_active_and_preserves_watch_progress() {
         .unwrap();
     // Create synthetic sparse cache files on disk for this inactive movie.
     let stem = key.file_stem();
-    let data_file = cache.config().dir.join(format!("{stem}.data"));
-    let map_file = cache.config().dir.join(format!("{stem}.map"));
+    let dir = cache.config().dir.as_ref().unwrap();
+    let data_file = dir.join(format!("{stem}.data"));
+    let map_file = dir.join(format!("{stem}.map"));
     std::fs::write(&data_file, vec![0u8; 4096]).unwrap();
     std::fs::write(&map_file, vec![0u8; 64]).unwrap();
 
@@ -822,4 +819,11 @@ fn diag_exposes_paused_thumb_checkpoint_and_thumbs_endpoint_serves_partial_strip
     assert_eq!(thumb_resp.header("x-thumbs-partial"), Some("1"));
     let strip = core_engine::thumbs::decode(&thumb_resp.body).expect("valid MCT2 strip");
     assert_eq!(strip.frames.len(), 64);
+
+    // An app that has them all is told there is nothing new; one that has fewer gets them.
+    let have = |n: usize| {
+        let ask = format!("/api/v1/thumbs/{v1_id}?v=2&have={n}");
+        get(a, &ask, Some(KEY)).status
+    };
+    assert_eq!((have(64), have(12)), (204, 200));
 }

@@ -1,0 +1,6 @@
+[package]
+name = "planner"
+description = "Decides what to download and what to drop. Never touches the network or the disk."
+version.workspace = true
+edition.workspace = true
+license.workspace = true

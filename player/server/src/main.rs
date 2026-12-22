@@ -192,7 +192,7 @@ fn main() {
                 std::thread::sleep(std::time::Duration::from_secs(12 * 3600));
             });
     }
-    if core.app().ingest.has_aria2() {
+    if core.app().ingest.works() {
         let bg = core.clone();
         let _ = std::thread::Builder::new()
             .name("core-engine-ingest".into())
@@ -210,10 +210,6 @@ fn main() {
                 // Every stream registers with the gate: local and TorBox `core://`, HTTP.
                 let busy = bg.app().activity.yield_check();
                 loop {
-                    if busy() {
-                        std::thread::sleep(std::time::Duration::from_secs(20));
-                        continue;
-                    }
                     let ar_pass = bg.app().detect_aspects(&busy);
                     if ar_pass.done > 0 {
                         eprintln!(
@@ -221,14 +217,13 @@ fn main() {
                             ar_pass.done
                         );
                     }
-                    if busy() {
-                        continue;
-                    }
-                    let n = bg.app().generate_thumbs_v2(&busy);
+                    // The film being watched gets its pictures; the rest wait until later.
+                    let n = bg.app().generate_thumbs_v2(&|| false);
                     if n > 0 {
                         eprintln!("core-engine: generated scrub thumbs for {n} file(s)");
                     }
                     if busy() {
+                        std::thread::sleep(std::time::Duration::from_secs(5));
                         continue;
                     }
                     // Intros and credits, a few minutes' work at a time so new films still
@@ -246,7 +241,13 @@ fn main() {
                         continue;
                     }
                     if !pass.more && !ar_pass.more {
-                        bg.app().markers.wait(std::time::Duration::from_secs(600));
+                        // Until there is something new, or someone starts a film.
+                        for _ in 0..200 {
+                            let new = bg.app().markers.wait(std::time::Duration::from_secs(3));
+                            if new || busy() {
+                                break;
+                            }
+                        }
                     }
                 }
             });

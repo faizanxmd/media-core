@@ -10,8 +10,9 @@
 use crate::activity::{ActivityGate, PlaybackGuard, StreamKind};
 use crate::aria2::Aria2;
 use crate::auth::Auth;
-use crate::catalog::{signature, Catalog};
+use crate::catalog::{signature, Catalog, VIDEO_EXT};
 use crate::events::Events;
+use crate::films::{Bytes, Place};
 use crate::ingest::Ingest;
 use crate::library::Library;
 use crate::markers::{Markers, Pass};
@@ -23,7 +24,7 @@ use crate::thumbs::Thumbs;
 use crate::tmdb::Tmdb;
 use crate::torbox::TorBox;
 use crate::watch::{WState, Watch};
-use coreplayer::io::{CacheConfig, CacheManager, FileSource, ReadTier, Source};
+use coreplayer::io::{House, HouseConfig, Who};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -92,8 +93,8 @@ impl CacheSettings {
         s
     }
 
-    /// The cache manager these settings ask for: none when off, or with nowhere to put it.
-    pub fn manager(&self, state: Option<&Path>) -> Option<Arc<CacheManager>> {
+    /// Where films from TorBox are kept: nowhere when off, or without a folder for it.
+    pub fn house(&self, state: Option<&Path>) -> Option<House> {
         if !self.enabled {
             return None;
         }
@@ -102,10 +103,11 @@ impl CacheSettings {
             .as_ref()
             .map(|d| d.join("media-core-v2"))
             .or_else(|| state.map(|s| s.join("v2").join("cache")))?;
-        let mut cfg = CacheConfig::new(dir);
-        cfg.max_bytes = self.max_bytes;
-        cfg.min_free_bytes = self.min_free_bytes;
-        Some(Arc::new(CacheManager::new(cfg)))
+        Some(House::new(HouseConfig {
+            max_bytes: self.max_bytes,
+            min_free_bytes: self.min_free_bytes,
+            ..HouseConfig::new(dir)
+        }))
     }
 }
 
@@ -239,7 +241,7 @@ pub struct App {
     /// Playback health and opt-in viewing history, in `<state>/v2/telemetry.db`.
     pub telemetry: Arc<crate::telemetry::Telemetry>,
     /// The disk cache cloud files are read through; `None` with `MEDIA_CORE_CACHE=0`.
-    pub cache: Option<Arc<CacheManager>>,
+    pub cache: Option<House>,
     /// Release defaults and per-title overrides (`<state>/v2/release-prefs.json`).
     pub release_prefs: crate::releases::Store,
     /// Releases already read for the release finder, by info-hash.
@@ -276,7 +278,8 @@ struct ThumbJobDiag {
 /// on the fly from a resumable checkpoint.
 pub enum ThumbPayload {
     Complete(PathBuf),
-    Partial(Vec<u8>),
+    /// The strip so far, and how many pictures it has.
+    Partial(Vec<u8>, usize),
 }
 
 impl App {
@@ -391,7 +394,7 @@ impl App {
     }
 
     /// Reads cloud files through `cache` (`None`: straight from TorBox).
-    pub fn with_cache(mut self, cache: Option<Arc<CacheManager>>) -> App {
+    pub fn with_cache(mut self, cache: Option<House>) -> App {
         self.cache = cache;
         self
     }
@@ -557,7 +560,8 @@ impl App {
         let v2 = self.v2_dir()?;
         let file = self.library.resolve_v1_id(v1_id).ok()??.file?;
         let part = crate::thumbs_v2::part_path(&v2, &file.id);
-        crate::thumbs_v2::partial_strip(&part, &file.id).map(|(bin, _)| ThumbPayload::Partial(bin))
+        crate::thumbs_v2::partial_strip(&part, &file.id)
+            .map(|(bin, pictures)| ThumbPayload::Partial(bin, pictures))
     }
 
     /// Number of decoded frames available in an in-progress checkpoint for `v1_id` (0 if none).
@@ -738,11 +742,11 @@ impl App {
     }
 
     /// Makes missing v2 scrub strips (`<state>/v2/thumbs/<file id>.bin`), one file at a
-    /// time, stopping the moment `busy()` says something plays. Library files are read from
-    /// disk; cloud files only through the cache, and only when their container has a keyframe
+    /// time, until `stop()`. While someone watches, only the film they watch gets its
+    /// pictures: those are on their way anyway. Library files are read from disk; cloud files only through the cache, and only when their container has a keyframe
     /// index (never a whole film over the internet to find keyframes). A library file that
     /// already has a v1 strip is served from that one. Returns the strips made.
-    pub fn generate_thumbs_v2(&self, busy: &dyn Fn() -> bool) -> usize {
+    pub fn generate_thumbs_v2(&self, stop: &dyn Fn() -> bool) -> usize {
         let Some(v2) = self.v2_dir() else {
             return 0;
         };
@@ -753,12 +757,26 @@ impl App {
         self.skipped_thumbs()
             .retain(|_, until| *until > Instant::now());
         let skip_len = self.skipped_thumbs().len();
-        let jobs = match self.library.files_needing_thumbs(skip_len + 32) {
-            Ok(j) => j,
-            Err(_) => return 0,
-        };
+        let mut jobs = self.watched_needing_thumbs();
+        if !self.activity.should_yield_background() {
+            jobs.extend(
+                self.library
+                    .files_needing_thumbs(skip_len + 32)
+                    .unwrap_or_default(),
+            );
+        }
         let mut made = 0;
         for job in jobs {
+            let key = self.film(job.place.clone()).key;
+            let busy = || {
+                stop()
+                    || self.activity.should_yield_background()
+                        && !self
+                            .activity
+                            .active_sessions()
+                            .iter()
+                            .any(|s| s.file_key == key)
+            };
             if busy() {
                 break;
             }
@@ -770,16 +788,15 @@ impl App {
                 let _ = self.library.set_thumb_count(&job.file_id, h.frames as i64);
                 continue;
             }
-            if job.local_path.is_some()
-                && job.v1_ids.iter().any(|id| self.legacy_thumb_count(id) > 0)
+            if !job.place.is_torbox() && job.v1_ids.iter().any(|id| self.legacy_thumb_count(id) > 0)
             {
-                self.skip_thumbs(&job.file_id);
+                self.skip_thumbs(&job.file_id, NOT_SOON);
                 continue;
             }
-            let source_kind = if job.local_path.is_some() {
-                "local"
-            } else {
+            let source_kind = if job.place.is_torbox() {
                 "cloud"
+            } else {
+                "local"
             };
             let part = crate::thumbs_v2::part_path(&v2, &job.file_id);
             let pre_cp =
@@ -794,41 +811,21 @@ impl App {
                     d.last_progress_unix = cp.modified_unix;
                 }
             });
-            // The cached file stays open while its strip is made.
-            let mut _held = None;
-            let src: Source = if let Some(p) = &job.local_path {
-                match FileSource::open(p) {
-                    Ok(f) => Arc::new(f),
-                    Err(e) => {
-                        let reason = safe_thumb_reason(&format!("open failed: {}", e.kind()));
-                        let retry_at = self.skip_thumbs(&job.file_id);
-                        self.note_thumb_job(&job.file_id, source_kind, |d| {
-                            d.state = "failed";
-                            d.last_error = Some(reason);
-                            d.retry_at_unix = Some(retry_at);
-                        });
-                        continue;
-                    }
-                }
-            } else {
-                match self.cloud_thumb_source(job.torbox) {
-                    Ok((src, cf)) => {
-                        _held = Some(cf);
-                        src
-                    }
-                    Err(reason) => {
-                        let retry_at = self.skip_thumbs(&job.file_id);
-                        self.note_thumb_job(&job.file_id, source_kind, |d| {
-                            d.state = "failed";
-                            d.last_error = Some(safe_thumb_reason(&reason));
-                            d.retry_at_unix = Some(retry_at);
-                        });
-                        continue;
-                    }
+            // The film's stored part stays open while its strip is made.
+            let Bytes { src, stored: _held } = match self.thumb_bytes(&job.place) {
+                Ok(b) => b,
+                Err((reason, again)) => {
+                    let retry_at = self.skip_thumbs(&job.file_id, again);
+                    self.note_thumb_job(&job.file_id, source_kind, |d| {
+                        d.state = "failed";
+                        d.last_error = Some(safe_thumb_reason(&reason));
+                        d.retry_at_unix = Some(retry_at);
+                    });
+                    continue;
                 }
             };
             let opts = crate::thumbs_v2::Options::default();
-            match crate::thumbs_v2::generate(src, &job.file_id, &v2, &opts, busy) {
+            match crate::thumbs_v2::generate(src, &job.file_id, &v2, &opts, &busy) {
                 crate::thumbs_v2::GenOutcome::Done { frames } => {
                     let _ = self.library.set_thumb_count(&job.file_id, frames as i64);
                     let now = crate::unix_now();
@@ -860,9 +857,15 @@ impl App {
                     });
                     break;
                 }
-                crate::thumbs_v2::GenOutcome::Failed(reason) => {
+                outcome @ (crate::thumbs_v2::GenOutcome::Cut(_)
+                | crate::thumbs_v2::GenOutcome::Failed(_)) => {
+                    let (reason, again) = match outcome {
+                        crate::thumbs_v2::GenOutcome::Cut(why) => (why, SOON),
+                        crate::thumbs_v2::GenOutcome::Failed(why) => (why, NOT_SOON),
+                        _ => unreachable!(),
+                    };
                     let safe = safe_thumb_reason(&reason);
-                    let retry_at = self.skip_thumbs(&job.file_id);
+                    let retry_at = self.skip_thumbs(&job.file_id, again);
                     let cp = crate::thumbs_v2::checkpoint_info(&part, Some(&job.file_id))
                         .map(|(_, i)| i);
                     eprintln!("core-engine: thumbs failed for {}: {safe}", job.file_id);
@@ -883,39 +886,57 @@ impl App {
         made
     }
 
-    /// A TorBox file opened through the cache for thumbnails, if it has a keyframe index.
-    fn cloud_thumb_source(
-        &self,
-        torbox: Option<(u64, u64)>,
-    ) -> Result<(Source, Arc<coreplayer::io::CachedFile>), String> {
-        let (tid, fid) = torbox.ok_or_else(|| "missing cloud reference".to_string())?;
-        let tb = self
-            .torbox
-            .as_ref()
-            .ok_or_else(|| "TorBox not configured".to_string())?;
-        let cache = self
-            .cache
-            .as_ref()
-            .ok_or_else(|| "cloud cache disabled".to_string())?;
-        let (hash, size, _) = tb
-            .file_identity(tid, fid)
-            .ok_or_else(|| "cloud file identity unavailable".to_string())?;
-        if hash.is_empty() || size == 0 {
-            return Err("empty cloud file identity".into());
+    /// The films being watched now that have no scrub strip yet.
+    fn watched_needing_thumbs(&self) -> Vec<crate::library::ThumbJob> {
+        let mut jobs: Vec<crate::library::ThumbJob> = Vec::new();
+        for s in self.activity.active_sessions() {
+            // A library film is known by its path there, a TorBox one by its file id.
+            let known = self
+                .library
+                .resolve_v1_id(&crate::catalog::path_id(&s.file_key));
+            let id = known.ok().flatten().and_then(|r| r.file).map(|f| f.id);
+            let id = id.unwrap_or(s.file_key);
+            if let Ok(Some(job)) = self.library.file_needing_thumbs(&id) {
+                if jobs.iter().all(|j| j.file_id != job.file_id) {
+                    jobs.push(job);
+                }
+            }
         }
-        let (src, cf, _) = tb
-            .open_cached_or_direct_source(Some(cache), tid, fid, ReadTier::ProbeOrThumb)
-            .map_err(|e| format!("opening cloud source: {}", e.kind()))?;
-        let cf = cf.ok_or_else(|| "cloud source not cached".to_string())?;
-        let indexed =
-            coreplayer::container::open_with_chunk(src.clone(), crate::thumbs_v2::OPEN_CHUNK)
-                .map_err(|e| format!("reading index: {}", e.kind()))
-                .map(|d| !d.keyframes().is_empty())?;
-        if !indexed {
-            src.cancel();
-            return Err("no keyframe index".into());
+        jobs
+    }
+
+    /// A film opened to make its scrub strip, or why not and when to try again. One from TorBox is read only through the cache,
+    /// and only when it has a keyframe index.
+    fn thumb_bytes(&self, place: &Place) -> Result<Bytes, (String, Duration)> {
+        let bytes = self
+            .open(place, Who::Looking)
+            .map_err(|e| (format!("open failed: {}", e.kind()), again(&e)))?;
+        if place.is_torbox() {
+            if bytes.stored.is_none() {
+                return Err(("cloud source not cached".into(), NOT_SOON));
+            }
+            let film = coreplayer::container::open_with_chunk(
+                bytes.src.clone(),
+                crate::thumbs_v2::OPEN_CHUNK,
+            )
+            .map_err(|e| (format!("reading index: {}", e.kind()), again(&e)))?;
+            if film.keyframes().is_empty() {
+                bytes.src.cancel();
+                return Err(("no keyframe index".into(), NOT_SOON));
+            }
+            if let Some(stored) = &bytes.stored {
+                stored.indexed(&film.keyframe_index(), film.info().duration, true);
+            }
         }
-        Ok((src, cf))
+        Ok(bytes)
+    }
+
+    /// True for a film the library knows whose scrub strip isn't finished.
+    pub fn wants_scrub_strip(&self, file_id: Option<&str>) -> bool {
+        let strip = file_id
+            .zip(self.v2_dir())
+            .map(|(id, v2)| crate::thumbs_v2::strip_path(&v2, id));
+        strip.is_some_and(|path| !path.exists())
     }
 
     fn skipped_thumbs(&self) -> std::sync::MutexGuard<'_, HashMap<String, Instant>> {
@@ -924,13 +945,45 @@ impl App {
             .unwrap_or_else(|p| p.into_inner())
     }
 
-    fn skip_thumbs(&self, file_id: &str) -> i64 {
-        let secs = 3600u64;
-        self.skipped_thumbs().insert(
-            file_id.to_string(),
-            Instant::now() + Duration::from_secs(secs),
-        );
-        crate::unix_now() + secs as i64
+    /// A film from TorBox that now is a file in the library stays the same film: where people
+    /// are in it and its scrub pictures carry over.
+    fn same_film(&self, job: &crate::ingest::Job, files: &[String]) {
+        let is_video = |f: &&String| VIDEO_EXT.contains(&crate::catalog::ext(f).as_str());
+        let mut videos = files.iter().filter(is_video);
+        let (Some(rel), None) = (videos.next(), videos.next()) else {
+            return;
+        };
+        let known = crate::keeps::place(job)
+            .and_then(|(torrent, file)| self.library.cloud_file(torrent, file).ok().flatten());
+        let file = known.and_then(|c| self.library.get_file(&c.file_id).ok().flatten());
+        let path = self.root.join(rel);
+        let size = std::fs::metadata(&path).map_or(0, |m| m.len() as i64);
+        if let Some(f) = file.filter(|f| f.size_bytes == size) {
+            let path = path.to_string_lossy();
+            let _ = self
+                .library
+                .promote_file_to_local_permanent(&f.id, &path, rel);
+        }
+    }
+
+    /// Leaves a film's strip alone for a while. Returns when it is over.
+    fn skip_thumbs(&self, file_id: &str, how_long: Duration) -> i64 {
+        self.skipped_thumbs()
+            .insert(file_id.to_string(), Instant::now() + how_long);
+        crate::unix_now() + how_long.as_secs() as i64
+    }
+}
+
+/// When to try a film's strip again: it only stopped coming, or it can't be done.
+const SOON: Duration = Duration::from_secs(20);
+const NOT_SOON: Duration = Duration::from_secs(3600);
+
+/// The same for a film that can't be opened now.
+fn again(e: &coreplayer::Error) -> Duration {
+    if e.is_transient() {
+        SOON
+    } else {
+        NOT_SOON
     }
 }
 
@@ -968,10 +1021,14 @@ fn safe_thumb_reason(msg: &str) -> String {
 }
 
 impl App {
-    /// Polls `aria2` once; if any download finished placing into the library, refreshes
+    /// Sees to the downloads once; if any finished placing into the library, refreshes
     /// the catalog and triggers TMDB sync immediately.
     pub fn poll_ingest(&self) -> bool {
-        if self.ingest.poll_with_refresh(|| self.refresh(true)) {
+        let placed = |job: &crate::ingest::Job, files: &[String]| {
+            self.same_film(job, files);
+            self.refresh(true);
+        };
+        if self.ingest.poll_with_refresh(placed) {
             self.markers.nudge();
             self.sync_tmdb();
             return true;
@@ -1058,17 +1115,6 @@ impl App {
     /// from the v2 library (`watch_view`).
     pub fn watch_for(&self, profile: Option<&str>) -> Arc<Watch> {
         self.watch_view(profile)
-    }
-
-    /// Generates missing scrub thumbnail strips for the current catalog.
-    pub fn generate_thumbs(&self) -> usize {
-        self.generate_thumbs_unless(&|| false)
-    }
-
-    /// Generates missing scrub thumbnail strips for the current catalog, yielding
-    /// immediately whenever `busy()` reports active playback.
-    pub fn generate_thumbs_unless(&self, busy: &dyn Fn() -> bool) -> usize {
-        self.thumbs.generate_missing(&self.catalog(), busy)
     }
 
     /// Looks for intros and credits in files not looked at yet (for up to `budget`, never
@@ -1257,7 +1303,7 @@ mod tests {
                 (k == "MEDIA_CORE_CACHE").then(|| off.to_string())
             });
             assert!(!s.enabled, "{off}");
-            assert!(s.manager(Some(Path::new("/srv/state"))).is_none());
+            assert!(s.house(Some(Path::new("/srv/state"))).is_none());
         }
         let s = CacheSettings::from_lookup(env(&[
             ("MEDIA_CORE_CACHE", "1"),
@@ -1270,6 +1316,6 @@ mod tests {
         assert_eq!(s.max_bytes, GIB + GIB / 2);
         assert_eq!(s.min_free_bytes, 20 * GIB);
         // No state folder and no folder named: nowhere to cache.
-        assert!(CacheSettings::default().manager(None).is_none());
+        assert!(CacheSettings::default().house(None).is_none());
     }
 }

@@ -490,7 +490,6 @@ pub fn small_cache() -> HttpOptions {
     HttpOptions {
         cache: 1 << 20,
         read_ahead: 256 << 10,
-        block: 64 << 10,
         read_timeout: Duration::from_secs(5),
         ..HttpOptions::default()
     }

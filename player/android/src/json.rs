@@ -119,7 +119,10 @@ pub fn event(e: &Event) -> Option<(i32, String)> {
         ),
         Event::FirstFrame => (4, "{}".into()),
         // The network is failing under the player (it keeps trying), or came back.
-        Event::Network { trouble } => (6, format!("{{\"trouble\":{trouble}}}")),
+        Event::Network { trouble, film_late } => (
+            6,
+            format!("{{\"trouble\":{trouble},\"film_late\":{film_late}}}"),
+        ),
         Event::Error { kind, message } => (
             7,
             format!("{{\"kind\":{},\"message\":{}}}", esc(kind), esc(message)),
@@ -182,10 +185,21 @@ mod tests {
 
     #[test]
     fn network_trouble_reaches_the_app() {
-        let (k, j) = event(&Event::Network { trouble: true }).unwrap();
-        assert_eq!((k, j.as_str()), (6, "{\"trouble\":true}"));
-        let (_, j) = event(&Event::Network { trouble: false }).unwrap();
-        assert_eq!(j, "{\"trouble\":false}");
+        let (k, j) = event(&Event::Network {
+            trouble: true,
+            film_late: false,
+        })
+        .unwrap();
+        assert_eq!(
+            (k, j.as_str()),
+            (6, "{\"trouble\":true,\"film_late\":false}")
+        );
+        let (_, j) = event(&Event::Network {
+            trouble: false,
+            film_late: true,
+        })
+        .unwrap();
+        assert_eq!(j, "{\"trouble\":false,\"film_late\":true}");
     }
 
     #[test]

@@ -290,7 +290,9 @@ fn a_fork_reads_nothing_to_start_and_streams_like_a_fresh_open() {
         d.select(&[0]);
         d.read().unwrap();
         let before = m.reads.lock().unwrap().len();
-        let mut f = d.fork().unwrap_or_else(|| panic!("{name} forks"));
+        let mut f = d
+            .fork_onto(m.clone())
+            .unwrap_or_else(|| panic!("{name} forks"));
         assert_eq!(
             m.reads.lock().unwrap().len(),
             before,
@@ -303,8 +305,8 @@ fn a_fork_reads_nothing_to_start_and_streams_like_a_fresh_open() {
             "{name}: a fork's packets differ"
         );
         // Each goes its own way: seeking one doesn't move the other.
-        let mut g = d.fork().unwrap();
-        let mut h = d.fork().unwrap();
+        let mut g = d.fork_onto(m.clone()).unwrap();
+        let mut h = d.fork_onto(m.clone()).unwrap();
         let kf = g.seek(Us::from_secs(13)).unwrap();
         assert!(kf > Us::from_secs(10), "{name}: {kf}");
         assert!(h.read().unwrap() == fresh[0], "{name}");
@@ -315,5 +317,5 @@ fn a_fork_reads_nothing_to_start_and_streams_like_a_fresh_open() {
 #[test]
 fn a_fragmented_mp4_does_not_fork() {
     let m = mem(std::fs::read(FRAG).unwrap());
-    assert!(open(&m).fork().is_none());
+    assert!(open(&m).fork_onto(m.clone()).is_none());
 }

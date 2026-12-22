@@ -44,6 +44,16 @@
 //!  SCRUB_HINT{to}                  ──▶     (nothing back)
 //! ```
 //!
+//! A TELL_WAITS asks to be told when the server itself is waiting for the film's bytes (from
+//! TorBox, say): it then sends WAITING every couple of seconds until they come. So the player
+//! can say what is slow, and knows that the server is still there. Only to a server whose
+//! MANIFEST lists `FEATURE_WAITS`, once per connection.
+//!
+//! ```text
+//!  TELL_WAITS                      ──▶
+//!                                  ◀──     WAITING   WAITING …
+//! ```
+//!
 //! A SEEK_EXACT is a SEEK for a player that will show nothing before `to` (it decodes from
 //! the keyframe only to reach `to`). The server answers as for SEEK, but leaves out the
 //! pictures before `to` that no other picture refers to: they would be decoded and thrown
@@ -140,6 +150,7 @@ const TAG_TRANSFORM: u8 = 0x08;
 const TAG_REREAD: u8 = 0x09;
 const TAG_PREWARM_IDLE: u8 = 0x0a;
 const TAG_SCRUB_HINT: u8 = 0x0b;
+const TAG_TELL_WAITS: u8 = 0x0c;
 
 /// The server thins the pictures before an exact seek's target (`ClientMsg::SeekExact`).
 pub const FEATURE_SEEK_EXACT: u32 = 1;
@@ -155,6 +166,8 @@ pub const FEATURE_REREAD: u32 = 16;
 pub const FEATURE_PREWARM_IDLE: u32 = 32;
 /// The server takes a SCRUB_HINT (`ClientMsg::ScrubHint`) and warms its cache from it.
 pub const FEATURE_SCRUB_HINT: u32 = 64;
+/// The server says when it is waiting for the film itself (`ClientMsg::TellWaits`).
+pub const FEATURE_WAITS: u32 = 128;
 
 /// The feature bits a server lists when it can make `t` (all of them are needed).
 pub fn feature_of(t: Transform) -> u32 {
@@ -176,6 +189,7 @@ const TAG_SEEK_OK: u8 = 0x82;
 const TAG_PACKET: u8 = 0x83;
 const TAG_EOF: u8 = 0x84;
 const TAG_ERROR: u8 = 0x85;
+const TAG_WAITING: u8 = 0x86;
 
 /// gen u64, track u32, pts i64, dts i64, duration i64, pos u64, flags u8.
 const PACKET_HEAD: usize = 8 + 4 + 8 + 8 + 8 + 8 + 1;
@@ -207,7 +221,7 @@ impl ErrCode {
 
     pub fn from_error(e: &Error) -> Self {
         match e {
-            Error::Refused(_) | Error::Http(_) => ErrCode::Refused,
+            Error::Refused(_) => ErrCode::Refused,
             Error::Malformed(_) => ErrCode::Malformed,
             Error::Unsupported(_) => ErrCode::Unsupported,
             _ => ErrCode::Io,
@@ -269,6 +283,8 @@ pub enum ClientMsg {
     ScrubHint {
         to: Us,
     },
+    /// Send `ServerMsg::Waiting` from now on. Only with `FEATURE_WAITS`.
+    TellWaits,
     /// A seek that sends only `only`'s packets up to file position `after` (read already, the
     /// rest), then every selected track. Only to a server with `FEATURE_REREAD`.
     Reread {
@@ -305,6 +321,8 @@ pub enum ServerMsg {
         code: ErrCode,
         message: String,
     },
+    /// The server is waiting for the film's own bytes. Only after `ClientMsg::TellWaits`.
+    Waiting,
 }
 
 // ---------- low-level buffer writer / reader ----------
@@ -765,6 +783,7 @@ pub fn write_client(w: &mut impl Write, msg: &ClientMsg) -> Result<usize> {
             e.i64(to.0);
             TAG_SCRUB_HINT
         }
+        ClientMsg::TellWaits => TAG_TELL_WAITS,
         ClientMsg::Close => TAG_CLOSE,
         ClientMsg::Transform { track, kind } => {
             e.u32(*track);
@@ -838,6 +857,7 @@ pub fn read_client(r: &mut impl Read) -> Result<ClientMsg> {
         },
         TAG_PREWARM_IDLE => ClientMsg::PrewarmIdle(d.bool()?),
         TAG_SCRUB_HINT => ClientMsg::ScrubHint { to: Us(d.i64()?) },
+        TAG_TELL_WAITS => ClientMsg::TellWaits,
         TAG_CLOSE => ClientMsg::Close,
         TAG_TRANSFORM => {
             let track = d.u32()?;
@@ -920,6 +940,7 @@ pub fn write_server(w: &mut impl Write, msg: &ServerMsg) -> Result<usize> {
             TAG_SEEK_OK
         }
         ServerMsg::Packet { gen, packet } => return write_packet(w, *gen, packet),
+        ServerMsg::Waiting => TAG_WAITING,
         ServerMsg::Eof { gen } => {
             e.u64(*gen);
             TAG_EOF
@@ -1057,6 +1078,7 @@ pub fn read_server(r: &mut impl Read) -> Result<(ServerMsg, usize)> {
             keyframe: Us(d.i64()?),
             cache_miss: !d.0.is_empty() && d.bool()?,
         },
+        TAG_WAITING => ServerMsg::Waiting,
         TAG_EOF => ServerMsg::Eof { gen: d.u64()? },
         TAG_ERROR => ServerMsg::Error {
             gen: d.u64()?,
@@ -1319,6 +1341,7 @@ mod tests {
                 only: vec![],
                 after: u64::MAX,
             },
+            ClientMsg::TellWaits,
             ClientMsg::PrewarmIdle(true),
             ClientMsg::PrewarmIdle(false),
             ClientMsg::ScrubHint {
@@ -1442,6 +1465,7 @@ mod tests {
                 keyframe: Us::from_secs(3),
                 cache_miss: true,
             },
+            ServerMsg::Waiting,
             ServerMsg::Eof { gen: 9 },
             ServerMsg::Error {
                 gen: 3,

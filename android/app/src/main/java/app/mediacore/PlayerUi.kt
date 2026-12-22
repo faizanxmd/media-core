@@ -726,20 +726,33 @@ private fun BoxScope.ScrubPreview(st: PlayerState, bar: androidx.compose.runtime
             }
         }
     } else {
+        // Where pictures are still being made, one from nearby shows while the place moves.
+        // Once it rests, the film itself shows the place.
+        var moving by remember { mutableStateOf(true) }
+        LaunchedEffect(posMs) { moving = true; delay(600); moving = false }
+        val nearby = if (moving && looking) store?.near(posMs) else null
         Column(
             Modifier.align(Alignment.BottomStart).padding(bottom = (1080 - ROW_Y + 48).px)
                 .offset {
                     val k = Px.screen
                     val dur = st.dur.coerceAtLeast(1).toFloat()
                     val b = bar.value
-                    val x = b.x + (posMs / dur).coerceIn(0f, 1f) * b.y - 90 * k
+                    val x = b.x + (posMs / dur).coerceIn(0f, 1f) * b.y - STRIP_W / 2 * k
                     val screen = 1920 * k
-                    IntOffset(x.coerceIn(SIDE * k, screen - SIDE * k - 180 * k).roundToInt(), 0)
+                    IntOffset(x.coerceIn(SIDE * k, screen - SIDE * k - STRIP_W * k).roundToInt(), 0)
                 }
                 .graphicsLayer { alpha = shown }
-                .width(180.px),
+                .width(STRIP_W.px),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
+            if (nearby != null) {
+                Image(
+                    nearby,
+                    null,
+                    Modifier.padding(bottom = 12.px).size(STRIP_W.px, STRIP_H.px).clip(RoundedCornerShape(4.px)),
+                    contentScale = ContentScale.Crop,
+                )
+            }
             Text(clock(posMs), style = ts(34, 40, 700, tabular = true).copy(shadow = ChromeShadow), maxLines = 1)
         }
     }

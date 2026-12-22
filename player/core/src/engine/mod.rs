@@ -286,6 +286,8 @@ pub enum Event {
     /// The network is struggling; playback continues when it recovers.
     Network {
         trouble: bool,
+        /// The server is there, and is itself waiting for the film.
+        film_late: bool,
     },
     Error {
         kind: &'static str,

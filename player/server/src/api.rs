@@ -15,7 +15,7 @@ use crate::pair::PollResult;
 use crate::thumbs::{self, Thumbs};
 use crate::watch::Watch;
 use crate::Handle;
-use coreplayer::io::ReadTier;
+use coreplayer::io;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 
 /// Every route (method, pattern), for the docs and the tests.
@@ -38,6 +38,7 @@ pub const ROUTES: &[(&str, &str)] = &[
     ("GET", "/api/v1/shows"),
     ("GET", "/api/v1/search"),
     ("GET", "/api/v1/item/{id}"),
+    ("GET", "/api/v1/copies/{id}"),
     ("POST", "/api/v1/progress"),
     ("POST", "/api/v1/watched"),
     ("POST", "/api/v1/diag"),
@@ -746,7 +747,6 @@ pub fn handle(core: &Handle, local: SocketAddr, req: &Request) -> Response {
             if !who.as_ref().is_some_and(Who::is_admin) {
                 return err(403, "admin");
             }
-            core.prune_cache();
             app.refresh(true);
             let c = app.catalog();
             json(
@@ -762,7 +762,6 @@ pub fn handle(core: &Handle, local: SocketAddr, req: &Request) -> Response {
             if !who.as_ref().is_some_and(Who::is_admin) {
                 return err(403, "admin");
             }
-            core.prune_cache();
             let c = app.catalog();
             let st = core.stats();
             let (latest, checking) = app.updates.latest();
@@ -942,6 +941,19 @@ pub fn handle(core: &Handle, local: SocketAddr, req: &Request) -> Response {
             }
             r
         }
+        ["api", "v1", "copies", id] => {
+            only!("GET");
+            let profile = app.profile_id(selected_profile(req));
+            match app.library.v1_copies(profile.as_deref(), id) {
+                Ok(mut copies) => {
+                    for copy in &mut copies {
+                        legacy_thumbs(app, copy);
+                    }
+                    json(200, &map(vec![("copies", Value::Arr(copies))]))
+                }
+                Err(e) => library_err(&e),
+            }
+        }
         ["api", "v1", "progress"] => {
             only!("POST");
             progress(core, req)
@@ -1001,7 +1013,13 @@ pub fn handle(core: &Handle, local: SocketAddr, req: &Request) -> Response {
                     }
                     r
                 }
-                Some(crate::app::ThumbPayload::Partial(bin)) => {
+                // The app has as many already: nothing new yet.
+                Some(crate::app::ThumbPayload::Partial(_, pictures))
+                    if req.query("have") == Some(&*pictures.to_string()) =>
+                {
+                    Response::new(204, "application/octet-stream", Vec::new())
+                }
+                Some(crate::app::ThumbPayload::Partial(bin, _)) => {
                     let body = if req.query("v") != Some("2") {
                         match thumbs::as_mct1(&bin) {
                             Some(v1) => v1,
@@ -2022,166 +2040,67 @@ fn video_mime(ext: &str) -> &'static str {
     }
 }
 
-/// The original file, with byte ranges: the plain HTTP way to play, beside `core://`. A
-/// library file is read from disk; a file only TorBox has is read through the cloud cache
-/// (or straight from TorBox with the cache off). Either way the stream registers with the
-/// playback gate until the response is written.
+/// The original file, with byte ranges: the plain HTTP way to play, beside `core://`. The
+/// stream registers with the playback gate until the response is written.
 fn stream(core: &Handle, req: &Request, id: &str, device: Option<String>) -> Response {
     let app = core.app();
-    let local = match app.catalog().get(id) {
-        Some(it) => it.file.clone().map(|f| (f, it.title.clone())),
-        None => None,
-    };
-    let local = local.or_else(|| {
-        // A v2 id (`cloud_…`) of a file with a library copy.
-        let r = app.library.resolve_v1_id(id).ok().flatten()?;
-        let rel = r
-            .locations
-            .iter()
-            .filter(|l| l.available && l.kind == StorageKind::LocalPermanent)
-            .find_map(|l| l.rel_path.clone())?;
-        Some((app.root.join(rel), r.title.title))
-    });
-    let Some((file, title)) = local else {
-        return cloud_stream(core, req, id, device);
-    };
-    if !inside_root(&app.root, &file) {
-        return not_found();
-    }
-    let name = file.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    let ext = crate::catalog::ext(name);
-    let mut r = serve_file(req, &file, video_mime(&ext));
-    if r.status < 300 {
-        if req.method != "HEAD" {
-            let rel = file
-                .strip_prefix(&app.root)
-                .map(|p| p.to_string_lossy().replace('\\', "/"))
-                .unwrap_or_default();
-            let label = if title.is_empty() {
-                name.to_string()
-            } else {
-                title
-            };
-            r = r.with_guard(app.activity.register_with(
-                StreamKind::HttpStream,
-                false,
-                rel,
-                label,
-                device,
-            ));
-        }
-        if req.query("dl").is_some_and(|d| !d.is_empty()) {
-            let n = name.replace('"', "");
-            r = r.header(
-                "Content-Disposition",
-                &format!("attachment; filename=\"{n}\""),
-            );
-        }
-    }
-    r
-}
-
-/// `/api/v1/stream` of a file only TorBox has.
-fn cloud_stream(core: &Handle, req: &Request, id: &str, device: Option<String>) -> Response {
-    let app = core.app();
-    let Some(tb) = app.torbox.as_ref() else {
-        return not_found();
-    };
-    let lib = &app.library;
-    let mut r = lib.resolve_v1_id(id).ok().flatten();
-    if r.is_none() {
+    let place = app.place_of_id(id).or_else(|| {
+        // Perhaps it was only just added at TorBox.
         app.sync_torbox_library();
-        r = lib.resolve_v1_id(id).ok().flatten();
-    }
-    let ids = r.as_ref().and_then(|r| {
-        r.locations
-            .iter()
-            .filter(|l| l.available && l.kind == StorageKind::TorBoxRemote)
-            .find_map(|l| Some((l.torbox_torrent_id? as u64, l.torbox_file_id? as u64)))
+        app.place_of_id(id)
     });
-    let Some((tid, fid)) = ids.or_else(|| crate::torbox::parse_stream_path(id)) else {
+    let Some(place) = place.filter(|p| !p.is_torbox() || app.torbox.is_some()) else {
         return not_found();
     };
-    let (src, cf, cache_key) =
-        match tb.open_cached_or_direct_source(app.cache.as_ref(), tid, fid, ReadTier::Playback) {
-            Ok(s) => s,
-            Err(e) => return err(502, &e.to_string()),
-        };
+    let film = app.film(place);
+    let from_torbox = film.place.is_torbox();
+    let copying = req.query("dl").is_some_and(|d| !d.is_empty());
+    let who = if copying {
+        io::Who::Copying
+    } else {
+        io::Who::Watching
+    };
+    let bytes = match app.open(&film.place, who) {
+        Ok(b) => b,
+        Err(e) if from_torbox => return err(502, &e.to_string()),
+        Err(_) => return not_found(),
+    };
+    let src = bytes.src.clone();
     let Some(size) = src.len() else {
         src.cancel();
         return err(502, "TorBox didn't say how big the file is");
     };
-    let (key, label, name) = match r.as_ref().and_then(|r| r.file.as_ref().map(|f| (r, f))) {
-        Some((r, f)) => (f.id.clone(), r.title.title.clone(), f.filename.clone()),
-        None => {
-            let name = tb
-                .file_identity(tid, fid)
-                .map(|(_, _, n)| n)
-                .unwrap_or_default();
-            (crate::torbox::stream_key(tid, fid), name.clone(), name)
-        }
-    };
-    let file_id = r
-        .as_ref()
-        .and_then(|r| r.file.as_ref().map(|f| f.id.clone()));
-    let ext = crate::catalog::ext(&name);
-    if req.method == "HEAD" {
+    let mime = video_mime(&crate::catalog::ext(&film.name));
+    let mut r = if req.method == "HEAD" {
         src.cancel();
-        return serve_source(req, src, size, video_mime(&ext), None);
-    }
-    let guard = std::sync::Arc::new(app.activity.register_with(
-        StreamKind::HttpStream,
-        true,
-        key.clone(),
-        label,
-        device,
-    ));
-    // Where the viewer is: for the gate, and the window the cache keeps.
-    let progress: Box<dyn FnMut(u64) + Send> = {
-        let (guard, activity, cf) = (guard.clone(), app.activity.clone(), cf.clone());
-        Box::new(move |off| {
-            guard.update_position(None, Some(off));
-            if let Some(cf) = &cf {
-                cf.set_play_pos(activity.min_play_offset_for_file(&key).unwrap_or(off));
-            }
-        })
+        serve_source(req, src, size, mime, None)
+    } else {
+        let guard = std::sync::Arc::new(app.activity.register_with(
+            StreamKind::HttpStream,
+            from_torbox,
+            film.key.clone(),
+            film.label.clone(),
+            device,
+        ));
+        let progress = {
+            let guard = guard.clone();
+            move |off| guard.update_position(None, Some(off))
+        };
+        let note = app.stored_note(&film, &bytes);
+        serve_source(req, src, size, mime, Some(Box::new(progress))).with_guard((
+            guard,
+            bytes.stored,
+            note,
+        ))
     };
-    let mut resp = serve_source(req, src, size, video_mime(&ext), Some(progress));
-    if resp.status < 300 && req.query("dl").is_some_and(|d| !d.is_empty()) {
-        let n = name.replace('"', "");
-        resp = resp.header(
+    if r.status < 300 && copying {
+        let n = film.name.replace('"', "");
+        r = r.header(
             "Content-Disposition",
             &format!("attachment; filename=\"{n}\""),
         );
     }
-    let note = cf
-        .clone()
-        .zip(cache_key)
-        .zip(file_id)
-        .map(|((cf, key), file)| CacheNote {
-            library: app.library.clone(),
-            file_id: file,
-            cache_key: key,
-            cf,
-        });
-    resp.with_guard((guard, cf, note))
-}
-
-/// Records, once a response is written, how much of a cloud file the cache now holds.
-struct CacheNote {
-    library: std::sync::Arc<library::Library>,
-    file_id: String,
-    cache_key: String,
-    cf: std::sync::Arc<coreplayer::io::CachedFile>,
-}
-
-impl Drop for CacheNote {
-    fn drop(&mut self) {
-        let held = self.cf.coverage().cached_bytes as i64;
-        let _ = self
-            .library
-            .upsert_sparse_cache(&self.file_id, &self.cache_key, held);
-    }
+    r
 }
 
 fn speedtest(req: &Request) -> Response {
@@ -2680,9 +2599,7 @@ fn retry_job(core: &Handle, id: &str) -> Result<crate::ingest::Job, (u16, String
         ));
     }
     let mut url = job.url.clone();
-    if let Some(rest) = job.source.strip_prefix("torbox:") {
-        let mut parts = rest.split(':').map(|p| p.parse::<u64>().unwrap_or(0));
-        let (tid, fid) = (parts.next().unwrap_or(0), parts.next().unwrap_or(0));
+    if let Some((tid, fid)) = crate::keeps::place(&job) {
         let Some(tb) = app.torbox.as_ref() else {
             return Err((503, "TorBox is not set up".into()));
         };
@@ -3156,7 +3073,6 @@ fn remove_local_copy(core: &Handle, req: &Request) -> Response {
         .unwrap_or_default();
     match crate::ingest::remove_local_file(&app.root, &path, &subs) {
         Ok(()) => {
-            core.prune_cache();
             app.refresh(true);
             json(200, &map(vec![("ok", true.into())]))
         }
@@ -3419,8 +3335,6 @@ fn library_delete(core: &Handle, req: &Request) -> Response {
     let cat = app.catalog();
     match crate::ingest::delete_item(&app.root, &cat, id) {
         Ok(()) => {
-            core.prune_cache();
-
             app.markers.remove(id);
             app.refresh(true);
             json(200, &map(vec![("ok", true.into())]))

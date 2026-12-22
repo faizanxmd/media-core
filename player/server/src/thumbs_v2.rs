@@ -28,8 +28,9 @@
 //! time, so a picture never lands on another keyframe's time.
 //!
 //! Strips live at `<v2_dir>/thumbs/<file_id>.bin`. After each batch the finished pictures
-//! are appended to `<file_id>.part` (`MCK2`, below), so a generator stopped for playback
-//! (`should_yield`) carries on where it was.
+//! are appended to `<file_id>.part` (`MCK2`, below), so a generator that had to stop
+//! (`should_yield`) carries on where it was. A picture every two minutes comes first, then the
+//! ones in between, so the scrub bar has something everywhere early on.
 //!
 //! `MCK2` checkpoint:
 //! - 4 bytes `"MCK2"`, 4 bytes BE u32: picked keyframes, 8 bytes BE u64: a hash of their
@@ -43,7 +44,7 @@ use crate::catalog::write_atomic_private;
 use crate::thumbs::{self, INTERVAL_SECS};
 use coreplayer::codec::nal;
 use coreplayer::container::Demuxer;
-use coreplayer::io::Source;
+use coreplayer::io::{rough_first, Source};
 use coreplayer::media::{Codec, Kind, Packet, Track, TrackId};
 use coreplayer::{Error, Us};
 use std::collections::HashMap;
@@ -76,6 +77,8 @@ pub struct Options {
     pub batch_size: usize,
     /// The demuxer's read size.
     pub chunk: usize,
+    /// Pictures already read wait this long at most for the rest of their run.
+    pub linger: Duration,
     /// One ffmpeg run taking longer than this is stopped and counts as failed.
     pub ffmpeg_timeout: Duration,
 }
@@ -85,6 +88,7 @@ impl Default for Options {
         Options {
             batch_size: DEFAULT_BATCH_SIZE,
             chunk: OPEN_CHUNK,
+            linger: Duration::from_secs(5),
             ffmpeg_timeout: Duration::from_secs(120),
         }
     }
@@ -95,10 +99,11 @@ impl Default for Options {
 pub enum GenOutcome {
     /// The strip is written, with this many pictures.
     Done { frames: usize },
-    /// Stopped for playback; `done` of `total` keyframes are saved in the checkpoint.
+    /// Told to stop; `done` of `total` keyframes are saved in the checkpoint.
     Yielded { done: usize, total: usize },
-    /// No strip can be made (no video, unknown codec, no ffmpeg, too few pictures, a read
-    /// error). The checkpoint is kept unless the failure was the pictures themselves.
+    /// The film stopped coming. What is made is kept, and it is worth trying again soon.
+    Cut(String),
+    /// No strip can be made (no video, unknown codec, no ffmpeg, too few pictures).
     Failed(String),
 }
 
@@ -191,7 +196,14 @@ pub fn generate_strip(
     if !audio_decode::available() {
         return Err(GenOutcome::Failed("ffmpeg isn't available".into()));
     }
-    let fail = |what: &str, e: Error| GenOutcome::Failed(format!("{what}: {e}"));
+    let fail = |what: &str, e: Error| {
+        let text = format!("{what}: {e}");
+        if e.is_transient() {
+            GenOutcome::Cut(text)
+        } else {
+            GenOutcome::Failed(text)
+        }
+    };
     let src_len = src.len().unwrap_or(0);
     let mut demux =
         coreplayer::container::open_with_chunk(src, opts.chunk).map_err(|e| fail("opening", e))?;
@@ -218,9 +230,10 @@ pub fn generate_strip(
     demux.select(&[track.id]);
     let (mut batch_runs, mut single_runs) = (0usize, 0usize);
     let batch_size = opts.batch_size.max(1);
+    let order: Vec<Us> = rough_first(total).into_iter().map(|i| picks[i]).collect();
     loop {
         // Picked afresh each batch: playback may have saved some keyframes meanwhile.
-        let chunk: Vec<Us> = picks
+        let chunk: Vec<Us> = order
             .iter()
             .copied()
             .filter(|p| !done.contains_key(&p.0))
@@ -238,7 +251,11 @@ pub fn generate_strip(
         }
         // Read the batch's keyframes.
         let mut aus: Vec<(Us, Option<Vec<u8>>)> = Vec::with_capacity(chunk.len());
+        let reading = Instant::now();
         for &p in &chunk {
+            if !aus.is_empty() && reading.elapsed() > opts.linger {
+                break;
+            }
             if should_yield() {
                 return Err(yielded(&done));
             }
@@ -485,6 +502,41 @@ fn read_keyframe(
         }
     }
     Ok(found.map(|p| p.data))
+}
+
+/// What ffmpeg's cropdetect says of the key picture nearest `at`: how much of the frame is
+/// picture and how much is black bars. None for a film without an index.
+pub(crate) fn crop_at(film: &mut dyn Demuxer, at: Us) -> Option<String> {
+    let track = film.info().of_kind(Kind::Video).next()?.clone();
+    let framer = Framer::for_track(&track).ok()?;
+    let nearest = film
+        .keyframes()
+        .iter()
+        .copied()
+        .min_by_key(|k| (*k - at).abs())?;
+    film.select(&[track.id]);
+    let picture = framer.access_unit(&read_keyframe(film, nearest, track.id).ok()??)?;
+    let input = framer.stream(&[&picture]);
+    let mut ffmpeg = thumbs::polite_ffmpeg()
+        .args(framer.input_args())
+        .args(["-i", "pipe:0", "-map", "0:v:0", "-frames:v", "1"])
+        // The black level is a share of full white, so 10-bit pictures measure the same.
+        // `skip=0`: it passes over the first two pictures unless told not to.
+        .args(["-vf", "cropdetect=limit=0.094:round=2:skip=0"])
+        .args(["-f", "null", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .ok()?;
+    let mut to = ffmpeg.stdin.take()?;
+    let feeder = std::thread::spawn(move || {
+        // An ffmpeg that has seen enough closes the pipe: the write fails, which is fine.
+        let _ = to.write_all(&input);
+    });
+    let out = ffmpeg.wait_with_output().ok()?;
+    let _ = feeder.join();
+    Some(String::from_utf8_lossy(&out.stderr).into_owned())
 }
 
 enum Decoded {
@@ -1649,7 +1701,7 @@ mod tests {
     }
 
     #[test]
-    fn the_same_keyframes_as_thumbs_rs_on_the_test_clip() {
+    fn clip_generates_mct2_strip_for_expected_keyframes() {
         if !ffmpeg_or_skip() {
             return;
         }
@@ -1658,9 +1710,7 @@ mod tests {
             false
         })
         .expect("a strip");
-        let old = thumbs::generate_mct2(&clip).expect("thumbs.rs makes one too");
-        let old_pts = thumbs::decode(&old).unwrap().pts_us.unwrap();
-        check_strip(&g.bin, &old_pts);
+        check_strip(&g.bin, &expected_picks(&clip));
         assert_eq!(g.frames, g.picked);
         assert_eq!((g.batch_runs, g.single_runs), (1, 0), "one batch did it");
     }

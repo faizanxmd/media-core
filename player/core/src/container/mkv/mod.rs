@@ -569,10 +569,6 @@ impl Demuxer for Mkv {
             .collect()
     }
 
-    fn fork(&self) -> Option<Box<dyn Demuxer>> {
-        Some(Box::new(self.forked(self.r.source().clone())))
-    }
-
     fn fork_onto(&self, src: Source) -> Option<Box<dyn Demuxer>> {
         Some(Box::new(self.forked(src)))
     }
