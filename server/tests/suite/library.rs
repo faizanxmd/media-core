@@ -10,6 +10,7 @@ use playback::source::ProtocolDemuxer;
 use server::json::Value;
 use server::library::catalog::path_id;
 use server::playing::films::Place;
+use server::saving::jobs::State;
 use server::{CacheSettings, Config, Handle};
 use shared::bytes::HttpOptions;
 use shared::container::Demuxer;
@@ -662,9 +663,9 @@ fn a_kept_film_is_the_same_film_once_it_is_in_the_library() {
 
     let job = keep(&s);
     assert_eq!(keep(&s), job, "asked twice, kept once");
-    let of = || app.filing.list().into_iter().find(|j| j.id == job).unwrap();
+    let of = || app.jobs.list().into_iter().find(|j| j.id == job).unwrap();
     // Paused, it waits; then it goes on. While somebody has it open it doesn't leave.
-    app.poll_filing();
+    app.carry_on_saving();
     let act = |what: &str| {
         let r = post_json(
             s.api(),
@@ -675,31 +676,28 @@ fn a_kept_film_is_the_same_film_once_it_is_in_the_library() {
         assert_eq!(r.status, 200, "{}", r.text());
     };
     act("pause");
-    app.poll_filing();
-    assert_eq!(of().state, "paused");
+    app.carry_on_saving();
+    assert_eq!(of().state, State::Paused);
     act("resume");
     let place = app.place("torbox/7/3").unwrap();
     let watching = app.open(&place, shared::bytes::Who::Watching).unwrap();
     let whole = || {
-        app.poll_filing();
-        of().done_bytes == CLOUD_SIZE
+        app.carry_on_saving();
+        of().here == CLOUD_SIZE
     };
     wait_until("all of it", 60, whole);
-    app.poll_filing();
-    assert_eq!(of().state, "downloading");
+    app.carry_on_saving();
+    assert_eq!(of().state, State::Downloading);
     drop(watching);
-    wait_until("it is in the library", 20, || app.poll_filing());
+    wait_until("it is in the library", 20, || app.carry_on_saving());
 
     let done = of();
-    assert_eq!((done.state.as_str(), done.placed.len()), ("done", 1));
-    let file = s.lib.root.join(&done.placed[0]);
+    assert_eq!(done.state, State::Done);
+    let file = s.lib.root.join(&done.placed);
     assert!(std::fs::read(&file).unwrap() == s.padded.bytes(0, CLOUD_SIZE - 1));
     assert!(!s.lib.root.join(".incoming").join(&job).exists());
     // The same film, on this disk now, where they were in it.
-    let now = app
-        .library
-        .resolve_v1_id(&path_id(&done.placed[0]))
-        .unwrap();
+    let now = app.library.resolve_v1_id(&path_id(&done.placed)).unwrap();
     assert_eq!(now.unwrap().file.unwrap().id, before);
     let canon = file.canonicalize().unwrap();
     assert_eq!(app.place(&id).unwrap(), Place::Disk(canon));
@@ -717,7 +715,7 @@ fn a_cancelled_keep_leaves_nothing_behind() {
     let s = setup(true, |_| {});
     let app = s.core.app();
     let job = keep(&s);
-    app.poll_filing();
+    app.carry_on_saving();
     let r = post_json(
         s.api(),
         &format!("/api/jobs/{job}/cancel"),
@@ -725,8 +723,8 @@ fn a_cancelled_keep_leaves_nothing_behind() {
         "{}",
     );
     assert_eq!(r.status, 200, "{}", r.text());
-    assert!(!app.poll_filing());
-    assert_eq!(app.filing.list()[0].state, "cancelled");
+    assert!(!app.carry_on_saving());
+    assert_eq!(app.jobs.list()[0].state, State::Cancelled);
     assert!(!s.lib.root.join(".incoming").join(&job).exists());
 }
 

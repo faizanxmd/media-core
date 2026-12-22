@@ -1,6 +1,9 @@
 # Changelog
 
 ## [Unreleased]
+- Films get onto the server one way now: "keep on server" for a TorBox film. Downloading web links, magnets and archives is gone from the server, the web page, the phone and the Mac, and aria2 and 7z aren't needed any more. `--aria2-url` and `--aria2-secret` are gone too: take them out of the service before upgrading.
+- Deleting a film from the server no longer takes another film along that is in the same folder.
+- A film being saved carries on by itself when the server restarts while it moves into the library, and trying a failed one again uses what already arrived.
 - TorBox films: one planner now decides what to fetch for everyone in the house. The place on screen comes first, then what plays next, then scrub pictures and copies. Far jumps start in about a second instead of three on a 100 Mbps line, and a skip that is already on disk is instant.
 - TorBox films: when TorBox goes quiet, playback waits and keeps trying instead of stopping with an error, and the TV and Mac say they are waiting for the internet.
 - TorBox films carry on sooner after the internet drops out: the engine remembers where TorBox's servers are instead of looking them up again each time.

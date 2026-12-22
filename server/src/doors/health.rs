@@ -44,11 +44,10 @@ pub fn system(ask: &Ask) -> Answer {
         ("problems", app.events.list().len().into()),
         ("core_port", core.addr().port().into()),
         ("items", c.len().into()),
-        ("jobs_active", app.filing.active_count().into()),
+        ("jobs_active", app.jobs.active().into()),
         ("connections", (core.open_connections() as i64).into()),
         ("cached_films", (core.cached_films() as i64).into()),
         ("bytes_out", (core.stats().bytes_out as i64).into()),
-        ("aria2_ok", app.filing.aria2_ok().into()),
         ("tmdb_ok", tmdb.into()),
         ("torbox_ok", app.torbox.is_some().into()),
         ("deepseek_ok", deepseek.into()),
@@ -57,16 +56,13 @@ pub fn system(ask: &Ask) -> Answer {
 
 /// The programs this server uses when they are there.
 pub fn tools(_: &Ask) -> Answer {
-    let tools = [
-        ("aria2c", "Downloading HTTP links and torrents"),
-        ("7z", "Unpacking zip, rar and 7z archives"),
-        (
-            "ffmpeg",
-            "In-flight audio decoding (TrueHD / DTS-HD MA → PCM)",
-        ),
-    ];
+    let tools = [(
+        "ffmpeg",
+        "In-flight audio decoding (TrueHD / DTS-HD MA → PCM)",
+    )];
     list("tools", &tools, |&(id, feature)| {
-        let installed = crate::saving::aria2::tool_installed(id);
+        let paths = std::env::var_os("PATH").unwrap_or_default();
+        let installed = std::env::split_paths(&paths).any(|dir| dir.join(id).is_file());
         map(vec![
             ("id", id.into()),
             ("feature", feature.into()),

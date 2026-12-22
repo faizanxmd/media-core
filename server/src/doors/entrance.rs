@@ -111,9 +111,7 @@ pub const DOORS: &[Door] = &[
     post("/api/tmdb/sync", Admin, managing::tmdb_sync),
     get("/api/tmdb/search", Admin, managing::tmdb_search),
     get("/api/tmdb/details", Admin, managing::tmdb_details),
-    post("/api/probe", Admin, managing::check_link),
     get("/api/jobs", Admin, managing::jobs),
-    post("/api/jobs", Admin, managing::job_add),
     post("/api/jobs/{id}/{action}", Admin, managing::job_change),
     post("/api/clear", Admin, managing::jobs_clear),
 

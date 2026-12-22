@@ -133,13 +133,9 @@ small{display:block;font-size:12px;color:var(--ink2);margin-top:3px}
 .hit small{margin-top:6px;font-size:13px}
 .known{color:var(--green)}
 
-/* link check */
-.check{border:1px solid var(--line2);border-radius:11px;padding:18px 20px;margin:18px 0;background:var(--g1)}
-.check .file{font-family:var(--mono);font-size:12px;color:var(--ink2);overflow-wrap:anywhere}
+/* a title's name, year and place, in fields */
 .who{display:flex;gap:8px;flex-wrap:wrap;margin:14px 0}
 .who .t{flex:1;min-width:180px}.who .y{width:86px}.who .se{width:62px}
-.check .note{font-size:13px;margin:6px 0;color:#e5b571}.check .note.red{color:#e59090}
-.check .go{display:flex;gap:8px;margin-top:14px}
 
 /* title page */
 .movie{max-width:1060px;margin:auto}
@@ -395,7 +391,7 @@ button.toast{color:var(--ink)}
 <div id="app" class="hide">
   <header><div class="container">
     <button class="lockup" id="home" type="button" aria-label="Titles"><img alt="Media Core" width="998" height="118"></button>
-    <label id="find"><span class="icon" id="findIcon"></span><input id="q" type="search" placeholder="Search titles, or paste a link" autocomplete="off" spellcheck="false" aria-label="Search titles, or paste a link or magnet"><kbd>/</kbd></label>
+    <label id="find"><span class="icon" id="findIcon"></span><input id="q" type="search" placeholder="Search titles" autocomplete="off" spellcheck="false" aria-label="Search titles"><kbd>/</kbd></label>
     <button id="settingsBtn" type="button"></button>
   </div></header>
   <div class="container" id="attention"></div>
@@ -701,7 +697,6 @@ const KIND = { tv: 'TV', phone: 'Phone', macos: 'Mac', web: 'Browser', cli: 'Com
 function warnings() {
   const out = [];
   for (const t of tools?.tools || []) if (!t.installed) out.push(['err', `${t.id} is missing`, t.feature]);
-  if (sys?.aria2_ok === false && (tools?.tools || []).find(t => t.id === 'aria2c')?.installed) out.push(['err', "aria2c isn't answering", 'Downloads to the server wait']);
   if (sys?.tmdb_ok === false) out.push(['warn', 'TMDB is off', 'No key, so titles get no artwork or details']);
   const d = sys?.machine?.disk;
   if (d?.total && d.free < 15 * 1024 ** 3) out.push([d.free < 5 * 1024 ** 3 ? 'err' : 'warn', `${bytes(d.free)} free on the server`, 'Disk']);
@@ -725,8 +720,8 @@ async function answer(code, act, name) {
 }
 
 /* ---------- downloads (jobs) ---------- */
-const LIVE = ['downloading', 'queued', 'unpacking', 'placing', 'paused'];
-const STATE = { downloading: 'Downloading', queued: 'Waiting', paused: 'Paused', unpacking: 'Unpacking', placing: 'Moving into the library', done: 'Done', failed: 'Failed', cancelled: 'Cancelled' };
+const LIVE = ['downloading', 'queued', 'placing', 'paused'];
+const STATE = { downloading: 'Downloading', queued: 'Waiting', paused: 'Paused', placing: 'Moving into the library', done: 'Done', failed: 'Failed', cancelled: 'Cancelled' };
 // Jobs seen running; when one finishes, the library reloads once and a toast opens the title.
 const running = new Set();
 function track(j) { if (j?.id && j.state !== 'done' && j.state !== 'failed' && j.state !== 'cancelled') running.add(j.id); }
@@ -767,9 +762,8 @@ async function loadJobs() {
 }
 // One download's controls: pause or resume while it runs, retry after it failed.
 function jobControls(j) {
-  const importing = j.state === 'placing' || j.state === 'unpacking';
   if (j.state === 'failed' || j.state === 'cancelled') return btn(icon('refresh') + 'Retry', 'job:retry', 'retry', '', `data-job="${esc(j.id)}"`);
-  if (importing) return '';
+  if (j.state === 'placing') return '';
   return (j.state === 'paused' ? btn('Resume', 'job:resume', 'muted', '', `data-job="${esc(j.id)}"`) : btn('Pause', 'job:pause', 'muted', '', `data-job="${esc(j.id)}"`))
     + btn('Cancel', 'job:cancel', 'minor', '', `data-job="${esc(j.id)}"`);
 }
@@ -799,130 +793,8 @@ async function jobAct(id, a) {
 }
 async function clearJobs() { try { await api('/api/clear', 'POST'); await loadJobs(); } catch (err) { fail(err); } }
 
-/* ---------- links and magnets ---------- */
-const LINK = /^(https?:\/\/\S|magnet:\?)/i;
-// Every web or magnet link in a pasted block, in order, once each.
-const linksIn = text => [...new Set(String(text || '').split(/\s+/).map(u => u.replace(/^[<(\[]+|[)\].,;>]+$/g, '')).filter(u => LINK.test(u)))];
-async function addLinks(text) {
-  const urls = linksIn(text);
-  if (!urls.length) { toast('Not a web or magnet link', { bad: true }); return false; }
-  if (urls.length === 1) { checkLink(urls[0]); return true; }
-  let ok = 0, last = null;
-  for (const url of urls) {
-    try { const r = await api('/api/jobs', 'POST', { url }); track(r.job); ok++; }
-    catch (err) { last = err; if (err.message === 'signin') return false; }
-  }
-  if (ok) toast(`Queued ${ok} download${ok === 1 ? '' : 's'}${ok < urls.length ? ` · ${urls.length - ok} failed` : ''}`, ok < urls.length ? { bad: true } : {});
-  else fail(last);
-  await loadJobs().catch(() => {});
-  return ok > 0;
-}
+// The keyboard is busy with a field.
 const typing = el => el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || el.isContentEditable);
-document.addEventListener('paste', e => {
-  if (!signed || typing(document.activeElement)) return;
-  const t = e.clipboardData?.getData('text') || '';
-  if (linksIn(t).length) { e.preventDefault(); addLinks(t); }
-});
-
-/* A single link is checked first: the engine reads the start of the file, the details show
-   on the search page, and nothing downloads until Download is pressed. */
-let checking = null;
-const SPEED = 10e6; // the server's usual download speed, bytes/s
-async function checkLink(url) {
-  const me = checking = { url };
-  if (page.name !== 'search') { $('q').value = url; go('search'); }
-  paintCheck(me);
-  try {
-    const p = await api('/api/probe', 'POST', { url });
-    if (checking !== me) return;
-    me.p = p;
-  } catch (err) {
-    if (checking !== me || err.message === 'signin') return;
-    me.err = err.message || "Couldn't check the link";
-  }
-  paintCheck(me);
-}
-// Language codes ("en", "fre", "pt-BR") as names; anything already a name ("English") as is.
-function langs(a) {
-  let d = null;
-  try { d = new Intl.DisplayNames(undefined, { type: 'language' }); } catch {}
-  return a.map(l => {
-    const s = String(l ?? '').trim();
-    if (!s || s.toLowerCase() === 'und') return 'Unknown';
-    if (!d || !/^[a-z]{2,3}(-[a-z0-9]{2,8})*$/i.test(s)) return s;
-    try { return d.of(s) || s; } catch { return s; }
-  });
-}
-function paintCheck(c) {
-  const box = $('check');
-  if (!box) return;
-  box.classList.remove('hide');
-  if (!c.p && !c.err) { box.innerHTML = `<p class="faint">Checking the link…</p><div class="file">${esc(c.url)}</div>`; return; }
-  const p = c.p || {}, g = p.guess || {}, m = p.media || {};
-  const isShow = g.kind === 'show';
-  const facts = [];
-  if (p.size) facts.push(['Size', bytes(p.size)]);
-  if (p.size && !p.magnet) facts.push(['Time', `About ${dur(Math.ceil(p.size / SPEED / 60) * 60)} at 10 MB/s`]);
-  if (!p.magnet && !c.err) facts.push(['Resumes', p.resumes ? 'Yes' : 'No, it starts over if it stops']);
-  const pic = [m.res, m.hdr, m.vcodec, m.vbits > 0 ? `${m.vbits}-bit` : '', m.fps ? `${+m.fps.toFixed(3)} fps` : ''].filter(Boolean).join(' · ');
-  if (pic) facts.push(['Picture', pic + (m.mbps ? ` · ${m.mbps} Mb/s` : '')]);
-  if (m.tracks?.length) facts.push(['Audio', m.tracks.join(', ')]);
-  if (m.dur) facts.push(['Length', dur(m.dur)]);
-  if (p.archive) facts.push(['Archive', 'Unpacked after it downloads']);
-  else if (!p.magnet && !c.err && !p.media) facts.push(['Inside', p.media_error || 'Not known until it downloads']);
-  const notes = [];
-  if (c.err) notes.push(['red', c.err]);
-  if (p.expires) notes.push([p.size && p.size / SPEED > 3600 && !p.resumes ? 'red' : '', p.expires + (p.size && p.size / SPEED > 3600 ? ' and this takes over an hour' : '')]);
-  else if (!c.err && !p.magnet && !p.resumes && p.size && p.size / SPEED > 3600) notes.push(['', "Takes over an hour and can't resume"]);
-  const have = g.title && titles.find(t => t.kind === (isShow ? 'show' : 'movie') && norm(t.title) === norm(g.title) && (isShow || !g.year || !t.year || t.year === g.year));
-  if (have && !isShow) notes.push(['', `Already in Titles as ${have.title}${have.year ? ` (${have.year})` : ''}`]);
-  box.innerHTML = `<div class="file">${esc(p.name || c.url)}</div>
-    <form class="who" id="checkWho" autocomplete="off">
-      <select id="ckKind" aria-label="Type"><option value="movie"${isShow ? '' : ' selected'}>Film</option><option value="show"${isShow ? ' selected' : ''}>Series</option></select>
-      <input class="field t" id="ckTitle" value="${esc(g.title || '')}" placeholder="Title" aria-label="Title">
-      <input class="field y" id="ckYear" inputmode="numeric" value="${esc(g.year || '')}" placeholder="Year" aria-label="Year">
-      <input class="field se${isShow ? '' : ' hide'}" id="ckSeason" inputmode="numeric" value="${esc(g.season || '')}" placeholder="S" aria-label="Season">
-      <input class="field se${isShow ? '' : ' hide'}" id="ckEp" inputmode="numeric" value="${esc(g.episode || '')}" placeholder="E" aria-label="Episode">
-    </form>
-    ${notes.map(([k, t]) => `<div class="note ${k}">${esc(t)}</div>`).join('')}
-    ${facts.length ? `<dl class="facts" style="margin-top:12px">${facts.map(([k, v]) => `<div><dt>${k}</dt><dd>${esc(v)}</dd></div>`).join('')}</dl>` : ''}
-    <div class="go"><button class="primary" type="button" id="ckGo">${icon('download')}${c.err ? 'Download anyway' : 'Download to server'}</button><button class="muted" type="button" id="ckNo">Cancel</button></div>`;
-  $('ckKind').onchange = e => box.querySelectorAll('.se').forEach(x => x.classList.toggle('hide', e.target.value !== 'show'));
-  $('ckNo').onclick = closeCheck;
-  $('ckGo').onclick = () => startCheck(c);
-  $('checkWho').onsubmit = e => { e.preventDefault(); startCheck(c); };
-  $('ckGo').focus();
-}
-function closeCheck() { checking = null; const b = $('check'); if (b) { b.classList.add('hide'); b.innerHTML = ''; } }
-async function startCheck(c) {
-  const button = $('ckGo');
-  if (checking !== c || !button || button.disabled) return;
-  const kind = $('ckKind').value, num = id => parseInt($(id).value, 10) || 0;
-  const body = { url: c.url, kind, title: $('ckTitle').value.trim(), year: num('ckYear') };
-  if (kind === 'show') { body.season = num('ckSeason'); body.episode = num('ckEp'); }
-  button.disabled = true;
-  let job;
-  try {
-    const r = await api('/api/jobs', 'POST', body);
-    job = r.job;
-  } catch (err) {
-    button.disabled = false;
-    fail(err);
-    return;
-  }
-  track(job);
-  if (checking === c) closeCheck();
-  toast(`Downloading ${job.title || 'link'}`, { action: 'Cancel', onAction: () => jobAct(job.id, 'cancel') });
-  await refreshAfterSubmit();
-}
-async function refreshAfterSubmit() {
-  try { await loadJobs(); }
-  catch (err) {
-    if (err.message !== 'signin') toast('Download queued. Could not refresh downloads.', {
-      bad: true, action: 'Retry', onAction: refreshAfterSubmit,
-    });
-  }
-}
 
 /* ---------- titles ---------- */
 function shortHdr(h) {
@@ -991,7 +863,7 @@ function paintTitles() {
   const sel = (label, opts, v, act) => `<select aria-label="${label}" data-change="${act}">${opts.map(([k, l]) => `<option value="${k}"${k === v ? ' selected' : ''}>${l}</option>`).join('')}</select>`;
   setHtml($('main'), `<div class="top"><h1>Titles</h1><span class="count">${list.length}</span><div class="tools">${sel('Filter titles', FILTERS, view.filter, 'filter')}${sel('Sort titles', SORTS, view.sort, 'sort')}${btn(icon('add') + 'Add title', 'add', 'primary')}</div></div>`
     + (list.length ? `<div class="row labels"><span class="name">Title</span><span class="pic">Picture</span><span class="audio">Audio</span><span class="size">Size</span><span class="state">Status</span></div>${list.map(titleRow).join('')}`
-      : `<p class="empty">${titles.length ? 'No titles in this view.' : 'No titles yet. Use Add title to find one, or paste a link.'}</p>`));
+      : `<p class="empty">${titles.length ? 'No titles in this view.' : 'No titles yet. Use Add title to find one.'}</p>`));
   pics($('main'));
 }
 // Download progress without repainting the page: only the status cells change.
@@ -1009,14 +881,13 @@ function paintLive() {
   if (page.name === 'title') { const s = $('liveSource'); if (s && page.data) setHtml(s, sourceLine(page.data)); }
 }
 
-/* ---------- search: titles here, TMDB, or a link ---------- */
+/* ---------- search: titles here and on TMDB ---------- */
 const searchCache = new Map();
 let searchSeq = 0, searchHits = null, searchFor = '', searchAbort = null;
 function paintSearch() {
   const text = $('q').value.trim();
   document.title = 'Search · Media Core';
-  const isLink = linksIn(text).length > 0;
-  const local = text && !isLink ? titles.filter(t => norm(`${t.title} ${t.year || ''}`).includes(norm(text))).slice(0, 8) : [];
+  const local = text ? titles.filter(t => norm(`${t.title} ${t.year || ''}`).includes(norm(text))).slice(0, 8) : [];
   const hits = searchFor === text ? searchHits : null;
   const tmdbRows = hits?.list?.filter(h => !local.some(t => t.tmdb_id === h.tmdb && t.kind === h.kind)).map(h => {
     const mine = titles.find(t => t.tmdb_id === h.tmdb && t.kind === h.kind);
@@ -1029,15 +900,13 @@ function paintSearch() {
     : hits.pending ? '<p class="faint">Understanding your search…</p><div class="skel"></div><div class="skel"></div>'
     : local.length ? '' : '<p class="faint">No matching title.</p>';
   setHtml($('main'), `<div class="lookup">${btn(icon('back') + 'Titles', 'home', 'crumb')}
-    <h1>${text ? (isLink ? 'Add a link' : 'Search results') : 'Add a title'}</h1>
-    ${!text ? '<p class="faint">Search for a film or series, or paste a web link or magnet.</p>' : ''}
-    <div id="check" class="check hide"></div>
+    <h1>${text ? 'Search results' : 'Add a title'}</h1>
+    ${!text ? '<p class="faint">Search for a film or series.</p>' : ''}
     ${local.length ? `${local.map(t => `<div class="hit"><button type="button" class="name" data-act="open" data-id="${esc(t.id)}">${poster(t.poster, 'poster', 'w92')}<span><strong>${esc(t.title)}</strong><small>${esc([t.year, t.kind === 'show' ? 'Series' : 'Film'].filter(Boolean).join(' · '))}</small></span></button>${btn('In Titles' + ARROW, 'open', 'muted', '', `data-id="${esc(t.id)}"`)}</div>`).join('')}` : ''}
-    ${text && !isLink ? status : ''}
+    ${text ? status : ''}
   </div>`);
   pics($('main'));
-  if (isLink) { if (!checking || checking.url !== linksIn(text)[0]) checkLink(linksIn(text)[0]); else paintCheck(checking); }
-  else if (text && searchFor !== text) runSearch(text);
+  if (text && searchFor !== text) runSearch(text);
 }
 function mergeHits(primary, secondary) {
   const seen = new Set(), out = [];
@@ -1056,6 +925,8 @@ async function runSearch(text) {
   searchAbort = typeof AbortController === 'function' ? new AbortController() : null;
   const signal = searchAbort?.signal;
   searchFor = text; searchHits = null;
+  // A pasted link is no title, and may be private: it isn't sent anywhere.
+  if (/^(https?:|magnet:)/i.test(text)) { searchHits = { list: [] }; if (page.name === 'search') paintSearch(); return; }
   const cached = searchCache.get(text);
   if (cached) { searchHits = cached; if (page.name === 'search') paintSearch(); return; }
   const q = encodeURIComponent(text);
@@ -1087,17 +958,12 @@ $('q').oninput = () => {
   clearTimeout(searchTimer);
   const text = $('q').value.trim();
   if (!text && searchAbort) { searchAbort.abort(); searchAbort = null; }
-  if (linksIn(text).length) { if (page.name !== 'search') go('search'); else paintSearch(); return; }
   searchTimer = setTimeout(() => { if (page.name !== 'search') go('search'); else paintSearch(); }, text && !searchCache.has(text) ? 200 : 0);
 };
 $('q').onkeydown = e => {
   if (e.key === 'Escape') { $('q').value = ''; $('q').blur(); if (page.name === 'search') go('titles'); }
   if (e.key === 'Enter') { if (searchFor !== $('q').value.trim()) { e.preventDefault(); clearTimeout(searchTimer); if (page.name !== 'search') go('search'); else paintSearch(); return; } const first = document.querySelector('#main .hit .name'); if (first) { e.preventDefault(); first.click(); } }
 };
-$('q').addEventListener?.('paste', e => {
-  const t = e.clipboardData?.getData('text') || '';
-  if (linksIn(t).length > 1) { e.preventDefault(); addLinks(t); }
-});
 
 /* ---------- a title ---------- */
 const titleCache = new Map();
@@ -2021,9 +1887,8 @@ async function paintSettings() {
       ${conn('TorBox', sys?.torbox_ok, 'Releases, streaming and cloud copies')}
       ${conn('DeepSeek', sys?.deepseek_ok, 'Recognizes titles and reads release preferences')}
       ${conn('TMDB', sys?.tmdb_ok, 'Matches titles and fetches artwork')}
-      ${conn('aria2', sys?.aria2_ok, 'Downloads to the server')}
       <p class="faint" style="margin-top:8px">Keys are set on the server, never in the browser.</p>
-      ${line(`Use DeepSeek for search and preferences<small>Title searches and written preferences are sent to DeepSeek. Pasted links and magnets bypass search.</small>`, `<label class="switch"><input type="checkbox" data-change="ai"${sys?.deepseek_ok && prefsInfo?.ai !== false ? ' checked' : ''}${sys?.deepseek_ok ? '' : ' disabled'}> ${sys?.deepseek_ok ? 'Use' : 'Not set up'}</label>`)}`,
+      ${line(`Use DeepSeek for search and preferences<small>Title searches and written preferences are sent to DeepSeek.</small>`, `<label class="switch"><input type="checkbox" data-change="ai"${sys?.deepseek_ok && prefsInfo?.ai !== false ? ' checked' : ''}${sys?.deepseek_ok ? '' : ' disabled'}> ${sys?.deepseek_ok ? 'Use' : 'Not set up'}</label>`)}`,
     storage: `
       <div class="gauges"><div class="gauge"><small>Disk</small><b>${bytes(d.free)}</b> <span class="faint">free of ${bytes(d.total)}</span></div></div>
       ${line(`Server copies<small>${serverCount} ${serverCount === 1 ? 'title' : 'titles'}</small>`, btn('View titles', 'view:server', 'muted'))}

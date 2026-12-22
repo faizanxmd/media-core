@@ -7,7 +7,7 @@ use crate::playing::connection::connection;
 use crate::playing::films::Place;
 use crate::playing::media::{self, Key, Shelf};
 use crate::playing::pace;
-use crate::saving::{self, aria2};
+use crate::saving::keeping::Keeper;
 use crate::{system, torbox, unix_now};
 use shared::bytes::Who;
 use shared::media::TrackId;
@@ -51,9 +51,6 @@ pub struct Config {
     pub torbox_key: Option<String>,
     /// Optional DeepSeek API key, for reading written release preferences. Falls back to `<state>/deepseek.key`.
     pub deepseek_key: Option<String>,
-    /// Optional `aria2c` JSON-RPC endpoint and secret (e.g. `http://127.0.0.1:6800/jsonrpc`).
-    pub aria2_url: Option<String>,
-    pub aria2_secret: Option<String>,
     /// Where to look for the newest release (`system::RELEASES`); `None` never looks.
     pub releases_url: Option<String>,
     /// Tailscale devices (100.64.0.0/10, fd7a:115c:a1e0::/48) may use the management site
@@ -88,8 +85,6 @@ impl Config {
             tmdb_img_base: None,
             torbox_key: None,
             deepseek_key: None,
-            aria2_url: None,
-            aria2_secret: None,
             releases_url: None,
             tailnet_admin: false,
             torbox_api_base: None,
@@ -223,15 +218,6 @@ impl Server {
             }
             Some(Arc::new(t))
         });
-        let aria = cfg
-            .aria2_url
-            .filter(|u| !u.trim().is_empty())
-            .map(|u| aria2::Aria2::new(u, cfg.aria2_secret.unwrap_or_default()))
-            .or_else(|| {
-                cfg.state
-                    .as_ref()
-                    .and_then(|s| aria2::Aria2::from_conf(&s.join("aria2.conf")))
-            });
         let torbox = torbox::TorBox::load_with_upstreams(
             cfg.torbox_key,
             cfg.state.as_deref(),
@@ -246,7 +232,7 @@ impl Server {
             tb.attach_deepseek(cfg.deepseek_key, cfg.state.as_deref());
         }
         let cache = cfg.cache.streamer(cfg.state.as_deref());
-        let mut app = App::new(&cfg.root, cfg.state, auth, cfg.name, tmdb, aria, torbox)
+        let mut app = App::new(&cfg.root, cfg.state, auth, cfg.name, tmdb, torbox)
             .with_activity_cooldown(cfg.activity_cooldown)
             .with_cache(cache);
         if let Some(u) = cfg.releases_url.filter(|u| !u.trim().is_empty()) {
@@ -256,8 +242,8 @@ impl Server {
         if let Some(tb) = &app.torbox {
             tb.attach_playback(app.activity.clone(), app.cache.clone());
             if let Some(streamer) = &app.cache {
-                let saving = saving::Saving::new(tb.clone(), streamer.clone());
-                app.filing.keep_films(saving);
+                app.jobs
+                    .keep_with(Keeper::new(tb.clone(), streamer.clone()));
             }
         }
         let app = Arc::new(app);

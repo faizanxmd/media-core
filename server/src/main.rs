@@ -30,8 +30,6 @@ const USAGE: &str = "usage: core-engine --root <library> [--state <dir>] [--devi
   --tmdb-key         TMDB API key or v4 token (or TMDB_KEY, or <state>/tmdb.key)
   --torbox-key       TorBox API key (or TORBOX_KEY, or <state>/torbox.key)
   --deepseek-key     DeepSeek API key (or DEEPSEEK_KEY, or <state>/deepseek.key)
-  --aria2-url        aria2c JSON-RPC endpoint (or ARIA2_URL, e.g. http://127.0.0.1:6800/jsonrpc)
-  --aria2-secret     aria2c RPC secret (or ARIA2_SECRET)
   --setup-code       generate and print a one-time setup code if unclaimed
   --open             this computer may come in without a key
   --tailnet-admin    Tailscale devices may use the management site (never the video)
@@ -100,8 +98,6 @@ fn main() {
     let mut tmdb_key = std::env::var("TMDB_KEY").ok();
     let mut torbox_key = std::env::var("TORBOX_KEY").ok();
     let mut deepseek_key = std::env::var("DEEPSEEK_KEY").ok();
-    let mut aria2_url = std::env::var("ARIA2_URL").ok();
-    let mut aria2_secret = std::env::var("ARIA2_SECRET").ok();
     let mut setup_code = false;
     let mut open = false;
     let mut tailnet_admin = false;
@@ -125,8 +121,6 @@ fn main() {
             "--tmdb-key" => tmdb_key = Some(value()),
             "--torbox-key" => torbox_key = Some(value()),
             "--deepseek-key" => deepseek_key = Some(value()),
-            "--aria2-url" => aria2_url = Some(value()),
-            "--aria2-secret" => aria2_secret = Some(value()),
             "--setup-code" => setup_code = true,
             "--open" => open = true,
             "--tailnet-admin" => tailnet_admin = true,
@@ -152,8 +146,6 @@ fn main() {
     cfg.tmdb_key = tmdb_key;
     cfg.torbox_key = torbox_key;
     cfg.deepseek_key = deepseek_key;
-    cfg.aria2_url = aria2_url;
-    cfg.aria2_secret = aria2_secret;
     cfg.state = cfg_state;
     cfg.devices = devices;
     cfg.open = open;
@@ -193,13 +185,13 @@ fn main() {
                 std::thread::sleep(std::time::Duration::from_secs(12 * 3600));
             });
     }
-    if core.app().filing.works() {
+    if core.app().jobs.can_save() {
         let bg = core.clone();
         let _ = std::thread::Builder::new()
             .name("core-engine-ingest".into())
             .spawn(move || loop {
                 std::thread::sleep(std::time::Duration::from_secs(1));
-                bg.app().poll_filing();
+                bg.app().carry_on_saving();
             });
     }
     if core.app().state.is_some() {

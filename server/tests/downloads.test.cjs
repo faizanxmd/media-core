@@ -84,46 +84,6 @@ test('an older response cannot put a completed download back into placement', as
   assert.match(get('jobs').innerHTML, /Finished/);
 });
 
-test('a failed refresh retries only the list after the form closes', async () => {
-  let posts = 0, reads = 0;
-  const { ctx, get, elements, notifications } = manager(async (_, method) => {
-    if (method === 'POST') { posts++; return { job: { id: 'one', state: 'queued' } }; }
-    if (!reads++) throw Error('offline');
-    return { jobs: [] };
-  });
-  get('ckKind').value = 'movie';
-  Object.defineProperty(get('check'), 'innerHTML', { set() { elements.set('ckGo', null); } });
-  await vm.runInContext("startCheck(checking = { url: 'https://example.com/forest' })", ctx);
-  const retry = notifications.find(n => n.action === 'Retry');
-  assert.ok(retry);
-  await retry.onAction();
-  assert.equal(posts, 1);
-  assert.equal(reads, 2);
-});
-
-test('a rejected submission keeps the form usable', async () => {
-  const { ctx, get, notifications } = manager(async () => { throw Error('cannot save'); });
-  await vm.runInContext("startCheck(checking = { url: 'https://example.com/forest' })", ctx);
-  assert.equal(get('ckGo').disabled, false);
-  assert.equal(notifications[0].text, 'cannot save');
-});
-
-test('double submit sends one request and a late success leaves a new form open', async () => {
-  let release, posts = 0;
-  const { ctx } = manager(async (path, method) => {
-    if (method !== 'POST') return { jobs: [] };
-    posts++;
-    return new Promise(resolve => { release = resolve; });
-  });
-  const first = vm.runInContext("startCheck(checking = { url: 'https://example.com/forest' })", ctx);
-  await vm.runInContext('startCheck(checking)', ctx);
-  vm.runInContext("checking = { url: 'https://example.com/river' }", ctx);
-  release({ job: { id: 'one', state: 'queued' } });
-  await first;
-  assert.equal(posts, 1);
-  assert.equal(vm.runInContext('checking.url', ctx), 'https://example.com/river');
-});
-
 test('mixed results refresh once and announce only successful imports', async () => {
   let refreshes = 0;
   const jobs = ['Forest', 'Lake', 'Hill', 'River'].map(title => ({
@@ -419,17 +379,6 @@ test('search shows titles already here and offers releases for the rest', async 
   assert.match(html, /In Titles/);
   assert.match(html, /data-act="tmdb" data-kind="show" data-tmdb="70523">Find releases/);
   assert.doesNotMatch(html, /data-act="tmdb" data-kind="movie" data-tmdb="329865">Find releases/);
-});
-
-test('several pasted links queue at once, and one link is checked first', async () => {
-  const posts = [];
-  const { ctx } = manager(async (path, method, body) => {
-    if (method === 'POST') { posts.push([path, body]); return { job: { id: String(posts.length), state: 'queued' } }; }
-    return { jobs: [] };
-  });
-  assert.deepEqual(plain(vm.runInContext('linksIn', ctx)('see <https://example.com/a.mkv>, magnet:?xt=urn:btih:abc and https://example.com/a.mkv')), ['https://example.com/a.mkv', 'magnet:?xt=urn:btih:abc']);
-  await ctx.addLinks('https://example.com/a.mkv\nhttps://example.com/b.mkv');
-  assert.deepEqual(posts.map(p => p[1].url), ['https://example.com/a.mkv', 'https://example.com/b.mkv']);
 });
 
 test('fuzzy search opens a verified library match once and caches it', async () => {

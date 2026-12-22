@@ -51,7 +51,7 @@ def backup(state, config):
                 "intros.json", "state.json", "tmdb/matches.json", "v2/telemetry.json",
                 "devices.json", "tmdb.key", "torbox.key", "deepseek.key",
             ])
-            add_files(tar, config, "config", ["devices.json", "engine.env", "tmdb.key", "aria2.conf"])
+            add_files(tar, config, "config", ["devices.json", "engine.env", "tmdb.key"])
         staged.replace(archive)
     return archive
 

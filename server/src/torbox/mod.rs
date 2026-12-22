@@ -1,7 +1,7 @@
 //! TorBox cloud-torrent client: the account's files, links to stream them, and release search.
 //!
 //! API calls go through `curl` with `--config -` on stdin so API keys never appear in process
-//! listings, matching `link_check` and `tmdb`. Playing a file goes through the streamer
+//! listings, as in `tmdb`. Playing a file goes through the streamer
 //! (`streaming::Streamer`) on the link TorBox hands out, renewed when it expires.
 
 pub mod finding;
@@ -152,7 +152,6 @@ pub struct GrabResult {
     pub file_id: u64,
     pub file_name: String,
     pub ready: bool,
-    pub download_url: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1409,7 +1408,7 @@ impl TorBox {
     }
 
     /// One-click grab: adds a release hash to TorBox, checks if it's immediately ready (cached),
-    /// picks the matching video file, and returns its direct HTTPS URL when ready.
+    /// and picks the matching video file when it is.
     pub fn grab_hash(&self, hash: &str, preferred_filename: &str) -> Result<GrabResult, String> {
         let h = hash.trim().to_ascii_lowercase();
         if h.len() != 40 || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -1430,7 +1429,6 @@ impl TorBox {
                 file_id: 0,
                 file_name: preferred_filename.to_string(),
                 ready: false,
-                download_url: None,
             });
         };
         if !t.ready {
@@ -1439,7 +1437,6 @@ impl TorBox {
                 file_id: 0,
                 file_name: t.name,
                 ready: false,
-                download_url: None,
             });
         }
         let pref = preferred_filename.trim();
@@ -1457,13 +1454,13 @@ impl TorBox {
         let Some(file) = chosen else {
             return Err("Torrent has no downloadable files".into());
         };
-        let url = self.request_dl(t.id, file.id)?;
+        // Asked for now, so it starts sooner when it is played.
+        let _ = self.request_dl(t.id, file.id);
         Ok(GrabResult {
             torrent_id: t.id,
             file_id: file.id,
             file_name: file.short_name.clone(),
             ready: true,
-            download_url: Some(url),
         })
     }
 }

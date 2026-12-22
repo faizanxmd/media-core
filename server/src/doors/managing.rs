@@ -9,7 +9,7 @@ use crate::library::catalog::{Catalog, Item, Kind};
 use crate::library::old_watch::Watch;
 use crate::library::tmdb::Tmdb;
 use crate::saving::deleting;
-use crate::saving::filing::{Job, NewJob};
+use crate::saving::jobs::Job;
 use std::collections::HashMap;
 
 // The folder's films and shows, as they are on disk.
@@ -371,33 +371,17 @@ pub fn delete_copy(ask: &Ask) -> Answer {
 
 // Downloads into the library folder.
 
-pub fn check_link(ask: &Ask) -> Answer {
-    let b = ask.json()?;
-    say_value(&crate::saving::link_check::probe(b.s("url"))?)
-}
-
 pub fn jobs(ask: &Ask) -> Answer {
-    if let Some(e) = ask.app.filing.load_error() {
-        return refuse(503, e);
-    }
-    list("jobs", &ask.app.filing.list(), Job::to_json)
-}
-
-pub fn job_add(ask: &Ask) -> Answer {
-    let b = ask.json()?;
-    let job = NewJob::asked(&b, b.s("url").to_string(), String::new());
-    done_with(vec![("job", ask.app.filing.add_job(job)?.to_json())])
+    ask.app.jobs.readable()?;
+    list("jobs", &ask.app.jobs.list(), Job::to_json)
 }
 
 pub fn job_change(ask: &Ask) -> Answer {
-    let job = match (ask.parts[0], ask.parts[1]) {
-        (id, "retry") => deleting::retry(ask.app, id)?,
-        (id, action) => ask.app.filing.action(id, action)?,
-    };
+    let job = ask.app.jobs.act(ask.parts[0], ask.parts[1])?;
     done_with(vec![("job", job.to_json())])
 }
 
 pub fn jobs_clear(ask: &Ask) -> Answer {
-    let cleared = ask.app.filing.clear_finished()?;
+    let cleared = ask.app.jobs.clear()?;
     done_with(vec![("cleared", cleared.into())])
 }

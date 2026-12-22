@@ -1,17 +1,12 @@
-//! Deleting films from the server when the manager says so, and trying a download again.
+//! Deleting films from this server's disk, when the manager says so.
 
 use crate::app::App;
+use crate::library::catalog::{ext, Catalog, Item, Kind, Sub, VIDEO_EXT};
 use crate::library::StorageKind;
-use crate::saving::filing::{delete_item, remove_local_file, Job, NewJob};
+use crate::saving::{broken, no, Refused};
 use std::path::{Path, PathBuf};
 
-type Refused = (u16, String);
-
-fn no<T>(status: u16, why: &str) -> Result<T, Refused> {
-    Err((status, why.into()))
-}
-
-/// A whole film, show, season or episode, from the folder it is in.
+/// A whole film, show, season or episode.
 pub fn delete(app: &App, id: &str) -> Result<(), Refused> {
     delete_item(&app.root, &app.catalog(), id)?;
     app.markers.remove(id);
@@ -23,7 +18,6 @@ pub fn delete(app: &App, id: &str) -> Result<(), Refused> {
 /// of the title stay. A file that isn't at TorBox either is the last one, so that needs
 /// `even_the_last`.
 pub fn delete_copy(app: &App, file_id: &str, even_the_last: bool) -> Result<(), Refused> {
-    let broken = |e: crate::library::Error| (500, e.to_string());
     let Some(file) = app.library.get_file(file_id).map_err(broken)? else {
         return no(404, "file not found");
     };
@@ -46,50 +40,150 @@ pub fn delete_copy(app: &App, file_id: &str, even_the_last: bool) -> Result<(), 
     let real = path.canonicalize().ok();
     let is_it = |f: &PathBuf| f.canonicalize().ok() == real;
     let catalog = app.catalog();
-    let known = catalog
-        .items()
-        .iter()
-        .find(|it| it.file.as_ref().is_some_and(is_it));
-    let subs = known.map(|it| it.subs.clone()).unwrap_or_default();
-    remove_local_file(&app.root, &path, &subs)?;
+    let mut items = catalog.items().iter();
+    let known = items.find(|it| it.file.as_ref().is_some_and(is_it));
+    delete_file(&app.root, &path, known.map_or(&[], |it| &it.subs))?;
     app.refresh(true);
     Ok(())
 }
 
-/// Tries a failed or cancelled download again. A TorBox download asks for a fresh link,
-/// since the old one has usually expired.
-pub fn retry(app: &App, id: &str) -> Result<Job, Refused> {
-    let Some(job) = app.filing.list().into_iter().find(|j| j.id == id) else {
-        return no(404, "job not found");
+fn delete_item(root: &Path, catalog: &Catalog, id: &str) -> Result<(), Refused> {
+    let Some(it) = catalog.get(id) else {
+        return no(404, "item not found");
     };
-    if !matches!(job.state.as_str(), "failed" | "cancelled") {
-        return no(
-            409,
-            "Only a failed or cancelled download can be tried again",
-        );
-    }
-    let mut url = job.url.clone();
-    if let Some((torrent, file)) = crate::saving::place(&job) {
-        let Some(tb) = app.torbox.as_ref() else {
-            return no(503, "TorBox is not set up");
-        };
-        let Ok(fresh) = tb.request_dl(torrent, file) else {
-            return no(502, "TorBox didn't give a fresh link. Try again later.");
-        };
-        url = fresh;
-    }
-    let kind = if job.kind == "auto" {
-        ""
-    } else {
-        job.kind.as_str()
+    let file = |it: &Item| match &it.file {
+        Some(f) => delete_file(root, f, &it.subs),
+        None => no(404, "file not found"),
     };
-    app.filing.add_job(NewJob {
-        url,
-        kind: kind.into(),
-        title: job.title,
-        year: job.year,
-        season: job.season,
-        episode: job.episode,
-        source: job.source,
+    let folder = root.join(it.folder());
+    match it.kind {
+        Kind::Episode => file(it),
+        // Only its episodes: a show may have all its seasons in one folder.
+        Kind::Season => it.eps.iter().try_for_each(|&e| file(catalog.item(e))),
+        Kind::Show => delete_folder(root, &folder),
+        Kind::Movie if folder.is_dir() && !holds_another(&folder, it) => {
+            delete_folder(root, &folder)
+        }
+        Kind::Movie => file(it),
+    }
+}
+
+/// Another film is in this film's folder. Its samples, trailers and other extras are not.
+fn holds_another(folder: &Path, film: &Item) -> bool {
+    let entries = std::fs::read_dir(folder).into_iter().flatten().flatten();
+    entries.into_iter().any(|e| {
+        let (path, name) = (e.path(), e.file_name());
+        let name = name.to_string_lossy().to_lowercase();
+        if path.is_dir() {
+            return !is_extra(&name) && holds_another(&path, film);
+        }
+        let is_video = VIDEO_EXT.contains(&ext(&name).as_str());
+        let stem = name.rsplit_once('.').map_or(&*name, |(stem, _)| stem);
+        is_video && film.file.as_ref() != Some(&path) && !is_extra(stem)
     })
+}
+
+/// A folder of extras, or a file whose name ends as extras' names do ("Heat-trailer"). A
+/// film may well be called "The Interview", so a word elsewhere in the name says nothing.
+fn is_extra(name: &str) -> bool {
+    let words = [
+        "sample",
+        "trailer",
+        "featurette",
+        "extra",
+        "bonus",
+        "deleted scene",
+        "behind the scenes",
+    ];
+    let name = name.trim_end_matches('s');
+    words
+        .iter()
+        .any(|w| name.ends_with(w.trim_end_matches('s')))
+}
+
+/// The real path of something in the library, never the library itself or its two sections.
+fn inside(root: &Path, path: &Path) -> Result<PathBuf, Refused> {
+    let root = root.canonicalize().map_err(broken)?;
+    let Ok(path) = path.canonicalize() else {
+        return no(404, "target path missing");
+    };
+    if !path.starts_with(&root) || is_section(&root, &path) {
+        return no(403, "refused to delete protected path");
+    }
+    Ok(path)
+}
+
+fn is_section(root: &Path, path: &Path) -> bool {
+    path == root || path == root.join("Movies") || path == root.join("TV Shows")
+}
+
+fn delete_folder(root: &Path, folder: &Path) -> Result<(), Refused> {
+    std::fs::remove_dir_all(inside(root, folder)?).map_err(broken)
+}
+
+/// Deletes one video in the library, its subtitles, and folders left empty.
+fn delete_file(root: &Path, file: &Path, subs: &[Sub]) -> Result<(), Refused> {
+    let file = inside(root, file)?;
+    let subs: Vec<_> = subs
+        .iter()
+        .filter(|s| !belongs_to_another(s, &file))
+        .collect();
+    std::fs::remove_file(&file).map_err(broken)?;
+    for sub in subs {
+        if let Ok(sub) = inside(root, &sub.file) {
+            let _ = std::fs::remove_file(sub);
+        }
+    }
+    let root = root.canonicalize().map_err(broken)?;
+    for folder in file.ancestors().skip(1) {
+        // Only an empty one goes.
+        if is_section(&root, folder) || std::fs::remove_dir(folder).is_err() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// "Dune.Part.Two.en.srt" also starts like "Dune.mkv", but is "Dune.Part.Two.mkv"'s.
+fn belongs_to_another(sub: &Sub, video: &Path) -> bool {
+    let stem = |p: &Path| p.file_stem().map(|s| format!("{}.", s.to_string_lossy()));
+    let (Some(own), Some(folder)) = (stem(video), video.parent()) else {
+        return false;
+    };
+    let name = sub.file.file_name().unwrap_or_default().to_string_lossy();
+    let beside = std::fs::read_dir(folder).into_iter().flatten().flatten();
+    beside.map(|e| e.path()).any(|p| {
+        let is_video = VIDEO_EXT.contains(&ext(&p.to_string_lossy()).as_str());
+        let other = stem(&p).filter(|s| is_video && s.len() > own.len());
+        other.is_some_and(|s| name.starts_with(&s))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::saving::tests::Folder;
+
+    fn delete(lib: &Folder, title: &str) {
+        let catalog = Catalog::scan_v2(&lib.0, None);
+        let film = catalog.items().iter().find(|it| it.title == title);
+        delete_item(&lib.0, &catalog, &film.unwrap().id).unwrap();
+    }
+
+    #[test]
+    fn only_the_film_goes_when_another_is_in_its_folder() {
+        let lib = Folder::new("two-films");
+        lib.put("Movies/Dune/Dune.mkv", 300);
+        lib.put("Movies/Dune/Dune.en.srt", 5);
+        lib.put("Movies/Dune/Dune.Part.Two.mkv", 200);
+        lib.put("Movies/Dune/Dune.Part.Two.en.srt", 5);
+        lib.put("Movies/Heat/Heat.mkv", 300);
+        lib.put("Movies/Heat/Heat-trailer.mkv", 20);
+        lib.put("Movies/Heat/Extras/Making of.mkv", 100);
+        delete(&lib, "Dune");
+        delete(&lib, "Heat");
+        let left = ["Dune.Part.Two.en.srt", "Dune.Part.Two.mkv"];
+        assert_eq!(lib.files("Movies/Dune"), left);
+        assert!(!lib.0.join("Movies/Heat").exists());
+    }
 }

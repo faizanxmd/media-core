@@ -9,7 +9,7 @@
 
 use crate::doors::auth::Auth;
 use crate::doors::pairing::Pairing;
-use crate::library::catalog::{signature, Catalog, VIDEO_EXT};
+use crate::library::catalog::{signature, Catalog};
 use crate::library::media_info::AspectPass;
 use crate::library::old_watch::{WState, Watch};
 use crate::library::profiles::Profiles;
@@ -20,8 +20,7 @@ use crate::pictures::strip::OldStrips;
 use crate::playing::activity::{ActivityGate, PlaybackGuard, StreamKind};
 use crate::playing::films::{Bytes, Place};
 use crate::records::events::Events;
-use crate::saving::aria2::Aria2;
-use crate::saving::filing::Filing;
+use crate::saving::jobs::{Job, Jobs};
 use crate::system::{Cpu, Updates};
 use crate::torbox::TorBox;
 use shared::bytes::Who;
@@ -215,7 +214,8 @@ pub struct App {
     pub pairing: Pairing,
     pub tmdb: Option<Arc<Tmdb>>,
     pub torbox: Option<Arc<TorBox>>,
-    pub filing: Filing,
+    /// The films being saved into the library.
+    pub jobs: Jobs,
     pub watch: Arc<Watch>,
     pub profiles: Profiles,
     pub old_strips: OldStrips,
@@ -291,7 +291,6 @@ impl App {
         auth: Auth,
         name: String,
         tmdb: Option<Arc<Tmdb>>,
-        aria: Option<Aria2>,
         torbox: Option<Arc<TorBox>>,
     ) -> App {
         if let Some(st) = &state {
@@ -337,7 +336,7 @@ impl App {
                 );
             }
         }
-        let filing = Filing::new(root.to_path_buf(), state.as_deref(), aria, events.clone());
+        let jobs = Jobs::new(root.to_path_buf(), state.as_deref(), events.clone());
         App {
             root: root.to_path_buf(),
             state: state.clone(),
@@ -346,7 +345,7 @@ impl App {
             pairing: Pairing::new(setup_path),
             tmdb,
             torbox,
-            filing,
+            jobs,
             watch,
             profiles,
             old_strips,
@@ -952,22 +951,16 @@ impl App {
 
     /// A film from TorBox that now is a file in the library stays the same film: where people
     /// are in it and its scrub pictures carry over.
-    fn same_film(&self, job: &crate::saving::filing::Job, files: &[String]) {
-        let is_video = |f: &&String| VIDEO_EXT.contains(&crate::library::catalog::ext(f).as_str());
-        let mut videos = files.iter().filter(is_video);
-        let (Some(rel), None) = (videos.next(), videos.next()) else {
-            return;
-        };
-        let known = crate::saving::place(job)
-            .and_then(|(torrent, file)| self.library.cloud_file(torrent, file).ok().flatten());
+    fn same_film(&self, job: &Job) {
+        let cloud = |(torrent, file)| self.library.cloud_file(torrent, file).ok().flatten();
+        let known = job.film.and_then(cloud);
         let file = known.and_then(|c| self.library.get_file(&c.file_id).ok().flatten());
-        let path = self.root.join(rel);
-        let size = std::fs::metadata(&path).map_or(0, |m| m.len() as i64);
-        if let Some(f) = file.filter(|f| f.size_bytes == size) {
+        if let Some(f) = file.filter(|f| f.size_bytes == job.total as i64) {
+            let path = self.root.join(&job.placed);
             let path = path.to_string_lossy();
             let _ = self
                 .library
-                .promote_file_to_local_permanent(&f.id, &path, rel);
+                .promote_file_to_local_permanent(&f.id, &path, &job.placed);
         }
     }
 
@@ -1029,14 +1022,14 @@ fn safe_thumb_reason(msg: &str) -> String {
 }
 
 impl App {
-    /// Sees to the downloads once; if any finished placing into the library, refreshes
-    /// the catalog and triggers TMDB sync immediately.
-    pub fn poll_filing(&self) -> bool {
-        let placed = |job: &crate::saving::filing::Job, files: &[String]| {
-            self.same_film(job, files);
+    /// Carries on what is being saved. A film that got into the library shows there at once,
+    /// and TMDB is asked about it. True when there was one.
+    pub fn carry_on_saving(&self) -> bool {
+        let placed = |job: &Job| {
+            self.same_film(job);
             self.refresh(true);
         };
-        if self.filing.poll_with_refresh(placed) {
+        if self.jobs.carry_on(placed) {
             self.markers.nudge();
             self.sync_tmdb();
             return true;
@@ -1199,7 +1192,6 @@ mod tests {
             "Test".into(),
             None,
             None,
-            None,
         );
         assert_eq!(app.catalog().movies.len(), 1);
 
@@ -1252,7 +1244,6 @@ mod tests {
             "Test".into(),
             None,
             None,
-            None,
         );
         assert!(!app.markers.wait(Duration::ZERO));
         let movie = dir.join("Movies/First Film (2024)/First Film (2024).mkv");
@@ -1275,7 +1266,6 @@ mod tests {
             None,
             Auth::new(None, None, true),
             "Test".into(),
-            None,
             None,
             None,
         );

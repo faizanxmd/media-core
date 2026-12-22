@@ -4,7 +4,7 @@ use crate::app::App;
 use crate::doors::ask::{done, done_with, refuse, say, say_value, Answer, Ask, Refusal};
 use crate::json::Value;
 use crate::library::catalog::Kind;
-use crate::saving::filing::NewJob;
+use crate::saving::jobs::Job;
 use crate::torbox::releases::{self as rel, Prefs};
 use crate::torbox::{finding, taking, TorBox};
 use std::sync::Arc;
@@ -45,14 +45,13 @@ fn torrent_id(b: &Value) -> Result<u64, (u16, &'static str)> {
     }
 }
 
-/// Copies a file of the account into the library folder.
+/// Saves a film of the account into the library folder.
 pub fn download(ask: &Ask) -> Answer {
-    let tb = torbox(ask.app)?;
+    torbox(ask.app)?;
     let b = ask.json()?;
-    let (torrent, file) = (torrent_id(&b)?, b.n("file_id") as u64);
-    let url = tb.request_dl(torrent, file).map_err(at_fault(502))?;
-    let job = NewJob::asked(&b, url, format!("torbox:{torrent}:{file}"));
-    done_with(vec![("job", ask.app.filing.add_job(job)?.to_json())])
+    let film = (torrent_id(&b)?, b.n("file_id") as u64);
+    let job = ask.app.jobs.add(Job::asked(&b, film))?;
+    done_with(vec![("job", job.to_json())])
 }
 
 pub fn delete(ask: &Ask) -> Answer {
@@ -86,7 +85,7 @@ pub fn discover(ask: &Ask) -> Answer {
     say(vec![("imdb", imdb.into()), ("releases", found.into())])
 }
 
-/// Takes a release, to stream it (`mode: "stream"`) or to download it too.
+/// Takes a release, to stream it (`mode: "stream"`) or to save it too.
 pub fn grab(ask: &Ask) -> Answer {
     let tb = torbox(ask.app)?;
     let b = ask.json()?;
@@ -113,14 +112,8 @@ pub fn grab(ask: &Ask) -> Answer {
         out.push(("file_name", file.file_name.into()));
         return done_with(out);
     }
-    let Some(url) = file.download_url else {
-        return refuse(502, "TorBox did not return a download link");
-    };
-    let mut job = NewJob::asked(&b, url, format!("torbox:{torrent}:{id}"));
-    if job.title.is_empty() {
-        job.title = file.file_name;
-    }
-    out.push(("job", ask.app.filing.add_job(job)?.to_json()));
+    let job = ask.app.jobs.add(Job::asked(&b, (torrent, id)))?;
+    out.push(("job", job.to_json()));
     done_with(out)
 }
 
