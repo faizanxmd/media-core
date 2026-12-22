@@ -5,7 +5,6 @@
 //! - [`quality`]: how a playing felt: waits, stalls, seeks.
 //! - [`telling`]: the plays as text, for `core-engine diag`.
 //! - [`health`]: weeks of playings, version by version.
-//! - [`habits`]: how films are watched, only for profiles that ask for it.
 //! - [`keeping`]: plays that outlive a restart.
 //! - [`book`]: the one place that writes to disk.
 //!
@@ -15,7 +14,6 @@
 //! Everything stays in the state folder; nothing is sent anywhere.
 
 pub mod book;
-pub mod habits;
 pub mod health;
 mod keeping;
 pub mod plays;
@@ -25,7 +23,6 @@ pub mod sending;
 pub mod telling;
 
 use book::Book;
-use habits::Habits;
 use plays::Plays;
 use problems::Problems;
 use shared::json::Value;
@@ -37,7 +34,6 @@ pub struct Journal {
     pub problems: Arc<Problems>,
     pub plays: Arc<Plays>,
     pub book: Arc<Book>,
-    pub habits: Habits,
 }
 
 impl Journal {
@@ -52,28 +48,16 @@ impl Journal {
         Journal {
             problems: Arc::new(problems),
             plays: Arc::new(Plays::kept_in(book.clone())),
-            habits: Habits::new(book.clone()),
             book,
         }
     }
 
     /// An app told how a playing goes.
-    pub fn heard(
-        &self,
-        device: Option<String>,
-        profile: Option<&str>,
-        body: &Value,
-    ) -> Result<(), String> {
-        let heard = self.plays.heard(device, body)?;
-        if let Some(played) = heard.ended {
+    pub fn heard(&self, device: Option<String>, body: &Value) -> Result<(), String> {
+        if let Some(played) = self.plays.heard(device, body)? {
             self.book.played(played);
         }
         self.write_lost(Instant::now());
-        for c in profile.iter().flat_map(|_| &heard.choices) {
-            let profile = profile.unwrap_or_default();
-            self.habits
-                .choice(profile, &heard.title, &c.kind, &c.what, c.picked);
-        }
         Ok(())
     }
 
@@ -85,16 +69,10 @@ impl Journal {
         any
     }
 
-    /// Forgets the plays, one profile's or everyone's habits, or both. Err: they may still be
-    /// on disk.
-    pub fn forget(&self, plays: bool, habits: bool, profile: Option<&str>) -> Result<(), String> {
-        if habits {
-            self.habits.forget(profile);
-        }
-        self.book.delete(plays, habits, profile)?;
-        if plays {
-            self.plays.clear_recent();
-        }
+    /// Forgets the plays. Err: they may still be on disk.
+    pub fn forget_plays(&self) -> Result<(), String> {
+        self.book.delete_plays()?;
+        self.plays.clear_recent();
         Ok(())
     }
 }

@@ -6,7 +6,7 @@
 //! counted too. Old lines go by themselves; deleting waits for the database and says whether
 //! it worked.
 
-use super::{habits, health, keeping, lock, problems, today};
+use super::{health, keeping, lock, problems, today};
 use rusqlite::{Connection, OpenFlags, Params, Row};
 use shared::json::{self, Value};
 use std::path::{Path, PathBuf};
@@ -27,42 +27,30 @@ const DELETE_WAIT: Duration = Duration::from_secs(30);
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     pub diagnostics: bool,
-    pub viewing_profiles: Vec<String>,
     pub keep_diagnostics_days: u32,
-    pub keep_viewing_days: u32,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Settings {
             diagnostics: true,
-            viewing_profiles: Vec::new(),
             keep_diagnostics_days: 90,
-            keep_viewing_days: 365,
         }
     }
 }
 
 impl Settings {
     pub fn to_json(&self) -> Value {
-        let profiles = self.viewing_profiles.iter().map(|p| p.as_str().into());
         let mut v = Value::obj();
         v.push("diagnostics", self.diagnostics);
-        v.push("viewing_profiles", Value::Arr(profiles.collect()));
         v.push("keep_diagnostics_days", self.keep_diagnostics_days as i64);
-        v.push("keep_viewing_days", self.keep_viewing_days as i64);
         v
     }
 
     fn load(path: &Path) -> Option<Settings> {
         let v = json::parse(&std::fs::read_to_string(path).ok()?).ok()?;
         let mut s = Settings::default();
-        let profiles = v.get("viewing_profiles").map_or(&[][..], Value::arr);
-        s.viewing_profiles = profiles
-            .iter()
-            .filter_map(|p| Some(p.str()?.to_string()))
-            .collect();
-        // One odd number doesn't cost the rest.
+        // An odd number doesn't cost the rest.
         let _ = s.change(&v);
         Some(s)
     }
@@ -71,26 +59,11 @@ impl Settings {
         if let Some(on) = b.get("diagnostics").and_then(Value::bool) {
             self.diagnostics = on;
         }
-        if let Some(on) = b.get("viewing").and_then(Value::bool) {
-            let p = b.s("profile");
-            if p.is_empty() {
-                return Err("profile is needed with viewing".into());
+        if let Some(days) = b.get("keep_diagnostics_days").and_then(Value::num) {
+            if !(1.0..=3650.0).contains(&days) {
+                return Err("keep_diagnostics_days must be 1-3650".into());
             }
-            self.viewing_profiles.retain(|x| x != p);
-            if on {
-                self.viewing_profiles.push(p.to_string());
-            }
-        }
-        for (k, days) in [
-            ("keep_diagnostics_days", &mut self.keep_diagnostics_days),
-            ("keep_viewing_days", &mut self.keep_viewing_days),
-        ] {
-            if let Some(n) = b.get(k).and_then(Value::num) {
-                if !(1.0..=3650.0).contains(&n) {
-                    return Err(format!("{k} must be 1-3650"));
-                }
-                *days = n as u32;
-            }
+            self.keep_diagnostics_days = days as u32;
         }
         Ok(())
     }
@@ -105,16 +78,10 @@ type Line = Box<dyn FnOnce(&Connection) -> rusqlite::Result<usize> + Send>;
 
 enum Job {
     Write(Line),
-    Delete(Delete, SyncSender<Result<(), String>>),
+    DeletePlays(SyncSender<Result<(), String>>),
     Tidy(Settings),
     /// Says when everything before it is written.
     Reached(SyncSender<()>),
-}
-
-struct Delete {
-    plays: bool,
-    habits: bool,
-    profile: Option<String>,
 }
 
 /// Lines the database refused, and why the last time.
@@ -183,11 +150,6 @@ impl Book {
         self.is_open() && lock(&self.settings).diagnostics
     }
 
-    pub fn keeps_habits_of(&self, profile: &str) -> bool {
-        let settings = lock(&self.settings);
-        self.is_open() && settings.viewing_profiles.iter().any(|p| p == profile)
-    }
-
     /// Lines dropped because the disk was slow, lines the database refused, and why.
     pub fn missing(&self) -> (i64, i64, String) {
         let count = |n: &AtomicU64| n.load(Ordering::Relaxed) as i64;
@@ -253,8 +215,8 @@ impl Book {
         Ok(())
     }
 
-    /// Deletes what is kept, lines still queued included. Err: the database didn't say it did.
-    pub fn delete(&self, plays: bool, habits: bool, profile: Option<&str>) -> Result<(), String> {
+    /// Deletes every play kept, lines still queued included. Err: the database didn't say it did.
+    pub fn delete_plays(&self) -> Result<(), String> {
         if !self.is_open() {
             // A database that can't be opened may well hold lines from before.
             return match self.folder {
@@ -262,13 +224,8 @@ impl Book {
                 None => Ok(()),
             };
         }
-        let what = Delete {
-            plays,
-            habits,
-            profile: profile.map(str::to_string),
-        };
         let (done, wait) = sync_channel(1);
-        self.insist(Job::Delete(what, done))?;
+        self.insist(Job::DeletePlays(done))?;
         wait.recv_timeout(DELETE_WAIT)
             .unwrap_or_else(|_| Err("the database didn't answer".into()))
             .map_err(|e| format!("couldn't delete from the journal: {e}"))
@@ -322,10 +279,11 @@ fn prepare(path: &Path) -> rusqlite::Result<Connection> {
     db.busy_timeout(Duration::from_secs(5))?;
     db.execute_batch(problems::TABLES)?;
     db.execute_batch(keeping::TABLES)?;
-    db.execute_batch(habits::TABLES)?;
     health::make_table(&db)?;
-    // The score of a rule that was tried and never used.
-    db.execute_batch("DROP TABLE IF EXISTS shadow_prefetch")?;
+    // The score of a rule that was tried and never used, and the viewing history.
+    for gone in ["shadow_prefetch", "intervals", "view_events", "prefs"] {
+        db.execute_batch(&format!("DROP TABLE IF EXISTS {gone}"))?;
+    }
     let _: String = db.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?;
     Ok(db)
 }
@@ -350,8 +308,8 @@ fn writer(db: &Connection, jobs: &Receiver<Job>, mut settings: Settings, refused
         }
         save(db, lines, refused);
         match next {
-            Some(Job::Delete(what, done)) => {
-                let deleted = delete(db, &what);
+            Some(Job::DeletePlays(done)) => {
+                let deleted = delete_plays(db);
                 if let Err(e) = &deleted {
                     refused.note(0, e);
                 }
@@ -390,17 +348,9 @@ fn save(db: &Connection, lines: Vec<Line>, refused: &Refused) {
     }
 }
 
-fn delete(db: &Connection, what: &Delete) -> rusqlite::Result<()> {
+fn delete_plays(db: &Connection) -> rusqlite::Result<()> {
     let tx = db.unchecked_transaction()?;
-    if what.plays {
-        tx.execute_batch("DELETE FROM diagnostics; DELETE FROM attempts;")?;
-    }
-    for t in habits::NAMES.iter().filter(|_| what.habits) {
-        match &what.profile {
-            Some(p) => tx.execute(&format!("DELETE FROM {t} WHERE profile = ?1"), [p])?,
-            None => tx.execute(&format!("DELETE FROM {t}"), [])?,
-        };
-    }
+    tx.execute_batch("DELETE FROM diagnostics; DELETE FROM attempts;")?;
     tx.commit()
 }
 
@@ -416,9 +366,6 @@ fn tidy(db: &Connection, s: &Settings) {
         "day",
         today() - i64::from(s.keep_diagnostics_days),
     );
-    for t in habits::NAMES {
-        old(t, "day", today() - i64::from(s.keep_viewing_days));
-    }
 }
 
 #[cfg(test)]
@@ -439,12 +386,12 @@ mod tests {
         let writer = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(30));
             assert!(matches!(rx.recv(), Ok(Job::Write(_))));
-            let Ok(Job::Delete(_, done)) = rx.recv() else {
+            let Ok(Job::DeletePlays(done)) = rx.recv() else {
                 panic!("missing delete")
             };
             done.send(Err("refused".into())).unwrap();
         });
-        let e = book.delete(true, false, None).unwrap_err();
+        let e = book.delete_plays().unwrap_err();
         assert!(e.contains("refused"), "{e}");
         writer.join().unwrap();
     }
@@ -455,7 +402,7 @@ mod tests {
         let book = Book::open(&dir);
         Connection::open(dir.join("journal.db"))
             .unwrap()
-            .execute_batch("DROP TABLE attempts; DROP TABLE prefs;")
+            .execute_batch("DROP TABLE attempts")
             .unwrap();
         book.played(Played {
             outcome: "closed".into(),
@@ -467,12 +414,12 @@ mod tests {
         assert!(h.s("last_write_error").contains("attempts"));
         let alerts = h.get("alerts").unwrap().arr();
         assert!(alerts.iter().any(|a| a.s("message").contains("not saved")));
-        let e = book.delete(false, true, Some("p1")).unwrap_err();
-        assert!(e.contains("prefs"), "{e}");
+        let e = book.delete_plays().unwrap_err();
+        assert!(e.contains("attempts"), "{e}");
         // A database that can't be opened may still hold lines; without a folder there are none.
         let shut = Book::open(&dir.join("journal.db"));
-        assert!(shut.delete(true, true, None).is_err());
-        assert_eq!(Book::default().delete(true, true, None), Ok(()));
+        assert!(shut.delete_plays().is_err());
+        assert_eq!(Book::default().delete_plays(), Ok(()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

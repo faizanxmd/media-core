@@ -1314,18 +1314,12 @@ fn a_players_report_joins_the_servers_record_in_diagnostics() {
 }
 
 #[test]
-fn the_journal_is_admin_only_opt_in_for_viewing_and_deletes_at_once() {
+fn the_journal_is_admin_only_and_keeps_no_paths() {
     let s = setup(true, |_| {});
     let a = s.api();
-    let id = cloud_film(&s).s("id").to_string();
-    let profile = s.core.app().profile_id(None).unwrap();
-    for path in [
-        "/api/v2/journal/health",
-        "/api/v2/journal/viewing?profile=x",
-    ] {
-        assert_eq!(get(a, path, Some(KEY)).status, 403, "{path}");
-    }
-    let h = get(a, "/api/v2/journal/health", Some(ADMIN)).json();
+    let health = "/api/v2/journal/health";
+    assert_eq!(get(a, health, Some(KEY)).status, 403);
+    let h = get(a, health, Some(ADMIN)).json();
     assert_eq!(h.get("enabled").unwrap().bool(), Some(true));
     assert_eq!(
         h.get("settings")
@@ -1335,104 +1329,18 @@ fn the_journal_is_admin_only_opt_in_for_viewing_and_deletes_at_once() {
             .bool(),
         Some(true)
     );
-    assert!(h
-        .get("settings")
-        .unwrap()
-        .get("viewing_profiles")
-        .unwrap()
-        .arr()
-        .is_empty());
-
-    let finish = |session: &str| {
-        let body = format!(
-            r#"{{"id":"{id}","pos":6000000,"dur":6000000,"ended":true,"session":"{session}","seq":1}}"#
-        );
-        assert_eq!(
-            post_json(a, "/api/v1/progress", Some(KEY), &body).status,
-            200
-        );
-        s.core.app().journal.book.catch_up();
-    };
-    let viewing = || {
-        get(
-            a,
-            &format!("/api/v2/journal/viewing?profile={profile}"),
-            Some(ADMIN),
-        )
-        .json()
-    };
-    // Not opted in: nothing kept.
-    finish("s1");
-    assert!(viewing().get("titles").unwrap().arr().is_empty());
-    let on = format!(r#"{{"profile":"{profile}","viewing":true}}"#);
-    let r = post_json(a, "/api/v2/journal/settings", Some(ADMIN), &on);
-    assert_eq!(r.status, 200, "{}", r.text());
-    let r = post_json(
-        a,
-        "/api/v2/journal/settings",
-        Some(ADMIN),
-        r#"{"profile":"nobody","viewing":true}"#,
-    );
-    assert_eq!(r.status, 404);
-    finish("s2");
-    let v = viewing();
-    assert_eq!(v.get("collecting").unwrap().bool(), Some(true));
-    let t = &v.get("titles").unwrap().arr()[0];
-    assert_eq!((t.s("title"), t.n("complete")), (id.as_str(), 1.0));
-
-    // Browsing and track choices, now opted in: what was searched for is never kept, and
-    // a browser's look-ups (the web manager's) don't count.
-    assert_eq!(get(a, &format!("/api/v1/item/{id}"), Some(KEY)).status, 200);
-    let item = format!("/api/v1/item/{id}");
-    let bearer = format!("Bearer {KEY}");
-    let browser = [
-        ("Authorization", bearer.as_str()),
-        ("Sec-Fetch-Site", "same-origin"),
-    ];
-    assert_eq!(request(a, "GET", &item, &browser, b"").status, 200);
-    assert_eq!(get(a, "/api/v1/search?q=zzqx", Some(KEY)).status, 200);
-    let pick = format!(
-        r#"{{"attempt":"0011223344556677","platform":"tv","path":"/api/v1/stream/{id}","report":{{"outcome":"playing","events":[[5,"choice_audio","eng|aac|auto"],[900,"choice_subtitle","off|picked"]]}}}}"#
-    );
-    assert_eq!(post_json(a, "/api/v1/diag", Some(KEY), &pick).status, 200);
-    s.core.app().journal.book.catch_up();
-    let v = viewing();
-    assert!(!v.to_json().contains("zzqx"));
-    let b = v.get("browsing").unwrap();
-    assert_eq!(
-        (
-            b.n("pages"),
-            b.n("searches"),
-            b.n("empty_searches"),
-            b.n("opened_not_played")
-        ),
-        (1.0, 1.0, 1.0, 0.0)
-    );
-    let ch = v.get("choices").unwrap().arr();
-    assert_eq!(ch.len(), 2, "{ch:?}");
-    assert!(ch
-        .iter()
-        .any(|c| c.s("value") == "off" && c.n("picked") == 1.0));
 
     // A finished attempt's diagnostics land in playback health, without a path.
     let rep = r#"{"attempt":"abcdef0123456789","platform":"tv","app_version":"9.9","report":{"outcome":"failed_start","cause":"unknown","path":"x"}}"#;
     assert_eq!(post_json(a, "/api/v1/diag", Some(KEY), rep).status, 200);
     s.core.app().journal.book.catch_up();
-    let h = get(a, "/api/v2/journal/health", Some(ADMIN));
+    let h = get(a, health, Some(ADMIN));
     assert!(!h.text().contains("\"x\""), "{}", h.text());
     let hj = h.json();
     let g = &hj.get("groups").unwrap().arr()[0];
     assert_eq!((g.s("platform"), g.s("source")), ("tv", "unknown"));
     assert_eq!(g.get("outcomes").unwrap().n("failed_start"), 1.0);
 
-    let del = format!(r#"{{"what":"viewing","profile":"{profile}"}}"#);
-    assert_eq!(
-        post_json(a, "/api/v2/journal/delete", Some(ADMIN), &del).status,
-        200
-    );
-    assert!(viewing().get("titles").unwrap().arr().is_empty());
-    assert!(viewing().get("choices").unwrap().arr().is_empty());
-    assert_eq!(viewing().get("browsing").unwrap().n("pages"), 0.0);
     assert_eq!(
         post_json(
             a,

@@ -139,7 +139,6 @@ pub const DOORS: &[Door] = &[
     get("/api/v2/journal/plays", Admin, health::plays),
     get("/api/v2/journal/health", Admin, health::plays_health),
     get("/api/v2/journal/attempts", Admin, health::attempts),
-    get("/api/v2/journal/viewing", Admin, health::viewing),
     post("/api/v2/journal/settings", Admin, health::journal_settings),
     post("/api/v2/journal/delete", Admin, health::journal_delete),
 ];

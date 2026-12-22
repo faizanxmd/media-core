@@ -277,34 +277,16 @@ pub fn attempts(ask: &Ask) -> Answer {
     say_value(&up_to_date(ask.app).book.attempts(days, limit))
 }
 
-pub fn viewing(ask: &Ask) -> Answer {
-    let Some(p) = ask.query("profile").filter(|p| !p.is_empty()) else {
-        return refuse(400, "profile is needed");
-    };
-    say_value(&ask.app.journal.habits.to_json(p, ask.query("title")))
-}
-
 pub fn journal_settings(ask: &Ask) -> Answer {
-    let (app, book) = (ask.app, &ask.app.journal.book);
-    let b = ask.object()?;
-    let p = b.s("profile");
-    if !p.is_empty() && app.profile_id(Some(p)).as_deref() != Some(p) {
-        return refuse(404, "no such profile");
-    }
-    book.change(&b).map_err(|why| (400, why))?;
+    let book = &ask.app.journal.book;
+    book.change(&ask.object()?).map_err(|why| (400, why))?;
     say_value(&book.health())
 }
 
 pub fn journal_delete(ask: &Ask) -> Answer {
-    let b = ask.object()?;
-    let (plays, habits) = match b.s("what") {
-        "diagnostics" => (true, false),
-        "viewing" => (false, true),
-        "all" => (true, true),
-        _ => return refuse(400, "what must be diagnostics, viewing or all"),
-    };
-    let profile = Some(b.s("profile")).filter(|p| !p.is_empty());
-    let forgotten = ask.app.journal.forget(plays, habits, profile);
-    forgotten.map_err(|why| (500, why))?;
+    if ask.object()?.s("what") != "diagnostics" {
+        return refuse(400, "what must be diagnostics");
+    }
+    ask.app.journal.forget_plays().map_err(|why| (500, why))?;
     done()
 }

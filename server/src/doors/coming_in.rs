@@ -232,21 +232,7 @@ pub fn profile_rename(ask: &Ask) -> Answer {
     say_value(&renamed.to_json())
 }
 
-/// Deletes a profile. Its viewing history stops being collected, then goes with it. The
-/// profile is gone either way; a failure there says so, and `journal/delete` can retry
-/// with the same id.
 pub fn profile_delete(ask: &Ask) -> Answer {
-    let id = ask.parts[0];
-    ask.app.profiles.delete(id)?;
-    let journal = &ask.app.journal;
-    let stop = map(vec![("profile", id.into()), ("viewing", false.into())]);
-    let stopped = journal.book.change(&stop);
-    let gone = stopped.and_then(|()| journal.forget(false, true, Some(id)));
-    match gone {
-        Ok(()) => done(),
-        Err(e) => refuse(
-            500,
-            format!("profile deleted, but not its viewing history: {e}"),
-        ),
-    }
+    ask.app.profiles.delete(ask.parts[0])?;
+    done()
 }

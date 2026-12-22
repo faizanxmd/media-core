@@ -602,7 +602,7 @@ test('Settings links open isolated subpages with only their own requests', async
     return get('main').innerHTML;
   };
   const index = await open('#settings');
-  assert.equal((index.match(/href="#settings\//g) || []).length, 9);
+  assert.equal((index.match(/href="#settings\//g) || []).length, 8);
   assert.deepEqual(paths, []);
   assert.match(await open('#settings/devices'), /id="devs"/);
   assert.deepEqual(paths, []);
@@ -611,11 +611,8 @@ test('Settings links open isolated subpages with only their own requests', async
   paths.length = 0;
   const health = await open('#settings/playback');
   assert.match(health, /id="attempts"/);
-  assert.doesNotMatch(health, /id="viewing"|id="devs"/);
+  assert.doesNotMatch(health, /id="devs"/);
   assert.deepEqual(paths, ['/api/v2/journal/plays', '/api/v2/journal/health']);
-  paths.length = 0;
-  assert.match(await open('#settings/privacy'), /id="viewing"/);
-  assert.deepEqual(paths, ['/api/v2/journal/health', '/api/v1/profiles']);
 });
 
 test('saving an episode selects its own file even when grab returns a different season', async () => {

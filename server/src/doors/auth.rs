@@ -180,7 +180,7 @@ fn unix_now() -> i64 {
 }
 
 /// Extracts `mc_session` from a `Cookie` header.
-pub fn session_cookie(cookie: &str) -> Option<&str> {
+fn session_cookie(cookie: &str) -> Option<&str> {
     for part in cookie.split(';') {
         let Some((k, v)) = part.trim().split_once('=') else {
             continue;

@@ -3,7 +3,6 @@
 use crate::app::App;
 use crate::doors::ask::{done, done_with, list, not_found, refuse, say, say_value, Answer, Ask};
 use crate::doors::http::{serve_file, serve_source, Response};
-use crate::journal::habits;
 use crate::library::names::norm_title;
 use crate::library::{self, StorageKind, Title, TitleKind};
 use crate::pictures::showing::{count_in, showing, Showing};
@@ -12,7 +11,6 @@ use shared::bytes::Who;
 use shared::json::Value;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Instant;
 
 // The shelves.
 
@@ -65,15 +63,7 @@ pub fn search(ask: &Ask) -> Answer {
     let q = norm_title(ask.query("q").unwrap_or(""));
     let mut items = shelf(ask, TitleKind::Movie, Some(&q))?;
     items.extend(shelf(ask, TitleKind::Show, Some(&q))?);
-    if let Some(p) = visitor(ask) {
-        ask.app.journal.habits.searched(&p, !items.is_empty());
-    }
     say(vec![("items", items.into())])
-}
-
-/// The profile that looks around, when it is one: the manager's own look-ups aren't.
-fn visitor(ask: &Ask) -> Option<String> {
-    ask.profile().filter(|_| ask.from_viewer_app())
 }
 
 // One title.
@@ -91,9 +81,6 @@ pub fn item(ask: &Ask) -> Answer {
     let Some(page) = page else {
         return refuse(404, "not in the library (rescanned?)");
     };
-    if let Some(p) = visitor(ask) {
-        ask.app.journal.habits.looked_at(&p, id);
-    }
     say(page)
 }
 
@@ -201,7 +188,6 @@ pub fn progress(ask: &Ask) -> Answer {
         }
         _ => return refuse(400, "invalid progress sequence"),
     };
-    let session = order.as_ref().map_or("", |(s, _)| s).to_string();
     let report = library::Report {
         pos_ms: b.n("pos") as i64,
         dur_ms: b.n("dur") as i64,
@@ -211,16 +197,6 @@ pub fn progress(ask: &Ask) -> Answer {
     };
     let write = || lib.report_progress(&profile, id, &report);
     let state = write_down(app, &profile, id, write)?;
-
-    let where_now = habits::Report {
-        profile: &profile,
-        session: &session,
-        title: id,
-        pos_ms: report.pos_ms,
-        dur_ms: report.dur_ms,
-        ended: report.ended,
-    };
-    app.journal.habits.progress(Instant::now(), &where_now);
     say_value(&state.for_app())
 }
 
@@ -246,7 +222,7 @@ pub fn report(ask: &Ask) -> Answer {
     }
     let b = ask.object()?;
     let journal = &ask.app.journal;
-    let heard = journal.heard(ask.device(), ask.profile().as_deref(), &b);
+    let heard = journal.heard(ask.device(), &b);
     heard.map_err(|why| (400, why))?;
     done()
 }

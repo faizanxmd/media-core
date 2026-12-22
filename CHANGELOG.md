@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- Viewing history is gone: the server no longer keeps what each profile watched, chose, opened or searched for, and deletes what it had at the first start. Where you left off, "continue watching" and playback health stay.
 - The server's records are one Journal now: recent problems, playback health and settings live in `v2/journal.db` and `v2/journal.json`. What an older server kept moves over by itself at the first start. The manager's addresses for them are under `/api/v2/journal/`.
 - A second jump right after a first one no longer now and then ends in an error instead of moving.
 - Web manager: when the AI's second look at the releases fails, its first choice no longer lands on the wrong release. Written preferences read without the AI understand "no 4K" and "2.39:1", and the AI can help with searches when TorBox isn't set up.

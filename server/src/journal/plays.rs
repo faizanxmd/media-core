@@ -80,8 +80,6 @@ struct Attempt {
     /// The latest report.
     report: Value,
     written: Written,
-    /// Sound and subtitle choices up to here (ms into the playing) have been handed on.
-    choices_to: i64,
 }
 
 /// What `health` has of a playing.
@@ -91,26 +89,6 @@ enum Written {
     /// As `unfinished`. A last report, should it come, takes that line's place.
     Lost,
     Ended,
-}
-
-/// What a report brings besides the live view.
-#[derive(Debug, Default, PartialEq)]
-pub struct Heard {
-    /// The playing has just ended.
-    pub ended: Option<Played>,
-    /// The item played.
-    pub title: String,
-    /// The sound and subtitle choices not told before.
-    pub choices: Vec<Choice>,
-}
-
-#[derive(Debug, PartialEq)]
-pub struct Choice {
-    /// `audio` or `subtitle`.
-    pub kind: String,
-    pub what: String,
-    /// By the viewer, not by the player.
-    pub picked: bool,
 }
 
 #[derive(Default)]
@@ -308,7 +286,7 @@ impl Plays {
     // What the apps say.
 
     /// An app's report of one playing. Err: what is wrong with it.
-    pub fn heard(&self, device: Option<String>, body: &Value) -> Result<Heard, String> {
+    pub fn heard(&self, device: Option<String>, body: &Value) -> Result<Option<Played>, String> {
         let id = body.s("attempt");
         if !is_id(id) {
             return Err("attempt must be 8-64 letters, digits, - or _".into());
@@ -325,7 +303,7 @@ impl Plays {
                 let a = &mut now.attempts[i];
                 // A report that was held up on its way doesn't undo how the playing ended.
                 if a.written == Written::Ended && is_running(&report) {
-                    return Ok(Heard::default());
+                    return Ok(None);
                 }
                 if a.written == Written::Lost {
                     a.written = Written::No;
@@ -354,7 +332,6 @@ impl Plays {
                     reports: 1,
                     report,
                     written: Written::No,
-                    choices_to: -1,
                 });
                 now.attempts.len() - 1
             }
@@ -370,11 +347,7 @@ impl Plays {
         if ends {
             a.written = Written::Ended;
         }
-        Ok(Heard {
-            ended,
-            title: a.item().to_string(),
-            choices: a.new_choices(),
-        })
+        Ok(ended)
     }
 
     /// The playings that went quiet while starting or playing, with nothing being sent for
@@ -504,27 +477,6 @@ pub fn item(path: &str) -> &str {
 }
 
 impl Attempt {
-    fn item(&self) -> &str {
-        item(&self.path)
-    }
-
-    fn new_choices(&mut self) -> Vec<Choice> {
-        let told = self.choices_to;
-        let mut choices = Vec::new();
-        for (ms, kind, detail) in events(&self.report).filter(|e| e.0 > told) {
-            if let Some(kind) = kind.strip_prefix("choice_") {
-                let (what, how) = detail.rsplit_once('|').unwrap_or((detail, "auto"));
-                choices.push(Choice {
-                    kind: kind.to_string(),
-                    what: what.to_string(),
-                    picked: how == "picked",
-                });
-                self.choices_to = self.choices_to.max(ms);
-            }
-        }
-        choices
-    }
-
     fn snapshot(&self, now: Instant) -> Snapshot {
         let ago = |t: Instant| now.saturating_duration_since(t).as_secs() as i64;
         let mut o = Value::obj();
@@ -647,7 +599,7 @@ mod tests {
         p.opened(9, tv(), "item-42", "never-played-1");
         let playing = r#""outcome":"playing","age_ms":1500,"secret":"dropped",
             "events":[[0,"phase","opening"],[900,"first_frame",""],"junk"]"#;
-        assert_eq!(p.heard(tv(), &told(PLAY, playing)).unwrap().ended, None);
+        assert_eq!(p.heard(tv(), &told(PLAY, playing)).unwrap(), None);
         let v = p.to_json();
         let live = &list(&v, "live")[0];
         let report = live.get("client").unwrap();
@@ -664,10 +616,10 @@ mod tests {
         // Its last report makes one line, once. A late one from before changes nothing.
         p.closed(7, Ok(()));
         let closed = told(PLAY, r#""outcome":"closed","age_ms":1600"#);
-        let line = p.heard(tv(), &closed).unwrap().ended.unwrap();
+        let line = p.heard(tv(), &closed).unwrap().unwrap();
         assert_eq!((&*line.source, &*line.outcome), ("local_core", "closed"));
         assert!(line.final_report);
-        assert_eq!(p.heard(tv(), &closed).unwrap().ended, None);
+        assert_eq!(p.heard(tv(), &closed).unwrap(), None);
         p.heard(tv(), &told(PLAY, playing)).unwrap();
         let v = p.to_json();
         assert!(list(&v, "live").is_empty());
@@ -697,23 +649,6 @@ mod tests {
     }
 
     #[test]
-    fn choices_are_handed_on_once_each() {
-        let p = Plays::default();
-        let choices = |events: &str| -> Vec<String> {
-            let report = format!(r#""outcome":"playing","events":[{events}]"#);
-            let heard = p.heard(None, &told(PLAY, &report)).unwrap();
-            assert_eq!(heard.title, "item-42");
-            let one = |c: &Choice| format!("{} {} {}", c.kind, c.what, c.picked);
-            heard.choices.iter().map(one).collect()
-        };
-        let first = r#"[10,"choice_audio","eng|aac|auto"],[20,"first_frame",""]"#;
-        assert_eq!(choices(first), ["audio eng|aac false"]);
-        let more = r#"[10,"choice_audio","eng|aac|auto"],[500,"choice_subtitle","off|picked"]"#;
-        assert_eq!(choices(more), ["subtitle off true"]);
-        assert!(choices(more).is_empty());
-    }
-
-    #[test]
     fn a_quiet_playing_is_lost_once_unless_something_is_still_sent_for_it() {
         let p = Plays::default();
         let playing = told(
@@ -736,7 +671,7 @@ mod tests {
         assert!(p.lost(later).is_empty());
         // Its last report comes after all.
         let closed = told(PLAY, r#""outcome":"closed","age_ms":70000"#);
-        assert!(p.heard(tv(), &closed).unwrap().ended.unwrap().final_report);
+        assert!(p.heard(tv(), &closed).unwrap().unwrap().final_report);
         assert!(p.lost(later).is_empty());
     }
 
@@ -797,7 +732,7 @@ mod tests {
         drop((film, source));
         p.closed(1, Ok(()));
         let closed = told(PLAY, r#""outcome":"closed","reconnects":0"#);
-        let l = p.heard(tv(), &closed).unwrap().ended.unwrap();
+        let l = p.heard(tv(), &closed).unwrap().unwrap();
         assert_eq!(l.reconnects, 0, "the app's own stay apart");
         assert_eq!(l.upstream_first_byte_ms, Some(1400));
         assert_eq!(
@@ -809,7 +744,7 @@ mod tests {
         // A film on this server's own disk: unknown, not zero.
         p.opened(2, tv(), "local", "attempt-local-2");
         let closed = told("attempt-local-2", r#""outcome":"closed""#);
-        let l = p.heard(tv(), &closed).unwrap().ended.unwrap();
+        let l = p.heard(tv(), &closed).unwrap().unwrap();
         assert_eq!((l.upstream_timeouts, &*l.source), (None, "not_started"));
     }
 
@@ -882,7 +817,7 @@ mod tests {
         // Turned off, nothing comes back after it was deleted.
         let off = parse(r#"{"diagnostics":false}"#).unwrap();
         book.change(&off).unwrap();
-        book.delete(true, false, None).unwrap();
+        book.delete_plays().unwrap();
         p.closed(2, Ok(()));
         book.catch_up();
         assert!(keeping::kept(&book).is_empty());

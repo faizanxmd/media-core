@@ -23,10 +23,6 @@ blamed on Wi-Fi), and bytes the server sent are never read as "watched".
 
 - [x] Background, bounded writer to `<state>/v2/journal.db`; settings, retention, delete
 - [x] Playback health by app version, platform and source (default on, opt-out)
-- [x] Viewing intervals from progress reports, opt-in per profile: pause, seek, rewind,
-      abandonment, resume, completion; per-title heatmaps (`/api/v2/journal/viewing`)
-- [x] Viewing view in the web manager (titles by time watched, heatmap); JS syntax-checked, not driven in a browser
-- [x] Track choices and browsing (opt-in; search text never kept; web manager excluded). Edition choices: not yet (no edition picker in the apps).
 
 ## 3. Reproduce and measure
 

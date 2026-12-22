@@ -489,9 +489,9 @@ mod tests {
         book.catch_up();
         let h = book.health();
         assert_eq!(h.get("groups").unwrap().arr()[0].n("attempts"), 4.0);
-        book.delete(true, false, None).unwrap();
+        book.delete_plays().unwrap();
         assert!(book.health().get("groups").unwrap().arr().is_empty());
-        assert!(ask(r#"{"keep_viewing_days":0}"#).is_err());
+        assert!(ask(r#"{"keep_diagnostics_days":0}"#).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

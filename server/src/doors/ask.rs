@@ -1,7 +1,7 @@
 //! What someone at a door asks for, and the ways to answer.
 
 use crate::app::App;
-use crate::doors::auth::{session_cookie, Who};
+use crate::doors::auth::Who;
 use crate::doors::http::{Request, Response};
 use crate::{library, Handle};
 use shared::json::{self, Value};
@@ -98,13 +98,6 @@ impl Ask<'_> {
 
     /// From a viewer's app, not the web manager: a device key, with no manager session
     /// cookie and none of the headers a browser adds to its own fetches.
-    pub fn from_viewer_app(&self) -> bool {
-        self.device().is_some()
-            && session_cookie(self.req.header("cookie").unwrap_or("")).is_none()
-            && self.req.header("sec-fetch-site").is_none()
-            && self.req.header("sec-fetch-mode").is_none()
-    }
-
     /// Refuses while the library can't be written to.
     pub fn library_can_change(&self) -> Result<(), Refusal> {
         if self.app.storage_failed() {
