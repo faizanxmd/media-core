@@ -1,26 +1,30 @@
-//! One playback attempt, as diagnostics see it: when it opened, when the first picture and
-//! sound came, every seek, stall and error, and how it ended.
+//! What one playing was like, for the server's Journal: when it opened, when the first picture
+//! and sound came, every seek, stall and error, and how it ended.
 //!
-//! The player feeds this from its own events (`Core::emit`) and the app's commands, so every
-//! platform gets the same record. Nothing here is sent anywhere: the app asks for
-//! `Player::diagnostics()` (compact JSON) and posts it to its server. The log is bounded
-//! (`MAX_EVENTS`; older events are counted, not kept) and costs one short lock per event,
-//! never per frame or per packet.
+//! The player writes it from its own events (`Core::emit`) and the app's commands, so every
+//! platform gets the same. Nothing here is sent anywhere: the app asks for `Player::report()`
+//! and posts it to its server. It is bounded (`MAX_EVENTS`; older events are counted, not
+//! kept) and costs one short lock per event, never per frame or per packet.
 //!
 //! An unexplained failure stays `unknown`: a read that failed is a `connection` failure, not
-//! "Wi-Fi", since the log can't tell where between the server and the screen it broke.
+//! "Wi-Fi", since nobody here can tell where between the server and the screen it broke.
 
+use super::state::lock;
 use super::{Event, Phase, Snapshot};
-use std::collections::VecDeque;
-use std::fmt::Write as _;
+use shared::json::Value;
+use shared::media::Kind;
+use shared::time::Us;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::Mutex;
 use std::time::Instant;
 
-/// Events kept per attempt; older ones are dropped and counted.
-pub const MAX_EVENTS: usize = 200;
+/// Events kept; older ones are dropped and counted.
+const MAX_EVENTS: usize = 200;
 /// Longest error text kept.
 const MAX_MESSAGE: usize = 160;
+/// What the app may say about its own screen.
+const ON_SCREEN: [&str; 3] = ["ui_spinner", "ui_warning", "ui_freeze"];
 
 /// What the app asked for, recorded beside what the player did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,47 +68,8 @@ impl Command {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
-struct Entry {
-    ms: u64,
-    kind: &'static str,
-    /// Extra detail: a phase, an error's kind and text, a target time.
-    detail: String,
-}
-
-/// How an attempt ended (or stands, while it runs).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Outcome {
-    /// Still opening or loading the first picture.
-    Starting,
-    Playing,
-    Ended,
-    /// Failed before the first picture.
-    FailedStart,
-    /// Failed after playing.
-    Failed,
-    /// Closed by the app before the first picture, with no error.
-    AbandonedStart,
-    /// Closed by the app after playing.
-    Closed,
-}
-
-impl Outcome {
-    pub fn name(self) -> &'static str {
-        match self {
-            Outcome::Starting => "starting",
-            Outcome::Playing => "playing",
-            Outcome::Ended => "ended",
-            Outcome::FailedStart => "failed_start",
-            Outcome::Failed => "failed",
-            Outcome::AbandonedStart => "abandoned_start",
-            Outcome::Closed => "closed",
-        }
-    }
-}
-
 /// Where a failure came from, as far as the error says. Never guesses at the network path.
-pub fn cause(kind: &str) -> &'static str {
+fn cause(kind: &str) -> &'static str {
     match kind {
         "io" => "connection",
         "http" => "server",
@@ -113,6 +78,21 @@ pub fn cause(kind: &str) -> &'static str {
         "platform" => "device",
         "bug" => "player",
         _ => "unknown",
+    }
+}
+
+/// Which part of the device a `platform` error names, when no lane said (`Report::fault`).
+fn device_part(message: &str) -> &'static str {
+    let m = message.to_ascii_lowercase();
+    let names = |words: &[&str]| words.iter().any(|w| m.contains(w));
+    if names(&["video decoder", "producing pictures", "making pictures"]) {
+        "video_decoder"
+    } else if names(&["audio decoder", "sound decoder"]) {
+        "audio_decoder"
+    } else if names(&["audio output", "audiotrack"]) {
+        "audio_output"
+    } else {
+        "device"
     }
 }
 
@@ -132,75 +112,34 @@ fn describe(t: &super::TrackInfo) -> String {
     s
 }
 
-/// Which part of the device failed, for a `platform` error: what the failing lane said
-/// (`Log::fault`), else what the message names, else just `device`.
-pub fn device_cause(hint: Option<&'static str>, message: &str) -> &'static str {
-    if let Some(h) = hint {
-        return h;
-    }
-    let m = message.to_ascii_lowercase();
-    if m.contains("video decoder")
-        || m.contains("producing pictures")
-        || m.contains("making pictures")
-    {
-        "video_decoder"
-    } else if m.contains("audio decoder") || m.contains("sound decoder") {
-        "audio_decoder"
-    } else if m.contains("audio output") || m.contains("audiotrack") {
-        "audio_output"
-    } else {
-        "device"
-    }
-}
-
-/// Lightweight condition snapshot attached to seek, stall, and network transitions.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// How things stood when something happened.
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Sample {
-    pub pos_ms: Option<i64>,
-    pub buf_ms: Option<i64>,
-    pub buf_bytes: Option<u64>,
-    pub frames_shown: Option<u64>,
-    pub frames_dropped: Option<u64>,
-    pub video_stalls: Option<u32>,
+    pub position: Us,
+    pub ahead: Us,
+    pub bytes: usize,
+    pub frames_shown: u64,
+    pub frames_dropped: u64,
+    pub video_stalls: u32,
 }
 
-impl Sample {
-    fn is_empty(&self) -> bool {
-        self.pos_ms.is_none()
-            && self.buf_ms.is_none()
-            && self.buf_bytes.is_none()
-            && self.frames_shown.is_none()
-            && self.frames_dropped.is_none()
-            && self.video_stalls.is_none()
-    }
-
-    fn format(&self) -> String {
-        let mut parts = Vec::new();
-        if let Some(v) = self.pos_ms {
-            parts.push(format!("pos_ms={v}"));
+impl std::fmt::Display for Sample {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (at, ahead) = (self.position.ms(), self.ahead.ms());
+        write!(f, "pos_ms={at} buf_ms={ahead} buf_b={}", self.bytes)?;
+        let (shown, dropped) = (self.frames_shown, self.frames_dropped);
+        write!(f, " shown={shown} dropped={dropped}")?;
+        match self.video_stalls {
+            0 => Ok(()),
+            n => write!(f, " vstalls={n}"),
         }
-        if let Some(v) = self.buf_ms {
-            parts.push(format!("buf_ms={v}"));
-        }
-        if let Some(v) = self.buf_bytes {
-            parts.push(format!("buf_b={v}"));
-        }
-        if let Some(v) = self.frames_shown {
-            parts.push(format!("shown={v}"));
-        }
-        if let Some(v) = self.frames_dropped {
-            parts.push(format!("dropped={v}"));
-        }
-        if let Some(v) = self.video_stalls.filter(|&n| n > 0) {
-            parts.push(format!("vstalls={v}"));
-        }
-        parts.join(" ")
     }
 }
 
 #[derive(Default)]
 struct State {
-    events: VecDeque<Entry>,
+    /// When (in ms), what, and the detail: a phase, an error's text, a target time.
+    events: VecDeque<(u64, &'static str, String)>,
     dropped: u64,
     first_frame_ms: Option<u64>,
     first_audio_ms: Option<u64>,
@@ -214,24 +153,87 @@ struct State {
     stall_ms: u64,
     seeks: u32,
     errors: u32,
-    /// The last error's kind, text and cause.
-    last_error: Option<(&'static str, String, &'static str)>,
+    /// The last error's cause and text.
+    last_error: Option<(&'static str, String)>,
     /// The film's sound and subtitle tracks, described by language and codec (track ids mean
     /// nothing across files), for the choices recorded.
-    tracks: std::collections::HashMap<u32, String>,
+    tracks: HashMap<u32, String>,
     /// The app asked for another sound or subtitle track, not yet in effect.
     asked_audio: bool,
     asked_subtitle: bool,
-    /// The part of the device the next `platform` error comes from (`Log::fault`).
+    /// The part of the device the next `platform` error comes from (`Report::fault`).
     fault: Option<&'static str>,
     network_trouble: u32,
-    /// True once the app reports UI telemetry (spinner/warning/freeze support).
-    ui_telemetry: bool,
+    /// The app says what its screen shows (`ON_SCREEN`).
+    screen_told: bool,
     closed: bool,
 }
 
-/// The attempt's record. Shared by the player's threads.
-pub struct Log {
+impl State {
+    fn push(&mut self, ms: u64, kind: &'static str, detail: impl Into<String>) {
+        if self.events.len() >= MAX_EVENTS {
+            self.events.pop_front();
+            self.dropped += 1;
+        }
+        self.events.push_back((ms, kind, detail.into()));
+    }
+
+    /// The stall, if there is one, ends here.
+    fn end_stall(&mut self, ms: u64) -> bool {
+        let since = self.stall_since.take();
+        self.stall_ms += since.map_or(0, |t| ms.saturating_sub(t));
+        since.is_some()
+    }
+
+    fn phase(&mut self, ms: u64, p: Phase, now: Sample) {
+        if self.phase.replace(p) == Some(p) {
+            return;
+        }
+        if p == Phase::Buffering && self.settled && !self.seeking && self.stall_since.is_none() {
+            self.stalls += 1;
+            self.stall_since = Some(ms);
+            return self.push(ms, "stall", now.to_string());
+        }
+        let went_on = p != Phase::Buffering && self.end_stall(ms);
+        self.settled |= p == Phase::Ready;
+        let telling = p == Phase::Buffering || (went_on && p == Phase::Ready);
+        let detail = match telling {
+            true => format!("{} {now}", p.name()),
+            false => p.name().into(),
+        };
+        self.push(ms, "phase", detail);
+    }
+
+    /// A track choice: `<language>|<codec>[|forced]` or `off`, then `|picked` when the viewer
+    /// chose it (else the player did, from preferences).
+    fn choice(&mut self, ms: u64, kind: &'static str, track: Option<u32>, picked: bool) {
+        let what = match track {
+            Some(id) => self.tracks.get(&id).map_or("und|?", String::as_str),
+            None => "off",
+        };
+        let how = if picked { "picked" } else { "auto" };
+        let detail = format!("{what}|{how}");
+        self.push(ms, kind, detail);
+    }
+
+    /// How the playing ended, or stands.
+    fn outcome(&self) -> &'static str {
+        let started = self.first_frame_ms.is_some();
+        match self.phase {
+            Some(Phase::Failed) if started => "failed",
+            Some(Phase::Failed) => "failed_start",
+            Some(Phase::Ended) => "ended",
+            // Closed by the app, with no error.
+            _ if self.closed && started => "closed",
+            _ if self.closed => "abandoned_start",
+            _ if started => "playing",
+            _ => "starting",
+        }
+    }
+}
+
+/// One playing's record. Shared by the player's threads.
+pub struct Report {
     id: String,
     /// What was opened, as the server names it: the address's path, unescaped for
     /// `core://`, without any query (keys, signatures).
@@ -240,11 +242,10 @@ pub struct Log {
     state: Mutex<State>,
 }
 
-static NEXT: AtomicU64 = AtomicU64::new(1);
-
 /// An id unique enough to tie this attempt's reports and the server's records together: no
 /// randomness source is needed, only uniqueness on this device over a few days.
 pub(super) fn new_id() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
     let t = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -256,14 +257,8 @@ pub(super) fn new_id() -> String {
     format!("{x:016x}")
 }
 
-impl Default for Log {
-    fn default() -> Self {
-        Log::new()
-    }
-}
-
 /// The path part of `uri`, as the server sees it.
-pub fn uri_path(uri: &str) -> String {
+fn uri_path(uri: &str) -> String {
     if crate::source::is_stream(uri) {
         return crate::source::parse_uri(uri)
             .map(|(_, p)| p.split(['?', '#']).next().unwrap_or("").to_string())
@@ -274,17 +269,9 @@ pub fn uri_path(uri: &str) -> String {
     path.split(['?', '#']).next().unwrap_or("").to_string()
 }
 
-impl Log {
-    pub fn new() -> Log {
-        Log::for_uri("")
-    }
-
-    pub fn for_uri(uri: &str) -> Log {
-        Log::with_id(uri, new_id())
-    }
-
-    pub fn with_id(uri: &str, id: String) -> Log {
-        Log {
+impl Report {
+    pub fn new(uri: &str, id: String) -> Report {
+        Report {
             id,
             path: uri_path(uri),
             started: Instant::now(),
@@ -296,342 +283,179 @@ impl Log {
         &self.id
     }
 
-    fn lock(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(|p| p.into_inner())
-    }
-
     fn ms(&self) -> u64 {
         self.started.elapsed().as_millis() as u64
     }
 
-    fn push(st: &mut State, ms: u64, kind: &'static str, detail: String) {
-        if st.events.len() >= MAX_EVENTS {
-            st.events.pop_front();
-            st.dropped += 1;
-        }
-        st.events.push_back(Entry { ms, kind, detail });
-    }
-
-    /// A player event (called from `Core::emit`). Subtitle cues are ignored.
-    pub fn event(&self, e: &Event) {
-        self.event_with(e, Sample::default());
-    }
-
-    /// A player event with a lightweight condition snapshot (playhead, buffer, frame counts).
-    pub fn event_with(&self, e: &Event, sample: Sample) {
-        if matches!(e, Event::Cues(_) | Event::VideoSize { .. }) {
-            return;
-        }
+    /// Something the player told the app (`Core::emit`), and how things stood.
+    pub fn event(&self, e: &Event, now: Sample) {
         let ms = self.ms();
-        let mut st = self.lock();
+        let mut st = lock(&self.state);
         match e {
             Event::Opened(o) => {
-                let d = o.duration.map_or(-1, |d| d.0 / 1000);
-                Self::push(&mut st, ms, "opened", format!("duration_ms={d}"));
-                st.tracks = o
-                    .tracks
-                    .iter()
-                    .filter(|t| {
-                        matches!(
-                            t.kind,
-                            shared::media::Kind::Audio | shared::media::Kind::Subtitle
-                        )
-                    })
-                    .map(|t| (t.id, describe(t)))
-                    .collect();
+                let d = o.duration.map_or(-1, Us::ms);
+                st.push(ms, "opened", format!("duration_ms={d}"));
+                let heard_or_read = o.tracks.iter().filter(|t| t.kind != Kind::Video);
+                st.tracks = heard_or_read.map(|t| (t.id, describe(t))).collect();
                 // What the player chose by itself, from the app's language preferences.
-                Self::choice(&mut st, ms, "choice_audio", o.audio, false);
-                Self::choice(&mut st, ms, "choice_subtitle", o.subtitle, false);
+                st.choice(ms, "choice_audio", o.audio, false);
+                st.choice(ms, "choice_subtitle", o.subtitle, false);
             }
-            Event::Phase(p) => self.phase(&mut st, ms, *p, sample),
+            Event::Phase(p) => st.phase(ms, *p, now),
             Event::FirstFrame => {
-                let after_seek = st.first_frame_ms.is_some();
-                st.first_frame_ms.get_or_insert(ms);
                 st.seeking = false;
-                Self::push(
-                    &mut st,
-                    ms,
-                    if after_seek {
-                        "seek_frame"
-                    } else {
-                        "first_frame"
-                    },
-                    if after_seek && !sample.is_empty() {
-                        sample.format()
-                    } else {
-                        String::new()
-                    },
-                );
+                if st.first_frame_ms.is_some() {
+                    st.push(ms, "seek_frame", now.to_string());
+                } else {
+                    st.first_frame_ms = Some(ms);
+                    st.push(ms, "first_frame", "");
+                }
             }
             Event::Network { trouble, .. } => {
-                if *trouble {
-                    st.network_trouble += 1;
-                }
-                let base = if *trouble { "trouble" } else { "recovered" };
-                let detail = if sample.is_empty() {
-                    base.into()
-                } else {
-                    format!("{base} {}", sample.format())
-                };
-                Self::push(&mut st, ms, "network", detail);
+                st.network_trouble += u32::from(*trouble);
+                let how = if *trouble { "trouble" } else { "recovered" };
+                st.push(ms, "network", format!("{how} {now}"));
             }
             Event::Error { kind, message } => {
                 st.errors += 1;
-                let msg = redact(message);
-                let c = match *kind {
-                    "platform" => device_cause(st.fault.take(), message),
-                    k => cause(k),
+                let cause = match *kind {
+                    "platform" => st.fault.take().unwrap_or_else(|| device_part(message)),
+                    kind => cause(kind),
                 };
-                st.last_error = Some((kind, msg.clone(), c));
-                Self::push(&mut st, ms, "error", format!("{kind}: {msg}"));
+                let text = format!("{kind}: {}", redact(message));
+                st.last_error = Some((cause, text.clone()));
+                st.push(ms, "error", text);
             }
             Event::TracksChanged { audio, subtitle } => {
-                let a = audio.map_or(-1, |t| t as i64);
-                let s = subtitle.map_or(-1, |t| t as i64);
-                Self::push(&mut st, ms, "tracks", format!("audio={a} subtitle={s}"));
+                let id = |t: &Option<u32>| t.map_or(-1, i64::from);
+                let now = format!("audio={} subtitle={}", id(audio), id(subtitle));
+                st.push(ms, "tracks", now);
                 if std::mem::take(&mut st.asked_audio) {
-                    Self::choice(&mut st, ms, "choice_audio", *audio, true);
+                    st.choice(ms, "choice_audio", *audio, true);
                 }
                 if std::mem::take(&mut st.asked_subtitle) {
-                    Self::choice(&mut st, ms, "choice_subtitle", *subtitle, true);
+                    st.choice(ms, "choice_subtitle", *subtitle, true);
                 }
             }
             Event::Cues(_) | Event::VideoSize { .. } => {}
         }
     }
 
-    fn phase(&self, st: &mut State, ms: u64, p: Phase, sample: Sample) {
-        let was = st.phase.replace(p);
-        if was == Some(p) {
-            return;
-        }
-        let mut ended_stall = false;
-        match p {
-            Phase::Ready => {
-                if let Some(since) = st.stall_since.take() {
-                    st.stall_ms += ms.saturating_sub(since);
-                    ended_stall = true;
-                }
-                st.settled = true;
-            }
-            Phase::Buffering if st.settled && !st.seeking && st.stall_since.is_none() => {
-                st.stalls += 1;
-                st.stall_since = Some(ms);
-                Self::push(st, ms, "stall", sample.format());
-                return;
-            }
-            Phase::Ended | Phase::Failed => {
-                if let Some(since) = st.stall_since.take() {
-                    st.stall_ms += ms.saturating_sub(since);
-                }
-            }
-            _ => {}
-        }
-        let name = match p {
-            Phase::Opening => "opening",
-            Phase::Buffering => "buffering",
-            Phase::Ready => "ready",
-            Phase::Ended => "ended",
-            Phase::Failed => "failed",
-        };
-        let detail = if (ended_stall || p == Phase::Buffering) && !sample.is_empty() {
-            format!("{name} {}", sample.format())
-        } else {
-            name.into()
-        };
-        Self::push(st, ms, "phase", detail);
+    /// The video decoder stopped producing pictures while it had input.
+    pub fn video_stall(&self, now: Sample) {
+        lock(&self.state).push(self.ms(), "video_stall", now.to_string());
     }
 
-    /// A video decoder stall (decoder stopped producing pictures while input was available).
-    pub fn video_stall(&self, sample: Sample) {
-        let ms = self.ms();
-        let mut st = self.lock();
-        Self::push(&mut st, ms, "video_stall", sample.format());
-    }
-
-    /// An app UI diagnostic transition (spinner, warning, silent freeze, or telemetry capability).
-    pub fn ui_event(&self, kind: &str, detail: &str) {
-        let kind: &'static str = match kind {
-            "ui_spinner" => "ui_spinner",
-            "ui_warning" => "ui_warning",
-            "ui_freeze" => "ui_freeze",
-            "ui_telemetry" => {
-                self.lock().ui_telemetry = true;
-                return;
-            }
-            _ => return,
-        };
-        let ms = self.ms();
-        let mut st = self.lock();
-        st.ui_telemetry = true;
-        Self::push(&mut st, ms, kind, redact(detail));
+    /// What the app says its screen shows (`ON_SCREEN`), or that it will say so.
+    pub fn on_screen(&self, kind: &str, detail: &str) {
+        let known = ON_SCREEN.into_iter().find(|k| *k == kind);
+        let mut st = lock(&self.state);
+        st.screen_told |= known.is_some() || kind == "ui_telemetry";
+        if let Some(kind) = known {
+            st.push(self.ms(), kind, redact(detail));
+        }
     }
 
     /// A decoder or output is failing: `video_decoder`, `audio_decoder` or `audio_output`.
-    /// Names the cause of the `platform` error that follows.
-    pub fn fault(&self, part: &'static str) {
-        self.lock().fault = Some(part);
-    }
-
-    /// A fault was dealt with (passthrough refused: decoding instead).
-    pub fn clear_fault(&self) {
-        self.lock().fault = None;
-    }
-
-    /// A track choice: `<language>|<codec>[|forced]` or `off`, then `|picked` when the viewer
-    /// chose it (else the player did, from preferences).
-    fn choice(st: &mut State, ms: u64, kind: &'static str, track: Option<u32>, picked: bool) {
-        let what = match track {
-            Some(id) => st
-                .tracks
-                .get(&id)
-                .cloned()
-                .unwrap_or_else(|| "und|?".into()),
-            None => "off".into(),
-        };
-        let how = if picked { "picked" } else { "auto" };
-        Self::push(st, ms, kind, format!("{what}|{how}"));
+    /// Names the cause of the `platform` error that follows. None: it was dealt with.
+    pub fn fault(&self, part: Option<&'static str>) {
+        lock(&self.state).fault = part;
     }
 
     /// Sound is ready to play (the first time, or after a seek).
     pub fn audio_ready(&self) {
         let ms = self.ms();
-        let mut st = self.lock();
+        let mut st = lock(&self.state);
         if st.first_audio_ms.is_none() {
             st.first_audio_ms = Some(ms);
-            Self::push(&mut st, ms, "first_audio", String::new());
+            st.push(ms, "first_audio", "");
         }
     }
 
-    /// A command from the app. `at_us` is the target time, for seeks.
-    pub fn command(&self, c: Command, at_us: Option<i64>) {
-        self.command_with(c, at_us, Sample::default());
-    }
-
-    /// A command from the app with a condition snapshot at the time of the command.
-    pub fn command_with(&self, c: Command, at_us: Option<i64>, sample: Sample) {
+    /// A command from the app. `at`: the target of a seek, or how far a skip goes.
+    pub fn command(&self, c: Command, at: Option<Us>, now: Sample) {
         let ms = self.ms();
-        let mut st = self.lock();
-        let is_nav = matches!(c, Command::Seek | Command::Skip | Command::CommitScrub);
-        if is_nav {
-            st.seeks += 1;
-            st.seeking = true;
-            // Running dry at a seek isn't a stall: the stall, if any, ends here.
-            if let Some(since) = st.stall_since.take() {
-                st.stall_ms += ms.saturating_sub(since);
-            }
+        let mut st = lock(&self.state);
+        // Scrub steps come many a second: only the first of a drag is kept.
+        if c == Command::Scrub && st.events.back().is_some_and(|e| e.1 == "scrub") {
+            return;
+        }
+        let mut detail = Vec::new();
+        if let Some(at) = at {
+            let key = if c == Command::Skip { "by_ms" } else { "to_ms" };
+            detail.push(format!("{key}={}", at.ms()));
         }
         match c {
+            Command::Seek | Command::Skip | Command::CommitScrub => {
+                st.seeks += 1;
+                st.seeking = true;
+                // Running dry at a seek isn't a stall.
+                st.end_stall(ms);
+                detail.push(now.to_string());
+            }
             Command::Audio => st.asked_audio = true,
             Command::Subtitle => st.asked_subtitle = true,
             _ => {}
         }
-        // Scrub steps come many a second: only the first of a drag is kept.
-        if c == Command::Scrub && st.events.back().is_some_and(|e| e.kind == "scrub") {
-            return;
-        }
-        let key = if c == Command::Skip { "by_ms" } else { "to_ms" };
-        let mut detail = at_us
-            .map(|t| format!("{key}={}", t / 1000))
-            .unwrap_or_default();
-        if is_nav && !sample.is_empty() {
-            if !detail.is_empty() {
-                detail.push(' ');
-            }
-            detail.push_str(&sample.format());
-        }
-        Self::push(&mut st, ms, c.name(), detail);
+        st.push(ms, c.name(), detail.join(" "));
     }
 
     /// The app closed the player.
     pub fn closed(&self) {
         let ms = self.ms();
-        let mut st = self.lock();
-        if !st.closed {
-            st.closed = true;
-            if let Some(since) = st.stall_since.take() {
-                st.stall_ms += ms.saturating_sub(since);
-            }
-            Self::push(&mut st, ms, "close", String::new());
+        let mut st = lock(&self.state);
+        if !std::mem::replace(&mut st.closed, true) {
+            st.end_stall(ms);
+            st.push(ms, "close", "");
         }
     }
 
-    pub fn outcome(&self) -> Outcome {
-        let st = self.lock();
-        outcome(&st)
-    }
-
-    /// The record as compact JSON, with the live numbers from `snap`.
+    /// The record as it goes to the server, with the live numbers from `snap`.
     pub fn to_json(&self, snap: &Snapshot) -> String {
         let ms = self.ms();
-        let st = self.lock();
-        let mut o = String::with_capacity(512 + st.events.len() * 40);
+        let st = lock(&self.state);
         let s = &snap.stats;
-        let _ = write!(
-            o,
-            "{{\"v\":1,\"attempt\":\"{}\",\"age_ms\":{ms},\"outcome\":\"{}\",\"path\":",
-            self.id,
-            outcome(&st).name()
-        );
-        quote(&mut o, &self.path);
-        if let Some((kind, msg, c)) = &st.last_error {
-            let _ = write!(o, ",\"cause\":\"{c}\",\"error\":");
-            quote(&mut o, &format!("{kind}: {msg}"));
+        let stalled_now = st.stall_since.map_or(0, |t| ms.saturating_sub(t));
+        let event = |(ms, kind, detail): &(u64, &str, String)| {
+            Value::Arr(vec![(*ms).into(), (*kind).into(), detail.as_str().into()])
+        };
+        let mut o = Value::obj();
+        o.push("v", 1);
+        o.push("attempt", self.id.as_str());
+        o.push("age_ms", ms);
+        o.push("outcome", st.outcome());
+        o.push("path", self.path.as_str());
+        if let Some((cause, text)) = &st.last_error {
+            o.push("cause", *cause);
+            o.push("error", text.as_str());
         }
-        let opt = |v: Option<u64>| v.map_or("null".to_string(), |v| v.to_string());
-        let _ = write!(
-            o,
-            ",\"first_frame_ms\":{},\"first_audio_ms\":{},\"startup_ms\":{},\"last_seek_ms\":{}",
-            opt(st.first_frame_ms),
-            opt(st.first_audio_ms),
-            s.startup_ms,
-            s.last_seek_ms
-        );
-        let ongoing = st.stall_since.map_or(0, |t| ms.saturating_sub(t));
-        let _ = write!(
-            o,
-            ",\"position_ms\":{},\"duration_ms\":{},\"buffer_ahead_ms\":{},\"buffer_bytes\":{},\"playing\":{}",
-            snap.position.0 / 1000,
-            snap.duration.map_or(-1, |d| d.0 / 1000),
-            s.buffer_ahead_ms,
-            s.buffer_bytes,
-            snap.playing
-        );
-        let _ = write!(
-            o,
-            ",\"seeks\":{},\"stalls\":{},\"stall_ms\":{},\"video_stalls\":{},\"errors\":{},\"network_trouble\":{}",
-            st.seeks,
-            st.stalls,
-            st.stall_ms + ongoing,
-            s.video_stalls,
-            st.errors,
-            st.network_trouble
-        );
-        let _ = write!(
-            o,
-            ",\"network_bytes\":{},\"network_rate\":{},\"reconnects\":{},\"frames_shown\":{},\"frames_dropped\":{},\"prewarmed\":{},\"ui_telemetry\":{}",
-            s.network_bytes, s.network_rate, s.reconnects, s.frames_shown, s.frames_dropped, s.prewarmed, st.ui_telemetry
-        );
-        let _ = write!(
-            o,
-            ",\"shadow_read_ahead\":\"{}\"",
-            shadow_read_ahead(s.network_rate, s.network_bytes, snap.position.0 / 1000)
-        );
-        o.push_str(",\"video_decoder\":");
-        quote(&mut o, &s.video_decoder);
-        o.push_str(",\"audio_path\":");
-        quote(&mut o, &s.audio_path);
-        let _ = write!(o, ",\"dropped_events\":{},\"events\":[", st.dropped);
-        for (i, e) in st.events.iter().enumerate() {
-            if i > 0 {
-                o.push(',');
-            }
-            let _ = write!(o, "[{},\"{}\",", e.ms, e.kind);
-            quote(&mut o, &e.detail);
-            o.push(']');
-        }
-        o.push_str("]}");
-        o
+        o.push("first_frame_ms", st.first_frame_ms);
+        o.push("first_audio_ms", st.first_audio_ms);
+        o.push("startup_ms", s.startup_ms);
+        o.push("last_seek_ms", s.last_seek_ms);
+        o.push("position_ms", snap.position.ms());
+        o.push("duration_ms", snap.duration.map_or(-1, Us::ms));
+        o.push("buffer_ahead_ms", s.buffer_ahead_ms);
+        o.push("buffer_bytes", s.buffer_bytes);
+        o.push("playing", snap.playing);
+        o.push("seeks", st.seeks);
+        o.push("stalls", st.stalls);
+        o.push("stall_ms", st.stall_ms + stalled_now);
+        o.push("video_stalls", s.video_stalls);
+        o.push("errors", st.errors);
+        o.push("network_trouble", st.network_trouble);
+        o.push("network_bytes", s.network_bytes);
+        o.push("network_rate", s.network_rate);
+        o.push("reconnects", s.reconnects);
+        o.push("frames_shown", s.frames_shown);
+        o.push("frames_dropped", s.frames_dropped);
+        o.push("prewarmed", s.prewarmed);
+        o.push("ui_telemetry", st.screen_told);
+        o.push("video_decoder", s.video_decoder.as_str());
+        o.push("audio_path", s.audio_path.as_str());
+        o.push("dropped_events", st.dropped);
+        o.push("events", Value::Arr(st.events.iter().map(event).collect()));
+        o.to_json()
     }
 }
 
@@ -674,7 +498,6 @@ pub fn parse_scenario(text: &str) -> Result<Vec<Step>, String> {
 /// Does `step` on `p`. Targets wrap into `clip_ms`, so a report from a two-hour film replays
 /// on a short test clip (the timings and order are what is reproduced, not the film).
 pub fn replay_step(p: &super::Player, step: &Step, clip_ms: i64) {
-    use shared::Us;
     let at = |ms: i64| Us::from_ms(ms.rem_euclid(clip_ms.max(1)));
     match (step.command, step.arg_ms) {
         (Command::Play, _) => p.play(),
@@ -685,40 +508,6 @@ pub fn replay_step(p: &super::Player, step: &Step, clip_ms: i64) {
         (Command::CommitScrub, Some(t)) => p.commit_scrub(at(t), super::SeekMode::Keyframe),
         // Track switches name tracks of the original film: replayed as no change.
         _ => {}
-    }
-}
-
-/// Shadow mode: what an adaptive read-ahead would choose, recorded and never acted on.
-/// `raise` when the source delivers less than 1.3 times what the film uses (a dip would
-/// drain the buffer), `keep` with three times or more, else `hold`; `unknown` before there
-/// is enough to tell (10 s played). The film's rate is estimated as bytes read per second of
-/// playhead, which overstates it while the buffer fills: an unvalidated rule, kept beside
-/// the stalls it should predict so it can be judged before it is ever used.
-pub fn shadow_read_ahead(network_rate: u64, network_bytes: u64, position_ms: i64) -> &'static str {
-    if position_ms < 10_000 || network_rate == 0 || network_bytes == 0 {
-        return "unknown";
-    }
-    let media_rate = network_bytes as f64 * 1000.0 / position_ms as f64;
-    let headroom = network_rate as f64 / media_rate;
-    if headroom < 1.3 {
-        "raise"
-    } else if headroom >= 3.0 {
-        "keep"
-    } else {
-        "hold"
-    }
-}
-
-fn outcome(st: &State) -> Outcome {
-    let started = st.first_frame_ms.is_some();
-    match st.phase {
-        Some(Phase::Failed) if started => Outcome::Failed,
-        Some(Phase::Failed) => Outcome::FailedStart,
-        Some(Phase::Ended) => Outcome::Ended,
-        _ if st.closed && started => Outcome::Closed,
-        _ if st.closed => Outcome::AbandonedStart,
-        _ if started => Outcome::Playing,
-        _ => Outcome::Starting,
     }
 }
 
@@ -744,55 +533,60 @@ pub fn redact(msg: &str) -> String {
     out
 }
 
-fn quote(o: &mut String, s: &str) {
-    o.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => o.push_str("\\\""),
-            '\\' => o.push_str("\\\\"),
-            '\n' => o.push_str("\\n"),
-            '\r' => o.push_str("\\r"),
-            '\t' => o.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(o, "\\u{:04x}", c as u32);
-            }
-            c => o.push(c),
-        }
-    }
-    o.push('"');
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use shared::Us;
 
-    fn kinds(log: &Log) -> Vec<&'static str> {
-        log.lock().events.iter().map(|e| e.kind).collect()
+    fn log() -> Report {
+        Report::new("", new_id())
+    }
+
+    fn json(log: &Report) -> Value {
+        shared::json::parse(&log.to_json(&Snapshot::default())).unwrap()
+    }
+
+    fn happens(log: &Report, events: &[Event]) {
+        for e in events {
+            log.event(e, Sample::default());
+        }
+    }
+
+    fn asked(log: &Report, c: Command, at: Option<Us>) {
+        log.command(c, at, Sample::default());
+    }
+
+    fn error(kind: &'static str, message: &str) -> Event {
+        Event::Error {
+            kind,
+            message: message.into(),
+        }
+    }
+
+    fn kinds(log: &Report) -> Vec<&'static str> {
+        lock(&log.state).events.iter().map(|e| e.1).collect()
     }
 
     #[test]
     fn a_start_a_stall_and_a_seek() {
-        let log = Log::new();
-        log.event(&Event::Phase(Phase::Buffering));
-        assert_eq!(log.outcome(), Outcome::Starting);
+        let ready = Event::Phase(Phase::Ready);
+        let dry = Event::Phase(Phase::Buffering);
+        let log = log();
+        happens(&log, std::slice::from_ref(&dry));
+        assert_eq!(json(&log).s("outcome"), "starting");
         log.audio_ready();
-        log.event(&Event::FirstFrame);
-        log.event(&Event::Phase(Phase::Ready));
-        assert_eq!(log.outcome(), Outcome::Playing);
+        happens(&log, &[Event::FirstFrame, ready.clone()]);
+        assert_eq!(json(&log).s("outcome"), "playing");
         // Running dry while playing: a stall.
-        log.event(&Event::Phase(Phase::Buffering));
-        log.event(&Event::Phase(Phase::Ready));
+        happens(&log, &[dry.clone(), ready.clone()]);
         // A seek's loading isn't one.
-        log.command(Command::Seek, Some(60_000_000));
-        log.event(&Event::Phase(Phase::Buffering));
-        log.event(&Event::FirstFrame);
-        log.event(&Event::Phase(Phase::Ready));
+        asked(&log, Command::Seek, Some(Us::from_secs(60)));
+        happens(&log, &[dry, Event::FirstFrame, ready]);
         log.closed();
-        let st = log.lock();
-        assert_eq!((st.stalls, st.seeks), (1, 1));
-        drop(st);
-        assert_eq!(log.outcome(), Outcome::Closed);
+        log.closed();
+        let j = json(&log);
+        assert_eq!(j.s("outcome"), "closed");
+        assert_eq!((j.n("stalls"), j.n("seeks")), (1.0, 1.0));
+        assert!(j.to_json().contains("\"seek\",\"to_ms=60000 pos_ms=0 "));
         assert_eq!(
             kinds(&log),
             [
@@ -809,28 +603,20 @@ mod tests {
                 "close"
             ]
         );
-        let j = log.to_json(&Snapshot::default());
-        assert!(j.contains("\"outcome\":\"closed\""), "{j}");
-        assert!(j.contains("\"stalls\":1"), "{j}");
-        assert!(
-            j.contains("[\"seek\",\"to_ms=60000\"]") || j.contains(",\"seek\",\"to_ms=60000\"]"),
-            "{j}"
-        );
     }
 
     #[test]
     fn a_failed_start_names_its_cause_without_guessing_wifi() {
-        let log = Log::new();
-        log.event(&Event::Error {
-            kind: "io",
-            message: "read failed: connection reset http://10.0.0.2/x?token=abc".into(),
-        });
-        log.event(&Event::Phase(Phase::Failed));
-        assert_eq!(log.outcome(), Outcome::FailedStart);
-        let j = log.to_json(&Snapshot::default());
-        assert!(j.contains("\"cause\":\"connection\""), "{j}");
-        assert!(!j.contains("token"), "{j}");
-        assert!(!j.to_lowercase().contains("wi-fi") && !j.contains("wifi"));
+        let log = log();
+        let lost = "read failed: \"reset\" http://10.0.0.2/x?token=abc";
+        happens(&log, &[error("io", lost), Event::Phase(Phase::Failed)]);
+        let j = json(&log);
+        assert_eq!(j.s("outcome"), "failed_start");
+        assert_eq!(j.s("cause"), "connection");
+        assert_eq!(
+            j.s("error"),
+            "io: read failed: \"reset\" http://10.0.0.2/x?…"
+        );
         assert_eq!(cause("something new"), "unknown");
     }
 
@@ -856,106 +642,53 @@ mod tests {
     }
 
     #[test]
-    fn the_shadow_read_ahead_rule() {
-        // 10 MB/s film (100 MB over 10 s of playhead).
-        assert_eq!(shadow_read_ahead(12_000_000, 100_000_000, 10_000), "raise");
-        assert_eq!(shadow_read_ahead(20_000_000, 100_000_000, 10_000), "hold");
-        assert_eq!(shadow_read_ahead(30_000_000, 100_000_000, 10_000), "keep");
-        assert_eq!(shadow_read_ahead(30_000_000, 100_000_000, 5_000), "unknown");
-        assert_eq!(shadow_read_ahead(0, 100_000_000, 60_000), "unknown");
-    }
-
-    #[test]
     fn the_path_never_carries_a_query() {
+        let path = |uri| json(&Report::new(uri, new_id())).s("path").to_string();
         assert_eq!(
-            uri_path("core://10.0.0.2:8791/Movies/A%20B.mkv"),
+            path("core://10.0.0.2:8791/Movies/A%20B.mkv?k=v"),
             "Movies/A B.mkv"
         );
         assert_eq!(
-            uri_path("http://10.0.0.2:8790/api/v1/stream/x?token=k"),
+            path("http://10.0.0.2:8790/api/v1/stream/x?token=k"),
             "/api/v1/stream/x"
         );
-        assert_eq!(uri_path("/srv/media/film.mkv"), "/srv/media/film.mkv");
-        let j = Log::for_uri("core://h/id1?k=v").to_json(&Snapshot::default());
-        assert!(j.contains("\"path\":\"id1\""), "{j}");
+        assert_eq!(path("/srv/media/film.mkv"), "/srv/media/film.mkv");
     }
 
     #[test]
     fn device_failures_name_the_part() {
-        let fail = |hint: Option<&'static str>, msg: &str| {
-            let log = Log::new();
-            if let Some(h) = hint {
-                log.fault(h);
-            }
-            log.event(&Event::Error {
-                kind: "platform",
-                message: msg.into(),
-            });
-            log.event(&Event::Phase(Phase::Failed));
-            log.to_json(&Snapshot::default())
+        let log = log();
+        let cause = |message| {
+            happens(&log, &[error("platform", message)]);
+            json(&log).s("cause").to_string()
         };
-        assert!(fail(Some("audio_output"), "device: write failed")
-            .contains("\"cause\":\"audio_output\""));
-        assert!(fail(None, "device: no video decoder").contains("\"cause\":\"video_decoder\""));
-        assert!(fail(None, "device: no audio decoder").contains("\"cause\":\"audio_decoder\""));
-        assert!(fail(None, "device: something else").contains("\"cause\":\"device\""));
-        // A hint is used once.
-        let log = Log::new();
-        log.fault("video_decoder");
-        for _ in 0..2 {
-            log.event(&Event::Error {
-                kind: "platform",
-                message: "x".into(),
-            });
-        }
-        assert!(log
-            .to_json(&Snapshot::default())
-            .contains("\"cause\":\"device\""));
+        log.fault(Some("audio_output"));
+        assert_eq!(cause("device: write failed"), "audio_output");
+        // What a lane said counts once.
+        assert_eq!(cause("device: something else"), "device");
+        assert_eq!(cause("device: no video decoder"), "video_decoder");
+        assert_eq!(cause("device: no audio decoder"), "audio_decoder");
     }
 
     #[test]
     fn closing_before_the_first_picture_is_an_abandoned_start() {
-        let log = Log::new();
-        log.event(&Event::Phase(Phase::Opening));
+        let log = log();
+        happens(&log, &[Event::Phase(Phase::Opening)]);
         log.closed();
-        log.closed();
-        assert_eq!(log.outcome(), Outcome::AbandonedStart);
-        assert_eq!(kinds(&log).iter().filter(|k| **k == "close").count(), 1);
+        assert_eq!(json(&log).s("outcome"), "abandoned_start");
     }
 
     #[test]
-    fn the_log_stays_bounded_and_scrub_drags_are_one_event() {
-        let log = Log::new();
+    fn it_stays_bounded_and_a_drag_is_one_event() {
+        let log = log();
         for i in 0..50 {
-            log.command(Command::Scrub, Some(i * 1_000_000));
+            asked(&log, Command::Scrub, Some(Us::from_secs(i)));
         }
         assert_eq!(kinds(&log), ["scrub"]);
         for _ in 0..(MAX_EVENTS + 25) {
-            log.command(Command::Play, None);
+            asked(&log, Command::Play, None);
         }
-        let st = log.lock();
-        assert_eq!(st.events.len(), MAX_EVENTS);
-        assert_eq!(st.dropped, 26);
-    }
-
-    #[test]
-    fn json_is_escaped_and_carries_the_snapshot() {
-        let log = Log::new();
-        log.event(&Event::Error {
-            kind: "platform",
-            message: "decoder \"c2.x\" said\nno".into(),
-        });
-        let mut snap = Snapshot {
-            position: Us::from_secs(5),
-            ..Default::default()
-        };
-        snap.stats.video_decoder = "c2.\"hw\"".into();
-        let j = log.to_json(&snap);
-        assert!(j.contains("\\\"c2.x\\\" said\\nno"), "{j}");
-        assert!(j.contains("\"position_ms\":5000"), "{j}");
-        assert!(j.contains("\"cause\":\"device\""), "{j}");
-        assert!(j.starts_with('{') && j.ends_with('}'));
-        assert_eq!(log.id().len(), 16);
-        assert_ne!(log.id(), Log::new().id());
+        assert_eq!(kinds(&log).len(), MAX_EVENTS);
+        assert_eq!(json(&log).n("dropped_events"), 26.0);
     }
 }

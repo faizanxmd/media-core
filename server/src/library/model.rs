@@ -2,8 +2,8 @@
 //! JSON.
 
 use super::Result;
-use crate::json::{self, Value};
 use rusqlite::{Connection, OptionalExtension, Params, Row};
+use shared::json::{self, Value};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TitleKind {

@@ -6,7 +6,7 @@ use crate::choosing::advising::REASON_MAX;
 use crate::choosing::cap;
 use crate::choosing::judging::{list, Judged, Title};
 use crate::choosing::preferences::{Prefs, NOTE_MAX};
-use crate::json::Value;
+use shared::json::Value;
 use std::cmp::Reverse;
 
 /// How many releases it reads.

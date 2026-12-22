@@ -6,7 +6,6 @@
 //! its key pictures).
 
 use crate::app::App;
-use crate::json::Value;
 use crate::library::folder::path_id;
 use crate::library::{Library, ThumbJob};
 use crate::pictures::capture::{self, Capture};
@@ -16,6 +15,7 @@ use crate::pictures::unfinished::{self, Progress};
 use crate::playing::films::{Bytes, Place};
 use crate::unix_now;
 use shared::bytes::Who;
+use shared::json::Value;
 use shared::Error;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

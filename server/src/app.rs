@@ -347,7 +347,7 @@ impl App {
         &self,
         id: &str,
         profile: Option<&str>,
-    ) -> crate::library::Result<crate::json::Value> {
+    ) -> crate::library::Result<shared::json::Value> {
         let mut coverage = HashMap::new();
         for edition in self.library.editions(id)? {
             for file in self.library.files(&edition.id)? {

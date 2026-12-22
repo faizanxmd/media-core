@@ -3,8 +3,8 @@
 use crate::app::App;
 use crate::doors::auth::{session_cookie, Who};
 use crate::doors::http::{Request, Response};
-use crate::json::{self, Value};
 use crate::{library, Handle};
+use shared::json::{self, Value};
 use std::net::SocketAddr;
 
 /// One request that the entrance let in.

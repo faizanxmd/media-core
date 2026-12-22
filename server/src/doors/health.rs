@@ -3,11 +3,11 @@
 use crate::app::App;
 use crate::doors::ask::{done, done_with, list, map, refuse, say, say_value, Answer, Ask};
 use crate::journal::{problems::Problem, Journal};
-use crate::json::Value;
 use crate::library::folder::{Catalog, Item, Kind};
 use crate::library::StorageKind;
 use crate::playing::activity::{ActiveSession, Over};
 use crate::torbox;
+use shared::json::Value;
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::time::Instant;

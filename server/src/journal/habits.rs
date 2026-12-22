@@ -6,8 +6,8 @@
 
 use super::book::Book;
 use super::{lock, today};
-use crate::json::Value;
 use rusqlite::params;
+use shared::json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -393,7 +393,7 @@ impl Following {
 mod tests {
     use super::super::test_folder;
     use super::*;
-    use crate::json::parse;
+    use shared::json::parse;
 
     const FILM: Report = Report {
         profile: "p1",

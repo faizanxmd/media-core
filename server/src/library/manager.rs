@@ -8,8 +8,8 @@ use super::store::{
     locations_of, merge_suggestions, need_title, title_available, titles_of_kind,
 };
 use super::{Library, Result};
-use crate::json::Value;
 use rusqlite::Connection;
+use shared::json::Value;
 use std::collections::HashMap;
 
 /// What a title holds, added up over its files.

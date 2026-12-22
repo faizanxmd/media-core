@@ -2,10 +2,10 @@
 //! panics (none crosses into Swift), and treats a null handle as "nothing to do".
 
 use crate::device::Device;
-use crate::events;
 use crate::options::{self, Spec};
 use crate::sink::{CoreCallbacks, Relay, Sink};
-use playback::player::{HeadStart, Player, SeekMode};
+use playback::player::{HeadStart, Phase, Player, SeekMode};
+use playback::telling;
 use shared::Us;
 use std::ffi::{c_char, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -316,7 +316,7 @@ pub unsafe extern "C" fn core_player_snapshot(
     with(p, |pl| snap = Some(pl.snapshot()));
     let Some(s) = snap else { return false };
     let v = CoreSnapshot {
-        phase: events::phase_code(s.phase),
+        phase: phase_code(s.phase),
         playing: s.playing,
         scrubbing: s.scrubbing,
         position_us: s.position.0,
@@ -333,7 +333,7 @@ pub unsafe extern "C" fn core_player_snapshot(
 #[no_mangle]
 pub extern "C" fn core_player_stats(p: *const CorePlayer) -> *mut c_char {
     let mut json = None;
-    with(p, |pl| json = Some(events::stats(&pl.snapshot())));
+    with(p, |pl| json = Some(telling::stats(&pl.snapshot())));
     json.and_then(|j| CString::new(j).ok())
         .map_or(std::ptr::null_mut(), CString::into_raw)
 }
@@ -347,7 +347,7 @@ pub extern "C" fn core_player_diagnostics(p: *const CorePlayer, mark_closed: boo
         if mark_closed {
             pl.mark_closed();
         }
-        json = Some(pl.diagnostics());
+        json = Some(pl.report());
     });
     json.and_then(|j| CString::new(j).ok())
         .map_or(std::ptr::null_mut(), CString::into_raw)
@@ -397,6 +397,17 @@ pub unsafe extern "C" fn core_string_free(s: *mut c_char) {
     if !s.is_null() {
         // SAFETY: from CString::into_raw here.
         drop(unsafe { CString::from_raw(s) });
+    }
+}
+
+/// `CORE_PHASE_*`.
+fn phase_code(p: Option<Phase>) -> i32 {
+    match p {
+        Some(Phase::Opening) | None => 0,
+        Some(Phase::Buffering) => 1,
+        Some(Phase::Ready) => 2,
+        Some(Phase::Ended) => 3,
+        Some(Phase::Failed) => 4,
     }
 }
 

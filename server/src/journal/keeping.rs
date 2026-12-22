@@ -4,8 +4,8 @@
 use super::book::Book;
 use super::plays::{is_running, item, LIVE_FOR, MAX_ATTEMPTS, MAX_SENDINGS};
 use super::quality::quality;
-use crate::json::{self, Value};
 use rusqlite::params;
+use shared::json::{self, Value};
 use std::collections::{HashMap, HashSet};
 
 pub const TABLES: &str = "

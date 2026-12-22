@@ -16,7 +16,6 @@
 mod annexb;
 mod caps;
 mod device;
-pub mod events;
 mod ffi;
 mod options;
 mod ring;

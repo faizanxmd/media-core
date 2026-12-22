@@ -7,7 +7,6 @@ use crate::common;
 use crate::util;
 
 use playback::source::ProtocolDemuxer;
-use server::json::Value;
 use server::library::folder::path_id;
 use server::library::TitleKind;
 use server::pictures::{making, strip::strip_path, worker::make_missing};
@@ -16,6 +15,7 @@ use server::saving::jobs::State;
 use server::{CacheSettings, Config, Handle};
 use shared::bytes::HttpOptions;
 use shared::container::Demuxer;
+use shared::json::Value;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -1246,8 +1246,8 @@ fn a_players_report_joins_the_servers_record_in_diagnostics() {
     let platform = Arc::new(SimPlatform::new(SimConfig::default()));
     let player = Player::open(&s.core.url(&cloud), platform, Arc::new(|_: Event| {}), opts);
     let until = Instant::now() + Duration::from_secs(10);
-    while !player.diagnostics().contains("\"first_frame\"") {
-        assert!(Instant::now() < until, "{}", player.diagnostics());
+    while !player.report().contains("\"first_frame\"") {
+        assert!(Instant::now() < until, "{}", player.report());
         assert_ne!(player.snapshot().phase, Some(Phase::Failed));
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -1258,7 +1258,7 @@ fn a_players_report_joins_the_servers_record_in_diagnostics() {
         format!(
             r#"{{"attempt":"{}","platform":"test","app_version":"0","report":{}}}"#,
             player.attempt_id(),
-            player.diagnostics()
+            player.report()
         )
     };
     let r = post_json(s.api(), "/api/v1/diag", Some(KEY), &report(false));

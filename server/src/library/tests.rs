@@ -2,9 +2,9 @@ use super::model::StorageLocation;
 use super::progress::{apply_report, title_summary, TitleWatch};
 use super::store::*;
 use super::*;
-use crate::json::Value;
 use crate::library::folder::{path_id, Catalog};
 use crate::torbox::{Torrent, TorrentFile};
+use shared::json::Value;
 use std::collections::HashMap;
 use std::path::PathBuf;
 

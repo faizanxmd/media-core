@@ -4,8 +4,8 @@
 
 use crate::choosing::cap;
 use crate::disk::save_whole;
-use crate::json::{self, Value};
 use crate::library::names::language_name;
+use shared::json::{self, Value};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};

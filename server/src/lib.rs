@@ -25,7 +25,6 @@ mod disk;
 pub mod doors;
 pub mod hash;
 pub mod journal;
-pub mod json;
 pub mod library;
 pub mod pictures;
 pub mod playing;

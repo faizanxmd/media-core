@@ -203,7 +203,7 @@ pub(super) fn run(core: Arc<Core>, setup: VideoSetup, aspect: f32, _hw: HwToken)
                     gen: lane.gen,
                 }),
                 Err(error) => {
-                    lane.core.diag.fault("video_decoder");
+                    lane.core.report.fault(Some("video_decoder"));
                     lane.core.send(Msg::LaneError {
                         kind: Kind::Video,
                         gen: lane.gen,
@@ -568,7 +568,7 @@ impl Lane {
         if starving && quiet {
             self.stall_sent = true;
             self.core.stats().video_stalls += 1;
-            self.core.diag.video_stall(self.core.diag_sample());
+            self.core.report.video_stall(self.core.sample());
             self.core.send(Msg::VideoStall { gen: self.gen });
         }
     }

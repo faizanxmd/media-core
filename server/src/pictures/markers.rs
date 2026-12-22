@@ -13,10 +13,10 @@
 //! reads the results; chapters named "Intro"/"Credits" always win.
 
 use crate::disk::{read_map, save_map, save_whole};
-use crate::json::Value;
 use crate::library::folder::{Catalog, Item, Kind};
 use crate::pictures::ffmpeg;
 use crate::playing::audio_decode;
+use shared::json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};

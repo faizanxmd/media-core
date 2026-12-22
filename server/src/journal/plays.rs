@@ -9,8 +9,8 @@ use super::health::{engine_build, Played};
 use super::keeping::{self, Snapshot};
 use super::sending::{Sending, Start};
 use super::{add, events, lock};
-use crate::json::Value;
 use shared::bytes::SourceStats;
+use shared::json::Value;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -602,8 +602,8 @@ mod tests {
     use super::super::telling::{scenario, summary};
     use super::super::test_folder;
     use super::*;
-    use crate::json::parse;
     use shared::bytes::{ByteSource, UpstreamStats};
+    use shared::json::parse;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     const PLAY: &str = "abcdef0123456789";

@@ -106,7 +106,7 @@ mod tests {
     use crate::choosing::judging::{judge, rank, Title};
     use crate::choosing::looking::{Look, Spot};
     use crate::choosing::preferences::Prefs;
-    use crate::json::{self, Value};
+    use shared::json::{self, Value};
 
     fn release(hash: char, name: &str, gb: f64, cached: bool) -> (Release, Option<Look>) {
         let resolution = ["2160p", "1080p"].into_iter().find(|r| name.contains(r));

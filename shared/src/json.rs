@@ -1,6 +1,5 @@
-//! Just enough JSON for the state files and the apps' API: a value tree, a strict parser and
-//! a compact writer. Objects keep their keys in order, so what goes out reads the way the
-//! first server wrote it.
+//! Just enough JSON for the state files, the apps' API and what the player tells its app: a
+//! value tree, a strict parser and a compact writer. Objects keep their keys in order.
 
 use std::fmt::Write as _;
 
@@ -19,7 +18,7 @@ impl Value {
         Value::Obj(Vec::new())
     }
 
-    /// The member `k` of an object (the last one, as Go's decoder keeps).
+    /// The member `k` of an object (the last one, when it is there twice).
     pub fn get(&self, k: &str) -> Option<&Value> {
         match self {
             Value::Obj(m) => m.iter().rev().find(|(n, _)| n == k).map(|(_, v)| v),
@@ -118,31 +117,18 @@ impl From<bool> for Value {
         Value::Bool(b)
     }
 }
-impl From<f64> for Value {
-    fn from(n: f64) -> Value {
-        Value::Num(n)
-    }
+
+macro_rules! numbers {
+    ($($t:ty),*) => {
+        $(impl From<$t> for Value {
+            fn from(n: $t) -> Value {
+                Value::Num(n as f64)
+            }
+        })*
+    };
 }
-impl From<i64> for Value {
-    fn from(n: i64) -> Value {
-        Value::Num(n as f64)
-    }
-}
-impl From<i32> for Value {
-    fn from(n: i32) -> Value {
-        Value::Num(n as f64)
-    }
-}
-impl From<u16> for Value {
-    fn from(n: u16) -> Value {
-        Value::Num(n as f64)
-    }
-}
-impl From<usize> for Value {
-    fn from(n: usize) -> Value {
-        Value::Num(n as f64)
-    }
-}
+numbers!(f64, f32, i64, i32, u64, u32, u16, usize);
+
 impl From<Vec<Value>> for Value {
     fn from(a: Vec<Value>) -> Value {
         Value::Arr(a)
@@ -197,7 +183,7 @@ fn quote(out: &mut String, s: &str) {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            // As Go writes them, so a page can embed the JSON safely.
+            // So a page can embed the JSON safely.
             '<' | '>' | '&' | '\u{2028}' | '\u{2029}' => {
                 let _ = write!(out, "\\u{:04x}", c as u32);
             }

@@ -1,8 +1,8 @@
 //! TMDB's answers about one film, show or season, turned into the details the apps show.
 
 use super::{list, name_and_date, year_of, Note, Tmdb};
-use crate::json::Value;
 use crate::library::names::language_name;
+use shared::json::Value;
 
 /// What kept details are written as; older ones are looked up again.
 pub(super) const FILM_VERSION: i64 = 5;

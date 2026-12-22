@@ -16,8 +16,8 @@ use super::model::{many, one, Edition, Stored, Title, TitleKind};
 use super::shelf::{need_app_id, Found};
 use super::store::{editions_of, episodes_of_show, need_edition, need_title, title_available};
 use super::{now_f64, Error, Library, Result};
-use crate::json::Value;
 use rusqlite::{params, Connection, OptionalExtension, Row};
+use shared::json::Value;
 use std::collections::{HashMap, HashSet};
 
 /// Sessions remembered per profile and edition: plenty for a retried report after a restart

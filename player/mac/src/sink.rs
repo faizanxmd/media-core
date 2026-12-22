@@ -1,8 +1,8 @@
 //! The app's callbacks (`CoreCallbacks`), called from the player's threads.
 
-use crate::events;
 use playback::player::{Event, Listener};
 use playback::subtitles::Body;
+use playback::telling;
 use std::ffi::{c_char, c_void, CString};
 use std::sync::RwLock;
 
@@ -78,7 +78,7 @@ impl Sink {
     }
 
     pub fn cues(&self, cues: &[playback::subtitles::Cue]) {
-        let json = cstring(events::cues(cues));
+        let json = cstring(telling::cues(cues));
         let bitmaps: Vec<CoreBitmap> = cues
             .iter()
             .filter_map(|c| match &c.body {
@@ -123,7 +123,7 @@ impl Listener for Relay {
         match &e {
             Event::Cues(c) => self.0.cues(c),
             other => {
-                if let Some((kind, json)) = events::event(other) {
+                if let Some((kind, json)) = telling::event(other) {
                     self.0.event(kind, json);
                 }
             }

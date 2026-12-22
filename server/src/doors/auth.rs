@@ -7,7 +7,7 @@
 
 use crate::disk::save_whole;
 use crate::hash::{hex, hmac_sha256, sha256};
-use crate::json::{self, Value};
+use shared::json::{self, Value};
 use std::io::Read;
 use std::net::IpAddr;
 use std::path::PathBuf;

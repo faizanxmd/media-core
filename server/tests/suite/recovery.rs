@@ -1,7 +1,8 @@
 //! Restore the actual backup without starting a server.
 use crate::util::Library;
 use rusqlite::Connection;
-use server::{doors::auth::Auth, json::Value, library::folder::path_id, library::Report, App};
+use server::{doors::auth::Auth, library::folder::path_id, library::Report, App};
+use shared::json::Value;
 use std::{fs, path::Path, process::Command};
 
 #[test]

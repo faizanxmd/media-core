@@ -39,6 +39,7 @@ pub use self::head_start::{HeadStart, HeadStartState};
 pub use self::select::Prefs;
 pub use crate::subtitles::Cue;
 
+use self::report::Command;
 use self::state::{lock, Core, Msg};
 use crate::platform::Platform;
 use shared::bytes::{Halt, HttpOptions};
@@ -234,6 +235,18 @@ pub enum Phase {
     Failed,
 }
 
+impl Phase {
+    pub fn name(self) -> &'static str {
+        match self {
+            Phase::Opening => "opening",
+            Phase::Buffering => "buffering",
+            Phase::Ready => "ready",
+            Phase::Ended => "ended",
+            Phase::Failed => "failed",
+        }
+    }
+}
+
 /// A track as the app shows it.
 #[derive(Clone, Debug)]
 pub struct TrackInfo {
@@ -300,6 +313,15 @@ pub enum Event {
         audio: Option<TrackId>,
         subtitle: Option<TrackId>,
     },
+}
+
+impl From<&shared::Error> for Event {
+    fn from(e: &shared::Error) -> Event {
+        Event::Error {
+            kind: e.kind(),
+            message: e.to_string(),
+        }
+    }
 }
 
 pub trait Listener: Send + Sync {
@@ -445,18 +467,21 @@ impl Player {
         }
     }
 
+    /// Notes what the app asks for, and how things stood when it did.
+    fn asked(&self, c: Command, at: Option<Us>) {
+        self.core.report.command(c, at, self.core.sample());
+    }
+
     pub fn play(&self) {
-        self.core.diag.command(report::Command::Play, None);
+        self.asked(Command::Play, None);
         self.core.send(Msg::Play(true));
     }
     pub fn pause(&self) {
-        self.core.diag.command(report::Command::Pause, None);
+        self.asked(Command::Pause, None);
         self.core.send(Msg::Play(false));
     }
     pub fn seek(&self, to: Us, mode: SeekMode) {
-        self.core
-            .diag
-            .command_with(report::Command::Seek, Some(to.0), self.core.diag_sample());
+        self.asked(Command::Seek, Some(to));
         *lock(&self.core.asked) = Some(to);
         self.core.send(Msg::Seek(to, mode));
     }
@@ -465,11 +490,7 @@ impl Player {
     /// exactly to the target, never short of it or back where it began. Served from the
     /// buffer when it holds the target.
     pub fn skip(&self, delta: Us) {
-        self.core.diag.command_with(
-            report::Command::Skip,
-            Some(delta.0),
-            self.core.diag_sample(),
-        );
+        self.asked(Command::Skip, Some(delta));
         self.core.send(Msg::Skip(delta));
     }
     /// Shows the keyframe at or before `to` as a preview, while the app drags through the
@@ -477,7 +498,7 @@ impl Player {
     /// drag moves; a step not yet shown is passed over for a newer one. End the drag with
     /// `commit_scrub` (or `seek`).
     pub fn scrub(&self, to: Us) {
-        self.core.diag.command(report::Command::Scrub, Some(to.0));
+        self.asked(Command::Scrub, Some(to));
         *lock(&self.core.asked) = Some(to);
         self.core.send(Msg::Scrub(to));
     }
@@ -491,20 +512,16 @@ impl Player {
     /// Ends a drag at `to`: playing (or paused, as the app had it) from there, with sound,
     /// subtitles and the picture in step.
     pub fn commit_scrub(&self, to: Us, mode: SeekMode) {
-        self.core.diag.command_with(
-            report::Command::CommitScrub,
-            Some(to.0),
-            self.core.diag_sample(),
-        );
+        self.asked(Command::CommitScrub, Some(to));
         *lock(&self.core.asked) = Some(to);
         self.core.send(Msg::CommitScrub(to, mode));
     }
     pub fn select_audio(&self, id: TrackId) {
-        self.core.diag.command(report::Command::Audio, None);
+        self.asked(Command::Audio, None);
         self.core.send(Msg::Audio(id));
     }
     pub fn select_subtitle(&self, id: Option<TrackId>) {
-        self.core.diag.command(report::Command::Subtitle, None);
+        self.asked(Command::Subtitle, None);
         self.core.send(Msg::Subtitle(id));
     }
     pub fn set_volume(&self, v: f32) {
@@ -518,23 +535,23 @@ impl Player {
     pub fn cues(&self) -> Vec<Cue> {
         self.core.cues_now()
     }
-    /// This attempt's id, shared by every report about it.
+    /// This playing's id, shared by every report about it.
     pub fn attempt_id(&self) -> &str {
-        self.core.diag.id()
+        self.core.report.id()
     }
-    /// Records an app UI transition (`ui_spinner`, `ui_warning`, `ui_freeze`, `ui_telemetry`).
-    pub fn record_ui_event(&self, kind: &str, detail: &str) {
-        self.core.diag.ui_event(kind, detail);
+    /// The app says what its screen shows: `ui_spinner`, `ui_warning`, `ui_freeze`, or
+    /// `ui_telemetry` (that it will say so).
+    pub fn on_screen(&self, kind: &str, detail: &str) {
+        self.core.report.on_screen(kind, detail);
     }
-    /// This attempt's diagnostics as compact JSON (`report`): for the app to send to its
+    /// What this playing was like so far, as JSON (`report`): for the app to send to its
     /// server now and then, and once more as it closes.
-    pub fn diagnostics(&self) -> String {
-        self.core.diag.to_json(&self.core.snapshot())
+    pub fn report(&self) -> String {
+        self.core.report.to_json(&self.core.snapshot())
     }
-    /// Marks the attempt closed by the app ahead of `drop`, so a last `diagnostics()` says how
-    /// it ended.
+    /// The app closes the playing: ahead of `drop`, so a last `report()` says how it ended.
     pub fn mark_closed(&self) {
-        self.core.diag.closed();
+        self.core.report.closed();
     }
 }
 
@@ -545,7 +562,7 @@ impl Drop for Player {
     /// Returns as soon as no decoder is left; it never waits on the network. A thread still
     /// inside a network read finishes on its own when the read gives up (it was cancelled).
     fn drop(&mut self) {
-        self.core.diag.closed();
+        self.core.report.closed();
         self.core.shutdown();
         self.core.close_hw(CLOSE_WAIT);
         for t in self.threads.drain(..) {

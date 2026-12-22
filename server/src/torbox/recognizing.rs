@@ -3,7 +3,6 @@
 //! picture and sound. What was found is remembered in `torbox-enrich.json`.
 
 use crate::disk::save_whole;
-use crate::json::{self, Value};
 use crate::library::names::guess_release;
 use crate::library::TitleHint;
 use crate::pictures::making::OPEN_CHUNK;
@@ -11,6 +10,7 @@ use crate::torbox::opening::media_of;
 use crate::torbox::TorBox;
 use shared::bytes::Who;
 use shared::container;
+use shared::json::{self, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};

@@ -2,13 +2,13 @@
 
 use crate::caps::Caps;
 use crate::device::{Device, Window};
-use crate::json;
 use crate::ndk;
 use jni::objects::{GlobalRef, JClass, JObject, JObjectArray, JString, JValue};
 use jni::sys::{jboolean, jfloat, jint, jlong, jlongArray, jstring};
 use jni::{JNIEnv, JavaVM};
 use playback::player::{Event, HeadStart, Listener, Options, Phase, Player, Prefs, SeekMode};
 use playback::subtitles::{Body, Sidecar};
+use playback::telling;
 use shared::Us;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Arc;
@@ -33,7 +33,7 @@ impl Listener for Bridge {
         // long as the player: every one is made inside a frame that frees them on the way out.
         let r = env.with_local_frame(8, |env| match &e {
             Event::Cues(cues) => {
-                let text = env.new_string(json::cues(cues))?;
+                let text = env.new_string(telling::cues(cues))?;
                 let bitmaps: Vec<_> = cues
                     .iter()
                     .filter_map(|c| match &c.body {
@@ -65,7 +65,7 @@ impl Listener for Bridge {
                 )?;
                 Ok::<(), jni::errors::Error>(())
             }
-            other => match json::event(other) {
+            other => match telling::event(other) {
                 Some((kind, body)) => {
                     ndk::log(ndk::LOG_INFO, &format!("event {kind} {body}"));
                     let s = env.new_string(body)?;
@@ -520,8 +520,9 @@ pub extern "system" fn Java_app_mediacore_player_NativePlayer_stats(
     _c: JClass,
     h: jlong,
 ) -> jstring {
-    let s = handle(h)
-        .and_then(|hd| catch_unwind(AssertUnwindSafe(|| json::stats(&hd.player.snapshot()))).ok());
+    let s = handle(h).and_then(|hd| {
+        catch_unwind(AssertUnwindSafe(|| telling::stats(&hd.player.snapshot()))).ok()
+    });
     env.new_string(s.unwrap_or_else(|| "{}".into()))
         .map(|s| s.into_raw())
         .unwrap_or(std::ptr::null_mut())
@@ -541,7 +542,7 @@ pub extern "system" fn Java_app_mediacore_player_NativePlayer_diagnostics(
             if mark_closed != 0 {
                 hd.player.mark_closed();
             }
-            hd.player.diagnostics()
+            hd.player.report()
         }))
         .ok()
     });
@@ -569,7 +570,7 @@ pub extern "system" fn Java_app_mediacore_player_NativePlayer_uiEvent<'l>(
         };
         let kind: String = kind.into();
         let detail: String = detail.into();
-        hd.player.record_ui_event(&kind, &detail);
+        hd.player.on_screen(&kind, &detail);
     }));
 }
 

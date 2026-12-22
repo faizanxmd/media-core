@@ -5,9 +5,9 @@ use crate::doors::ask::{Answer, Ask};
 use crate::doors::auth::{Device, Who};
 use crate::doors::http::{serve_file, Body, Response};
 use crate::doors::pairing::{PendingPair, PollResult};
-use crate::json::Value;
 use crate::library::profiles::Profile;
 use crate::Handle;
+use shared::json::Value;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::sync::OnceLock;
 

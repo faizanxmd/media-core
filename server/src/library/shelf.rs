@@ -14,8 +14,8 @@ use super::store::{
     get_file, locations_of, need_title, titles_of_kind,
 };
 use super::{Error, Library, Result};
-use crate::json::Value;
 use rusqlite::{Connection, OptionalExtension};
+use shared::json::Value;
 use std::collections::HashSet;
 
 /// An id the apps know, and what it names.

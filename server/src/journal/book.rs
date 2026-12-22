@@ -7,8 +7,8 @@
 //! it worked.
 
 use super::{habits, health, keeping, lock, problems, today};
-use crate::json::{self, Value};
 use rusqlite::{Connection, OpenFlags, Params, Row};
+use shared::json::{self, Value};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender, TrySendError};

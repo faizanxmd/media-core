@@ -3,7 +3,7 @@
 //! `curl` does the talking. The address and the key go to it on its input, never as words of
 //! its command, which anyone on this machine could read.
 
-use crate::json::{self, Value};
+use shared::json::{self, Value};
 use std::io::Write;
 use std::process::{Command, Stdio};
 

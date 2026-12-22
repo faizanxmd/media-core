@@ -10,10 +10,10 @@ use super::model::{
     TitleKind,
 };
 use super::{opaque_id, Error, Library, Result};
-use crate::json::Value;
 use crate::library::names::{norm_title, sort_key};
 use crate::unix_now;
 use rusqlite::{params, Connection, OptionalExtension};
+use shared::json::Value;
 
 /// Editions within this much of each other are suggested as one cut: 3% of the longer, but
 /// never less than two minutes.

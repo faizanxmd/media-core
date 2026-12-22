@@ -2,6 +2,7 @@
 
 use super::clock::Clock;
 use super::queue::{History, Queue};
+use super::report::{self, Report, Sample};
 use super::subs::Store;
 use super::{Cue, Event, Listener, Options, Phase, SeekMode, Snapshot, Stats};
 use crate::platform::{AudioDecoder, AudioFormat, Platform};
@@ -171,8 +172,8 @@ pub(super) struct Core {
     pub asked: Mutex<Option<Us>>,
     pub cues: Mutex<Store>,
     pub source: Mutex<Option<Source>>,
-    /// This attempt's diagnostics: every event passes through it.
-    pub diag: super::report::Log,
+    /// What this playing is like: every event passes through it.
+    pub report: Report,
 }
 
 impl Core {
@@ -191,7 +192,7 @@ impl Core {
         opts.http.halt = Some(halt.clone());
         let attempt = attempt
             .or_else(|| opts.http.attempt.clone())
-            .unwrap_or_else(super::report::new_id);
+            .unwrap_or_else(report::new_id);
         opts.http.attempt = Some(attempt.clone());
         let video = Queue::new(History {
             time: opts.history,
@@ -242,35 +243,34 @@ impl Core {
             asked: Mutex::new(None),
             cues: Mutex::new(Store::new(bitmaps)),
             source: Mutex::new(None),
-            diag: super::report::Log::with_id(uri, attempt),
+            report: Report::new(uri, attempt),
         }
     }
 
-    pub fn diag_sample(&self) -> super::report::Sample {
-        let now = self.now_ns();
-        let duration = *lock(&self.duration);
-        let mut position = lock(&self.asked)
-            .unwrap_or_else(|| self.clock.now(now))
-            .max(Us::ZERO);
-        if let Some(d) = duration {
-            position = position.min(d);
-        }
-        let buffered = self
-            .video
-            .last()
-            .into_iter()
-            .chain(self.audio.last())
-            .min()
-            .unwrap_or(position)
-            .max(position);
+    /// Where the film is, and up to where it is loaded.
+    fn place(&self) -> (Us, Us) {
+        let at = lock(&self.asked).unwrap_or_else(|| self.clock.now(self.now_ns()));
+        let end = lock(&self.duration).unwrap_or(Us::MAX);
+        let at = at.max(Us::ZERO).min(end);
+        let loaded = self.video.last().into_iter().chain(self.audio.last()).min();
+        (at, loaded.map_or(at, |to| to.max(at)))
+    }
+
+    fn loaded_bytes(&self) -> usize {
+        self.video.bytes() + self.audio.bytes() + self.subs.bytes()
+    }
+
+    /// How things stand, for the report.
+    pub fn sample(&self) -> Sample {
+        let (position, loaded) = self.place();
         let st = self.stats();
-        super::report::Sample {
-            pos_ms: Some(position.ms()),
-            buf_ms: Some((buffered - position).ms()),
-            buf_bytes: Some((self.video.bytes() + self.audio.bytes() + self.subs.bytes()) as u64),
-            frames_shown: Some(st.frames_shown),
-            frames_dropped: Some(st.frames_dropped),
-            video_stalls: Some(st.video_stalls),
+        Sample {
+            position,
+            ahead: loaded - position,
+            bytes: self.loaded_bytes(),
+            frames_shown: st.frames_shown,
+            frames_dropped: st.frames_dropped,
+            video_stalls: st.video_stalls,
         }
     }
 
@@ -283,14 +283,7 @@ impl Core {
     }
 
     pub fn emit(&self, e: Event) {
-        if matches!(
-            e,
-            Event::Phase(_) | Event::FirstFrame | Event::Network { .. } | Event::Error { .. }
-        ) {
-            self.diag.event_with(&e, self.diag_sample());
-        } else {
-            self.diag.event(&e);
-        }
+        self.report.event(&e, self.sample());
         self.listener.event(e);
     }
 
@@ -375,24 +368,9 @@ impl Core {
     }
 
     pub fn snapshot(&self) -> Snapshot {
-        let now = self.now_ns();
-        let duration = *lock(&self.duration);
-        let mut position = lock(&self.asked)
-            .unwrap_or_else(|| self.clock.now(now))
-            .max(Us::ZERO);
-        if let Some(d) = duration {
-            position = position.min(d);
-        }
-        let buffered = self
-            .video
-            .last()
-            .into_iter()
-            .chain(self.audio.last())
-            .min()
-            .unwrap_or(position)
-            .max(position);
+        let (position, buffered) = self.place();
         let mut stats = self.stats().clone();
-        stats.buffer_bytes = (self.video.bytes() + self.audio.bytes() + self.subs.bytes()) as u64;
+        stats.buffer_bytes = self.loaded_bytes() as u64;
         stats.buffer_ahead_ms = (buffered - position).ms();
         if let Some(src) = lock(&self.source).as_ref() {
             let s = src.stats();
@@ -405,7 +383,7 @@ impl Core {
             playing: self.playing.load(Ordering::Relaxed),
             scrubbing: self.scrubbing.load(Ordering::Relaxed),
             position,
-            duration,
+            duration: *lock(&self.duration),
             buffered,
             stats,
         }
@@ -413,7 +391,7 @@ impl Core {
 
     /// The loaded packets are at the byte budget: the loader waits for playing to take some.
     pub fn buffer_full(&self) -> bool {
-        self.video.bytes() + self.audio.bytes() + self.subs.bytes() >= self.opts.buffer_bytes
+        self.loaded_bytes() >= self.opts.buffer_bytes
     }
 
     pub fn cues_now(&self) -> Vec<Cue> {
@@ -427,10 +405,7 @@ impl Core {
         self.video.wake();
         self.audio.wake();
         self.subs.wake();
-        self.emit(Event::Error {
-            kind: e.kind(),
-            message: e.to_string(),
-        });
+        self.emit(Event::from(&e));
         *lock(&self.phase) = Some(Phase::Failed);
         self.emit(Event::Phase(Phase::Failed));
     }

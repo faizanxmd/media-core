@@ -4,11 +4,11 @@
 use crate::app::App;
 use crate::doors::ask::{done, done_with, list, map, refuse, say, say_value};
 use crate::doors::ask::{Answer, Ask, Refusal};
-use crate::json::Value;
 use crate::library::folder::{Catalog, Item, Kind};
 use crate::library::tmdb::Tmdb;
 use crate::saving::deleting;
 use crate::saving::jobs::Job;
+use shared::json::Value;
 
 // The library's titles, their editions and copies.
 

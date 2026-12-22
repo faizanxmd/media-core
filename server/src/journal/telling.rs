@@ -3,7 +3,7 @@
 
 use super::events;
 use super::plays::short;
-use crate::json::Value;
+use shared::json::Value;
 use std::io::{Read, Write};
 use std::time::Duration;
 
@@ -151,7 +151,7 @@ pub fn ask_server(addr: &str, key: Option<&str>) -> Result<Value, String> {
     let (head, body) = answer.split_once("\r\n\r\n").ok_or("no answer")?;
     let body = body.trim();
     match head.split(' ').nth(1).unwrap_or("") {
-        "200" => crate::json::parse(body),
+        "200" => shared::json::parse(body),
         status => Err(format!(
             "HTTP {status}: {} (run on the server; give CORE_ENGINE_TOKEN or start it with --open)",
             short(body, 200)

@@ -5,9 +5,9 @@
 
 use super::book::Book;
 use super::{add, percentile, share, today};
-use crate::json::Value;
 use rusqlite::types::{ToSqlOutput, ValueRef};
 use rusqlite::{params, params_from_iter, Connection, Row};
+use shared::json::Value;
 use std::collections::{BTreeMap, HashSet};
 
 /// Something a line keeps: how it goes into the database and comes out again. Unknown is
@@ -483,7 +483,7 @@ mod tests {
         assert_eq!(starts, (1200.0, 3000.0));
         assert_eq!(g.n("rebuffer_ratio"), 0.0099);
 
-        let ask = |text: &str| book.change(&crate::json::parse(text).unwrap());
+        let ask = |text: &str| book.change(&shared::json::parse(text).unwrap());
         ask(r#"{"diagnostics":false}"#).unwrap();
         book.played(Played::default());
         book.catch_up();

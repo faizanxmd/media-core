@@ -115,7 +115,7 @@ pub fn parse_stream_path(path: &str) -> Option<(u64, u64)> {
 }
 
 /// What a film's header says of its picture, sound and subtitles.
-pub fn media_of(film: &dyn Demuxer, name: &str, size: u64) -> crate::json::Value {
+pub fn media_of(film: &dyn Demuxer, name: &str, size: u64) -> shared::json::Value {
     use crate::library::media_info::from_media_info;
     let mut media = from_media_info(film.info(), Path::new(name), size as i64);
     media.remove("chapters");

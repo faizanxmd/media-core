@@ -1,9 +1,9 @@
 //! The releases there are of a film or an episode, by a public index (Torrentio).
 
-use crate::json::Value;
 use crate::library::folder::{ext, VIDEO_EXT};
 use crate::torbox::account::Account;
 use crate::web;
+use shared::json::Value;
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
@@ -218,7 +218,7 @@ mod tests {
             {"name":"Torrentio\n1080p","title":"Example.2024.1080p.FAKE","infoHash":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","behaviorHints":{"filename":"setup.exe"}},
             {"name":"Torrentio\n1080p","title":"Example.2024.HDCAM.1080p","infoHash":"cccccccccccccccccccccccccccccccccccccccc","behaviorHints":{"filename":"Example.cam.mp4"}}
         ]}"#;
-        let found = read(&crate::json::parse(answer).unwrap());
+        let found = read(&shared::json::parse(answer).unwrap());
         let [r] = found.as_slice() else {
             panic!("{found:?}")
         };

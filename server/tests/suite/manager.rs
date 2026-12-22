@@ -4,8 +4,8 @@
 
 use crate::util;
 
-use server::json::Value;
 use server::Config;
+use shared::json::Value;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::sync::atomic::{AtomicBool, Ordering};

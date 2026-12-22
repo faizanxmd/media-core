@@ -8,7 +8,7 @@
 use crate::choosing::index::{sharpness, Release};
 use crate::choosing::looking::Look;
 use crate::choosing::preferences::{Prefs, Rule, CRITERIA};
-use crate::json::Value;
+use shared::json::Value;
 use std::cmp::Reverse;
 
 /// What the catalog says of the title itself.

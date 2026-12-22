@@ -1,7 +1,7 @@
 //! The AI (DeepSeek): reads what people write, and knows films by their description.
 
-use crate::json::Value;
 use crate::web;
+use shared::json::Value;
 
 const CHAT: &str = "https://api.deepseek.com/chat/completions";
 const MODEL: &str = "deepseek-flash";

@@ -1,9 +1,9 @@
 //! Taking a release into the TorBox account and the library, and giving one up.
 
 use crate::app::App;
-use crate::json::Value;
 use crate::torbox::recognizing::Video;
 use crate::torbox::{cache_key, TorBox};
+use shared::json::Value;
 use std::sync::Arc;
 
 /// A film TorBox has ready, and the library title and edition it became ("" until the

@@ -4,9 +4,9 @@
 use super::describing::{FILM_VERSION, SHOW_VERSION};
 use super::Tmdb;
 use crate::disk::{read_map, save_map};
-use crate::json::Value;
 use crate::library::folder::{tmeta, Catalog, Item, Kind};
 use crate::unix_now;
+use shared::json::Value;
 use std::collections::{HashMap, HashSet};
 
 /// How often a show still airing has its details and seasons looked up again.

@@ -2,7 +2,7 @@
 
 use crate::doors::ask::{Answer, Ask};
 use crate::doors::http::Response;
-use crate::json::Value;
+use shared::json::Value;
 use std::sync::LazyLock;
 
 pub fn page(_: &Ask) -> Answer {

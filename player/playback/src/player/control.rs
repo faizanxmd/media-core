@@ -190,10 +190,7 @@ pub(super) fn run(core: Arc<Core>, rx: Receiver<Msg>, start: Start) {
                 return;
             }
             // The reason first: an app acts on Failed and would miss what came after.
-            core.emit(Event::Error {
-                kind: e.kind(),
-                message: e.to_string(),
-            });
+            core.emit(Event::from(&e));
             set_phase(&core, Phase::Failed);
             // Stay alive until told to stop, so the app's handle stays valid.
             while !matches!(rx.recv(), Ok(Msg::Stop) | Err(_)) {}
@@ -611,18 +608,8 @@ impl Ctl {
             Msg::Skip(delta) => self.skip(delta),
             // Letting go of a drag is a seek: from the buffer if it can, else the file.
             Msg::Seek(to, mode) | Msg::CommitScrub(to, mode) => {
-                self.seek_at = Instant::now();
-                // A new place: its network luck starts afresh.
-                self.rebuffers = 0;
-                self.resumed_at = None;
                 let mode = self.mode_for(to, mode);
-                if self.seek_in_buffer(to, mode) {
-                    self.core.log(&format!("seek to {to}: in the buffer"));
-                } else {
-                    self.core.log(&format!("seek to {to}: from the file"));
-                    self.seek(to, mode);
-                    self.start_kind = StartKind::FileNavigation;
-                }
+                self.go("seek", to, mode);
             }
             Msg::Audio(id) => self.switch_audio(id),
             Msg::Subtitle(id) => self.switch_subtitle(id),
@@ -646,7 +633,7 @@ impl Ctl {
             }
             Msg::AudioReady { gen } if gen == self.gen => {
                 self.audio_ready = true;
-                self.core.diag.audio_ready();
+                self.core.report.audio_ready();
                 let ms = self.seek_at.elapsed().as_millis();
                 self.core.log(&format!("sound ready after {ms} ms"));
             }
@@ -729,7 +716,7 @@ impl Ctl {
         }
         self.stalls.push_back(now);
         if self.stalls.len() > MAX_STALL_RESTARTS {
-            self.core.diag.fault("video_decoder");
+            self.core.report.fault(Some("video_decoder"));
             self.fail(Error::platform(
                 "the video decoder stopped producing pictures",
             ));
@@ -771,15 +758,23 @@ impl Ctl {
     fn skip(&mut self, delta: Us) {
         let at = self.position();
         let (to, mode) = skip_target(&self.keyframes, at, delta, self.info.duration);
+        self.go(&format!("skip {delta}"), to, mode);
+    }
+
+    /// The app wants another place: from the buffer if it can, else the file.
+    fn go(&mut self, how: &str, to: Us, mode: SeekMode) {
         self.seek_at = Instant::now();
+        // A new place: its network luck starts afresh.
         self.rebuffers = 0;
         self.resumed_at = None;
-        if self.seek_in_buffer(to, mode) {
-            self.core
-                .log(&format!("skip {delta} to {to} ({mode:?}): in the buffer"));
+        let loaded = self.seek_in_buffer(to, mode);
+        let from = if loaded {
+            "in the buffer"
         } else {
-            self.core
-                .log(&format!("skip {delta} to {to} ({mode:?}): from the file"));
+            "from the file"
+        };
+        self.core.log(&format!("{how} to {to} ({mode:?}): {from}"));
+        if !loaded {
             self.seek(to, mode);
             self.start_kind = StartKind::FileNavigation;
         }
@@ -789,7 +784,7 @@ impl Ctl {
     /// where we are, rather than play on silent. Every track from now on is decoded here.
     fn decode_instead(&mut self, e: Error) {
         // Handled here: the output's fault is no cause of a later error.
-        self.core.diag.clear_fault();
+        self.core.report.fault(None);
         self.passthrough_refused = true;
         let mut prefs = self.core.opts.prefs.clone();
         prefs.passthrough = false;
@@ -862,11 +857,7 @@ impl Ctl {
             mode: SeekMode::Keyframe,
             keyframe: None,
         });
-        self.core.video.reset(gen);
-        self.core.audio.reset(gen);
-        self.core.subs.reset(gen);
-        lock(&self.core.cues).seeked();
-        self.core.gen.store(gen, Ordering::Release);
+        self.empty_queues();
         if first {
             // The loader may be waiting on the network for the film as it played: not wanted
             // now. Later steps let the one in flight land (it's a picture to show) and the
@@ -981,31 +972,32 @@ impl Ctl {
         self.core.subs.rebase_or_end(old, new, |p| p.pts >= kf);
         lock(&self.core.cues).seeked();
         self.gen = new;
-        let now = self.core.now_ns();
-        self.core.audio_run.store(false, Ordering::Release);
-        self.core.clock.set(to, now);
-        self.core.set_seek(SeekTarget {
-            gen: new,
-            to,
-            mode,
-            keyframe: Some(kf),
-        });
+        self.aim(to, mode, Some(kf));
         self.core.gen.store(new, Ordering::Release);
         self.end_scrub();
         self.loader.regen(new);
-        self.target = to;
-        self.mode = mode;
-        self.start_kind = StartKind::Normal;
-        self.rebuffering = false;
-        self.video_ready = None;
-        self.audio_ready = !self.has_audio();
-        self.audio_absent = false;
-        self.audio_switching = false;
-        self.video_ended = false;
-        self.audio_ended = false;
-        self.started_at = None;
-        self.enter(Phase::Buffering);
+        self.load_from(to, mode);
         true
+    }
+
+    /// The clock stands at `to`, and the lanes may ask where to begin.
+    fn aim(&self, to: Us, mode: SeekMode, keyframe: Option<Us>) {
+        self.core.audio_run.store(false, Ordering::Release);
+        self.core.clock.set(to, self.core.now_ns());
+        self.core.set_seek(SeekTarget {
+            gen: self.gen,
+            to,
+            mode,
+            keyframe,
+        });
+    }
+
+    /// Nothing loaded is wanted any more: the lanes start on the new generation.
+    fn empty_queues(&self) {
+        let queues = [&self.core.video, &self.core.audio, &self.core.subs];
+        queues.iter().for_each(|q| q.reset(self.gen));
+        lock(&self.core.cues).seeked();
+        self.core.gen.store(self.gen, Ordering::Release);
     }
 
     /// The one way the pipeline restarts from the file.
@@ -1020,20 +1012,8 @@ impl Ctl {
         self.gen += 1;
         let gen = self.gen;
         self.stream = gen;
-        let now = self.core.now_ns();
-        self.core.audio_run.store(false, Ordering::Release);
-        self.core.clock.set(to, now);
-        self.core.set_seek(SeekTarget {
-            gen,
-            to,
-            mode,
-            keyframe: None,
-        });
-        self.core.video.reset(gen);
-        self.core.audio.reset(gen);
-        self.core.subs.reset(gen);
-        lock(&self.core.cues).seeked();
-        self.core.gen.store(gen, Ordering::Release);
+        self.aim(to, mode, None);
+        self.empty_queues();
         self.end_scrub();
         match primed {
             Some(p) => self.loader.primed(gen, to, p),
@@ -1047,6 +1027,12 @@ impl Ctl {
         }
         // The loader tries the file again: it may be back.
         self.loader_dead = None;
+        self.loader_ended = false;
+        self.load_from(to, mode);
+    }
+
+    /// Everything known of the old place is over: waits for picture and sound at the new one.
+    fn load_from(&mut self, to: Us, mode: SeekMode) {
         self.target = to;
         self.mode = mode;
         self.start_kind = StartKind::Normal;
@@ -1055,7 +1041,6 @@ impl Ctl {
         self.audio_ready = !self.has_audio();
         self.audio_absent = false;
         self.audio_switching = false;
-        self.loader_ended = false;
         self.video_ended = false;
         self.audio_ended = false;
         self.started_at = None;
@@ -1324,10 +1309,7 @@ impl Ctl {
             return;
         }
         self.stop_clock();
-        self.core.emit(Event::Error {
-            kind: e.kind(),
-            message: e.to_string(),
-        });
+        self.core.emit(Event::from(&e));
         self.enter(Phase::Failed);
     }
 
@@ -1353,10 +1335,7 @@ impl Ctl {
             None
         };
         if let Some(e) = problem {
-            self.core.emit(Event::Error {
-                kind: e.kind(),
-                message: e.to_string(),
-            });
+            self.core.emit(Event::from(&e));
             return;
         }
         // The lane builds it, after letting go of the old one.

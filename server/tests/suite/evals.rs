@@ -3,7 +3,7 @@
 
 use server::journal::plays::Plays;
 use server::journal::telling::{scenario, summary};
-use server::json::parse;
+use shared::json::parse;
 
 struct Case {
     name: &'static str,

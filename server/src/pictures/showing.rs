@@ -2,10 +2,10 @@
 //! one still being made.
 
 use crate::app::App;
-use crate::json::Value;
 use crate::library::MediaFile;
 use crate::pictures::strip::strip_path;
 use crate::pictures::unfinished::{as_strip, part_path, progress};
+use shared::json::Value;
 use std::path::PathBuf;
 
 pub enum Showing {

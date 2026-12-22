@@ -9,8 +9,8 @@ use crate::choosing::index::Release;
 use crate::choosing::judging::{judge, rank, Judged, Title};
 use crate::choosing::preferences::{valid_key, Prefs};
 use crate::choosing::second_opinion::{self, in_its_words, left_out, Opinion, Wanted};
-use crate::json::Value;
 use crate::torbox::TorBox;
+use shared::json::Value;
 
 type Refused = (u16, String);
 

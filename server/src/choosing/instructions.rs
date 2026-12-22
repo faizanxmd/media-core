@@ -4,8 +4,8 @@
 
 use crate::choosing::cap;
 use crate::choosing::preferences::{Prefs, Rule, CRITERIA, NOTE_MAX};
-use crate::json::Value;
 use crate::library::names::language_name;
+use shared::json::Value;
 
 /// The longest part shown that nobody understood, and how many of them.
 const PART_MAX: usize = 60;
@@ -202,7 +202,7 @@ impl Understood {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::json;
+    use shared::json;
 
     #[test]
     fn known_words_become_preferences_and_the_rest_is_told() {

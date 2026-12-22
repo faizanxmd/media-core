@@ -1,6 +1,6 @@
 //! Files of our own: saving one so that it is never left half written, and reading it.
 
-use crate::json::{self, Value};
+use shared::json::{self, Value};
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::Path;

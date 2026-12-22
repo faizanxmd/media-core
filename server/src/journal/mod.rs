@@ -24,11 +24,11 @@ mod quality;
 pub mod sending;
 pub mod telling;
 
-use crate::json::Value;
 use book::Book;
 use habits::Habits;
 use plays::Plays;
 use problems::Problems;
+use shared::json::Value;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;

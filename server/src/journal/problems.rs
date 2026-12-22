@@ -3,8 +3,8 @@
 
 use super::book::Book;
 use crate::journal::lock;
-use crate::json::{self, Value};
 use rusqlite::params;
+use shared::json::{self, Value};
 use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::{Arc, Mutex};

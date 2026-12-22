@@ -3,7 +3,7 @@
 
 use super::Library;
 use crate::disk::save_whole;
-use crate::json::{self, Value};
+use shared::json::{self, Value};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 

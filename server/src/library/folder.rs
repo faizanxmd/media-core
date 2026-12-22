@@ -12,8 +12,8 @@
 
 use crate::disk::{read_map, save_map};
 use crate::hash::{hex, sha1};
-use crate::json::Value;
 use crate::library::names::{clean, ep_parts, lang_name, season_dir, sort_key, split_title_year};
+use shared::json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;

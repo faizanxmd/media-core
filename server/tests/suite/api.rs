@@ -434,7 +434,7 @@ fn discovery_answers_with_hello() {
         .unwrap();
     let mut buf = [0u8; 2048];
     let (n, _) = s.recv_from(&mut buf).unwrap();
-    let v = server::json::parse(std::str::from_utf8(&buf[..n]).unwrap()).unwrap();
+    let v = shared::json::parse(std::str::from_utf8(&buf[..n]).unwrap()).unwrap();
     assert_eq!(v.s("name"), "Test Library");
     assert_eq!(v.n("core_port") as u16, core.addr().port());
 }

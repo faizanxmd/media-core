@@ -5,9 +5,9 @@ use crate::choosing::finding;
 use crate::choosing::instructions::understand;
 use crate::choosing::preferences::{valid_key, Prefs, CRITERIA};
 use crate::doors::ask::{done, done_with, map, refuse, say, say_value, Answer, Ask, Refusal};
-use crate::json::Value;
 use crate::saving::jobs::Job;
 use crate::torbox::{taking, TorBox};
+use shared::json::Value;
 use std::sync::Arc;
 
 fn torbox(app: &App) -> Result<&Arc<TorBox>, Refusal> {

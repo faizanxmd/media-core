@@ -7,12 +7,12 @@
 //! film's active (letterboxed) aspect ratio needs decoded pictures; the background worker
 //! finds it later with [`detect_active_aspect`] and keeps it beside the entry (`arv`).
 
-use crate::json::Value;
 use crate::library::folder::{read_mediainfo_map, save_mediainfo_entries};
 use crate::pictures::ffmpeg;
 use shared::bytes::FileSource;
 use shared::codec::{audio, nal};
 use shared::container::{self, Demuxer};
+use shared::json::Value;
 use shared::media::{Codec, Color, Kind, MediaInfo, Track, TrackId};
 use shared::Us;
 use std::collections::HashMap;

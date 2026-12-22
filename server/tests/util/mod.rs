@@ -186,9 +186,9 @@ impl Resp {
             .map(|(_, v)| v.as_str())
     }
 
-    pub fn json(&self) -> server::json::Value {
+    pub fn json(&self) -> shared::json::Value {
         let s = std::str::from_utf8(&self.body).unwrap();
-        server::json::parse(s).unwrap_or_else(|e| panic!("{e}: {s}"))
+        shared::json::parse(s).unwrap_or_else(|e| panic!("{e}: {s}"))
     }
 
     pub fn text(&self) -> String {

@@ -3,7 +3,7 @@
 //! left out or `unknown`, never 0.
 
 use super::{add, events, percentile};
-use crate::json::Value;
+use shared::json::Value;
 
 /// After a jump, the film has to run this long before it counts as going again.
 const GOING_AGAIN: i64 = 3_000;
@@ -307,7 +307,7 @@ fn say_warmth(q: &mut Value, first: Option<&Value>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::json::parse;
+    use shared::json::parse;
 
     #[test]
     fn eight_stalls_after_eight_jumps_are_told_apart_from_the_jumps() {

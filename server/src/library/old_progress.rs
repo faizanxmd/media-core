@@ -4,8 +4,8 @@
 
 use super::store::{get_file, need_edition};
 use super::{Library, Result};
-use crate::json::{self, Value};
 use rusqlite::{params, OptionalExtension};
+use shared::json::{self, Value};
 use std::path::Path;
 
 impl Library {
