@@ -20,6 +20,7 @@ object AppIcons {
     val Replay: ImageVector by lazy { icon("Replay", 24f, "M19 12A7 7 0 0 0 8.4 6H9a1 1 0 0 1 0 2H6a1 1 0 0 1-1-1V4a1 1 0 0 1 2 0v.52a9 9 0 1 1-3.93 6.36 1 1 0 1 1 1.98.24A7 7 0 1 0 19 12Z") }
     val Check: ImageVector by lazy { icon("Check", 24f, "m8.5 16.59-3.8-3.8a1 1 0 0 0-1.4 1.42l4.5 4.5a1 1 0 0 0 1.4 0l11-11a1 1 0 0 0-1.4-1.42L8.5 16.6Z") }
     val Info: ImageVector by lazy { icon("Info", 24f, "M12 2a10 10 0 1 1 0 20 10 10 0 0 1 0-20Zm0 8.5a.75.75 0 0 0-.75.75v5a.75.75 0 0 0 1.5 0v-5a.75.75 0 0 0-.75-.75ZM12 9a1 1 0 1 0 0-2 1 1 0 0 0 0 2Z") }
+    val Quality: ImageVector by lazy { contour("Quality", 24f, L("M2.5 7H5M14 7H21.5M2.5 17H10M19 17H21.5M10.7 7A2.85 2.85 0 1 1 5 7A2.85 2.85 0 1 1 10.7 7ZM19 17A2.85 2.85 0 1 1 13.3 17A2.85 2.85 0 1 1 19 17Z", fill = false, w = 2.05f)) }
     val Audio: ImageVector by lazy { contour("Audio", 20f, L("M1.5 10H3C5.5 10 5 4 6.65 4S8.85 16 10.65 16S12.1 7 13.7 7S15.05 10 16.75 10H18.5", fill = false, w = 1.8f)) }
     val Subtitles: ImageVector by lazy { contour("Subtitles", 20f, L("M2 10C2 4.3 2.88 3.75 10 3.75S18 4.3 18 10S17.12 16.25 10 16.25S2 15.7 2 10ZM5.5 8.9H14.5M5.5 12.4H7.25M10.5 12.4H14.5", fill = false, w = 1.65f)) }
     val AspectFill: ImageVector by lazy { icon("AspectFill", 24f, "M4 9V5a1 1 0 0 1 1-1h4a1 1 0 1 1 0 2H6v3a1 1 0 1 1-2 0Zm16 0V5a1 1 0 0 0-1-1h-4a1 1 0 1 0 0 2h3v3a1 1 0 1 0 2 0ZM4 15v4a1 1 0 0 0 1 1h4a1 1 0 1 0 0-2H6v-3a1 1 0 1 0-2 0Zm16 0v4a1 1 0 0 1-1 1h-4a1 1 0 1 1 0-2h3v-3a1 1 0 1 1 2 0Z") }

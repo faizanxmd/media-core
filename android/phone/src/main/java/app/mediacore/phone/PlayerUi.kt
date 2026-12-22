@@ -244,6 +244,7 @@ private fun Controls(st: PlayerState, a: PlayerActions) {
             IconButton(AppIcons.BackLine, "Back", onClick = { if (sheet != null) a.closeSheet() else a.close() })
             Spacer(Modifier.weight(1f))
             if (st.episodes.size > 1) IconButton(AppIcons.Episodes, "Episodes", active = sheet == Sheet.Episodes) { choose(Sheet.Episodes) }
+            if (st.copies.size > 1) IconButton(AppIcons.Quality, "Quality", active = sheet == Sheet.Quality) { choose(Sheet.Quality) }
             IconButton(AppIcons.Audio, "Audio", active = sheet == Sheet.Audio) { choose(Sheet.Audio) }
             IconButton(AppIcons.Subtitles, "Subtitles", active = sheet == Sheet.Subtitles || (sheet == null && st.subsActive)) { choose(Sheet.Subtitles) }
             IconButton(if (st.zoomed) AppIcons.AspectFit else AppIcons.AspectFill, if (st.zoomed) "Fit picture" else "Fill screen") {
@@ -252,6 +253,7 @@ private fun Controls(st: PlayerState, a: PlayerActions) {
             }
         }
         when (sheet) {
+            Sheet.Quality -> Panel("Quality", st.copies, a)
             Sheet.Audio -> Panel("Audio", st.audio, a)
             Sheet.Subtitles -> Panel("Subtitles", st.text, a)
             Sheet.Episodes -> Panel("Episodes", st.episodes, a)
@@ -407,7 +409,12 @@ private fun BoxScope.ScrubPreview(st: PlayerState) {
             Modifier.padding(start = x).width(boxW),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            val picture = store?.at(st.scrub ?: st.pos)
+            val at = st.scrub ?: st.pos
+            // Where pictures are still being made, one from nearby shows while the finger moves.
+            // Once it rests, the film itself shows the place.
+            var moving by remember { mutableStateOf(true) }
+            LaunchedEffect(at) { moving = true; delay(600); moving = false }
+            val picture = if (store?.covers(at) != false || !moving) store?.at(at) else store?.near(at)
             if (picture != null) {
                 Box(
                     Modifier
@@ -436,7 +443,7 @@ private fun BoxScope.ScrubPreview(st: PlayerState) {
 
 // ---------- panels, offers, errors ----------
 
-/** Clean side drawer for Audio, Subtitles, and Episodes. */
+/** Clean side drawer for Quality, Audio, Subtitles, and Episodes. */
 @Composable
 private fun BoxScope.Panel(title: String, options: List<TrackOption>, a: PlayerActions) {
     val selected = options.indexOfFirst { it.selected }.coerceAtLeast(0)

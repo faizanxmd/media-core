@@ -49,8 +49,10 @@ import app.mediacore.core.mins
 import app.mediacore.core.objects
 import app.mediacore.player.CorePlayer
 import app.mediacore.player.CorePrewarm
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.withContext
 import app.mediacore.core.MissingDownload
 import app.mediacore.core.PlaybackQueue
 import androidx.lifecycle.withStarted
@@ -80,6 +82,8 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
     private var nextLeftMs = 0L
     private var lastTick = 0L
     private var warmedNext: String? = null
+    private var copiesAsked: kotlinx.coroutines.Job? = null
+    private var pickedCopy: JSONObject? = null // the copy chosen by hand for the title on screen
     private var scrubbedLive = false
     private var lastLiveMs = -1L
     private val scope = MainScope()
@@ -355,6 +359,7 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         when (s) {
             Sheet.Audio, Sheet.Subtitles -> buildTrackOptions(player.currentTracks)
             Sheet.Episodes -> buildEpisodes()
+            Sheet.Quality -> {}
         }
         st.sheet = s
         ui.removeCallbacks(autoHide)
@@ -420,6 +425,58 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         }
     }
 
+    /** Asks which other copies of this title there are. No button until there is a choice. */
+    private fun loadCopies() {
+        val id = currentId
+        copiesAsked?.cancel()
+        st.copies = emptyList()
+        copiesAsked = scope.launch {
+            val copies = runCatching { Api.get("/api/v1/copies/${Uri.encode(id)}") }.getOrNull()
+                ?.optJSONArray("copies").objects()
+            if (id == currentId) st.copies = copies.map(::copyOption)
+        }
+    }
+
+    private fun copyOption(j: JSONObject): TrackOption {
+        val info = j.optJSONObject("info")
+        val hdr = info?.optString("hdr").orEmpty()
+        val name = listOf(
+            qualityClass(info?.optInt("w") ?: 0, info?.optInt("h") ?: 0) ?: info?.optString("res").orEmpty(),
+            hdr,
+            j.optString("edition"),
+        ).filter { it.isNotEmpty() }.joinToString(" · ").ifEmpty { "Copy" }
+        val mbps = info?.optDouble("mbps", 0.0) ?: 0.0
+        val size = j.optLong("size")
+        val detail = listOfNotNull(
+            if (mbps > 0) "%.0f Mb/s".format(mbps.coerceAtLeast(1.0)) else null,
+            if (size > 0) "%.1f GB".format(size / 1e9) else null,
+        ).joinToString(" · ")
+        val playing = j.optBoolean("asked")
+        return TrackOption(name, detail, playing) { if (!playing) scope.launch { switchCopy(j) } }
+    }
+
+    /** Carries on in another copy: from the same place when it is the same cut, else from where that cut was left. */
+    private suspend fun switchCopy(j: JSONObject) {
+        val id = j.optString("id")
+        val local = if (id in localIds) withContext(Dispatchers.IO) { Offline.localVideo(id) } else null
+        if (released) return
+        val i = player.currentMediaItemIndex
+        val old = queue.getOrNull(i) ?: return
+        report(false)
+        val pos = if (sameCut(old, j)) committedPosition() else j.optJSONObject("watch")?.optLong("pos") ?: 0L
+        val items = List(player.mediaItemCount) { if (it == i) itemFor(j, local) else player.getMediaItemAt(it) }
+        queue[i] = j
+        pickedCopy = j
+        player.setMediaItems(items, i, pos)
+        player.prepare()
+    }
+
+    private fun sameCut(a: JSONObject, b: JSONObject): Boolean {
+        if (a.optString("edition_id") == b.optString("edition_id")) return true
+        val lengths = listOf(a, b).map { it.optJSONObject("info")?.optDouble("dur", 0.0) ?: 0.0 }
+        return lengths.all { it > 0 } && abs(lengths[0] - lengths[1]) < 3
+    }
+
     private fun loadThumbs(j: JSONObject?) {
         if (j != null) st.thumbs?.load(j.optString("id"), j.optInt("thumbs"), eager = !Api.away, partial = j.optBoolean("thumbs_partial"))
     }
@@ -477,7 +534,14 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
                 } else {
                     queue.addAll(prepared.entries)
                     localIds.addAll(prepared.localIds)
-                    initializePlayer(resumeIndex, resumePosition, prepared.items)
+                    val items = prepared.items.toMutableList()
+                    savedInstanceState?.getString("copy")?.let { saved ->
+                        val copy = JSONObject(saved)
+                        pickedCopy = copy
+                        queue[resumeIndex] = copy
+                        items[resumeIndex] = itemFor(copy, null)
+                    }
+                    initializePlayer(resumeIndex, resumePosition, items)
                 }
             }
         }
@@ -502,6 +566,7 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         outState.putInt("index", resumeIndex)
         outState.putLong("pos", resumePosition)
         outState.putBoolean("playing", resumePlaying)
+        pickedCopy?.let { outState.putString("copy", it.toString()) }
     }
 
     /**
@@ -527,6 +592,7 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
         applyColorMode(queue[index])
         showTitle(queue[index])
         loadThumbs(queue[index])
+        loadCopies()
         buildEpisodes()
         start(index, startPos, items)
         ui.postDelayed(report10s, 10_000)
@@ -695,6 +761,8 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
             current?.let { showTitle(it); loadThumbs(it) }
             buildEpisodes()
             if (changed) {
+                if (pickedCopy?.optString("id") != currentId) pickedCopy = null
+                loadCopies()
                 applyColorMode(current)
                 st.firstFrame = false
                 st.resolution = null
@@ -997,7 +1065,7 @@ class PlayerActivity : ComponentActivity(), PlayerActions {
 
         /** Warms [item] in the background while its title page is open so Play starts immediately. */
         suspend fun prewarm(ctx: Context, item: Item, fromStart: Boolean = false): String? {
-            if (Api.base.isEmpty() || kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { Offline.localVideo(item.id) != null }) return null
+            if (Api.base.isEmpty() || withContext(Dispatchers.IO) { Offline.localVideo(item.id) != null }) return null
             val media = itemFor(item.raw, null)
             val uri = media.localConfiguration?.uri ?: return null
             if (!CorePlayer.canOpen(uri)) return null

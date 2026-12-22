@@ -13,7 +13,7 @@ import app.mediacore.core.ThumbStore
  * Full: title, bar and controls (paused, or asked for with a tap).
  */
 enum class Mode { Hidden, Scrub, Full }
-enum class Sheet { Audio, Subtitles, Episodes }
+enum class Sheet { Quality, Audio, Subtitles, Episodes }
 
 /** Everything the player overlay shows; the activity writes it, Compose reads it. */
 class PlayerState {
@@ -41,6 +41,7 @@ class PlayerState {
     var audio by mutableStateOf<List<TrackOption>>(emptyList())
     var text by mutableStateOf<List<TrackOption>>(emptyList())
     var episodes by mutableStateOf<List<TrackOption>>(emptyList())
+    var copies by mutableStateOf<List<TrackOption>>(emptyList()) // the same title in other qualities
     var thumbs: ThumbStore? = null // scrub pictures
 }
 
