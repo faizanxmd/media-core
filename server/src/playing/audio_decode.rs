@@ -65,9 +65,6 @@ pub struct PcmDecoder {
     partial: Vec<u8>,
     /// The child's stdout closed: everything it will make is in `output`.
     ended: bool,
-    /// Packets fed, and PCM bytes made, for stats.
-    pub fed: u64,
-    pub bytes_out: u64,
 }
 
 /// The Matroska header: EBML, an open-ended Segment, microsecond timestamps, one track.
@@ -232,27 +229,12 @@ impl PcmDecoder {
             frames_out: 0,
             partial: Vec::new(),
             ended: false,
-            fed: 0,
-            bytes_out: 0,
         };
         if let Err(e) = spawned {
             d.stop();
             return Err(Error::Io(e));
         }
         Ok(d)
-    }
-
-    pub fn track(&self) -> TrackId {
-        self.track
-    }
-
-    pub fn params(&self) -> &AudioParams {
-        &self.params
-    }
-
-    /// The child's process id (for tests that check it is gone).
-    pub fn pid(&self) -> u32 {
-        self.child.id()
     }
 
     /// Hands one compressed packet to the decoder.
@@ -265,7 +247,6 @@ impl PcmDecoder {
         if !sent {
             return Err(Error::platform("the sound decoder stopped"));
         }
-        self.fed += 1;
         Ok(())
     }
 
@@ -316,7 +297,6 @@ impl PcmDecoder {
             let pts = self.base + Us((self.frames_out as u128 * 1_000_000 / rate as u128) as i64);
             self.frames_out += n as u64;
             let end = self.base + Us((self.frames_out as u128 * 1_000_000 / rate as u128) as i64);
-            self.bytes_out += data.len() as u64;
             out.push(Packet {
                 track: self.track,
                 pts,
@@ -461,9 +441,9 @@ mod tests {
         });
         let wake: Wake = Arc::new(|| {});
         let full = PcmDecoder::start(&t, 8, Us::ZERO, wake.clone()).unwrap();
-        assert_eq!(full.params().channels, 6);
+        assert_eq!(full.params.channels, 6);
         let stereo = PcmDecoder::start(&t, 2, Us::ZERO, wake).unwrap();
-        assert_eq!(stereo.params().channels, 2);
+        assert_eq!(stereo.params.channels, 2);
         // Cut in stereo frames: 4 bytes each.
         let mut stereo = stereo;
         stereo.partial = vec![0u8; 4 * 48];
@@ -477,7 +457,7 @@ mod tests {
             return;
         }
         let d = PcmDecoder::start(&ac3_track(), 8, Us::ZERO, Arc::new(|| {})).unwrap();
-        let pid = d.pid();
+        let pid = d.child.id();
         assert!(std::path::Path::new(&format!("/proc/{pid}")).exists());
         drop(d);
         // Killed and waited for: not even a zombie is left.

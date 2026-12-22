@@ -126,7 +126,12 @@ fn a_scrub_sends_one_keyframe_and_nothing_else() {
     eprintln!("one scrub: {wire} bytes on the wire");
     // The scrub picture's payload counts as media sent, its framing doesn't.
     let sess = srv.app().activity.active_sessions();
-    assert_eq!(sess[0].media_bytes, p.data.len() as u64);
+    assert_eq!(
+        sess[0]
+            .media_bytes
+            .load(std::sync::atomic::Ordering::Relaxed),
+        p.data.len() as u64
+    );
 
     // A second step, then letting go: the stream picks up with sound from there.
     w.send(ClientMsg::Scrub {
@@ -445,7 +450,7 @@ fn scrub_hints_are_heard_but_never_answered() {
         });
     }
     assert!(
-        w.silent_for(server::playing::media::AHEAD_SETTLE * 2),
+        w.silent_for(server::playing::landing::AHEAD_SETTLE * 2),
         "a hint was answered"
     );
     let s = srv.stats();

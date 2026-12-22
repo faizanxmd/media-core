@@ -368,7 +368,7 @@ fn every_stream_holds_the_playback_gate() {
     let mut d = ProtocolDemuxer::open(&s.core.url(LOCAL), opts(KEY)).unwrap();
     let _ = d.read().unwrap();
     assert!(app.activity.is_playing() && app.activity.should_yield_background());
-    assert!(!app.activity.is_cloud_playing());
+    assert!(!app.activity.active_sessions()[0].cloud);
     let p = s.core.playing();
     assert_eq!((p.len(), p[0].rel.as_str(), p[0].cloud), (1, LOCAL, false));
     assert_eq!(p[0].device.as_deref(), Some("d_tv"));
@@ -382,7 +382,7 @@ fn every_stream_holds_the_playback_gate() {
     for _ in 0..8 {
         d.read().unwrap();
     }
-    assert!(app.activity.is_cloud_playing() && app.activity.should_yield_background());
+    assert!(app.activity.active_sessions()[0].cloud && app.activity.should_yield_background());
     let p = s.core.playing();
     assert_eq!((p.len(), p[0].cloud), (1, true), "{p:?}");
     assert_eq!(p[0].label, "Made Up Film");
@@ -420,8 +420,8 @@ fn every_stream_holds_the_playback_gate() {
     });
     let sess = app.activity.active_sessions();
     assert_eq!(
-        (sess[0].kind, sess[0].cloud),
-        (server::playing::activity::StreamKind::HttpStream, true)
+        (sess[0].over, sess[0].cloud),
+        (server::playing::activity::Over::Http, true)
     );
     // HTTP sessions don't claim a media byte count they can't know.
     let status = get(s.api(), "/api/v2/cache", Some(ADMIN)).json();
@@ -575,7 +575,7 @@ fn cache_switched_off_still_plays_straight_from_torbox() {
     for _ in 0..8 {
         d.read().unwrap();
     }
-    assert!(s.core.app().activity.is_cloud_playing());
+    assert!(s.core.app().activity.active_sessions()[0].cloud);
     drop(d);
     // HTTP ranges come back exact.
     let r = request(
@@ -614,12 +614,9 @@ fn scrub_strips_for_library_and_cloud_files() {
     let cloud = cloud_film(&s).s("id").to_string();
 
     // Something plays: nothing is made.
-    let playing = app.activity.register(
-        server::playing::activity::StreamKind::HttpStream,
-        "x",
-        "x",
-        None,
-    );
+    let playing =
+        app.activity
+            .register(server::playing::activity::Over::Http, false, "x", "x", None);
     assert_eq!(make_missing(&app, &app.activity.yield_check()), 0);
     drop(playing);
 
@@ -1192,7 +1189,8 @@ fn playback_defers_automatic_cloud_probes() {
     let s = setup(true, |_| {});
     let app = s.core.app();
     let playing = app.activity.register(
-        server::playing::activity::StreamKind::LocalCore,
+        server::playing::activity::Over::Protocol,
+        false,
         LOCAL,
         "test",
         None,
@@ -1566,7 +1564,7 @@ fn a_played_cloud_film_gets_its_scrub_strip_without_another_download() {
 /// has taken over. A thumbnail drag's hints never move the stream or what was watched.
 #[test]
 fn a_settled_scrub_warms_the_cache_where_it_rests() {
-    use server::playing::media::AHEAD_SETTLE;
+    use server::playing::landing::AHEAD_SETTLE;
     use shared::Us;
     let s = setup(true, |_| {});
     let app = s.core.app().clone();

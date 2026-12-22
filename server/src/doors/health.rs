@@ -6,9 +6,10 @@ use crate::journal::{problems::Problem, Journal};
 use crate::json::Value;
 use crate::library::folder::{Catalog, Item, Kind};
 use crate::library::StorageKind;
-use crate::playing::activity::{ActiveSession, StreamKind};
+use crate::playing::activity::{ActiveSession, Over};
 use crate::torbox;
 use std::collections::HashMap;
+use std::sync::atomic::Ordering;
 use std::time::Instant;
 use streaming::CacheKey;
 
@@ -167,12 +168,7 @@ pub fn cache(ask: &Ask) -> Answer {
 fn session(s: &ActiveSession) -> Value {
     let mut o = Value::obj();
     o.push("session_id", s.session_id as i64);
-    let kind = match s.kind {
-        StreamKind::LocalCore => "local_core",
-        StreamKind::CloudCore => "cloud_core",
-        StreamKind::HttpStream => "http",
-    };
-    o.push("kind", kind);
+    o.push("kind", s.over.name(s.cloud));
     o.push("cloud", s.cloud);
     o.push("file", s.file_key.as_str());
     o.push("label", s.label.as_str());
@@ -186,8 +182,8 @@ fn session(s: &ActiveSession) -> Value {
     if let Some(b) = s.play_byte_offset {
         o.push("byte", b as i64);
     }
-    if s.kind != StreamKind::HttpStream {
-        o.push("media_bytes", s.media_bytes as i64);
+    if s.over == Over::Protocol {
+        o.push("media_bytes", s.media_bytes.load(Ordering::Relaxed) as i64);
     }
     o
 }

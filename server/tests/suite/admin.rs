@@ -390,7 +390,7 @@ fn a_deleted_film_is_no_longer_warm() {
 #[test]
 fn a_replaced_film_is_noticed_with_its_size_and_mtime_kept() {
     use server::playing::films::Place;
-    use server::playing::media::Key;
+    use server::playing::shelf::Key;
     use std::fs;
     let s = setup();
     let film = s.lib.root.join("Movies/ghost.of.the.thing/ghost.mkv");
@@ -487,7 +487,8 @@ fn cache_evict_requires_confirm_refuses_active_and_preserves_watch_progress() {
     );
     // Active playback refused with 409.
     let guard = app.activity.register(
-        server::playing::activity::StreamKind::CloudCore,
+        server::playing::activity::Over::Protocol,
+        true,
         file.id.clone(),
         "Cold Test Film",
         None,

@@ -8,8 +8,9 @@ use crate::library::tmdb;
 use crate::playing::activity::ActivityGate;
 use crate::playing::connection::connection;
 use crate::playing::films::Place;
-use crate::playing::media::{self, Key, Shelf};
+use crate::playing::media::Manifest;
 use crate::playing::pace;
+use crate::playing::shelf::{Key, Shelf};
 use crate::saving::keeping::Keeper;
 use crate::torbox::account::Account;
 use crate::torbox::TorBox;
@@ -153,9 +154,8 @@ pub(crate) struct Shared {
 /// One open `core://` connection: whose, which film, since when.
 pub(crate) struct Conn {
     pub device: Option<String>,
-    /// What the player asked for, and the name of the film's file.
-    pub asked: String,
-    pub film: Option<String>,
+    /// The film's file, or what was asked for while that isn't known.
+    pub film: String,
     pub sock: TcpStream,
 }
 
@@ -403,7 +403,7 @@ impl Handle {
     }
 
     /// The details of `what`'s film, when it's parsed already (nothing is read for it).
-    pub fn manifest(&self, what: &str) -> Option<Arc<media::Manifest>> {
+    pub fn manifest(&self, what: &str) -> Option<Arc<Manifest>> {
         let key = Key::of(&self.shared.app.place(what).ok()?).ok()?;
         self.shared.shelf.manifest(&key)
     }
@@ -459,6 +459,12 @@ impl Handle {
 }
 
 impl Shared {
+    pub fn film_is(&self, conn: u64, name: String) {
+        if let Some(c) = self.conns().get_mut(&conn) {
+            c.film = name;
+        }
+    }
+
     fn warming(&self) -> MutexGuard<'_, HashSet<Place>> {
         self.warming.lock().unwrap_or_else(|p| p.into_inner())
     }

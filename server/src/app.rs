@@ -312,7 +312,7 @@ impl App {
             started: Instant::now(),
             tailnet_admin: false,
             library: library.clone(),
-            activity: ActivityGate::new(),
+            activity: ActivityGate::default(),
             cache: None,
             choosing: Choosing {
                 index: Index::new(None),

@@ -8,7 +8,7 @@ use crate::json::Value;
 use crate::library::names::norm_title;
 use crate::library::{self, StorageKind, Title, TitleKind};
 use crate::pictures::showing::{count_in, showing, Showing};
-use crate::playing::activity::StreamKind;
+use crate::playing::activity::Over;
 use shared::bytes::Who;
 use std::path::Path;
 use std::sync::Arc;
@@ -296,8 +296,8 @@ pub fn stream(ask: &Ask) -> Answer {
         src.cancel();
         serve_source(req, src, size, mime, None)
     } else {
-        let playing = Arc::new(app.activity.register_with(
-            StreamKind::HttpStream,
+        let playing = Arc::new(app.activity.register(
+            Over::Http,
             from_torbox,
             film.key.clone(),
             film.label.clone(),

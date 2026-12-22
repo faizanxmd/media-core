@@ -405,6 +405,11 @@ fn each_session_counts_the_media_bytes_it_sent_across_seeks() {
     let sessions = srv.app().activity.active_sessions();
     assert_eq!(sessions.len(), 1, "{sessions:?}");
     // Every payload byte from both runs, and none of the framing.
-    assert_eq!(sessions[0].media_bytes, want);
+    assert_eq!(
+        sessions[0]
+            .media_bytes
+            .load(std::sync::atomic::Ordering::Relaxed),
+        want
+    );
     assert!(want > 0 && want < c.received);
 }

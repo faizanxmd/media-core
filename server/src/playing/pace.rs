@@ -195,11 +195,6 @@ impl Pace {
         self.sent
     }
 
-    /// The path's round trip and bottleneck rate as measured so far.
-    pub fn estimate(&self) -> (Option<Duration>, Option<f64>) {
-        (self.min_rtt, self.max_bw())
-    }
-
     /// `n` more bytes written.
     pub fn sent_bytes(&mut self, n: u64, now: Instant) {
         self.sent += n;
@@ -515,7 +510,7 @@ mod tests {
         // 100 KB written at once, acknowledged 10 ms later: 10 MB/s over a 10 ms trip.
         f.sent_bytes(100_000, t0);
         f.ack(100_000, t0 + Duration::from_millis(10));
-        let (rtt, bw) = f.estimate();
+        let (rtt, bw) = (f.min_rtt, f.max_bw());
         assert_eq!(rtt, Some(Duration::from_millis(10)));
         assert!((bw.unwrap() - 10_000_000.0).abs() < 1.0, "{bw:?}");
         // The window stays at the minimum: 2 × 10 MB/s × 10 ms is under it.
@@ -563,7 +558,7 @@ mod tests {
         let (f, _) = simulate(low_floor(), rate, Duration::from_millis(12), 64 * KB, 40.0);
         let drain = f.window() as f64 / rate;
         assert!(drain < 0.1, "window {} after 40 s", f.window());
-        let (rtt, _) = f.estimate();
+        let rtt = f.min_rtt;
         assert!(rtt.unwrap() < Duration::from_millis(40), "{rtt:?}");
         // Probes on a full link never pay, so the jitter term never gets room to grow.
         assert_eq!(f.proven, low_floor().min);
@@ -592,9 +587,9 @@ mod tests {
         let (f, got) = simulate_path(Window::default(), rate, 64 * KB, secs, wifi());
         // The idle round trip (~3 ms plus first-chunk serialization) is far below loaded Wi-Fi.
         assert!(
-            f.estimate().0.unwrap() < Duration::from_millis(6),
+            f.min_rtt.unwrap() < Duration::from_millis(6),
             "{:?}",
-            f.estimate().0
+            f.min_rtt
         );
         assert!(f.window() > MB, "window {} stuck at the floor", f.window());
         let mbit = got as f64 * 8.0 / secs / 1e6;
@@ -630,7 +625,7 @@ mod tests {
         f.sent_bytes(16 * KB, t);
         t += Duration::from_millis(2);
         f.ack(f.sent(), t);
-        assert_eq!(f.estimate().0, Some(Duration::from_millis(2)));
+        assert_eq!(f.min_rtt, Some(Duration::from_millis(2)));
 
         let round = |f: &mut Pace, t: &mut Instant, rtt: Duration| {
             let w = f.window();
