@@ -82,17 +82,16 @@ impl Recognized {
     }
 
     fn remember(&self, id: String, film: Found) {
-        let mut all = Value::obj();
-        {
-            let mut found = self.found();
-            if found.get(&id) == Some(&film) || film == Found::default() {
-                return;
-            }
-            found.insert(id, film);
-            for (id, film) in found.iter() {
-                all.push(id, film.to_json());
-            }
+        let mut found = self.found();
+        if found.get(&id) == Some(&film) || film == Found::default() {
+            return;
         }
+        found.insert(id, film);
+        let mut all = Value::obj();
+        for (id, film) in found.iter() {
+            all.push(id, film.to_json());
+        }
+        // Saved before the next one is let in: an older list never replaces a newer one.
         if let Some(path) = &self.path {
             let _ = save_whole(path, all.to_json().as_bytes());
         }
