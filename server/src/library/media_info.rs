@@ -1,4 +1,4 @@
-//! Picture, sound and chapter details read straight from the file via `coreplayer`
+//! Picture, sound and chapter details read straight from the file via `shared::container`
 //! (no `ffprobe` needed). Produces the same `MInfo` JSON shape as the first server
 //! and caches entries in `<state>/mediainfo.json` keyed by path, size and mtime.
 //!
@@ -25,7 +25,7 @@ pub const MI_LEGACY: i64 = 7;
 /// method (or none checked yet) is not shown until a film is looked at again.
 pub const AR_VERSION: i64 = 2;
 
-/// Probes a video file using `coreplayer`'s container parser and returns an `MInfo` JSON object.
+/// Probes a video file using `shared`'s container parser and returns an `MInfo` JSON object.
 /// Returns `None` if the file isn't a recognised container or can't be opened. Never runs
 /// `ffmpeg`.
 pub fn probe_file(path: &Path, size: i64) -> Option<Value> {

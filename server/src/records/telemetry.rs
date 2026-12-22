@@ -122,7 +122,7 @@ pub struct AttemptRow {
     /// The server's OPEN to manifest, and whether the film was parsed already.
     pub open_ms: Option<i64>,
     pub warmth: String,
-    /// What the shadow read-ahead rule would have done (`playback::player::diag`).
+    /// What the shadow read-ahead rule would have done (`playback::player::report`).
     pub shadow_read_ahead: String,
     /// The player's figures at its last report; none when it didn't send them.
     /// Network rate in bytes a second, and how often the network was in trouble.

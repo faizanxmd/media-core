@@ -527,7 +527,7 @@ pub extern "system" fn Java_app_mediacore_player_NativePlayer_stats(
         .unwrap_or(std::ptr::null_mut())
 }
 
-/// This attempt's diagnostics as JSON (`playback::player::diag`); `markClosed` first for
+/// This attempt's diagnostics as JSON (`playback::player::report`); `markClosed` first for
 /// the last report before `close`.
 #[no_mangle]
 pub extern "system" fn Java_app_mediacore_player_NativePlayer_diagnostics(

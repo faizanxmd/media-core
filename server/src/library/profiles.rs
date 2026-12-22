@@ -1,6 +1,6 @@
-//! Lightweight household profiles: each profile owns its own `Watch` progress file
-//! (`watch-<id>.json`), while the built-in `"default"` profile shares the existing
-//! `watch.json` so every existing installation and client keeps its history untouched.
+//! The profiles of the household: who there is, and each one's watch progress. The progress is
+//! in the library database; the old files (`watch.json` for `"default"`, `watch-<id>.json` for
+//! the others) are only read to bring theirs in, or used when there is no database.
 
 use crate::json::{self, Value};
 use crate::library::old_watch::{write_atomic, Watch};

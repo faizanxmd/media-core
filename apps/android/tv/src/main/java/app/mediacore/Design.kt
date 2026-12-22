@@ -126,7 +126,7 @@ val Corner get() = RoundedCornerShape(CORNER.px)
 const val CORNER = 12 // every picture and control: soft, not sharp
 
 /**
- * Source Sans 3 (Adobe, SIL Open Font License; android/app/brand-fonts-OFL.txt), one family at one width for
+ * Source Sans 3 (Adobe, SIL Open Font License; apps/android/tv/brand-fonts-OFL.txt), one family at one width for
  * everything. It runs small and light for its size next to the Archivo the boards were drawn in, so every size is
  * drawn 14% larger (line heights, which place things, stay), nothing is lighter than 500, and tight tracking is eased.
  */

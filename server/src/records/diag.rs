@@ -320,7 +320,7 @@ pub struct Diag {
     history: Option<history::History>,
 }
 
-/// The fields of the Core Player report kept (`playback::player::diag`). Anything else a
+/// The fields of the Core Player report kept (`playback::player::report`). Anything else a
 /// client sends is dropped.
 const NUMBERS: &[&str] = &[
     "age_ms",
@@ -852,7 +852,7 @@ pub fn summary(v: &Value) -> String {
 }
 
 /// Attempt `id`'s app events (from `/api/v2/diag`) as a scenario Core Player's tests replay
-/// (`playback::player::diag::parse_scenario`): its commands as steps, everything else (the
+/// (`playback::player::report::parse_scenario`): its commands as steps, everything else (the
 /// outcome, stalls, network trouble, errors) as comments. None: no such attempt.
 pub fn scenario(v: &Value, id: &str) -> Option<String> {
     const COMMANDS: &[&str] = &[

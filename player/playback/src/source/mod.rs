@@ -3,16 +3,16 @@
 //! Over HTTP the player fetches a file's bytes and demuxes them itself. Over the Protocol the
 //! server demuxes, and sends only the packets of the tracks the player plays, already in
 //! order and stamped with the seek they belong to (`shared::protocol`). A seek is one message on the
-//! open connection instead of new range requests, and the client (`server`) is a `Demuxer`
+//! open connection instead of new range requests, and the client (`protocol_client`) is a `Demuxer`
 //! like any container, so the player above it doesn't change.
 //!
 //! `core://host:port/Movies/A Film (2024)/A Film (2024).mkv` names a file under the
 //! server's library root (percent-escapes allowed). The `Authorization` header in
 //! `HttpOptions::headers` is sent as the key.
 
-mod server;
+mod protocol_client;
 
-pub use server::{ProtocolDemuxer, ProtocolSource};
+pub use protocol_client::{ProtocolDemuxer, ProtocolSource};
 
 use shared::bytes::{HttpOptions, Source};
 use shared::container::{self, Demuxer};

@@ -29,7 +29,7 @@ private const val ASK_AGAIN_MS = 5_000L
 private val NONE = ScrubIndex(10_000, 0, null)
 
 /**
- * The scrub pictures of what's playing (the server's thumbs.rs makes them). The whole file is
+ * The scrub pictures of what's playing (the server makes them: server/src/pictures/making.rs). The whole file is
  * downloaded once and pictures are read out of it locally, so scrubbing never waits on the network.
  * While the server is still making them, it is asked again now and then for what is new.
  *

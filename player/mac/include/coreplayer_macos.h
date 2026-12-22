@@ -1,5 +1,5 @@
 /*
- * Core Player on macOS: the C API the SwiftUI app (macos/) drives.
+ * Core Player on macOS: the C API the SwiftUI app (apps/mac) drives.
  *
  * A `CorePlayer` is made once per player window (`core_player_create`) with callbacks into the
  * app, then opens films (`core_player_open`, or `core_player_open_prepared` with a head start).

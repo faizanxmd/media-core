@@ -1,5 +1,5 @@
 //! Core Player on macOS: the C API behind `include/coreplayer_macos.h`, which the SwiftUI app
-//! (`macos/`) links as `libcoreplayer_macos.a`.
+//! (`apps/mac`) links as `libcoreplayer_macos.a`.
 //!
 //! The app makes a player with callbacks, then opens films with a URL, the device key and its
 //! language choices. Pictures are decoded by VideoToolbox and handed back as CVPixelBuffers

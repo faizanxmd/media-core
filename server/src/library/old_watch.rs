@@ -1,5 +1,6 @@
-//! Watch progress: the one record every app reads (the first server's rules, same
-//! `watch.json`).
+//! Watch progress as the first server kept it, in `watch.json`. The library database holds it
+//! now (`watch`); this reads the old files once to bring them in, and carries a profile's
+//! progress in the old shape for the answers the apps read.
 //!
 //! An item is in exactly one of three states: not started (pos 0, not watched), part-way
 //! (pos > 0, not watched) or finished (pos 0, watched). A rewatch is part-way again; `plays`

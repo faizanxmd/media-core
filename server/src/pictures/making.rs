@@ -1,17 +1,17 @@
 //! Scrub thumbnail strips from any byte source, local or cloud, read with our own demuxers.
 //!
-//! the first maker hands ffmpeg a file path and lets it seek and demux the film once per batch.
+//! The first maker handed ffmpeg a file path and let it seek and demux the film once per batch.
 //! That can't work for a cloud file (ffmpeg would download it through its own HTTP client,
 //! past our cache and the playback gate), and it parses the container twice. Here the film is
 //! opened as a `shared::bytes::Source` (a local `FileSource`, or a cloud cache), the main
-//! video track's keyframe index is read with `coreplayer`'s demuxer, and only the picked
+//! video track's keyframe index is read with `shared`'s demuxer, and only the picked
 //! keyframe packets are read: one seek and a packet or two each. ffmpeg then only decodes:
 //! a batch of keyframes goes down one pipe as a raw elementary stream (H.264 / HEVC / MPEG-2)
 //! or IVF (AV1 / VP9), and JPEGs come back.
 //!
-//! What comes out is byte-for-byte what the first maker writes (`MCT2`, made by
+//! What comes out is byte-for-byte what the first maker wrote (`MCT2`, made by
 //! `strip::encode_mct2`, with the same picking rule, 320 px wide pictures, `-q:v 8`), so the
-//! apps' `OldStrips.kt` reads it unchanged; `mct2_to_mct1` serves apps that only know `MCT1`.
+//! apps' `Thumbs.kt` reads it unchanged; `mct2_to_mct1` serves apps that only know `MCT1`.
 //!
 //! Framing each keyframe so it decodes alone:
 //! - H.264: length-prefixed NAL units become start codes, with the avcC's SPS/PPS before

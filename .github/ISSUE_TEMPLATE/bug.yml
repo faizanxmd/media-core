@@ -16,13 +16,13 @@ body:
     id: version
     attributes:
       label: Versions
-      description: "`media-core-engine version`, and the app's version from its settings if it's an app problem"
+      description: "`core-engine --version`, and the app's version from its settings if it's an app problem"
     validations:
       required: true
   - type: textarea
-    id: doctor
+    id: diag
     attributes:
-      label: Output of `media-core-engine doctor --json`
+      label: Output of `core-engine diag --json`
       description: Check it for anything you'd rather not share (names, paths) before posting.
       render: json
   - type: textarea

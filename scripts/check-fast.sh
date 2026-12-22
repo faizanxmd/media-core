@@ -29,7 +29,7 @@ for c in "${crates[@]}"; do
   run "clippy $c" cargo clippy -q -p "$c" --all-targets -- -D warnings
   run "unit tests $c" cargo test -q -p "$c" --lib
 done
-# Integration tests named after the touched files (diag.rs -> "diag", v2.rs -> "v2_" ...).
+# Integration tests named after the touched files (diag.rs -> "diag", pace.rs -> "pace" ...).
 words=$(grep -E '^(player/playback|server)/(src|tests)/.*\.rs$' <<<"$changed" | xargs -r -n1 basename | sed 's/\.rs$//' | grep -vE '^(lib|mod|main)$' | sort -u)
 for w in $words; do
   for c in playback server; do
