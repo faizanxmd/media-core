@@ -93,7 +93,7 @@ fn restore_committed_progress_and_device_access_during_a_write(
         .current_dir(&restore)
         .status()?;
     assert!(unpack.success());
-    assert!(!restore.join("data/v2/telemetry.db").exists());
+    assert!(!restore.join("data/v2/journal.db").exists());
     assert!(!restore.join("data/v2/library.db-wal").exists());
     assert!(restore.join("data/watch.json").is_file());
     let app = open(&restore);

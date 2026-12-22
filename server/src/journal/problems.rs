@@ -1,14 +1,22 @@
 //! What went wrong lately, in plain words, for the web page: a download that failed, a film that
-//! wouldn't open, TMDB out of reach. The newest `KEEP` are kept in `<state>/events.json`.
+//! wouldn't open, TMDB out of reach. The newest `KEEP` outlive a restart.
 
-use crate::disk::save_whole;
+use super::book::Book;
 use crate::journal::lock;
 use crate::json::{self, Value};
+use rusqlite::params;
 use std::collections::VecDeque;
-use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 const KEEP: usize = 100;
+/// The same problem again within this many seconds only moves to the top.
+const AGAIN: i64 = 60;
+
+pub const TABLES: &str = "
+CREATE TABLE IF NOT EXISTS problems(
+  at INTEGER NOT NULL, kind TEXT NOT NULL, message TEXT NOT NULL);
+";
 
 /// One problem: when, what part of the server (`download`, `stream`, `library`, `tmdb`), and
 /// what happened.
@@ -29,63 +37,57 @@ impl Problem {
     }
 }
 
+/// The default one forgets everything with the server.
+#[derive(Default)]
 pub struct Problems {
-    path: Option<PathBuf>,
+    book: Arc<Book>,
     list: Mutex<VecDeque<Problem>>,
 }
 
 impl Problems {
-    pub fn load(state: Option<&Path>) -> Problems {
-        let path = state.map(|s| s.join("events.json"));
-        let list = path
-            .as_deref()
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .and_then(|s| json::parse(&s).ok())
-            .map(|v| {
-                v.get("events")
-                    .map(Value::arr)
-                    .unwrap_or_default()
-                    .iter()
-                    .map(|e| Problem {
-                        at: e.n("at") as i64,
-                        kind: e.s("kind").to_string(),
-                        message: e.s("message").to_string(),
-                    })
-                    .filter(|e| !e.message.is_empty())
-                    .collect()
+    pub fn kept_in(book: Arc<Book>) -> Problems {
+        let sql = "SELECT at, kind, message FROM problems ORDER BY rowid DESC";
+        let list = book.find(sql, [], |r| {
+            Ok(Problem {
+                at: r.get(0)?,
+                kind: r.get(1)?,
+                message: r.get(2)?,
             })
-            .unwrap_or_default();
+        });
         Problems {
-            path,
-            list: Mutex::new(list),
+            book,
+            list: Mutex::new(list.into()),
         }
     }
 
-    /// Notes a problem. The same message again within a minute only moves it to the top.
     pub fn add(&self, kind: &str, message: impl Into<String>) {
-        let message = message.into();
-        let at = crate::unix_now();
-        let mut l = lock(&self.list);
-        if let Some(i) = l
-            .iter()
-            .position(|e| e.kind == kind && e.message == message && at - e.at < 60)
-        {
-            l.remove(i);
-        }
-        l.push_front(Problem {
-            at,
+        self.note(Problem {
+            at: crate::unix_now(),
             kind: kind.to_string(),
-            message,
+            message: message.into(),
         });
+    }
+
+    fn note(&self, p: Problem) {
+        let mut l = lock(&self.list);
+        l.retain(|e| e.kind != p.kind || e.message != p.message || p.at - e.at >= AGAIN);
+        l.push_front(p.clone());
         l.truncate(KEEP);
-        if let Some(p) = &self.path {
-            let mut root = Value::obj();
-            root.push(
-                "events",
-                Value::Arr(l.iter().map(Problem::to_json).collect()),
-            );
-            let _ = save_whole(p, root.to_json().as_bytes());
-        }
+        self.book.write(move |db| {
+            db.execute(
+                "DELETE FROM problems WHERE kind = ?1 AND message = ?2 AND ?3 - at < ?4",
+                params![p.kind, p.message, p.at, AGAIN],
+            )?;
+            db.execute(
+                "INSERT INTO problems(at, kind, message) VALUES (?1, ?2, ?3)",
+                params![p.at, p.kind, p.message],
+            )?;
+            db.execute(
+                "DELETE FROM problems WHERE rowid NOT IN
+                 (SELECT rowid FROM problems ORDER BY rowid DESC LIMIT ?1)",
+                [KEEP as i64],
+            )
+        });
     }
 
     /// Newest first.
@@ -94,10 +96,30 @@ impl Problems {
     }
 
     pub fn clear(&self) {
-        lock(&self.list).clear();
-        if let Some(p) = &self.path {
-            let _ = std::fs::remove_file(p);
+        let mut l = lock(&self.list);
+        l.clear();
+        self.book.write(|db| db.execute("DELETE FROM problems", []));
+    }
+
+    /// Takes in the list an older server kept in a file of its own, once.
+    pub fn take_in(&self, file: &Path) {
+        let Ok(text) = std::fs::read_to_string(file) else {
+            return;
+        };
+        if !self.book.is_open() {
+            return;
         }
+        let old = json::parse(&text).unwrap_or(Value::Null);
+        let old = old.get("events").map(Value::arr).unwrap_or_default();
+        for e in old.iter().rev().filter(|e| !e.s("message").is_empty()) {
+            self.note(Problem {
+                at: e.n("at") as i64,
+                kind: e.s("kind").to_string(),
+                message: e.s("message").to_string(),
+            });
+        }
+        self.book.catch_up();
+        let _ = std::fs::remove_file(file);
     }
 }
 
@@ -108,25 +130,39 @@ mod tests {
     #[test]
     fn keeps_newest_first_folds_repeats_and_survives_a_restart() {
         let dir = crate::journal::test_folder();
-        let ev = Problems::load(Some(&dir));
+        let open = || Problems::kept_in(Arc::new(Book::open(&dir)));
+        let ev = open();
+        // What an older server left.
+        let file = dir.join("events.json");
+        let old = r#"{"events":[{"at":20,"kind":"tmdb","message":"newer"},
+                                {"at":10,"kind":"tmdb","message":"older"}]}"#;
+        std::fs::write(&file, old).unwrap();
+        ev.take_in(&file);
+        assert!(!file.exists());
         ev.add("download", "Dune: link expired");
         ev.add("stream", "Arrival: file is missing");
         ev.add("download", "Dune: link expired");
         let l = ev.list();
-        assert_eq!(l.len(), 2);
-        assert_eq!(l[0].message, "Dune: link expired");
-        let again = Problems::load(Some(&dir));
-        assert_eq!(again.list().len(), 2);
-        assert_eq!(again.list()[0].message, "Dune: link expired");
-        again.clear();
-        assert!(Problems::load(Some(&dir)).list().is_empty());
-        // Cap enforcement (in-memory to avoid 150 redundant fsyncs).
-        let mem = Problems::load(None);
+        let said: Vec<&str> = l.iter().map(|p| p.message.as_str()).collect();
+        let want = [
+            "Dune: link expired",
+            "Arrival: file is missing",
+            "newer",
+            "older",
+        ];
+        assert_eq!(said, want);
+        ev.book.catch_up();
+        assert_eq!(open().list(), l);
         for i in 0..150 {
-            mem.add("library", format!("problem {i}"));
+            ev.add("library", format!("problem {i}"));
         }
-        assert_eq!(mem.list().len(), KEEP);
-        assert_eq!(mem.list()[0].message, "problem 149");
+        assert_eq!(ev.list().len(), KEEP);
+        assert_eq!(ev.list()[0].message, "problem 149");
+        ev.book.catch_up();
+        assert_eq!(open().list(), ev.list());
+        ev.clear();
+        ev.book.catch_up();
+        assert!(open().list().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

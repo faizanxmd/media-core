@@ -209,7 +209,7 @@ fn cloud_film(s: &Setup) -> Value {
         .unwrap_or_else(|| panic!("no TorBox film: {}", movies.to_json()))
 }
 
-fn wait_until(what: &str, secs: u64, f: impl Fn() -> bool) {
+fn wait_until(what: &str, secs: u64, mut f: impl FnMut() -> bool) {
     let t = Instant::now();
     while !f() {
         assert!(t.elapsed() < Duration::from_secs(secs), "{what}");
@@ -450,7 +450,7 @@ fn every_stream_holds_the_playback_gate() {
     );
     assert!(r.body == s.padded.bytes(1000, 200_999));
     // The HTTP plays are in diagnostics as one record: requests folded, downloads left out.
-    let d = get(s.api(), "/api/v2/diag", Some(ADMIN)).json();
+    let d = get(s.api(), "/api/v2/journal/plays", Some(ADMIN)).json();
     let http: Vec<Value> = d
         .get("engine_only")
         .unwrap()
@@ -1264,8 +1264,8 @@ fn a_players_report_joins_the_servers_record_in_diagnostics() {
     let r = post_json(s.api(), "/api/v1/diag", Some(KEY), &report(false));
     assert_eq!(r.status, 200, "{}", r.text());
     // Players may report; only the admin reads.
-    assert_eq!(get(s.api(), "/api/v2/diag", Some(KEY)).status, 403);
-    let d = get(s.api(), "/api/v2/diag", Some(ADMIN)).json();
+    assert_eq!(get(s.api(), "/api/v2/journal/plays", Some(KEY)).status, 403);
+    let d = get(s.api(), "/api/v2/journal/plays", Some(ADMIN)).json();
     let live = d.get("live").unwrap().arr();
     assert_eq!(live.len(), 1, "{}", d.to_json());
     assert_eq!(live[0].s("device"), "d_tv");
@@ -1300,7 +1300,7 @@ fn a_players_report_joins_the_servers_record_in_diagnostics() {
     let r = post_json(s.api(), "/api/v1/diag", Some(KEY), &last);
     assert_eq!(r.status, 200);
     wait_until("the engine closed the connection", 5, || {
-        let d = get(s.api(), "/api/v2/diag", Some(ADMIN)).json();
+        let d = get(s.api(), "/api/v2/journal/plays", Some(ADMIN)).json();
         let recent = d.get("recent").unwrap().arr().to_vec();
         recent.len() == 1
             && recent[0].get("client").unwrap().s("outcome") == "closed"
@@ -1314,15 +1314,18 @@ fn a_players_report_joins_the_servers_record_in_diagnostics() {
 }
 
 #[test]
-fn telemetry_is_admin_only_opt_in_for_viewing_and_deletes_at_once() {
+fn the_journal_is_admin_only_opt_in_for_viewing_and_deletes_at_once() {
     let s = setup(true, |_| {});
     let a = s.api();
     let id = cloud_film(&s).s("id").to_string();
     let profile = s.core.app().profile_id(None).unwrap();
-    for path in ["/api/v2/telemetry", "/api/v2/telemetry/viewing?profile=x"] {
+    for path in [
+        "/api/v2/journal/health",
+        "/api/v2/journal/viewing?profile=x",
+    ] {
         assert_eq!(get(a, path, Some(KEY)).status, 403, "{path}");
     }
-    let h = get(a, "/api/v2/telemetry", Some(ADMIN)).json();
+    let h = get(a, "/api/v2/journal/health", Some(ADMIN)).json();
     assert_eq!(h.get("enabled").unwrap().bool(), Some(true));
     assert_eq!(
         h.get("settings")
@@ -1353,7 +1356,7 @@ fn telemetry_is_admin_only_opt_in_for_viewing_and_deletes_at_once() {
     let viewing = || {
         get(
             a,
-            &format!("/api/v2/telemetry/viewing?profile={profile}"),
+            &format!("/api/v2/journal/viewing?profile={profile}"),
             Some(ADMIN),
         )
         .json()
@@ -1362,11 +1365,11 @@ fn telemetry_is_admin_only_opt_in_for_viewing_and_deletes_at_once() {
     finish("s1");
     assert!(viewing().get("titles").unwrap().arr().is_empty());
     let on = format!(r#"{{"profile":"{profile}","viewing":true}}"#);
-    let r = post_json(a, "/api/v2/telemetry/settings", Some(ADMIN), &on);
+    let r = post_json(a, "/api/v2/journal/settings", Some(ADMIN), &on);
     assert_eq!(r.status, 200, "{}", r.text());
     let r = post_json(
         a,
-        "/api/v2/telemetry/settings",
+        "/api/v2/journal/settings",
         Some(ADMIN),
         r#"{"profile":"nobody","viewing":true}"#,
     );
@@ -1415,7 +1418,7 @@ fn telemetry_is_admin_only_opt_in_for_viewing_and_deletes_at_once() {
     let rep = r#"{"attempt":"abcdef0123456789","platform":"tv","app_version":"9.9","report":{"outcome":"failed_start","cause":"unknown","path":"x"}}"#;
     assert_eq!(post_json(a, "/api/v1/diag", Some(KEY), rep).status, 200);
     s.core.app().journal.book.catch_up();
-    let h = get(a, "/api/v2/telemetry", Some(ADMIN));
+    let h = get(a, "/api/v2/journal/health", Some(ADMIN));
     assert!(!h.text().contains("\"x\""), "{}", h.text());
     let hj = h.json();
     let g = &hj.get("groups").unwrap().arr()[0];
@@ -1424,7 +1427,7 @@ fn telemetry_is_admin_only_opt_in_for_viewing_and_deletes_at_once() {
 
     let del = format!(r#"{{"what":"viewing","profile":"{profile}"}}"#);
     assert_eq!(
-        post_json(a, "/api/v2/telemetry/delete", Some(ADMIN), &del).status,
+        post_json(a, "/api/v2/journal/delete", Some(ADMIN), &del).status,
         200
     );
     assert!(viewing().get("titles").unwrap().arr().is_empty());
@@ -1433,7 +1436,7 @@ fn telemetry_is_admin_only_opt_in_for_viewing_and_deletes_at_once() {
     assert_eq!(
         post_json(
             a,
-            "/api/v2/telemetry/delete",
+            "/api/v2/journal/delete",
             Some(ADMIN),
             r#"{"what":"everything"}"#
         )
@@ -1465,7 +1468,7 @@ fn an_attempt_that_went_quiet_is_kept_once_and_its_late_final_report_replaces_it
     assert!(app.journal.write_lost(later));
     assert!(!app.journal.write_lost(later));
     app.journal.book.catch_up();
-    let h = get(a, "/api/v2/telemetry", Some(ADMIN)).json();
+    let h = get(a, "/api/v2/journal/health", Some(ADMIN)).json();
     assert_eq!(h.n("unfinished"), 1.0, "{}", h.to_json());
     assert_eq!(h.n("write_failures"), 0.0);
 
@@ -1475,8 +1478,8 @@ fn an_attempt_that_went_quiet_is_kept_once_and_its_late_final_report_replaces_it
         200
     );
     app.journal.book.catch_up();
-    assert_eq!(get(a, "/api/v2/telemetry/attempts", Some(KEY)).status, 403);
-    let v = get(a, "/api/v2/telemetry/attempts?days=7", Some(ADMIN)).json();
+    assert_eq!(get(a, "/api/v2/journal/attempts", Some(KEY)).status, 403);
+    let v = get(a, "/api/v2/journal/attempts?days=7", Some(ADMIN)).json();
     let rows = v.get("attempts").unwrap().arr();
     assert_eq!(rows.len(), 1, "{}", v.to_json());
     let r = &rows[0];
@@ -1498,17 +1501,17 @@ fn an_attempt_that_went_quiet_is_kept_once_and_its_late_final_report_replaces_it
     // Not reported: left out, not 0.
     assert!(r.get("frames_dropped").is_none() && r.get("video_decoder").is_none());
     assert!(r.get("path").is_none() && !v.to_json().contains("\"x\""));
-    let h = get(a, "/api/v2/telemetry", Some(ADMIN)).json();
+    let h = get(a, "/api/v2/journal/health", Some(ADMIN)).json();
     assert_eq!(h.n("unfinished"), 0.0);
 
     let r = post_json(
         a,
-        "/api/v2/telemetry/delete",
+        "/api/v2/journal/delete",
         Some(ADMIN),
         r#"{"what":"diagnostics"}"#,
     );
     assert_eq!(r.status, 200, "{}", r.text());
-    let v = get(a, "/api/v2/telemetry/attempts", Some(ADMIN)).json();
+    let v = get(a, "/api/v2/journal/attempts", Some(ADMIN)).json();
     assert!(v.get("attempts").unwrap().arr().is_empty());
     drop(s.lib);
 }
@@ -1522,6 +1525,13 @@ fn a_played_cloud_film_gets_its_scrub_strip_without_another_download() {
     let strip = s.state.join(format!("v2/thumbs/{file_id}.bin"));
     assert!(!strip.exists());
 
+    // The server reads each film's header by itself; that is over first, and remembered.
+    let known = s.state.join("v2/torbox-enrich.json");
+    wait_until("both films looked into", 20, || {
+        let known = std::fs::read_to_string(&known).unwrap_or_default();
+        known.matches("\"media\"").count() == 2
+    });
+
     // Watched through to the end of the clip.
     let mut d = ProtocolDemuxer::open(&s.core.url(&cloud), opts(KEY)).unwrap();
     let duration = d.info().duration.unwrap();
@@ -1532,11 +1542,17 @@ fn a_played_cloud_film_gets_its_scrub_strip_without_another_download() {
     }
     drop(d);
     wait_until("the cloud stream let go", 5, || !app.activity.is_playing());
-    let asked = s._cdn.asked.lock().unwrap().len();
+    // What was already asked for still arrives.
+    let count = || s._cdn.asked.lock().unwrap().len();
+    let mut asked = count();
+    wait_until("nothing more was asked for", 20, || {
+        std::thread::sleep(Duration::from_millis(300));
+        std::mem::replace(&mut asked, count()) == count()
+    });
 
     // The keyframes it read become the strip; nothing more is asked of the CDN.
     assert!(app.scrub.capture.flush(Duration::from_secs(60)));
-    assert_eq!(s._cdn.asked.lock().unwrap().len(), asked);
+    assert_eq!(count(), asked);
     let bin = std::fs::read(&strip).expect("a strip from playback");
     let src: shared::bytes::Source =
         Arc::new(shared::bytes::FileSource::open(data("clip.mkv").to_str().unwrap()).unwrap());

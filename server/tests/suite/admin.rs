@@ -296,15 +296,15 @@ fn playing_problems_machine_and_release() {
     };
     assert!(ProtocolDemuxer::open(&s.core.url(film), wrong).is_err());
     let t = Instant::now();
-    let events = loop {
-        let e = get(a, "/api/events", Some(ADMIN)).json();
-        if !e.get("events").unwrap().arr().is_empty() || t.elapsed() > Duration::from_secs(5) {
+    let problems = loop {
+        let e = get(a, "/api/v2/journal/problems", Some(ADMIN)).json();
+        if !e.get("problems").unwrap().arr().is_empty() || t.elapsed() > Duration::from_secs(5) {
             break e;
         }
         std::thread::sleep(Duration::from_millis(20));
     };
-    let list = events.get("events").unwrap().arr();
-    assert_eq!(list.len(), 1, "{}", events.to_json());
+    let list = problems.get("problems").unwrap().arr();
+    assert_eq!(list.len(), 1, "{}", problems.to_json());
     assert_eq!(list[0].s("kind"), "stream");
     assert!(
         list[0].s("message").contains("Gone"),
@@ -312,12 +312,12 @@ fn playing_problems_machine_and_release() {
         list[0].s("message")
     );
     assert_eq!(
-        post_json(a, "/api/events/clear", Some(ADMIN), "{}").status,
+        post_json(a, "/api/v2/journal/problems/clear", Some(ADMIN), "{}").status,
         200
     );
-    assert!(get(a, "/api/events", Some(ADMIN))
+    assert!(get(a, "/api/v2/journal/problems", Some(ADMIN))
         .json()
-        .get("events")
+        .get("problems")
         .unwrap()
         .arr()
         .is_empty());
@@ -556,15 +556,15 @@ fn diag_exposes_paused_thumb_checkpoint_and_thumbs_endpoint_serves_partial_strip
     }
     std::fs::write(&cp, &raw).unwrap();
 
-    // /api/v2/diag reports the 64/690 checkpoint with partial_available = true.
-    let diag_resp = get(a, "/api/v2/diag", Some(ADMIN));
+    // /api/v2/journal/plays reports the 64/690 checkpoint with partial_available = true.
+    let diag_resp = get(a, "/api/v2/journal/plays", Some(ADMIN));
     assert_eq!(diag_resp.status, 200);
     let diag = diag_resp.json();
     let jobs = diag.get("thumbs").unwrap().get("jobs").unwrap().arr();
     let j = jobs
         .iter()
         .find(|j| j.s("file_id") == file.id)
-        .expect("checkpoint visible in /api/v2/diag thumbs");
+        .expect("checkpoint visible in /api/v2/journal/plays thumbs");
     assert_eq!(
         (j.n("done"), j.n("total"), j.n("frames")),
         (64.0, 690.0, 64.0)

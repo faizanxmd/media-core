@@ -45,8 +45,12 @@ impl Journal {
     pub fn open(state: Option<&Path>) -> Journal {
         let book = state.map(|s| Book::open(&s.join("v2"))).unwrap_or_default();
         let book = Arc::new(book);
+        let problems = Problems::kept_in(book.clone());
+        if let Some(s) = state {
+            problems.take_in(&s.join("events.json"));
+        }
         Journal {
-            problems: Arc::new(Problems::load(state)),
+            problems: Arc::new(problems),
             plays: Arc::new(Plays::kept_in(book.clone())),
             habits: Habits::new(book.clone()),
             book,

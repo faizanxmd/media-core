@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- The server's records are one Journal now: recent problems, playback health and settings live in `v2/journal.db` and `v2/journal.json`. What an older server kept moves over by itself at the first start. The manager's addresses for them are under `/api/v2/journal/`.
 - A second jump right after a first one no longer now and then ends in an error instead of moving.
 - Web manager: when the AI's second look at the releases fails, its first choice no longer lands on the wrong release. Written preferences read without the AI understand "no 4K" and "2.39:1", and the AI can help with searches when TorBox isn't set up.
 - Films get onto the server one way now: "keep on server" for a TorBox film. Downloading web links, magnets and archives is gone from the server, the web page, the phone and the Mac, and aria2 and 7z aren't needed any more. `--aria2-url` and `--aria2-secret` are gone too: take them out of the service before upgrading.

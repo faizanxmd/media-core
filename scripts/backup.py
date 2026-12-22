@@ -48,7 +48,7 @@ def backup(state, config):
             tar.add(database, "data/v2/library.db")
             add_files(tar, state, "data", [
                 "profiles.json", "settings.json", "watch.json", "watch-*.json",
-                "intros.json", "state.json", "tmdb/matches.json", "v2/telemetry.json",
+                "intros.json", "state.json", "tmdb/matches.json", "v2/journal.json",
                 "devices.json", "tmdb.key", "torbox.key", "deepseek.key",
             ])
             add_files(tar, config, "config", ["devices.json", "engine.env", "tmdb.key"])

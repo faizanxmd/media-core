@@ -233,7 +233,7 @@ pub fn profile_rename(ask: &Ask) -> Answer {
 }
 
 /// Deletes a profile. Its viewing history stops being collected, then goes with it. The
-/// profile is gone either way; a failure there says so, and `telemetry/delete` can retry
+/// profile is gone either way; a failure there says so, and `journal/delete` can retry
 /// with the same id.
 pub fn profile_delete(ask: &Ask) -> Answer {
     let id = ask.parts[0];

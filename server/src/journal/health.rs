@@ -377,13 +377,13 @@ fn warnings(plays: &[Played], compared: &[Value], dropped: i64, refused: i64) ->
     if dropped > 0 {
         warn(
             "",
-            format!("{dropped} telemetry rows dropped (the disk was slow)"),
+            format!("{dropped} journal lines dropped (the disk was slow)"),
         );
     }
     if refused > 0 {
         warn(
             "err",
-            format!("{refused} telemetry rows not saved (the database refused them)"),
+            format!("{refused} journal lines not saved (the database refused them)"),
         );
     }
     out

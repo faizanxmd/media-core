@@ -1,12 +1,12 @@
-//! The one place that writes the Journal to disk: `<state>/v2/telemetry.db`, and what to keep
-//! and for how long in `telemetry.json`.
+//! The one place that writes the Journal to disk: `<state>/v2/journal.db`, and what to keep
+//! and for how long in `journal.json`.
 //!
 //! Lines go through a queue of a fixed length to one thread. When it is full the line is
 //! dropped and counted, so a slow disk never holds up a film. Lines the database refused are
 //! counted too. Old lines go by themselves; deleting waits for the database and says whether
 //! it worked.
 
-use super::{habits, health, keeping, lock, today};
+use super::{habits, health, keeping, lock, problems, today};
 use crate::json::{self, Value};
 use rusqlite::{Connection, OpenFlags, Params, Row};
 use std::path::{Path, PathBuf};
@@ -128,7 +128,7 @@ impl Refused {
     fn note(&self, lines: u64, e: &rusqlite::Error) {
         self.lines.fetch_add(lines, Ordering::Relaxed);
         *lock(&self.why) = e.to_string();
-        eprintln!("core-engine: telemetry write: {e}");
+        eprintln!("core-engine: journal write: {e}");
     }
 }
 
@@ -149,22 +149,23 @@ impl Book {
             folder: Some(folder.to_path_buf()),
             ..Book::default()
         };
-        let settings = Settings::load(&folder.join("telemetry.json")).unwrap_or_default();
+        take_over(folder);
+        let settings = Settings::load(&folder.join("journal.json")).unwrap_or_default();
         book.settings = Mutex::new(settings.clone());
         let opened = std::fs::create_dir_all(folder)
             .map_err(|e| e.to_string())
-            .and_then(|()| prepare(&folder.join("telemetry.db")).map_err(|e| e.to_string()));
+            .and_then(|()| prepare(&folder.join("journal.db")).map_err(|e| e.to_string()));
         let db = match opened {
             Ok(db) => db,
             Err(e) => {
-                eprintln!("core-engine: telemetry off: {e}");
+                eprintln!("core-engine: journal off: {e}");
                 return book;
             }
         };
         let (tx, rx) = sync_channel(QUEUE);
         let refused = book.refused.clone();
         let spawned = std::thread::Builder::new()
-            .name("core-engine-telemetry".into())
+            .name("core-engine-journal".into())
             .spawn(move || writer(&db, &rx, settings, &refused));
         book.writer = spawned.ok().map(|_| tx);
         book
@@ -217,10 +218,10 @@ impl Book {
             job = match tx.try_send(job) {
                 Ok(()) => return Ok(()),
                 Err(TrySendError::Disconnected(_)) => {
-                    return Err("the telemetry writer has stopped".into())
+                    return Err("the journal's writer has stopped".into())
                 }
                 Err(TrySendError::Full(_)) if Instant::now() >= until => {
-                    return Err("the telemetry queue is full".into())
+                    return Err("too much waits to be written in the journal".into())
                 }
                 Err(TrySendError::Full(job)) => job,
             };
@@ -242,12 +243,12 @@ impl Book {
         settings.change(asked)?;
         if let Some(folder) = &self.folder {
             let text = settings.to_json().to_json();
-            crate::disk::save_whole(&folder.join("telemetry.json"), text.as_bytes())
-                .map_err(|e| format!("couldn't save telemetry settings: {e}"))?;
+            crate::disk::save_whole(&folder.join("journal.json"), text.as_bytes())
+                .map_err(|e| format!("couldn't save what the journal keeps: {e}"))?;
         }
         *lock(&self.settings) = settings.clone();
         if let Err(e) = self.insist(Job::Tidy(settings)) {
-            eprintln!("core-engine: telemetry settings: {e}");
+            eprintln!("core-engine: journal settings: {e}");
         }
         Ok(())
     }
@@ -257,7 +258,7 @@ impl Book {
         if !self.is_open() {
             // A database that can't be opened may well hold lines from before.
             return match self.folder {
-                Some(_) => Err("telemetry database unavailable".into()),
+                Some(_) => Err("the journal can't be opened".into()),
                 None => Ok(()),
             };
         }
@@ -270,7 +271,7 @@ impl Book {
         self.insist(Job::Delete(what, done))?;
         wait.recv_timeout(DELETE_WAIT)
             .unwrap_or_else(|_| Err("the database didn't answer".into()))
-            .map_err(|e| format!("couldn't delete telemetry: {e}"))
+            .map_err(|e| format!("couldn't delete from the journal: {e}"))
     }
 
     /// What `sql` finds, each row through `read`; nothing when there is no reading it.
@@ -285,22 +286,41 @@ impl Book {
         };
         let look = || {
             let flags = OpenFlags::SQLITE_OPEN_READ_ONLY;
-            let db = Connection::open_with_flags(folder.join("telemetry.db"), flags)?;
+            let db = Connection::open_with_flags(folder.join("journal.db"), flags)?;
             db.busy_timeout(Duration::from_secs(2))?;
             let mut asked = db.prepare(sql)?;
             let found = asked.query_map(with, read)?;
             found.collect::<rusqlite::Result<Vec<T>>>()
         };
         look().unwrap_or_else(|e| {
-            eprintln!("core-engine: telemetry read: {e}");
+            eprintln!("core-engine: journal read: {e}");
             Vec::new()
         })
+    }
+}
+
+/// An older server called the Journal's files `telemetry`: gives them their new name, once.
+/// The database goes last, so that a server stopped halfway carries on here the next time.
+fn take_over(folder: &Path) {
+    if folder.join("journal.db").exists() {
+        return;
+    }
+    for end in ["json", "db-wal", "db-shm", "db"] {
+        let old = folder.join(format!("telemetry.{end}"));
+        if !old.exists() {
+            continue;
+        }
+        if let Err(e) = std::fs::rename(&old, folder.join(format!("journal.{end}"))) {
+            eprintln!("core-engine: {}: {e}", old.display());
+            return;
+        }
     }
 }
 
 fn prepare(path: &Path) -> rusqlite::Result<Connection> {
     let db = Connection::open(path)?;
     db.busy_timeout(Duration::from_secs(5))?;
+    db.execute_batch(problems::TABLES)?;
     db.execute_batch(keeping::TABLES)?;
     db.execute_batch(habits::TABLES)?;
     health::make_table(&db)?;
@@ -433,7 +453,7 @@ mod tests {
     fn refused_lines_are_counted_and_a_failed_deletion_says_so() {
         let dir = test_folder();
         let book = Book::open(&dir);
-        Connection::open(dir.join("telemetry.db"))
+        Connection::open(dir.join("journal.db"))
             .unwrap()
             .execute_batch("DROP TABLE attempts; DROP TABLE prefs;")
             .unwrap();
@@ -450,7 +470,7 @@ mod tests {
         let e = book.delete(false, true, Some("p1")).unwrap_err();
         assert!(e.contains("prefs"), "{e}");
         // A database that can't be opened may still hold lines; without a folder there are none.
-        let shut = Book::open(&dir.join("telemetry.db"));
+        let shut = Book::open(&dir.join("journal.db"));
         assert!(shut.delete(true, true, None).is_err());
         assert_eq!(Book::default().delete(true, true, None), Ok(()));
         let _ = std::fs::remove_dir_all(&dir);

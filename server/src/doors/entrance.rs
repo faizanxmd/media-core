@@ -130,16 +130,18 @@ pub const DOORS: &[Door] = &[
     get("/api/system", Admin, health::system),
     get("/api/tools", Admin, health::tools),
     get("/api/playing", Admin, health::playing),
-    get("/api/events", Admin, health::events),
-    post("/api/events/clear", Admin, health::events_clear),
     get("/api/v2/cache", Admin, health::cache),
     post("/api/v2/cache/evict", Admin, health::cache_evict),
-    get("/api/v2/diag", Admin, health::diagnostics),
-    get("/api/v2/telemetry", Admin, health::telemetry),
-    get("/api/v2/telemetry/attempts", Admin, health::attempts),
-    get("/api/v2/telemetry/viewing", Admin, health::viewing),
-    post("/api/v2/telemetry/settings", Admin, health::telemetry_settings),
-    post("/api/v2/telemetry/delete", Admin, health::telemetry_delete),
+
+    // What the Journal says
+    get("/api/v2/journal/problems", Admin, health::problems),
+    post("/api/v2/journal/problems/clear", Admin, health::problems_clear),
+    get("/api/v2/journal/plays", Admin, health::plays),
+    get("/api/v2/journal/health", Admin, health::plays_health),
+    get("/api/v2/journal/attempts", Admin, health::attempts),
+    get("/api/v2/journal/viewing", Admin, health::viewing),
+    post("/api/v2/journal/settings", Admin, health::journal_settings),
+    post("/api/v2/journal/delete", Admin, health::journal_delete),
 ];
 
 fn segments(path: &str) -> std::str::Split<'_, char> {

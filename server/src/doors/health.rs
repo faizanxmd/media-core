@@ -72,15 +72,6 @@ pub fn tools(_: &Ask) -> Answer {
     })
 }
 
-pub fn events(ask: &Ask) -> Answer {
-    list("events", &ask.app.journal.problems.list(), Problem::to_json)
-}
-
-pub fn events_clear(ask: &Ask) -> Answer {
-    ask.app.journal.problems.clear();
-    done()
-}
-
 /// What's streaming now: the device, the title, since when, and how far in.
 pub fn playing(ask: &Ask) -> Answer {
     let c = ask.app.catalog();
@@ -260,13 +251,23 @@ fn up_to_date(app: &App) -> &Journal {
     &app.journal
 }
 
-pub fn diagnostics(ask: &Ask) -> Answer {
+pub fn problems(ask: &Ask) -> Answer {
+    let problems = ask.app.journal.problems.list();
+    list("problems", &problems, Problem::to_json)
+}
+
+pub fn problems_clear(ask: &Ask) -> Answer {
+    ask.app.journal.problems.clear();
+    done()
+}
+
+pub fn plays(ask: &Ask) -> Answer {
     let mut v = up_to_date(ask.app).plays.to_json();
     v.push("thumbs", ask.app.scrub.report());
     say_value(&v)
 }
 
-pub fn telemetry(ask: &Ask) -> Answer {
+pub fn plays_health(ask: &Ask) -> Answer {
     say_value(&up_to_date(ask.app).book.health())
 }
 
@@ -283,7 +284,7 @@ pub fn viewing(ask: &Ask) -> Answer {
     say_value(&ask.app.journal.habits.to_json(p, ask.query("title")))
 }
 
-pub fn telemetry_settings(ask: &Ask) -> Answer {
+pub fn journal_settings(ask: &Ask) -> Answer {
     let (app, book) = (ask.app, &ask.app.journal.book);
     let b = ask.object()?;
     let p = b.s("profile");
@@ -294,7 +295,7 @@ pub fn telemetry_settings(ask: &Ask) -> Answer {
     say_value(&book.health())
 }
 
-pub fn telemetry_delete(ask: &Ask) -> Answer {
+pub fn journal_delete(ask: &Ask) -> Answer {
     let b = ask.object()?;
     let (plays, habits) = match b.s("what") {
         "diagnostics" => (true, false),

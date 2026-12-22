@@ -1891,19 +1891,19 @@ async function paintSettings() {
       <div id="cacheLine"></div>
       ${line('Library<small>Look for new or removed files, and refresh details from TMDB</small>', `<span class="buttons">${btn('Rescan', 'lib:rescan', 'muted')}${btn('Refresh TMDB', 'lib:tmdb', 'muted')}</span>`)}`,
     playback: `
-      <div class="line"><span>Playback health</span><span class="buttons"><label class="switch"><input type="checkbox" id="tmDiag"> Keep</label>${btn('Delete', 'tm:delete', 'minor')}</span></div><div id="health"></div>
+      <div class="line"><span>Playback health</span><span class="buttons"><label class="switch"><input type="checkbox" id="keepHealth"> Keep</label>${btn('Delete', 'health:delete', 'minor')}</span></div><div id="health"></div>
       <div class="line"><span>Playback attempts<small>Playback health keeps app and server details with item IDs locally for up to 7 days</small></span></div><div id="attempts"></div>`,
     privacy: `
       <div class="line"><span>Viewing history<small>Per profile, off unless turned on: what was watched, sound and subtitle choices, pages opened and searches made, never what was typed. Stays on this server.</small></span></div><div id="viewing"></div><div id="viewDetail"></div>`,
     system: `
       <div class="gauges"><div class="gauge"><small>Memory</small><b>${bytes(memUsed)}</b> <span class="faint">of ${bytes(mem.total)}</span></div><div class="gauge"><small>CPU</small><b>${Math.round(sys?.machine?.cpu || 0)}%</b></div></div>
       ${line(`Media Core engine v${esc(sys?.version || '')}<small>Up ${up >= 86400 ? Math.floor(up / 86400) + 'd ' + Math.floor(up % 86400 / 3600) + 'h' : dur(up)}</small>`, u.available ? `<a href="https://github.com/faizanxmd/media-core/releases/latest" target="_blank" rel="noopener">${esc(u.latest)} available</a>` : '<span class="faint">Up to date</span>')}
-      <div class="line"><span>Recent problems</span>${btn('Clear', 'events:clear', 'minor', '', 'id="btnEvClear"')}</div><div id="events"></div>
+      <div class="line"><span>Recent problems</span>${btn('Clear', 'problems:clear', 'minor', '', 'id="btnProblemsClear"')}</div><div id="problems"></div>
       <div class="line"><span>Scrub thumbnails<small>Background strip jobs and resumable checkpoints (yields immediately to playback)</small></span></div><div id="thumbJobs"></div>`,
   };
   document.title = entry[1] + ' · Settings · Media Core';
   setHtml($('main'), `<div class="prefs"><a class="crumb" href="#settings">${icon('back')} Settings</a><h1>${entry[1]}</h1><div class="sectionBody">${content[section]}</div></div>`);
-  if (section === 'playback') $('tmDiag').onchange = async () => { try { await api('/api/v2/telemetry/settings', 'POST', { diagnostics: $('tmDiag').checked }); } catch (err) { fail(err); } };
+  if (section === 'playback') $('keepHealth').onchange = async () => { try { await api('/api/v2/journal/settings', 'POST', { diagnostics: $('keepHealth').checked }); } catch (err) { fail(err); } };
   paintJobs();
   paintDevices();
   loadSettingsData().catch(fail);
@@ -1912,8 +1912,8 @@ async function loadSettingsData() {
   const current = page, section = current.section;
   const [pl, ev, dg, cache, pr] = await Promise.all([
     section === 'activity' && api('/api/playing'),
-    section === 'system' && api('/api/events'),
-    ['system', 'playback'].includes(section) && api('/api/v2/diag').catch(() => null),
+    section === 'system' && api('/api/v2/journal/problems'),
+    ['system', 'playback'].includes(section) && api('/api/v2/journal/plays').catch(() => null),
     section === 'storage' && api('/api/v2/cache').catch(() => null),
     ['connections', 'releases'].includes(section) && api('/api/releases/prefs'),
   ]);
@@ -1922,13 +1922,13 @@ async function loadSettingsData() {
   if (pr && (pr.defaults?.storage !== prefsInfo?.defaults?.storage || pr.ai !== prefsInfo?.ai)) { prefsInfo = pr; paintSettings(); return; }
   const plays = pl?.playing || [];
   setHtml($('playing'), plays.map(p => line(`<strong>${esc(p.show ? `${p.show} · S${pad(p.season)}E${pad(p.episode)}` : p.title)}</strong><small>${esc(p.device || '')}</small>`, `<span class="x">${p.pos != null ? clock(p.pos) + (p.dur ? ' / ' + clock(p.dur) : '') : ''}</span>`)).join(''));
-  const evs = (ev?.events || []).slice().sort((a, b) => b.at - a.at);
-  $('btnEvClear')?.classList.toggle('hide', !evs.length);
-  setHtml($('events'), evs.length ? evs.slice(0, 20).map(e => line(`<span class="${/err|fail/i.test(e.kind) ? 'err' : ''}">${esc(e.message)}</span>`, `<span class="x">${when(e.at)}</span>`)).join('') : '<p class="faint">None</p>');
+  const evs = (ev?.problems || []).slice().sort((a, b) => b.at - a.at);
+  $('btnProblemsClear')?.classList.toggle('hide', !evs.length);
+  setHtml($('problems'), evs.length ? evs.slice(0, 20).map(e => line(`<span class="${/err|fail/i.test(e.kind) ? 'err' : ''}">${esc(e.message)}</span>`, `<span class="x">${when(e.at)}</span>`)).join('') : '<p class="faint">None</p>');
   if (section === 'playback') paintAttempts(dg);
   if (section === 'system') paintThumbJobs(dg?.thumbs);
   if (cache) setHtml($('cacheLine'), line(`Cloud cache<small>Parts of TorBox files kept here for smooth playback</small>`, `<span class="x">${cache.enabled ? `${bytes(cache.disk_usage)} of ${bytes(cache.max_bytes)}` : 'Off'}</span>`));
-  if (section === 'playback' || section === 'privacy') await paintTelemetry();
+  if (section === 'playback' || section === 'privacy') await paintHealth();
 }
 function paintDevices() {
   const el = $('devs');
@@ -2161,12 +2161,12 @@ function paintAttempts(dg) {
     el.querySelector('.playEvents').scrollTop = expanded.get(el.dataset.attempt);
   }
 }
-async function paintTelemetry() {
+async function paintHealth() {
   const current = page;
-  const [h, pr] = await Promise.all([api('/api/v2/telemetry'), page.section === 'privacy' ? api('/api/v1/profiles') : {}]);
+  const [h, pr] = await Promise.all([api('/api/v2/journal/health'), page.section === 'privacy' ? api('/api/v1/profiles') : {}]);
   if (current !== page || (!$('health') && !$('viewing'))) return;
   if (!h.enabled) { setHtml($('health'), '<p class="faint">Off (no state folder)</p>'); setHtml($('viewing'), '<p class="faint">Off (no state folder)</p>'); return; }
-  if ($('tmDiag')) $('tmDiag').checked = !!h.settings.diagnostics;
+  if ($('keepHealth')) $('keepHealth').checked = !!h.settings.diagnostics;
   const groups = h.groups || [];
   const alerts = (h.alerts || []).map(a => line(`<span class="${a.level === 'err' ? 'err' : ''}">${esc(a.message)}</span>`, '')).join('');
   setHtml($('health'), groups.length ? alerts + groups.map(g => {
@@ -2189,7 +2189,7 @@ async function titleName(id) {
   return n || id;
 }
 async function showViewing(profile, pname, title) {
-  const v = await api(`/api/v2/telemetry/viewing?profile=${encodeURIComponent(profile)}` + (title ? `&title=${encodeURIComponent(title)}` : ''));
+  const v = await api(`/api/v2/journal/viewing?profile=${encodeURIComponent(profile)}` + (title ? `&title=${encodeURIComponent(title)}` : ''));
   const rows = (v.titles || []).slice(0, 20);
   const names = await Promise.all(rows.map(t => titleName(t.title)));
   const mins = ms => Math.round((ms || 0) / 60000);
@@ -2263,12 +2263,12 @@ document.addEventListener('click', e => {
     'view:server': () => { view.filter = 'server'; saveView(); go('titles'); },
     'lib:rescan': async () => { el.disabled = true; try { const r = await api('/api/library/rescan', 'POST'); toast(`Found ${r.items || 0} items`); titleCache.clear(); await loadLibrary(); } catch (err) { fail(err); } finally { el.disabled = false; } },
     'lib:tmdb': async () => { el.disabled = true; try { const r = await api('/api/tmdb/sync', 'POST'); toast(`Updated ${r.updated || 0} titles`); titleCache.clear(); await loadLibrary(); } catch (err) { fail(err); } finally { el.disabled = false; } },
-    'events:clear': async () => { try { await api('/api/events/clear', 'POST'); loadSettingsData(); } catch (err) { fail(err); } },
-    'tm:delete': () => confirmDo('Delete playback health', 'Deletes playback health and saved app and server diagnostics.', async () => { try { await api('/api/v2/telemetry/delete', 'POST', { what: 'diagnostics' }); toast('Deleted'); paintTelemetry(); } catch (err) { fail(err); } }),
+    'problems:clear': async () => { try { await api('/api/v2/journal/problems/clear', 'POST'); loadSettingsData(); } catch (err) { fail(err); } },
+    'health:delete': () => confirmDo('Delete playback health', 'Deletes playback health and saved app and server diagnostics.', async () => { try { await api('/api/v2/journal/delete', 'POST', { what: 'diagnostics' }); toast('Deleted'); paintHealth(); } catch (err) { fail(err); } }),
     'viewing:show': () => showViewing(ds.profile, ds.name).catch(fail),
     'viewing:title': () => showViewing(ds.profile, ds.name, ds.title).catch(fail),
     'viewing:close': () => { $('viewDetail').innerHTML = ''; },
-    'viewing:delete': () => confirmDo('Delete viewing history', "Deletes this profile's viewing history from the server.", async () => { try { await api('/api/v2/telemetry/delete', 'POST', { what: 'viewing', profile: ds.profile }); toast('Deleted'); } catch (err) { fail(err); } }),
+    'viewing:delete': () => confirmDo('Delete viewing history', "Deletes this profile's viewing history from the server.", async () => { try { await api('/api/v2/journal/delete', 'POST', { what: 'viewing', profile: ds.profile }); toast('Deleted'); } catch (err) { fail(err); } }),
   }[a];
   if (run) { e.preventDefault(); run(); }
 });
@@ -2296,7 +2296,7 @@ document.addEventListener('change', async e => {
     try { await api('/api/releases/prefs', 'POST', { ai: el.checked }); toast(el.checked ? 'DeepSeek reads written preferences' : 'Written preferences are read on this server'); }
     catch (err) { el.checked = !el.checked; fail(err); }
   } else if (a === 'viewing') {
-    try { await api('/api/v2/telemetry/settings', 'POST', { profile: el.dataset.vp, viewing: el.checked }); } catch (err) { fail(err); }
+    try { await api('/api/v2/journal/settings', 'POST', { profile: el.dataset.vp, viewing: el.checked }); } catch (err) { fail(err); }
   }
 });
 $('home').onclick = () => { $('q').value = ''; go('titles'); };

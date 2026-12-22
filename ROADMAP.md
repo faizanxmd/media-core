@@ -12,19 +12,19 @@ blamed on Wi-Fi), and bytes the server sent are never read as "watched".
 - [x] Per-session media bytes in `/api/v2/cache` (core:// only, scrub pictures counted)
 - [x] Core Player attempt record (`playback::player::report`): first frame and sound, seeks,
       stalls, errors with a cause, outcome (failed and abandoned starts too); JNI and macOS C API
-- [x] Engine connection records and `/api/v1/diag` + `/api/v2/diag`, matched by the attempt id the app sends
+- [x] Engine connection records and `/api/v1/diag` + `/api/v2/journal/plays`, matched by the attempt id the app sends
 - [x] Android TV and phone, Mac send reports (web is admin-only: no playback to cover)
 - [x] Web manager System list and `core-engine diag`
 - [x] HTTP (`/api/v1/stream`) sessions in the server records (range requests folded per device and film)
 - [x] One owner per server record; one without an attempt id (plain HTTP) stands on its own
 - [x] Decoder and audio-output failures as their own causes (`video_decoder`, `audio_decoder`, `audio_output`)
 
-## 2. Local telemetry
+## 2. The Journal
 
-- [x] Background, bounded writer to `<state>/v2/telemetry.db`; settings, retention, delete
+- [x] Background, bounded writer to `<state>/v2/journal.db`; settings, retention, delete
 - [x] Playback health by app version, platform and source (default on, opt-out)
 - [x] Viewing intervals from progress reports, opt-in per profile: pause, seek, rewind,
-      abandonment, resume, completion; per-title heatmaps (`/api/v2/telemetry/viewing`)
+      abandonment, resume, completion; per-title heatmaps (`/api/v2/journal/viewing`)
 - [x] Viewing view in the web manager (titles by time watched, heatmap); JS syntax-checked, not driven in a browser
 - [x] Track choices and browsing (opt-in; search text never kept; web manager excluded). Edition choices: not yet (no edition picker in the apps).
 
@@ -40,5 +40,5 @@ Shadow mode first wherever real data is missing; nothing switched on from a gues
 
 - [ ] Backward buffer
 - [ ] Source ranking, per-device compatibility, smarter eviction (needs real cache traces)
-- [x] Proactive health alerts (failed-start share, worse versions, dropped telemetry)
+- [x] Proactive health alerts (failed-start share, worse versions, dropped journal lines)
 - [ ] Continue Watching, recommendations, storage planning

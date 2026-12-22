@@ -1,4 +1,4 @@
-//! The plays as text, from what `/api/v2/diag` answers: for `core-engine diag`, and for
+//! The plays as text, from what `/api/v2/journal/plays` answers: for `core-engine diag`, and for
 //! whoever looks into a problem.
 
 use super::events;
@@ -141,8 +141,9 @@ pub fn ask_server(addr: &str, key: Option<&str>) -> Result<Value, String> {
     let mut s = std::net::TcpStream::connect(addr).map_err(|e| format!("{addr}: {e}"))?;
     let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
     let key = key.map_or(String::new(), |k| format!("Authorization: Bearer {k}\r\n"));
-    let ask =
-        format!("GET /api/v2/diag HTTP/1.1\r\nHost: localhost\r\n{key}Connection: close\r\n\r\n");
+    let ask = format!(
+        "GET /api/v2/journal/plays HTTP/1.1\r\nHost: localhost\r\n{key}Connection: close\r\n\r\n"
+    );
     let mut answer = String::new();
     s.write_all(ask.as_bytes())
         .and_then(|()| s.read_to_string(&mut answer))

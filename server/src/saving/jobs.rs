@@ -512,7 +512,7 @@ mod tests {
     use crate::saving::tests::Folder;
 
     fn open(at: &Folder) -> Jobs {
-        Jobs::new(at.0.clone(), Some(&at.0), Arc::new(Problems::load(None)))
+        Jobs::new(at.0.clone(), Some(&at.0), Arc::default())
     }
 
     /// The list, with one job on it whose film has just arrived.
