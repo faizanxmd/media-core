@@ -40,6 +40,7 @@ struct Room {
     held: Vec<Held>,
     readers: Vec<Vec<Reader>>,
     landing: Vec<Vec<Range<Piece>>>,
+    whole: bool,
     coming: Vec<Coming>,
     room: i64,
     /// Open connections to each film's server.
@@ -55,6 +56,7 @@ impl Room {
             readers: maps.iter().map(|_| Vec::new()).collect(),
             landing: maps.iter().map(|_| Vec::new()).collect(),
             maps,
+            whole: true,
             coming: Vec::new(),
             room,
             open: 4,
@@ -71,6 +73,7 @@ impl Room {
                 readers: &self.readers[i],
                 landing: &self.landing[i],
                 kept: self.readers[i].iter().any(|r| r.who == Who::Keeping),
+                whole: self.whole,
                 not_now: false,
                 open: self.open,
                 asked: self.asked,
@@ -559,6 +562,38 @@ fn a_small_disk_still_plays_the_whole_film() {
     assert_eq!((p.fetch.len(), p.drop.len()), (0, 0));
 }
 
+#[test]
+fn of_a_film_too_big_to_keep_a_stretch_around_the_viewer_stays() {
+    let mut r = Room::new(vec![a_film(11, 65.0)], 1 << 30);
+    r.whole = false;
+    let settle = |r: &mut Room| loop {
+        r.ask();
+        if r.coming.is_empty() {
+            break;
+        }
+        r.one_arrives();
+    };
+    let forty_minutes = r.maps[0].pieces() as f64 * 2400.0 / SECONDS;
+    for minute in 0..110 {
+        r.watch(0, minute as f64 * 60.0);
+        settle(&mut r);
+        let left = SECONDS - minute as f64 * 60.0;
+        assert!(r.in_hand(0) > left.min(1800.0) - 20.0, "minute {minute}");
+        // The scrub pictures of the whole film come on top.
+        let previews: usize = r.maps[0].previews().iter().map(|p| p.len()).sum();
+        let held = r.held[0].count() as f64 - previews as f64;
+        assert!(held < forty_minutes * 1.3, "minute {minute}: {held}");
+        let at = r.readers[0][0].at.unwrap();
+        let back = r.maps[0].behind(at, 500.0);
+        assert!(minute < 9 || r.held[0].has_all(back), "minute {minute}");
+    }
+    // A jump alone takes nothing away: the way back is still there.
+    let before = r.held[0].count();
+    r.watch(0, 600.0);
+    r.watch(0, 6900.0);
+    assert!(r.ask().drop.len() < 200 && r.held[0].count() + 200 > before);
+}
+
 /// Whatever people do, the promises in `Room::ask` hold.
 #[test]
 fn wild_evenings() {
@@ -568,6 +603,7 @@ fn wild_evenings() {
                 let mut dice = Dice(seed);
                 let maps = vec![a_film(seed, 45.0), a_film(seed + 99, 60.0)];
                 let mut r = Room::new(maps, 5000 + (dice.roll() * 20_000.0) as i64);
+                r.whole = seed % 2 == 0;
                 for _ in 0..3000 {
                     let f = (dice.roll() * 2.0) as usize;
                     match (dice.roll() * 40.0) as u32 {

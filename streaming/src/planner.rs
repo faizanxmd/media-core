@@ -19,6 +19,10 @@ const RESERVE: f64 = 120.0;
 const NEARLY_FULL: f64 = 110.0;
 /// Keep this much behind the screen, for skipping back.
 const KEEP_BEHIND: f64 = 60.0;
+/// Of a film too big to keep whole, this much is fetched ahead: the internet may go for a while.
+const FAR_AHEAD: f64 = 1800.0;
+/// And this much stays behind the screen.
+const FAR_BEHIND: f64 = 600.0;
 /// A film's first and last pieces say what it is: opening it again reads them.
 const HEAD: Piece = 16;
 const TAIL: Piece = 8;
@@ -124,6 +128,8 @@ pub struct Film<'a> {
     pub landing: &'a [Range<Piece>],
     /// It is here to stay: nothing of it is dropped.
     pub kept: bool,
+    /// All of it fits on the disk. Of any other only a stretch around the viewer is kept.
+    pub whole: bool,
     /// TorBox asked us to come back a little later.
     pub not_now: bool,
     /// How many connections to its server are open with nothing to do.
@@ -255,8 +261,10 @@ pub fn plan(home: &Home) -> Plan {
 
     let mut plan = Plan {
         keep_up: keep_up(home),
+        drop: long_watched(home),
         ..Plan::default()
     };
+    room += plan.drop.len() as i64;
     'wishes: for wish in &wishes {
         let urgent = wish.why.is_urgent();
         let spared = |all: usize, spare: usize| {
@@ -410,7 +418,12 @@ fn wishes(home: &Home) -> Vec<Wish> {
                     wish(Why::Reserve, map.ahead(at, RESERVE));
                     // Onwards from here, then whatever was skipped before it.
                     let here = map.ahead(at, 0.0).start;
-                    if map.has_index() {
+                    if map.has_index() && !film.whole {
+                        // In whole bites: following the viewer piece by piece would take a
+                        // request for each.
+                        let far = map.ahead(at, FAR_AHEAD).end.next_multiple_of(BIGGEST_BITE);
+                        wish(Why::Rest, here..far.min(map.pieces()));
+                    } else if map.has_index() {
                         wish(Why::Rest, here..map.pieces());
                         wish(Why::Rest, 0..here);
                     }
@@ -665,6 +678,35 @@ fn spare(
         found.truncate(needed);
     }
     Some(found)
+}
+
+/// What films too big to keep whole have too much of, by minutes of film and not by bytes: the
+/// parts watched longest ago. A jump far ahead alone drops nothing, for the viewer may come back.
+fn long_watched(home: &Home) -> Vec<(usize, Piece)> {
+    let mut out = Vec::new();
+    for (n, film) in home.films.iter().enumerate() {
+        let map = film.map;
+        let watched = film.readers.iter().any(|r| r.who == Who::Watching);
+        if film.whole || film.kept || !map.has_index() || !watched {
+            continue;
+        }
+        let share = (FAR_AHEAD + FAR_BEHIND) / map.seconds().max(1.0);
+        let most = (map.pieces() as f64 * share) as usize;
+        let over = (film.loose.count() as usize).saturating_sub(most);
+        if over < DROP_AT_ONCE {
+            continue;
+        }
+        let behind = |r: &Reader| Some(map.behind(r.at?, FAR_BEHIND + r.lead).start);
+        let first = film.readers.iter().filter_map(behind).min().unwrap_or(0);
+        let needed = |p: &Piece| {
+            let asked = |r: &Reader| r.asked.is_some_and(|a| (a..a + map.picture()).contains(p));
+            film.landing.iter().any(|l| l.contains(p)) || film.readers.iter().any(asked)
+        };
+        let old = film.loose.held_in(HEAD.min(first)..first);
+        let old = old.filter(|p| !map.is_preview(*p) && !needed(p));
+        out.extend(old.take(over).map(|p| (n, p)));
+    }
+    out
 }
 
 /// How fast every film being watched needs to arrive, together, until its reserve is full.

@@ -473,6 +473,7 @@ fn look(shared: &Arc<Shared>, s: &mut State) {
             readers,
             landing: if f.gone { &[] } else { &f.landing },
             kept: f.kept,
+            whole: f.kept || !space.on_disk || f.key.size <= shared.cfg.max_bytes,
             not_now: f.not_until.is_some() || f.refused.is_some(),
             open: Kept::count(&f.link.url),
             asked: asked_lately(&f.link.url) as f64 / shared.cfg.requests_a_minute as f64,
