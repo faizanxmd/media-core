@@ -268,7 +268,7 @@ pub extern "system" fn Java_app_mediacore_player_NativePlayer_headStart<'l>(
         let vm = Arc::new(env.get_java_vm().ok()?);
         // Track choice only: no screen, no sound.
         let device = Arc::new(Device::new(caps, vm, None, Window(std::ptr::null_mut())));
-        ndk::log(ndk::LOG_INFO, &format!("prewarm at {}", Us(start_us)));
+        ndk::log(ndk::LOG_INFO, &format!("head start at {}", Us(start_us)));
         let headers = opts.http.headers.clone();
         let head_start = HeadStart::begin(&uri, device, opts);
         Some(Box::into_raw(Box::new(Warm {

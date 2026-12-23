@@ -277,7 +277,9 @@ pub fn quality(report: &Value, sent: &[Value]) -> Value {
         q.push("omitted_events", left_out);
         q.push("incomplete", true);
     }
-    add(&mut q, "prewarmed", yes("prewarmed"));
+    // Older apps call it `prewarmed`.
+    let head_started = yes("head_started").or_else(|| yes("prewarmed"));
+    add(&mut q, "head_started", head_started);
     say_warmth(&mut q, sent.first());
     q
 }
@@ -348,6 +350,14 @@ mod tests {
         assert_eq!(q.n("seek_to_frame_max_ms"), 2000.0);
         assert_eq!(q.n("time_to_sustained_max_ms"), 7500.0);
         assert_eq!(q.n("longest_uninterrupted_ms"), 49_000.0);
+    }
+
+    #[test]
+    fn a_head_start_is_known_by_its_old_name_too() {
+        for name in ["head_started", "prewarmed"] {
+            let q = quality(&parse(&format!(r#"{{"{name}":true}}"#)).unwrap(), &[]);
+            assert_eq!(q.get("head_started").and_then(Value::bool), Some(true));
+        }
     }
 
     #[test]

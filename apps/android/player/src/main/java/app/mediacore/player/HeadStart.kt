@@ -23,7 +23,7 @@ object HeadStart {
     private val lock = Object()
     private var current: Warm? = null
     // Starting and closing head starts waits on nothing but the Rust player: one thread does both, in order.
-    private val worker = Executors.newSingleThreadExecutor { r -> Thread(r, "core-prewarm") }
+    private val worker = Executors.newSingleThreadExecutor { r -> Thread(r, "core-head-start") }
 
     /**
      * Makes [uri] ready to play from [startMs]. [headers] gives the request headers (the device key);

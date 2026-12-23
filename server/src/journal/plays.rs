@@ -65,7 +65,8 @@ const WORDS: &[(&str, usize)] = &[
     ("video_decoder", 80),
     ("audio_path", 80),
 ];
-const YES_OR_NO: &[&str] = &["playing", "prewarmed", "ui_telemetry"];
+/// `prewarmed` is what apps up to v2.0.3 call `head_started`.
+const YES_OR_NO: &[&str] = &["playing", "head_started", "prewarmed", "ui_telemetry"];
 
 /// One playing, as the app tells it.
 struct Attempt {

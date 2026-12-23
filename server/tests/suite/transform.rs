@@ -474,7 +474,7 @@ fn a_session_with_a_head_start_keeps_its_changes() {
     assert_eq!(srv.stats().transforms, 1);
     assert!(r.errors().is_empty(), "{:?}", r.errors());
     r.close();
-    no_ffmpeg_left("after the prewarmed session");
+    no_ffmpeg_left("after the head start");
 }
 
 /// `clip.mkv`'s picture with 5.1 DD made from its sound, at `rel` in the library; false (and a

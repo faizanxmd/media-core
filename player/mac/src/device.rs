@@ -64,7 +64,7 @@ impl Platform for Device {
 
     fn audio_output(&self, f: &AudioFormat) -> Result<Box<dyn AudioOutput>> {
         if self.sink.is_none() {
-            return Err(shared::Error::platform("no sound for a prewarm"));
+            return Err(shared::Error::platform("no sound for a head start"));
         }
         #[cfg(target_os = "macos")]
         {

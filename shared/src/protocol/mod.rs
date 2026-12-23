@@ -21,7 +21,7 @@
 //!
 //! SEEK_OK may end in a true byte when this seek waited on missing cached bytes.
 //! Older clients skip the tail. An absent byte conveys no evidence of a miss.
-//! FEATURE_HEAD_START_IDLE allows PREWARM_IDLE{true} after priming and {false} on
+//! FEATURE_HEAD_START_IDLE allows HeadStartIdle{true} after priming and {false} on
 //! takeover. The sender retains its cursor while idle and resumes without a seek.
 //!
 //! A SCRUB is a seek for a preview while the player drags through the film: the server

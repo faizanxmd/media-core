@@ -2079,8 +2079,9 @@ function playbackTimeline(a) {
     }
     if (q.decoder_stalls != null) pills.push(`Decoder stalls: <b>${q.decoder_stalls}</b>`);
     if (q.frames_shown != null && q.frames_dropped != null) pills.push(`Dropped frames: <b>${q.frames_dropped}/${q.frames_shown + q.frames_dropped}</b>`);
+    const headStarted = q.head_started ?? q.prewarmed; // Older journals call it `prewarmed`.
     const warmthBits = [
-      q.prewarmed != null ? (q.prewarmed ? 'session prewarmed' : 'cold session') : '',
+      headStarted != null ? (headStarted ? 'had a head start' : 'cold session') : '',
       q.index_warmth && q.index_warmth !== 'unknown' ? `index ${q.index_warmth}` : '',
       q.cache_warmth && q.cache_warmth !== 'unknown'
         ? `cache ${q.cache_warmth}` + (q.cache_before_pct != null ? ` (${q.cache_before_pct}%${q.cache_after_pct != null ? ' → ' + q.cache_after_pct + '%' : ''})` : '')

@@ -193,12 +193,12 @@ impl Sender {
         }
         self.src.reads_as(Who::Ready);
         self.guard.rest(true);
-        self.plays().note(self.conn, "prewarm_idle", "");
+        self.plays().note(self.conn, "head_start_idle", "");
         self.inbox.wait_until(|q| !resting(q));
         if !self.inbox.lock().closed {
             self.src.reads_as(Who::Watching);
             self.guard.rest(false);
-            self.plays().note(self.conn, "prewarm_takeover", "");
+            self.plays().note(self.conn, "head_start_takeover", "");
             self.now.told_place = None;
         }
         Ok(())

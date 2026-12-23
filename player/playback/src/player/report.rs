@@ -460,7 +460,7 @@ impl Report {
         o.push("reconnects", s.reconnects);
         o.push("frames_shown", s.frames_shown);
         o.push("frames_dropped", s.frames_dropped);
-        o.push("prewarmed", s.prewarmed);
+        o.push("head_started", s.head_started);
         o.push("ui_telemetry", st.screen_told);
         o.push("video_decoder", s.video_decoder.as_str());
         o.push("audio_path", s.audio_path.as_str());

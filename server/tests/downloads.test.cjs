@@ -453,7 +453,7 @@ test('playback timeline aligns engine/cache/upstream layers and shows QoE with u
         stalls: 8,
         stall_ms: 19890,
         network_trouble: 0,
-        prewarmed: true,
+        head_started: true,
         events: [
           [600, 'first_frame', ''],
           [45000, 'skip', 'by_ms=19000 pos_ms=2371000 buf_ms=1200'],
@@ -493,7 +493,7 @@ test('playback timeline aligns engine/cache/upstream layers and shows QoE with u
   const html = get('attempts').innerHTML;
   assert.match(html, /Viewing interruptions: <b>19\.890 s<\/b> \(8 stalls\)/);
   assert.match(html, /TV UI warnings\/spinner: <b>unknown<\/b>/);
-  assert.match(html, /session prewarmed · index forked · cache partial \(25% → 75%\)/);
+  assert.match(html, /had a head start · index forked · cache partial \(25% → 75%\)/);
   assert.match(html, /-11\.000 s.*Engine.*Manifest sent/);
   assert.match(html, /45\.000 s.*Cache.*Seek · to 39:50 · wait 0\.850 s · cache miss/);
   assert.match(html, /47\.900 s.*Upstream.*Upstream timeout/);

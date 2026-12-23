@@ -146,7 +146,7 @@ pub fn stats(s: &Snapshot) -> String {
         ("startupMs", t.startup_ms.into()),
         ("seekMs", t.last_seek_ms.into()),
         ("stalls", t.video_stalls.into()),
-        ("prewarmed", t.prewarmed.into()),
+        ("headStarted", t.head_started.into()),
         ("scrubFrames", t.scrub_frames.into()),
         ("lastScrubMs", t.last_scrub_ms.into()),
     ]);

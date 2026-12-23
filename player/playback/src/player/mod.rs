@@ -357,9 +357,9 @@ pub struct Stats {
     pub last_seek_ms: u32,
     pub video_stalls: u32,
     /// The player started from a `HeadStart`'s session (false: it opened the film itself).
-    pub prewarmed: bool,
+    pub head_started: bool,
     /// The head start handed over before it had loaded all it meant to (Play came mid-load).
-    pub prewarm_early: bool,
+    pub head_start_early: bool,
     /// Sound switches that left the picture playing (the rest were seeks).
     pub seamless_audio_switches: u32,
     /// Preview pictures shown while scrubbing, and how long the last and the slowest took

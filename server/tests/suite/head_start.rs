@@ -37,7 +37,7 @@ fn until(secs: f64, what: &str, f: impl Fn() -> bool) {
 
 /// Threads a head start or its connection may leave behind.
 fn session_threads() -> usize {
-    threads_named("cp-prewarm") + threads_named("cp-core-stream")
+    threads_named("cp-head-start") + threads_named("cp-core-stream")
 }
 
 /// Press Play to the first picture, as the stats measured it, and as the test saw it.
@@ -65,14 +65,14 @@ fn play_takes_over_the_session_without_a_new_connection_or_seek() {
     let pressed = Instant::now();
     let mut r = start_prepared(pw, dev, at(start));
     let (startup, seen) = first_picture(&r, pressed);
-    eprintln!("prewarmed: Play to first picture {seen:?} (stats {startup} ms)");
+    eprintln!("head start: Play to first picture {seen:?} (stats {startup} ms)");
     r.wait(5.0, "playing on", |r| r.shown_from(start) >= 24);
     let after = srv.stats();
     assert_eq!(after.connections, 1, "a second connection: {after:?}");
     assert_eq!(after.seeks, 1, "the player sought again: {after:?}");
     assert_eq!(after.opens_cold + after.opens_forked, 1);
     let s = r.p().snapshot();
-    assert!(s.stats.prewarmed);
+    assert!(s.stats.head_started);
     assert_eq!(s.phase, Some(Phase::Ready));
     // Exact: nothing before the start is shown.
     let first = r.world.lock().unwrap().shown.first().map(|s| s.0).unwrap();
@@ -109,13 +109,13 @@ fn play_with_a_head_start_beats_a_cold_open() {
     let mut warm = start_prepared(pw, dev, Options::default());
     let (warm_ms, warm_seen) = first_picture(&warm, pressed);
     eprintln!(
-        "Play to first picture: cold {cold_seen:?} ({cold_ms} ms), prewarmed {warm_seen:?} ({warm_ms} ms)"
+        "Play to first picture: cold {cold_seen:?} ({cold_ms} ms), head start {warm_seen:?} ({warm_ms} ms)"
     );
     assert!(
         warm_seen < cold_seen,
-        "prewarmed {warm_seen:?}, cold {cold_seen:?}"
+        "head start {warm_seen:?}, cold {cold_seen:?}"
     );
-    assert!(warm_ms < 40, "prewarmed startup {warm_ms} ms");
+    assert!(warm_ms < 40, "head start startup {warm_ms} ms");
     assert!(warm.errors().is_empty(), "{:?}", warm.errors());
     warm.close();
 }
@@ -148,7 +148,7 @@ fn play_pressed_mid_open_waits_for_it() {
         1
     );
     assert_eq!((s.connections, s.seeks), (1, 1), "{s:?}");
-    assert!(r.p().snapshot().stats.prewarmed);
+    assert!(r.p().snapshot().stats.head_started);
     assert!(r.errors().is_empty(), "{:?}", r.errors());
     r.close();
 }
@@ -179,7 +179,11 @@ fn play_pressed_mid_load_takes_over_at_once() {
         r.shown_from(Us::ZERO) >= 72
     });
     let s = r.p().snapshot();
-    assert!(s.stats.prewarmed && s.stats.prewarm_early, "{:?}", s.stats);
+    assert!(
+        s.stats.head_started && s.stats.head_start_early,
+        "{:?}",
+        s.stats
+    );
     let st = srv.stats();
     assert_eq!((st.connections, st.seeks), (1, 1), "{st:?}");
     assert_eq!(
@@ -227,7 +231,7 @@ fn dropping_a_head_start_mid_open_lets_everything_go_at_once() {
     drop(pw);
     let took = t.elapsed();
     assert!(took < Duration::from_millis(50), "drop took {took:?}");
-    until(1.0, "the prewarm's thread to end", || {
+    until(1.0, "the head start's thread to end", || {
         session_threads() == base
     });
     until(1.0, "the connection to close", || {
@@ -315,7 +319,7 @@ fn a_head_start_cut_off_by_the_network_falls_back_to_a_fresh_open() {
         flaky.connections.load(std::sync::atomic::Ordering::SeqCst),
         2
     );
-    assert!(!r.p().snapshot().stats.prewarmed);
+    assert!(!r.p().snapshot().stats.head_started);
     assert!(r.errors().is_empty(), "{:?}", r.errors());
     r.close();
 }
@@ -379,7 +383,7 @@ fn a_head_start_on_a_local_file_works_the_same() {
     assert_eq!(pw.wait(Duration::from_secs(5)), HeadStartState::Ready);
     let mut r = start_prepared(pw, dev, at(Us::from_secs(4)));
     r.wait(5.0, "frames", |r| r.shown_from(Us::from_secs(4)) >= 24);
-    assert!(r.p().snapshot().stats.prewarmed);
+    assert!(r.p().snapshot().stats.head_started);
     assert!(r.errors().is_empty(), "{:?}", r.errors());
     r.close();
 }
@@ -408,7 +412,7 @@ fn an_idle_head_start_releases_background_work_and_play_reuses_the_same_session(
     r.wait(5.0, "past primed packets", |r| {
         r.shown_from(pos + Us::from_secs(3)) >= 2
     });
-    assert!(r.p().snapshot().stats.prewarmed);
+    assert!(r.p().snapshot().stats.head_started);
     assert_eq!(srv.stats().connections, 1);
     assert!(r.errors().is_empty());
     r.close();

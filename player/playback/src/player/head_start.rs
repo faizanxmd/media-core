@@ -123,7 +123,7 @@ impl HeadStart {
         let start_at = opts.start_at;
         let (i, u) = (inner.clone(), uri.to_string());
         let thread = std::thread::Builder::new()
-            .name("cp-prewarm".into())
+            .name("cp-head-start".into())
             .spawn(move || {
                 let run = std::panic::AssertUnwindSafe(|| work(&i, &u, platform.as_ref(), &opts));
                 let res = std::panic::catch_unwind(run)

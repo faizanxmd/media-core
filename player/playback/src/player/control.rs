@@ -335,7 +335,7 @@ fn prepared(core: &Arc<Core>, pw: HeadStart) -> (Result<Ctl>, Option<Primed>) {
         None | Some(Err(Error::Cancelled)) => (Err(Error::Cancelled), None),
         Some(Ok(w)) => {
             let ms = waited.elapsed().as_millis();
-            core.log(&format!("prewarmed session taken over (waited {ms} ms)"));
+            core.log(&format!("head start taken over (waited {ms} ms)"));
             let Warm {
                 source,
                 demux,
@@ -346,16 +346,18 @@ fn prepared(core: &Arc<Core>, pw: HeadStart) -> (Result<Ctl>, Option<Primed>) {
             } = w;
             if early {
                 let n = primed.packets.len();
-                core.log(&format!("prewarm handed over early ({n} packets loaded)"));
+                core.log(&format!(
+                    "head start handed over early ({n} packets loaded)"
+                ));
             }
             match open_with(core, source, demux) {
                 Ok(ctl) => {
-                    core.stats().prewarmed = true;
-                    core.stats().prewarm_early = early;
+                    core.stats().head_started = true;
+                    core.stats().head_start_early = early;
                     let same = (ctl.roles.video, ctl.roles.audio) == (roles.video, roles.audio)
                         && ctl.clamp(core.opts.start_at) == target;
                     if !same {
-                        core.log("prewarm chose otherwise: seeking again");
+                        core.log("head start chose otherwise: seeking again");
                     }
                     (Ok(ctl), same.then_some(primed))
                 }
@@ -364,7 +366,7 @@ fn prepared(core: &Arc<Core>, pw: HeadStart) -> (Result<Ctl>, Option<Primed>) {
         }
         // The network let it down: the film may open now.
         Some(Err(e)) if e.is_transient() => {
-            core.log(&format!("prewarm failed ({e}): opening afresh"));
+            core.log(&format!("head start failed ({e}): opening afresh"));
             (open(core, &uri), None)
         }
         Some(Err(e)) => (Err(e), None),
