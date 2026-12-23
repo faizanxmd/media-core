@@ -25,7 +25,7 @@ const USAGE: &str = "usage: core-engine --root <library> [--state <dir>] [--devi
                    [--token <secret>] [--tmdb-key <key>] [--setup-code] [--open] [--tailnet-admin]
 
   --root, --library  the media library (Movies/, TV Shows/)
-  --state            watch.json, devices.json, mediainfo.json, tmdb/
+  --state            v2/library.db, v2/journal.db, devices.json, mediainfo.json, tmdb/
   --devices          paired devices' keys (default: <state>/devices.json)
   --listen           core:// stream address (default 0.0.0.0:8791)
   --http             the apps' API and UDP discovery (default 0.0.0.0:8790; off: none)

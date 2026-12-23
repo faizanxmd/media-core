@@ -4,7 +4,7 @@ What is being built next, in order, and how far it has got. Short on purpose: de
 in the commits and the code.
 
 Rules for all of it: nothing leaves the server (no outside analytics), nothing blocks
-playback, behavioural data is opt-in per profile, unknown failures stay "unknown" (never
+playback, unknown failures stay "unknown" (never
 blamed on Wi-Fi), and bytes the server sent are never read as "watched".
 
 ## 1. Playback diagnostics
@@ -32,7 +32,7 @@ blamed on Wi-Fi), and bytes the server sent are never read as "watched".
 
 ## 4. Data-informed playback
 
-Shadow mode first wherever real data is missing; nothing switched on from a guess.
+Measure playback before changing the defaults.
 
 - [ ] Backward buffer
 - [ ] Source ranking, per-device compatibility, smarter eviction (needs real cache traces)

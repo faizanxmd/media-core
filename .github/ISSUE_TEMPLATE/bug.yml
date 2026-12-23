@@ -29,5 +29,5 @@ body:
     id: logs
     attributes:
       label: Logs
-      description: "`journalctl --user -u media-core-engine -n 100`, around the time it happened"
+      description: "`journalctl --user -u media-core.service -u media-core-engine.service -n 100`, around the time it happened"
       render: text

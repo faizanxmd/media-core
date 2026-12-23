@@ -20,9 +20,9 @@ Keep each PR focused. Add a line under `Unreleased` in [CHANGELOG.md](CHANGELOG.
 
 ## Extended tests
 
-The [Extended regression tests](.github/workflows/extended.yml) workflow runs on Sundays at 03:23 UTC. You can also select it in GitHub Actions and choose **Run workflow**. It covers playback, network interruptions, seeking, prewarming, and a real aria2 download into a temporary library.
+The [Extended regression tests](.github/workflows/extended.yml) workflow runs on Sundays at 03:23 UTC. You can also select it in GitHub Actions and choose **Run workflow**. It covers playback, network interruptions, seeking, and prewarming.
 
-For a local run, install FFmpeg and aria2 (`ffmpeg` and `aria2c` on your PATH). The download test starts and stops its own loopback process. Wait for the regular tests to finish before starting the extended suite. Running both together can affect playback deadlines.
+For a local run, install FFmpeg and make sure `ffmpeg` is on your PATH. Wait for the regular tests to finish before starting the extended suite. Running both together can affect playback deadlines.
 
 ```sh
 cargo test --locked --no-fail-fast -- --ignored --test-threads=3 --show-output

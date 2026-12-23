@@ -1923,7 +1923,7 @@ async function loadSettingsData() {
   if (section === 'playback') paintAttempts(dg);
   if (section === 'system') paintThumbJobs(dg?.thumbs);
   if (cache) setHtml($('cacheLine'), line(`Cloud cache<small>Parts of TorBox files kept here for smooth playback</small>`, `<span class="x">${cache.enabled ? `${bytes(cache.disk_usage)} of ${bytes(cache.max_bytes)}` : 'Off'}</span>`));
-  if (section === 'playback' || section === 'privacy') await paintHealth();
+  if (section === 'playback') await paintHealth();
 }
 function paintDevices() {
   const el = $('devs');
