@@ -264,6 +264,9 @@ impl Core {
     /// How things stand, for the report.
     pub fn sample(&self) -> Sample {
         let (position, loaded) = self.place();
+        let src = lock(&self.source).clone();
+        let of_src = |src: Source| (src.stats().flat_out, src.waits_upstream());
+        let (flat_out, server_waits) = src.map(of_src).unwrap_or_default();
         let st = self.stats();
         Sample {
             position,
@@ -272,6 +275,8 @@ impl Core {
             frames_shown: st.frames_shown,
             frames_dropped: st.frames_dropped,
             video_stalls: st.video_stalls,
+            flat_out,
+            server_waits,
         }
     }
 
@@ -376,6 +381,7 @@ impl Core {
         if let Some(src) = lock(&self.source).as_ref() {
             let s = src.stats();
             stats.network_rate = s.rate;
+            stats.network_flat_out = s.flat_out;
             stats.network_bytes = s.bytes_in;
             stats.reconnects = s.reconnects;
         }

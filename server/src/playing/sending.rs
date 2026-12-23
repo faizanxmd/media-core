@@ -109,6 +109,10 @@ impl Sender {
             if let Some(saved) = asked.outage {
                 self.tell(&ServerMsg::Outage { saved })?;
             }
+            if asked.weight {
+                let bytes = self.media.manifest.weight(self.src.len().unwrap_or(0));
+                self.tell(&ServerMsg::Weight { bytes })?;
+            }
             for (track, kind) in asked.transforms {
                 match self.changes.add(&self.media, track, kind) {
                     Ok(()) => self.shared.stats().transforms += 1,

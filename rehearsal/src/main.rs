@@ -5,6 +5,7 @@
 //! the ones that match. The numbers go to `target/rehearsal/<name>.tsv` with `--save <name>`,
 //! so the same evenings can be compared before and after a change.
 
+mod cable;
 mod film;
 mod home;
 mod torbox;
@@ -36,6 +37,13 @@ const CUT_OUT_LINE: Line = Line {
 const CUT_OUT_SECS: f64 = 22.0;
 /// What everyone else at home may use.
 const OTHERS: f64 = 20.0;
+/// A scene that needs more than the cable to the TV carries, though TorBox brings enough.
+const BATTLE: (std::ops::Range<f64>, f64) = (50.0..150.0, 97.0);
+const CABLE_MBPS: f64 = 93.0;
+const FAST_LINE: Line = Line {
+    mbps: 300.0,
+    connection_mbps: 120.0,
+};
 /// How long the offline film is: it has to fit on this disk.
 const OFFLINE_SECS: f64 = 240.0;
 /// Evenings played at the same time.
@@ -54,6 +62,7 @@ struct Films {
     heavy: Arc<Film>,
     cut_out: Arc<Film>,
     second: Arc<Film>,
+    battle: Arc<Film>,
     offline: PathBuf,
 }
 
@@ -138,6 +147,24 @@ impl Night<'_> {
         h.torbox.go_silent(silent);
         self.freezes("from the silence on", v.sit(watch));
         self.gave_up(&v, 0.0);
+    }
+
+    /// Three quick skips empty the TV, right before a scene too heavy for its cable.
+    fn battle(&mut self) {
+        let film = self.films.battle.clone();
+        let h = Home::new(vec![film], FAST_LINE, None);
+        let url = h.server.url(&h.cloud_films()[0]);
+        let server = h.server.addr();
+        let tv = cable::lay(server, CABLE_MBPS);
+        let v = Viewer::play(&url.replace(&server.to_string(), &tv.to_string()), 0.0);
+        self.landing("start", v.started(0.0));
+        v.sit(14.0);
+        v.player.skip(viewer::secs(10.0));
+        wait(2.0);
+        v.player.skip(viewer::secs(10.0));
+        wait(0.4);
+        self.landing("last of three skips", v.skip(10.0));
+        self.freezes("in the battle", v.sit(110.0));
     }
 
     /// How much of the line it uses to get film in hand, and how much of it that is.
@@ -455,6 +482,9 @@ fn scenes() -> Vec<Scene> {
         ("someone else starts a video, the router tells", 3, |n| {
             n.someone_joins(true)
         }),
+        ("a scene too heavy for the cable to the TV", 3, |n| {
+            n.battle()
+        }),
         ("a phone copies another film", 3, |n| n.phone_copy()),
     ]
 }
@@ -479,6 +509,7 @@ fn main() {
         heavy: Arc::new(Film::new(&clip, HOURS, HEAVY)),
         cut_out: Arc::new(Film::new(&clip, HOURS, CUT_OUT)),
         second: Arc::new(Film::new(&clip, HOURS, USUAL)),
+        battle: Arc::new(Film::with_battle(&clip, HOURS, HEAVY, Some(BATTLE))),
         offline: offline.clone(),
     };
     write_whole(&Film::new(&clip, OFFLINE_SECS, USUAL), &offline);
@@ -588,6 +619,24 @@ mod tests {
         assert!(landed.moving.is_some_and(|ms| ms > 5000.0), "{landed:?}");
         assert_eq!(v.said_late(), (true, false));
         assert_eq!(v.gave_up(), None);
+    }
+
+    #[test]
+    fn a_scene_too_heavy_for_the_cable_is_waited_for_once() {
+        let clip = Path::new(env!("CARGO_MANIFEST_DIR")).join("../shared/tests/data/clip.mkv");
+        std::fs::create_dir_all(place()).unwrap();
+        let film = Film::with_battle(&clip, HOURS, USUAL, Some((600.0..640.0, 110.0)));
+        let h = Home::new(vec![Arc::new(film)], FAST_LINE, None);
+        let server = h.server.addr();
+        let tv = cable::lay(server, CABLE_MBPS);
+        let url = h.server.url(&h.cloud_films()[0]);
+        let v = Viewer::play(&url.replace(&server.to_string(), &tv.to_string()), 0.0);
+        // Light so far: it starts at once, and shows what the cable carries.
+        assert!(v.started(0.0).moving.is_some_and(|ms| ms < 3000.0));
+        assert_eq!(v.sit(5.0).times, 0);
+        let landed = v.jump(600.0);
+        assert!(landed.moving.is_some_and(|ms| ms > 4000.0), "{landed:?}");
+        assert_eq!(v.sit(30.0).times, 0);
     }
 
     #[test]

@@ -39,7 +39,8 @@ pub fn features() -> u32 {
         | protocol::FEATURE_HEAD_START_IDLE
         | protocol::FEATURE_SCRUB_HINT
         | protocol::FEATURE_WAITS
-        | protocol::FEATURE_VIEWER_AT;
+        | protocol::FEATURE_VIEWER_AT
+        | protocol::FEATURE_WEIGHT;
     if audio_decode::available() {
         f |= protocol::FEATURE_AUDIO_PCM | protocol::FEATURE_PCM_CHANNELS;
     }

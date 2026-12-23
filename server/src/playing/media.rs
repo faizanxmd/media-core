@@ -16,6 +16,21 @@ pub struct Manifest {
     pub index: Vec<IndexedKeyframe>,
 }
 
+impl Manifest {
+    /// How many bytes of the file (`size` long) lie between each keyframe and the next. Empty
+    /// when the index doesn't say.
+    pub fn weight(&self, size: u64) -> Vec<u32> {
+        if self.index.len() != self.keyframes.len() {
+            return Vec::new();
+        }
+        let ends = self.index.iter().skip(1).map(|k| k.head).chain([size]);
+        let stretches = self.index.iter().zip(ends);
+        stretches
+            .map(|(k, end)| u32::try_from(end.saturating_sub(k.head)).unwrap_or(u32::MAX))
+            .collect()
+    }
+}
+
 /// A sound track in a separate file beside the film (`Film.mc.en.stereo.m4a`), offered as
 /// one more track of the film so a compatibility track needs no rewrite of the whole file.
 struct Side {

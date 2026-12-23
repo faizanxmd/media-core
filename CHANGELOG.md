@@ -1,6 +1,8 @@
 # Changelog
 
 ## [Unreleased]
+- A scene that needs more than the network carries is waited for once, before it plays, instead of stopping in the middle of it again and again. The server tells the player how heavy the film is from place to place (with the new apps).
+- Playback health says why a film stopped: how fast it came, whether the server itself was waiting for it, and how fast the server's own network cable is.
 - TV and phone: when a pairing code is turned down, the screen says so and shows a new one. Before, the message was gone at once.
 - Phone: pressing Play on a show's page starts without first asking the server for the show again.
 - Phone: when the connection drops while a film plays, the player tries twice more by itself before it shows an error, as the TV does, and it says when a film is gone from the server or its file is damaged. Two subtitle tracks with the same name are numbered.

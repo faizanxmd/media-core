@@ -44,6 +44,11 @@ pub trait ByteSource: Send + Sync {
     fn outage(&self) -> Option<Us> {
         None
     }
+    /// How much film must be in hand at `from` for playing on from there not to run dry, at the
+    /// speed it has been coming. None when that isn't known.
+    fn reserve(&self, _from: Us) -> Option<Us> {
+        None
+    }
     /// Whoever sends us this film is itself waiting for it.
     fn waits_upstream(&self) -> bool {
         false
@@ -82,6 +87,8 @@ pub struct SourceStats {
     pub net_bytes: u64,
     /// Recent throughput, bytes per second (0 when idle or unknown).
     pub rate: u64,
+    /// How fast it comes when nothing here holds it up, bytes per second (0: not known).
+    pub flat_out: u64,
     /// Bytes held in memory.
     pub cached: u64,
     pub reconnects: u32,

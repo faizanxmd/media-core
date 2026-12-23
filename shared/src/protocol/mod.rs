@@ -67,6 +67,17 @@
 //! To a player that sends it, the server says when the film's own source stops answering, and
 //! up to which place the film is saved there; and again, with none, once it answers.
 //!
+//! A TELL_WEIGHT asks how heavy the film is from place to place: the server answers once, with
+//! how many bytes of the file lie between each of the MANIFEST's keyframes and the next (the
+//! last: and the end). So the player knows when a scene is coming that needs more than the
+//! network brings, and starts with enough of it. Only to a server whose MANIFEST lists
+//! `FEATURE_WEIGHT`; the answer is empty when the film's index doesn't say.
+//!
+//! ```text
+//!  TELL_WEIGHT                     ──▶
+//!                                  ◀──     WEIGHT{bytes of each keyframe's stretch}
+//! ```
+//!
 //! A SEEK_EXACT is a SEEK for a player that will show nothing before `to` (it decodes from
 //! the keyframe only to reach `to`). The server answers as for SEEK, but leaves out the
 //! pictures before `to` that no other picture refers to: they would be decoded and thrown
@@ -169,6 +180,8 @@ pub const FEATURE_SCRUB_HINT: u32 = 64;
 pub const FEATURE_WAITS: u32 = 128;
 /// The server takes a VIEWER_AT (`ClientMsg::ViewerAt`).
 pub const FEATURE_VIEWER_AT: u32 = 256;
+/// The server says how heavy the film is from place to place (`ClientMsg::TellWeight`).
+pub const FEATURE_WEIGHT: u32 = 512;
 
 /// The feature bits a server lists when it can make `t` (all of them are needed).
 pub fn feature_of(t: Transform) -> u32 {
@@ -278,6 +291,8 @@ pub enum ClientMsg {
         at: Us,
         moving: bool,
     },
+    /// Send `ServerMsg::Weight`, once. Only with `FEATURE_WEIGHT`.
+    TellWeight,
     /// A seek that sends only `only`'s packets up to file position `after` (read already, the
     /// rest), then every selected track. Only to a server with `FEATURE_REREAD`.
     Reread {
@@ -320,6 +335,11 @@ pub enum ServerMsg {
     /// again. Only after a `ClientMsg::ViewerAt`.
     Outage {
         saved: Option<Us>,
+    },
+    /// How many bytes of the file lie between each keyframe and the next. Only after a
+    /// `ClientMsg::TellWeight`.
+    Weight {
+        bytes: Vec<u32>,
     },
 }
 

@@ -121,6 +121,10 @@ pub struct Sample {
     pub frames_shown: u64,
     pub frames_dropped: u64,
     pub video_stalls: u32,
+    /// Bytes a second when the player has room (0: not known), and whether the server itself is
+    /// waiting for the film. Together they say whose fault a stall is.
+    pub flat_out: u64,
+    pub server_waits: bool,
 }
 
 impl std::fmt::Display for Sample {
@@ -129,10 +133,16 @@ impl std::fmt::Display for Sample {
         write!(f, "pos_ms={at} buf_ms={ahead} buf_b={}", self.bytes)?;
         let (shown, dropped) = (self.frames_shown, self.frames_dropped);
         write!(f, " shown={shown} dropped={dropped}")?;
-        match self.video_stalls {
-            0 => Ok(()),
-            n => write!(f, " vstalls={n}"),
+        if self.video_stalls > 0 {
+            write!(f, " vstalls={}", self.video_stalls)?;
         }
+        if self.flat_out > 0 {
+            write!(f, " in_mbps={}", self.flat_out * 8 / 1_000_000)?;
+        }
+        if self.server_waits {
+            write!(f, " server_waits")?;
+        }
+        Ok(())
     }
 }
 
@@ -446,6 +456,7 @@ impl Report {
         o.push("network_trouble", st.network_trouble);
         o.push("network_bytes", s.network_bytes);
         o.push("network_rate", s.network_rate);
+        o.push("network_flat_out", s.network_flat_out);
         o.push("reconnects", s.reconnects);
         o.push("frames_shown", s.frames_shown);
         o.push("frames_dropped", s.frames_dropped);

@@ -52,6 +52,7 @@ const NUMBERS: &[&str] = &[
     "network_trouble",
     "network_bytes",
     "network_rate",
+    "network_flat_out",
     "reconnects",
     "frames_shown",
     "frames_dropped",

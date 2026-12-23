@@ -347,6 +347,8 @@ pub struct Stats {
     pub buffer_bytes: u64,
     pub buffer_ahead_ms: i64,
     pub network_rate: u64,
+    /// The same when nothing here holds it up (0: not known).
+    pub network_flat_out: u64,
     /// Bytes the film's source has taken in so far.
     pub network_bytes: u64,
     pub reconnects: u32,

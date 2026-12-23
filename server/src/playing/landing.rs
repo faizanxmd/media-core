@@ -261,6 +261,11 @@ mod tests {
                 "{name}: {} indexed",
                 man.index.len()
             );
+            // And together the stretches between them are the rest of the file.
+            let weight = man.weight(len);
+            assert_eq!(weight.len(), man.keyframes.len(), "{name}");
+            let whole: u64 = weight.iter().map(|n| u64::from(*n)).sum();
+            assert_eq!(whole, len - man.index[0].head, "{name}");
             let video = man.info.of_kind(Kind::Video).next().unwrap().id;
             let mut checked = 0;
             for (i, k) in man.index.iter().enumerate() {

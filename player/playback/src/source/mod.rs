@@ -10,6 +10,7 @@
 //! server's library root (percent-escapes allowed). The `Authorization` header in
 //! `HttpOptions::headers` is sent as the key.
 
+mod coming;
 mod protocol_client;
 
 pub use protocol_client::{ProtocolDemuxer, ProtocolSource};

@@ -36,6 +36,9 @@ const FAST_ENOUGH: f64 = 1.5;
 /// How long to watch it come before believing that, and that small reserve.
 const FAST_SEEN: Duration = Duration::from_millis(250);
 const FAST_START: Us = Us::from_ms(1200);
+/// What a heavy scene further on asks for is waited for up to this part of what may be loaded
+/// ahead: more might never come.
+const MOST_OF_BUFFER: f64 = 0.75;
 /// What is on screen is told this often.
 const TELL_EVERY: Duration = Duration::from_secs(1);
 /// With the network failing and nothing left to play, give up after this long.
@@ -1093,6 +1096,16 @@ impl Ctl {
         took >= FAST_SEEN && (ahead - had).0 as f64 / 1e6 >= took.as_secs_f64() * FAST_ENOUGH
     }
 
+    /// Playing on from here won't run dry at the next heavy scene, as far as anyone can tell.
+    fn will_last(&self) -> bool {
+        let src = lock(&self.core.source).clone();
+        let Some(need) = src.and_then(|src| src.reserve(self.start_at())) else {
+            return true;
+        };
+        let most = Us((self.core.opts.buffer_ahead.0 as f64 * MOST_OF_BUFFER) as i64);
+        self.ahead() >= need.min(most)
+    }
+
     fn show_trouble(&mut self, trouble: bool, film_late: bool) {
         if (self.trouble_shown, self.late_shown) != (trouble, film_late) {
             (self.trouble_shown, self.late_shown) = (trouble, film_late);
@@ -1194,8 +1207,8 @@ impl Ctl {
                 // takes some (a high-bitrate scene can fill it short of `need`).
                 let enough = self.loader_ended
                     || self.loader_dead.is_some()
-                    || self.ahead() >= need
-                    || self.core.buffer_full();
+                    || self.core.buffer_full()
+                    || self.ahead() >= need && self.will_last();
                 if !(lanes && enough) {
                     self.waiting();
                 } else {

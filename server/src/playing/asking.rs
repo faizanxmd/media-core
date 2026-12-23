@@ -47,6 +47,8 @@ pub struct Asked {
     pub pcm_ready: bool,
     /// The film's source stopped answering (up to here the film is saved), or answers again.
     pub outage: Option<Option<Us>>,
+    /// How heavy the film is from place to place.
+    pub weight: bool,
 }
 
 #[derive(Default)]
@@ -70,6 +72,7 @@ impl Requests {
             || !a.transforms.is_empty()
             || a.pcm_ready
             || a.outage.is_some()
+            || a.weight
     }
 }
 
@@ -132,6 +135,10 @@ pub fn read(mut r: BufReader<TcpStream>, inbox: &Inbox, src: &Source, ahead: Opt
             }
             Ok(ClientMsg::TellWaits) => {
                 inbox.tell_waits.store(true, Ordering::Relaxed);
+                continue;
+            }
+            Ok(ClientMsg::TellWeight) => {
+                inbox.put(|q| q.asked.weight = true);
                 continue;
             }
             Ok(ClientMsg::HeadStartIdle(idle)) => {

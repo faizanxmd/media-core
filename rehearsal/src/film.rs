@@ -6,6 +6,7 @@
 use shared::bytes::FileSource;
 use shared::container;
 use shared::media::Kind;
+use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -24,6 +25,8 @@ pub struct Film {
     starts: Vec<u64>,
     index: Vec<u8>,
     mbps: f64,
+    /// The seconds of a scene that needs another rate, and that rate.
+    battle: Option<(Range<f64>, f64)>,
     key: Vec<u8>,
     other: Vec<u8>,
     sound: Vec<u8>,
@@ -61,6 +64,16 @@ fn number(id: &[u8], n: u64) -> Vec<u8> {
 impl Film {
     /// `clip` is the player's `clip.mkv`.
     pub fn new(clip: &Path, seconds: f64, mbps: f64) -> Film {
+        Film::with_battle(clip, seconds, mbps, None)
+    }
+
+    /// `battle`: the seconds of a scene that needs another rate all through, and that rate.
+    pub fn with_battle(
+        clip: &Path,
+        seconds: f64,
+        mbps: f64,
+        battle: Option<(Range<f64>, f64)>,
+    ) -> Film {
         let src = Arc::new(FileSource::open(clip.to_str().unwrap()).unwrap());
         let mut d = container::open(src).unwrap();
         let info = d.info().clone();
@@ -84,6 +97,7 @@ impl Film {
             starts: Vec::new(),
             index: Vec::new(),
             mbps,
+            battle,
             key: key.unwrap(),
             other: other.unwrap(),
             sound: sound.unwrap(),
@@ -174,7 +188,10 @@ impl Film {
     }
 
     fn blocks(&self, stretch: usize) -> Vec<Block<'_>> {
-        let total = self.mbps * 1e6 / 8.0 * STRETCH * Film::swing(stretch);
+        let battle = self.battle.as_ref();
+        let battle = battle.filter(|b| b.0.contains(&(stretch as f64 * STRETCH)));
+        let mbps = battle.map_or(self.mbps * Film::swing(stretch), |b| b.1);
+        let total = mbps * 1e6 / 8.0 * STRETCH;
         let key = (total * KEY_SHARE) as usize;
         let rest = (total * (1.0 - KEY_SHARE)) as usize / (FRAMES - 1);
         let from = (stretch as f64 * STRETCH * 1000.0) as u64;

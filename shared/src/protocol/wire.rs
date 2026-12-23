@@ -21,6 +21,7 @@ const TAG_HEAD_START_IDLE: u8 = 0x0a;
 const TAG_SCRUB_HINT: u8 = 0x0b;
 const TAG_TELL_WAITS: u8 = 0x0c;
 const TAG_VIEWER_AT: u8 = 0x0d;
+const TAG_TELL_WEIGHT: u8 = 0x0e;
 // What the server says.
 const TAG_MANIFEST: u8 = 0x81;
 const TAG_SEEK_OK: u8 = 0x82;
@@ -29,6 +30,7 @@ const TAG_EOF: u8 = 0x84;
 const TAG_ERROR: u8 = 0x85;
 const TAG_WAITING: u8 = 0x86;
 const TAG_OUTAGE: u8 = 0x87;
+const TAG_WEIGHT: u8 = 0x88;
 
 /// gen u64, track u32, pts i64, dts i64, duration i64, pos u64, flags u8.
 const PACKET_HEAD: usize = 8 + 4 + 8 + 8 + 8 + 8 + 1;
@@ -430,6 +432,7 @@ pub fn write_client(w: &mut impl Write, msg: &ClientMsg) -> Result<usize> {
             TAG_SCRUB_HINT
         }
         ClientMsg::TellWaits => TAG_TELL_WAITS,
+        ClientMsg::TellWeight => TAG_TELL_WEIGHT,
         ClientMsg::ViewerAt { at, moving } => {
             e.us(*at);
             e.bool(*moving);
@@ -495,6 +498,7 @@ pub fn read_client(r: &mut impl Read) -> Result<ClientMsg> {
         TAG_HEAD_START_IDLE => ClientMsg::HeadStartIdle(d.bool()?),
         TAG_SCRUB_HINT => ClientMsg::ScrubHint { to: d.us()? },
         TAG_TELL_WAITS => ClientMsg::TellWaits,
+        TAG_TELL_WEIGHT => ClientMsg::TellWeight,
         TAG_VIEWER_AT => ClientMsg::ViewerAt {
             at: d.us()?,
             moving: d.bool()?,
@@ -563,6 +567,10 @@ pub fn write_server(w: &mut impl Write, msg: &ServerMsg) -> Result<usize> {
         ServerMsg::Outage { saved } => {
             e.opt(*saved, Enc::us);
             TAG_OUTAGE
+        }
+        ServerMsg::Weight { bytes } => {
+            e.list(bytes, |e, n| e.u32(*n));
+            TAG_WEIGHT
         }
         ServerMsg::Eof { gen } => {
             e.u64(*gen);
@@ -689,6 +697,9 @@ pub fn read_server(r: &mut impl Read) -> Result<(ServerMsg, usize)> {
         TAG_WAITING => ServerMsg::Waiting,
         TAG_OUTAGE => ServerMsg::Outage {
             saved: d.opt(Dec::us)?,
+        },
+        TAG_WEIGHT => ServerMsg::Weight {
+            bytes: d.list(Dec::u32)?,
         },
         TAG_EOF => ServerMsg::Eof { gen: d.u64()? },
         TAG_ERROR => ServerMsg::Error {
@@ -954,6 +965,7 @@ mod tests {
                 after: u64::MAX,
             },
             ClientMsg::TellWaits,
+            ClientMsg::TellWeight,
             ClientMsg::ViewerAt {
                 at: Us::from_secs(1234),
                 moving: true,
@@ -1086,6 +1098,10 @@ mod tests {
                 saved: Some(Us::from_secs(90)),
             },
             ServerMsg::Outage { saved: None },
+            ServerMsg::Weight {
+                bytes: vec![0, 12_000_000, u32::MAX],
+            },
+            ServerMsg::Weight { bytes: vec![] },
             ServerMsg::Eof { gen: 9 },
             ServerMsg::Error {
                 gen: 3,

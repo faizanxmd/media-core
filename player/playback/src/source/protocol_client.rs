@@ -12,6 +12,7 @@
 //! When the connection drops, `read` fails with a transient `Error::Io`; the loader then seeks
 //! back to where it was, and that seek opens a new connection first.
 
+use super::coming::Coming;
 use shared::bytes::{ByteSource, Halt, HttpOptions, SourceStats};
 use shared::codec::Transform;
 use shared::container::Demuxer;
@@ -99,6 +100,10 @@ struct State {
     outage: Option<Us>,
     /// The server takes `ClientMsg::ViewerAt`.
     wants_viewer: bool,
+    /// How fast the film comes, and how much of it must be here before it plays.
+    coming: Coming,
+    /// What comes for the current seek is the film as it plays, not one picture or one track.
+    plain: bool,
     stats: SourceStats,
     rate_at: Instant,
     rate_bytes: u64,
@@ -137,6 +142,8 @@ impl ProtocolSource {
                 server_waits: false,
                 outage: None,
                 wants_viewer: false,
+                coming: Coming::default(),
+                plain: false,
                 stats: SourceStats::default(),
                 rate_at: now,
                 rate_bytes: 0,
@@ -216,6 +223,7 @@ impl State {
         let now = Instant::now();
         self.last_in = now;
         self.stats.bytes_in += n as u64;
+        self.coming.came(n, now);
         self.rate_bytes += n as u64;
         let span = now.duration_since(self.rate_at);
         if span >= Duration::from_millis(500) {
@@ -272,6 +280,9 @@ impl ByteSource for ProtocolSource {
     fn outage(&self) -> Option<Us> {
         self.lock().outage
     }
+    fn reserve(&self, from: Us) -> Option<Us> {
+        self.lock().coming.reserve(from)
+    }
     fn viewer_at(&self, at: Us, moving: bool) {
         if self.lock().wants_viewer {
             self.advise(&ClientMsg::ViewerAt { at, moving });
@@ -303,6 +314,7 @@ impl ByteSource for ProtocolSource {
         if st.rate_at.elapsed() > Duration::from_secs(2) {
             s.rate = 0;
         }
+        s.flat_out = st.coming.speed().unwrap_or(0.0) as u64;
         s.cached = st.queued as u64;
         s
     }
@@ -523,14 +535,18 @@ impl ProtocolDemuxer {
             out.sock = Some(sock);
         }
         let src = self.src.clone();
+        let (keyframes, length) = (self.keyframes.clone(), self.info.duration);
         std::thread::Builder::new()
             .name("cp-core-stream".into())
-            .spawn(move || read_loop(src, epoch, reader))
+            .spawn(move || read_loop(src, epoch, reader, keyframes, length))
             .map_err(Error::Io)?;
         self.conn = Some(epoch);
         self.started = false;
         if features & protocol::FEATURE_WAITS != 0 {
             self.send(&ClientMsg::TellWaits)?;
+        }
+        if features & protocol::FEATURE_WEIGHT != 0 && !reconnect {
+            self.send(&ClientMsg::TellWeight)?;
         }
         Ok(())
     }
@@ -629,6 +645,8 @@ impl ProtocolDemuxer {
             st.seek_ok = None;
             st.eof = false;
             st.failed = None;
+            st.coming.stops();
+            st.plain = matches!(how, SeekKind::Plain | SeekKind::Exact);
             self.src.cv.notify_all();
             (st.interrupts, Instant::now())
         };
@@ -765,6 +783,7 @@ impl Demuxer for ProtocolDemuxer {
                 st.rate_at = Instant::now();
                 st.rate_bytes = 0;
                 st.stats.rate = 0;
+                st.coming.starts(Instant::now());
             }
         }
         Ok(())
@@ -815,7 +834,11 @@ impl Demuxer for ProtocolDemuxer {
 
     fn select(&mut self, tracks: &[TrackId]) {
         self.selected = Some(tracks.to_vec());
-        self.src.lock().selected = self.selected.clone();
+        {
+            let mut st = self.src.lock();
+            st.selected = self.selected.clone();
+            st.coming.other_tracks();
+        }
         self.src.keep_only(|p| tracks.contains(&p.track));
         if self.conn.is_some() {
             // A failed write marks the connection broken; the next seek reconnects.
@@ -895,7 +918,13 @@ impl Drop for ProtocolDemuxer {
 
 /// Takes frames off one connection until it breaks or a newer one replaces it, and
 /// acknowledges them as they come.
-fn read_loop(src: Arc<ProtocolSource>, epoch: u64, sock: TcpStream) {
+fn read_loop(
+    src: Arc<ProtocolSource>,
+    epoch: u64,
+    sock: TcpStream,
+    keyframes: Vec<Us>,
+    length: Option<Us>,
+) {
     let mut r = BufReader::with_capacity(READ_BUFFER, sock);
     let (mut received, mut acked) = (0u64, 0u64);
     loop {
@@ -926,8 +955,13 @@ fn read_loop(src: Arc<ProtocolSource>, epoch: u64, sock: TcpStream) {
             }
         };
         st.count(n);
+        let mut waits_since = None;
         if let ServerMsg::Outage { saved } = msg {
             st.outage = saved;
+            continue;
+        }
+        if let ServerMsg::Weight { bytes } = msg {
+            st.coming.weighs(&keyframes, &bytes, length);
             continue;
         }
         st.server_waits = matches!(msg, ServerMsg::Waiting);
@@ -950,12 +984,17 @@ fn read_loop(src: Arc<ProtocolSource>, epoch: u64, sock: TcpStream) {
                     || (st.queued + st.kept_bytes + packet.data.len() <= src.queue_bytes
                         && st.queue.len() < QUEUE_PACKETS)
                 {
+                    if st.plain {
+                        st.coming.packet(packet.pos, packet.data.len());
+                    }
                     st.queued += packet.data.len();
                     st.queue.push_back(packet);
                     src.cv.notify_all();
                     break;
                 }
+                let waits_since = *waits_since.get_or_insert_with(Instant::now);
                 st = src.wait(st);
+                st.coming.waited(waits_since, Instant::now());
             },
             ServerMsg::SeekOk {
                 gen,
@@ -963,12 +1002,16 @@ fn read_loop(src: Arc<ProtocolSource>, epoch: u64, sock: TcpStream) {
                 cache_miss,
             } if gen == st.gen => {
                 st.seek_ok = Some((keyframe, cache_miss));
+                if st.plain {
+                    st.coming.starts(Instant::now());
+                }
                 // The server has moved to `gen`: no packets of the old generation follow.
                 st.keep = None;
                 src.cv.notify_all();
             }
             ServerMsg::Eof { gen } if gen == st.gen => {
                 st.eof = true;
+                st.coming.stops();
                 src.cv.notify_all();
             }
             ServerMsg::Error { gen, code, message } if gen == st.gen || gen == 0 => {
