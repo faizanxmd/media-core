@@ -474,8 +474,7 @@ fn make_room(shared: &Shared, need: u64) -> bool {
             let size = PIECE as usize;
             let _ = film_file::strip_closed(&dir, &stem, size, KEEP_HEAD, KEEP_TAIL);
         } else {
-            let _ = fs::remove_file(&data);
-            let _ = fs::remove_file(dir.join(format!("{stem}.map")));
+            let _ = remove_files(&dir, &stem);
         }
         let left = fs::metadata(&data).map_or(0, |m| m.blocks() * 512);
         let mut s = shared.lock();
@@ -487,6 +486,19 @@ fn make_room(shared: &Shared, need: u64) -> bool {
         drop(s);
         shared.arrived.notify_all();
     }
+}
+
+/// Deletes a closed film's files. True if there were any.
+pub(crate) fn remove_files(dir: &Path, stem: &str) -> io::Result<bool> {
+    let mut removed = false;
+    for ext in ["map", "data"] {
+        match fs::remove_file(dir.join(format!("{stem}.{ext}"))) {
+            Ok(()) => removed = true,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(removed)
 }
 
 /// Moves a closed film's bytes to `to`, when all of them are here.

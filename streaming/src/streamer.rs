@@ -714,16 +714,17 @@ impl Streamer {
         let Some(dir) = s.room.dir.clone() else {
             return Ok(Some(false));
         };
-        let mut removed = false;
-        for ext in ["map", "data"] {
-            match std::fs::remove_file(dir.join(format!("{stem}.{ext}"))) {
-                Ok(()) => removed = true,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e),
-            }
+        // Deleting a big film is slow disk work, done without the lock.
+        s.room.busy.insert(stem.clone());
+        drop(s);
+        let removed = store::remove_files(&dir, &stem);
+        let mut s = self.shared.lock();
+        s.room.busy.remove(&stem);
+        if removed.is_ok() {
+            s.room.closed.retain(|c| c.stem != stem);
         }
-        s.room.closed.retain(|c| c.stem != stem);
-        Ok(Some(removed))
+        self.shared.arrived.notify_all();
+        removed.map(Some)
     }
 
     /// Opens a film. One that is open already is shared, and given this opener's link.
