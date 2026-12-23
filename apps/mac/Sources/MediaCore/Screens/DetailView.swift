@@ -228,8 +228,7 @@ struct EpisodeRow: View {
     var body: some View {
         Button(action: play) {
             HStack(alignment: .top, spacing: 16) {
-                RemoteImage(url: app.api?.image(episode.meta?.still?.isEmpty == false ? episode.meta?.still : episode.meta?.backdrop,
-                                                size: "w500"))
+                RemoteImage(url: app.api?.image(episode.widePicture, size: "w500"))
                     .frame(width: 208, height: 117)
                     .overlay(alignment: .bottom) {
                         if episode.progress > 0 { ProgressLine(value: episode.progress).padding(8) }

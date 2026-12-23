@@ -56,7 +56,6 @@ struct Meta: Codable, Hashable {
     var runtime: Int?
     var cert: String?
     var date: String?
-    var studio: String?
     var director: [String]?
 }
 
@@ -82,7 +81,6 @@ struct Item: Codable, Hashable, Identifiable {
     var show: String?
     var season: Int?
     var episode: Int?
-    var added: Int64?
     var size: Int64?
     var info: MediaInfo?
     var subs: [SubFile]?
@@ -97,7 +95,6 @@ struct Item: Codable, Hashable, Identifiable {
     var episodes: [Item]?
 
     var isShow: Bool { type == "show" }
-    var isSeason: Bool { type == "season" }
     var isEpisode: Bool { type == "episode" }
     var isPlayable: Bool { type == "movie" || type == "episode" }
 
@@ -105,6 +102,10 @@ struct Item: Codable, Hashable, Identifiable {
         if !isEpisode, let t = meta?.title, !t.isEmpty { return t }
         return title
     }
+    /// Whose page this opens: an episode's show, else itself.
+    var pageID: String { isEpisode ? (show_id ?? id) : id }
+    /// The 16:9 picture: an episode's still, else the backdrop.
+    var widePicture: String? { meta?.still?.isEmpty == false ? meta?.still : meta?.backdrop }
     var displayYear: Int? { (year ?? 0) > 0 ? year : meta?.year }
     var positionMs: Int64 { watch?.pos ?? 0 }
     var watched: Bool { watch?.watched == true }
@@ -175,7 +176,6 @@ struct PairStart: Codable {
     var code: String
     var poll: String
     var url: String?
-    var expires_in: Int?
     var interval: Int?
 }
 
@@ -220,7 +220,6 @@ struct Device: Codable, Identifiable, Hashable {
     var name: String?
     var kind: String?
     var role: String?
-    var created: Int64?
     var seen: Int64?
 }
 
@@ -229,7 +228,6 @@ struct WaitingDevice: Codable, Identifiable, Hashable {
     var name: String?
     var kind: String?
     var address: String?
-    var age_s: Int?
     var id: String { code }
 }
 
@@ -240,7 +238,6 @@ struct DeviceList: Codable {
 
 struct Playing: Codable, Identifiable, Hashable {
     var device: String?
-    var device_kind: String?
     var id: String?
     var type: String?
     var title: String?
@@ -249,7 +246,6 @@ struct Playing: Codable, Identifiable, Hashable {
     var episode: Int?
     var pos: Int64?
     var dur: Int64?
-    var since: Int64?
     var rowID: String { (device ?? "") + "|" + (id ?? "") }
 }
 
@@ -259,7 +255,7 @@ struct PlayingList: Codable {
 
 struct SystemInfo: Codable {
     struct Disk: Codable { var total: Int64?; var free: Int64? }
-    struct Memory: Codable { var total: Int64?; var available: Int64?; var engine: Int64? }
+    struct Memory: Codable { var total: Int64?; var available: Int64? }
     struct Machine: Codable {
         var disk: Disk?
         var memory: Memory?
@@ -267,7 +263,7 @@ struct SystemInfo: Codable {
         var load: Double?
         var cpus: Int?
     }
-    struct Update: Codable { var latest: String?; var available: Bool?; var checking: Bool? }
+    struct Update: Codable { var latest: String?; var available: Bool? }
     var name: String?
     var version: String?
     var update: Update?
@@ -277,10 +273,7 @@ struct SystemInfo: Codable {
     var shows: Int?
     var library_bytes: Int64?
     var playing: Int?
-    var problems: Int?
-    var connections: Int?
     var bytes_out: Int64?
-    var jobs_active: Int?
     var tmdb_ok: Bool?
 }
 

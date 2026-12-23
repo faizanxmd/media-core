@@ -153,8 +153,7 @@ struct WideCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
-            RemoteImage(url: app.api?.image(item.meta?.still?.isEmpty == false ? item.meta?.still : item.meta?.backdrop,
-                                            size: "w780"))
+            RemoteImage(url: app.api?.image(item.widePicture, size: "w780"))
                 .frame(width: width, height: width * 9 / 16)
                 .overlay(alignment: .bottom) {
                     if item.progress > 0 { ProgressLine(value: item.progress).padding(10) }

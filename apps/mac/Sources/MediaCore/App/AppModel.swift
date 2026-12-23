@@ -71,12 +71,17 @@ final class AppModel: ObservableObject {
     var deviceName: String { Host.current().localizedName ?? "Mac" }
 
     func selectProfile(_ id: String) {
+        become(id)
+        reloadToken += 1
+    }
+
+    /// Watches as `id` from here on; nothing made ready for the last profile stays.
+    private func become(_ id: String) {
         profileID = id
         defaults.set(id, forKey: "profile")
         api?.profileID = id
         ItemStash.shared.clear()
         HeadStarts.shared.cancel()
-        reloadToken += 1
     }
 
     func pickProfile(_ id: String) {
@@ -93,13 +98,7 @@ final class AppModel: ObservableObject {
             if let data = try? JSONEncoder().encode(list) {
                 defaults.set(data, forKey: "cachedProfiles")
             }
-            if !list.contains(where: { $0.id == profileID }) {
-                profileID = "default"
-                defaults.set("default", forKey: "profile")
-                api.profileID = "default"
-                ItemStash.shared.clear()
-                HeadStarts.shared.cancel()
-            }
+            if !list.contains(where: { $0.id == profileID }) { become("default") }
             if list.count <= 1 {
                 profilePicked = true
             }

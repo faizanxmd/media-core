@@ -77,7 +77,7 @@ struct HomeView: View {
         if let items, !items.isEmpty {
             Shelf(title: title) {
                 ForEach(items.prefix(40)) { i in
-                    NavigationLink(value: Route.item(i.isEpisode ? (i.show_id ?? i.id) : i.id)) { PosterCard(item: i) }
+                    NavigationLink(value: Route.item(i.pageID)) { PosterCard(item: i) }
                         .buttonStyle(.plain)
                 }
             }
@@ -85,7 +85,7 @@ struct HomeView: View {
     }
 
     private func details(_ i: Item) -> some View {
-        NavigationLink("Details", value: Route.item(i.isEpisode ? (i.show_id ?? i.id) : i.id))
+        NavigationLink("Details", value: Route.item(i.pageID))
     }
 }
 
@@ -123,7 +123,7 @@ struct Hero: View {
                             Label(item.inProgress ? "Resume" : "Play", systemImage: "play.fill").frame(minWidth: 96)
                         }
                         .buttonStyle(.primaryPill)
-                        NavigationLink(value: Route.item(item.isEpisode ? (item.show_id ?? item.id) : item.id)) {
+                        NavigationLink(value: Route.item(item.pageID)) {
                             Label("Details", systemImage: "info.circle")
                         }
                         .buttonStyle(.graphitePill)

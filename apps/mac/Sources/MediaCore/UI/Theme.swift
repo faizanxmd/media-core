@@ -35,15 +35,14 @@ struct PrimaryPillStyle: ButtonStyle {
 /// A secondary action: a graphite pill with white type (Details, Start Over).
 struct GraphitePillStyle: ButtonStyle {
     @Environment(\.isEnabled) private var enabled
-    var large = true
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .font((large ? Font.body : Font.callout).weight(.medium))
+            .font(Font.body.weight(.medium))
             .labelStyle(.titleAndIcon)
             .foregroundStyle(Theme.paper)
-            .padding(.horizontal, large ? 16 : 12)
-            .padding(.vertical, large ? 8 : 4)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
             .background(configuration.isPressed ? Theme.surface : Theme.raised, in: Capsule())
             .overlay(Capsule().strokeBorder(Theme.hairline))
             .opacity(enabled ? 1 : 0.4)
@@ -58,7 +57,6 @@ extension ButtonStyle where Self == PrimaryPillStyle {
 
 extension ButtonStyle where Self == GraphitePillStyle {
     static var graphitePill: GraphitePillStyle { GraphitePillStyle() }
-    static var graphitePillSmall: GraphitePillStyle { GraphitePillStyle(large: false) }
 }
 
 extension View {
