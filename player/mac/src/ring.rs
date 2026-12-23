@@ -105,9 +105,11 @@ impl Ring {
     pub fn new(rate: u32, channels: u16, out_ch: u16, cap: Us) -> Ring {
         let in_ch = channels.max(1) as usize;
         let frames = (cap.0.max(0) as u64 * rate.max(1) as u64 / 1_000_000).max(1024);
+        let cap = frames as usize * in_ch * 2;
         Ring {
-            data: VecDeque::new(),
-            cap: frames as usize * in_ch * 2,
+            // All of it now, so that a push never allocates while sound plays.
+            data: VecDeque::with_capacity(cap),
+            cap,
             in_ch,
             out_ch: out_ch.max(1) as usize,
             rate: rate.max(1),
