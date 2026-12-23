@@ -116,7 +116,7 @@ fn migrates_once_and_reopens_in_wal_mode() {
     let film_id;
     {
         let lib = Library::open(&v2).unwrap();
-        assert_eq!(schema::current_version(&lib.lock()).unwrap(), 1);
+        assert_eq!(schema::current_version(&lib.lock()).unwrap(), 2);
         assert_eq!(lib.path().unwrap(), v2.join(DB_FILE));
         let mode: String = lib
             .lock()
@@ -136,12 +136,12 @@ fn migrates_once_and_reopens_in_wal_mode() {
         .id;
     }
     let lib = Library::open(&v2).unwrap();
-    assert_eq!(schema::current_version(&lib.lock()).unwrap(), 1);
+    assert_eq!(schema::current_version(&lib.lock()).unwrap(), 2);
     let runs: i64 = lib
         .lock()
         .query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(runs, 1, "a reopen runs no migration again");
+    assert_eq!(runs, 2, "a reopen runs no migration again");
     let t = lib.get_title(&film_id).unwrap().unwrap();
     assert_eq!((t.title.as_str(), t.year), ("Night Train", 2021));
 }
@@ -1118,4 +1118,54 @@ fn every_playable_copy_of_a_film_is_listed_heaviest_first() {
         .unwrap();
     assert_eq!(lib.copies_for_app(None, "tb_12_0").unwrap().len(), 1);
     assert!(lib.copies_for_app(None, "nothing").unwrap().is_empty());
+}
+
+#[test]
+fn a_title_taken_off_the_list_keeps_where_people_are_in_it() {
+    let lib = Library::open_in_memory().unwrap();
+    let release = |id, hash: &str| {
+        let name = "Iron Meadow 2019 2160p";
+        torrent(
+            id,
+            hash,
+            name,
+            &[(0, "Iron.Meadow.2019.2160p.mkv", 20 * GB)],
+        )
+    };
+    let sync = |list: &[_]| lib.sync_torbox_torrents(list, &HashMap::new()).unwrap();
+    let listed = || lib.titles_for_manager(None).unwrap().len();
+    let one = "1111111111111111111111111111111111111111";
+    sync(&[release(11, one)]);
+    assert_eq!(lib.at_torbox_since(i64::MAX).unwrap().len(), 1);
+    let film = lib.titles(TitleKind::Movie).unwrap().remove(0);
+    let edition = lib.editions(&film.id).unwrap().remove(0);
+    let file = lib.files(&edition.id).unwrap().remove(0);
+    let old_id = format!("tb_{}_{}", 11, 0);
+    lib.report_progress("default", &old_id, &progress(600_000, 6_000_000, 1000.0))
+        .unwrap();
+
+    // Gone from TorBox's own site, then taken off the list.
+    sync(&[]);
+    assert!(lib.at_torbox_since(i64::MAX).unwrap().is_empty());
+    assert_eq!(lib.at_torbox_since(0).unwrap(), [file.identity_key]);
+    assert_eq!(listed(), 1);
+    assert!(lib.forget_title(&film.id).unwrap());
+    assert_eq!(listed(), 0);
+    sync(&[]);
+    assert_eq!(listed(), 0);
+
+    // Another release of it: back on the list, and it goes on where it was.
+    sync(&[release(12, "2222222222222222222222222222222222222222")]);
+    assert_eq!(listed(), 1);
+    let back = lib.latest_progress("tb_12_0").unwrap().unwrap();
+    assert_eq!((back.pos_ms, back.edition_id), (600_000, edition.id));
+
+    // Nobody watched this one: nothing of it stays.
+    let lib = Library::open_in_memory().unwrap();
+    let sync = |list: &[_]| lib.sync_torbox_torrents(list, &HashMap::new()).unwrap();
+    sync(&[release(11, one)]);
+    let film = lib.titles(TitleKind::Movie).unwrap().remove(0);
+    sync(&[]);
+    lib.forget_title(&film.id).unwrap();
+    assert!(lib.titles(TitleKind::Movie).unwrap().is_empty());
 }

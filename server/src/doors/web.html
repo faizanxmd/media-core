@@ -1634,7 +1634,7 @@ function removeTorbox(d, fileId) {
     });
 }
 function forgetTitle(titleId) {
-  confirmDo('Remove from Titles', 'Removes this unavailable title from your library.', async () => {
+  confirmDo('Remove from Titles', 'Removes this unavailable title from your library. Where you left off is kept, in case you add it again.', async () => {
     try {
       await api('/api/v2/titles/forget', 'POST', { title_id: titleId });
       await afterChange('Removed from Titles');

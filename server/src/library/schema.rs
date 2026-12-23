@@ -5,7 +5,10 @@
 use rusqlite::{Connection, OptionalExtension};
 
 /// `(version, SQL)`, oldest first. Never edit a released entry: add a new one.
-pub const MIGRATIONS: &[(i64, &str)] = &[(1, V1)];
+pub const MIGRATIONS: &[(i64, &str)] = &[(1, V1), (2, V2)];
+
+/// A title taken off the manager's list, kept for where people are in it until it is back.
+const V2: &str = "ALTER TABLE titles ADD COLUMN forgotten INTEGER NOT NULL DEFAULT 0";
 
 const V1: &str = r#"
 CREATE TABLE titles (

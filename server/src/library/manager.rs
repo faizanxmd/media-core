@@ -10,7 +10,7 @@ use super::store::{
 use super::{Library, Result};
 use rusqlite::Connection;
 use shared::json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// What a title holds, added up over its files.
 #[derive(Default)]
@@ -57,8 +57,14 @@ impl Library {
         let c = self.lock();
         let mut titles = titles_of_kind(&c, TitleKind::Movie)?;
         titles.extend(titles_of_kind(&c, TitleKind::Show)?);
+        let forgotten: HashSet<String> = {
+            let mut st = c.prepare_cached("SELECT id FROM titles WHERE forgotten = 1")?;
+            let rows = st.query_map([], |r| r.get(0))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
         titles
             .iter()
+            .filter(|t| !forgotten.contains(&t.id))
             .map(|t| title_row(&c, t, profile_id))
             .collect()
     }

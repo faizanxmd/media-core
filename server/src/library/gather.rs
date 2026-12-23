@@ -124,6 +124,17 @@ impl Library {
         fill(&mut g)?;
         let mut report = g.report;
         report.marked_unavailable = mark_missing(&tx, source, &g.seen)?;
+        // What can be played again is back on the manager's list.
+        tx.execute(
+            "UPDATE titles SET forgotten = 0 WHERE forgotten = 1 AND EXISTS (
+                 SELECT 1 FROM storage_locations l
+                   JOIN files f ON f.id = l.file_id
+                   JOIN editions e ON e.id = f.edition_id
+                   JOIN titles t ON t.id = e.title_id
+                 WHERE l.available = 1 AND l.kind IN ('local_permanent', 'torbox_remote')
+                   AND titles.id IN (t.id, t.show_id))",
+            [],
+        )?;
         let after = counts()?;
         report.titles_created = after[0] - before[0];
         report.editions_created = after[1] - before[1];

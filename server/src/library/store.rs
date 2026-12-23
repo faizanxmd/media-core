@@ -1044,12 +1044,33 @@ impl Library {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Removes a title (and its editions/files) from the library when the user explicitly
-    /// forgets an unavailable title.
+    /// Takes a title that can't be played any more off the manager's list. Where people are in
+    /// it stays, for when it is added again; a title nobody watched goes for good.
     pub fn forget_title(&self, title_id: &str) -> Result<bool> {
+        const ITS: &str = "SELECT id FROM titles WHERE ?1 IN (id, parent_id, show_id)";
         let mut c = self.lock();
         let tx = c.transaction()?;
-        let n = tx.execute("DELETE FROM titles WHERE id = ?1", [title_id])?;
+        let watched: bool = tx.query_row(
+            &format!("SELECT EXISTS (SELECT 1 FROM watch_state WHERE title_id IN ({ITS}))"),
+            [title_id],
+            |r| r.get(0),
+        )?;
+        let n = if watched {
+            // An edition without files is what a new release takes over, progress and all.
+            tx.execute(
+                &format!(
+                    "DELETE FROM files WHERE edition_id IN
+                         (SELECT id FROM editions WHERE title_id IN ({ITS}))
+                     AND NOT EXISTS (SELECT 1 FROM storage_locations l
+                         WHERE l.file_id = files.id AND l.available = 1
+                           AND l.kind IN ('local_permanent', 'torbox_remote'))"
+                ),
+                [title_id],
+            )?;
+            tx.execute("UPDATE titles SET forgotten = 1 WHERE id = ?1", [title_id])?
+        } else {
+            tx.execute("DELETE FROM titles WHERE id = ?1", [title_id])?
+        };
         tx.commit()?;
         Ok(n > 0)
     }

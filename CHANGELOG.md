@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 - Deleting a film stops it wherever it is playing, and what was stored of it goes along at once. What is stored of a film deleted on TorBox's own site goes too, about ten minutes later. Before, a film deleted while it played left its stored part on the disk.
+- "Remove from Titles" keeps where you left off: add the film again and it goes on from there.
 - A scene that needs more than the network carries is waited for once, before it plays, instead of stopping in the middle of it again and again. The server tells the player how heavy the film is from place to place (with the new apps).
 - Playback health says why a film stopped: how fast it came, whether the server itself was waiting for it, and how fast the server's own network cable is.
 - TV and phone: when a pairing code is turned down, the screen says so and shows a new one. Before, the message was gone at once.
