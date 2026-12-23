@@ -178,6 +178,9 @@ fn quality(name: &str) -> (&'static str, String) {
     (resolution, hdr.join(" · "))
 }
 
+/// A GB as the index and the page count it.
+pub const GB: u64 = 1 << 30;
+
 fn bytes(number: &str, unit: &str) -> u64 {
     let shift = match unit.to_ascii_uppercase().as_str() {
         "TB" | "TIB" => 40,

@@ -545,6 +545,20 @@ fn nothing_is_looked_into_while_torbox_doesnt_say_what_is_there_already() {
 }
 
 #[test]
+fn a_release_is_as_big_as_the_index_says() {
+    let s = setup();
+    let found = find(
+        s.http.addr(),
+        r#"{"kind":"movie","tmdb":329865,"probe":false,"prefs":{"size":{"value":"max","param":"21","required":true}}}"#,
+    );
+    let releases = found.get("releases").unwrap().arr();
+    let r = releases.iter().find(|r| r.s("hash") == H_IMAX).unwrap();
+    let checks = r.get("checks").unwrap().arr();
+    let size = checks.iter().find(|c| c.s("label") == "Under 21 GB");
+    assert_eq!(size.unwrap().s("state"), "confirmed", "{}", r.to_json());
+}
+
+#[test]
 fn torbox_file_names_go_to_the_ai_only_when_the_owner_lets_it_read() {
     // The one film in the account, by id; 0: none.
     let there = Arc::new(AtomicUsize::new(0));

@@ -4,6 +4,7 @@
 - Looking for a better release can no longer remove one of your own films from TorBox when TorBox fails to say what is in the account.
 - Web manager: "Fix match" opens again.
 - Web manager: with DeepSeek switched off, the names of TorBox files are no longer sent to it either.
+- Web manager: a release listed as 30 GB now meets "Under 30 GB". It was counted as 32.2 GB before.
 - The TV empty library screen now directs you to add a title on the server website.
 - The server installer now explains where to find the macOS player when run on a Mac.
 - Deleting a film stops it wherever it is playing, and what was stored of it goes along at once. What is stored of a film deleted on TorBox's own site goes too, about ten minutes later. Before, a film deleted while it played left its stored part on the disk.

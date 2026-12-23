@@ -4,6 +4,7 @@
 use crate::ai::Ai;
 use crate::choosing::advising::REASON_MAX;
 use crate::choosing::cap;
+use crate::choosing::index::GB;
 use crate::choosing::judging::{list, Judged, Title};
 use crate::choosing::preferences::{Prefs, NOTE_MAX};
 use shared::json::Value;
@@ -65,7 +66,6 @@ pub fn ask(ai: &Ai, ranked: &[Judged], wanted: &Wanted) -> Option<Opinion> {
 
 /// The releases it gets to read: some of every size, or it would see only the largest.
 fn some_of_every_size(ranked: &[Judged]) -> Vec<&Judged> {
-    const GB: u64 = 1_000_000_000;
     let mut all: Vec<&Judged> = ranked.iter().collect();
     all.sort_by_key(|j| {
         let r = &j.release;
@@ -115,7 +115,10 @@ fn question(shown: &[&Judged], wanted: &Wanted) -> Value {
         c.push("i", i);
         c.push("title", r.title.as_str());
         if r.size_bytes > 0 {
-            c.push("size_gb", (r.size_bytes as f64 / 1e8).round() / 10.0);
+            c.push(
+                "size_gb",
+                (r.size_bytes as f64 / GB as f64 * 10.0).round() / 10.0,
+            );
         }
         c.push("cached", r.cached);
         c.push("seeders", r.seeders as i64);

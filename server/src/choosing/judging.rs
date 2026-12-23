@@ -5,7 +5,7 @@
 //! recommended. Among the rest, what is ready at TorBox comes first, then the most
 //! preferences met, then what can be seen and heard, then the smaller file.
 
-use crate::choosing::index::{sharpness, Release};
+use crate::choosing::index::{sharpness, Release, GB};
 use crate::choosing::looking::Look;
 use crate::choosing::preferences::{Prefs, Rule, CRITERIA};
 use shared::json::Value;
@@ -377,7 +377,7 @@ fn sound(wanted: &str, f: &Facts) -> Verdict {
 }
 
 fn size(most_gb: &str, r: &Release) -> Verdict {
-    let gb = r.size_bytes as f64 / 1e9;
+    let gb = r.size_bytes as f64 / GB as f64;
     let most: f64 = most_gb.parse().unwrap_or(0.0);
     match r.size_bytes {
         0 => (State::Unknown, "Size not stated".into()),

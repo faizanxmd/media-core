@@ -1,6 +1,7 @@
 //! Which release to take, and why, in a line short enough to read at a glance.
 
 use crate::choosing::cap;
+use crate::choosing::index::GB;
 use crate::choosing::judging::{Judged, State};
 use std::cmp::Reverse;
 
@@ -93,7 +94,7 @@ fn beside_the_others(best: &Judged, ranked: &[Judged]) -> Option<String> {
     let size = best.release.size_bytes;
     let larger = |j: &&Judged| j.quality() == best.quality() && j.release.size_bytes > size;
     let similar = ranked.iter().find(larger).filter(|_| size > 0)?;
-    let saved = (similar.release.size_bytes - size) as f64 / 1e9;
+    let saved = (similar.release.size_bytes - size) as f64 / GB as f64;
     let digits = if saved >= 10.0 { 0 } else { 1 };
     let saved = format!("{saved:.digits$} GB smaller than a similar copy");
     Some(saved)
@@ -117,7 +118,7 @@ mod tests {
             resolution: resolution.unwrap_or("").replace("2160p", "4K"),
             hdr: String::new(),
             size_text: format!("{gb} GB"),
-            size_bytes: (gb * 1e9) as u64,
+            size_bytes: (gb * GB as f64) as u64,
             seeders: 10,
             source: String::new(),
             cached,
