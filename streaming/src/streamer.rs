@@ -8,7 +8,7 @@
 //! There is one lock, and nothing slow is done while holding it.
 
 use crate::fetcher;
-use crate::film_file::{CacheKey, SparseFile};
+use crate::film_file::{CacheKey, FilmFile};
 use crate::film_map::{self, FilmMap};
 use crate::film_store::{self as store, Pieces, Room};
 use crate::http::{asked_lately, Kept, Url};
@@ -232,7 +232,6 @@ pub(crate) struct Film {
     pub connect_timeout: Duration,
     patience: Duration,
     map: Arc<FilmMap>,
-    has_index: bool,
     pub pieces: Pieces,
     readers: BTreeMap<u64, Seat>,
     landing: Vec<Range<Piece>>,
@@ -693,7 +692,7 @@ impl Streamer {
             }
             s.room.dir.clone()
         };
-        dir.and_then(|d| SparseFile::saved_bytes(&d, key, PIECE as usize))
+        dir.and_then(|d| FilmFile::saved_bytes(&d, key, PIECE as usize))
             .unwrap_or_default()
     }
 
@@ -763,7 +762,7 @@ impl Streamer {
             s.room.closed.retain(|c| c.stem != stem);
             let dir = s.room.dir.clone();
             drop(s);
-            let disk = dir.and_then(|d| SparseFile::open(&d, &key, PIECE as usize).ok());
+            let disk = dir.and_then(|d| FilmFile::open(&d, &key, PIECE as usize).ok());
             let pieces = Pieces::new(key.size, disk);
             s = shared.lock();
             s.room.busy.remove(&stem);
@@ -776,7 +775,6 @@ impl Streamer {
                 link,
                 connect_timeout: http.connect_timeout,
                 patience: http.read_timeout,
-                has_index: false,
                 pieces,
                 readers: BTreeMap::new(),
                 landing: Vec::new(),
@@ -928,7 +926,6 @@ impl OpenFilm {
         let map = Arc::new(FilmMap::new(pictures, self.size(), seconds, scrub_pictures));
         self.with(|f, _| {
             f.map = map;
-            f.has_index = true;
         });
         self.shared.ask(&mut self.shared.lock());
     }
@@ -1106,9 +1103,9 @@ impl ByteSource for FilmReader {
                         return Err(Error::Cancelled);
                     };
                     match read {
-                        Ok(n) if f.pieces.drops == drops => (n, true),
+                        Ok(()) if f.pieces.drops == drops => (n, true),
                         // Something was dropped meanwhile: perhaps this.
-                        Ok(_) => continue,
+                        Ok(()) => continue,
                         Err(_) => {
                             f.pieces.lost((offset / PIECE) as Piece);
                             shared.ask(&mut s);
@@ -1174,7 +1171,7 @@ impl ByteSource for FilmReader {
             r.asked = None;
             r.began = (offset, Instant::now());
             let far = from.is_none_or(|a| a.abs_diff(offset) > NEARBY);
-            if r.who == Who::Watching && far && f.has_index {
+            if r.who == Who::Watching && far && f.map.has_index() {
                 f.journal.turn_page();
                 let to = journal::place(f.map.time_at(offset));
                 f.journal.note(clock, Kind::Viewer, format!("on to {to}"));
@@ -1203,7 +1200,7 @@ impl ByteSource for FilmReader {
                 .readers
                 .get(&self.id)?
                 .at
-                .filter(|_| silent && f.has_index)?;
+                .filter(|_| silent && f.map.has_index())?;
             let here = (at / PIECE) as Piece;
             let gap = f.pieces.held.next_missing(here..f.map.pieces())?;
             let until = f.map.time_at((gap as u64 * PIECE).max(at));

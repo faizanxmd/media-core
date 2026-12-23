@@ -5,13 +5,13 @@
 //! is there the next time. Films nobody has open give up their room when it is needed, the one
 //! unused for longest first, its scrub picture bytes before anything watched.
 
-use crate::film_file::{self as sparse, ChunkTier, SparseFile};
+use crate::film_file::{self, FilmFile, KeptFor};
 use crate::pieces::{Held, Piece, PIECE};
 use crate::streamer::{Shared, State};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
@@ -30,19 +30,19 @@ const KEEP_TAIL: u64 = 2 << 20;
 
 /// A film's files.
 pub(crate) struct Disk {
-    map: Mutex<SparseFile>,
+    map: Mutex<FilmFile>,
     /// The bytes themselves, read without waiting on the map.
     data: File,
 }
 
 impl Disk {
-    fn map(&self) -> MutexGuard<'_, SparseFile> {
+    fn map(&self) -> MutexGuard<'_, FilmFile> {
         self.map.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     /// Reads from byte `at` on. Every piece `buf` reaches into must be there.
-    pub fn read(&self, at: u64, buf: &mut [u8]) -> io::Result<usize> {
-        sparse::read_exact_at(&self.data, at, buf.len() as u64, 0, buf)
+    pub fn read(&self, at: u64, buf: &mut [u8]) -> io::Result<()> {
+        self.data.read_exact_at(buf, at)
     }
 }
 
@@ -68,16 +68,16 @@ pub(crate) struct Pieces {
 }
 
 impl Pieces {
-    pub fn new(len: u64, disk: Option<SparseFile>) -> Pieces {
+    pub fn new(len: u64, disk: Option<FilmFile>) -> Pieces {
         let count = len.div_ceil(PIECE) as Piece;
         let (mut on_disk, mut for_pictures) = (Held::none(count), Held::none(count));
         let disk = disk.and_then(|f| {
             let data = f.data_file().try_clone().ok()?;
-            for (i, &tier) in f.raw_states().iter().enumerate() {
-                if tier != 0 {
+            for (i, &what) in f.raw_states().iter().enumerate() {
+                if what != 0 {
                     on_disk.add(i as Piece);
                 }
-                if tier == ChunkTier::ProbeOrThumb as u8 {
+                if what == KeptFor::Pictures as u8 {
                     for_pictures.add(i as Piece);
                 }
             }
@@ -229,7 +229,7 @@ impl Room {
     pub fn new(dir: Option<&Path>) -> Room {
         let dir = dir.filter(|d| fs::create_dir_all(d).is_ok() && writable(d));
         Room {
-            punch: dir.is_some_and(sparse::probe_punch_hole),
+            punch: dir.is_some_and(film_file::probe_punch_hole),
             closed: dir.map(scan).unwrap_or_default(),
             dir: dir.map(Path::to_path_buf),
             busy: HashSet::new(),
@@ -251,7 +251,7 @@ impl Room {
             .is_none_or(|t| t.elapsed() > Duration::from_secs(1))
         {
             let dir = self.dir.as_deref();
-            let free = dir.and_then(sparse::free_space).unwrap_or(u64::MAX);
+            let free = dir.and_then(film_file::free_space).unwrap_or(u64::MAX);
             self.free = (Some(Instant::now()), free);
         }
         self.free.1
@@ -308,7 +308,7 @@ pub(crate) fn space(shared: &Shared, s: &mut State) -> Space {
 
 enum Job {
     Drop(u64, Arc<Disk>, Vec<Piece>, bool),
-    Write(u64, Arc<Disk>, Piece, Arc<Vec<u8>>, ChunkTier),
+    Write(u64, Arc<Disk>, Piece, Arc<Vec<u8>>, KeptFor),
     Sync(u64, Arc<Disk>, Vec<Piece>),
 }
 
@@ -340,9 +340,9 @@ pub(crate) fn writer(shared: Arc<Shared>) {
                     disk_failed(&mut s, id, &e);
                 }
             }
-            Job::Write(id, disk, piece, bytes, tier) => {
+            Job::Write(id, disk, piece, bytes, what) => {
                 let done = match make_room(&shared, bytes.len() as u64) {
-                    true => disk.map().write_chunk(piece as u64, &bytes, tier),
+                    true => disk.map().write(piece as u64, &bytes, what),
                     false => Err(io::Error::other("it is full")),
                 };
                 let mut s = shared.lock();
@@ -365,7 +365,7 @@ pub(crate) fn writer(shared: Arc<Shared>) {
                 let done = {
                     let mut map = disk.map();
                     for p in watched {
-                        map.set_tier(p as u64, ChunkTier::Playback);
+                        map.keep_for(p as u64, KeptFor::Watching);
                     }
                     map.checkpoint()
                 };
@@ -399,11 +399,11 @@ fn next_job(shared: &Shared, s: &mut State) -> Option<Job> {
             }
             let next = p.in_memory.first().filter(|_| !resting);
             if let Some((piece, bytes)) = next.and_then(|n| Some((n, p.memory.get(&n)?))) {
-                let tier = match p.for_pictures.has(piece) {
-                    true => ChunkTier::ProbeOrThumb,
-                    false => ChunkTier::Playback,
+                let what = match p.for_pictures.has(piece) {
+                    true => KeptFor::Pictures,
+                    false => KeptFor::Watching,
                 };
-                return Some(Job::Write(id, disk, piece, bytes.clone(), tier));
+                return Some(Job::Write(id, disk, piece, bytes.clone(), what));
             }
         }
         if f.handles == 0 {
@@ -471,9 +471,8 @@ fn make_room(shared: &Shared, need: u64) -> bool {
         };
         let data = dir.join(format!("{stem}.data"));
         if strip {
-            let picture = ChunkTier::ProbeOrThumb;
-            let chunk = PIECE as usize;
-            let _ = sparse::strip_closed(&dir, &stem, chunk, picture, KEEP_HEAD, KEEP_TAIL);
+            let size = PIECE as usize;
+            let _ = film_file::strip_closed(&dir, &stem, size, KEEP_HEAD, KEEP_TAIL);
         } else {
             let _ = fs::remove_file(&data);
             let _ = fs::remove_file(dir.join(format!("{stem}.map")));
@@ -491,9 +490,9 @@ fn make_room(shared: &Shared, need: u64) -> bool {
 }
 
 /// Moves a closed film's bytes to `to`, when all of them are here.
-pub(crate) fn move_out(dir: &Path, key: &sparse::CacheKey, to: &Path) -> io::Result<bool> {
-    let film = SparseFile::open(dir, key, PIECE as usize)?;
-    if film.present() != film.chunks() {
+pub(crate) fn move_out(dir: &Path, key: &film_file::CacheKey, to: &Path) -> io::Result<bool> {
+    let film = FilmFile::open(dir, key, PIECE as usize)?;
+    if film.present() != film.pieces() {
         return Ok(false);
     }
     film.data_file().sync_all()?;

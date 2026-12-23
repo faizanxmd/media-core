@@ -32,7 +32,7 @@ pub mod router;
 pub mod streamer;
 mod web_link;
 
-pub use film_file::{free_space, probe_punch_hole, CacheKey, ChunkState, ChunkTier, SparseFile};
+pub use film_file::CacheKey;
 pub use film_map::{rough_first, KeyPicture};
 pub use http::Url;
 pub use router::Router;
