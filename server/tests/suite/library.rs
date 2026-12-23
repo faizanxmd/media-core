@@ -71,6 +71,8 @@ impl TorBoxMock {
         let stop_bg = stop.clone();
         std::thread::spawn(move || {
             ln.set_nonblocking(true).unwrap();
+            // Only the first one is ever deleted.
+            let mut deleted = false;
             while !stop_bg.load(Ordering::Relaxed) {
                 let Ok((mut s, _)) = ln.accept() else {
                     std::thread::sleep(Duration::from_millis(5));
@@ -89,7 +91,8 @@ impl TorBoxMock {
                         break;
                     }
                 }
-                let body = answer(&path, &cdn);
+                let body = answer(&path, &cdn, deleted);
+                deleted |= path.contains("controltorrent");
                 let _ = write!(
                     s,
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -107,7 +110,7 @@ impl Drop for TorBoxMock {
     }
 }
 
-fn answer(path: &str, cdn: &str) -> String {
+fn answer(path: &str, cdn: &str, deleted: bool) -> String {
     let torrent = |id: u64, hash: &str, name: &str| {
         format!(
             r#"{{"id":{id},"name":"{name}","hash":"{hash}","size":{CLOUD_SIZE},"progress":1,"download_state":"cached","cached":true,"download_finished":true,"download_present":true,"files":[{{"id":3,"name":"{name}/{name}.mkv","short_name":"{name}.mkv","size":{CLOUD_SIZE}}}]}}"#
@@ -115,6 +118,12 @@ fn answer(path: &str, cdn: &str) -> String {
     };
     let a = torrent(7, HASH_A, "Made.Up.Film.2021.2160p.WEB-DL");
     let b = torrent(8, HASH_B, "A.Film.2024.1080p.WEB-DL");
+    if path.starts_with("/v1/api/torrents/controltorrent") {
+        return r#"{"success":true}"#.into();
+    }
+    if deleted && (path.contains("torrent_id=7&") || path.contains("mylist?id=7")) {
+        return r#"{"success":false,"detail":"not here"}"#.into();
+    }
     if path.starts_with("/v1/api/torrents/requestdl") {
         return format!(r#"{{"success":true,"data":"{cdn}"}}"#);
     }
@@ -125,7 +134,8 @@ fn answer(path: &str, cdn: &str) -> String {
         return format!(r#"{{"success":true,"data":{b}}}"#);
     }
     if path.starts_with("/v1/api/torrents/mylist") {
-        return format!(r#"{{"success":true,"data":[{a},{b}]}}"#);
+        let all = if deleted { b } else { format!("{a},{b}") };
+        return format!(r#"{{"success":true,"data":[{all}]}}"#);
     }
     r#"{"success":false,"detail":"not here"}"#.to_string()
 }
@@ -355,6 +365,72 @@ fn a_copy_on_this_disk_goes_before_torbox() {
             "{bad}"
         );
     }
+}
+
+/// Reads until the server says the film is gone.
+fn is_told_it_is_gone(d: &mut ProtocolDemuxer) {
+    let t = Instant::now();
+    loop {
+        match d.read() {
+            Ok(_) => assert!(t.elapsed() < Duration::from_secs(10), "it plays on"),
+            // The clip is so short that all of it was sent already.
+            Err(shared::Error::Eof) => match d.seek(shared::Us(0)) {
+                Ok(_) => {}
+                Err(e) => {
+                    assert!(e.to_string().contains("no such file"), "{e}");
+                    return;
+                }
+            },
+            Err(e) => {
+                assert!(e.to_string().contains("server: no such file"), "{e}");
+                return;
+            }
+        }
+    }
+}
+
+#[test]
+fn a_deleted_film_stops_playing_and_takes_what_was_stored_along() {
+    let s = setup(true, |_| {});
+    let app = s.core.app();
+    let id = cloud_film(&s).s("id").to_string();
+    let film = app.library.by_app_id(&id).unwrap().unwrap().file.unwrap();
+    let report = format!(r#"{{"id":"{id}","pos":600000,"dur":6000000}}"#);
+    assert_eq!(
+        post_json(s.api(), "/api/v1/progress", Some(KEY), &report).status,
+        200
+    );
+    let cache = app.cache.as_ref().unwrap();
+    let mut cloud = ProtocolDemuxer::open(&s.core.url(&id), opts(KEY)).unwrap();
+    let mut local = ProtocolDemuxer::open(&s.core.url(LOCAL), opts(KEY)).unwrap();
+    cloud.read().unwrap();
+    local.read().unwrap();
+    // Nothing is asked of this one: it is paused, or its page is open.
+    let mut idle = ProtocolDemuxer::open(&s.core.url(&id), opts(KEY)).unwrap();
+    wait_until("something stored", 10, || cache.disk_usage() > 0);
+
+    let r = post_json(
+        s.api(),
+        "/api/torbox/delete",
+        Some(ADMIN),
+        r#"{"torrent_id":7}"#,
+    );
+    assert_eq!(r.status, 200, "{}", r.text());
+    is_told_it_is_gone(&mut cloud);
+    is_told_it_is_gone(&mut idle);
+    // Its viewers don't have to leave for its files to go.
+    wait_until("its files gone", 10, || cache.disk_usage() == 0);
+    assert_eq!(app.activity.all_sessions().len(), 1, "the other plays on");
+    let kept = app.library.watch_state("default", &film.edition_id);
+    assert_eq!(kept.unwrap().unwrap().pos_ms, 600_000);
+
+    let gone = format!(r#"{{"id":"{}"}}"#, path_id(LOCAL));
+    let r = post_json(s.api(), "/api/library/delete", Some(ADMIN), &gone);
+    assert_eq!(r.status, 200, "{}", r.text());
+    is_told_it_is_gone(&mut local);
+    wait_until("nobody watching", 5, || {
+        app.activity.all_sessions().is_empty()
+    });
 }
 
 #[test]

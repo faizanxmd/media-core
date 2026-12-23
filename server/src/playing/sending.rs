@@ -157,6 +157,13 @@ impl Sender {
                 self.out.flush()?;
                 return Ok(None);
             }
+            if q.deleted {
+                drop(q);
+                // For every seek there was, whatever the player waits for.
+                self.tell(&error(0, &Error::Refused("no such file".into())))?;
+                self.out.flush()?;
+                return Ok(None);
+            }
             if q.head_start_idle {
                 drop(q);
                 self.rest()?;
@@ -180,7 +187,7 @@ impl Sender {
     /// The film is ready before its player: background work may go on until it comes.
     fn rest(&mut self) -> Result<()> {
         self.out.flush()?;
-        let resting = |q: &Requests| q.head_start_idle && !q.closed;
+        let resting = |q: &Requests| q.head_start_idle && !q.closed && !q.deleted;
         if !resting(&self.inbox.lock()) {
             return Ok(());
         }
@@ -334,7 +341,7 @@ impl Sender {
         self.now.streaming = false;
         if matches!(e, Error::Cancelled) {
             let q = self.inbox.lock();
-            if q.asked.seek.is_some() || q.closed {
+            if q.asked.seek.is_some() || q.closed || q.deleted {
                 return Ok(());
             }
         }

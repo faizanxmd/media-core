@@ -59,6 +59,8 @@ pub struct Requests {
     /// The player isn't there yet: get ready, then wait.
     pub head_start_idle: bool,
     pub closed: bool,
+    /// The film was deleted.
+    pub deleted: bool,
 }
 
 impl Requests {
@@ -66,6 +68,7 @@ impl Requests {
     pub fn any(&self) -> bool {
         let a = &self.asked;
         self.closed
+            || self.deleted
             || self.head_start_idle
             || a.seek.is_some()
             || a.select.is_some()

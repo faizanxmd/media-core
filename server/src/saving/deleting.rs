@@ -1,4 +1,5 @@
-//! Deleting films from this server's disk, when the manager says so.
+//! Deleting films from this server's disk, when the manager says so. Whoever is watching one
+//! is told that it is gone.
 
 use crate::app::App;
 use crate::library::folder::{ext, Catalog, Item, Kind, Sub, VIDEO_EXT};
@@ -8,7 +9,10 @@ use std::path::{Path, PathBuf};
 
 /// A whole film, show, season or episode.
 pub fn delete(app: &App, id: &str) -> Result<(), Refused> {
-    delete_item(&app.root, &app.catalog(), id)?;
+    let done = delete_item(&app.root, &app.catalog(), id);
+    // Part of a show may be gone even if the rest couldn't go.
+    stop_deleted(app);
+    done?;
     app.markers.remove(id);
     app.refresh(true);
     Ok(())
@@ -43,8 +47,14 @@ pub fn delete_copy(app: &App, file_id: &str, even_the_last: bool) -> Result<(), 
     let mut items = catalog.items().iter();
     let known = items.find(|it| it.file.as_ref().is_some_and(is_it));
     delete_file(&app.root, &path, known.map_or(&[], |it| &it.subs))?;
+    stop_deleted(app);
     app.refresh(true);
     Ok(())
+}
+
+fn stop_deleted(app: &App) {
+    let gone = |file: &str| !app.root.join(file).is_file();
+    app.activity.stop(|s| !s.cloud && gone(&s.file_key));
 }
 
 fn delete_item(root: &Path, catalog: &Catalog, id: &str) -> Result<(), Refused> {

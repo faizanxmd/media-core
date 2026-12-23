@@ -51,6 +51,8 @@ pub struct ActiveSession {
     pub media_bytes: Arc<AtomicU64>,
     /// A head start waiting for its player.
     resting: bool,
+    /// Its film was deleted.
+    stopped: bool,
 }
 
 #[derive(Default)]
@@ -58,6 +60,8 @@ struct Streams {
     /// By number, so the oldest first.
     open: BTreeMap<u64, ActiveSession>,
     last_id: u64,
+    /// How to tell a stream that its film was deleted, by number.
+    stops: BTreeMap<u64, Box<dyn Fn() + Send>>,
     /// When the last one that counted as watching ended.
     quiet_since: Option<Instant>,
 }
@@ -117,6 +121,7 @@ impl ActivityGate {
             play_byte_offset: None,
             media_bytes: Arc::default(),
             resting: false,
+            stopped: false,
         };
         let guard = PlaybackGuard {
             gate: self.clone(),
@@ -125,6 +130,22 @@ impl ActivityGate {
         };
         streams.open.insert(session.session_id, session);
         guard
+    }
+
+    /// Stops the streams of films that were deleted.
+    pub fn stop(&self, deleted: impl Fn(&ActiveSession) -> bool) {
+        let mut stops = Vec::new();
+        {
+            let mut streams = self.streams();
+            let streams = &mut *streams;
+            for s in streams.open.values_mut().filter(|s| deleted(s)) {
+                s.stopped = true;
+                stops.extend(streams.stops.remove(&s.session_id));
+            }
+        }
+        for stop in stops {
+            stop();
+        }
     }
 
     pub fn is_playing(&self) -> bool {
@@ -184,6 +205,21 @@ impl PlaybackGuard {
         }
     }
 
+    /// Has `stop` called once the film is deleted, at once if it was already.
+    pub(crate) fn when_deleted(&self, stop: impl Fn() + Send + 'static) {
+        let mut streams = self.gate.streams();
+        if streams
+            .open
+            .get(&self.session_id)
+            .is_some_and(|s| s.stopped)
+        {
+            drop(streams);
+            stop();
+        } else {
+            streams.stops.insert(self.session_id, Box::new(stop));
+        }
+    }
+
     pub fn session_id(&self) -> u64 {
         self.session_id
     }
@@ -200,6 +236,7 @@ impl PlaybackGuard {
 impl Drop for PlaybackGuard {
     fn drop(&mut self) {
         let mut streams = self.gate.streams();
+        streams.stops.remove(&self.session_id);
         let gone = streams.open.remove(&self.session_id);
         if gone.is_some_and(|s| !s.resting) {
             streams.one_stopped();

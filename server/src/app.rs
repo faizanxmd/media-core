@@ -34,6 +34,9 @@ use streaming::{Streamer, StreamerConfig};
 const LOOK_EVERY: Duration = Duration::from_secs(10);
 /// How often the TorBox account is brought into the library database (as its listing is cached).
 const TORBOX_SYNC_EVERY: Duration = Duration::from_secs(30);
+/// What is stored of a film that TorBox no longer lists goes after this long: a listing may be
+/// wrong for a moment, and a film just added isn't in the library yet.
+const GONE_FOR: Duration = Duration::from_secs(600);
 const GIB: u64 = 1 << 30;
 
 /// The cloud cache's settings: on unless `MEDIA_CORE_CACHE` is `0`, `false` or `off`.
@@ -414,8 +417,19 @@ impl App {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .is_none_or(|t| t.elapsed() >= TORBOX_SYNC_EVERY);
-        if due {
-            self.sync_torbox_library();
+        if due && self.sync_torbox_library().is_some() {
+            self.clear_deleted_films();
+        }
+    }
+
+    /// Deletes what is stored of films that are gone from TorBox, however they went: deleted
+    /// on its own site, or here just before the server stopped.
+    fn clear_deleted_films(&self) {
+        let since = crate::unix_now() - GONE_FOR.as_secs() as i64;
+        // Without a sure answer nothing goes.
+        if let (Some(cache), Ok(there)) = (&self.cache, self.library.at_torbox_since(since)) {
+            let there = there.iter().filter_map(|i| crate::torbox::cache_key(i));
+            cache.delete_others(&there.collect::<Vec<_>>(), GONE_FOR);
         }
     }
 

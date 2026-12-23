@@ -115,6 +115,9 @@ impl Keeper {
             }
             self.open(film, keep);
         }
+        if keep.film.as_ref().is_some_and(|f| f.stored.file.is_gone()) {
+            return Now::Failed("This film was deleted from TorBox".into());
+        }
         let mut now = (job.total, job.here, 0);
         if let Some(f) = &mut keep.film {
             if paused {

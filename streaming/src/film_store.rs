@@ -206,7 +206,7 @@ impl Pieces {
 pub(crate) struct Closed {
     pub stem: String,
     pub bytes: u64,
-    used: SystemTime,
+    pub used: SystemTime,
     /// Its scrub picture bytes are gone already.
     stripped: bool,
 }
@@ -310,6 +310,8 @@ enum Job {
     Drop(u64, Arc<Disk>, Vec<Piece>, bool),
     Write(u64, Arc<Disk>, Piece, Arc<Vec<u8>>, KeptFor),
     Sync(u64, Arc<Disk>, Vec<Piece>),
+    /// The files of a film that was deleted while it was open.
+    Delete(PathBuf, Closed),
 }
 
 /// The writer: copies arrived pieces to disk, drops what the Planner gave up, and lets a
@@ -361,6 +363,15 @@ pub(crate) fn writer(shared: Arc<Shared>) {
                     }
                 }
             }
+            Job::Delete(dir, film) => {
+                let done = remove_files(&dir, &film.stem);
+                let mut s = shared.lock();
+                s.room.busy.remove(&film.stem);
+                s.room.free.0 = None;
+                if done.is_err() {
+                    s.room.closed.push(film);
+                }
+            }
             Job::Sync(id, disk, watched) => {
                 let done = {
                     let mut map = disk.map();
@@ -383,6 +394,12 @@ fn next_job(shared: &Shared, s: &mut State) -> Option<Job> {
     let punch = s.room.punch;
     let mut over = Vec::new();
     for (&id, f) in s.films.iter_mut() {
+        if f.gone {
+            if f.handles == 0 {
+                over.push(id);
+            }
+            continue;
+        }
         let p = &mut f.pieces;
         if let Some(disk) = p.disk.clone() {
             if !p.to_drop.is_empty() {
@@ -415,13 +432,18 @@ fn next_job(shared: &Shared, s: &mut State) -> Option<Job> {
             continue;
         };
         if let Some(disk) = &f.pieces.disk {
-            disk.map().touch();
-            s.room.closed.push(Closed {
+            let closed = Closed {
                 stem: f.key.file_stem(),
                 bytes: f.pieces.disk_bytes(),
                 used: SystemTime::now(),
                 stripped: false,
-            });
+            };
+            if let Some(dir) = s.room.dir.clone().filter(|_| f.gone) {
+                s.room.busy.insert(closed.stem.clone());
+                return Some(Job::Delete(dir, closed));
+            }
+            disk.map().touch();
+            s.room.closed.push(closed);
         }
         shared.arrived.notify_all();
     }

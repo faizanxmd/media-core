@@ -43,6 +43,8 @@ const SILENT: Duration = Duration::from_secs(1);
 const TELL_EVERY: Duration = Duration::from_secs(2);
 /// A film the server refused is asked for again after this, if anyone still wants it.
 const REFUSED_FOR: Duration = Duration::from_secs(10);
+/// A deleted film's last readers are gone after this at most.
+const LET_GO: Duration = Duration::from_secs(10);
 /// A read this far from the last one is a look elsewhere (an index), not reading on.
 const NEARBY: u64 = 8 << 20;
 
@@ -239,6 +241,8 @@ pub(crate) struct Film {
     landing: Vec<Range<Piece>>,
     /// All of it stays.
     pub kept: bool,
+    /// Deleted while somebody had it open: reads fail, and its files go when they let go.
+    pub gone: bool,
     /// TorBox was busy: ask again then.
     pub not_until: Option<Instant>,
     /// How often in a row it went wrong.
@@ -438,7 +442,7 @@ fn look(shared: &Arc<Shared>, s: &mut State) {
         .films
         .values()
         .map(|f| {
-            let seats = f.readers.values().filter(|r| !r.cancelled);
+            let seats = f.readers.values().filter(|r| !r.cancelled && !f.gone);
             seats
                 .map(|r| Reader {
                     who: r.who,
@@ -467,7 +471,7 @@ fn look(shared: &Arc<Shared>, s: &mut State) {
                 &f.pieces.in_memory
             },
             readers,
-            landing: &f.landing,
+            landing: if f.gone { &[] } else { &f.landing },
             kept: f.kept,
             not_now: f.not_until.is_some() || f.refused.is_some(),
             open: Kept::count(&f.link.url),
@@ -714,10 +718,15 @@ impl Streamer {
         if s.films.values().any(|f| f.key == *key) {
             return Ok(None);
         }
+        self.remove_closed(s, stem).map(Some)
+    }
+
+    /// Deletes a closed film's files. That is slow disk work for a big one, done without the
+    /// lock.
+    fn remove_closed(&self, mut s: MutexGuard<'_, State>, stem: String) -> std::io::Result<bool> {
         let Some(dir) = s.room.dir.clone() else {
-            return Ok(Some(false));
+            return Ok(false);
         };
-        // Deleting a big film is slow disk work, done without the lock.
         s.room.busy.insert(stem.clone());
         drop(s);
         let removed = store::remove_files(&dir, &stem);
@@ -727,7 +736,48 @@ impl Streamer {
             s.room.closed.retain(|c| c.stem != stem);
         }
         self.shared.arrived.notify_all();
-        removed.map(Some)
+        removed
+    }
+
+    /// Deletes what is here of a film, also while somebody has it open: every read of it fails
+    /// from now on, and its files go once the last of them has let go.
+    pub fn delete(&self, key: &CacheKey) -> std::io::Result<()> {
+        loop {
+            let mut s = self.shared.lock();
+            if let Some(f) = s.films.values_mut().find(|f| f.key == *key) {
+                (f.gone, f.kept) = (true, false);
+                self.shared.ask(&mut s);
+                self.shared.arrived.notify_all();
+                self.shared.write.notify_one();
+                return Ok(());
+            }
+            drop(s);
+            // None: somebody opened it just now.
+            if self.evict_inactive(key)?.is_some() {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Deletes every film nobody has open that isn't one of `wanted` and wasn't used for
+    /// `unused` at least.
+    pub fn delete_others(&self, wanted: &[CacheKey], unused: Duration) {
+        let wanted: Vec<String> = wanted.iter().map(CacheKey::file_stem).collect();
+        let others: Vec<String> = {
+            let s = self.shared.lock();
+            let closed = s.room.closed.iter();
+            let old = closed.filter(|c| c.used.elapsed().is_ok_and(|t| t >= unused));
+            let others = old.filter(|c| !wanted.contains(&c.stem));
+            others.map(|c| c.stem.clone()).collect()
+        };
+        for stem in others {
+            let s = self.shared.lock();
+            let still = s.room.closed.iter().any(|c| c.stem == stem);
+            if still && !s.room.busy.contains(&stem) {
+                // What can't be deleted now stays on the list for the next time.
+                let _ = self.remove_closed(s, stem);
+            }
+        }
     }
 
     /// Opens a film. One that is open already is shared, and given this opener's link.
@@ -749,7 +799,16 @@ impl Streamer {
         let shared = &self.shared;
         let stem = key.file_stem();
         let mut s = shared.lock();
+        let until = Instant::now() + LET_GO;
         let id = loop {
+            if s.films.values().any(|f| f.key == key && f.gone) {
+                // It was deleted, and is wanted again before everyone let go.
+                if Instant::now() >= until {
+                    return Err(Error::Io(std::io::ErrorKind::TimedOut.into()));
+                }
+                s = shared.wait(&shared.arrived, s, LOOK_EVERY);
+                continue;
+            }
             if let Some((&id, f)) = s.films.iter_mut().find(|(_, f)| f.key == key) {
                 f.handles += 1;
                 f.link = link;
@@ -783,6 +842,7 @@ impl Streamer {
                 readers: BTreeMap::new(),
                 landing: Vec::new(),
                 kept: false,
+                gone: false,
                 not_until: None,
                 failures: 0,
                 trouble: None,
@@ -957,6 +1017,11 @@ impl OpenFilm {
         self.with(|f, _| f.handles == 1).unwrap_or(true)
     }
 
+    /// It was deleted.
+    pub fn is_gone(&self) -> bool {
+        self.with(|f, _| f.gone).unwrap_or(true)
+    }
+
     /// Why nothing more comes, when the server said no.
     pub fn refused(&self) -> Option<String> {
         self.with(|f, _| f.refused.as_ref().map(|(e, _)| e.to_string()))?
@@ -1091,6 +1156,9 @@ impl ByteSource for FilmReader {
             };
             if seat.cancelled || *interrupts.get_or_insert(seat.interrupts) != seat.interrupts {
                 return Err(Error::Cancelled);
+            }
+            if f.gone {
+                return Err(Error::Refused("no such file".into()));
             }
             if offset >= f.key.size || buf.is_empty() {
                 return Ok(0);

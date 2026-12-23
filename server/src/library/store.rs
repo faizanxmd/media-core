@@ -1020,6 +1020,30 @@ impl Library {
         Ok(removed)
     }
 
+    /// The films of a torrent in the library: file id and identity.
+    pub fn torbox_files(&self, torrent_id: u64) -> Result<Vec<(String, String)>> {
+        let c = self.lock();
+        let mut st = c.prepare(
+            "SELECT DISTINCT f.id, f.identity_key FROM files f
+             JOIN storage_locations l ON l.file_id = f.id
+             WHERE l.kind = 'torbox_remote' AND l.torbox_torrent_id = ?1",
+        )?;
+        let rows = st.query_map([torrent_id as i64], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The identities of all files that are at TorBox, or were at some time after `since`.
+    pub fn at_torbox_since(&self, since: i64) -> Result<Vec<String>> {
+        let c = self.lock();
+        let mut st = c.prepare(
+            "SELECT DISTINCT f.identity_key FROM files f
+             JOIN storage_locations l ON l.file_id = f.id
+             WHERE l.kind = 'torbox_remote' AND (l.available = 1 OR l.updated_at > ?1)",
+        )?;
+        let rows = st.query_map([since], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Removes a title (and its editions/files) from the library when the user explicitly
     /// forgets an unavailable title.
     pub fn forget_title(&self, title_id: &str) -> Result<bool> {

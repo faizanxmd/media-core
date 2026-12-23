@@ -66,16 +66,26 @@ pub fn take(app: &App, tb: &Arc<TorBox>, asked: &Value) -> Result<Result<Taken, 
 }
 
 /// Deletes a torrent from the account, and here what only it had: its films in the
-/// library, what is stored of them, and their scrub pictures.
+/// library, what is stored of them, and their scrub pictures. Whoever is watching one is told
+/// that it is gone.
 pub fn give_up(app: &App, tb: &TorBox, torrent: u64) -> Result<(), String> {
+    let films = app.library.torbox_files(torrent).unwrap_or_default();
     tb.account.delete(torrent)?;
+    let unnamed = format!("torbox/{torrent}/");
+    app.activity.stop(|s| {
+        let key = &s.file_key;
+        s.cloud && (key.starts_with(&unnamed) || films.iter().any(|(id, _)| id == key))
+    });
     let gone = app.library.prune_torbox_torrent(torrent);
-    for (file_id, identity) in gone.unwrap_or_default() {
+    for (file_id, _) in gone.unwrap_or_default() {
         if let Some(v2) = app.v2_dir() {
             crate::pictures::making::remove(&v2, &file_id);
         }
-        if let (Some(cache), Some(key)) = (app.cache.as_ref(), cache_key(&identity)) {
-            cache.evict(&key);
+    }
+    if let Some(cache) = &app.cache {
+        for key in films.iter().filter_map(|(_, identity)| cache_key(identity)) {
+            // What can't be deleted now goes with `App::clear_deleted_films`.
+            let _ = cache.delete(&key);
         }
     }
     app.sync_torbox_library();

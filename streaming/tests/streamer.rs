@@ -316,6 +316,43 @@ fn only_a_film_nobody_has_open_can_be_deleted() {
 }
 
 #[test]
+fn a_film_deleted_while_it_plays_stops_and_leaves_nothing() {
+    let dir = Dir::new("delete");
+    let data = Arc::new(pattern(20 << 20));
+    let size = data.len() as u64;
+    let server = serve(data.clone(), Mood::Good);
+    let streamer = dir.streamer(200);
+    let film = open(&streamer, &server, size);
+    let r = film.reader(Who::Watching);
+    r.will_read(0);
+    check(&r, &data, 0, 4 * MB);
+    until("some of it on disk", 10, || streamer.disk_usage() > 0);
+
+    streamer.delete(&key(size)).unwrap();
+    let mut buf = [0; 1000];
+    let read = r.read_at(0, &mut buf);
+    assert!(matches!(read, Err(shared::Error::Refused(_))), "{read:?}");
+    assert!(film.is_gone());
+    drop((r, film));
+    // Wanted again at once: it starts from nothing.
+    let film = open(&streamer, &server, size);
+    assert!(!film.is_gone());
+    let r = film.reader(Who::Watching);
+    r.will_read(0);
+    check(&r, &data, 0, size);
+    drop((r, film));
+    assert!(streamer.wait_closed(&key(size), Duration::from_secs(5)));
+
+    // Closed: only what nobody wants goes, and not right after it was used.
+    streamer.delete_others(&[], Duration::from_secs(60));
+    streamer.delete_others(&[key(size)], Duration::ZERO);
+    assert_eq!(streamer.cached_bytes(&key(size)), size);
+    streamer.delete_others(&[], Duration::ZERO);
+    assert_eq!(streamer.disk_usage(), 0);
+    assert_eq!(streamer.cached_bytes(&key(size)), 0);
+}
+
+#[test]
 fn a_new_film_takes_the_room_of_the_one_unused_longest() {
     let dir = Dir::new("oldest");
     let data = Arc::new(pattern(30 << 20));

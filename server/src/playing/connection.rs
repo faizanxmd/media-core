@@ -166,6 +166,15 @@ fn serve(shared: &Arc<Shared>, conn: u64, sock: &TcpStream) -> Result<()> {
     });
     let inbox = Arc::new(Inbox::default());
     tell_waits(&src, &out, &inbox);
+    guard.when_deleted({
+        let (inbox, src) = (Arc::downgrade(&inbox), src.clone());
+        move || {
+            if let Some(inbox) = inbox.upgrade() {
+                inbox.put(|q| q.deleted = true);
+                src.interrupt();
+            }
+        }
+    });
     let reader = {
         let (inbox, src) = (inbox.clone(), src.clone());
         std::thread::Builder::new()
