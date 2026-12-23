@@ -5,6 +5,7 @@
 //! seen between any two packets, so it never waits behind the rest of a stream.
 
 use crate::doors::auth::{self, home_addr};
+use crate::journal::link::mbps_towards;
 use crate::journal::sending as journal;
 use crate::playing::activity::{Over, PlaybackGuard};
 use crate::playing::asking::{self, Inbox};
@@ -146,6 +147,9 @@ fn serve(shared: &Arc<Shared>, conn: u64, sock: &TcpStream) -> Result<()> {
     shared.stats().bytes_out += sent + protocol::MAGIC.len() as u64;
     start.open_ms = asked_at.elapsed().as_millis() as u64;
     plays.started(conn, start);
+    if let Some(mbps) = mbps_towards(from) {
+        plays.note(conn, "server_link", &format!("mbps={mbps}"));
+    }
     sock.set_read_timeout(None)?;
 
     // Where a finger rests on the scrub bar of a film from TorBox is fetched before it lifts.

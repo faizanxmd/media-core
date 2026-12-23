@@ -16,6 +16,7 @@
 pub mod book;
 pub mod health;
 mod keeping;
+pub mod link;
 pub mod plays;
 pub mod problems;
 mod quality;
