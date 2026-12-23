@@ -19,7 +19,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -98,11 +98,19 @@ struct Job {
 }
 
 impl Job {
+    /// Nobody holds this for longer than it takes to look something up.
+    fn wanted(&self) -> MutexGuard<'_, HashSet<i64>> {
+        self.wanted.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Whether this picture was still wanted. It is the caller's to bring now.
+    fn claim(&self, pick: i64) -> bool {
+        self.wanted().remove(&pick)
+    }
+
     fn release(&self, pick: i64) {
         if !self.done.load(Ordering::Relaxed) {
-            if let Ok(mut w) = self.wanted.lock() {
-                w.insert(pick);
-            }
+            self.wanted().insert(pick);
         }
     }
 }
@@ -281,12 +289,7 @@ impl Session {
         let Some(pick) = self.job.plan.pick_near(p.pts) else {
             return;
         };
-        // Another stream of the file holding the set only costs this keyframe.
-        let claimed = match self.job.wanted.try_lock() {
-            Ok(mut w) => w.remove(&pick.0),
-            Err(_) => false,
-        };
-        if claimed {
+        if self.job.claim(pick.0) {
             self.pending = Some((pick, p.data.clone()));
         }
     }
@@ -389,9 +392,7 @@ fn load(s: &Shared, job: &Job) {
         return;
     }
     let saved = job.plan.unfinished.pictures();
-    if let Ok(mut w) = job.wanted.lock() {
-        w.retain(|p| !saved.contains_key(p));
-    }
+    job.wanted().retain(|p| !saved.contains_key(p));
 }
 
 fn process(s: &Shared, batch: &mut Vec<Item>) {
@@ -657,6 +658,34 @@ mod tests {
         drop(s);
         assert!(cap.flush(Duration::from_secs(60)));
         assert!(strip_path(&dir, "f1").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_keyframe_is_taken_while_the_worker_looks_at_what_is_saved() {
+        let dir = test_dir("busy");
+        let Some(film) = film(&dir) else { return };
+        let cap = capture(&dir);
+        let (mut d, s) = play(&cap, counting(&film), "f1");
+        let mut s = s.unwrap();
+        let job = s.job.clone();
+        let (held, holding) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let _looking = job.wanted();
+            held.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+        });
+        holding.recv().unwrap();
+        let first = loop {
+            let p = d.read().unwrap();
+            if p.track == s.video && p.key {
+                break p;
+            }
+        };
+        s.packet(&first);
+        assert!(s.pending.is_some());
+        worker.join().unwrap();
+        drop(s);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
