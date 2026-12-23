@@ -1,5 +1,6 @@
 package app.mediacore.phone
 
+import app.mediacore.common.Lineup
 import android.content.Context
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -32,56 +33,16 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.unit.dp
 import app.mediacore.common.Api
 import app.mediacore.common.Item
-import app.mediacore.common.HomeSnapshot
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
-/** The last Home seen, so the app opens on it at once. */
-suspend fun Nav.restoreHome(cache: java.io.File) {
-    val snapshot = HomeSnapshot.restore(cache) ?: return
-    if (home == null && snapshot.owner == Api.viewer()) {
-        home = snapshot.home
-        homeJson = snapshot.text
-    }
+/** Goes on with it: a film from where it stopped, a show from the episode it's up to. */
+fun resume(ctx: Context, scope: CoroutineScope, nav: Nav, it: Item) = scope.launch {
+    val next = if (!it.isShow) it
+        else runCatching { Api.get("/api/v1/item/${it.id}").optJSONObject("up_next")?.let(Item::parse) }.getOrNull()
+    if (next != null) PlayerActivity.play(ctx, Lineup.of(next)) else nav.open(Screen.Detail(it.id))
 }
-
-suspend fun Nav.loadHome(cache: java.io.File) {
-    val snapshot = HomeSnapshot.refresh(cache, homeJson) ?: return
-    if (snapshot.owner == Api.viewer()) {
-        homeJson = snapshot.text
-        home = snapshot.home
-    }
-}
-
-fun endsAt(ctx: Context, leftMs: Long): String =
-    android.text.format.DateFormat.getTimeFormat(ctx).format(java.util.Date(System.currentTimeMillis() + leftMs))
-
-/** Continue Watching plays straight away; anything else opens its page. */
-fun openItem(ctx: Context, scope: CoroutineScope, nav: Nav, it: Item, resume: Boolean = false) {
-    when {
-        it.isEpisode -> scope.launch { playEpisode(ctx, it) }
-        resume && it.type == "movie" -> scope.launch { PlayerActivity.play(ctx, listOf(it), 0) }
-        // a show's Play starts the episode it's up to
-        resume && it.isShow -> scope.launch {
-            val next = runCatching { Api.get("/api/v1/item/${it.id}").optJSONObject("up_next")?.let(Item::parse) }.getOrNull()
-            if (next != null) playEpisode(ctx, next) else nav.open(Screen.Detail(it.id))
-        }
-        else -> nav.open(Screen.Detail(it.id))
-    }
-}
-
-/** Plays an episode with the rest of the show queued behind it (autoplay next). */
-suspend fun playEpisode(ctx: Context, ep: Item, fromStart: Boolean = false) {
-    val show = runCatching { Item.parse(Api.get("/api/v1/item/${ep.showId}").getJSONObject("item")) }.getOrNull()
-    val eps = show?.let(::episodeQueue).orEmpty()
-    val i = eps.indexOfFirst { it.id == ep.id }
-    if (i < 0) PlayerActivity.play(ctx, listOf(ep), 0, fromStart)
-    else PlayerActivity.play(ctx, eps, i, fromStart)
-}
-
-/** Every episode in viewing order (the server already puts specials last). */
-fun episodeQueue(show: Item): List<Item> = show.seasons.flatMap { it.episodes }
 
 /** Shows only if the wait is real: a page that arrives quickly never flashes a ring first. */
 @Composable

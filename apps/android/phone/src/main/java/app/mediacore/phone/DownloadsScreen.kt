@@ -1,5 +1,8 @@
 package app.mediacore.phone
 
+import app.mediacore.common.Lineup
+import app.mediacore.common.gb
+import kotlinx.coroutines.CoroutineScope
 import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -141,7 +144,7 @@ fun DownloadsScreen(nav: Nav) {
                     else -> {
                         item("local") {
                             Group(l.orEmpty(), inset = 16.dp) { (item, s) ->
-                                LocalRow(item, s, onPlay = { scope.launch { PlayerActivity.play(ctx, listOf(item), 0) } },
+                                LocalRow(item, s, onPlay = { scope.launch { PlayerActivity.play(ctx, Lineup.only(item)) } },
                                     onRetry = {
                                         if (item.id !in retrying) scope.launch {
                                             retrying += item.id
@@ -161,7 +164,7 @@ fun DownloadsScreen(nav: Nav) {
                         }
                         val used = l.orEmpty().filter { it.second?.done == true }.sumOf { it.first.size }
                         if (used > 0) item("used") {
-                            Text("${bytesText(used)} on this phone", style = Type.Sub.figures(), modifier = Modifier.fillMaxWidth().padding(start = 22.dp, top = 12.dp))
+                            Text("${gb(used)} on this phone", style = Type.Sub.figures(), modifier = Modifier.fillMaxWidth().padding(start = 22.dp, top = 12.dp))
                         }
                     }
                 }
@@ -175,15 +178,19 @@ fun DownloadsScreen(nav: Nav) {
             onConfirm = { act(j.optString("id"), "cancel") }, onDismiss = { cancelling = null },
         )
     }
-    removing?.let { (it, s) ->
-        val done = s?.done == true
-        ConfirmSheet(
-            if (done) "Remove from this phone?" else "Stop this download?",
-            if (done) "${it.showTitle} will stream from ${Api.name} again." else "What's downloaded so far is thrown away.",
-            if (done) "Remove" else "Stop download",
-            onConfirm = { val gone = it.id; scope.launch { withContext(Dispatchers.IO) { Offline.remove(gone) }; localBump++ } }, onDismiss = { removing = null },
-        )
-    }
+    removing?.let { (it, s) -> DropCopySheet(it, s?.done == true, scope, onDropped = { localBump++ }) { removing = null } }
+}
+
+/** Asks before a copy on this phone goes, or its download stops. [scope] is the screen's: the sheet closes at once. */
+@Composable
+fun DropCopySheet(it: Item, done: Boolean, scope: CoroutineScope, onDropped: () -> Unit, onDismiss: () -> Unit) {
+    ConfirmSheet(
+        if (done) "Remove from this phone?" else "Stop this download?",
+        if (done) "${it.showTitle} will stream from ${Api.name} again." else "What's downloaded so far is thrown away.",
+        if (done) "Remove" else "Stop download",
+        onConfirm = { scope.launch { withContext(Dispatchers.IO) { Offline.remove(it.id) }; onDropped() } },
+        onDismiss = onDismiss,
+    )
 }
 
 private fun jobActive(j: JSONObject) = j.optString("state") in setOf("queued", "downloading", "paused", "placing")
@@ -240,7 +247,7 @@ private fun LocalRow(it: Item, s: Offline.State?, onPlay: () -> Unit, onRetry: (
             Column(Modifier.weight(1f)) {
                 Text(it.showTitle, style = Type.Card, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 val line = when {
-                    done -> listOfNotNull(if (it.isEpisode) it.code else null, it.size.takeIf { n -> n > 0 }?.let(::bytesText)).joinToString(" · ")
+                    done -> listOfNotNull(if (it.isEpisode) it.code else null, it.size.takeIf { n -> n > 0 }?.let(::gb)).joinToString(" · ")
                     s != null -> "${(s.progress * 100).toInt()}%"
                     else -> "Offline copy unavailable"
                 }
@@ -252,9 +259,6 @@ private fun LocalRow(it: Item, s: Offline.State?, onPlay: () -> Unit, onRetry: (
         if (s != null && !done) ProgressBar(s.progress, Modifier.padding(top = 14.dp))
     }
 }
-
-/** "2.1 GB", "640 MB". */
-fun bytesText(bytes: Long): String = if (bytes >= 1e9) "%.1f GB".format(bytes / 1e9) else "%d MB".format((bytes / 1e6).toInt())
 
 /** Seconds to go, as a person says it. */
 private fun eta(sec: Long): String = if (sec < 60) "under a minute" else hm(sec * 1000)

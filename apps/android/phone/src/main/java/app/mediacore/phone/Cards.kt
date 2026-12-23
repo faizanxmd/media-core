@@ -26,7 +26,6 @@ import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import app.mediacore.common.Info
 import app.mediacore.common.Item
 import app.mediacore.common.hm
 import coil3.compose.AsyncImage
@@ -75,24 +74,6 @@ fun Art(url: String?, name: String, modifier: Modifier = Modifier, shape: Shape 
     }
 }
 
-/** A poster carries its own name. */
-@Composable
-fun PosterCard(item: Item, modifier: Modifier = Modifier, onClick: () -> Unit) {
-    Art(item.poster, item.displayTitle, modifier.aspectRatio(2f / 3f).tap(onClick = onClick)) {
-        if (!item.watched) CardProgress(item.progress)
-    }
-}
-
-/** Continue Watching: a 16:9 picture, its progress on the edge, the name and where you are under it. */
-@Composable
-fun WideCard(item: Item, modifier: Modifier = Modifier, onClick: () -> Unit) {
-    Column(modifier.width(256.dp).tap(onClick = onClick)) {
-        Art(item.wide, item.showTitle, Modifier.fillMaxWidth().aspectRatio(16f / 9f), ArtShape) { CardProgress(item.progress) }
-        Text(item.showTitle, style = Type.Card, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 11.dp))
-        Text(whereAt(item), style = Type.Sub.figures(), maxLines = 1, modifier = Modifier.padding(top = 3.dp))
-    }
-}
-
 /** On This Phone: a small poster with its name. */
 @Composable
 fun PhoneCard(item: Item, modifier: Modifier = Modifier, onClick: () -> Unit) {
@@ -105,41 +86,11 @@ fun PhoneCard(item: Item, modifier: Modifier = Modifier, onClick: () -> Unit) {
     }
 }
 
-/** "S2 · E4" for an episode, else the time left. */
-fun whereAt(item: Item): String {
-    val left = item.durMs - item.pos
-    return when {
-        item.isEpisode -> item.code
-        item.pos > 0 && left > 0 -> "${hm(left)} left"
-        else -> item.displayYear.takeIf { it > 0 }?.toString().orEmpty()
-    }
-}
-
-/** The time left when there's something to resume, else null. */
-fun timeLeft(item: Item?): String? =
-    if (item != null && item.pos > 0 && !item.watched && item.durMs > item.pos) "${hm(item.durMs - item.pos)} left" else null
+/** "1h 5m left" when there's something to resume, else null. */
+fun timeLeft(item: Item?): String? = item?.left?.let { "${hm(it)} left" }
 
 /** A row's title. */
 @Composable
 fun SectionTitle(text: String, modifier: Modifier = Modifier) {
     Text(text, style = Type.Section, modifier = modifier.padding(start = Side, end = Side, top = 34.dp, bottom = 14.dp))
-}
-
-/** "4K · Dolby Vision · DTS-HD MA": only the formats that are a reason to pick it. */
-fun formats(i: Info?): List<String> {
-    if (i == null) return emptyList()
-    val out = mutableListOf<String>()
-    if (i.res == "4K") out += "4K"
-    when {
-        i.hdr.startsWith("Dolby Vision") -> out += "Dolby Vision"
-        i.hdr.isNotEmpty() -> out += i.hdr
-    }
-    val a = i.audio
-    when {
-        a.contains("Atmos") -> out += "Dolby Atmos"
-        a.startsWith("DTS:X") -> out += "DTS:X"
-        a.startsWith("DTS-HD MA") -> out += "DTS-HD MA"
-        a.startsWith("TrueHD") -> out += "TrueHD"
-    }
-    return out
 }

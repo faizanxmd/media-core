@@ -1,6 +1,8 @@
 # Changelog
 
 ## [Unreleased]
+- TV and phone: when a pairing code is turned down, the screen says so and shows a new one. Before, the message was gone at once.
+- Phone: pressing Play on a show's page starts without first asking the server for the show again.
 - Phone: when the connection drops while a film plays, the player tries twice more by itself before it shows an error, as the TV does, and it says when a film is gone from the server or its file is damaged. Two subtitle tracks with the same name are numbered.
 - Phone: a download started after watching something no longer waits for Wi-Fi when mobile data is allowed in Settings.
 - Viewing history is gone: the server no longer keeps what each profile watched, chose, opened or searched for, and deletes what it had at the first start. Where you left off, "continue watching" and playback health stay.

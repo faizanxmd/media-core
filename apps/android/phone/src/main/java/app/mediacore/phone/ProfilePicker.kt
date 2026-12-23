@@ -1,6 +1,5 @@
 package app.mediacore.phone
 
-import android.content.Context
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
@@ -16,22 +15,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
 import app.mediacore.common.Api
-
-fun Nav.selectProfile(ctx: Context, id: String) {
-    if (id != Api.profileId) {
-        Api.setProfile(id)
-        java.io.File(ctx.cacheDir, "home.json").delete()
-        home = null
-        homeJson = null
-        titles.clear()
-        query = ""
-        searching.value = false
-        collection = HomeCollection.Home
-        filter = 0
-        refresh++
-    }
-    profilePicked = true
-}
 
 @Composable
 fun ProfileLine(id: String, name: String, action: () -> Unit, trailing: @Composable () -> Unit) {

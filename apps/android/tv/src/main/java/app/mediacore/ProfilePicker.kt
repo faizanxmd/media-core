@@ -72,17 +72,7 @@ fun ProfilePickerScreen(nav: Nav) {
                         name = name,
                         active = id == Api.profileId,
                         requester = requesters.getValue(id),
-                        onPick = {
-                            if (id != Api.profileId) {
-                                Api.setProfile(id)
-                                nav.home = null
-                                nav.homeJson = null
-                                nav.details.clear()
-                                java.io.File(ctx.cacheDir, "home.json").delete()
-                                nav.refresh++
-                            }
-                            nav.profilePicked = true
-                        },
+                        onPick = { nav.selectProfile(ctx, id) },
                     )
                 }
             }

@@ -1,5 +1,6 @@
 package app.mediacore
 
+import app.mediacore.common.rememberPairing
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
@@ -14,18 +15,13 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
@@ -35,8 +31,6 @@ import app.mediacore.common.Api
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.EncodeHintType
 import com.google.zxing.qrcode.QRCodeWriter
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.delay
 
 /**
  * The server wants this TV to pair. It shows a code and a QR code for the approval page; someone signed in to the
@@ -45,32 +39,9 @@ import kotlinx.coroutines.delay
  */
 @Composable
 fun PairScreen(onPaired: () -> Unit) {
-    val ctx = LocalContext.current
-    var code by remember { mutableStateOf<Api.PairCode?>(null) }
-    var note by remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(Unit) {
-        while (true) {
-            val c = try {
-                Api.pairStart("tv", Api.deviceName(ctx))
-            } catch (e: Exception) {
-                if (e is CancellationException) throw e
-                code = null
-                note = e.message ?: Api.unreachable
-                delay(5000)
-                continue
-            }
-            code = c
-            note = null
-            val end = System.currentTimeMillis() + c.expiresIn * 1000L
-            var state = "pending"
-            while (state == "pending" && System.currentTimeMillis() < end) {
-                delay(c.interval * 1000L)
-                state = Api.pairPoll(c.poll)
-            }
-            if (state == "approved") { onPaired(); return@LaunchedEffect }
-            if (state == "denied") note = "That code was turned down. Here's a new one."
-        }
-    }
+    val pairing = rememberPairing("tv", onPaired)
+    val c = pairing.code
+    val note = pairing.note
 
     Box(Modifier.fillMaxSize().background(Pal.Base).padding(horizontal = EDGE.px, vertical = TOP.px)) {
         Wordmark(Modifier.align(Alignment.TopStart))
@@ -78,7 +49,6 @@ fun PairScreen(onPaired: () -> Unit) {
             Column(Modifier.width(900.px)) {
                 Text("Pair this TV with ${Api.name}", style = ts(56, 64, 700))
                 Spacer(Modifier.height(24.px))
-                val c = code
                 Text(
                     if (c != null) "Scan this with your phone, or open ${c.url.substringBefore("/#")}/#/devices on a computer and enter the code."
                     else "Getting a code from ${Api.name}…",
@@ -89,7 +59,7 @@ fun PairScreen(onPaired: () -> Unit) {
                     c.code,
                     style = ts(96, 104, 700, track = 0.12f, tabular = true),
                     // read out one character at a time, not as a word
-                    modifier = Modifier.semantics { contentDescription = "Code: " + c.code.filter { it != '-' }.toList().joinToString(" ") },
+                    modifier = Modifier.semantics { contentDescription = pairing.spoken },
                 )
                 Spacer(Modifier.height(40.px))
                 Text(
@@ -98,7 +68,7 @@ fun PairScreen(onPaired: () -> Unit) {
                     modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                 )
             }
-            code?.let { c ->
+            if (c != null) {
                 Spacer(Modifier.width(96.px))
                 Qr(c.url, Modifier.size(400.px))
             }

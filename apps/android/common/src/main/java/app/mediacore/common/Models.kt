@@ -35,6 +35,8 @@ data class Item(
     val pos get() = watch?.pos ?: 0L
     val watched get() = watch?.watched == true
     val durMs: Long get() = watch?.dur?.takeIf { it > 0 } ?: ((info?.dur ?: 0.0) * 1000).toLong()
+    /** What's left to watch, in ms, once it's been started; null when there's nothing to resume. */
+    val left: Long? get() = (durMs - pos).takeIf { pos > 0 && !watched && it > 0 }
     val progress: Float get() = if (pos > 0 && durMs > 0) (pos.toFloat() / durMs).coerceIn(0f, 1f) else 0f
     val code get() = "S$season · E$episode"
 
@@ -115,3 +117,6 @@ fun mins(ms: Long): String {
     val m = ((ms + 30_000) / 60000).toInt()
     return if (m >= 60) "${m / 60} h ${m % 60} min" else "$m min"
 }
+
+/** "2.1 GB", "640 MB". */
+fun gb(bytes: Long): String = if (bytes >= 1e9) "%.1f GB".format(bytes / 1e9) else "%d MB".format((bytes / 1e6).toInt())

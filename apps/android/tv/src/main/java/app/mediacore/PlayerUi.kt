@@ -130,8 +130,6 @@ val SubSizes = listOf("Small", "Medium", "Large")
 
 // Board px, on the 1920 x 1080 board. Everything sits on the bar, which never moves between modes.
 private const val BUTTONS = 64 // offer buttons' height
-private const val THUMB_W = 352
-private const val THUMB_H = 198
 
 @Composable
 fun PlayerOverlay(st: PlayerState, a: PlayerActions, onChrome: (Float) -> Unit) {

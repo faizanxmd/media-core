@@ -47,17 +47,9 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalContext
 import app.mediacore.common.Api
-import app.mediacore.common.objects
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.Request
-
-/** One setting and the values it steps through. */
-private class Setting(val key: String, val name: String, val values: List<String>)
-
-private val Look = listOf(
-    Setting("accent", "Accent colour", Accent.entries.map { it.label }),
-)
 
 /**
  * Settings (board 12): one list. Up and Down move, Left and Right change the value in place. On the right, read-only,
@@ -70,62 +62,34 @@ fun SettingsScreen(nav: Nav) {
     LaunchedEffect(Unit) {
         val h = nav.home?.let { (it.cont + it.recent).firstOrNull() }
         // blurred and darkened to near black: a small picture does, no need for the original
-        val pic = h?.let { nav.home?.shows?.firstOrNull { s -> s.id == h.showId } ?: h }?.meta?.backdrop?.let { b -> app.mediacore.common.Api.img(b, "w780") }
+        val pic = h?.let { nav.home?.shows?.firstOrNull { s -> s.id == h.showId } ?: h }?.meta?.backdrop?.let { b -> Api.img(b, "w780") }
         art.show(ArtSpec(pic, ArtStyle.Blurred), Move.Screen)
     }
-    val all = Look
-    var profiles by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
-    LaunchedEffect(Unit) {
-        val list = runCatching {
-            Api.get("/api/v1/profiles").optJSONArray("profiles").objects()
-                .map { it.optString("id") to it.optString("name") }
-                .filter { it.first.isNotEmpty() && it.second.isNotEmpty() }
-        }.getOrDefault(emptyList())
-        profiles = list
-    }
-    val cacheDir = LocalContext.current.cacheDir
-    val profileSetting = remember(profiles) {
-        if (profiles.size < 2) null
-        else {
-            Setting("profile_ui", "Profile", profiles.map { it.second })
-        }
-    }
-    val requesters = remember { (all.map { it.key } + "profile_ui").associateWith { FocusRequester() } }
-    LaunchedEffect(Unit) { withFrameNanos { }; runCatching { requesters.getValue(all.first().key).requestFocus() } }
+    val profiles = nav.profiles
+    LaunchedEffect(Unit) { nav.loadProfiles(ctx) } // one may have been added since
+    val requesters = remember { listOf("accent", "profile_ui").associateWith { FocusRequester() } }
     LaunchedEffect(nav.offline) {
-        if (!nav.offline) { withFrameNanos { }; runCatching { requesters.getValue(all.first().key).requestFocus() } }
+        if (!nav.offline) { withFrameNanos { }; runCatching { requesters.getValue("accent").requestFocus() } }
     }
 
     Box(Modifier.fillMaxSize()) {
         Text("Settings", style = ts(60, 68, 700, track = -0.015f), modifier = Modifier.offset(EDGE.px, 110.px))
         // the rows' words line up with the edge; a focused row's white reaches 24 px out from them
         Column(Modifier.offset((EDGE - 24).px, 210.px).width(940.px)) {
-            if (profileSetting != null) {
+            if (profiles.size > 1) {
                 Section("Who's watching", top = 0)
-                val initialIndex = profiles.indexOfFirst { it.first == Api.profileId }.coerceAtLeast(0)
                 SettingRow(
-                    profileSetting,
-                    requesters.getValue("profile_ui"),
-                    initialIndex = initialIndex,
-                    onIndexChange = { idx ->
-                        val id = profiles.getOrNull(idx)?.first ?: "default"
-                        Api.setProfile(id)
-                        nav.home = null
-                        nav.homeJson = null
-                        nav.details.clear()
-                        java.io.File(cacheDir, "home.json").delete()
-                        nav.refresh++
-                    },
+                    "Profile", profiles.map { it.second }, requesters.getValue("profile_ui"),
+                    initialIndex = profiles.indexOfFirst { it.first == Api.profileId }.coerceAtLeast(0),
+                    onIndexChange = { nav.selectProfile(ctx, profiles[it].first) },
                 )
             }
-            Section("Look", top = if (profileSetting != null) 32 else 0)
-            Look.forEach { s ->
-                SettingRow(
-                    s, requesters.getValue(s.key),
-                    initialIndex = Brand.accent.ordinal,
-                    onIndexChange = { Brand.select(ctx, Accent.entries[it]) },
-                )
-            }
+            Section("Look", top = if (profiles.size > 1) 32 else 0)
+            SettingRow(
+                "Accent colour", Accent.entries.map { it.label }, requesters.getValue("accent"),
+                initialIndex = Brand.accent.ordinal,
+                onIndexChange = { Brand.select(ctx, Accent.entries[it]) },
+            )
         }
         Wordmark(Modifier.align(Alignment.TopEnd).padding(top = TOP.px, end = EDGE.px))
         Connection(nav, Modifier.offset(1180.px, 210.px).width(660.px))
@@ -144,20 +108,21 @@ private fun Section(text: String, top: Int) {
 /** A row: its name on the left, its value on the right; focused, it turns white with ‹ value › to change. */
 @Composable
 private fun SettingRow(
-    s: Setting,
+    name: String,
+    values: List<String>,
     fr: FocusRequester,
     initialIndex: Int,
     onIndexChange: (Int) -> Unit,
 ) {
     var focused by remember { mutableStateOf(false) }
-    var index by remember(s.key, initialIndex) {
+    var index by remember(name, initialIndex) {
         mutableIntStateOf(initialIndex)
     }
     var dir by remember { mutableIntStateOf(1) }
     val fill = focusFill(focused, Pal.Ink.copy(alpha = 0f), Pal.Ink)
     val ink = focusFill(focused, Pal.Ink, Pal.OnInk)
     val step = { d: Int ->
-        val n = (index + d).coerceIn(0, s.values.lastIndex)
+        val n = (index + d).coerceIn(0, values.lastIndex)
         if (n != index) {
             dir = d
             index = n
@@ -172,7 +137,7 @@ private fun SettingRow(
                 when (e.key) {
                     Key.DirectionLeft -> { step(-1); true }
                     Key.DirectionRight -> { step(1); true }
-                    Key.DirectionCenter, Key.Enter, Key.NumPadEnter -> { step(if (index == s.values.lastIndex) -index else 1); true }
+                    Key.DirectionCenter, Key.Enter, Key.NumPadEnter -> { step(if (index == values.lastIndex) -index else 1); true }
                     else -> false
                 }
             }
@@ -180,7 +145,7 @@ private fun SettingRow(
             .padding(start = 24.px, end = if (focused) 20.px else 24.px),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(s.name, style = ts(29, 36, 600, ink))
+        Text(name, style = ts(29, 36, 600, ink))
         Spacer(Modifier.weight(1f))
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.px)) {
             if (focused) Icon(Icons.Left, null, tint = Pal.OnInkSoft.copy(alpha = if (index > 0) 1f else 0.35f), modifier = Modifier.size(26.px))
@@ -195,12 +160,12 @@ private fun SettingRow(
                 label = "value",
             ) { i ->
                 Text(
-                    s.values[i], style = ts(29, 36, 600, if (focused) Pal.OnInk else Pal.InkSoft),
+                    values[i], style = ts(29, 36, 600, if (focused) Pal.OnInk else Pal.InkSoft),
                     textAlign = androidx.compose.ui.text.style.TextAlign.Center,
                     modifier = if (focused) Modifier.widthIn(min = 56.px) else Modifier,
                 )
             }
-            if (focused) Icon(Icons.Right, null, tint = Pal.OnInkSoft.copy(alpha = if (index < s.values.lastIndex) 1f else 0.35f), modifier = Modifier.size(26.px))
+            if (focused) Icon(Icons.Right, null, tint = Pal.OnInkSoft.copy(alpha = if (index < values.lastIndex) 1f else 0.35f), modifier = Modifier.size(26.px))
         }
     }
 }

@@ -1,5 +1,6 @@
 package app.mediacore.phone
 
+import app.mediacore.common.AppUpdate
 import app.mediacore.common.Brand
 import app.mediacore.common.Accent
 import androidx.compose.foundation.Image
@@ -57,7 +58,7 @@ import org.json.JSONObject
  * which server this is and the app's version.
  */
 @Composable
-fun ManageScreen(nav: Nav, onUpdate: () -> Unit) {
+fun ManageScreen(nav: Nav, update: AppUpdate) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     var choosingAccent by remember { mutableStateOf(false) }
@@ -72,14 +73,8 @@ fun ManageScreen(nav: Nav, onUpdate: () -> Unit) {
     LaunchedEffect(nav.visible, poke) {
         if (!nav.visible) return@LaunchedEffect
         runCatching {
-            val list = Api.get("/api/v1/profiles").optJSONArray("profiles").objects()
-            profiles = list
-            nav.profiles = list.map { it.optString("id") to it.optString("name") }
-            phoneSettings(ctx).edit().putString("profiles", org.json.JSONArray(list).toString()).apply()
-            if (list.isNotEmpty() && list.none { it.optString("id") == activeProfile }) {
-                nav.selectProfile(ctx, "default")
-                activeProfile = "default"
-            }
+            nav.loadProfiles(ctx)?.let { profiles = it }
+            activeProfile = Api.profileId
         }
     }
     LaunchedEffect(admin, nav.visible, poke) {
@@ -293,14 +288,13 @@ fun ManageScreen(nav: Nav, onUpdate: () -> Unit) {
                                 sub = listOfNotNull(version?.let { "v$it" }, engineNews?.let { "v$it available" }, if (admin) "Admin" else "Player").joinToString(" · "),
                             ) { RowAction("Switch server") { switching = true } }
                             1 -> GroupRow("App", sub = "v${BuildConfig.VERSION_NAME}") {
-                                if (nav.update) WhitePill("Update", height = 36.dp, onClick = onUpdate)
+                                if (nav.update) WhitePill("Update", height = 36.dp, onClick = update::install)
                                 else RowAction("Check") {
                                     scope.launch {
-                                        val code = runCatching { Api.get("/api/v1/phone-app").optInt("version_code") }.getOrNull()
-                                        when {
-                                            code == null -> Toast.makeText(ctx, Api.unreachable, Toast.LENGTH_SHORT).show()
-                                            code > BuildConfig.VERSION_CODE -> nav.update = true
-                                            else -> Toast.makeText(ctx, "You have the latest app", Toast.LENGTH_SHORT).show()
+                                        when (update.check()) {
+                                            null -> Toast.makeText(ctx, Api.unreachable, Toast.LENGTH_SHORT).show()
+                                            false -> Toast.makeText(ctx, "You have the latest app", Toast.LENGTH_SHORT).show()
+                                            true -> {} // the row now offers Update
                                         }
                                     }
                                 }
@@ -363,8 +357,9 @@ fun ManageScreen(nav: Nav, onUpdate: () -> Unit) {
         onDismiss = { addingProfile = false },
     )
     if (switching) SwitchServerSheet(onDone = {
-        java.io.File(ctx.cacheDir, "home.json").delete()
-        nav.me = null; nav.home = null; nav.homeJson = null; nav.titles.clear(); nav.refresh++
+        nav.me = null
+        nav.forget(ctx)
+        nav.refresh++
     }) { switching = false }
 }
 

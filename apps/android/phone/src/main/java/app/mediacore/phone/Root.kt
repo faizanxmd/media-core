@@ -1,5 +1,6 @@
 package app.mediacore.phone
 
+import app.mediacore.common.AppUpdate
 import android.content.Context
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
@@ -13,55 +14,19 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import app.mediacore.common.Api
-import app.mediacore.common.objects
 import kotlinx.coroutines.delay
 import org.json.JSONObject
 
 /** Home owns the collection. Other screens are pushed on top. */
 @Composable
-fun Root(nav: Nav, onUpdate: () -> Unit) {
+fun Root(nav: Nav, update: AppUpdate) {
     val ctx = LocalContext.current
     WhoAmI(nav)
     AdminWatch(nav)
-    val profilePrefs = remember { ctx.getSharedPreferences("phone-ui", Context.MODE_PRIVATE) }
-    LaunchedEffect(Unit) {
-        if (!nav.profilesLoaded) {
-            profilePrefs.getString("profiles", null)?.let { raw ->
-                val cached = runCatching {
-                    org.json.JSONArray(raw).objects()
-                        .map { it.optString("id") to it.optString("name") }
-                        .filter { it.first.isNotEmpty() }
-                }.getOrNull()
-                if (cached != null && cached.size > 1) {
-                    nav.profiles = cached
-                    nav.profilesLoaded = true
-                }
-            }
-        }
-    }
+    LaunchedEffect(Unit) { nav.restoreProfiles(ctx) }
     LaunchedEffect(nav.refresh) {
-        val arr = runCatching {
-            Api.settled()
-            Api.get("/api/v1/profiles").optJSONArray("profiles")
-        }.getOrNull()
-        if (arr != null) {
-            val list = arr.objects()
-                .map { it.optString("id") to it.optString("name") }
-                .filter { it.first.isNotEmpty() }
-            profilePrefs.edit().putString("profiles", arr.toString()).apply()
-            nav.profiles = list
-            if (list.isNotEmpty() && list.none { it.first == Api.profileId }) {
-                nav.profilePicked = false
-                if (list.size == 1) Api.setProfile(list.first().first)
-                nav.home = null
-                nav.homeJson = null
-                nav.titles.clear()
-                java.io.File(ctx.cacheDir, "home.json").delete()
-                if (list.size == 1) nav.refresh++
-            }
-            if (list.size <= 1) nav.profilePicked = true
-            nav.profilesLoaded = true
-        } else if (!nav.profilesLoaded) {
+        // no answer and none known: straight to Home, which says so itself
+        if (nav.loadProfiles(ctx) == null && !nav.profilesLoaded) {
             nav.profilePicked = true
             nav.profilesLoaded = true
         }
@@ -83,7 +48,7 @@ fun Root(nav: Nav, onUpdate: () -> Unit) {
             FadeIn {
                 when (screen) {
                     Screen.Downloads -> DownloadsScreen(nav)
-                    Screen.Manage -> ManageScreen(nav, onUpdate)
+                    Screen.Manage -> ManageScreen(nav, update)
                     is Screen.Detail -> TitleScreen(nav, screen.id)
                     Screen.Home -> HomeScreen(nav)
                 }

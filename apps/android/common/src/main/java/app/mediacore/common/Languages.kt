@@ -19,13 +19,14 @@ object Languages {
     private fun kept(ctx: Context) = ctx.getSharedPreferences("languages", Context.MODE_PRIVATE)
     private fun key(j: JSONObject) = j.optString("show_id").ifEmpty { j.optString("id") }
 
+    /** The audio language kept for this film or show, otherwise English (the file's default if it has none). */
+    fun audioFor(ctx: Context, j: JSONObject): String = kept(ctx).getString("a:${key(j)}", null) ?: "en"
+
     /** [base] with the audio and subtitle languages kept for this film or show. */
     fun apply(ctx: Context, j: JSONObject, base: TrackSelectionParameters): TrackSelectionParameters {
-        val audio = kept(ctx).getString("a:${key(j)}", null)
         val text = kept(ctx).getString("t:${key(j)}", null)
         return base.buildUpon().apply {
-            // the language kept, otherwise English (the file's default if it has none)
-            setPreferredAudioLanguage(audio ?: "en")
+            setPreferredAudioLanguage(audioFor(ctx, j))
             when (text) {
                 null -> {}
                 // off stays off, as when it was picked: forced or default tracks don't switch it back on

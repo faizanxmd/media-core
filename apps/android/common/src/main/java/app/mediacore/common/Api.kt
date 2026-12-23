@@ -563,11 +563,6 @@ object Api {
     }
 
     /**
-     * Sends a position, fire-and-forget. [failed] runs (on OkHttp's thread) when it didn't get through for a reason
-     * that may pass: no server yet, the network, a timeout, or the server busy or erroring (5xx, 408, 429). A refusal
-     * that will never change (unknown title, deleted profile) is not a failure to retry.
-     */
-    /**
      * One playback attempt's diagnostics (Core Player's report JSON) for the server's admin view. Best effort: sent on
      * OkHttp's own threads, never retried or queued, and dropped with no server yet, so it never holds up playback.
      */
@@ -589,6 +584,11 @@ object Api {
         })
     }
 
+    /**
+     * Sends a position, fire-and-forget. [failed] runs (on OkHttp's thread) when it didn't get through for a reason
+     * that may pass: no server yet, the network, a timeout, or the server busy or erroring (5xx, 408, 429). A refusal
+     * that will never change (unknown title, deleted profile) is not a failure to retry.
+     */
     internal fun progress(owner: Viewer, body: JSONObject, failed: () -> Unit = {}, accepted: (JSONObject) -> Unit) {
         val address = base
         if (address.isEmpty()) { // no server yet: the position is kept and sent later (Offline.sync)

@@ -1,5 +1,6 @@
 package app.mediacore.phone
 
+import app.mediacore.common.Lineup
 import android.app.PictureInPictureParams
 import android.content.Context
 import android.content.pm.ActivityInfo
@@ -17,7 +18,6 @@ import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.AspectRatioFrameLayout
 import app.mediacore.common.Api
-import app.mediacore.common.Item
 import app.mediacore.common.Mode
 import app.mediacore.common.Offline
 import app.mediacore.common.Opening
@@ -268,8 +268,8 @@ class PlayerActivity : WatchActivity<Sheet>("phone", BuildConfig.VERSION_NAME, c
     }
 
     companion object {
-        suspend fun play(ctx: Context, queue: List<Item>, index: Int, fromStart: Boolean = false) {
-            Opening.play(ctx, PlayerActivity::class.java, queue, index, fromStart)
+        suspend fun play(ctx: Context, lineup: Lineup, fromStart: Boolean = false) {
+            Opening.play(ctx, PlayerActivity::class.java, lineup, fromStart)
         }
     }
 }

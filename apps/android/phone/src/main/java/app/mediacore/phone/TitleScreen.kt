@@ -1,5 +1,7 @@
 package app.mediacore.phone
 
+import app.mediacore.common.Lineup
+import app.mediacore.common.gb
 import android.widget.Toast
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.foundation.layout.RowScope
@@ -114,8 +116,7 @@ fun TitleScreen(nav: Nav, id: String) {
     val main = remember(d) { Item.parse(d.getJSONObject("item")) }
     val upNext = remember(d) { d.optJSONObject("up_next")?.let(Item::parse) }
     val show = main.isShow
-    val queue = remember(main) { episodeQueue(main) }
-    val target = if (show || main.type == "season") upNext ?: queue.firstOrNull() else main
+    val target = if (show || main.type == "season") upNext ?: main.seasons.firstNotNullOfOrNull { it.episodes.firstOrNull() } else main
     LaunchedEffect(target?.id) {
         val warmed = target?.let { Opening.giveHeadStart(ctx, it) }
         if (warmed != null) {
@@ -123,10 +124,7 @@ fun TitleScreen(nav: Nav, id: String) {
         }
     }
     val play = { fromStart: Boolean ->
-        if (target != null) {
-            if (target.isEpisode) scope.launch { playEpisode(ctx, target, fromStart) }
-            else scope.launch { PlayerActivity.play(ctx, listOf(target), 0, fromStart) }
-        }
+        if (target != null) scope.launch { PlayerActivity.play(ctx, Lineup.of(target, main), fromStart) }
         Unit
     }
     val allWatched = if (show) main.unseen == 0 else main.watched
@@ -175,7 +173,7 @@ fun TitleScreen(nav: Nav, id: String) {
             }
             items(main.seasons.getOrNull(season)?.episodes.orEmpty(), key = { it.id }) { ep ->
                 EpisodeRow(ep, offlineBump, onOffline) {
-                    scope.launch { PlayerActivity.play(ctx, queue, queue.indexOfFirst { it.id == ep.id }.coerceAtLeast(0)) }
+                    scope.launch { PlayerActivity.play(ctx, Lineup.of(ep, main)) }
                 }
             }
         } else if (!show) {
@@ -208,15 +206,7 @@ fun TitleScreen(nav: Nav, id: String) {
         },
         onDismiss = { deleting = false },
     )
-    dropping?.let { (it, done) ->
-        ConfirmSheet(
-            if (done) "Remove from this phone?" else "Stop this download?",
-            if (done) "${it.showTitle} will stream from ${Api.name} again." else "What's downloaded so far is thrown away.",
-            if (done) "Remove" else "Stop download",
-            onConfirm = { val gone = it.id; scope.launch { withContext(Dispatchers.IO) { Offline.remove(gone) }; offlineBump++ } },
-            onDismiss = { dropping = null },
-        )
-    }
+    dropping?.let { (it, done) -> DropCopySheet(it, done, scope, onDropped = { offlineBump++ }) { dropping = null } }
 }
 
 /** Keep the primary actions above the synopsis, even with long titles. */
@@ -377,7 +367,7 @@ private fun EpisodeRow(ep: Item, bump: Int, onOffline: (Item, Offline.State?) ->
                 s?.done == true -> "On phone" to true
                 s != null -> "${(s.progress * 100).toInt()}%" to true
                 ep.watched -> "Watched" to false
-                ep.pos > 0 && ep.durMs > ep.pos -> "${hm(ep.durMs - ep.pos)} left" to false
+                ep.left != null -> timeLeft(ep).orEmpty() to false
                 ep.durMs > 0 -> hm(ep.durMs) to false
                 else -> "" to false
             }
@@ -597,8 +587,6 @@ private fun SpecGroup(heading: String, rows: List<Pair<String, String>>) {
         }
     }
 }
-
-private fun gb(bytes: Long): String = if (bytes >= 1e9) "%.1f GB".format(bytes / 1e9) else "%d MB".format((bytes / 1e6).toInt())
 
 private val LANG_NAMES = mapOf(
     "en" to "English", "hi" to "Hindi", "fr" to "French", "es" to "Spanish",

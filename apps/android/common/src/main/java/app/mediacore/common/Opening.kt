@@ -20,22 +20,21 @@ import java.io.File
 /** Opening a film: what the player is given, where it starts, and making it ready before Play is pressed. */
 @OptIn(UnstableApi::class)
 object Opening {
-    /** Starts [player] (the app's own [WatchActivity]) on [queue] at [index]; false when it couldn't. */
+    /** Starts [player] (the app's own [WatchActivity]) on [lineup]; false when it couldn't. */
     suspend fun play(
-        ctx: Context, player: Class<out WatchActivity<*>>, queue: List<Item>, index: Int,
-        fromStart: Boolean = false, extras: Intent.() -> Unit = {},
+        ctx: Context, player: Class<out WatchActivity<*>>, lineup: Lineup,
+        fromStart: Boolean = false,
     ): Boolean {
-        val start = queue.getOrNull(index) ?: return true
         val viewer = Api.viewer()
         return PlaybackQueue.launch(
             ctx,
             Intent(ctx, player)
                 .putExtra("serverScope", viewer.server)
                 .putExtra("viewer", viewer.profile)
-                .putExtra("index", index)
-                .putExtra("pos", startPos(start, fromStart))
-                .apply(extras),
-            queue,
+                .putExtra("index", lineup.index)
+                .putExtra("pos", startPos(lineup.items[lineup.index], fromStart))
+                .putExtra("logo", lineup.logo),
+            lineup.items,
         )
     }
 

@@ -1,5 +1,7 @@
 package app.mediacore
 
+import app.mediacore.common.gb
+import app.mediacore.common.Languages
 import androidx.compose.ui.graphics.Color
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
@@ -177,8 +179,7 @@ fun TitlePage(nav: Nav, id: String) {
             }, onPlay = { fromStart ->
                 target?.let { t ->
                     nav.titleFocus = "play"
-                    if (t.item.isEpisode) startPlay(ctx, scope, nav, t.item, fromStart, main.logo, episodeQueue(main))
-                    else startPlay(ctx, scope, nav, t.item, fromStart)
+                    startPlay(ctx, nav, t.item, fromStart, main)
                 }
             }, onDetails = { sheet = true })
             if (show && main.seasons.isNotEmpty()) EpisodesBlock(
@@ -188,7 +189,7 @@ fun TitlePage(nav: Nav, id: String) {
                 onUp = { go(Place.First, "play") },
                 onPlay = { ep ->
                     nav.titleFocus = "episodes"
-                    startPlay(ctx, scope, nav, ep, false, main.logo, episodeQueue(main))
+                    startPlay(ctx, nav, ep, fromStart = false, main)
                 },
             )
         }
@@ -393,8 +394,7 @@ private fun EpisodeRow(ep: Item, upNext: Boolean, focused: Boolean, modifier: Mo
         Column(Modifier.padding(start = 48.px).width(220.px), horizontalAlignment = Alignment.End) {
             if (upNext) Text("Up next", style = ts(23, 28, 700), modifier = Modifier.padding(bottom = 6.px))
             else if (ep.watched) Text("Watched", style = ts(23, 28, 600, Pal.Muted), modifier = Modifier.padding(bottom = 6.px))
-            val started = ep.pos > 0 && !ep.watched && ep.durMs > ep.pos
-            val len = if (started) leftWords(ep.durMs - ep.pos) else runtimeOf(ep)?.let(::span)
+            val len = ep.left?.let(::leftWords) ?: runtimeOf(ep)?.let(::span)
             if (len != null) Text(len, style = ts(25, 30, 600, Pal.InkSoft, tabular = true))
             dateWords(ep.meta?.date)?.let { Text(it, style = ts(23, 28, 400, Pal.Faint), modifier = Modifier.padding(top = 4.px)) }
         }
@@ -487,7 +487,7 @@ private fun PictureDetails(title: Item, it: Item, spec: ArtSpec, onClose: () -> 
                 raw?.optInt("vbits")?.takeIf { b -> b > 0 }?.let { b -> Spec("Bit depth", "$b-bit") }
                 info?.fps?.takeIf { f -> f > 0 }?.let { f -> Spec("Frame rate", "%.3f".format(f).trimEnd('0').trimEnd('.') + " fps") }
             }
-            val all = soundTracks(info?.tracks.orEmpty().ifEmpty { listOfNotNull(info?.audio?.ifEmpty { null }) })
+            val all = info?.tracks.orEmpty().ifEmpty { listOfNotNull(info?.audio?.ifEmpty { null }) }.map(::soundTrack)
             // the track the player will start on: the language kept for this film or show (English unless picked),
             // as PlayerActivity asks for it; the file's own first when none matches. It leads, marked "default".
             val plays = remember(it.id, all.size) { playsFirst(ctx, it, all) }
@@ -563,7 +563,7 @@ private fun dynamicRange(hdr: String?): String = when {
 }
 
 /** One sound track as the sheet shows it. */
-class SoundTrack(val name: String, val lang: String?, val lossless: Boolean, val extra: String?, val channels: Int)
+class SoundTrack(val name: String, val lang: String?, val lossless: Boolean, val extra: String?)
 
 private val LANG_NAMES = mapOf(
     "en" to "English", "hi" to "Hindi", "fr" to "French", "es" to "Spanish",
@@ -598,21 +598,16 @@ fun soundTrack(s: String): SoundTrack {
         else -> codec
     }
     val lossless = listOf("TrueHD", "DTS-HD MA", "DTS:X", "FLAC", "PCM", "LPCM", "ALAC").any { codec.startsWith(it) }
-    val ch = when (layout) { "7.1" -> 8; "5.1" -> 6; "stereo" -> 2; "mono" -> 1; null -> 0; else -> layout.substringBefore('.').toIntOrNull()?.plus(1) ?: 0 }
-    return SoundTrack(listOfNotNull(name.ifEmpty { null }, layout).joinToString(" "), lang, lossless, if (atmos) "Atmos" else null, ch)
+    return SoundTrack(listOfNotNull(name.ifEmpty { null }, layout).joinToString(" "), lang, lossless, if (atmos) "Atmos" else null)
 }
-
-/** Every track, the file's own first (its default), as the sheet lists them. */
-private fun soundTracks(tracks: List<String>) = tracks.map(::soundTrack)
 
 /**
  * Which of [tracks] the player starts on for [item]: the first in the audio language kept for its film or show
- * (PlayerActivity's "languages" prefs, English when nothing was picked), else the file's own first (0).
+ * (English when nothing was picked), else the file's own first (0).
  */
 private fun playsFirst(ctx: android.content.Context, item: Item, tracks: List<SoundTrack>): Int {
     if (tracks.size < 2) return 0
-    val key = item.showId.ifEmpty { item.id }
-    val code = ctx.getSharedPreferences("languages", android.content.Context.MODE_PRIVATE).getString("a:$key", null) ?: "en"
+    val code = Languages.audioFor(ctx, item.raw)
     val names = setOfNotNull(
         langName(code).lowercase(),
         code.lowercase(),

@@ -100,7 +100,6 @@ val Lift = Color(0xFF252933) // the selected segment, quiet buttons on a panel
 val Ink = Color(0xFFF2F4F8) // titles and controls
 val Muted = Color(0xFF9BA1AE) // everything secondary
 val Faint = Color(0xFF68707E) // meta lines, labels
-val Off = Color(0xFF7E8492) // idle tab icons
 val Red = Color(0xFFD96B6B) // destructive, and errors
 val Amber = Color(0xFFD9A441) // paused
 val Hair = Color.White.copy(alpha = 0.055f) // dividers inside a panel
@@ -135,7 +134,6 @@ object Type {
     val CompactTitle = featuredTitle(27, 30)
     val ResumeTitle = featuredTitle(17, 19)
     val PlayerTitle = featuredTitle(20, 23)
-    val Page = TextStyle(fontFamily = Figtree, color = Ink, fontSize = 30.sp, lineHeight = 33.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.025).em)
     val Display = TextStyle(fontFamily = Figtree, color = Ink, fontSize = 28.sp, lineHeight = 32.sp, fontWeight = FontWeight.Bold)
     val Title = TextStyle(fontFamily = Figtree, color = Ink, fontSize = 20.sp, lineHeight = 24.sp, fontWeight = FontWeight.SemiBold)
     val Section = TextStyle(fontFamily = Figtree, color = Ink, fontSize = 19.sp, lineHeight = 24.sp, fontWeight = W650, letterSpacing = (-0.015).em)
@@ -223,14 +221,6 @@ fun GreyPill(label: String, modifier: Modifier = Modifier, height: Dp = 46.dp, c
     ) { Text(label, style = Type.Label.copy(color = color), maxLines = 1) }
 }
 
-/** A filled round button. */
-@Composable
-fun RoundButton(icon: ImageVector, label: String, modifier: Modifier = Modifier, size: Dp = 44.dp, bg: Color = Overlay, tint: Color = Ink, onClick: () -> Unit) {
-    Box(modifier.size(size).clip(CircleShape).background(bg).tap(onClick = onClick), contentAlignment = Alignment.Center) {
-        Icon(icon, label, tint = tint, modifier = Modifier.size(size * 0.43f))
-    }
-}
-
 /** A bare icon in a 36 dp circle: row controls. */
 @Composable
 fun IconTap(icon: ImageVector, label: String, modifier: Modifier = Modifier, tint: Color = Muted, iconSize: Dp = 19.dp, onClick: () -> Unit) {
@@ -254,14 +244,6 @@ fun Pills(options: List<String>, selected: Int, modifier: Modifier = Modifier, o
     Row(modifier, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         options.forEachIndexed { i, o -> TextTab(o, i == selected) { onPick(i) } }
     }
-}
-
-@Composable
-fun Pill(text: String, on: Boolean, onClick: () -> Unit) {
-    Box(
-        Modifier.height(34.dp).clip(CircleShape).background(if (on) Ink else Raised).tap(onClick = onClick).padding(horizontal = 16.dp),
-        contentAlignment = Alignment.Center,
-    ) { Text(text, style = Type.Small.copy(color = if (on) Base else Muted), maxLines = 1) }
 }
 
 // ---------- pages and grouped lists ----------

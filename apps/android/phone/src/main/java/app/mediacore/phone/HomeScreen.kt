@@ -1,5 +1,6 @@
 package app.mediacore.phone
 
+import app.mediacore.common.Lineup
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.gestures.snapping.rememberSnapFlingBehavior
 import androidx.compose.foundation.gestures.snapping.SnapPosition
@@ -48,15 +49,14 @@ fun HomeScreen(nav: Nav) {
     var error by remember { mutableStateOf<String?>(null) }
     var searching by nav.searching
     var refreshing by remember { mutableStateOf(false) }
-    val cache = remember { java.io.File(ctx.cacheDir, "home.json") }
     var offline by remember(Api.viewer()) { mutableStateOf<List<Item>>(emptyList()) }
     LaunchedEffect(Unit) {
-        if (nav.home == null) nav.restoreHome(cache)
+        nav.restoreHome(ctx)
     }
     LaunchedEffect(nav.refresh) {
         offline = withContext(Dispatchers.IO) { Offline.items().filter { Offline.state(it.id)?.done == true } }
         try {
-            nav.loadHome(cache)
+            nav.loadHome(ctx)
             // A stale offline upload may have returned newer progress from another device.
             if (offline.isNotEmpty()) offline = withContext(Dispatchers.IO) {
                 Offline.items().filter { Offline.state(it.id)?.done == true }
@@ -79,7 +79,6 @@ fun HomeScreen(nav: Nav) {
         if (prefs.byYear) all.sortedByDescending { it.displayYear } else all.sortedByDescending { it.added }
     }
     fun openTitle(it: Item) = nav.open(Screen.Detail(if (it.isEpisode) it.showId.ifEmpty { it.id } else it.id))
-    fun resume(it: Item) = openItem(ctx, scope, nav, it, resume = true)
     var menu by remember { mutableStateOf(false) }
     var filters by remember { mutableStateOf(false) }
     val grid = nav.homeGrid
@@ -112,7 +111,7 @@ fun HomeScreen(nav: Nav) {
                 if (error != null) ErrorView(error!!, onRetry = { error = null; nav.refresh++ }) else Loading()
             } else if (collection == HomeCollection.Queue) {
                 LazyColumn {
-                    items(cont, key = { it.id }) { item -> ResumeLine(item, item.logo ?: showLogos[item.showId], { openTitle(item) }, { resume(item) }) }
+                    items(cont, key = { it.id }) { item -> ResumeLine(item, item.logo ?: showLogos[item.showId], { openTitle(item) }, { resume(ctx, scope, nav, item) }) }
                 }
             } else {
                 if (cont.isNotEmpty()) {
@@ -143,7 +142,7 @@ fun HomeScreen(nav: Nav) {
                             }
                         },
                     ) {
-                        items(cont, key = { it.id }) { item -> ResumeLine(item, item.logo ?: showLogos[item.showId], { openTitle(item) }, { resume(item) }, height) }
+                        items(cont, key = { it.id }) { item -> ResumeLine(item, item.logo ?: showLogos[item.showId], { openTitle(item) }, { resume(ctx, scope, nav, item) }, height) }
                     }
                 }
                 Row(Modifier.fillMaxWidth().padding(start = Side, end = 12.dp).heightIn(min = 56.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -179,7 +178,7 @@ fun HomeScreen(nav: Nav) {
                     onRefresh = {
                         scope.launch {
                             refreshing = true
-                            runCatching { nav.loadHome(cache) }
+                            runCatching { nav.loadHome(ctx) }
                             refreshing = false
                         }
                     },
@@ -197,7 +196,7 @@ fun HomeScreen(nav: Nav) {
                             Text("On this phone", style = Type.Title)
                         }
                         if (home == null) items(offline, key = { it.id }) { item ->
-                            PhoneCard(item) { scope.launch { PlayerActivity.play(ctx, listOf(item), 0) } }
+                            PhoneCard(item) { scope.launch { PlayerActivity.play(ctx, Lineup.only(item)) } }
                         }
                         if (home != null && library.isEmpty()) item(span = { GridItemSpan(maxLineSpan) }) {
                             EmptyNote("No titles here yet")

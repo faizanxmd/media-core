@@ -1,5 +1,6 @@
 package app.mediacore
 
+import app.mediacore.common.Lineup
 import androidx.compose.foundation.focusGroup
 import androidx.activity.compose.BackHandler
 import android.app.Activity
@@ -7,9 +8,6 @@ import android.content.Context
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.BringIntoViewSpec
@@ -17,7 +15,6 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -33,7 +30,6 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
@@ -44,11 +40,7 @@ import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.input.key.Key
-import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
-import androidx.compose.ui.input.key.onPreviewKeyEvent
-import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalContext
@@ -60,9 +52,7 @@ import app.mediacore.common.Api
 import app.mediacore.common.Download
 import app.mediacore.common.Home
 import app.mediacore.common.Item
-import app.mediacore.common.HomeSnapshot
 import coil3.compose.AsyncImage
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -91,15 +81,6 @@ fun rememberMinimalSpec(margin: Dp = 56.dp): BringIntoViewSpec {
     return remember(density, margin) { MinimalSpec(density.run { margin.toPx() }) }
 }
 
-/** Last home seen: shown instantly on a cold start, replaced as soon as the server answers. */
-suspend fun Nav.restoreHome(cache: java.io.File) {
-    val snapshot = HomeSnapshot.restore(cache) ?: return
-    if (home == null && snapshot.owner == Api.viewer()) {
-        home = snapshot.home
-        homeJson = snapshot.text
-    }
-}
-
 /**
  * Keeps [Nav.home] current for every screen, not just Home: the last answer from disk first (off the UI thread),
  * then the server's, again on each [Nav.refresh], and every 5 s while something downloads and our screens show (a
@@ -108,11 +89,10 @@ suspend fun Nav.restoreHome(cache: java.io.File) {
 @Composable
 fun HomeData(nav: Nav) {
     val ctx = LocalContext.current
-    val cache = remember { java.io.File(ctx.cacheDir, "home.json") }
-    LaunchedEffect(Unit) { nav.restoreHome(cache) }
+    LaunchedEffect(Unit) { nav.restoreHome(ctx) }
     LaunchedEffect(nav.refresh) {
         try {
-            nav.loadHome(cache)
+            nav.loadHome(ctx)
             nav.offline = false
         } catch (e: Exception) {
             nav.failed(e)
@@ -129,19 +109,10 @@ fun HomeData(nav: Nav) {
             job = if (showing) launch {
                 while (true) {
                     delay(5000)
-                    runCatching { nav.loadHome(cache) }
+                    runCatching { nav.loadHome(ctx) }
                 }
             } else null
         }
-    }
-}
-
-/** Asks the server for Home, off the UI thread. An unchanged answer redraws nothing (every return from the player asks). */
-suspend fun Nav.loadHome(cache: java.io.File) {
-    val snapshot = HomeSnapshot.refresh(cache, homeJson) ?: return
-    if (snapshot.owner == Api.viewer()) {
-        homeJson = snapshot.text
-        home = snapshot.home
     }
 }
 
@@ -197,7 +168,6 @@ private data class Hero(val item: Item?, val download: Download?, val key: Strin
 @Composable
 fun HomeScreen(nav: Nav, onUpdate: () -> Unit) {
     val ctx = LocalContext.current
-    val scope = rememberCoroutineScope()
     val art = LocalArt.current
     val home = nav.home ?: return // HomeData (in Root) loads it, whichever screen is up
 
@@ -307,7 +277,7 @@ fun HomeScreen(nav: Nav, onUpdate: () -> Unit) {
                 fr = fr("play"), onFocus = { if (it) onFocus("play") },
             ) {
                 // what Play starts isn't known yet (a show whose episodes haven't loaded): its page, not nothing
-                if (p != null) startPlay(ctx, scope, nav, p.item, fromStart = false)
+                if (p != null) startPlay(ctx, nav, p.item, fromStart = false)
                 else hero?.item?.let { nav.open(Screen.Detail(it.id)) }
             }
             GlassButton(
@@ -341,7 +311,7 @@ fun HomeScreen(nav: Nav, onUpdate: () -> Unit) {
                     ) { c ->
                         when {
                             c.download != null -> nav.open(Screen.Pending(c.download.title))
-                            row.key == "continue" -> startPlay(ctx, scope, nav, c.item!!, fromStart = false)
+                            row.key == "continue" -> startPlay(ctx, nav, c.item!!, fromStart = false)
                             else -> nav.open(Screen.Detail(c.item!!.id))
                         }
                     }
@@ -429,7 +399,7 @@ private fun nearestCard(from: HomeRow, i: Int, to: HomeRow, nav: Nav): String {
 private fun TopRight(nav: Nav, onUpdate: () -> Unit, settingsFr: FocusRequester, updateFr: FocusRequester, down: FocusRequester, onFocus: (String) -> Unit) {
     Box(Modifier.fillMaxWidth()) {
         Row(Modifier.align(Alignment.TopEnd).padding(end = EDGE.px, top = TOP.px), horizontalArrangement = Arrangement.spacedBy(16.px)) {
-            if (nav.update != null) GlassButton(
+            if (nav.update) GlassButton(
                 "Update", null, height = 60, textSize = 25, padStart = 24, padEnd = 24,
                 modifier = Modifier.focusProperties { this.down = down }, fr = updateFr, onFocus = { if (it) onFocus("update") }, onClick = onUpdate,
             )
@@ -575,7 +545,7 @@ private fun WideCard(c: Card, keys: Modifier, fr: FocusRequester, onFocus: (Bool
         }
         Text(it.showTitle, style = ts(26, 34, 700, track = -0.01f), maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 16.px))
         // part-way: what's left; not started yet (the next episode): its length. Never a dot with nothing after it.
-        val left = (it.durMs - it.pos).takeIf { l -> it.pos > 0 && l > 0 }?.let { l -> leftWords(l) } ?: runtimeOf(it)?.let(::span)
+        val left = it.left?.let(::leftWords) ?: runtimeOf(it)?.let(::span)
         val lead = if (it.isEpisode) "S${it.season} E${it.episode}" else it.displayYear.takeIf { y -> y > 0 }?.toString()
         Row(Modifier.padding(top = 2.px)) {
             if (lead != null) Text(if (left != null) "$lead · " else lead, style = ts(23, 30, 400, Pal.Muted, tabular = true), maxLines = 1)
@@ -609,20 +579,19 @@ private fun PosterCard(c: Card, keys: Modifier, fr: FocusRequester, onFocus: (Bo
 }
 
 /** What Play on a title starts, and how its button reads: "Play | S2 E1", "Resume | 2 h 4 m left". */
-class PlayTarget(val item: Item, val word: String, val detail: String?, val progress: Float?)
+class PlayTarget(val item: Item, val word: String, val detail: String?)
 
 fun playTarget(title: Item, detail: Pair<Item, Item?>?, home: Home?): PlayTarget? {
     if (title.isShow) {
         val ep = home?.cont?.firstOrNull { it.showId == title.id } ?: detail?.second
             ?: detail?.first?.seasons?.firstOrNull()?.episodes?.firstOrNull() ?: return null
-        val started = ep.pos > 0 && !ep.watched && ep.durMs > ep.pos
-        return PlayTarget(ep, if (started) "Resume" else "Play", "S${ep.season} E${ep.episode}", if (started) ep.progress else null)
+        return PlayTarget(ep, if (ep.left != null) "Resume" else "Play", "S${ep.season} E${ep.episode}")
     }
-    val started = title.pos > 0 && !title.watched && title.durMs > title.pos
+    val left = title.left
     return when {
-        started -> PlayTarget(title, "Resume", leftWords(title.durMs - title.pos), title.progress)
-        title.watched -> PlayTarget(title, "Play", "Watched", null)
-        else -> PlayTarget(title, "Play", runtimeOf(title)?.let(::span), null)
+        left != null -> PlayTarget(title, "Resume", leftWords(left))
+        title.watched -> PlayTarget(title, "Play", "Watched")
+        else -> PlayTarget(title, "Play", runtimeOf(title)?.let(::span))
     }
 }
 
@@ -649,22 +618,16 @@ fun etaText(eta: String): String? {
 
 /**
  * Into the player: the screen fades to black (200 ms), then the player's own loading screen fades in over it.
- * Coming back, the screen fades up from black (MainActivity.onResume).
+ * Coming back, the screen fades up from black (MainActivity.onResume). [show]: an episode's show, when it's at hand.
  */
-fun startPlay(ctx: Context, scope: CoroutineScope, nav: Nav, it: Item, fromStart: Boolean, logo: String? = null, queue: List<Item>? = null) {
+fun startPlay(ctx: Context, nav: Nav, it: Item, fromStart: Boolean, show: Item? = null) {
     if (nav.inPlayer) return
     nav.inPlayer = true
     // on the app's own scope, not the screen's: Back during the fade leaves the screen but mustn't strand it dark
     nav.scope.launch {
         try {
             nav.black.animateTo(1f, Move.fade(Move.Black))
-            when {
-                // a queue that doesn't hold this item (a show with no seasons yet) plays just the item, never another one
-                queue != null && queue.any { q -> q.id == it.id } -> PlayerActivity.play(ctx, queue, queue.indexOfFirst { q -> q.id == it.id }, fromStart, logo)
-                queue != null -> PlayerActivity.play(ctx, listOf(it), 0, fromStart, logo)
-                it.isEpisode -> playEpisode(ctx, it, fromStart)
-                else -> PlayerActivity.play(ctx, listOf(it), 0, fromStart)
-            }
+            PlayerActivity.play(ctx, Lineup.of(it, show), fromStart)
             (ctx as? Activity)?.overridePendingTransition(R.anim.player_in, R.anim.hold)
         } catch (e: Exception) {
             // it never started (no answer from the server, or cancelled): come back from black, Play works again
@@ -674,21 +637,3 @@ fun startPlay(ctx: Context, scope: CoroutineScope, nav: Nav, it: Item, fromStart
         }
     }
 }
-
-/** Plays an episode with the rest of the show queued behind it (autoplay next). */
-suspend fun playEpisode(ctx: Context, ep: Item, fromStart: Boolean = false) {
-    val show = runCatching { Item.parse(Api.get("/api/v1/item/${ep.showId}").getJSONObject("item")) }.getOrNull()
-    val eps = show?.let(::episodeQueue).orEmpty()
-    val i = eps.indexOfFirst { it.id == ep.id }
-    if (i < 0) PlayerActivity.play(ctx, listOf(ep), 0, fromStart)
-    else PlayerActivity.play(ctx, eps, i, fromStart, show?.logo)
-}
-
-/** Every episode in viewing order (the server already puts specials last). */
-fun episodeQueue(show: Item): List<Item> = show.seasons.flatMap { it.episodes }
-
-/** "22:42" (or "10:42 PM", per the TV's setting): now plus what's left. */
-fun endsAt(ctx: Context, leftMs: Long): String =
-    android.text.format.DateFormat.getTimeFormat(ctx).format(java.util.Date(System.currentTimeMillis() + leftMs))
-
-fun gb(bytes: Long): String = if (bytes >= 1e9) "%.1f GB".format(bytes / 1e9) else "%d MB".format((bytes / 1e6).toInt())

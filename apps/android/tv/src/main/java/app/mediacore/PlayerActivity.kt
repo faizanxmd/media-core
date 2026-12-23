@@ -1,5 +1,6 @@
 package app.mediacore
 
+import app.mediacore.common.Lineup
 import android.content.Context
 import android.graphics.Color
 import android.graphics.Typeface
@@ -20,7 +21,6 @@ import androidx.lifecycle.Lifecycle
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import app.mediacore.common.Api
-import app.mediacore.common.Item
 import app.mediacore.common.Mode
 import app.mediacore.common.Opening
 import app.mediacore.common.WatchActivity
@@ -392,9 +392,9 @@ class PlayerActivity : WatchActivity<Sheet>("TV", BuildConfig.VERSION_NAME, cont
         private val OK = setOf(KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER)
         private val PLAY = setOf(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, KeyEvent.KEYCODE_MEDIA_PLAY, KeyEvent.KEYCODE_HEADSETHOOK)
 
-        suspend fun play(ctx: Context, queue: List<Item>, index: Int, fromStart: Boolean = false, logo: String? = null) {
+        suspend fun play(ctx: Context, lineup: Lineup, fromStart: Boolean = false) {
             // Home restores the screen if this fails during its fade
-            check(Opening.play(ctx, PlayerActivity::class.java, queue, index, fromStart) { putExtra("logo", logo) })
+            check(Opening.play(ctx, PlayerActivity::class.java, lineup, fromStart))
         }
     }
 }
