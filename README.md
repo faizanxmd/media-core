@@ -10,6 +10,8 @@ Personal home-network media server and native video player for Android TV, Andro
 
 ## Install
 
+Download the [macOS player or Android apps](https://github.com/faizanxmd/media-core/releases/latest). To install the server on Linux, run the following command.
+
 ```sh
 curl -fsSL https://github.com/faizanxmd/media-core/releases/latest/download/install.sh | sh
 ```

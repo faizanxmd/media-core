@@ -15,8 +15,9 @@ die() { printf 'media-core: %s\n' "$*" >&2; exit 1; }
 
 os=$(uname -s | tr '[:upper:]' '[:lower:]')
 case "$os" in
-  linux|darwin) ;;
-  *) die "unsupported OS: $os (Linux and macOS only)" ;;
+  linux) ;;
+  darwin) die "Server releases require Linux. For the macOS player, download Media-Core-macOS.dmg from GitHub Releases." ;;
+  *) die "Server releases require Linux ($os is unsupported)." ;;
 esac
 
 # Existing Linux installations own their unit, wrapper, ports and library paths.
@@ -24,14 +25,12 @@ UNIT_DIR="$HOME/.config/systemd/user"
 unit=
 install_bin="$BIN_DIR/core-engine"
 previous="$install_bin.previous"
-if [ "$os" = linux ]; then
-  for name in media-core.service media-core-engine.service; do
-    if [ -e "$UNIT_DIR/$name" ]; then
-      [ -z "$unit" ] || die "both Media Core user services exist. Resolve the conflict before updating"
-      unit=$name
-    fi
-  done
-fi
+for name in media-core.service media-core-engine.service; do
+  if [ -e "$UNIT_DIR/$name" ]; then
+    [ -z "$unit" ] || die "both Media Core user services exist. Resolve the conflict before updating"
+    unit=$name
+  fi
+done
 
 restart_hint() {
   say "When playback and downloads are idle, run: systemctl --user restart $unit"
@@ -129,7 +128,7 @@ if [ -n "$unit" ]; then
   exit 0
 fi
 
-if [ "$os" = "linux" ] && command -v systemctl >/dev/null 2>&1 && systemctl --user show --property=Version >/dev/null 2>&1; then
+if command -v systemctl >/dev/null 2>&1 && systemctl --user show --property=Version >/dev/null 2>&1; then
   mkdir -p "$UNIT_DIR"
   cat > "$UNIT_DIR/media-core.service" <<EOF
 [Unit]

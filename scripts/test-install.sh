@@ -62,7 +62,6 @@ run_case() {
   : > "$sandbox/actions"
   case "$1" in
     update|current) touch "$sandbox/active" ;;
-    mac) OS=Darwin ;;
   esac
   result=0
   sh install.sh > "$sandbox/output" 2>&1 || result=$?
@@ -75,7 +74,7 @@ run_case() {
   if grep -Eq 'restart|stop|--now' "$sandbox/actions"; then exit 1; fi
   case "$1" in
     update|current) if grep -q ' start ' "$sandbox/actions"; then exit 1; fi ;;
-    manual|mac) if grep -q 'probe' "$sandbox/actions"; then exit 1; fi ;;
+    manual) if grep -q 'probe' "$sandbox/actions"; then exit 1; fi ;;
     *) grep -q ' start ' "$sandbox/actions" ;;
   esac
   if [ "$2" != 0 ] && grep -q 'GUI Manager' "$sandbox/output"; then exit 1; fi
@@ -95,7 +94,12 @@ run_case timeout 1 'readiness'
 run_case invalid 1 'readiness'
 run_case wrong 1 'unexpected version'
 run_case manual 0 'Start Media Core with'
-run_case mac 0 'Start Media Core with'
+# The release contains the Mac player only. Fail before creating any files.
+rm -rf "$HOME"
+if OS=Darwin sh install.sh > "$sandbox/output" 2>&1; then exit 1; fi
+grep -Fq 'Server releases require Linux' "$sandbox/output"
+[ ! -e "$HOME" ]
+echo 'ok - macOS directs users to the player'
 
 # Same version string, different builds. No public unit or default media tree
 # should appear when upgrading a wrapper-managed household.
