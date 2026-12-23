@@ -1696,7 +1696,7 @@ function titleSettings(d) {
 function fixMatch(d) {
   const t = d.t, here = hereOf(t);
   if (!here) return toast("This title can't be matched by hand.", { bad: true });
-  show('Match on TMDB', `<form id="mFind" class="who" autocomplete="off"><input class="field t" id="mQ" value="${esc(here.title)}" aria-label="Title"><input class="field y" id="mY" inputmode="numeric" placeholder="Year" value="${esc(old.year || t.year || '')}" aria-label="Year"><button class="muted" type="submit">Search</button></form><div class="cands" id="mHits"></div><div class="end" id="mPick"></div>`);
+  show('Match on TMDB', `<form id="mFind" class="who" autocomplete="off"><input class="field t" id="mQ" value="${esc(here.title)}" aria-label="Title"><input class="field y" id="mY" inputmode="numeric" placeholder="Year" value="${esc(here.year || t.year || '')}" aria-label="Year"><button class="muted" type="submit">Search</button></form><div class="cands" id="mHits"></div><div class="end" id="mPick"></div>`);
   const search = async () => {
     const hits = $('mHits'); $('mPick').innerHTML = '';
     hits.innerHTML = '<div class="skel"></div>';
