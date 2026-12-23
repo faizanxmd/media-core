@@ -23,6 +23,8 @@ const SYNC_PIECES: u32 = 64;
 const DISK_REST: Duration = Duration::from_secs(30);
 /// With less room than this on the disk (64 MB), films play from memory.
 const WORTH_WRITING: i64 = 256;
+/// Parts of pieces kept after their downloads ended early, for each film.
+const PARTS_KEPT: usize = 8;
 /// A closed film keeps this much of its start and end when its scrub pictures go: opening it
 /// again reads those.
 const KEEP_HEAD: u64 = 4 << 20;
@@ -46,6 +48,13 @@ impl Disk {
     }
 }
 
+/// A piece still arriving.
+struct Part {
+    bytes: Vec<u8>,
+    /// When some of it came last.
+    came: Instant,
+}
+
 /// The pieces of one open film.
 pub(crate) struct Pieces {
     len: u64,
@@ -55,7 +64,7 @@ pub(crate) struct Pieces {
     pub in_memory: Held,
     memory: HashMap<Piece, Arc<Vec<u8>>>,
     /// Pieces still arriving, readable as they grow.
-    arriving: HashMap<Piece, Vec<u8>>,
+    arriving: HashMap<Piece, Part>,
     /// Fetched only for scrub pictures, so the first to go once the film is closed.
     for_pictures: Held,
     watched_too: Vec<Piece>,
@@ -114,13 +123,31 @@ impl Pieces {
         }
     }
 
+    /// Whole pieces and the parts of pieces, on their way or left lying.
     pub fn memory_bytes(&self) -> u64 {
-        self.in_memory.count() as u64 * PIECE
+        let parts = self.arriving.values().map(|p| p.bytes.len() as u64);
+        self.in_memory.count() as u64 * PIECE + parts.sum::<u64>()
+    }
+
+    /// Lets go of parts whose downloads ended early, but for the last few: those are likely to
+    /// be gone on with. `coming` says which pieces are being brought. Returns the bytes in the
+    /// parts left lying.
+    pub fn tidy_parts(&mut self, coming: impl Fn(Piece) -> bool) -> u64 {
+        let lying = self.arriving.iter().filter(|(p, _)| !coming(**p));
+        let mut lying: Vec<_> = lying
+            .map(|(&p, part)| (part.came, p, part.bytes.len() as u64))
+            .collect();
+        lying.sort_unstable_by(|a, b| b.cmp(a));
+        for (_, piece, _) in lying.drain(lying.len().min(PARTS_KEPT)..) {
+            self.arriving.remove(&piece);
+        }
+        lying.iter().map(|(_, _, bytes)| bytes).sum()
     }
 
     /// How much of a piece has arrived.
     pub fn arrived(&self, piece: Piece) -> u64 {
-        self.arriving.get(&piece).map_or(0, |b| b.len() as u64)
+        let part = self.arriving.get(&piece);
+        part.map_or(0, |p| p.bytes.len() as u64)
     }
 
     /// Copies what memory has at byte `at`: a whole piece, or one still arriving.
@@ -128,7 +155,7 @@ impl Pieces {
         let piece = (at / PIECE) as Piece;
         let from = (at % PIECE) as usize;
         let whole = self.memory.get(&piece).map(|b| b.as_slice());
-        let part = || self.arriving.get(&piece).map(|b| b.as_slice());
+        let part = || self.arriving.get(&piece).map(|p| p.bytes.as_slice());
         let Some(have) = whole.or_else(part).and_then(|b| b.get(from..)) else {
             return 0;
         };
@@ -156,14 +183,21 @@ impl Pieces {
             let from = at % PIECE;
             let n = ((self.len_of(piece) - from) as usize).min(bytes.len());
             if !self.held.has(piece) {
-                let b = self.arriving.entry(piece).or_default();
-                let have = b.len() as u64;
+                let came = Instant::now();
+                let part = self.arriving.entry(piece).or_insert_with(|| Part {
+                    bytes: Vec::new(),
+                    came,
+                });
+                let have = part.bytes.len() as u64;
                 if (from..from + n as u64).contains(&have) {
-                    b.extend_from_slice(&bytes[(have - from) as usize..n]);
+                    part.bytes
+                        .extend_from_slice(&bytes[(have - from) as usize..n]);
+                    part.came = came;
                 }
                 if self.arrived(piece) == self.len_of(piece) {
-                    let b = self.arriving.remove(&piece).unwrap_or_default();
-                    self.memory.insert(piece, Arc::new(b));
+                    let part = self.arriving.remove(&piece);
+                    let bytes = part.map(|p| p.bytes).unwrap_or_default();
+                    self.memory.insert(piece, Arc::new(bytes));
                     self.in_memory.add(piece);
                     self.held.add(piece);
                     if picture {
@@ -278,11 +312,16 @@ fn passing(s: &State) -> u64 {
 /// How much room there is now, in pieces.
 pub(crate) fn space(shared: &Shared, s: &mut State) -> Space {
     let pieces = |bytes: u64| (bytes / PIECE) as i64;
-    let in_memory: i64 = s
-        .films
-        .values()
-        .map(|f| f.pieces.in_memory.count() as i64)
-        .sum();
+    let jobs = &s.jobs;
+    let mut lying = 0;
+    let mut in_memory = 0;
+    for (id, f) in &mut s.films {
+        let coming = |p| jobs.iter().any(|j| j.film == *id && j.pieces.contains(&p));
+        lying += f.pieces.tidy_parts(coming);
+        in_memory += f.pieces.in_memory.count() as i64;
+    }
+    // What is on its way the Planner counts itself.
+    in_memory += lying.div_ceil(PIECE) as i64;
     let resting = s.room.resting_until.is_some_and(|t| Instant::now() < t);
     let open: u64 = passing(s);
     if s.room.dir.is_some() && !resting {
@@ -599,4 +638,29 @@ fn scan(dir: &Path) -> Vec<Closed> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parts_left_lying_are_counted_and_only_the_last_few_stay() {
+        let mut pieces = Pieces::new(100 * PIECE, None);
+        for piece in 0..20 {
+            pieces.take(piece * PIECE, &[7; 1000], false);
+        }
+        assert_eq!(pieces.memory_bytes(), 20_000);
+        // One is being brought, and goes on where it was.
+        let lying = pieces.tidy_parts(|p| p == 3);
+        assert_eq!(lying, PARTS_KEPT as u64 * 1000);
+        assert_eq!(pieces.memory_bytes(), lying + 1000);
+        assert_eq!(pieces.arrived(3), 1000);
+        assert_eq!((pieces.arrived(0), pieces.arrived(19)), (0, 1000));
+        // One let go of comes again from its beginning, whole.
+        assert!(pieces.take(0, &vec![8; PIECE as usize], false));
+        let mut start = [0; 4];
+        assert_eq!(pieces.read_memory(0, &mut start), 4);
+        assert_eq!(start, [8; 4]);
+    }
 }

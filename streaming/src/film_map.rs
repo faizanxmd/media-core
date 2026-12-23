@@ -22,6 +22,8 @@ pub struct FilmMap {
     seconds: f64,
     /// Worked out once: the Planner asks for these all the time.
     previews: Vec<Range<Piece>>,
+    /// Their numbers in the order they are fetched.
+    in_turn: Vec<usize>,
     preview_pieces: Held,
     rough_pieces: Held,
 }
@@ -29,9 +31,9 @@ pub struct FilmMap {
 /// The scrub bar gets one preview picture every ten seconds.
 const PREVIEW_EVERY: f64 = 10.0;
 /// Rough pictures are every twelfth preview: one every two minutes.
-pub(crate) const ROUGH: usize = 12;
+const ROUGH: usize = 12;
 /// The order the previews are made in: across the whole film first, then the ones in between.
-pub(crate) const STEPS: [usize; 4] = [ROUGH, ROUGH / 2, ROUGH / 4, 1];
+const STEPS: [usize; 4] = [ROUGH, ROUGH / 2, ROUGH / 4, 1];
 /// A key picture is about as big as this much ordinary film. Whoever reads one that is bigger
 /// asks for the rest.
 const PICTURE: f64 = 0.25;
@@ -80,6 +82,7 @@ impl FilmMap {
                 }
             }
         }
+        map.in_turn = rough_first(map.previews.len());
         map.pictures = pictures;
         map
     }
@@ -96,6 +99,7 @@ impl FilmMap {
             bytes,
             seconds: bytes as f64 * 8.0 / 1e6 / UNKNOWN_MBPS,
             previews: Vec::new(),
+            in_turn: Vec::new(),
             preview_pieces: Held::none(len),
             rough_pieces: Held::none(len),
         }
@@ -146,6 +150,13 @@ impl FilmMap {
     /// The pieces of every preview picture of the scrub bar, in order.
     pub fn previews(&self) -> &[Range<Piece>] {
         &self.previews
+    }
+
+    /// The previews in the order they are fetched, rough ones (true) across the whole film
+    /// first. Each comes once.
+    pub fn previews_in_turn(&self) -> impl Iterator<Item = (bool, &Range<Piece>)> {
+        let turns = self.in_turn.iter();
+        turns.map(|&n| (n % ROUGH == 0, &self.previews[n]))
     }
 
     pub fn is_preview(&self, piece: Piece) -> bool {

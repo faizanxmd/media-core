@@ -2,7 +2,7 @@
 //! open in the house. **It decides, and never does.** It has no network, no disk, no clock and
 //! no memory: the same question always gets the same answer.
 
-use crate::film_map::{FilmMap, ROUGH, STEPS};
+use crate::film_map::FilmMap;
 use crate::pieces::{Held, Piece};
 use shared::bytes::Who;
 use std::ops::Range;
@@ -444,15 +444,13 @@ fn wishes(home: &Home) -> Vec<Wish> {
         // Pictures across the whole film first, then the ones in between.
         let shown = |who| matches!(who, Who::Watching | Who::Dragging | Who::Looking);
         if film.readers.iter().any(|r| shown(r.who)) {
-            for step in STEPS {
-                let why = if step == ROUGH {
+            for (rough, pieces) in map.previews_in_turn() {
+                let why = if rough {
                     Why::RoughPictures
                 } else {
                     Why::Pictures
                 };
-                for pieces in map.previews().iter().step_by(step) {
-                    wish(why, pieces.clone());
-                }
+                wish(why, pieces.clone());
             }
         }
     }
