@@ -13,9 +13,9 @@ from PIL import Image, ImageDraw
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
-ANDROID = ROOT / "android"
-RES = ANDROID / "core/src/main/res"
-MAC = ROOT / "macos"
+ANDROID = ROOT / "apps/android"
+RES = ANDROID / "common/src/main/res"
+MAC = ROOT / "apps/mac"
 PALETTE = json.loads((HERE / "palette.json").read_text())
 MARK = (HERE / "horizon.svg").read_text()
 DOCK = (HERE / "dock.svg.in").read_text()
@@ -57,7 +57,9 @@ def centred(image, size, radius=None):
 
 
 def quality_badges(write):
-    for svg in sorted((HERE / "icons/contour/quality").glob("*.svg")):
+    # Only the resolution badges use the 34 × 20 stroke grid.
+    for badge in ("sd", "hd", "fhd", "qhd", "4k", "8k"):
+        svg = HERE / "icons/contour/quality" / f"{badge}.svg"
         root = ElementTree.parse(svg).getroot()
         assert root.get("viewBox") == "0 0 34 20"
         xml = ['<vector xmlns:android="http://schemas.android.com/apk/res/android"',
@@ -109,7 +111,7 @@ def generate(write):
         banner = Image.new("RGB", (640, 360), "#15151c")
         logo = raster(word, 508)
         banner.paste(logo, (66, (360 - logo.height) // 2), logo)
-        write(ANDROID / "app/src/main/res/drawable-xhdpi" / f"banner{suffix}.png", banner)
+        write(ANDROID / "tv/src/main/res/drawable-xhdpi" / f"banner{suffix}.png", banner)
         if name == "Mulberry":
             write(MAC / "Resources/AppIcon.png", dock)
             write(HERE / "studio.svg", word.encode())
