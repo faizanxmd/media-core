@@ -9,7 +9,7 @@ use crate::http::{Reply, Request, Response, Url};
 use crate::journal::Kind;
 use crate::pieces::{Piece, PIECE};
 use crate::planner::Why;
-use crate::streamer::{Film, Job, Shared, State};
+use crate::streamer::{Film, Job, Shared, State, WORTH_TELLING};
 use shared::bytes::{abort, HttpOptions};
 use shared::error::{Error, Result};
 use std::sync::Arc;
@@ -204,7 +204,12 @@ impl Shared {
         if !r.kept {
             line.hello = line.hello * 0.7 + ms / 1000.0 * 0.3;
         }
-        let limit = line.manners.limit(now, 0.0);
+        let limit = line.manners.limit(now, line.keep_up);
+        // It steps back many times a minute: only a change is worth a line.
+        let tell = stepped_back && (limit - line.limit_told).abs() >= WORTH_TELLING;
+        if tell {
+            line.limit_told = limit;
+        }
         let Some(f) = s.films.get_mut(&film) else {
             return Err(Error::Cancelled);
         };
@@ -216,7 +221,7 @@ impl Shared {
             let other = "the file at this link is not the one we have";
             return Err(Error::Refused(other.into()));
         }
-        if stepped_back {
+        if tell {
             let text = format!("replies got slower, so what can wait takes {limit:.0} Mbps");
             s.note(film, Kind::Decision, text);
         }

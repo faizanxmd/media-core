@@ -138,7 +138,7 @@ pub(crate) struct State {
 pub(crate) struct Line {
     pub manners: Manners,
     /// The least polite downloading may slow to now (Mbps), for the films to keep up.
-    keep_up: f64,
+    pub keep_up: f64,
     /// When what can wait may next take from the line.
     pub polite_from: Instant,
     /// How long a reply usually takes, in seconds, and how fast one connection is, in Mbps.
@@ -153,6 +153,8 @@ pub(crate) struct Line {
     router: Option<(u32, u64, Instant)>,
     /// What the others used when a journal last said so.
     others_told: f64,
+    /// The limit a journal last gave because replies got slower.
+    pub limit_told: f64,
 }
 
 impl Line {
@@ -345,7 +347,7 @@ impl Shared {
 /// What is urgent holds up what can wait by this much at most, once it is done.
 const OWED: Duration = Duration::from_secs(1);
 /// The others at home using this much more or less is worth a line in the journal (Mbps).
-const WORTH_TELLING: f64 = 10.0;
+pub(crate) const WORTH_TELLING: f64 = 10.0;
 
 /// The Planner's thread: looks, asks what now, and hands out the orders. It ends when no film
 /// is open.
@@ -646,6 +648,7 @@ impl Streamer {
                         brought: 0,
                         router: None,
                         others_told: 0.0,
+                        limit_told: 0.0,
                     },
                 }),
                 arrived: Condvar::new(),
