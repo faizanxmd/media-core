@@ -172,7 +172,6 @@ final class APIClient: @unchecked Sendable {
     }
 
     func subtitleURL(_ id: String, _ n: Int) -> URL { url("/api/v1/sub/\(escape(id))/\(n)") }
-    func streamURL(_ id: String) -> URL { url("/api/v1/stream/\(escape(id))") }
 
     // ---- admin ----
 

@@ -4,15 +4,14 @@ package app.mediacore.common
 internal class ScrubIndex(
     val stepMs: Long,
     val count: Int,
-    private val timesUs: LongArray?,
+    private val timesUs: LongArray,
     /** False while the server is still making pictures: a few across the whole film come first. */
     private val whole: Boolean = true,
 ) {
     fun slot(ms: Long): Int? {
         if (ms < 0 || count == 0) return null
-        val step = ms / stepMs
-        val times = timesUs ?: return if (step < count) step.toInt() else null
-        val target = step * stepMs * 1000
+        val times = timesUs
+        val target = ms / stepMs * stepMs * 1000
         val found = times.binarySearch(target)
         if (found >= 0) return found
         val after = -found - 1
@@ -33,7 +32,7 @@ internal class ScrubIndex(
 
     /** The picture nearest to a moment, when it is no more than [NEAR_MS] away. */
     fun near(ms: Long): Int? {
-        val times = timesUs ?: return slot(ms)
+        val times = timesUs
         if (count == 0) return null
         val found = times.binarySearch(ms * 1000)
         val after = if (found >= 0) found else -found - 1
@@ -43,10 +42,10 @@ internal class ScrubIndex(
     }
 
     /** What a picture is known by, whatever comes to stand around it later. */
-    fun key(slot: Int): Long = timesUs?.get(slot) ?: (slot * stepMs * 1000)
+    fun key(slot: Int): Long = timesUs[slot]
 
     // Round up: a keyframe seek selects the picture at or before its target.
-    fun landingMs(slot: Int): Long? = timesUs?.let { (it[slot] + 999) / 1000 }
+    fun landingMs(slot: Int): Long = (timesUs[slot] + 999) / 1000
 }
 
 private const val NEAR_MS = 61_000L

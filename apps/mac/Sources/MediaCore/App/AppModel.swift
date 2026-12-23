@@ -43,8 +43,8 @@ final class AppModel: ObservableObject {
     @Published var serverName = ""
     @Published var role = "player"
     @Published private(set) var api: APIClient?
-    /// The port core-engine streams packets on (`core://`), 0 when it doesn't.
-    @Published var corePort = 0
+    /// The port the server sends films on (`core://`).
+    @Published private(set) var corePort = 0
     /// Bumped to make every screen load again (the toolbar's refresh, a finished film).
     @Published var reloadToken = 0
     @Published var serverReachable = true
@@ -133,7 +133,7 @@ final class AppModel: ObservableObject {
         let origin = base.absoluteString
         defaults.set(origin, forKey: "server")
         serverName = hello.name ?? base.host ?? "Media Core"
-        corePort = (1...65535).contains(hello.core_port ?? 0) ? hello.core_port! : 0
+        corePort = hello.core_port ?? 0
         let key = Keychain.key(for: origin)
         let client = APIClient(base: base, token: key)
         client.profileID = profileID
@@ -286,15 +286,10 @@ final class AppModel: ObservableObject {
 
     // ---- playing ----
 
-    /// What the player opens for an item: core:// when the server streams packets, else the
-    /// file over HTTP.
+    /// What the player opens to stream an item.
     func playbackURL(_ id: String) -> String? {
-        guard let api else { return nil }
-        if corePort > 0, let host = api.base.host {
-            let h = host.contains(":") ? "[\(host)]" : host
-            return "core://\(h):\(corePort)/\(id)"
-        }
-        return api.streamURL(id).absoluteString
+        guard let host = api?.base.host else { return nil }
+        return "core://\(host.contains(":") ? "[\(host)]" : host):\(corePort)/\(id)" // IPv6 in brackets
     }
 
     /// The item's subtitle files as the Rust player takes them: "uri|mime|language|label|forced|sdh".

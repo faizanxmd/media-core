@@ -486,7 +486,7 @@ final class PlayerModel: ObservableObject, RustPlayerDelegate {
 
     func endScrub() {
         guard var t = scrubMs else { return }
-        // Land on the very picture the preview shows, when the strip knows its time (MCT2).
+        // Land on the very picture the preview shows, when the strip knows its time.
         if thumbsReady, let at = thumbStrip?.landing(atMs: t) { t = max(0, min(durationMs, at)) }
         rustPlayer.commitScrub(ms: t)
         positionMs = t
@@ -606,27 +606,25 @@ final class NowPlaying {
     }
 }
 
-/// Parses an `MCT1` or `MCT2` binary thumbnail strip from `/api/v1/thumbs/{id}?v=2` and decodes frames
-/// on demand. `MCT2` adds each picture's exact time (µs, a real keyframe) after the offsets.
+/// The scrub pictures of a film (`MCT2`, from `/api/v1/thumbs/{id}?v=2`), each with its exact time (µs, a real
+/// keyframe). They are decoded when shown.
 private final class ThumbStrip {
     private let data: Data
     private let everySecs: Int
     private let offsets: [Int]
-    private let pts: [Int64]?
+    private let pts: [Int64]
     private let cache = NSCache<NSNumber, NSImage>()
     /// A picture never shows for a place further from it than this (µs).
     private static let farthest: Int64 = 61_000_000
 
     init?(data: Data) {
         guard data.count >= 12,
-              data[0] == 0x4D, data[1] == 0x43, data[2] == 0x54,
-              data[3] == 0x31 || data[3] == 0x32 else { return nil } // "MCT1" or "MCT2"
-        let v2 = data[3] == 0x32
+              data.prefix(4) == Data("MCT2".utf8) else { return nil }
         let every = Self.readI32(data, 4)
         let n = Self.readI32(data, 8)
         guard every > 0, n > 0 else { return nil }
         let offsetsEnd = 12 + (n + 1) * 8
-        let tableEnd = offsetsEnd + (v2 ? n * 8 : 0)
+        let tableEnd = offsetsEnd + n * 8
         guard data.count >= tableEnd else { return nil }
         var offs: [Int] = []
         offs.reserveCapacity(n + 1)
@@ -635,12 +633,8 @@ private final class ThumbStrip {
             guard o >= tableEnd, o <= data.count else { return nil }
             offs.append(o)
         }
-        var times: [Int64]? = nil
-        if v2 {
-            let t = (0..<n).map { Int64(Self.readI64(data, offsetsEnd + $0 * 8)) }
-            guard zip(t, t.dropFirst()).allSatisfy({ $0 < $1 }) else { return nil }
-            times = t
-        }
+        let times = (0..<n).map { Int64(Self.readI64(data, offsetsEnd + $0 * 8)) }
+        guard zip(times, times.dropFirst()).allSatisfy({ $0 < $1 }) else { return nil }
         self.data = data
         self.everySecs = every
         self.offsets = offs
@@ -650,10 +644,9 @@ private final class ThumbStrip {
 
     var count: Int { offsets.count - 1 }
 
-    /// The picture shown for `ms`: the one nearest in time (MCT2), else the one of its step.
+    /// The picture shown for `ms`: the one nearest in time.
     private func slot(_ ms: Int64) -> Int {
-        guard let p = pts else { return max(0, min(count - 1, Int(ms / 1000) / everySecs)) }
-        let us = ms * 1000
+        let p = pts, us = ms * 1000
         var lo = 0, hi = p.count // first index with p[i] >= us
         while lo < hi {
             let mid = (lo + hi) / 2
@@ -665,19 +658,16 @@ private final class ThumbStrip {
     }
 
     /// Where a scrub showing the picture for `ms` should land: that picture's time in ms, rounded up so a
-    /// keyframe seek lands on it. Nil when the strip doesn't know its pictures' times (MCT1).
+    /// keyframe seek lands on it. Nil when that picture is only standing in from nearby.
     func landing(atMs ms: Int64) -> Int64? {
-        guard let p = pts, !p.isEmpty else { return nil }
-        let at = p[slot(ms)]
-        // While pictures are still being made, one from nearby stands in: that is no place to land.
+        let at = pts[slot(ms)]
         guard abs(at - ms * 1000) <= Int64(everySecs) * 1_000_000 else { return nil }
         return (at + 999) / 1000
     }
 
     func image(atMs ms: Int64) -> NSImage? {
-        guard count > 0 else { return nil }
         let idx = slot(ms)
-        if let p = pts, abs(p[idx] - ms * 1000) > Self.farthest { return nil }
+        guard abs(pts[idx] - ms * 1000) <= Self.farthest else { return nil }
         let key = NSNumber(value: idx)
         if let hit = cache.object(forKey: key) { return hit }
         let start = offsets[idx], end = offsets[idx + 1]

@@ -28,14 +28,6 @@ class ScrubIndexTest {
         assertTrue(ScrubIndex(10_000, 5, times).covers(120_000))
     }
 
-    @Test fun legacyStripDoesNotSnapOrRepeatItsLastFrame() {
-        val index = ScrubIndex(10_000, 2, null)
-        assertEquals(1, index.slot(19_999))
-        assertNull(index.landingMs(1))
-        assertNull(index.slot(20_000))
-        assertNull(ScrubIndex(10_000, 0, null).slot(0))
-    }
-
     @Test fun blackFadesAreDistinctFromDarkScenesWithVisibleDetail() {
         assertTrue(blankPreview(intArrayOf(0xff030303.toInt(), 0xff000000.toInt())))
         for (detail in intArrayOf(0x100000, 0x001000, 0x000010)) {

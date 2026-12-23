@@ -124,7 +124,4 @@ object DeviceCaps {
         context.getSystemService(android.app.ActivityManager::class.java)?.getMemoryInfo(mem)
         return arrayOf("vsync|${(1e9 / hz).toLong()}", "memory|${mem.totalMem}")
     }
-
-    /** Human-readable summary for the stats panel and bug reports. */
-    fun summary(context: Context): String = lines(context).filter { !it.startsWith("audio|") }.joinToString("\n")
 }

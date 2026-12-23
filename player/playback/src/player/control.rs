@@ -369,7 +369,7 @@ fn prepared(core: &Arc<Core>, pw: HeadStart) -> (Result<Ctl>, Option<Primed>) {
 }
 
 fn open(core: &Arc<Core>, uri: &str) -> Result<Ctl> {
-    // A file, `http://` (we demux its bytes) or `core://` (the server sends packets).
+    // `core://` (the server sends packets) or a file (we demux it).
     let (source, mut demux) = crate::source::open(uri, core.opts.http.clone())?;
     for line in select::adapt(demux.as_mut(), core.platform.as_ref(), &core.opts.prefs) {
         core.log(&line);

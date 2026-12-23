@@ -37,7 +37,7 @@ import java.util.concurrent.Executors
 /**
  * Core Player behind the Media3 [Player] interface, so the app's screens, PlayerView and
  * SubtitleView drive it as they would any Media3 player. It opens `core://` (packets from
- * core-engine), `http://` and local files. A session [HeadStart] made ready for the same address
+ * the server) and local files. A session [HeadStart] made ready for the same address
  * is taken over instead of opening afresh.
  *
  * Everything that matters happens in the Rust player (player/playback): reading the file, timing,
@@ -45,7 +45,7 @@ import java.util.concurrent.Executors
  * events become Media3 state. One Rust player instance ("session") plays one item; moving to another
  * item, losing the surface or recovering from an error closes it and opens a fresh one.
  *
- * [headers] gives the HTTP headers for a stream (the device key); it runs off the main thread
+ * [headers] gives the headers for a stream (the device key); it runs off the main thread
  * because it may ask the server first.
  */
 @UnstableApi
@@ -53,9 +53,6 @@ class CorePlayer(
     context: Context,
     private val headers: (Uri) -> List<String> = { emptyList() },
 ) : SimpleBasePlayer(Looper.getMainLooper()) {
-
-    /** Seeks land on the keyframe at or before the target (instant) unless this is set. */
-    var exactSeeks = false
 
     private val app = context.applicationContext
     private val main = Handler(Looper.getMainLooper())
@@ -151,12 +148,6 @@ class CorePlayer(
             .put("error", message)
             .put("path", path)
         runCatching { cb(j.toString()) }
-    }
-
-    /** The Rust player's live numbers (decoder, drops, buffer, network rate) for the stats panel. */
-    fun stats(): JSONObject? {
-        val h = session?.handle?.takeIf { it != 0L } ?: return null
-        return runCatching { JSONObject(NativePlayer.stats(h)) }.getOrNull()
     }
 
     // ---------- state ----------
@@ -266,7 +257,7 @@ class CorePlayer(
         when {
             s == null -> { restingUs = us; openSession() }
             s.handle == 0L -> s.pendingSeekUs = us
-            else -> NativePlayer.seek(s.handle, us, exactSeeks)
+            else -> NativePlayer.seek(s.handle, us, false) // the keyframe there: the picture comes at once
         }
         return done()
     }
@@ -511,7 +502,7 @@ class CorePlayer(
         vsync.start()
         if (s.videoFps > 0f) applyFrameRate(surface, s.videoFps)
         applyVolume()
-        s.pendingSeekUs?.let { NativePlayer.seek(h, it, exactSeeks) }
+        s.pendingSeekUs?.let { NativePlayer.seek(h, it, false) }
         s.pendingSeekUs = null
         applyPlay()
         applySelection(s.openedWith)
@@ -957,9 +948,6 @@ class CorePlayer(
             Player.COMMAND_GET_VOLUME,
             Player.COMMAND_SET_VOLUME,
         ).build()
-
-        /** Whether Core Player can open this address: core-engine's packets, plain HTTP or a local file. */
-        fun canOpen(uri: Uri): Boolean = uri.scheme == "core" || uri.scheme == "http" || uri.scheme == "file"
 
         /** The app's language choices as the Rust player reads them when it picks tracks for a file. */
         fun prefLines(p: TrackSelectionParameters): Array<String> {

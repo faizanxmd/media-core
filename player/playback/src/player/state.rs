@@ -188,7 +188,8 @@ impl Core {
         tx: Sender<Msg>,
         halt: Arc<Halt>,
     ) -> Core {
-        opts.fit_uri(uri);
+        // What is loaded waits in the packet queues: the connection holds as little as it can.
+        opts.http.read_ahead = 0;
         opts.http.halt = Some(halt.clone());
         let attempt = attempt
             .or_else(|| opts.http.attempt.clone())

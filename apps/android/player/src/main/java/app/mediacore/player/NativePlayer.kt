@@ -79,8 +79,6 @@ internal object NativePlayer {
     external fun nativeSetVsync(handle: Long, periodNs: Long, phaseNs: Long)
     /** Fills [out] (7 longs): phase, playing, position µs, duration µs, buffered µs, shown, dropped. */
     external fun snapshot(h: Long, out: LongArray)
-    /** The stats panel's numbers as JSON. */
-    external fun stats(h: Long): String
     /** This attempt's diagnostics as JSON; [markClosed] just before [close], for the last report. */
     external fun diagnostics(h: Long, markClosed: Boolean): String
     /** Records an app UI diagnostic transition (`ui_spinner`, `ui_warning`, `ui_freeze`, `ui_telemetry`). */

@@ -87,12 +87,8 @@ object Api {
 
     @Volatile var base: String = ""
         private set
-    /**
-     * The port core-engine streams packets on (`core://`), from /hello's "core_port"; 0 when the server doesn't
-     * offer it, and the player then reads the file over HTTP.
-     */
-    @Volatile var corePort: Int = 0
-        private set
+    /** The port the server sends films on (`core://`), from /hello's "core_port"; 0 until it has said. */
+    @Volatile private var corePort: Int = 0
     /** What the server calls itself (its host name unless set otherwise), for "… is offline" and the like. */
     @Volatile var name: String = "the server"
         private set
@@ -548,19 +544,15 @@ object Api {
     fun img(path: String?, size: String): String? =
         if (path.isNullOrEmpty() || base.isEmpty()) null else "$base/api/v1/img/$size$path"
 
+    /** The film as a file, to download. */
     fun stream(id: String): String = "$base/api/v1/stream/$id"
 
-    /** The item's packets over core:// (core-engine), or null when the server doesn't offer it. */
-    fun coreStreamUrl(id: String): String? {
-        val port = corePort
-        if (port <= 0) return null
-        val h = base.toHttpUrlOrNull()?.host ?: return null
-        val host = if (':' in h) "[$h]" else h // IPv6 in brackets
-        return "core://$host:$port/$id"
+    /** What the player opens to stream an item. */
+    fun playbackUrl(id: String): String {
+        val host = base.toHttpUrlOrNull()?.host.orEmpty()
+        return "core://${if (':' in host) "[$host]" else host}:$corePort/$id" // IPv6 in brackets
     }
 
-    /** What the player opens for an item: core:// when the server offers it, else the file over HTTP. */
-    fun playbackUrl(id: String): String = coreStreamUrl(id) ?: stream(id)
     fun sub(id: String, n: Int): String = "$base/api/v1/sub/$id/$n"
 
     private val sending = java.util.concurrent.atomic.AtomicInteger()

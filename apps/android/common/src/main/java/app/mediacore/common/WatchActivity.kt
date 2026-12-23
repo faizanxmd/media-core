@@ -177,6 +177,10 @@ abstract class WatchActivity<S : Any>(
 
     protected open fun subtitleFace(): Typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
 
+    protected fun subtitleSize(scale: Float) {
+        film.subtitleView?.setFractionalTextSize(SubtitleView.DEFAULT_TEXT_SIZE_FRACTION * scale)
+    }
+
     /** A layer of Compose to put over the film. */
     protected fun overlay(content: @Composable () -> Unit) = ComposeView(this).apply {
         setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)

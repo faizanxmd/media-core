@@ -1,9 +1,9 @@
 //! `core://`: packets straight from a Media Core streaming server.
 //!
-//! Over HTTP the player fetches a file's bytes and demuxes them itself. Over the Protocol the
-//! server demuxes, and sends only the packets of the tracks the player plays, already in
+//! A file on the device the player reads and demuxes itself. Over the Protocol the server
+//! demuxes, and sends only the packets of the tracks the player plays, already in
 //! order and stamped with the seek they belong to (`shared::protocol`). A seek is one message on the
-//! open connection instead of new range requests, and the client (`protocol_client`) is a `Demuxer`
+//! open connection, and the client (`protocol_client`) is a `Demuxer`
 //! like any container, so the player above it doesn't change.
 //!
 //! `core://host:port/Movies/A Film (2024)/A Film (2024).mkv` names a file under the
@@ -28,7 +28,7 @@ pub fn is_stream(uri: &str) -> bool {
         .is_some_and(|s| s.eq_ignore_ascii_case(SCHEME))
 }
 
-/// Opens any address the player takes, a file, `http://` or `core://`: the demuxer, and
+/// Opens any address the player takes, `core://` or a file: the demuxer, and
 /// the source behind it (for network stats, interrupting and cancelling).
 pub fn open(uri: &str, opts: HttpOptions) -> Result<(Source, Box<dyn Demuxer>)> {
     if is_stream(uri) {

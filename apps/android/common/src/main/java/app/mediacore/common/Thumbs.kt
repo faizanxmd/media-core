@@ -26,15 +26,14 @@ import java.io.RandomAccessFile
 private const val ASK_ANYWAY_MS = 30_000L
 private const val ASK_AGAIN_MS = 5_000L
 
-private val NONE = ScrubIndex(10_000, 0, null)
+private val NONE = ScrubIndex(10_000, 0, LongArray(0))
 
 /**
  * The scrub pictures of what's playing (the server makes them: server/src/pictures/making.rs). The whole file is
  * downloaded once and pictures are read out of it locally, so scrubbing never waits on the network.
  * While the server is still making them, it is asked again now and then for what is new.
  *
- * An `MCT2` strip also gives each picture's exact time (a real keyframe): a scrub released on a
- * picture lands on it ([landing]). An `MCT1` strip has a picture every [stepMs].
+ * A strip gives each picture's exact time (a real keyframe): a scrub released on a picture lands on it ([landing]).
  */
 class ThumbStore(ctx: Context, private val scope: CoroutineScope) {
     private val dir = File(ctx.cacheDir, "thumbs").apply { mkdirs() }
@@ -200,13 +199,12 @@ class ThumbStore(ctx: Context, private val scope: CoroutineScope) {
             var r: RandomAccessFile? = null
             runCatching {
                 r = RandomAccessFile(f, "r")
-                val magic = String(ByteArray(4).also { r!!.readFully(it) })
-                check(magic == "MCT1" || magic == "MCT2")
+                check(String(ByteArray(4).also { r!!.readFully(it) }) == "MCT2")
                 val secs = r!!.readInt()
                 val n = r!!.readInt()
                 check(n > 0)
                 val offs = LongArray(n + 1) { r!!.readLong() }
-                val times = if (magic == "MCT2") LongArray(n) { r!!.readLong() } else null
+                val times = LongArray(n) { r!!.readLong() }
                 Strip(r!!, offs, ScrubIndex(secs.coerceAtLeast(1) * 1000L, n, times, whole))
             }.onFailure { runCatching { r?.close() } }.getOrNull()
         } ?: return

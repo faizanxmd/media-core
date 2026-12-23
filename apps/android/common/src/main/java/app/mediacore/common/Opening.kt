@@ -53,7 +53,7 @@ object Opening {
     /** Makes [media] ready to play from [startMs]. Returns its address, or null when it needs no warming. */
     fun warm(ctx: Context, media: MediaItem, startMs: Long, params: TrackSelectionParameters): String? {
         val uri = media.localConfiguration?.uri ?: return null
-        if (uri.scheme == "file" || !CorePlayer.canOpen(uri)) return null
+        if (uri.scheme == "file") return null
         HeadStart.warm(ctx, uri.toString(), startMs, { authLines(uri) }, CorePlayer.prefLines(params), CorePlayer.sidecarLines(media))
         return uri.toString()
     }

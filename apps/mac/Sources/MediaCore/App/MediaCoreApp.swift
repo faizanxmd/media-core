@@ -106,7 +106,7 @@ struct SettingsView: View {
                 LabeledContent("Name", value: app.serverName.isEmpty ? "—" : app.serverName)
                 LabeledContent("Address", value: app.api?.base.absoluteString ?? "—")
                 LabeledContent("This Mac", value: app.isAdmin ? "Admin" : "Player")
-                LabeledContent("Streaming", value: app.corePort > 0 ? "core:// on port \(app.corePort)" : "HTTP")
+                LabeledContent("Streaming", value: "core:// on port \(app.corePort)")
                 Button("Forget This Server…", role: .destructive) { app.forget() }
             }
             Section("Appearance") {

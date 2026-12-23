@@ -514,20 +514,6 @@ pub extern "system" fn Java_app_mediacore_player_NativePlayer_snapshot(
     let _ = env.set_long_array_region(&arr, 0, &v[..n]);
 }
 
-#[no_mangle]
-pub extern "system" fn Java_app_mediacore_player_NativePlayer_stats(
-    env: JNIEnv,
-    _c: JClass,
-    h: jlong,
-) -> jstring {
-    let s = handle(h).and_then(|hd| {
-        catch_unwind(AssertUnwindSafe(|| telling::stats(&hd.player.snapshot()))).ok()
-    });
-    env.new_string(s.unwrap_or_else(|| "{}".into()))
-        .map(|s| s.into_raw())
-        .unwrap_or(std::ptr::null_mut())
-}
-
 /// This attempt's diagnostics as JSON (`playback::player::report`); `markClosed` first for
 /// the last report before `close`.
 #[no_mangle]
