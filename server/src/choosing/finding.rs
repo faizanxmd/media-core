@@ -132,7 +132,11 @@ impl Search<'_> {
 
     /// Looks into those releases, all at once. How many could be read.
     fn look_into(&self, to_see: &[Release]) -> usize {
-        let mine = self.tb.account.torrents_now().unwrap_or_default();
+        // A look removes what it added. Without knowing what was there already, it could take
+        // away one of the owner's own.
+        let Ok(mine) = self.tb.account.torrents_now() else {
+            return 0;
+        };
         let is_mine = |r: &Release| mine.iter().any(|t| t.hash.eq_ignore_ascii_case(&r.hash));
         let framing_matters = self.prefs.rules.contains_key("framing");
         let look = |r| {

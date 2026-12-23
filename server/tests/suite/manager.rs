@@ -526,6 +526,25 @@ fn probing_reads_the_few_best_instant_releases_once_and_removes_what_it_added() 
 }
 
 #[test]
+fn nothing_is_looked_into_while_torbox_doesnt_say_what_is_there_already() {
+    let s = setup_with(Arc::new(|method: &str, path: &str, _: &str| {
+        // TorBox gives the id of a torrent that is there already, too.
+        if method == "POST" && path.starts_with("/v1/api/torrents/createtorrent") {
+            return Some(r#"{"success":true,"data":{"torrent_id":55,"hash":""}}"#.into());
+        }
+        if path.starts_with("/v1/api/torrents/mylist") {
+            return None;
+        }
+        torbox(method, path, "")
+    }));
+    let found = find(s.http.addr(), r#"{"kind":"movie","tmdb":329865}"#);
+    assert_eq!(found.n("probed"), 0.0);
+    assert_eq!(found.get("releases").unwrap().arr().len(), 4);
+    let log = s._fakes[0].seen();
+    assert!(!log.iter().any(|l| l.starts_with("POST")), "{log:?}");
+}
+
+#[test]
 fn smart_search_verifies_corrected_titles() {
     let s = setup();
     let a = s.http.addr();
