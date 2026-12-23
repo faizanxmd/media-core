@@ -343,7 +343,7 @@ pub(crate) fn writer(shared: Arc<Shared>) {
                 }
             }
             Job::Write(id, disk, piece, bytes, what) => {
-                let done = match make_room(&shared, bytes.len() as u64) {
+                let done = match make_room(&shared, id, bytes.len() as u64) {
                     true => disk.map().write(piece as u64, &bytes, what),
                     false => Err(io::Error::other("it is full")),
                 };
@@ -461,13 +461,15 @@ fn disk_failed(s: &mut State, id: u64, e: &io::Error) {
     s.ask = true;
 }
 
-/// Lets go of films nobody has open until `need` more bytes fit. False when that's not enough.
-fn make_room(shared: &Shared, need: u64) -> bool {
+/// Lets go of films nobody has open until `need` more bytes of film `id` fit. False when
+/// that's not enough. What is kept for good only has to fit on the disk.
+fn make_room(shared: &Shared, id: u64, need: u64) -> bool {
     loop {
         let (dir, stem, strip) = {
             let mut s = shared.lock();
             let total = passing(&s) + s.room.closed_bytes();
-            let fits = total + need <= shared.cfg.max_bytes
+            let kept = s.films.get(&id).is_some_and(|f| f.kept);
+            let fits = (kept || total + need <= shared.cfg.max_bytes)
                 && s.room.free() >= need + shared.cfg.min_free_bytes;
             if fits {
                 return true;

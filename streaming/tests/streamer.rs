@@ -409,6 +409,33 @@ fn a_kept_film_arrives_whole_and_leaves_as_an_ordinary_file() {
 }
 
 #[test]
+fn a_kept_film_goes_on_to_the_disk_while_others_fill_what_films_may_take() {
+    let dir = Dir::new("kept-beside");
+    let streamer = dir.streamer(8);
+    let named = |name: &str, size| CacheKey::new(name, size);
+    let (small, big) = (8 * MB, 48 * MB);
+    let open = |name: &str, size: u64| {
+        let data = Arc::new(pattern(size as usize));
+        let server = serve(data.clone(), Mood::Good);
+        let film = streamer.open(named(name, size), &server.url, HttpOptions::default());
+        (film.unwrap(), data, server)
+    };
+    let (watched, data, _server) = open("watched", small);
+    let r = watched.reader(Who::Watching);
+    check(&r, &data, 0, small);
+    until("the watched film on disk", 10, || {
+        streamer.disk_usage() >= small - MB
+    });
+    // More than fits in memory, so it has to get to the disk.
+    let (kept, _data, _server) = open("kept", big);
+    kept.keep(true);
+    let _keeping = kept.reader(Who::Keeping);
+    until("all of the kept film", 20, || {
+        kept.coverage().cached_bytes == big
+    });
+}
+
+#[test]
 fn a_file_gone_from_the_server_is_said_at_once() {
     let dir = Dir::new("gone");
     let data = Arc::new(pattern(2 << 20));
