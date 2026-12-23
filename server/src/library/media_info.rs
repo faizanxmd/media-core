@@ -1,13 +1,13 @@
 //! Picture, sound and chapter details read straight from the file via `shared::container`
-//! (no `ffprobe` needed). Entries are kept in `<state>/mediainfo.json`, keyed by
-//! path, size and mtime.
+//! (no `ffprobe` needed). The database keeps them with each file (`local`).
 //!
 //! Probing is pure container parsing plus a look at the first packet of the main picture and
 //! of each Dolby/DTS sound track: it never runs `ffmpeg`, so a library scan stays fast. A
 //! film's active (letterboxed) aspect ratio needs decoded pictures; the background worker
-//! finds it later with [`detect_active_aspect`] and keeps it beside the entry (`arv`).
+//! finds it later with [`detect_active_aspect`].
 
-use crate::library::folder::{read_mediainfo_map, save_mediainfo_entries};
+use super::local::Details;
+use super::{fields, Library, Span, TitleKind};
 use crate::pictures::ffmpeg;
 use shared::bytes::FileSource;
 use shared::codec::{audio, nal};
@@ -18,15 +18,54 @@ use shared::Us;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
-/// The version of an entry. Raise it when entries say more than before and files must be read again.
+/// The version of a file's details. Raise it when they say more than before and files must be
+/// read again.
 pub const MI_VERSION: i64 = 8;
-/// Entries of this older version are still shown while the background worker re-reads them.
+/// Details of this older version are still shown while the background worker reads the file again.
 pub const MI_LEGACY: i64 = 7;
-/// The active-aspect method an entry's `ar` came from (`arv` beside it). An `ar` from an older
-/// method (or none checked yet) is not shown until a film is looked at again.
+/// The way a picture's active shape (`ar`) is measured. One measured in an older way (or not at
+/// all yet) is not shown until the film is looked at again.
 pub const AR_VERSION: i64 = 2;
+
+/// The details, in the order the apps get them.
+const FIELDS: &[&str] = &[
+    "res",
+    "hdr",
+    "mbps",
+    "audio",
+    "vcodec",
+    "tracks",
+    "track_titles",
+    "subs",
+    "bits",
+    "rate",
+    "dur",
+    "fps",
+    "w",
+    "chapters",
+    "h",
+    "ar",
+    "container",
+    "acodec",
+    "acodecs",
+    "vbits",
+    "pgs",
+];
+
+/// Only the fields there are, without the empty ones.
+pub(super) fn tidy(info: &Value) -> Value {
+    fields(info, FIELDS)
+}
+
+/// Reads a video in the library folder: its details as they are kept.
+pub(super) fn read_details(path: &Path, size: i64) -> Option<Details> {
+    Some(Details {
+        info: tidy(&probe_file(path, size)?),
+        version: MI_VERSION,
+        shape_version: 0,
+    })
+}
 
 /// Probes a video file using `shared`'s container parser and returns an `MInfo` JSON object.
 /// Returns `None` if the file isn't a recognised container or can't be opened. Never runs
@@ -704,36 +743,16 @@ pub struct AspectPass {
     pub more: bool,
 }
 
-/// Reads the picture and sound details of videos that have none, or old ones, and measures the
-/// real picture shape of films (an episode's black bars are left as they are). `on_update` shows
-/// what is new in the library.
-pub fn fill_missing(
-    state: &Path,
-    cat: &crate::library::folder::Catalog,
-    busy: &dyn Fn() -> bool,
-    on_update: &dyn Fn(),
-) -> AspectPass {
+/// Reads films and episodes again whose details are of an older version, and measures the shape
+/// of films' pictures (never episodes'). Stops as soon as `busy`.
+pub fn fill_missing(library: &Library, busy: &dyn Fn() -> bool) -> super::Result<AspectPass> {
     let mut pass = AspectPass::default();
-    // Each update rescans the library: done at most once a minute, and once at the end.
-    let mut unshown = false;
-    let mut shown = Instant::now();
     let ffmpeg_ok = crate::ffmpeg::available();
-    let saved = read_mediainfo_map(state);
-    for it in cat.items() {
-        let Some(file) = it.file.as_deref() else {
-            continue;
-        };
-        let Some(key) = file.to_str() else {
-            continue;
-        };
-        let entry = saved.get(key);
-        let entry =
-            entry.filter(|e| e.n("size") as i64 == it.size && e.n("mtime") as i64 == it.added);
-        let current = entry.filter(|e| e.n("v") as i64 == MI_VERSION);
-        let before = current.and_then(|e| e.get("info"));
-        let before = before.filter(|i| matches!(i, Value::Obj(_)));
-        let mut measured = entry.is_some_and(|e| e.n("arv") as i64 == AR_VERSION);
-        let measure = it.kind == crate::library::folder::Kind::Movie && ffmpeg_ok && !measured;
+    for video in library.local_videos()? {
+        let known = video.details.as_ref();
+        let current = known.filter(|d| d.version == MI_VERSION);
+        let mut measured = known.is_some_and(|d| d.shape_version == AR_VERSION);
+        let measure = video.kind == TitleKind::Movie && ffmpeg_ok && !measured;
         if current.is_some() && !measure {
             continue;
         }
@@ -741,19 +760,20 @@ pub fn fill_missing(
             pass.more = true;
             break;
         }
-        let Some(mut info) = before.cloned().or_else(|| probe_file(file, it.size)) else {
+        let before = current.map(|d| d.info.clone());
+        let Some(mut info) = before
+            .clone()
+            .or_else(|| probe_file(&video.path, video.size))
+        else {
             continue;
         };
-        if let Some(shape) = entry
-            .filter(|_| measured)
-            .and_then(|e| e.get("info")?.get("ar"))
-        {
+        if let Some(shape) = known.filter(|_| measured).and_then(|d| d.info.get("ar")) {
             info.set("ar", shape.clone());
         }
         let mut interrupted = false;
         if measure {
             let (w, h) = (info.n("w") as u32, info.n("h") as u32);
-            match detect_active_aspect(file, w, h, info.n("dur"), busy) {
+            match detect_active_aspect(&video.path, w, h, info.n("dur"), busy) {
                 Aspect::Preempted => interrupted = true,
                 Aspect::Ratio(ar) => {
                     info.set("ar", ar);
@@ -766,26 +786,62 @@ pub fn fill_missing(
             }
         }
         if before.is_none() || !interrupted {
-            unshown |= before != Some(&info);
-            let measured = measured.then_some(AR_VERSION);
-            let entry = (key.to_string(), it.size, it.added, info, measured);
-            save_mediainfo_entries(state, &[entry]);
+            let details = Details {
+                info: tidy(&info),
+                version: MI_VERSION,
+                shape_version: if measured { AR_VERSION } else { 0 },
+            };
+            library.save_details(&video.file_id, &details)?;
             pass.done += 1;
         }
         if interrupted {
             pass.more = true;
             break;
         }
-        if unshown && shown.elapsed() >= Duration::from_secs(60) {
-            on_update();
-            unshown = false;
-            shown = Instant::now();
+    }
+    Ok(pass)
+}
+
+/// The intro and credits a file's own chapters name, in seconds.
+pub(super) fn named_in_chapters(info: Option<&Value>) -> (Option<Span>, Option<Span>) {
+    let chapters = info.and_then(|i| i.get("chapters")).map(Value::arr);
+    let chapters = chapters.unwrap_or_default();
+    (chapter_intro(chapters), chapter_credits(chapters))
+}
+
+/// An "Intro"/"Opening" chapter of 5 s to 4 min.
+fn chapter_intro(chs: &[Value]) -> Option<Span> {
+    chs.iter().find_map(|c| {
+        let t = c.s("title").to_lowercase();
+        let (a, b) = (c.n("start"), c.n("end"));
+        ((t.contains("intro")
+            || t.contains("opening")
+            || t.contains("title sequence")
+            || t.contains("main title")
+            || t == "op"
+            || t == "theme")
+            && b - a >= 5.0
+            && b - a <= 240.0)
+            .then_some((a, b))
+    })
+}
+
+/// A "Credits"/"Ending" chapter in the last three quarters.
+fn chapter_credits(chs: &[Value]) -> Option<Span> {
+    let runtime = chs.iter().map(|c| c.n("end")).fold(0.0, f64::max);
+    chs.iter().find_map(|c| {
+        let t = c.s("title").to_lowercase();
+        let start = c.n("start");
+        if t.contains("opening") || (runtime > 0.0 && start < runtime * 0.25) {
+            return None;
         }
-    }
-    if unshown {
-        on_update();
-    }
-    pass
+        (t.contains("credits")
+            || t == "ed"
+            || t.contains("ending")
+            || t.contains("outro")
+            || t.contains("end titles"))
+        .then_some((start, c.n("end")))
+    })
 }
 
 fn codec_short(c: &Codec) -> &'static str {
@@ -1328,84 +1384,39 @@ mod tests {
         // Background worker: checks movies only, upgrades v7 entries, sets arv so a second
         // pass is a no-op, and never aspect-scans TV episodes.
         let root = dir.join("lib");
-        let state = dir.join("state/v2");
         let movie = root.join("Movies/Scope Film (2024)/Scope Film (2024).mkv");
         let episode = root.join("TV Shows/Some Show/Season 01/Some Show - S01E01.mkv");
-        std::fs::create_dir_all(movie.parent().unwrap()).unwrap();
-        std::fs::create_dir_all(episode.parent().unwrap()).unwrap();
-        std::fs::copy(&file, &movie).unwrap();
-        std::fs::copy(&file, &episode).unwrap();
+        for copy in [&movie, &episode] {
+            std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+            std::fs::copy(&file, copy).unwrap();
+        }
+        let library = Library::open_in_memory().unwrap();
+        let folder = crate::library::folder::Folder::read(&root);
+        library.sync_folder(&folder, &Default::default()).unwrap();
+        // The film's shape, and the episode's.
+        let shapes = || {
+            let videos = library.local_videos().unwrap().into_iter();
+            let shape = |d: Details| d.info.get("ar").and_then(Value::num);
+            let shapes = videos.map(|v| v.details.and_then(shape));
+            shapes.collect::<Vec<_>>()
+        };
+        assert_eq!(shapes(), [None, None], "reading the folder runs no ffmpeg");
 
-        let cat = crate::library::folder::Catalog::scan(&root, state.parent());
-        // Scan never runs ffmpeg: neither movie nor episode has `ar`.
-        let movie_id =
-            crate::library::folder::path_id("Movies/Scope Film (2024)/Scope Film (2024).mkv");
-        let ep_id =
-            crate::library::folder::path_id("TV Shows/Some Show/Season 01/Some Show - S01E01.mkv");
-        assert!(cat
-            .get(&movie_id)
-            .unwrap()
-            .info
-            .as_ref()
-            .unwrap()
-            .get("ar")
-            .is_none());
-        assert!(cat
-            .get(&ep_id)
-            .unwrap()
-            .info
-            .as_ref()
-            .unwrap()
-            .get("ar")
-            .is_none());
+        let pass = |done, more| AspectPass { done, more };
+        assert_eq!(fill_missing(&library, &|| true).unwrap(), pass(0, true));
+        assert_eq!(fill_missing(&library, &|| false).unwrap(), pass(1, false));
+        assert_eq!(shapes(), [Some(2.39), None]);
+        // Measured once.
+        assert_eq!(fill_missing(&library, &|| false).unwrap(), pass(0, false));
 
-        // Busy: yields immediately with more=true.
-        let busy_pass = fill_missing(&state, &cat, &|| true, &|| {});
-        assert_eq!(
-            busy_pass,
-            AspectPass {
-                done: 0,
-                more: true
-            }
-        );
-
-        // Idle: detects movie's 2.39 letterbox and ignores the TV episode.
-        let updates = std::sync::atomic::AtomicUsize::new(0);
-        let pass = fill_missing(&state, &cat, &|| false, &|| {
-            updates.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        });
-        assert_eq!(
-            pass,
-            AspectPass {
-                done: 1,
-                more: false
-            }
-        );
-        assert_eq!(updates.load(std::sync::atomic::Ordering::Relaxed), 1);
-
-        let cat2 = crate::library::folder::Catalog::scan(&root, state.parent());
-        assert_eq!(
-            cat2.get(&movie_id).unwrap().info.as_ref().unwrap().n("ar"),
-            2.39
-        );
-        assert!(cat2
-            .get(&ep_id)
-            .unwrap()
-            .info
-            .as_ref()
-            .unwrap()
-            .get("ar")
-            .is_none());
-
-        // Second pass: arv is already AR_VERSION, so zero work is repeated.
-        let again = fill_missing(&state, &cat2, &|| false, &|| {});
-        assert_eq!(
-            again,
-            AspectPass {
-                done: 0,
-                more: false
-            }
-        );
+        // Details of an older version are read again; the shape stays.
+        for v in library.local_videos().unwrap() {
+            let mut old = v.details.unwrap();
+            old.version = MI_LEGACY;
+            library.save_details(&v.file_id, &old).unwrap();
+        }
+        assert_eq!(fill_missing(&library, &|| false).unwrap(), pass(2, false));
+        assert_eq!(shapes(), [Some(2.39), None]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -4,7 +4,7 @@
 
 use crate::app::{is_item_id, App};
 use crate::library::folder::path_id;
-use crate::library::{Library, StorageKind};
+use crate::library::{Found, Library, StorageKind};
 use crate::torbox;
 use shared::bytes::{FileSource, Source, Who};
 use shared::container::IndexedKeyframe;
@@ -106,14 +106,16 @@ impl App {
     /// TorBox, except when TorBox's is asked for by its exact place (`torbox/1/2`).
     pub fn place_of_id(&self, id: &str) -> Option<Place> {
         let on_disk = |rel: &str| self.in_library(rel).ok().map(Place::Disk);
+        let find = || self.library.by_app_id(id).ok().flatten();
+        let mut known = if id.contains('/') { None } else { find() };
         if is_item_id(id) {
-            if let Some(f) = self.file_of(id) {
-                return on_disk(f.strip_prefix(&self.root).ok()?.to_str()?);
+            self.look_for_changes();
+            let playable = |f: &Found| f.locations.iter().any(|l| l.available);
+            // Perhaps it was only just added to the folder.
+            if !known.as_ref().is_some_and(playable) && self.look_again() {
+                known = find();
             }
         }
-        let known = (!id.contains('/'))
-            .then(|| self.library.by_app_id(id).ok().flatten())
-            .flatten();
         let here = || {
             known
                 .iter()
@@ -149,10 +151,9 @@ impl App {
                     .map(|p| p.to_string_lossy().replace('\\', "/"))
                     .unwrap_or_default();
                 let name = key.rsplit('/').next().unwrap_or("").to_string();
-                let label = self
-                    .catalog()
-                    .get(&path_id(&key))
-                    .map(|it| it.title.clone())
+                let known = self.library.by_app_id(&path_id(&key)).ok().flatten();
+                let label = known
+                    .map(|f| f.title.title)
                     .filter(|t| !t.is_empty())
                     .unwrap_or_else(|| name.clone());
                 Film {

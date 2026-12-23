@@ -413,7 +413,7 @@ pub struct HttpHandle {
 }
 
 impl Http {
-    /// The apps' API on `addr`, sharing `core`'s catalog, progress, keys and film cache.
+    /// The apps' API on `addr`, sharing `core`'s library, progress, keys and film cache.
     pub fn bind(addr: impl ToSocketAddrs, core: Handle) -> std::io::Result<Http> {
         Ok(Http {
             listener: TcpListener::bind(addr)?,

@@ -214,19 +214,20 @@ impl Server {
         let auth = Auth::new(cfg.token, devices, cfg.open);
         let state = cfg.state.as_deref();
         let other_address = |a: Option<String>| a.filter(|a| !a.trim().is_empty());
+        let ai = web::key_from(cfg.deepseek_key, state, "deepseek.key")
+            .map(|key| Arc::new(Ai::new(key, other_address(cfg.deepseek_url))));
+        let store = cfg.cache.streamer(state);
+        let activity = ActivityGate::with_cooldown(cfg.activity_cooldown);
+        let mut app = App::new(&cfg.root, cfg.state.clone(), auth, cfg.name);
         let key = web::key_from(cfg.tmdb_key, state, "tmdb.key");
         let tmdb = state.zip(key).map(|(state, key)| {
-            let tmdb = tmdb::Tmdb::new(state, key);
+            let tmdb = tmdb::Tmdb::new(state, key, app.library.clone());
             Arc::new(match (cfg.tmdb_api_base, cfg.tmdb_img_base) {
                 (Some(api), Some(img)) => tmdb.with_bases(api, img),
                 _ => tmdb,
             })
         });
-        let ai = web::key_from(cfg.deepseek_key, state, "deepseek.key")
-            .map(|key| Arc::new(Ai::new(key, other_address(cfg.deepseek_url))));
-        let store = cfg.cache.streamer(state);
-        let activity = ActivityGate::with_cooldown(cfg.activity_cooldown);
-        let mut app = App::new(&cfg.root, cfg.state.clone(), auth, cfg.name, tmdb.clone());
+        app.tmdb = tmdb.clone();
         let torbox = web::key_from(cfg.torbox_key, state, "torbox.key").map(|key| {
             let account = Account::new(key, other_address(cfg.torbox_api_base));
             let (tmdb, ai) = (tmdb.clone(), ai.clone());
@@ -360,7 +361,7 @@ impl Handle {
         self.shared.shelf.len()
     }
 
-    /// The catalog, progress and keys this server shares with its HTTP API.
+    /// The library, progress and keys this server shares with its HTTP API.
     pub fn app(&self) -> &Arc<App> {
         &self.shared.app
     }

@@ -1,15 +1,15 @@
 //! Finding a title at TMDB by its name.
 
 use super::{list, name_and_date, year_of, Note, Tmdb};
-use crate::library::folder::Kind;
 use crate::library::names::norm_title;
+use crate::library::TitleKind;
 use shared::json::Value;
 
 impl Tmdb {
     /// The film or show that really is this title: its name matches and its year is within
     /// one. 0 when TMDB has none, None when it didn't answer: an outage says nothing about a
     /// title.
-    pub(super) fn find(&self, kind: Kind, title: &str, year: i32) -> Option<i64> {
+    pub(super) fn find(&self, kind: TitleKind, title: &str, year: i32) -> Option<i64> {
         let mut found = pick(&self.search_for(kind, title, year)?, title, year);
         if found.is_none() && year > 0 {
             // Release years differ by country; a wider look still needs the name to match.
@@ -18,9 +18,9 @@ impl Tmdb {
         Some(found.unwrap_or(0))
     }
 
-    fn search_for(&self, kind: Kind, title: &str, year: i32) -> Option<Vec<Value>> {
+    fn search_for(&self, kind: TitleKind, title: &str, year: i32) -> Option<Vec<Value>> {
         let (path, year_key) = match kind {
-            Kind::Movie => ("/search/movie", "year"),
+            TitleKind::Movie => ("/search/movie", "year"),
             _ => ("/search/tv", "first_air_date_year"),
         };
         let year = year.max(0).to_string();
@@ -30,7 +30,7 @@ impl Tmdb {
     }
 
     /// Candidates for a person to choose from. `None` when TMDB couldn't be asked.
-    pub fn search(&self, kind: Kind, query: &str, year: i32) -> Option<Vec<Value>> {
+    pub fn search(&self, kind: TitleKind, query: &str, year: i32) -> Option<Vec<Value>> {
         let found = self.search_for(kind, query, year)?;
         let titles = found.iter().filter(|r| r.n("id") > 0.0);
         Some(titles.take(12).map(candidate).collect())
@@ -43,8 +43,8 @@ impl Tmdb {
             let titles = list(&v, "results").iter().filter(|r| r.n("id") > 0.0);
             let of_kind = |r: &Value| {
                 let kind = match r.s("media_type") {
-                    "movie" => Kind::Movie,
-                    "tv" => Kind::Show,
+                    "movie" => TitleKind::Movie,
+                    "tv" => TitleKind::Show,
                     _ => return None,
                 };
                 Some(with_kind(candidate(r), kind))
@@ -86,8 +86,8 @@ impl Tmdb {
     /// The title a guess names, as TMDB has it.
     fn verify(&self, guess: &Value) -> Option<Value> {
         let kind = match guess.s("kind") {
-            "movie" => Kind::Movie,
-            "show" => Kind::Show,
+            "movie" => TitleKind::Movie,
+            "show" => TitleKind::Show,
             _ => return None,
         };
         let title = guess.s("title").trim();
@@ -125,8 +125,8 @@ fn candidate(r: &Value) -> Value {
     o
 }
 
-fn with_kind(mut title: Value, kind: Kind) -> Value {
-    title.push("kind", kind.name());
+fn with_kind(mut title: Value, kind: TitleKind) -> Value {
+    title.push("kind", kind.as_str());
     title
 }
 

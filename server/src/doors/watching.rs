@@ -1,6 +1,6 @@
 //! What the apps ask for: the shelves, a film's page, the film itself, and where they got to.
 
-use crate::app::App;
+use crate::app::{is_item_id, App};
 use crate::doors::ask::{done, done_with, list, not_found, refuse, say, say_value, Answer, Ask};
 use crate::doors::http::{serve_file, serve_source, Response};
 use crate::library::names::norm_title;
@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 /// Looks for what changed in the folder and at TorBox, without waiting for it.
 fn look_for_news(app: &App) {
-    app.catalog();
+    app.look_for_changes();
     app.sync_torbox_if_due();
 }
 
@@ -71,7 +71,7 @@ pub fn search(ask: &Ask) -> Answer {
 /// A title's page. Its film is made ready meanwhile, so Play starts at once.
 pub fn item(ask: &Ask) -> Answer {
     let (app, id) = (ask.app, ask.parts[0]);
-    app.catalog();
+    app.look_for_changes();
     let mut page = page(ask, id);
     if page.is_none() && app.torbox.is_some() {
         // Perhaps it was only just added at TorBox.
@@ -156,8 +156,8 @@ fn write_down<T>(
     };
     let mut res = once()?;
     if matches!(res, Err(library::Error::NotFound(_))) {
-        if app.catalog().get(id).is_some() {
-            app.sync_library();
+        if is_item_id(id) {
+            app.look_again();
         } else if app.torbox.is_some() {
             app.sync_torbox_library();
         }
@@ -307,13 +307,15 @@ pub fn subtitles(ask: &Ask) -> Answer {
         (Ok(root), Ok(file)) => file.starts_with(root),
         _ => false,
     };
-    let c = ask.app.catalog();
+    let known = ask.app.library.by_app_id(ask.parts[0])?;
+    let beside = known.and_then(|f| f.file?.manifest);
+    let subs = beside.as_ref().and_then(|m| m.get("subs"));
     let n = ask.parts[1].parse::<usize>().ok();
-    let film = c.get(ask.parts[0]);
-    match film.zip(n).and_then(|(film, n)| film.subs.get(n)) {
-        Some(s) if inside(&s.file) => {
-            let mime = format!("{}; charset=utf-8", s.mime);
-            Ok(serve_file(ask.req, &s.file, &mime))
+    let sub = subs.zip(n).and_then(|(subs, n)| subs.arr().get(n));
+    match sub.map(|s| (Path::new(s.s("file")), s.s("mime"))) {
+        Some((file, mime)) if inside(file) => {
+            let mime = format!("{mime}; charset=utf-8");
+            Ok(serve_file(ask.req, file, &mime))
         }
         _ => not_found(),
     }

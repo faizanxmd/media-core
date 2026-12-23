@@ -25,7 +25,7 @@ fn restore_committed_progress_and_device_access_during_a_write(
     let open = |home: &Path| {
         let auth = Auth::new(None, Some(home.join("config/devices.json")), false);
         let state = Some(home.join("data"));
-        App::new(&fixture.root, state, auth, "Test".into(), None)
+        App::new(&fixture.root, state, auth, "Test".into())
     };
 
     // Old progress comes in at each start. After a restore it must not undo anything newer.

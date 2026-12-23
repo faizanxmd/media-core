@@ -3,19 +3,20 @@
 use crate::app::App;
 use crate::doors::ask::{done, done_with, list, map, refuse, say, say_value, Answer, Ask};
 use crate::journal::{problems::Problem, Journal};
-use crate::library::folder::{Catalog, Item, Kind};
-use crate::library::StorageKind;
+use crate::library::folder::path_id;
+use crate::library::{self, Library, LocalTitle, StorageKind, Title, TitleKind};
 use crate::playing::activity::{ActiveSession, Over};
 use crate::torbox;
 use shared::json::Value;
-use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 use streaming::CacheKey;
 
 pub fn system(ask: &Ask) -> Answer {
     let (app, core) = (ask.app, ask.core);
-    let c = app.catalog();
+    app.look_for_changes();
+    let titles = app.library.local_titles()?;
+    let of = |kind| titles.iter().filter(|t| t.kind == kind).count();
     let (latest, checking) = app.updates.latest();
     let mut update = Value::obj();
     if let Some(l) = &latest {
@@ -28,8 +29,8 @@ pub fn system(ask: &Ask) -> Answer {
     if app.updates.failed() {
         update.push("failed", true);
     }
-    let titles = c.movies.iter().chain(&c.shows);
-    let size: i64 = titles.map(|&i| c.item(i).size).sum();
+    let size: i64 = titles.iter().map(|t| t.size).sum();
+    let items: usize = titles.iter().map(LocalTitle::items).sum();
     let tmdb = app.tmdb.is_some();
     say(vec![
         ("name", app.name.as_str().into()),
@@ -37,14 +38,14 @@ pub fn system(ask: &Ask) -> Answer {
         ("update", update),
         ("uptime", (app.started.elapsed().as_secs() as i64).into()),
         ("machine", crate::system::machine(&app.root, &app.cpu)),
-        ("movies", c.movies.len().into()),
-        ("shows", c.shows.len().into()),
+        ("movies", of(TitleKind::Movie).into()),
+        ("shows", of(TitleKind::Show).into()),
         ("library_bytes", size.into()),
         ("playing", core.playing().len().into()),
         ("library_storage_ok", (!app.storage_failed()).into()),
         ("problems", app.journal.problems.list().len().into()),
         ("core_port", core.addr().port().into()),
-        ("items", c.len().into()),
+        ("items", items.into()),
         ("jobs_active", app.jobs.active().into()),
         ("connections", (core.open_connections() as i64).into()),
         ("cached_films", (core.cached_films() as i64).into()),
@@ -73,14 +74,7 @@ pub fn tools(_: &Ask) -> Answer {
 
 /// What's streaming now: the device, the title, since when, and how far in.
 pub fn playing(ask: &Ask) -> Answer {
-    let c = ask.app.catalog();
     let devices = ask.app.auth.list_devices();
-    let by_rel: HashMap<&str, &Item> = c
-        .items()
-        .iter()
-        .filter(|it| !it.rel.is_empty())
-        .map(|it| (it.rel.as_str(), it))
-        .collect();
     list("playing", &ask.core.playing(), |p| {
         let mut v = Value::obj();
         match devices.iter().find(|d| Some(&d.id) == p.device.as_ref()) {
@@ -90,10 +84,12 @@ pub fn playing(ask: &Ask) -> Answer {
             }
             None => v.push("device", "This computer"),
         }
-        match by_rel.get(p.rel.as_str()) {
+        let known = (!p.cloud).then(|| ask.app.library.by_app_id(&path_id(&p.rel)));
+        match known.and_then(|k| k.ok().flatten()) {
             Some(it) => {
-                say_title(&mut v, &c, it);
-                if let Ok(Some(w)) = ask.app.library.latest_progress(&it.id) {
+                v.push("id", it.alias.app_id.as_str());
+                let _ = say_title(&mut v, &ask.app.library, &it.title);
+                if let Ok(Some(w)) = ask.app.library.latest_progress(&it.alias.app_id) {
                     v.push("pos", w.pos_ms);
                     if w.dur_ms > 0 {
                         v.push("dur", w.dur_ms);
@@ -114,23 +110,25 @@ pub fn playing(ask: &Ask) -> Answer {
     })
 }
 
-/// What a library film or episode is called, by TMDB's name when it has one.
-fn say_title(v: &mut Value, c: &Catalog, it: &Item) {
-    let known = |it: &Item| {
-        let name = it.meta.as_ref()?.s("title").to_string();
-        (!name.is_empty()).then_some(name)
+/// What a film or episode in the library is called, by TMDB's name when it has one.
+fn say_title(v: &mut Value, library: &Library, t: &Title) -> library::Result<()> {
+    let name = |t: &Title| {
+        let known = t.metadata.as_ref().map_or("", |m| m.s("title"));
+        if known.is_empty() { &t.title } else { known }.to_string()
     };
-    v.push("id", it.id.as_str());
-    v.push("type", it.kind.name());
-    if it.kind == Kind::Episode {
-        let show = c.get(&it.show_id).and_then(known);
-        v.push("title", it.title.as_str());
-        v.push("show", show.unwrap_or_else(|| it.show.clone()));
-        v.push("season", it.season);
-        v.push("episode", it.episode);
-    } else {
-        v.push("title", known(it).unwrap_or_else(|| it.title.clone()));
+    v.push("type", t.kind.as_str());
+    if t.kind != TitleKind::Episode {
+        v.push("title", name(t));
+        return Ok(());
     }
+    v.push("title", t.title.as_str());
+    let show = t.show_id.as_deref().map(|id| library.get_title(id));
+    if let Some(show) = show.transpose()?.flatten() {
+        v.push("show", name(&show));
+    }
+    v.push("season", t.season_num.unwrap_or(0));
+    v.push("episode", t.episode_num.unwrap_or(0));
+    Ok(())
 }
 
 /// The film store, and the streams open now.

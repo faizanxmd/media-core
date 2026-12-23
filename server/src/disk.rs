@@ -36,13 +36,6 @@ pub(crate) fn read_map(path: &Path) -> HashMap<String, Value> {
     }
 }
 
-/// Writes the entries as `read_map` reads them, in order of their names.
-pub(crate) fn save_map(path: &Path, entries: HashMap<String, Value>) -> std::io::Result<()> {
-    let mut entries: Vec<(String, Value)> = entries.into_iter().collect();
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
-    save_whole(path, Value::Obj(entries).to_json().as_bytes())
-}
-
 fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
     let mut how = std::fs::OpenOptions::new();
     how.write(true).create(true).truncate(true);

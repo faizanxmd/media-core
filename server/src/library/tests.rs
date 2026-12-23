@@ -2,7 +2,7 @@ use super::model::StorageLocation;
 use super::progress::{apply_report, title_summary, TitleWatch};
 use super::store::*;
 use super::*;
-use crate::library::folder::{path_id, Catalog};
+use crate::library::folder::{path_id, Folder};
 use crate::torbox::{Torrent, TorrentFile};
 use shared::json::Value;
 use std::collections::HashMap;
@@ -32,6 +32,12 @@ fn touch(root: &Path, rel: &str) {
     let p = root.join(rel);
     std::fs::create_dir_all(p.parent().unwrap()).unwrap();
     std::fs::write(p, [0u8; 64]).unwrap();
+}
+
+/// Brings the library folder in, as the server does.
+fn sync(lib: &Library, root: &Path) -> SyncReport {
+    let folder = Folder::read(root);
+    lib.sync_folder(&folder, &OldFiles::default()).unwrap()
 }
 
 fn torrent(id: u64, hash: &str, name: &str, files: &[(u64, &str, u64)]) -> Torrent {
@@ -116,7 +122,7 @@ fn migrates_once_and_reopens_in_wal_mode() {
     let film_id;
     {
         let lib = Library::open(&v2).unwrap();
-        assert_eq!(schema::current_version(&lib.lock()).unwrap(), 2);
+        assert_eq!(schema::current_version(&lib.lock()).unwrap(), 3);
         assert_eq!(lib.path().unwrap(), v2.join(DB_FILE));
         let mode: String = lib
             .lock()
@@ -136,12 +142,12 @@ fn migrates_once_and_reopens_in_wal_mode() {
         .id;
     }
     let lib = Library::open(&v2).unwrap();
-    assert_eq!(schema::current_version(&lib.lock()).unwrap(), 2);
+    assert_eq!(schema::current_version(&lib.lock()).unwrap(), 3);
     let runs: i64 = lib
         .lock()
         .query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(runs, 2, "a reopen runs no migration again");
+    assert_eq!(runs, 3, "a reopen runs no migration again");
     let t = lib.get_title(&film_id).unwrap().unwrap();
     assert_eq!((t.title.as_str(), t.year), ("Night Train", 2021));
 }
@@ -234,9 +240,8 @@ fn local_sync_keeps_v1_ids_and_marks_removed_files_unavailable() {
     let dir = TempDir::new("local");
     let root = dir.0.join("lib");
     sample_library(&root);
-    let cat = Catalog::scan(&root, None);
     let lib = Library::open_in_memory().unwrap();
-    let r = lib.sync_local_catalog(&cat).unwrap();
+    let r = sync(&lib, &root);
     assert_eq!(r.files_created, 5);
     assert_eq!(r.files_seen, 5);
     // 2 films, 1 show, 2 seasons, 3 episodes.
@@ -282,7 +287,7 @@ fn local_sync_keeps_v1_ids_and_marks_removed_files_unavailable() {
     assert_eq!(e2.title.parent_id.as_deref(), Some(s1.title.id.as_str()));
 
     // Syncing again changes nothing.
-    let again = lib.sync_local_catalog(&cat).unwrap();
+    let again = sync(&lib, &root);
     assert_eq!(
         (
             again.titles_created,
@@ -299,7 +304,7 @@ fn local_sync_keeps_v1_ids_and_marks_removed_files_unavailable() {
     // Move the original away and back. Recreating the path would be a new revision.
     let offline = dir.0.join("offline");
     std::fs::rename(root.join(e2_rel), &offline).unwrap();
-    let r = lib.sync_local_catalog(&Catalog::scan(&root, None)).unwrap();
+    let r = sync(&lib, &root);
     assert_eq!(r.marked_unavailable, 1);
     let gone = lib.by_app_id(&path_id(e2_rel)).unwrap().unwrap();
     assert!(!gone.locations[0].available);
@@ -312,7 +317,7 @@ fn local_sync_keeps_v1_ids_and_marks_removed_files_unavailable() {
     );
     // Back again: the same file, edition and progress.
     std::fs::rename(offline, root.join(e2_rel)).unwrap();
-    lib.sync_local_catalog(&Catalog::scan(&root, None)).unwrap();
+    sync(&lib, &root);
     let back = lib.by_app_id(&path_id(e2_rel)).unwrap().unwrap();
     assert_eq!(back.file.unwrap().id, gone.file.unwrap().id);
     assert!(back.locations[0].available);
@@ -683,7 +688,7 @@ fn promoting_a_torbox_file_keeps_file_edition_thumbs_and_progress() {
         .unwrap()
         .set_len(file.size_bytes as u64)
         .unwrap();
-    let r = lib.sync_local_catalog(&Catalog::scan(&root, None)).unwrap();
+    let r = sync(&lib, &root);
     assert_eq!((r.files_created, r.editions_created), (0, 0));
     assert_eq!(lib.editions(&film.id).unwrap().len(), 1);
     // TorBox dropping the torrent leaves it playable from the library.
@@ -886,14 +891,13 @@ fn the_shelf_shows_what_the_folder_holds() {
     let dir = TempDir::new("parity");
     let root = dir.0.join("lib");
     sample_library(&root);
-    let cat = Catalog::scan(&root, None);
+    let folder = Folder::read(&root);
     let lib = Library::open_in_memory().unwrap();
-    lib.sync_local_catalog(&cat).unwrap();
+    sync(&lib, &root);
 
     let movies = lib.shelf(Some("pat"), TitleKind::Movie, None).unwrap();
-    assert_eq!(movies.len(), cat.movies.len());
-    for (&i, v) in cat.movies.iter().zip(&movies) {
-        let it = cat.item(i);
+    assert_eq!(movies.len(), folder.films.len());
+    for (it, v) in folder.films.iter().zip(&movies) {
         assert_eq!(v.s("id"), it.id, "same order, same ids");
         assert_eq!(v.s("type"), "movie");
         assert_eq!(v.s("source"), "local");
@@ -903,44 +907,49 @@ fn the_shelf_shows_what_the_folder_holds() {
         assert_eq!(v.n("added") as i64, it.added);
     }
     let shows = lib.shelf(Some("pat"), TitleKind::Show, None).unwrap();
-    assert_eq!(shows.len(), cat.shows.len());
-    let show_item = cat.item(cat.shows[0]);
-    let show = find(&shows, &show_item.id);
-    assert_eq!(show.s("title"), show_item.title);
-    assert_eq!(show.n("count") as usize, show_item.count);
-    assert_eq!(show.n("size") as i64, show_item.size);
+    assert_eq!(shows.len(), folder.shows.len());
+    let on_disk = &folder.shows[0];
+    let show = find(&shows, &on_disk.id);
+    assert_eq!(show.s("title"), on_disk.title);
+    assert_eq!(show.n("count") as usize, 3);
+    assert_eq!(show.n("size") as i64, 3 * 64);
     assert_eq!(show.n("unseen") as usize, 3);
 
-    let deep = lib
-        .item_for_app(Some("pat"), &show_item.id)
-        .unwrap()
-        .unwrap();
+    let deep = lib.item_for_app(Some("pat"), &on_disk.id).unwrap().unwrap();
     let seasons = deep.get("seasons").unwrap().arr();
-    assert_eq!(seasons.len(), show_item.seasons.len());
-    for (s, &si) in seasons.iter().zip(&show_item.seasons) {
-        let sit = cat.item(si);
-        assert_eq!(s.s("id"), sit.id);
-        assert_eq!(s.s("show_id"), show_item.id);
-        assert_eq!(s.n("season") as i32, sit.season);
-        assert_eq!(s.n("count") as usize, sit.count);
+    assert_eq!(seasons.len(), on_disk.seasons.len());
+    for (s, there) in seasons.iter().zip(&on_disk.seasons) {
+        assert_eq!(s.s("id"), there.id);
+        assert_eq!(s.s("show_id"), on_disk.id);
+        assert_eq!(s.n("season") as i32, there.number);
+        assert_eq!(s.n("count") as usize, there.episodes.len());
     }
-    let s1 = cat.item(show_item.seasons[0]);
+    let s1 = &on_disk.seasons[0];
     let season = lib.item_for_app(Some("pat"), &s1.id).unwrap().unwrap();
     let eps = season.get("episodes").unwrap().arr();
-    assert_eq!(eps.len(), s1.eps.len());
-    for (e, &ei) in eps.iter().zip(&s1.eps) {
-        let eit = cat.item(ei);
-        assert_eq!(e.s("id"), eit.id);
+    assert_eq!(eps.len(), s1.episodes.len());
+    for (e, there) in eps.iter().zip(&s1.episodes) {
+        assert_eq!(e.s("id"), there.id);
         assert_eq!(e.s("type"), "episode");
-        assert_eq!(e.s("show_id"), show_item.id);
-        assert_eq!(e.s("show"), show_item.title);
-        assert_eq!(e.n("season") as i32, eit.season);
-        assert_eq!(e.n("episode") as i32, eit.episode);
-        assert_eq!(e.s("title"), eit.title);
+        assert_eq!(e.s("show_id"), on_disk.id);
+        assert_eq!(e.s("show"), on_disk.title);
+        assert_eq!(e.n("season") as i32, there.season);
+        assert_eq!(e.n("episode") as i32, there.episode);
+        assert_eq!(e.s("title"), there.title);
     }
 
+    // The folder as the database has it.
+    let titles = lib.local_titles().unwrap();
+    let ids: Vec<&str> = titles.iter().map(|t| t.app_id.as_str()).collect();
+    let films = folder.films.iter().map(|f| f.id.as_str());
+    assert_eq!(ids, films.chain([on_disk.id.as_str()]).collect::<Vec<_>>());
+    let kept = titles.last().unwrap();
+    assert_eq!((kept.folder.as_str(), kept.size), (&*on_disk.folder, 192));
+    assert_eq!(kept.episodes, [(1, 1), (1, 2), (2, 1)]);
+    assert_eq!((kept.seasons(), kept.items()), (vec![1, 2], 6));
+
     // Progress through v1 ids shows up in v1 items.
-    let ep = cat.item(s1.eps[0]);
+    let ep = &s1.episodes[0];
     lib.report_progress("pat", &ep.id, &progress(700_000, 1_400_000, 0.0))
         .unwrap();
     let item = lib.item_for_app(Some("pat"), &ep.id).unwrap().unwrap();
@@ -958,7 +967,7 @@ fn the_shelf_shows_what_the_folder_holds() {
     assert_eq!(cw[0].s("id"), ep.id);
     assert!(lib.item_for_app(Some("pat"), "nope").unwrap().is_none());
     assert!(matches!(
-        lib.report_progress("pat", &show_item.id, &progress(1, 1, 0.0)),
+        lib.report_progress("pat", &on_disk.id, &progress(1, 1, 0.0)),
         Err(Error::Invalid(_))
     ));
 }
@@ -969,7 +978,7 @@ fn a_local_film_and_its_torbox_copy_share_a_title_not_an_edition() {
     let root = dir.0.join("lib");
     touch(&root, "Movies/Copper Sky (2022)/Copper Sky (2022).mkv");
     let lib = Library::open_in_memory().unwrap();
-    lib.sync_local_catalog(&Catalog::scan(&root, None)).unwrap();
+    sync(&lib, &root);
     lib.sync_torbox_torrents(&cloud_torrents(501), &HashMap::new())
         .unwrap();
     let films = lib.titles(TitleKind::Movie).unwrap();
@@ -1168,4 +1177,89 @@ fn a_title_taken_off_the_list_keeps_where_people_are_in_it() {
     sync(&[]);
     lib.forget_title(&film.id).unwrap();
     assert!(lib.titles(TitleKind::Movie).unwrap().is_empty());
+}
+
+#[test]
+fn what_is_found_out_about_a_file_shows_at_once_and_stays() {
+    let dir = TempDir::new("found-out");
+    let root = dir.0.join("lib");
+    let film = "Movies/Copper Sky (2022)/Copper Sky (2022).mkv";
+    let episode = "TV Shows/Lantern Bay/Season 01/Lantern Bay - S01E01.mkv";
+    touch(&root, film);
+    touch(&root, episode);
+    let lib = Library::open_in_memory().unwrap();
+    sync(&lib, &root);
+    let details = |json: &str| Details {
+        info: shared::json::parse(json).unwrap(),
+        version: media_info::MI_VERSION,
+        shape_version: media_info::AR_VERSION,
+    };
+    let known = r#"{"dur":3600,"ar":2.39,"chapters":[{"start":5,"end":65,"title":"Intro"}]}"#;
+    let heard = Heard {
+        peers: 3,
+        intro: Some((10.0, 70.0)),
+        credits: Some((3500.0, 3600.0)),
+    };
+    for v in lib.local_videos().unwrap() {
+        lib.save_details(&v.file_id, &details(known)).unwrap();
+        lib.save_heard(&v.file_id, &heard).unwrap();
+    }
+    let edition = |rel: &str| {
+        let found = lib.by_app_id(&path_id(rel)).unwrap().unwrap();
+        found.edition.unwrap()
+    };
+    for _ in 0..2 {
+        let e = edition(episode);
+        assert_eq!(e.duration_ms, Some(3_600_000));
+        assert_eq!(e.intro, Some((5.0, 65.0)), "its own chapter wins");
+        assert_eq!(e.credits, Some((3500.0, 3600.0)), "heard");
+        assert_eq!(edition(film).credits, None, "films aren't listened to");
+        // Reading the folder again changes nothing.
+        sync(&lib, &root);
+    }
+
+    // A shape measured in an older way isn't shown until it is measured again.
+    let video = lib.local_videos().unwrap().remove(0);
+    let older = Details {
+        shape_version: media_info::AR_VERSION - 1,
+        ..details(known)
+    };
+    lib.save_details(&video.file_id, &older).unwrap();
+    sync(&lib, &root);
+    let now = lib.local_videos().unwrap().remove(0).details.unwrap();
+    assert!(now.info.get("ar").is_none() && now.info.n("dur") == 3600.0);
+
+    // Another video in its place starts from nothing.
+    std::fs::write(root.join(episode), [1u8; 80]).unwrap();
+    sync(&lib, &root);
+    let e = edition(episode);
+    assert_eq!((e.intro, e.credits, e.duration_ms), (None, None, None));
+}
+
+#[test]
+fn what_a_copy_here_says_goes_before_what_torboxs_says() {
+    let dir = TempDir::new("copy-says");
+    let root = dir.0.join("lib");
+    let rel = "Movies/Copper Sky (2022)/Copper Sky (2022).mkv";
+    touch(&root, rel);
+    let lib = Library::open_in_memory().unwrap();
+    sync(&lib, &root);
+    let id = lib.local_videos().unwrap().remove(0).file_id;
+    let kept = Details {
+        info: dur_hint(3600.0).mediainfo.unwrap(),
+        version: media_info::MI_VERSION,
+        shape_version: 0,
+    };
+    lib.save_details(&id, &kept).unwrap();
+    let facts = FileFacts {
+        filename: "x.mkv".into(),
+        size_bytes: 64,
+        duration_ms: Some(1),
+        mediainfo: dur_hint(0.001).mediainfo,
+        ..FileFacts::default()
+    };
+    update_file_facts(&lib.lock(), &id, &facts).unwrap();
+    let file = lib.get_file(&id).unwrap().unwrap();
+    assert_eq!(file.mediainfo, Some(kept.info));
+    assert_eq!(file.duration_ms, Some(3_600_000));
 }

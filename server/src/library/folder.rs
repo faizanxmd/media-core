@@ -1,48 +1,21 @@
-//! The library as the apps see it: films, shows, seasons and episodes, read from
+//! What is in the library folder: films, shows, seasons and episodes, read from
 //! `Movies/<Title> (<Year>)/…` and `TV Shows/<Show>/Season NN/<Show> - S01E01.ext`.
+//!
+//! This only reads names, sizes, times and the subtitles beside each video, for `gather` to
+//! bring into the database. Everybody else asks the database (`local`).
 //!
 //! An item's id comes from its path (the first 6 bytes of the SHA-1 of the path inside the
 //! library). Watch progress and the apps' bookmarks hang on those ids, so the rules for names
 //! and ids must stay as they are. Folders and files whose names start with a dot are skipped,
 //! as are links.
-//!
-//! What other parts learnt about the files is only read here: picture and sound details
-//! (`media_info.rs`), intros and credits (`pictures/markers.rs`), TMDB's artwork and text
-//! (`tmdb.rs`).
 
-use crate::disk::{read_map, save_map};
 use crate::hash::{hex, sha1};
 use crate::library::names::{clean, ep_parts, lang_name, season_dir, sort_key, split_title_year};
-use shared::json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::time::UNIX_EPOCH;
 
-/// Serialises reads/writes of `<state>/mediainfo.json` between catalog scans and the
-/// background active-aspect / upgrade worker.
-static MEDIAINFO_LOCK: Mutex<()> = Mutex::new(());
-
 pub const VIDEO_EXT: &[&str] = &["mkv", "mp4", "m4v", "avi", "mov", "ts", "m2ts", "webm"];
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Kind {
-    Movie,
-    Show,
-    Season,
-    Episode,
-}
-
-impl Kind {
-    pub fn name(self) -> &'static str {
-        match self {
-            Kind::Movie => "movie",
-            Kind::Show => "show",
-            Kind::Season => "season",
-            Kind::Episode => "episode",
-        }
-    }
-}
 
 /// A subtitle file beside a video (`Film.en.forced.srt`).
 #[derive(Clone, Debug, PartialEq)]
@@ -54,81 +27,48 @@ pub struct Sub {
     pub file: PathBuf,
 }
 
+/// A film, or an episode of a show.
 #[derive(Clone, Debug)]
-pub struct Item {
+pub struct Video {
     pub id: String,
-    pub kind: Kind,
     pub title: String,
+    /// A film's (0 when its name doesn't say, and for episodes).
     pub year: i32,
-    pub show_id: String,
-    pub show: String,
     pub season: i32,
     pub episode: i32,
-    /// Unix seconds: the file's time; for shows and seasons their newest episode's.
+    /// The file's time, in Unix seconds.
     pub added: i64,
     pub size: i64,
-    /// Picture and sound details, as `media_info.rs` saved them.
-    pub info: Option<Value>,
-    pub subs: Vec<Sub>,
-    /// Seconds, from the file's chapters or, without them, found by listening (`markers`).
-    pub intro: Option<(f64, f64)>,
-    pub credits: Option<(f64, f64)>,
-    pub count: usize,
-    /// TMDB's text and artwork (`TMeta`).
-    pub meta: Option<Value>,
-    /// Indexes into the catalog.
-    pub seasons: Vec<usize>,
-    pub eps: Vec<usize>,
-    /// The video (films and episodes).
-    pub file: Option<PathBuf>,
-    /// The video's path inside the library, `/`-separated (films and episodes).
+    pub file: PathBuf,
+    /// Its path inside the library, `/`-separated.
     pub rel: String,
-    /// The film's or show's folder inside the library (TMDB matches are kept by it).
-    folder: String,
+    pub subs: Vec<Sub>,
 }
 
-impl Item {
-    fn new(id: String, kind: Kind, title: String) -> Item {
-        Item {
-            id,
-            kind,
-            title,
-            year: 0,
-            show_id: String::new(),
-            show: String::new(),
-            season: 0,
-            episode: 0,
-            added: 0,
-            size: 0,
-            info: None,
-            subs: Vec::new(),
-            intro: None,
-            credits: None,
-            count: 0,
-            meta: None,
-            seasons: Vec::new(),
-            eps: Vec::new(),
-            file: None,
-            rel: String::new(),
-            folder: String::new(),
-        }
-    }
-
-    pub fn playable(&self) -> bool {
-        self.file.is_some()
-    }
-
-    pub fn folder(&self) -> &str {
-        &self.folder
-    }
+#[derive(Clone, Debug)]
+pub struct Season {
+    pub id: String,
+    /// 0 for specials.
+    pub number: i32,
+    pub episodes: Vec<Video>,
 }
 
-#[derive(Default)]
-pub struct Catalog {
-    items: Vec<Item>,
-    by_id: HashMap<String, usize>,
-    pub movies: Vec<usize>,
-    pub shows: Vec<usize>,
+#[derive(Clone, Debug)]
+pub struct Show {
+    pub id: String,
+    pub title: String,
+    pub year: i32,
+    /// Inside the library.
+    pub folder: String,
+    /// In viewing order: specials last.
+    pub seasons: Vec<Season>,
+}
+
+/// The library folder, as it is on the disk now. Films and shows are sorted by title.
+#[derive(Clone, Debug, Default)]
+pub struct Folder {
+    pub films: Vec<Video>,
+    pub shows: Vec<Show>,
 }
 
 /// An item's id: the first 6 bytes of the SHA-1 of its path in the library, in hex.
@@ -158,7 +98,8 @@ fn is_sample(n: &Node) -> bool {
     n.name.to_lowercase().contains("sample") && n.size < 400_000_000
 }
 
-fn mtime(m: &std::fs::Metadata) -> i64 {
+/// When a file was last written, in Unix seconds.
+pub(super) fn file_time(m: &std::fs::Metadata) -> i64 {
     m.modified()
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
@@ -204,7 +145,7 @@ fn scan_tree(abs: &Path, rel: &str) -> Node {
                 path,
                 dir: false,
                 size: m.len() as i64,
-                added: mtime(&m),
+                added: file_time(&m),
                 children: Vec::new(),
             }
         } else {
@@ -218,150 +159,16 @@ fn scan_tree(abs: &Path, rel: &str) -> Node {
     n
 }
 
-fn season_name(n: i32) -> String {
-    if n == 0 {
-        "Specials".into()
-    } else {
-        format!("Season {n}")
-    }
+/// The film's or show's own folder (or loose file) a path in the library is under:
+/// `TV Shows/Dark/Season 01/…` is `TV Shows/Dark`'s. TMDB's matches are kept by it.
+pub fn title_folder(rel: &str) -> &str {
+    let second = rel.match_indices('/').nth(1);
+    second.map_or(rel, |(at, _)| &rel[..at])
 }
 
-/// The fields of TMDB's details, in the order the apps get them.
-const TMETA: &[&str] = &[
-    "tmdb", "title", "year", "overview", "tagline", "poster", "backdrop", "logo", "still",
-    "rating", "genres", "cast", "director", "music", "creator", "runtime", "cert", "date",
-    "studio", "status", "v",
-];
-
-/// The fields of the picture and sound details, in the order the apps get them.
-const MINFO: &[&str] = &[
-    "res",
-    "hdr",
-    "mbps",
-    "audio",
-    "vcodec",
-    "tracks",
-    "track_titles",
-    "subs",
-    "bits",
-    "rate",
-    "dur",
-    "fps",
-    "w",
-    "chapters",
-    "h",
-    "ar",
-    "container",
-    "acodec",
-    "acodecs",
-    "vbits",
-    "pgs",
-];
-
-/// An object with only the given fields, in that order, without the empty ones.
-fn as_struct(v: &Value, fields: &[&str]) -> Value {
-    let empty = |x: &Value| match x {
-        Value::Null => true,
-        Value::Bool(b) => !b,
-        Value::Num(n) => *n == 0.0,
-        Value::Str(s) => s.is_empty(),
-        Value::Arr(a) => a.is_empty(),
-        Value::Obj(_) => false,
-    };
-    let mut out = Value::obj();
-    for f in fields {
-        if let Some(x) = v.get(f).filter(|x| !empty(x)) {
-            out.push(f, x.clone());
-        }
-    }
-    out
-}
-
-/// TMDB's details as the apps get them.
-pub fn tmeta(v: &Value) -> Value {
-    as_struct(v, TMETA)
-}
-
-/// What other parts saved about the library, read once per scan.
-#[derive(Default)]
-struct Saved {
-    /// Absolute path → (size, mtime, details).
-    media: HashMap<String, (i64, i64, Value)>,
-    matches: HashMap<String, i64>,
-    movies: HashMap<String, Value>,
-    shows: HashMap<String, Value>,
-    seasons: HashMap<String, Value>,
-    /// Absolute path → intro and credits found by listening (`markers.json`).
-    markers: HashMap<String, crate::pictures::markers::Entry>,
-}
-
-fn tmetas(path: &Path) -> HashMap<String, Value> {
-    read_map(path)
-        .into_iter()
-        .filter(|(_, m)| matches!(m, Value::Obj(_)))
-        .map(|(k, m)| (k, as_struct(&m, TMETA)))
-        .collect()
-}
-
-impl Saved {
-    fn read(state: Option<&Path>, own: Option<&Path>) -> Saved {
-        let (Some(st), Some(derived)) = (state, own) else {
-            return Saved::default();
-        };
-        let media = read_map(&derived.join("mediainfo.json"))
-            .into_iter()
-            .filter_map(|(k, e)| {
-                let v = e.n("v") as i64;
-                if v != crate::library::media_info::MI_VERSION
-                    && v != crate::library::media_info::MI_LEGACY
-                {
-                    return None;
-                }
-                let info = e.get("info").filter(|i| matches!(i, Value::Obj(_)))?;
-                let mut info = as_struct(info, MINFO);
-                if (e.n("arv") as i64) != crate::library::media_info::AR_VERSION {
-                    info.remove("ar");
-                }
-                Some((k, (e.n("size") as i64, e.n("mtime") as i64, info)))
-            })
-            .collect();
-        let t = st.join("tmdb");
-        Saved {
-            media,
-            matches: read_map(&t.join("matches.json"))
-                .into_iter()
-                .map(|(k, v)| (k, v.n("id") as i64))
-                .collect(),
-            movies: tmetas(&t.join("movies.json")),
-            shows: tmetas(&t.join("shows.json")),
-            seasons: read_map(&t.join("seasons.json")),
-            markers: crate::pictures::markers::load(derived),
-        }
-    }
-
-    fn info(&self, root: &Path, rel: &str, size: i64, added: i64) -> Option<Value> {
-        let abs = root.join(rel);
-        let (s, m, info) = self.media.get(abs.to_str()?)?;
-        (*s == size && *m == added).then(|| info.clone())
-    }
-
-    /// Intro and credits found by listening to the file, if it hasn't changed since.
-    fn markers(
-        &self,
-        root: &Path,
-        rel: &str,
-        size: i64,
-        added: i64,
-    ) -> Option<&crate::pictures::markers::Entry> {
-        let abs = root.join(rel);
-        let e = self.markers.get(abs.to_str()?)?;
-        (e.size == size && e.mtime == added).then_some(e)
-    }
-}
-
-/// Watched-for state files: a change to any of them, or to the library's folders, means a
-/// new scan.
-pub fn signature(root: &Path, state: Option<&Path>) -> u64 {
+/// Changes when something was added to the library's folders or taken out: time to read them
+/// again.
+pub fn signature(root: &Path) -> u64 {
     let stamp = |p: &Path| -> u64 {
         std::fs::metadata(p)
             .ok()
@@ -388,311 +195,160 @@ pub fn signature(root: &Path, state: Option<&Path>) -> u64 {
             }
         }
     }
-    if let Some(st) = state {
-        for f in [
-            "mediainfo.json",
-            "markers.json",
-            "v2/markers.json",
-            "v2/mediainfo.json",
-            "tmdb/matches.json",
-            "tmdb/movies.json",
-            "tmdb/shows.json",
-            "tmdb/seasons.json",
-        ] {
-            add(&st.join(f));
-        }
-    }
     sig
 }
 
-impl Catalog {
-    /// Reads the films under `root`, and what the state folder knows about them.
-    pub fn scan(root: &Path, state: Option<&Path>) -> Catalog {
-        let own = state.map(|s| s.join("v2"));
-        let saved = Saved::read(state, own.as_deref());
-        let mut c = Catalog::default();
-
+impl Folder {
+    pub fn read(root: &Path) -> Folder {
         let movies = scan_tree(&root.join("Movies"), "Movies");
-        for d in &movies.children {
-            // The biggest video in the folder is the film.
-            let mut video: Option<&Node> = None;
-            fn walk<'a>(n: &'a Node, video: &mut Option<&'a Node>) {
-                for ch in &n.children {
-                    if ch.dir {
-                        walk(ch, video);
-                    } else if is_video(&ch.name)
-                        && !is_sample(ch)
-                        && video.is_none_or(|v| ch.size > v.size)
-                    {
-                        *video = Some(ch);
-                    }
-                }
-            }
-            if d.dir {
-                walk(d, &mut video);
-            } else if is_video(&d.name) {
-                video = Some(d);
-            }
-            let Some(v) = video else { continue };
-            let name = if d.dir { &d.name[..] } else { stem(&d.name) };
-            let (title, year) = split_title_year(name);
-            let mut m = Item::new(path_id(&v.path), Kind::Movie, title);
-            m.year = year;
-            m.added = v.added;
-            m.size = v.size;
-            m.file = Some(root.join(&v.path));
-            m.rel = v.path.clone();
-            m.folder = d.path.clone();
-            let i = c.add(m);
-            c.movies.push(i);
-        }
-
         let shows = scan_tree(&root.join("TV Shows"), "TV Shows");
-        for d in shows.children.iter().filter(|d| d.dir) {
-            let (title, year) = split_title_year(&d.name);
-            let mut show = Item::new(path_id(&d.path), Kind::Show, title.clone());
-            show.year = year;
-            show.folder = d.path.clone();
-            // season → its episodes, as (episode, title, node).
-            let mut seasons: HashMap<i32, Vec<(i32, String, &Node)>> = HashMap::new();
-            let mut unnumbered: HashMap<i32, Vec<&Node>> = HashMap::new();
-            fn walk<'a>(
-                n: &'a Node,
-                hint: i32,
-                seasons: &mut HashMap<i32, Vec<(i32, String, &'a Node)>>,
-                unnumbered: &mut HashMap<i32, Vec<&'a Node>>,
-            ) {
-                for ch in &n.children {
-                    if ch.dir {
-                        let h = match season_dir(&ch.name) {
-                            Some(s) => s,
-                            None if ch.name.eq_ignore_ascii_case("Specials") => 0,
-                            None => hint,
-                        };
-                        walk(ch, h, seasons, unnumbered);
-                        continue;
-                    }
-                    if !is_video(&ch.name) || is_sample(ch) {
-                        continue;
-                    }
-                    let (mut s, e, named) = ep_parts(stem(&ch.name));
-                    if !named && hint > 0 {
-                        s = hint;
-                    }
-                    if e == 0 {
-                        let s = if s == 0 { 1 } else { s };
-                        unnumbered.entry(s).or_default().push(ch);
-                        continue;
-                    }
-                    seasons
-                        .entry(s)
-                        .or_default()
-                        .push((e, format!("Episode {e}"), ch));
-                }
-            }
-            walk(d, 0, &mut seasons, &mut unnumbered);
-            // Videos whose number couldn't be read go after the numbered ones, never dropped.
-            for (s, mut nodes) in unnumbered {
-                nodes.sort_by(|a, b| a.name.cmp(&b.name));
-                let eps = seasons.entry(s).or_default();
-                let mut next = eps.iter().map(|e| e.0).max().unwrap_or(0).max(0);
-                for ch in nodes {
-                    next += 1;
-                    let mut t = clean(stem(&ch.name));
-                    if t.is_empty() {
-                        t = format!("Episode {next}");
-                    }
-                    eps.push((next, t, ch));
-                }
-            }
-            if seasons.is_empty() {
-                continue;
-            }
-            let mut numbers: Vec<i32> = seasons.keys().copied().collect();
-            // Specials last.
-            numbers.sort_by_key(|&s| (s == 0, s));
-            for s in numbers {
-                let mut eps = seasons.remove(&s).unwrap_or_default();
-                eps.sort_by_key(|e| e.0);
-                let mut sn = Item::new(
-                    path_id(&format!("{}#s{s}", d.path)),
-                    Kind::Season,
-                    season_name(s),
-                );
-                sn.show_id = show.id.clone();
-                sn.show = title.clone();
-                sn.season = s;
-                for (e, t, node) in eps {
-                    let mut ep = Item::new(path_id(&node.path), Kind::Episode, t);
-                    ep.show_id = show.id.clone();
-                    ep.show = title.clone();
-                    ep.season = s;
-                    ep.episode = e;
-                    ep.added = node.added;
-                    ep.size = node.size;
-                    ep.file = Some(root.join(&node.path));
-                    ep.rel = node.path.clone();
-                    sn.added = sn.added.max(ep.added);
-                    sn.size += ep.size;
-                    sn.eps.push(c.add(ep));
-                }
-                sn.count = sn.eps.len();
-                show.added = show.added.max(sn.added);
-                show.size += sn.size;
-                show.count += sn.count;
-                show.seasons.push(c.add(sn));
-            }
-            let i = c.add(show);
-            c.shows.push(i);
-        }
-
-        // Details, subtitles beside each video, and what TMDB said.
-        let mut dirs: HashMap<PathBuf, Vec<(String, bool)>> = HashMap::new();
-        let mut new_media: Vec<(String, i64, i64, Value, Option<i64>)> = Vec::new();
-        for it in c.items.iter_mut() {
-            let Some(file) = it.file.clone() else {
-                continue;
-            };
-            it.info = saved.info(root, &it.rel, it.size, it.added).or_else(|| {
-                let info = crate::library::media_info::probe_file(&file, it.size)?;
-                if let Some(key) = file.to_str() {
-                    new_media.push((key.to_string(), it.size, it.added, info.clone(), None));
-                }
-                Some(info)
-            });
-            let dir = file.parent().unwrap_or(Path::new("")).to_path_buf();
-            let ents = dirs.entry(dir.clone()).or_insert_with(|| list_dir(&dir));
-            it.subs = sidecar_subs(&file, ents);
-            if let Some(chs) = it.info.as_ref().and_then(|i| i.get("chapters")) {
-                it.intro = chapter_intro(chs.arr());
-                it.credits = chapter_credits(chs.arr());
-            }
-            // Chapters that name them win; what listening found fills the gaps (episodes only:
-            // markers.json may still hold old entries for films).
-            if it.kind == Kind::Episode {
-                if let Some(m) = saved.markers(root, &it.rel, it.size, it.added) {
-                    it.intro = it.intro.or(m.intro);
-                    it.credits = it.credits.or(m.credits);
-                }
-            }
-        }
-        if !new_media.is_empty() {
-            if let Some(st) = &own {
-                save_mediainfo_entries(st, &new_media);
-            }
-        }
-        let by_title = |c: &Catalog, xs: &mut Vec<usize>| {
-            xs.sort_by_cached_key(|&i| sort_key(&c.items[i].title));
-        };
-        let (mut m, mut s) = (std::mem::take(&mut c.movies), std::mem::take(&mut c.shows));
-        by_title(&c, &mut m);
-        by_title(&c, &mut s);
-        c.movies = m;
-        c.shows = s;
-        c.attach(&saved);
-        c
+        let mut beside = Beside::default();
+        let films = movies.children.iter();
+        let mut films: Vec<Video> = films.filter_map(|n| film(root, n, &mut beside)).collect();
+        let folders = shows.children.iter().filter(|d| d.dir);
+        let mut shows: Vec<Show> = folders.filter_map(|d| show(root, d, &mut beside)).collect();
+        films.sort_by_cached_key(|f| sort_key(&f.title));
+        shows.sort_by_cached_key(|s| sort_key(&s.title));
+        Folder { films, shows }
     }
 
-    fn add(&mut self, it: Item) -> usize {
-        let i = self.items.len();
-        self.by_id.insert(it.id.clone(), i);
-        self.items.push(it);
-        i
+    pub fn videos(&self) -> impl Iterator<Item = &Video> {
+        let seasons = self.shows.iter().flat_map(|s| &s.seasons);
+        self.films.iter().chain(seasons.flat_map(|s| &s.episodes))
     }
+}
 
-    /// TMDB's text and artwork, as `tmdb.rs` matched and saved it.
-    fn attach(&mut self, saved: &Saved) {
-        for &m in &self.movies {
-            let it = &mut self.items[m];
-            if let Some(&id) = saved.matches.get(&it.folder).filter(|&&id| id > 0) {
-                it.meta = saved.movies.get(&id.to_string()).cloned();
-            }
+/// A film: a folder's biggest video, or a video on its own.
+fn film(root: &Path, n: &Node, beside: &mut Beside) -> Option<Video> {
+    let mut video: Option<&Node> = None;
+    if n.dir {
+        biggest_video(n, &mut video);
+    } else if is_video(&n.name) {
+        video = Some(n);
+    }
+    let name = if n.dir { &n.name[..] } else { stem(&n.name) };
+    let (title, year) = split_title_year(name);
+    Some(Video {
+        year,
+        ..beside.video(root, video?, title)
+    })
+}
+
+fn biggest_video<'a>(n: &'a Node, video: &mut Option<&'a Node>) {
+    for ch in &n.children {
+        if ch.dir {
+            biggest_video(ch, video);
+        } else if is_video(&ch.name) && !is_sample(ch) && video.is_none_or(|v| ch.size > v.size) {
+            *video = Some(ch);
         }
-        for si in self.shows.clone() {
-            let Some(&tid) = saved
-                .matches
-                .get(&self.items[si].folder)
-                .filter(|&&id| id > 0)
-            else {
-                continue;
-            };
-            let seasons = self.items[si].seasons.clone();
-            let season_meta = |n: i32| {
-                saved
-                    .seasons
-                    .get(&format!("{tid}/{n}"))
-                    .filter(|v| matches!(v, Value::Obj(_)))
-            };
-            let mut meta = saved.shows.get(&tid.to_string()).cloned();
-            // TMDB's show poster is the newest season's: with one season here, show its own.
-            if let (Some(m), [only]) = (meta.as_mut(), &seasons[..]) {
-                let poster = season_meta(self.items[*only].season).map(|s| s.s("poster"));
-                if let Some(p) = poster.filter(|p| !p.is_empty()) {
-                    m.set("poster", p);
-                }
-            }
-            self.items[si].meta = meta;
-            for sn in seasons {
-                let Some(sm) = season_meta(self.items[sn].season) else {
-                    continue;
+    }
+}
+
+/// The videos under a show's folder, by season.
+#[derive(Default)]
+struct Episodes<'a> {
+    /// As (episode, title, file).
+    numbered: HashMap<i32, Vec<(i32, String, &'a Node)>>,
+    unnumbered: HashMap<i32, Vec<&'a Node>>,
+}
+
+impl<'a> Episodes<'a> {
+    /// `season`: what the folders above say, 0 when they don't.
+    fn find(&mut self, n: &'a Node, season: i32) {
+        for ch in &n.children {
+            if ch.dir {
+                let season = match season_dir(&ch.name) {
+                    Some(s) => s,
+                    None if ch.name.eq_ignore_ascii_case("Specials") => 0,
+                    None => season,
                 };
-                self.items[sn].meta = Some(as_struct(sm, TMETA));
-                let eps_meta = sm.get("episodes");
-                for ep in self.items[sn].eps.clone() {
-                    let n = self.items[ep].episode.to_string();
-                    if let Some(em) = eps_meta
-                        .and_then(|e| e.get(&n))
-                        .filter(|v| matches!(v, Value::Obj(_)))
-                    {
-                        let t = em.s("title");
-                        if !t.is_empty() {
-                            self.items[ep].title = t.to_string();
-                        }
-                        self.items[ep].meta = Some(as_struct(em, TMETA));
-                    }
-                }
+                self.find(ch, season);
+            } else if is_video(&ch.name) && !is_sample(ch) {
+                self.add(ch, season);
             }
         }
     }
 
-    pub fn get(&self, id: &str) -> Option<&Item> {
-        self.by_id.get(id).map(|&i| &self.items[i])
+    fn add(&mut self, file: &'a Node, folder_season: i32) {
+        let (mut s, e, named) = ep_parts(stem(&file.name));
+        if !named && folder_season > 0 {
+            s = folder_season;
+        }
+        if e == 0 {
+            self.unnumbered.entry(s.max(1)).or_default().push(file);
+        } else {
+            let title = format!("Episode {e}");
+            self.numbered.entry(s).or_default().push((e, title, file));
+        }
     }
 
-    pub fn index(&self, id: &str) -> Option<usize> {
-        self.by_id.get(id).copied()
-    }
-
-    pub fn item(&self, i: usize) -> &Item {
-        &self.items[i]
-    }
-
-    pub fn items(&self) -> &[Item] {
-        &self.items
-    }
-
-    pub fn len(&self) -> usize {
-        self.items.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.items.is_empty()
-    }
-
-    /// A film or episode alone; a season's episodes; a show's, specials after the main run.
-    pub fn episodes_of(&self, i: usize) -> Vec<usize> {
-        let it = &self.items[i];
-        match it.kind {
-            Kind::Movie | Kind::Episode => vec![i],
-            Kind::Season => it.eps.clone(),
-            Kind::Show => {
-                let (specials, main): (Vec<usize>, Vec<usize>) =
-                    it.seasons.iter().partition(|&&s| self.items[s].season == 0);
-                main.iter()
-                    .chain(&specials)
-                    .flat_map(|&s| self.items[s].eps.iter().copied())
-                    .collect()
+    /// Videos whose number couldn't be read go after the numbered ones, never dropped.
+    fn number_the_rest(&mut self) {
+        for (s, mut files) in std::mem::take(&mut self.unnumbered) {
+            files.sort_by(|a, b| a.name.cmp(&b.name));
+            let eps = self.numbered.entry(s).or_default();
+            let mut next = eps.iter().map(|e| e.0).max().unwrap_or(0).max(0);
+            for file in files {
+                next += 1;
+                let mut title = clean(stem(&file.name));
+                if title.is_empty() {
+                    title = format!("Episode {next}");
+                }
+                eps.push((next, title, file));
             }
+        }
+    }
+}
+
+fn show(root: &Path, d: &Node, beside: &mut Beside) -> Option<Show> {
+    let (title, year) = split_title_year(&d.name);
+    let mut found = Episodes::default();
+    found.find(d, 0);
+    found.number_the_rest();
+    let mut seasons: Vec<Season> = Vec::new();
+    for (number, mut eps) in found.numbered {
+        eps.sort_by_key(|e| e.0);
+        let episode = |(episode, title, file): (i32, String, &Node)| Video {
+            season: number,
+            episode,
+            ..beside.video(root, file, title)
+        };
+        seasons.push(Season {
+            id: path_id(&format!("{}#s{number}", d.path)),
+            number,
+            episodes: eps.into_iter().map(episode).collect(),
+        });
+    }
+    seasons.sort_by_key(|s| (s.number == 0, s.number));
+    (!seasons.is_empty()).then(|| Show {
+        id: path_id(&d.path),
+        title,
+        year,
+        folder: d.path.clone(),
+        seasons,
+    })
+}
+
+/// What lies beside the videos, each folder listed once.
+#[derive(Default)]
+struct Beside(HashMap<PathBuf, Vec<(String, bool)>>);
+
+impl Beside {
+    fn video(&mut self, root: &Path, n: &Node, title: String) -> Video {
+        let file = root.join(&n.path);
+        let dir = file.parent().unwrap_or(Path::new("")).to_path_buf();
+        let there = self.0.entry(dir).or_insert_with_key(|dir| list_dir(dir));
+        Video {
+            id: path_id(&n.path),
+            title,
+            year: 0,
+            season: 0,
+            episode: 0,
+            added: n.added,
+            size: n.size,
+            subs: sidecar_subs(&file, there),
+            file,
+            rel: n.path.clone(),
         }
     }
 }
@@ -769,68 +425,4 @@ pub fn sidecar_subs(video: &Path, ents: &[(String, bool)]) -> Vec<Sub> {
         out.push(s);
     }
     out
-}
-
-/// An "Intro"/"Opening" chapter of 5 s to 4 min.
-fn chapter_intro(chs: &[Value]) -> Option<(f64, f64)> {
-    chs.iter().find_map(|c| {
-        let t = c.s("title").to_lowercase();
-        let (a, b) = (c.n("start"), c.n("end"));
-        ((t.contains("intro")
-            || t.contains("opening")
-            || t.contains("title sequence")
-            || t.contains("main title")
-            || t == "op"
-            || t == "theme")
-            && b - a >= 5.0
-            && b - a <= 240.0)
-            .then_some((a, b))
-    })
-}
-
-/// A "Credits"/"Ending" chapter in the last three quarters.
-fn chapter_credits(chs: &[Value]) -> Option<(f64, f64)> {
-    let runtime = chs.iter().map(|c| c.n("end")).fold(0.0, f64::max);
-    chs.iter().find_map(|c| {
-        let t = c.s("title").to_lowercase();
-        let start = c.n("start");
-        if t.contains("opening") || (runtime > 0.0 && start < runtime * 0.25) {
-            return None;
-        }
-        (t.contains("credits")
-            || t == "ed"
-            || t.contains("ending")
-            || t.contains("outro")
-            || t.contains("end titles"))
-        .then_some((start, c.n("end")))
-    })
-}
-
-/// Reads `<state>/mediainfo.json` as a raw key → entry map.
-pub(crate) fn read_mediainfo_map(state: &Path) -> HashMap<String, Value> {
-    let _g = MEDIAINFO_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    read_map(&state.join("mediainfo.json"))
-}
-
-/// Atomically merges `MInfo` entries into `<state>/mediainfo.json`.
-/// When `arv` is `Some`, records the active-aspect detection version alongside the entry.
-pub(crate) fn save_mediainfo_entries(
-    state: &Path,
-    entries: &[(String, i64, i64, Value, Option<i64>)],
-) {
-    let _g = MEDIAINFO_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    let path = state.join("mediainfo.json");
-    let mut map = read_map(&path);
-    for (k, size, mtime, info, arv) in entries {
-        let mut e = Value::obj();
-        e.push("size", *size);
-        e.push("mtime", *mtime);
-        e.push("info", info.clone());
-        e.push("v", crate::library::media_info::MI_VERSION);
-        if let Some(v) = arv {
-            e.push("arv", *v);
-        }
-        map.insert(k.clone(), e);
-    }
-    let _ = save_map(&path, map);
 }

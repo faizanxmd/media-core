@@ -103,7 +103,7 @@ fn bad_text(col: usize, what: &str) -> rusqlite::Error {
 }
 
 /// A JSON column: `None` when NULL or not valid JSON.
-fn json_col(r: &Row, idx: usize) -> rusqlite::Result<Option<Value>> {
+pub(super) fn json_col(r: &Row, idx: usize) -> rusqlite::Result<Option<Value>> {
     let s: Option<String> = r.get(idx)?;
     Ok(s.and_then(|s| json::parse(&s).ok()))
 }

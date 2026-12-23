@@ -98,6 +98,19 @@ pub struct Timeline {
     pub credits: Option<(f64, f64)>,
 }
 
+impl Timeline {
+    /// The length and chapters in a file's details (`MInfo`).
+    pub(super) fn of(info: Option<&Value>) -> Timeline {
+        let chapters = info.and_then(|i| i.get("chapters"));
+        let seconds = info.map(|i| i.n("dur")).filter(|&d| d > 0.0);
+        Timeline {
+            duration_ms: seconds.map(|s| (s * 1000.0).round() as i64),
+            chapters: chapters.filter(|c| !c.arr().is_empty()).cloned(),
+            ..Timeline::default()
+        }
+    }
+}
+
 /// A TorBox file the library knows: its id here, identity and a name for people.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CloudFile {
@@ -527,12 +540,15 @@ pub(super) fn insert_file(
     need_file(c, &id)
 }
 
-/// Refreshes what is known about a file (never its identity, edition or thumbnails).
+/// Refreshes what is known about a file (never its identity, edition or thumbnails). What was
+/// read out of a copy on this disk (`info_version`) goes before what TorBox's says.
 pub(super) fn update_file_facts(c: &Connection, file_id: &str, facts: &FileFacts) -> Result<()> {
     c.execute(
         "UPDATE files SET filename = ?2, size_bytes = ?3,
-             duration_ms = COALESCE(?4, duration_ms),
-             mediainfo_json = COALESCE(?5, mediainfo_json),
+             duration_ms = CASE info_version WHEN 0 THEN COALESCE(?4, duration_ms)
+                 ELSE duration_ms END,
+             mediainfo_json = CASE info_version WHEN 0 THEN COALESCE(?5, mediainfo_json)
+                 ELSE mediainfo_json END,
              manifest_json = COALESCE(?6, manifest_json)
          WHERE id = ?1",
         params![

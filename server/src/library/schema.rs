@@ -5,10 +5,45 @@
 use rusqlite::{Connection, OptionalExtension};
 
 /// `(version, SQL)`, oldest first. Never edit a released entry: add a new one.
-pub const MIGRATIONS: &[(i64, &str)] = &[(1, V1), (2, V2)];
+pub const MIGRATIONS: &[(i64, &str)] = &[(1, V1), (2, V2), (3, V3)];
 
 /// A title taken off the manager's list, kept for where people are in it until it is back.
 const V2: &str = "ALTER TABLE titles ADD COLUMN forgotten INTEGER NOT NULL DEFAULT 0";
+
+/// What was found out about the videos in the library folder, and TMDB's answers. Both were
+/// JSON files before (`old_files`).
+const V3: &str = r#"
+-- Which version of `media_info` read the file on this disk (0: none did), and which measured
+-- the shape of its picture.
+ALTER TABLE files ADD COLUMN info_version INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE files ADD COLUMN shape_version INTEGER NOT NULL DEFAULT 0;
+-- Intro and credits found by listening to an episode (`markers`).
+CREATE TABLE heard (
+    file_id         TEXT PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE,
+    version         INTEGER NOT NULL,
+    -- How many other episodes it was compared with.
+    peers           INTEGER NOT NULL,
+    intro_start_s   REAL,
+    intro_end_s     REAL,
+    credits_start_s REAL,
+    credits_end_s   REAL
+);
+-- Which title a film's or show's folder is (0: TMDB has none that fits).
+CREATE TABLE tmdb_matches (
+    folder  TEXT PRIMARY KEY,
+    tmdb_id INTEGER NOT NULL,
+    -- A person picked it.
+    by_hand INTEGER NOT NULL DEFAULT 0,
+    at      REAL NOT NULL
+);
+CREATE TABLE tmdb_details (
+    kind         TEXT NOT NULL CHECK (kind IN ('movie', 'show', 'season')),
+    -- TMDB's id; a season's is `<show>/<number>`.
+    key          TEXT NOT NULL,
+    details_json TEXT NOT NULL,
+    PRIMARY KEY (kind, key)
+);
+"#;
 
 const V1: &str = r#"
 CREATE TABLE titles (

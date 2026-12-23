@@ -1,167 +1,194 @@
-//! The details of everything in the library, kept as JSON files: which title each folder was
-//! matched to (`matches`), and the details of `movies`, `shows` and `seasons` by TMDB's id.
+//! TMDB's answers about everything in the library, kept in the database: which title each
+//! folder was matched to, and the details of films, shows and seasons by TMDB's id.
 
 use super::describing::{FILM_VERSION, SHOW_VERSION};
 use super::Tmdb;
-use crate::disk::{read_map, save_map};
-use crate::library::folder::{tmeta, Catalog, Item, Kind};
+use crate::library::model::json_col;
+use crate::library::{fields, Library, LocalTitle, Result, TitleKind};
 use crate::unix_now;
+use rusqlite::{params, Connection, OptionalExtension};
 use shared::json::Value;
 use std::collections::{HashMap, HashSet};
 
 /// How often a show still airing has its details and seasons looked up again.
 const AIRING_RECHECK: f64 = 3.0 * 86400.0;
 
-/// What the files hold, or what is new for them.
-#[derive(Default)]
-struct Kept {
-    /// By the title's folder: TMDB's id, 0 when nothing fitted.
-    matches: HashMap<String, Value>,
-    movies: HashMap<String, Value>,
-    shows: HashMap<String, Value>,
-    /// By `<show>/<season>`.
-    seasons: HashMap<String, Value>,
+/// The fields of a title's details, in the order the apps get them.
+const FIELDS: &[&str] = &[
+    "tmdb", "title", "year", "overview", "tagline", "poster", "backdrop", "logo", "still",
+    "rating", "genres", "cast", "director", "music", "creator", "runtime", "cert", "date",
+    "studio", "status", "v",
+];
+
+/// TMDB's details as the apps get them.
+pub fn tmeta(v: &Value) -> Value {
+    fields(v, FIELDS)
 }
 
-fn chosen(id: i64, now: f64, by_hand: bool) -> Value {
-    let mut m = Value::obj();
-    m.push("id", id);
-    m.push("at", now);
-    if by_hand {
-        m.push("pinned", true);
+/// TMDB's id for a film's or show's folder: 0 when nothing fitted, None before it was looked up.
+pub(in crate::library) fn match_in(c: &Connection, folder: &str) -> Result<Option<i64>> {
+    let mut st = c.prepare_cached("SELECT tmdb_id FROM tmdb_matches WHERE folder = ?1")?;
+    Ok(st.query_row([folder], |r| r.get(0)).optional()?)
+}
+
+/// Only what a person chose replaces a match that is there.
+pub(in crate::library) fn keep_match_in(
+    c: &Connection,
+    folder: &str,
+    id: i64,
+    by_hand: bool,
+    at: f64,
+) -> Result<()> {
+    c.execute(
+        "INSERT INTO tmdb_matches (folder, tmdb_id, by_hand, at) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT (folder) DO UPDATE SET
+             tmdb_id = excluded.tmdb_id, by_hand = excluded.by_hand, at = excluded.at
+         WHERE excluded.by_hand",
+        params![folder, id, by_hand, at],
+    )?;
+    Ok(())
+}
+
+/// TMDB's details of a film or show by its id, or of a season by `<show>/<number>`.
+pub(in crate::library) fn details_in(
+    c: &Connection,
+    kind: TitleKind,
+    key: &str,
+) -> Result<Option<Value>> {
+    let sql = "SELECT details_json FROM tmdb_details WHERE kind = ?1 AND key = ?2";
+    let mut st = c.prepare_cached(sql)?;
+    let found = st.query_row([kind.as_str(), key], |r| json_col(r, 0));
+    Ok(found.optional()?.flatten())
+}
+
+pub(in crate::library) fn keep_details_in(
+    c: &Connection,
+    kind: TitleKind,
+    key: &str,
+    details: &Value,
+) -> Result<()> {
+    c.execute(
+        "INSERT OR REPLACE INTO tmdb_details (kind, key, details_json) VALUES (?1, ?2, ?3)",
+        [kind.as_str(), key, &details.to_json()],
+    )?;
+    Ok(())
+}
+
+impl Library {
+    pub(super) fn tmdb_details(&self, kind: TitleKind, key: &str) -> Result<Option<Value>> {
+        details_in(&self.lock(), kind, key)
     }
-    m
+
+    pub(super) fn keep_tmdb_details(&self, kind: TitleKind, key: &str, v: &Value) -> Result<()> {
+        keep_details_in(&self.lock(), kind, key, v)
+    }
+
+    /// The TMDB id each folder was matched to (0 when nothing fitted).
+    pub fn tmdb_matches(&self) -> Result<HashMap<String, i64>> {
+        let c = self.lock();
+        let mut st = c.prepare_cached("SELECT folder, tmdb_id FROM tmdb_matches")?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
 }
 
 impl Tmdb {
-    fn read(&self, what: &str) -> HashMap<String, Value> {
-        read_map(&self.dir.join(format!("{what}.json")))
-    }
-
-    /// Adds `new` to the files. Only what a person chose replaces a match that is there.
-    fn keep(&self, new: Kept) {
-        let _one_at_a_time = self.changing.lock().unwrap_or_else(|p| p.into_inner());
-        for (what, new) in [
-            ("movies", new.movies),
-            ("shows", new.shows),
-            ("seasons", new.seasons),
-            ("matches", new.matches),
-        ] {
-            if new.is_empty() {
-                continue;
-            }
-            let mut all = self.read(what);
-            for (key, value) in new {
-                if what != "matches" || value.get("pinned").is_some() || !all.contains_key(&key) {
-                    all.insert(key, value);
-                }
-            }
-            let _ = save_map(&self.dir.join(format!("{what}.json")), all);
-        }
-    }
-
-    /// Looks up what is missing or old for the films and shows in `catalog`, until `busy`.
-    /// Says how much is new.
-    pub(crate) fn sync(&self, catalog: &Catalog, busy: &dyn Fn() -> bool) -> usize {
-        let kept = Kept {
-            matches: self.read("matches"),
-            movies: self.read("movies"),
-            shows: self.read("shows"),
-            seasons: self.read("seasons"),
-        };
-        let mut new = Kept::default();
-        for &title in catalog.movies.iter().chain(&catalog.shows) {
+    /// Looks up what is missing or old for the films and shows in the library folder, until
+    /// `busy`. Says how much is new.
+    pub(crate) fn sync(&self, busy: &dyn Fn() -> bool) -> Result<usize> {
+        let mut new = 0;
+        for title in self.library.local_titles()? {
             if busy() {
                 break;
             }
-            let title = catalog.item(title);
-            if !title.folder().is_empty() {
-                self.sync_title(catalog, title, &kept, &mut new, busy);
-            }
+            new += self.sync_title(&title, busy)?;
         }
-        let count = new.matches.len() + new.movies.len() + new.shows.len() + new.seasons.len();
-        self.keep(new);
-        count
+        Ok(new)
     }
 
-    fn sync_title(
-        &self,
-        catalog: &Catalog,
-        title: &Item,
-        kept: &Kept,
-        new: &mut Kept,
-        busy: &dyn Fn() -> bool,
-    ) {
+    fn sync_title(&self, title: &LocalTitle, busy: &dyn Fn() -> bool) -> Result<usize> {
         let now = unix_now() as f64;
-        let id = match kept.matches.get(title.folder()) {
-            Some(m) => m.n("id") as i64,
+        let mut new = 0;
+        let known = match_in(&self.library.lock(), &title.folder)?;
+        let id = match known {
+            Some(id) => id,
             None => {
                 let Some(id) = self.find(title.kind, &title.title, title.year) else {
-                    return;
+                    return Ok(0);
                 };
-                let folder = title.folder().to_string();
-                new.matches.insert(folder, chosen(id, now, false));
+                keep_match_in(&self.library.lock(), &title.folder, id, false, now)?;
+                new += 1;
                 id
             }
         };
         if id <= 0 {
-            return;
+            return Ok(new);
         }
         let key = id.to_string();
-        if title.kind == Kind::Movie {
-            let known = new.movies.get(&key).or(kept.movies.get(&key));
+        let known = self.library.tmdb_details(title.kind, &key)?;
+        if title.kind == TitleKind::Movie {
             if known.is_none_or(|m| (m.n("v") as i64) < FILM_VERSION) {
-                new.movies.extend(self.film(id).map(|m| (key, m)));
+                new += self.keep(TitleKind::Movie, &key, self.film(id))?;
             }
-            return;
+            return Ok(new);
         }
-        let known = new.shows.get(&key).or(kept.shows.get(&key));
-        let airing = known.is_some_and(still_airing);
+        let airing = known.as_ref().is_some_and(still_airing);
         let old = |m: &Value| airing && now - m.n("at") > AIRING_RECHECK;
-        if known.is_none_or(|m| (m.n("v") as i64) < SHOW_VERSION || old(m)) {
-            new.shows.extend(self.show(id, now).map(|m| (key, m)));
+        if known.is_none_or(|m| (m.n("v") as i64) < SHOW_VERSION || old(&m)) {
+            new += self.keep(TitleKind::Show, &key, self.show(id, now))?;
         }
-        for &season in &title.seasons {
+        for n in title.seasons() {
             if busy() {
-                return;
+                break;
             }
-            let n = catalog.item(season).season;
             let key = format!("{id}/{n}");
-            let known = new.seasons.get(&key).or(kept.seasons.get(&key));
-            if known.is_none_or(old) {
-                let found = self.season(id, n, now);
-                new.seasons.extend(found.map(|m| (key, m)));
+            let known = self.library.tmdb_details(TitleKind::Season, &key)?;
+            if known.is_none_or(|m| old(&m)) {
+                new += self.keep(TitleKind::Season, &key, self.season(id, n, now))?;
             }
         }
+        Ok(new)
+    }
+
+    /// Keeps an answer, when there was one. Says how many that is.
+    fn keep(&self, kind: TitleKind, key: &str, answer: Option<Value>) -> Result<usize> {
+        let Some(details) = answer else { return Ok(0) };
+        self.library.keep_tmdb_details(kind, key, &details)?;
+        Ok(1)
     }
 
     /// Matches a folder to the title a person picked, for good.
-    pub fn pin(&self, folder: &str, kind: Kind, id: i64, seasons: &[i32]) -> Result<(), String> {
-        if folder.is_empty() || id <= 0 {
+    pub fn pin(&self, title: &LocalTitle, id: i64) -> std::result::Result<(), String> {
+        if id <= 0 {
             return Err("nothing to match".into());
         }
         let now = unix_now() as f64;
-        let mut new = Kept::default();
-        let (into, found) = match kind {
-            Kind::Movie => (&mut new.movies, self.film(id)),
-            _ => (&mut new.shows, self.show(id, now)),
+        let details = match title.kind {
+            TitleKind::Movie => self.film(id),
+            _ => self.show(id, now),
         };
-        into.insert(
-            id.to_string(),
-            found.ok_or("TMDB didn't answer; try again")?,
-        );
-        for &n in seasons {
-            let found = self.season(id, n, now);
-            new.seasons.extend(found.map(|m| (format!("{id}/{n}"), m)));
-        }
-        new.matches.insert(folder.into(), chosen(id, now, true));
-        self.keep(new);
-        Ok(())
+        let details = details.ok_or("TMDB didn't answer; try again")?;
+        let seasons = title.seasons().into_iter();
+        let seasons = seasons.map(|n| (n, self.season(id, n, now)));
+        let seasons: Vec<_> = seasons.collect();
+        let keep = || -> Result<()> {
+            let mut c = self.library.lock();
+            let tx = c.transaction()?;
+            keep_details_in(&tx, title.kind, &id.to_string(), &details)?;
+            for (n, season) in &seasons {
+                if let Some(season) = season {
+                    keep_details_in(&tx, TitleKind::Season, &format!("{id}/{n}"), season)?;
+                }
+            }
+            keep_match_in(&tx, &title.folder, id, true, now)?;
+            Ok(tx.commit()?)
+        };
+        keep().map_err(|e| e.to_string())
     }
 
     /// The details of a film that isn't in the library folder, by its id or else its name.
     pub fn movie_meta_for(&self, title: &str, year: i32, tmdb_id: Option<i64>) -> Option<Value> {
-        let find = |title: &str| self.find(Kind::Movie, title, year);
+        let find = |title: &str| self.find(TitleKind::Movie, title, year);
         let id = match tmdb_id.filter(|&id| id > 0) {
             Some(id) => id,
             None => match find(title)? {
@@ -173,57 +200,36 @@ impl Tmdb {
             return None;
         }
         let key = id.to_string();
-        let kept = self.read("movies").remove(&key);
+        let kept = self.library.tmdb_details(TitleKind::Movie, &key);
+        let kept = kept.ok().flatten();
         if let Some(m) = kept.filter(|m| m.n("v") as i64 >= FILM_VERSION) {
             return Some(tmeta(&m));
         }
         let m = self.film(id)?;
-        let details = tmeta(&m);
-        let mut new = Kept::default();
-        new.movies.insert(key, m);
-        self.keep(new);
-        Some(details)
+        // Not kept, it is only looked up again.
+        let _ = self.library.keep_tmdb_details(TitleKind::Movie, &key, &m);
+        Some(tmeta(&m))
     }
 
-    /// The TMDB id each folder was matched to (0 when nothing fitted).
-    pub fn matches(&self) -> HashMap<String, i64> {
-        let ids = self.read("matches").into_iter();
-        ids.map(|(folder, m)| (folder, m.n("id") as i64)).collect()
-    }
-
-    /// How many episodes TMDB says have aired that aren't in the library, by show item id.
-    /// Specials are left out.
-    pub fn missing(&self, catalog: &Catalog) -> HashMap<String, usize> {
-        let (matches, shows, seasons) = (self.matches(), self.read("shows"), self.read("seasons"));
+    /// How many episodes of a show in the library folder TMDB says have aired that aren't
+    /// there. Specials are left out.
+    pub fn missing(&self, show: &LocalTitle, id: i64) -> Result<usize> {
+        let details = |kind, key: &str| self.library.tmdb_details(kind, key);
+        let Some(told) = details(TitleKind::Show, &id.to_string())? else {
+            return Ok(0);
+        };
         let today = civil_date(unix_now());
-        let mut out = HashMap::new();
-        for &si in &catalog.shows {
-            let show = catalog.item(si);
-            let id = matches.get(show.folder()).copied().unwrap_or(0);
-            let Some(details) = shows.get(&id.to_string()) else {
-                continue;
-            };
-            let episodes = catalog.episodes_of(si);
-            let here: HashSet<(i32, i32)> = episodes
-                .iter()
-                .map(|&e| (catalog.item(e).season, catalog.item(e).episode))
-                .collect();
-            let numbered = details.get("seasons_tmdb").map(Value::arr);
-            let numbered = numbered.unwrap_or_default().iter();
-            let missing: usize = numbered
-                .filter(|s| s.n("n") > 0.0)
-                .map(|s| {
-                    let n = s.n("n") as i32;
-                    let known = seasons.get(&format!("{id}/{n}"));
-                    let aired = aired(details, s, known, &today);
-                    aired.iter().filter(|&&e| !here.contains(&(n, e))).count()
-                })
-                .sum();
-            if missing > 0 {
-                out.insert(show.id.clone(), missing);
+        let here: HashSet<(i32, i32)> = show.episodes.iter().copied().collect();
+        let mut missing = 0;
+        for s in told.get("seasons_tmdb").map(Value::arr).unwrap_or_default() {
+            let n = s.n("n") as i32;
+            if n > 0 {
+                let known = details(TitleKind::Season, &format!("{id}/{n}"))?;
+                let aired = aired(&told, s, known.as_ref(), &today);
+                missing += aired.iter().filter(|&&e| !here.contains(&(n, e))).count();
             }
         }
-        out
+        Ok(missing)
     }
 }
 
@@ -271,8 +277,11 @@ fn civil_date(secs: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::library::folder::Folder;
+    use crate::library::OldFiles;
     use std::io::{BufRead, BufReader, Write};
     use std::sync::atomic::Ordering;
+    use std::sync::Arc;
     use std::time::Duration;
 
     #[test]
@@ -283,7 +292,7 @@ mod tests {
     }
 
     #[test]
-    fn outage_never_caches_zero_in_matches_json() {
+    fn an_outage_says_nothing_about_a_title() {
         let dir = std::env::temp_dir().join(format!("tmdb-outage-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let root = dir.join("lib");
@@ -291,7 +300,9 @@ mod tests {
         let film = root.join("Movies/Skyline (2024)/Skyline (2024).mkv");
         std::fs::create_dir_all(film.parent().unwrap()).unwrap();
         std::fs::write(&film, [0u8; 32]).unwrap();
-        let cat = Catalog::scan(&root, Some(&state));
+        let library = Arc::new(Library::open_in_memory().unwrap());
+        let folder = Folder::read(&root);
+        library.sync_folder(&folder, &OldFiles::default()).unwrap();
 
         // Server that answers 503 Service Unavailable (transient outage).
         let ln = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -320,13 +331,13 @@ mod tests {
             }
         });
 
-        let tmdb = Tmdb::new(&state, "made-up-key".into())
+        let tmdb = Tmdb::new(&state, "made-up-key".into(), library.clone())
             .with_bases(format!("http://{addr}/3"), format!("http://{addr}/img"));
-        assert_eq!(tmdb.sync(&cat, &|| false), 0);
+        assert_eq!(tmdb.sync(&|| false).unwrap(), 0);
         assert!(tmdb.take_failures() >= 1);
         assert!(
-            tmdb.matches().is_empty(),
-            "outage must NOT write id=0 to matches.json"
+            library.tmdb_matches().unwrap().is_empty(),
+            "an outage must not be kept as \"no such title\""
         );
         stop.store(true, Ordering::Relaxed);
         let _ = srv.join();

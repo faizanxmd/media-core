@@ -4,7 +4,7 @@
 
 use crate::util::Library;
 use server::library::folder::path_id;
-use server::pictures::markers;
+use server::library::{markers, Edition, Heard};
 use server::{Config, Server};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -142,24 +142,27 @@ fn episodes_get_markers_while_films_and_chaptered_episodes_are_skipped() {
     let core = Server::bind("127.0.0.1:0", cfg).unwrap().spawn();
     let app = core.app();
 
-    assert!(!state.join("markers.json").exists());
-    let state = state.join("v2");
+    let heard = |rel: &str| -> Option<Heard> {
+        let videos = app.library.local_videos().unwrap();
+        videos.into_iter().find(|v| v.rel == rel).unwrap().heard
+    };
+    let edition = |rel: &str| -> Edition {
+        let found = app.library.by_app_id(&path_id(rel)).unwrap().unwrap();
+        found.edition.unwrap()
+    };
     // Busy: immediately yields with more=true and caches nothing.
     let busy_pass = app.detect_markers(&|| true, Duration::from_secs(600));
     assert_eq!(busy_pass.done, 0);
     assert!(busy_pass.more);
-    assert!(markers::load(&state).is_empty());
+    assert_eq!(heard(lone), None);
 
     // Idle: processes the 3 season episodes + the 1 lone episode (4 total); skips the movie and chaptered episode.
     let pass = app.detect_markers(&|| false, Duration::from_secs(600));
     assert_eq!(pass.done, 4);
     assert!(!pass.more);
 
-    let cat = app.catalog();
     for (k, &(at, len)) in eps.iter().enumerate() {
-        let it = cat
-            .get(&path_id(&format!("{season}/Show - S01E0{}.mkv", k + 1)))
-            .unwrap();
+        let it = edition(&format!("{season}/Show - S01E0{}.mkv", k + 1));
         let (a, b) = it
             .intro
             .unwrap_or_else(|| panic!("episode {}: no intro", k + 1));
@@ -183,7 +186,7 @@ fn episodes_get_markers_while_films_and_chaptered_episodes_are_skipped() {
             k + 1
         );
     }
-    let l = cat.get(&path_id(lone)).unwrap();
+    let l = edition(lone);
     assert_eq!(l.intro, None);
     let (a, b) = l.credits.expect("lone episode rolling credits");
     assert!(
@@ -192,23 +195,23 @@ fn episodes_get_markers_while_films_and_chaptered_episodes_are_skipped() {
     );
 
     // Movie was never scanned.
-    let f = cat.get(&path_id(film)).unwrap();
+    let f = edition(film);
     assert_eq!(f.intro, None);
     assert_eq!(f.credits, None);
-    assert!(!markers::load(&state).contains_key(&lib.root.join(film).to_string_lossy().to_string()));
+    assert_eq!(heard(film), None);
 
-    // Chaptered episode kept its chapters and was never written to markers.json.
-    let ch = cat.get(&path_id(chap_rel)).unwrap();
+    // Chaptered episode kept its chapters and was never listened to.
+    let ch = edition(chap_rel);
     assert_eq!(ch.intro, Some((5.0, 35.0)));
     assert_eq!(ch.credits, Some((50.0, 60.0)));
-    assert!(!markers::load(&state).contains_key(&chap_path.to_string_lossy().to_string()));
+    assert_eq!(heard(chap_rel), None);
 
-    // Kept: the next pass listens to nothing, and a fresh catalog has the same markers.
-    assert!(state.join("markers.json").is_file());
+    // Kept: the next pass listens to nothing, and reading the folder again changes nothing.
+    assert!(heard(lone).is_some());
     let again = app.detect_markers(&|| false, Duration::from_secs(600));
     assert_eq!(again.done, 0);
-    let fresh = server::library::folder::Catalog::scan(&lib.root, state.parent());
-    assert_eq!(fresh.get(&path_id(lone)).unwrap().credits, l.credits);
+    app.refresh(true);
+    assert_eq!(edition(lone).credits, l.credits);
 
     // A new episode: it is listened to, and the others compared with it once more.
     let rel = format!("{season}/Show - S01E04.mkv");
@@ -222,11 +225,6 @@ fn episodes_get_markers_while_films_and_chaptered_episodes_are_skipped() {
     app.refresh(true);
     let more = app.detect_markers(&|| false, Duration::from_secs(600));
     assert!(more.done >= 1);
-    let (a, _) = app
-        .catalog()
-        .get(&path_id(&rel))
-        .unwrap()
-        .intro
-        .expect("new intro");
+    let (a, _) = edition(&rel).intro.expect("new intro");
     assert!(near(a, 9.0, 1.0), "new episode's intro from {a}");
 }

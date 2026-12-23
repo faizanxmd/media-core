@@ -4,28 +4,28 @@
 use crate::app::App;
 use crate::doors::ask::{done, done_with, list, map, refuse, say, say_value};
 use crate::doors::ask::{Answer, Ask, Refusal};
-use crate::library::folder::{Catalog, Item, Kind};
 use crate::library::tmdb::Tmdb;
+use crate::library::{self, LocalTitle, TitleKind};
 use crate::saving::deleting;
 use crate::saving::jobs::Job;
 use shared::json::Value;
+use std::collections::HashMap;
 
 // The library's titles, their editions and copies.
 
 /// Every title, and for those with files in the folder what they are there (`on_server`).
 pub fn titles(ask: &Ask) -> Answer {
-    let folder = ask.app.catalog();
-    let on_server = on_server(ask.app, &folder);
-    let mut titles = ask
-        .app
-        .library
-        .titles_for_manager(ask.profile().as_deref())
-        .map_err(|e| (500, e.to_string()))?;
+    let (app, lib) = (ask.app, &ask.app.library);
+    app.look_for_changes();
+    let here = lib.local_titles()?;
+    let here: HashMap<&str, &LocalTitle> = here.iter().map(|t| (t.app_id.as_str(), t)).collect();
+    let matches = lib.tmdb_matches()?;
+    let mut titles = lib.titles_for_manager(ask.profile().as_deref())?;
     for t in &mut titles {
         let ids = t.get("v1_ids").map(Value::arr).unwrap_or_default();
-        let here = ids.iter().find_map(|id| folder.get(id.str()?));
-        if let Some(it) = here.filter(|it| matches!(it.kind, Kind::Movie | Kind::Show)) {
-            t.push("on_server", on_server(it));
+        if let Some(&it) = ids.iter().find_map(|id| here.get(id.str()?)) {
+            let matched = matches.get(&it.folder).copied();
+            t.push("on_server", on_server(app, it, matched)?);
         }
     }
     say(vec![("titles", titles.into())])
@@ -34,34 +34,34 @@ pub fn titles(ask: &Ask) -> Answer {
 /// What a film or show of the folder is called and weighs, whether TMDB matched it (`ok`,
 /// `none` when nothing fitted, `pending` before the first lookup, `off` without a TMDB key),
 /// and how many of its episodes that aired aren't here.
-fn on_server(app: &App, folder: &Catalog) -> impl Fn(&Item) -> Value {
-    let tmdb = app.tmdb.as_ref();
-    let known = tmdb.map(|t| (t.matches(), t.missing(folder)));
-    move |it| {
-        let (matched, missing) = match &known {
-            None => ("off", 0),
-            Some((matches, missing)) => {
-                let matched = match matches.get(it.folder()) {
-                    Some(&id) if id > 0 => "ok",
-                    Some(_) => "none",
-                    None => "pending",
-                };
-                (matched, missing.get(&it.id).copied().unwrap_or(0))
-            }
-        };
-        map(vec![
-            ("id", it.id.as_str().into()),
-            ("title", it.title.as_str().into()),
-            ("size", it.size.into()),
-            ("match", matched.into()),
-            ("missing", missing.into()),
-        ])
-    }
+fn on_server(app: &App, it: &LocalTitle, matched: Option<i64>) -> library::Result<Value> {
+    let (state, missing) = match (&app.tmdb, matched) {
+        (None, _) => ("off", 0),
+        (_, None) => ("pending", 0),
+        (Some(tmdb), Some(id)) if id > 0 => match it.kind {
+            TitleKind::Show => ("ok", tmdb.missing(it, id)?),
+            _ => ("ok", 0),
+        },
+        _ => ("none", 0),
+    };
+    Ok(map(vec![
+        ("id", it.app_id.as_str().into()),
+        ("title", it.title.as_str().into()),
+        ("size", it.size.into()),
+        ("match", state.into()),
+        ("missing", missing.into()),
+    ]))
+}
+
+/// The film or show in the library folder with this id.
+fn in_folder(app: &App, id: &str) -> library::Result<Option<LocalTitle>> {
+    let titles = app.library.local_titles()?;
+    Ok(titles.into_iter().find(|t| t.app_id == id))
 }
 
 pub fn rescan(ask: &Ask) -> Answer {
     ask.app.refresh(true);
-    done_with(vec![("items", ask.app.catalog().len().into())])
+    done_with(vec![("items", ask.app.library_items().into())])
 }
 
 pub fn delete_item(ask: &Ask) -> Answer {
@@ -85,15 +85,13 @@ pub fn match_title(ask: &Ask) -> Answer {
     let b = ask.json()?;
     let app = ask.app;
     let tmdb = tmdb(app, "TMDB has no key")?;
-    let c = app.catalog();
-    let Some(it) = c.get(b.s("id")) else {
-        return refuse(404, "item not found");
+    let Some(it) = in_folder(app, b.s("id"))? else {
+        return match app.library.by_app_id(b.s("id"))? {
+            Some(_) => refuse(400, "only films and shows on the server are matched"),
+            None => refuse(404, "item not found"),
+        };
     };
-    if !matches!(it.kind, Kind::Movie | Kind::Show) {
-        return refuse(400, "only films and shows are matched");
-    }
-    let seasons: Vec<i32> = it.seasons.iter().map(|&s| c.item(s).season).collect();
-    tmdb.pin(it.folder(), it.kind, b.n("tmdb") as i64, &seasons)
+    tmdb.pin(&it, b.n("tmdb") as i64)
         .map_err(|why| (502, why))?;
     app.refresh(true);
     let item = app
@@ -120,10 +118,12 @@ pub fn tmdb_details(ask: &Ask) -> Answer {
 /// TMDB's candidates.
 pub fn tmdb_search(ask: &Ask) -> Answer {
     let tmdb = tmdb(ask.app, "TMDB has no key")?;
-    let c = ask.app.catalog();
-    let of = ask.query("id").and_then(|id| c.get(id));
+    let of = ask.query("id").map(|id| ask.app.library.by_app_id(id));
+    let of = of.transpose()?.flatten().map(|f| f.title);
     let asked = ask.query("q").filter(|q| !q.trim().is_empty());
-    let q = asked.or(of.map(|it| it.title.as_str())).unwrap_or("");
+    let q = asked
+        .or(of.as_ref().map(|it| it.title.as_str()))
+        .unwrap_or("");
     if q.trim().is_empty() {
         return refuse(400, "q is required");
     }
@@ -131,14 +131,14 @@ pub fn tmdb_search(ask: &Ask) -> Answer {
         Some("smart") => return list("results", &smart_search(ask.app, tmdb, q), Value::clone),
         Some("multi") => ("multi", tmdb.search_multi(q)),
         asked => {
-            let kind = match (asked, of) {
-                (Some("movie"), _) => Kind::Movie,
-                (Some("show"), _) => Kind::Show,
+            let kind = match (asked, &of) {
+                (Some("movie"), _) => TitleKind::Movie,
+                (Some("show"), _) => TitleKind::Show,
                 (_, Some(it)) => it.kind,
-                _ => Kind::Movie,
+                _ => TitleKind::Movie,
             };
             let year = ask.query("year").and_then(|y| y.parse().ok()).unwrap_or(0);
-            (kind.name(), tmdb.search(kind, q, year))
+            (kind.as_str(), tmdb.search(kind, q, year))
         }
     };
     let Some(results) = results else {

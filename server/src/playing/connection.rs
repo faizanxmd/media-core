@@ -106,9 +106,8 @@ fn serve(shared: &Arc<Shared>, conn: u64, sock: &TcpStream) -> Result<()> {
     let plays = &app.journal.plays;
     plays.opened(conn, None, &path, &attempt);
     // Apps ask by a title's id: its file says more.
-    let catalog = app.catalog();
-    let known = catalog.get(path.trim_start_matches('/'));
-    shared.film_is(conn, known.map_or(path.clone(), |title| title.rel.clone()));
+    let known = app.library.local_rel(path.trim_start_matches('/'));
+    shared.film_is(conn, known.ok().flatten().unwrap_or_else(|| path.clone()));
     let from = sock.peer_addr()?.ip();
     let opened = who_is_it(shared, conn, &auth, from).and_then(|device| {
         let film = app.film(app.place(&path)?);

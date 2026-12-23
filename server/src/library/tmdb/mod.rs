@@ -1,19 +1,23 @@
 //! What TMDB knows about films and shows: names, texts, artwork, episodes.
 //!
 //! `searching` finds a title, `describing` turns TMDB's answers into the details the apps show,
-//! and `keeping` holds on to those of everything in the library.
+//! and `keeping` holds on to those of everything in the library. Artwork is kept as files.
 
 mod describing;
 mod keeping;
 mod searching;
 
+pub use keeping::tmeta;
+pub(super) use keeping::{details_in, keep_details_in, keep_match_in, match_in};
+
+use super::Library;
 use crate::disk::save_whole;
 use crate::web;
 use shared::json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 /// How long what somebody looked up is remembered, and how much of it.
@@ -21,13 +25,13 @@ const REMEMBER: Duration = Duration::from_secs(3600);
 const REMEMBER_AT_MOST: usize = 256;
 
 pub struct Tmdb {
-    /// `<state>/tmdb`: the details of the library's titles (`keeping`), and the artwork.
-    dir: PathBuf,
+    /// Its details are kept here (`keeping`).
+    library: Arc<Library>,
+    /// The artwork: `<state>/tmdb/img`.
+    artwork: PathBuf,
     key: String,
     api_base: String,
     img_base: String,
-    /// Held while a file in `dir` is changed, never while waiting for TMDB.
-    changing: Mutex<()>,
     /// Requests that got no answer since `take_failures` last looked.
     failures: AtomicUsize,
     /// Answers for the web page, by what was asked.
@@ -35,13 +39,13 @@ pub struct Tmdb {
 }
 
 impl Tmdb {
-    pub fn new(state_dir: &Path, key: String) -> Tmdb {
+    pub fn new(state_dir: &Path, key: String, library: Arc<Library>) -> Tmdb {
         Tmdb {
-            dir: state_dir.join("tmdb"),
+            library,
+            artwork: state_dir.join("tmdb/img"),
             key,
             api_base: "https://api.themoviedb.org/3".into(),
             img_base: "https://image.tmdb.org/t/p".into(),
-            changing: Mutex::default(),
             failures: AtomicUsize::new(0),
             lately: Mutex::default(),
         }
@@ -61,7 +65,7 @@ impl Tmdb {
 
     /// A picture's file here, fetched the first time.
     pub fn fetch_image(&self, size: &str, file: &str) -> Option<PathBuf> {
-        let kept = self.dir.join("img").join(format!("{size}_{file}"));
+        let kept = self.artwork.join(format!("{size}_{file}"));
         if !kept.is_file() {
             let url = format!("{}/{size}/{file}", self.img_base);
             let bytes = web::ask(&url).answer().ok().filter(|b| !b.is_empty())?;

@@ -2,18 +2,18 @@
 //! is told that it is gone.
 
 use crate::app::App;
-use crate::library::folder::{ext, Catalog, Item, Kind, Sub, VIDEO_EXT};
-use crate::library::StorageKind;
+use crate::library::folder::{ext, VIDEO_EXT};
+use crate::library::{Library, LocalVideo, MediaFile, StorageKind, TitleKind};
 use crate::saving::{broken, no, Refused};
+use shared::json::Value;
 use std::path::{Path, PathBuf};
 
 /// A whole film, show, season or episode.
 pub fn delete(app: &App, id: &str) -> Result<(), Refused> {
-    let done = delete_item(&app.root, &app.catalog(), id);
+    let done = delete_item(&app.root, &app.library, id);
     // Part of a show may be gone even if the rest couldn't go.
     stop_deleted(app);
-    done?;
-    app.markers.remove(id);
+    done?.iter().for_each(|id| app.markers.remove(id));
     app.refresh(true);
     Ok(())
 }
@@ -41,12 +41,7 @@ pub fn delete_copy(app: &App, file_id: &str, even_the_last: bool) -> Result<(), 
         (_, Some(r)) => app.root.join(r),
         _ => return no(409, "This copy's place on the server isn't known"),
     };
-    let real = path.canonicalize().ok();
-    let is_it = |f: &PathBuf| f.canonicalize().ok() == real;
-    let catalog = app.catalog();
-    let mut items = catalog.items().iter();
-    let known = items.find(|it| it.file.as_ref().is_some_and(is_it));
-    delete_file(&app.root, &path, known.map_or(&[], |it| &it.subs))?;
+    delete_file(&app.root, &path, &subtitles(&file))?;
     stop_deleted(app);
     app.refresh(true);
     Ok(())
@@ -57,29 +52,54 @@ fn stop_deleted(app: &App) {
     app.activity.stop(|s| !s.cloud && gone(&s.file_key));
 }
 
-fn delete_item(root: &Path, catalog: &Catalog, id: &str) -> Result<(), Refused> {
-    let Some(it) = catalog.get(id) else {
+/// Deletes what the id names from the library folder. Returns the ids of the videos that went.
+fn delete_item(root: &Path, library: &Library, id: &str) -> Result<Vec<String>, Refused> {
+    let found = library.by_app_id(id).map_err(broken)?;
+    // Only what has a path has a place in the folder.
+    let named = found.and_then(|f| Some((f.title.kind, f.alias.rel_path?)));
+    let Some((kind, rel)) = named else {
         return no(404, "item not found");
     };
-    let file = |it: &Item| match &it.file {
-        Some(f) => delete_file(root, f, &it.subs),
-        None => no(404, "file not found"),
+    let mut videos = library.local_videos().map_err(broken)?;
+    // A season is named `<show's folder>#s<number>`.
+    let season = |v: &LocalVideo| rel == format!("{}#s{}", v.folder(), v.season);
+    videos.retain(|v| match kind {
+        TitleKind::Show => v.folder() == rel,
+        TitleKind::Season => season(v),
+        TitleKind::Movie | TitleKind::Episode => v.rel == rel,
+    });
+    let Some(first) = videos.first() else {
+        return no(404, "item not found");
     };
-    let folder = root.join(it.folder());
-    match it.kind {
-        Kind::Episode => file(it),
+    let folder = root.join(first.folder());
+    let whole_folder = match kind {
+        TitleKind::Show => true,
+        TitleKind::Movie => folder.is_dir() && !holds_another(&folder, &first.path),
         // Only its episodes: a show may have all its seasons in one folder.
-        Kind::Season => it.eps.iter().try_for_each(|&e| file(catalog.item(e))),
-        Kind::Show => delete_folder(root, &folder),
-        Kind::Movie if folder.is_dir() && !holds_another(&folder, it) => {
-            delete_folder(root, &folder)
+        TitleKind::Season | TitleKind::Episode => false,
+    };
+    if whole_folder {
+        delete_folder(root, &folder)?;
+    } else {
+        for v in &videos {
+            let file = library.get_file(&v.file_id).map_err(broken)?;
+            let subs = file.as_ref().map(subtitles).unwrap_or_default();
+            delete_file(root, &v.path, &subs)?;
         }
-        Kind::Movie => file(it),
     }
+    Ok(videos.iter().map(LocalVideo::app_id).collect())
+}
+
+/// The subtitles beside a file.
+fn subtitles(file: &MediaFile) -> Vec<PathBuf> {
+    let subs = file.manifest.as_ref().and_then(|m| m.get("subs"));
+    let subs = subs.map(Value::arr).unwrap_or_default().iter();
+    let paths = subs.map(|s| s.s("file")).filter(|p| !p.is_empty());
+    paths.map(PathBuf::from).collect()
 }
 
 /// Another film is in this film's folder. Its samples, trailers and other extras are not.
-fn holds_another(folder: &Path, film: &Item) -> bool {
+fn holds_another(folder: &Path, film: &Path) -> bool {
     let entries = std::fs::read_dir(folder).into_iter().flatten().flatten();
     entries.into_iter().any(|e| {
         let (path, name) = (e.path(), e.file_name());
@@ -89,7 +109,7 @@ fn holds_another(folder: &Path, film: &Item) -> bool {
         }
         let is_video = VIDEO_EXT.contains(&ext(&name).as_str());
         let stem = name.rsplit_once('.').map_or(&*name, |(stem, _)| stem);
-        is_video && film.file.as_ref() != Some(&path) && !is_extra(stem)
+        is_video && film != path && !is_extra(stem)
     })
 }
 
@@ -132,7 +152,7 @@ fn delete_folder(root: &Path, folder: &Path) -> Result<(), Refused> {
 }
 
 /// Deletes one video in the library, its subtitles, and folders left empty.
-fn delete_file(root: &Path, file: &Path, subs: &[Sub]) -> Result<(), Refused> {
+fn delete_file(root: &Path, file: &Path, subs: &[PathBuf]) -> Result<(), Refused> {
     let file = inside(root, file)?;
     let subs: Vec<_> = subs
         .iter()
@@ -140,7 +160,7 @@ fn delete_file(root: &Path, file: &Path, subs: &[Sub]) -> Result<(), Refused> {
         .collect();
     std::fs::remove_file(&file).map_err(broken)?;
     for sub in subs {
-        if let Ok(sub) = inside(root, &sub.file) {
+        if let Ok(sub) = inside(root, sub) {
             let _ = std::fs::remove_file(sub);
         }
     }
@@ -155,12 +175,12 @@ fn delete_file(root: &Path, file: &Path, subs: &[Sub]) -> Result<(), Refused> {
 }
 
 /// "Dune.Part.Two.en.srt" also starts like "Dune.mkv", but is "Dune.Part.Two.mkv"'s.
-fn belongs_to_another(sub: &Sub, video: &Path) -> bool {
+fn belongs_to_another(sub: &Path, video: &Path) -> bool {
     let stem = |p: &Path| p.file_stem().map(|s| format!("{}.", s.to_string_lossy()));
     let (Some(own), Some(folder)) = (stem(video), video.parent()) else {
         return false;
     };
-    let name = sub.file.file_name().unwrap_or_default().to_string_lossy();
+    let name = sub.file_name().unwrap_or_default().to_string_lossy();
     let beside = std::fs::read_dir(folder).into_iter().flatten().flatten();
     beside.map(|e| e.path()).any(|p| {
         let is_video = VIDEO_EXT.contains(&ext(&p.to_string_lossy()).as_str());
@@ -172,17 +192,22 @@ fn belongs_to_another(sub: &Sub, video: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::saving::tests::Folder;
+    use crate::library::folder::Folder;
+    use crate::library::OldFiles;
+    use crate::saving::tests::Folder as Lib;
 
-    fn delete(lib: &Folder, title: &str) {
-        let catalog = Catalog::scan(&lib.0, None);
-        let film = catalog.items().iter().find(|it| it.title == title);
-        delete_item(&lib.0, &catalog, &film.unwrap().id).unwrap();
+    fn delete(lib: &Lib, title: &str) {
+        let library = Library::open_in_memory().unwrap();
+        let folder = Folder::read(&lib.0);
+        library.sync_folder(&folder, &OldFiles::default()).unwrap();
+        let titles = library.local_titles().unwrap();
+        let film = titles.iter().find(|t| t.title == title).unwrap();
+        delete_item(&lib.0, &library, &film.app_id).unwrap();
     }
 
     #[test]
     fn only_the_film_goes_when_another_is_in_its_folder() {
-        let lib = Folder::new("two-films");
+        let lib = Lib::new("two-films");
         lib.put("Movies/Dune/Dune.mkv", 300);
         lib.put("Movies/Dune/Dune.en.srt", 5);
         lib.put("Movies/Dune/Dune.Part.Two.mkv", 200);

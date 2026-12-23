@@ -1,4 +1,4 @@
-//! What the `core://` server and the apps' API share: the library's catalog, watch progress,
+//! What the `core://` server and the apps' API share: the library, watch progress,
 //! who may come in, and the server's name.
 //!
 //! What the server saves is in `<state>/v2/`: the library's database (`library.db`), the scrub
@@ -12,12 +12,12 @@ use crate::choosing::Choosing;
 use crate::doors::auth::Auth;
 use crate::doors::pairing::Pairing;
 use crate::journal::{problems::Problems, Journal};
-use crate::library::folder::{signature, Catalog};
+use crate::library::folder::{signature, Folder};
+use crate::library::markers::{Markers, Pass};
 use crate::library::media_info::AspectPass;
 use crate::library::profiles::{Profiles, DEFAULT_ID};
 use crate::library::tmdb::Tmdb;
-use crate::library::Library;
-use crate::pictures::markers::{Markers, Pass};
+use crate::library::{Library, LocalTitle, OldFiles};
 use crate::pictures::worker::ScrubPictures;
 use crate::playing::activity::ActivityGate;
 use crate::saving::jobs::{Job, Jobs};
@@ -26,7 +26,7 @@ use crate::torbox::TorBox;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use streaming::{Streamer, StreamerConfig};
 
@@ -113,26 +113,23 @@ impl CacheSettings {
     }
 }
 
-struct CatalogState {
+/// Keeps the library database up to date with the library folder.
+struct FolderWatch {
     root: PathBuf,
-    state: Option<PathBuf>,
-    catalog: RwLock<Arc<Catalog>>,
-    /// The library's signature at the last scan, and when it was last looked at.
+    /// The folder's signature when it was last read, and when it was last looked at.
     looked: Mutex<(u64, Instant)>,
-    /// Serialises library rescans so concurrent refreshes never race on `mediainfo.json`
-    /// or overwrite a newer catalog with an older scan.
-    scan_mu: Mutex<()>,
-    /// Prevents spawning duplicate background refresh threads when `catalog()` sees a stale stamp.
+    /// One reading at a time, so an older one never overwrites a newer.
+    reading: Mutex<()>,
+    /// A look in the background is under way.
     refreshing: AtomicBool,
-    /// The library database, brought up to date after every scan.
     library: Arc<Library>,
     problems: Arc<Problems>,
     markers: Arc<Markers>,
 }
 
-impl CatalogState {
-    fn refresh_with_guard(&self, always: bool) {
-        let sig = signature(&self.root, self.state.as_deref());
+impl FolderWatch {
+    fn refresh_now(&self, always: bool) {
+        let sig = signature(&self.root);
         {
             let mut l = self.looked.lock().unwrap_or_else(|p| p.into_inner());
             l.1 = Instant::now();
@@ -141,25 +138,35 @@ impl CatalogState {
             }
             l.0 = sig;
         }
-        let fresh = Arc::new(Catalog::scan(&self.root, self.state.as_deref()));
-        *self.catalog.write().unwrap_or_else(|p| p.into_inner()) = fresh.clone();
-        sync_local(&self.library, &fresh, &self.problems, &self.markers);
+        self.read(&OldFiles::default());
     }
 
-    fn refresh_sync(&self, always: bool) {
-        let _scan = self.scan_mu.lock().unwrap_or_else(|p| p.into_inner());
-        self.refresh_with_guard(always);
+    /// Brings what is in the folder now into the database.
+    fn read(&self, old: &OldFiles) {
+        match self.library.sync_folder(&Folder::read(&self.root), old) {
+            Ok(report) => wake_for_new_files(&self.markers, &report),
+            Err(e) => self.problems.add(
+                "library",
+                format!("Couldn't update the library database: {e}"),
+            ),
+        }
     }
 
-    fn try_refresh(&self, always: bool) -> bool {
-        let Ok(_scan) = self.scan_mu.try_lock() else {
+    fn refresh(&self, always: bool) {
+        let _one_at_a_time = self.reading.lock().unwrap_or_else(|p| p.into_inner());
+        self.refresh_now(always);
+    }
+
+    /// Looks for changes, unless the folder is being read right now.
+    fn try_refresh(&self) -> bool {
+        let Ok(_one_at_a_time) = self.reading.try_lock() else {
             return false;
         };
-        self.refresh_with_guard(always);
+        self.refresh_now(false);
         true
     }
 
-    fn kick_background_refresh(self: &Arc<Self>) {
+    fn refresh_in_background(self: &Arc<Self>) {
         if self
             .refreshing
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -167,18 +174,18 @@ impl CatalogState {
         {
             return;
         }
-        let cat = self.clone();
+        let watch = self.clone();
         let spawned = std::thread::Builder::new()
             .name("core-engine-scan".into())
             .spawn(move || {
-                struct Reset(Arc<CatalogState>);
+                struct Reset(Arc<FolderWatch>);
                 impl Drop for Reset {
                     fn drop(&mut self) {
                         self.0.refreshing.store(false, Ordering::Release);
                     }
                 }
-                let _reset = Reset(cat.clone());
-                let _ = cat.try_refresh(false);
+                let _reset = Reset(watch.clone());
+                watch.try_refresh();
             });
         if spawned.is_err() {
             self.refreshing.store(false, Ordering::Release);
@@ -186,21 +193,8 @@ impl CatalogState {
     }
 }
 
-/// Brings the library folder's catalog into the library database.
-fn sync_local(library: &Library, catalog: &Catalog, problems: &Problems, markers: &Markers) {
-    match library.sync_local_catalog(catalog) {
-        Ok(report) => wake_for_new_files(markers, &report),
-        Err(e) => {
-            problems.add(
-                "library",
-                format!("Couldn't update the library database: {e}"),
-            );
-        }
-    }
-}
-
 /// The same worker prepares thumbnails, aspect ratios and episode markers.
-/// Wake only after import commits. Repeated catalog reads must not keep it busy.
+/// Wake only after import commits. Reading the folder again must not keep it busy.
 fn wake_for_new_files(markers: &Markers, report: &crate::library::SyncReport) {
     if report.files_created > 0 {
         markers.nudge();
@@ -243,32 +237,14 @@ pub struct App {
     pub cache: Option<Streamer>,
     /// Which releases there are, which the owner likes, and what is in them.
     pub choosing: Choosing,
-    cat: Arc<CatalogState>,
+    folder: Arc<FolderWatch>,
     aspect_lock: Mutex<()>,
     torbox_synced: Mutex<Option<Instant>>,
 }
 
 impl App {
     /// Reads the library and the state folder.
-    pub fn new(
-        root: &Path,
-        state: Option<PathBuf>,
-        auth: Auth,
-        name: String,
-        tmdb: Option<Arc<Tmdb>>,
-    ) -> App {
-        if let Some(st) = &state {
-            for name in ["markers.json", "mediainfo.json"] {
-                let target = st.join("v2").join(name);
-                if !target.exists() {
-                    if let Ok(data) = std::fs::read(st.join(name)) {
-                        let _ = crate::disk::save_whole(&target, &data);
-                    }
-                }
-            }
-        }
-        let sig = signature(root, state.as_deref());
-        let catalog = Catalog::scan(root, state.as_deref());
+    pub fn new(root: &Path, state: Option<PathBuf>, auth: Auth, name: String) -> App {
         let markers = Arc::new(Markers::new(
             state.as_ref().map(|s| s.join("v2")).as_deref(),
         ));
@@ -276,7 +252,22 @@ impl App {
         let journal = Journal::open(state.as_deref());
         let problems = journal.problems.clone();
         let library = Arc::new(open_library(state.as_deref(), &problems));
-        sync_local(&library, &catalog, &problems, &markers);
+        if let Some(Err(e)) = state.as_ref().map(|s| library.bring_in_old_tmdb(s)) {
+            problems.add(
+                "library",
+                format!("Couldn't bring in TMDB's old answers: {e}"),
+            );
+        }
+        let folder = FolderWatch {
+            root: root.to_path_buf(),
+            looked: Mutex::new((signature(root), Instant::now())),
+            reading: Mutex::default(),
+            refreshing: AtomicBool::new(false),
+            library: library.clone(),
+            problems: problems.clone(),
+            markers: markers.clone(),
+        };
+        folder.read(&state.as_deref().map(OldFiles::read).unwrap_or_default());
         let profiles = Profiles::load(state.as_deref(), library.clone());
         for (dir, profile) in state
             .iter()
@@ -302,7 +293,7 @@ impl App {
             name,
             auth,
             pairing: Pairing::new(setup_path),
-            tmdb,
+            tmdb: None,
             torbox: None,
             ai: None,
             jobs,
@@ -324,17 +315,7 @@ impl App {
                 )),
                 looks: Default::default(),
             },
-            cat: Arc::new(CatalogState {
-                root: root.to_path_buf(),
-                state,
-                catalog: RwLock::new(Arc::new(catalog)),
-                looked: Mutex::new((sig, Instant::now())),
-                scan_mu: Mutex::new(()),
-                refreshing: AtomicBool::new(false),
-                library,
-                markers,
-                problems,
-            }),
+            folder: Arc::new(folder),
             aspect_lock: Mutex::new(()),
             torbox_synced: Mutex::new(None),
         }
@@ -372,17 +353,6 @@ impl App {
     /// `<state>/v2`, where all state lives now.
     pub fn v2_dir(&self) -> Option<PathBuf> {
         self.state.as_ref().map(|s| s.join("v2"))
-    }
-
-    /// Brings the library folder's current catalog into the library database now.
-    pub fn sync_library(&self) {
-        let cat = self
-            .cat
-            .catalog
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
-        sync_local(&self.library, &cat, &self.journal.problems, &self.markers);
     }
 
     /// Brings the TorBox account's videos into the library database, as
@@ -476,13 +446,13 @@ impl App {
         false
     }
 
-    /// Fetches missing TMDB metadata for the current catalog and refreshes it when updated.
+    /// Fetches missing TMDB metadata for the library folder, and shows it.
     pub fn sync_tmdb(&self) -> usize {
         let Some(tmdb) = &self.tmdb else {
             return 0;
         };
-        let cat = self.catalog();
-        let n = tmdb.sync(&cat, &self.activity.yield_check());
+        let n = tmdb.sync(&self.activity.yield_check());
+        let n = self.or_say(n);
         if n > 0 {
             self.refresh(true);
         }
@@ -498,12 +468,19 @@ impl App {
         n
     }
 
-    /// The current cached catalog. Never blocks incoming HTTP or `core://` playback requests
-    /// on a library scan: when the last check is stale (`LOOK_EVERY`), kicks a background
-    /// refresh if none is running and returns the cached snapshot immediately.
-    pub fn catalog(&self) -> Arc<Catalog> {
+    /// Background work the database wouldn't take is on the list of problems, and done later.
+    fn or_say<T: Default>(&self, done: crate::library::Result<T>) -> T {
+        done.unwrap_or_else(|e| {
+            self.journal.problems.add("library", e.to_string());
+            T::default()
+        })
+    }
+
+    /// Looks for changes in the library folder in the background, if that is due
+    /// (`LOOK_EVERY`). Whoever asks for a film or the library never waits for the disk.
+    pub fn look_for_changes(&self) {
         let due = {
-            let mut l = self.cat.looked.lock().unwrap_or_else(|p| p.into_inner());
+            let mut l = self.folder.looked.lock().unwrap_or_else(|p| p.into_inner());
             let due = l.1.elapsed() >= LOOK_EVERY;
             if due {
                 l.1 = Instant::now();
@@ -511,56 +488,41 @@ impl App {
             due
         };
         if due {
-            self.cat.kick_background_refresh();
+            self.folder.refresh_in_background();
         }
-        self.cat
-            .catalog
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone()
     }
 
-    /// Scans the library again if anything changed (or `always`).
+    /// Looks for changes at once, for a film that isn't in the library: perhaps it was only
+    /// just added. False when the folder is being read already.
+    pub fn look_again(&self) -> bool {
+        self.folder.try_refresh()
+    }
+
+    /// How many films, shows, seasons and episodes are in the library folder.
+    pub fn library_items(&self) -> usize {
+        let titles = self.library.local_titles().unwrap_or_default();
+        titles.iter().map(LocalTitle::items).sum()
+    }
+
+    /// Reads the library folder again if anything changed there (or `always`).
     pub fn refresh(&self, always: bool) {
-        self.cat.refresh_sync(always);
+        self.folder.refresh(always);
     }
 
-    /// Upgrades legacy mediainfo entries and computes active aspect ratios for movies
-    /// (never TV episodes), yielding immediately whenever `busy()` reports active playback.
+    /// Reads files again whose details are old, and measures the active aspect ratio of films
+    /// (never of episodes), yielding immediately whenever `busy()` reports active playback.
     pub fn detect_aspects(&self, busy: &dyn Fn() -> bool) -> AspectPass {
-        let Some(state) = self.v2_dir() else {
-            return AspectPass::default();
-        };
         let _g = self.aspect_lock.lock().unwrap_or_else(|p| p.into_inner());
-        crate::library::media_info::fill_missing(&state, &self.catalog(), busy, &|| {
-            self.refresh(true)
-        })
+        self.or_say(crate::library::media_info::fill_missing(
+            &self.library,
+            busy,
+        ))
     }
 
     /// Looks for intros and credits in files not looked at yet (for up to `budget`, never
-    /// while `busy()`), and shows what it found in the catalog.
+    /// while `busy()`).
     pub fn detect_markers(&self, busy: &dyn Fn() -> bool, budget: Duration) -> Pass {
-        let pass = self.markers.detect_missing(&self.catalog(), busy, budget);
-        if pass.done > 0 {
-            self.refresh(true);
-        }
-        pass
-    }
-
-    /// The video an item id names (films and episodes).
-    pub fn file_of(&self, id: &str) -> Option<PathBuf> {
-        let lookup = |c: &Catalog| c.get(id).and_then(|it| it.file.clone());
-        lookup(&self.catalog()).or_else(|| {
-            // Perhaps it was only just added: look once more without blocking behind an active scan.
-            if !is_item_id(id) {
-                return None;
-            }
-            if self.cat.try_refresh(false) {
-                lookup(&self.cat.catalog.read().unwrap_or_else(|p| p.into_inner()))
-            } else {
-                None
-            }
-        })
+        self.or_say(self.markers.detect_missing(&self.library, busy, budget))
     }
 }
 
@@ -594,55 +556,45 @@ mod tests {
     use super::*;
 
     #[test]
-    fn catalog_never_blocks_on_scan_mu_and_refreshes_in_background() {
-        let dir = std::env::temp_dir().join(format!("app-catalog-test-{}", std::process::id()));
+    fn nobody_waits_for_the_folder_to_be_read() {
+        let dir = std::env::temp_dir().join(format!("app-folder-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let root = dir.join("lib");
-        let movie1 = root.join("Movies/First Film (2024)/First Film (2024).mkv");
-        std::fs::create_dir_all(movie1.parent().unwrap()).unwrap();
-        std::fs::write(&movie1, [0u8; 64]).unwrap();
+        let add = |rel: &str| {
+            let film = root.join(rel);
+            std::fs::create_dir_all(film.parent().unwrap()).unwrap();
+            std::fs::write(&film, [0u8; 64]).unwrap();
+        };
+        add("Movies/First Film (2024)/First Film (2024).mkv");
+        let app = App::new(&root, None, Auth::new(None, None, true), "Test".into());
+        let films = || app.library.local_titles().unwrap().len();
+        let long_ago = || {
+            let then = Instant::now() - LOOK_EVERY - Duration::from_secs(1);
+            app.folder.looked.lock().unwrap().1 = then;
+        };
+        assert_eq!(films(), 1);
 
-        let app = App::new(
-            &root,
-            None,
-            Auth::new(None, None, true),
-            "Test".into(),
-            None,
-        );
-        assert_eq!(app.catalog().movies.len(), 1);
-
-        // Hold scan_mu and age `looked` past LOOK_EVERY: catalog() must return immediately!
-        let guard = app.cat.scan_mu.lock().unwrap();
-        app.cat.looked.lock().unwrap().1 = Instant::now() - LOOK_EVERY - Duration::from_secs(1);
+        // While the folder is being read, looking for changes returns at once.
+        let reading = app.folder.reading.lock().unwrap();
+        long_ago();
         let t0 = Instant::now();
-        let snap = app.catalog();
-        assert!(
-            t0.elapsed() < Duration::from_millis(200),
-            "catalog() blocked!"
-        );
-        assert_eq!(snap.movies.len(), 1);
-        drop(guard);
-
-        // Wait for any background thread launched while locked to finish.
+        app.look_for_changes();
+        assert!(!app.look_again());
+        assert!(t0.elapsed() < Duration::from_millis(200), "it waited");
+        assert_eq!(films(), 1);
+        drop(reading);
         let wait = Instant::now();
-        while app.cat.refreshing.load(Ordering::Acquire) && wait.elapsed() < Duration::from_secs(2)
-        {
+        while app.folder.refreshing.load(Ordering::Acquire) && wait.elapsed().as_secs() < 2 {
             std::thread::sleep(Duration::from_millis(10));
         }
 
-        // Add a second film, age `looked`, and ensure catalog() returns cached immediately
-        // while kicking a background refresh that picks up the new film.
-        let movie2 = root.join("Movies/Second Film (2025)/Second Film (2025).mkv");
-        std::fs::create_dir_all(movie2.parent().unwrap()).unwrap();
-        std::fs::write(&movie2, [0u8; 64]).unwrap();
-        app.cat.looked.lock().unwrap().1 = Instant::now() - LOOK_EVERY - Duration::from_secs(1);
-        let _ = app.catalog();
+        // A new film is found in the background.
+        add("Movies/Second Film (2025)/Second Film (2025).mkv");
+        long_ago();
+        app.look_for_changes();
         let deadline = Instant::now() + Duration::from_secs(3);
-        while app.catalog().movies.len() < 2 {
-            assert!(
-                Instant::now() < deadline,
-                "background refresh never picked up movie2"
-            );
+        while films() < 2 {
+            assert!(Instant::now() < deadline, "the new film was never found");
             std::thread::sleep(Duration::from_millis(20));
         }
         let _ = std::fs::remove_dir_all(&dir);
@@ -653,7 +605,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("app-prep-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let app = App::new(&dir, None, Auth::new(None, None, true), "Test".into(), None);
+        let app = App::new(&dir, None, Auth::new(None, None, true), "Test".into());
         assert!(!app.markers.wait(Duration::ZERO));
         let movie = dir.join("Movies/First Film (2024)/First Film (2024).mkv");
         std::fs::create_dir_all(movie.parent().unwrap()).unwrap();

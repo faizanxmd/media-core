@@ -1,4 +1,4 @@
-//! Filling the library from its sources: the library folder (`folder::Catalog`) and the TorBox
+//! Filling the library from its sources: the library folder (`folder::Folder`) and the TorBox
 //! account (`Torrent`).
 //!
 //! Both may run as often as they like. A file is found again by its local path and revision, or
@@ -7,15 +7,19 @@
 //! files are never folded into an edition on a guess. What a source no longer has is marked
 //! unavailable, never deleted, so watch history and the other sources' locations stay.
 
+use super::local::{details_of, heard_in, retime, save_details, save_heard, Details};
+use super::media_info::{read_details, AR_VERSION, MI_LEGACY};
 use super::model::{MediaFile, StorageKind, Title, TitleKind};
+use super::old_files::OldFiles;
 use super::store::{
     edition_label, ensure_episode, ensure_season, file_at_local_rel, file_by_identity, find_title,
     get_file, get_title, insert_edition, insert_file, insert_title, need_edition, need_title,
-    set_alias, update_file_facts, update_timeline, update_title_text, upsert_location, FileFacts,
-    LocationUpsert, NewTitle, Timeline,
+    set_alias, update_file_facts, update_title_text, upsert_location, FileFacts, LocationUpsert,
+    NewTitle, Timeline,
 };
+use super::tmdb::{details_in, match_in, tmeta};
 use super::{Library, Result};
-use crate::library::folder::{Catalog, Item};
+use crate::library::folder::{title_folder, Folder, Season, Show, Sub, Video};
 use crate::library::names::{ep_parts, guess_release, Release};
 use crate::torbox::{Torrent, TorrentFile};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -54,29 +58,43 @@ pub struct SyncReport {
 
 impl Library {
     /// Brings the library folder's films and shows into the library, each video with the id it
-    /// has there.
-    pub fn sync_local_catalog(&self, cat: &Catalog) -> Result<SyncReport> {
-        // Looked up before the database is locked.
-        let revisions: Vec<Option<String>> = cat.items().iter().map(revision).collect();
-        self.gather(StorageKind::LocalPermanent, |g| {
-            for &film in &cat.movies {
-                g.local_video(cat.item(film), None, revisions[film].as_deref())?;
+    /// has there. New videos are read, except those an older server already did (`old`).
+    pub fn sync_folder(&self, folder: &Folder, old: &OldFiles) -> Result<SyncReport> {
+        // Files are looked into before the database is locked.
+        let videos = folder.videos();
+        let mut news: HashMap<&str, News> = videos.map(|v| (v.rel.as_str(), news(v))).collect();
+        for v in self.unread(folder, &news)? {
+            let read = old.details(v).or_else(|| read_details(&v.file, v.size));
+            if let Some(news) = news.get_mut(v.rel.as_str()) {
+                news.details = read;
             }
-            for &show in &cat.shows {
-                let item = cat.item(show);
-                let show = g.local_show(item)?;
-                for &season in &item.seasons {
-                    let folder = item.folder();
-                    let item = cat.item(season);
-                    let season = g.local_season(&show, folder, item)?;
-                    for &ep in &item.eps {
-                        let revision = revisions[ep].as_deref();
-                        g.local_video(cat.item(ep), Some(&season), revision)?;
-                    }
-                }
+        }
+        self.gather(StorageKind::LocalPermanent, |g| {
+            for film in &folder.films {
+                let meta = film_meta(g.c, title_folder(&film.rel))?;
+                let title = &film.title;
+                g.local_video(film, None, title, meta, &news[film.rel.as_str()])?;
+            }
+            for show in &folder.shows {
+                g.local_show(show, &news, old)?;
             }
             Ok(())
         })
+    }
+
+    /// The videos nothing on this disk has read yet, or only a version too old to show.
+    fn unread<'a>(&self, folder: &'a Folder, news: &HashMap<&str, News>) -> Result<Vec<&'a Video>> {
+        let c = self.lock();
+        let mut unread = Vec::new();
+        for v in folder.videos() {
+            let revision = news[v.rel.as_str()].revision.as_deref();
+            let known = known_local_file(&c, v, revision)?.file;
+            let read = known.map(|f| details_of(&c, &f.id)).transpose()?.flatten();
+            if read.is_none_or(|d| d.version < MI_LEGACY) {
+                unread.push(v);
+            }
+        }
+        Ok(unread)
     }
 
     /// Records the TorBox account's videos. Films and episodes (season packs too) are told
@@ -152,90 +170,147 @@ struct Gathering<'a> {
 }
 
 impl Gathering<'_> {
-    fn local_show(&self, it: &Item) -> Result<Title> {
-        let title = match aliased_title(self.c, &it.id)? {
-            Some(t) => t,
-            None => find_or_add(self.c, local_title(TitleKind::Show, it))?,
-        };
-        self.describe(&title, it)?;
-        self.name(&it.id, &title, None, Some(it.folder()))?;
-        Ok(title)
-    }
-
-    fn local_season(&self, show: &Title, folder: &str, it: &Item) -> Result<Title> {
-        let title = match aliased_title(self.c, &it.id)? {
-            Some(t) if t.kind == TitleKind::Season => t,
-            _ => ensure_season(self.c, show, it.season)?,
-        };
-        if let Some(meta) = &it.meta {
-            update_title_text(
-                self.c,
-                &title.id,
-                &title.title,
-                title.year,
-                None,
-                Some(meta),
-            )?;
-        }
-        // What its id is the `path_id` of.
-        let rel = format!("{folder}#s{}", it.season);
-        self.name(&it.id, &title, None, Some(&rel))?;
-        Ok(title)
-    }
-
-    /// A film, or an episode of `season`.
-    fn local_video(
+    fn local_show(
         &mut self,
-        it: &Item,
-        season: Option<&Title>,
-        revision: Option<&str>,
+        show: &Show,
+        news: &HashMap<&str, News>,
+        old: &OldFiles,
     ) -> Result<()> {
         let c = self.c;
+        let tmdb = match_in(c, &show.folder)?.filter(|&id| id > 0);
+        let season_meta = |n: i32| match tmdb {
+            Some(id) => details_in(c, TitleKind::Season, &format!("{id}/{n}")),
+            None => Ok(None),
+        };
+        let meta = tmdb.map(|id| details_in(c, TitleKind::Show, &id.to_string()));
+        let mut meta = meta.transpose()?.flatten().map(|m| tmeta(&m));
+        // TMDB's show poster is the newest season's: with one season here, show its own.
+        if let (Some(m), [only]) = (meta.as_mut(), &show.seasons[..]) {
+            let season = season_meta(only.number)?;
+            if let Some(season) = season.filter(|s| !s.s("poster").is_empty()) {
+                m.set("poster", season.s("poster"));
+            }
+        }
+        let title = match aliased_title(c, &show.id)? {
+            Some(t) => t,
+            None => {
+                let videos = show.seasons.iter().flat_map(|s| &s.episodes);
+                let added = videos.map(|e| e.added).max().unwrap_or(0);
+                let (name, year) = (&show.title, show.year);
+                find_or_add(c, new_title(TitleKind::Show, name, year, added, &meta))?
+            }
+        };
+        self.describe(&title, &show.title, show.year, meta.as_ref())?;
+        self.name(&show.id, &title, None, Some(&show.folder))?;
+        for season in &show.seasons {
+            let meta = season_meta(season.number)?;
+            let title = self.local_season(&title, &show.folder, season, meta.as_ref())?;
+            for ep in &season.episodes {
+                let meta = episode_meta(meta.as_ref(), ep.episode);
+                let named = meta.as_ref().map_or("", |m| m.s("title")).to_string();
+                let named = if named.is_empty() { &ep.title } else { &named };
+                let file =
+                    self.local_video(ep, Some(&title), named, meta, &news[ep.rel.as_str()])?;
+                if let (None, Some(heard)) = (heard_in(c, &file)?, old.heard(ep)) {
+                    save_heard(c, &file, heard)?;
+                    retime(c, &file, TitleKind::Episode)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn local_season(
+        &self,
+        show: &Title,
+        folder: &str,
+        season: &Season,
+        meta: Option<&Value>,
+    ) -> Result<Title> {
+        let title = match aliased_title(self.c, &season.id)? {
+            Some(t) if t.kind == TitleKind::Season => t,
+            _ => ensure_season(self.c, show, season.number)?,
+        };
+        if let Some(meta) = meta.map(tmeta) {
+            let (id, name) = (&title.id, &title.title);
+            update_title_text(self.c, id, name, title.year, None, Some(&meta))?;
+        }
+        // What its id is the `path_id` of.
+        let rel = format!("{folder}#s{}", season.number);
+        self.name(&season.id, &title, None, Some(&rel))?;
+        Ok(title)
+    }
+
+    /// A film, or an episode of `season`. Returns its file's id.
+    fn local_video(
+        &mut self,
+        v: &Video,
+        season: Option<&Title>,
+        name: &str,
+        meta: Option<Value>,
+        news: &News,
+    ) -> Result<String> {
+        let c = self.c;
         self.report.files_seen += 1;
-        let (known, identity) = known_local_file(c, it, revision)?;
+        let revision = news.revision.as_deref();
+        let Known {
+            file: known,
+            identity,
+            replaces,
+        } = known_local_file(c, v, revision)?;
+        if let Some(old) = replaces {
+            c.execute(
+                "DELETE FROM storage_locations WHERE kind = 'local_permanent' AND file_id = ?1",
+                [&old],
+            )?;
+        }
         let title = match (&known, season) {
             (Some(f), _) => title_of_file(c, f)?,
-            (None, Some(season)) => ensure_episode(c, season, it.episode, &it.title)?,
-            (None, None) => find_or_add(c, local_title(TitleKind::Movie, it))?,
+            (None, Some(season)) => ensure_episode(c, season, v.episode, name)?,
+            (None, None) => {
+                find_or_add(c, new_title(TitleKind::Movie, name, v.year, v.added, &meta))?
+            }
         };
-        self.describe(&title, it)?;
+        self.describe(&title, name, v.year, meta.as_ref())?;
         let facts = FileFacts {
-            filename: it.rel.rsplit('/').next().unwrap_or(&it.rel).to_string(),
-            size_bytes: it.size,
-            duration_ms: duration_ms(it.info.as_ref()),
-            mediainfo: it.info.clone(),
-            manifest: local_manifest(it, revision),
-            added_at: it.added,
-        };
-        let timeline = Timeline {
-            intro: it.intro,
-            credits: it.credits,
-            ..timeline_of(it.info.as_ref())
+            filename: v.rel.rsplit('/').next().unwrap_or(&v.rel).to_string(),
+            size_bytes: v.size,
+            manifest: local_manifest(v, revision),
+            added_at: v.added,
+            ..FileFacts::default()
         };
         let file = match known {
             Some(f) => {
                 update_file_facts(c, &f.id, &facts)?;
-                let only = files_in_edition(c, &f.edition_id)? == 1;
-                update_timeline(c, &f.edition_id, &timeline, only)?;
                 f
             }
             None => {
                 let label = edition_label(&facts.filename);
-                let e = insert_edition(c, &title.id, &label, &identity, &timeline)?;
+                let none = Timeline::default();
+                let e = insert_edition(c, &title.id, &label, &identity, &none)?;
                 insert_file(c, &e.id, &identity, &facts)?
             }
         };
-        let path = it.file.as_ref().and_then(|p| p.to_str());
+        if let Some(details) = &news.details {
+            save_details(c, &file.id, details)?;
+        } else if let Some(mut old) = details_of(c, &file.id)? {
+            // A shape measured in an older way isn't shown.
+            if old.shape_version != AR_VERSION && old.info.get("ar").is_some() {
+                old.info.remove("ar");
+                save_details(c, &file.id, &old)?;
+            }
+        }
+        retime(c, &file.id, title.kind)?;
         let place = LocationUpsert {
-            local_path: Some(path.unwrap_or_default().to_string()),
-            rel_path: Some(it.rel.clone()),
+            local_path: Some(v.file.to_str().unwrap_or_default().to_string()),
+            rel_path: Some(v.rel.clone()),
             available: true,
             ..LocationUpsert::default()
         };
         upsert_location(c, &file.id, StorageKind::LocalPermanent, &place)?;
-        self.name(&it.id, &title, Some(&file), Some(&it.rel))?;
-        self.seen.insert(file.id);
-        Ok(())
+        self.name(&v.id, &title, Some(&file), Some(&v.rel))?;
+        self.seen.insert(file.id.clone());
+        Ok(file.id)
     }
 
     fn torbox_video(
@@ -264,7 +339,7 @@ impl Gathering<'_> {
         let facts = FileFacts {
             filename: name.to_string(),
             size_bytes: f.size as i64,
-            duration_ms: duration_ms(info),
+            duration_ms: Timeline::of(info).duration_ms,
             mediainfo: info.cloned(),
             manifest: None,
             added_at: 0,
@@ -280,7 +355,7 @@ impl Gathering<'_> {
                     self.report.skipped += 1;
                     return Ok(());
                 };
-                let edition = edition_for(c, &title, name, &identity, &timeline_of(info))?;
+                let edition = edition_for(c, &title, name, &identity, &Timeline::of(info))?;
                 (insert_file(c, &edition, &identity, &facts)?, title)
             }
         };
@@ -312,9 +387,8 @@ impl Gathering<'_> {
     }
 
     /// The title's own words and TMDB's, as the folder has them now.
-    fn describe(&self, title: &Title, it: &Item) -> Result<()> {
-        let (tmdb, meta) = (tmdb_id(it), it.meta.as_ref());
-        update_title_text(self.c, &title.id, &it.title, it.year, tmdb, meta)
+    fn describe(&self, title: &Title, name: &str, year: i32, meta: Option<&Value>) -> Result<()> {
+        update_title_text(self.c, &title.id, name, year, tmdb_id(meta), meta)
     }
 
     /// The id the apps know a title, or one file of it, by.
@@ -332,26 +406,52 @@ impl Gathering<'_> {
 
 // What the folder says of a title.
 
-fn tmdb_id(it: &Item) -> Option<i64> {
-    let id = it.meta.as_ref().map(|m| m.n("tmdb") as i64);
-    id.filter(|&id| id > 0)
+/// What the disk says of a video beyond its name.
+struct News {
+    revision: Option<String>,
+    /// What was read out of it, when that was needed.
+    details: Option<Details>,
 }
 
-fn local_title(kind: TitleKind, it: &Item) -> NewTitle {
+fn news(v: &Video) -> News {
+    News {
+        revision: revision(v),
+        details: None,
+    }
+}
+
+fn film_meta(c: &Connection, folder: &str) -> Result<Option<Value>> {
+    let Some(id) = match_in(c, folder)?.filter(|&id| id > 0) else {
+        return Ok(None);
+    };
+    let details = details_in(c, TitleKind::Movie, &id.to_string())?;
+    Ok(details.map(|m| tmeta(&m)))
+}
+
+fn episode_meta(season: Option<&Value>, episode: i32) -> Option<Value> {
+    let found = season?.get("episodes")?.get(&episode.to_string())?;
+    matches!(found, Value::Obj(_)).then(|| tmeta(found))
+}
+
+fn tmdb_id(meta: Option<&Value>) -> Option<i64> {
+    meta.map(|m| m.n("tmdb") as i64).filter(|&id| id > 0)
+}
+
+fn new_title(kind: TitleKind, name: &str, year: i32, added: i64, meta: &Option<Value>) -> NewTitle {
     NewTitle {
-        tmdb_id: tmdb_id(it),
-        metadata: it.meta.clone(),
-        added_at: it.added,
-        ..NewTitle::new(kind, &it.title, it.year)
+        tmdb_id: tmdb_id(meta.as_ref()),
+        metadata: meta.clone(),
+        added_at: added,
+        ..NewTitle::new(kind, name, year)
     }
 }
 
 /// Tells a video from another that took its place: that one may have the same size and time.
-fn revision(it: &Item) -> Option<String> {
+fn revision(v: &Video) -> Option<String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let m = it.file.as_ref()?.metadata().ok()?;
+        let m = v.file.metadata().ok()?;
         let (dev, ino) = (m.dev(), m.ino());
         Some(format!("{dev}:{ino}:{}:{}", m.mtime(), m.mtime_nsec()))
     }
@@ -360,15 +460,15 @@ fn revision(it: &Item) -> Option<String> {
 }
 
 /// The revision, and the subtitles beside the video: `{lang, label, mime, forced, file}`.
-fn local_manifest(it: &Item, revision: Option<&str>) -> Option<Value> {
-    if revision.is_none() && it.subs.is_empty() {
+fn local_manifest(v: &Video, revision: Option<&str>) -> Option<Value> {
+    if revision.is_none() && v.subs.is_empty() {
         return None;
     }
     let mut m = Value::obj();
     if let Some(revision) = revision {
         m.push("revision", revision);
     }
-    let sub = |s: &crate::library::folder::Sub| {
+    let sub = |s: &Sub| {
         let mut o = Value::obj();
         if !s.lang.is_empty() {
             o.push("lang", s.lang.as_str());
@@ -381,45 +481,48 @@ fn local_manifest(it: &Item, revision: Option<&str>) -> Option<Value> {
         o.push("file", s.file.to_string_lossy().as_ref());
         o
     };
-    m.push("subs", it.subs.iter().map(sub).collect::<Vec<_>>());
+    m.push("subs", v.subs.iter().map(sub).collect::<Vec<_>>());
     Some(m)
 }
 
-/// The file the library has for this video, if any, and the identity a new one gets. Another
-/// video at the same path is a new file: it mustn't get the old one's timeline, scrub pictures
-/// or TorBox copy.
-fn known_local_file(
-    c: &Connection,
-    it: &Item,
-    revision: Option<&str>,
-) -> Result<(Option<MediaFile>, String)> {
-    let identity = format!("local:{}", it.rel);
-    let known = match file_at_local_rel(c, &it.rel)? {
+/// What the library has for a video in the folder.
+struct Known {
+    file: Option<MediaFile>,
+    /// The identity a new one gets.
+    identity: String,
+    /// The file that was at its path before.
+    replaces: Option<String>,
+}
+
+/// The file the library has for this video, if any. Another video at the same path is a new
+/// file: it mustn't get the old one's timeline, scrub pictures or TorBox copy.
+fn known_local_file(c: &Connection, v: &Video, revision: Option<&str>) -> Result<Known> {
+    let identity = format!("local:{}", v.rel);
+    let known = match file_at_local_rel(c, &v.rel)? {
         Some(id) => get_file(c, &id)?,
         None => file_by_identity(c, &identity)?,
     };
+    let as_known = |file, identity, replaces| Known {
+        file,
+        identity,
+        replaces,
+    };
     let Some(old) = known else {
-        return Ok((None, identity));
+        return Ok(as_known(None, identity, None));
     };
     let before = old.manifest.as_ref().map_or("", |m| m.s("revision"));
-    let replaced = old.size_bytes != it.size
+    let replaced = old.size_bytes != v.size
         || match revision {
             Some(now) if !before.is_empty() => now != before,
-            _ => old.identity_key.starts_with("local") && it.added > 0 && it.added != old.added_at,
+            _ => old.identity_key.starts_with("local") && v.added > 0 && v.added != old.added_at,
         };
     if !replaced {
-        return Ok((Some(old), identity));
+        return Ok(as_known(Some(old), identity, None));
     }
-    c.execute(
-        "DELETE FROM storage_locations WHERE kind = 'local_permanent' AND file_id = ?1",
-        [&old.id],
-    )?;
     let revision = revision.unwrap_or("");
-    let identity = format!(
-        "local-revision:{}:{}:{revision}:{}",
-        it.size, it.added, it.rel
-    );
-    Ok((file_by_identity(c, &identity)?, identity))
+    let identity = format!("local-revision:{}:{}:{revision}:{}", v.size, v.added, v.rel);
+    let file = file_by_identity(c, &identity)?;
+    Ok(as_known(file, identity, Some(old.id)))
 }
 
 // What the library already has.
@@ -448,11 +551,6 @@ fn title_of_file(c: &Connection, file: &MediaFile) -> Result<Title> {
     need_title(c, &need_edition(c, &file.edition_id)?.title_id)
 }
 
-fn files_in_edition(c: &Connection, edition_id: &str) -> Result<i64> {
-    let count = "SELECT COUNT(*) FROM files WHERE edition_id = ?1";
-    Ok(c.query_row(count, [edition_id], |r| r.get(0))?)
-}
-
 fn count(c: &Connection, table: &str) -> Result<usize> {
     let n: i64 = c.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))?;
     Ok(n as usize)
@@ -478,21 +576,6 @@ fn mark_missing(c: &Connection, kind: StorageKind, seen: &HashSet<String>) -> Re
         }
     }
     Ok(n)
-}
-
-fn timeline_of(info: Option<&Value>) -> Timeline {
-    let chapters = info.and_then(|i| i.get("chapters"));
-    Timeline {
-        duration_ms: duration_ms(info),
-        chapters: chapters.filter(|c| !c.arr().is_empty()).cloned(),
-        ..Timeline::default()
-    }
-}
-
-/// `MInfo`'s `dur` (seconds) in milliseconds.
-fn duration_ms(info: Option<&Value>) -> Option<i64> {
-    let seconds = info.map(|i| i.n("dur")).filter(|&d| d > 0.0)?;
-    Some((seconds * 1000.0).round() as i64)
 }
 
 // What only TorBox files need.

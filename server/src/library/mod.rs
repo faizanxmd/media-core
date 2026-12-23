@@ -2,8 +2,10 @@
 //! holding every film and show the server knows, wherever its bytes live, and how far each
 //! person is.
 //!
-//! - `folder` reads the films on this disk, `tmdb` and `media_info` say more about them, and
-//!   `gather` brings those and TorBox's into the database.
+//! - `folder` reads the names in the library folder, and `gather` brings those and TorBox's
+//!   films into the database. `local` is the folder as the database has it.
+//! - `media_info`, `markers` and `tmdb` find out more about the films. That is kept in the
+//!   database too; `old_files` brings in what older servers kept beside it.
 //! - `store` keeps titles, editions, files and places; `progress` where each person got to,
 //!   and `profiles` who there is.
 //! - `shelf` shows it all to the apps, `manager` to the manager's page.
@@ -30,15 +32,17 @@
 //! Ids the apps were given keep their meaning for good (`v1_aliases`).
 
 pub mod folder;
+pub mod markers;
 pub mod media_info;
 pub mod names;
 pub mod profiles;
 pub mod tmdb;
 
 mod gather;
+mod local;
 mod manager;
 mod model;
-mod old_progress;
+mod old_files;
 mod progress;
 mod schema;
 mod shelf;
@@ -46,13 +50,16 @@ mod store;
 mod strips;
 
 pub use gather::{SyncReport, TitleHint};
+pub use local::{Details, Heard, LocalTitle, LocalVideo};
 pub use model::{Edition, MediaFile, StorageKind, StorageLocation, Title, TitleKind};
+pub use old_files::OldFiles;
 pub use progress::{Report, WatchState};
 pub use shelf::{AppId, Found};
 pub use store::{edition_label, CloudFile};
 pub use strips::ThumbJob;
 
 use rusqlite::Connection;
+use shared::json::Value;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
@@ -144,6 +151,28 @@ impl Library {
         // itself is still sound.
         self.conn.lock().unwrap_or_else(|p| p.into_inner())
     }
+}
+
+/// A stretch of a film or episode: from and to, in seconds.
+pub type Span = (f64, f64);
+
+/// An object with only the given fields, in that order, without the empty ones.
+fn fields(v: &Value, wanted: &[&str]) -> Value {
+    let empty = |x: &Value| match x {
+        Value::Null => true,
+        Value::Bool(b) => !b,
+        Value::Num(n) => *n == 0.0,
+        Value::Str(s) => s.is_empty(),
+        Value::Arr(a) => a.is_empty(),
+        Value::Obj(_) => false,
+    };
+    let mut out = Value::obj();
+    for f in wanted {
+        if let Some(x) = v.get(f).filter(|x| !empty(x)) {
+            out.push(f, x.clone());
+        }
+    }
+    out
 }
 
 /// Unix seconds, to the millisecond.
