@@ -9,10 +9,9 @@ use crate::choosing::index::Release;
 use crate::choosing::judging::{judge, rank, Judged, Title};
 use crate::choosing::preferences::{valid_key, Prefs};
 use crate::choosing::second_opinion::{self, in_its_words, left_out, Opinion, Wanted};
+use crate::refused::{Refused, Why};
 use crate::torbox::TorBox;
 use shared::json::Value;
-
-type Refused = (u16, String);
 
 /// The most releases listed.
 const LISTED: usize = 60;
@@ -46,13 +45,15 @@ pub fn find(app: &App, tb: &TorBox, asked: &Value) -> Result<Value, Refused> {
     };
     if imdb.is_empty() {
         let why = "No IMDb id is known for this title, so its releases can't be looked up";
-        return Err((404, why.into()));
+        return Why::Missing.say(why);
     }
     let given = |k| asked.get(k).filter(|v| !matches!(v, Value::Null));
     let (choosing, key) = (&app.choosing, Some(asked.s("key")));
     let mut prefs = choosing.preferences.effective(key.filter(|k| valid_key(k)));
     if let Some(p) = given("prefs") {
-        prefs = prefs.with(Some(&Prefs::from_json(p).map_err(|why| (400, why))?));
+        prefs = prefs.with(Some(
+            &Prefs::from_json(p).map_err(|why| Why::Senseless.because(why))?,
+        ));
     }
     let episode = show.then(|| (asked.n("season") as i32, asked.n("episode") as i32));
     let found = choosing.index.releases(&tb.account, imdb, episode);
@@ -62,7 +63,7 @@ pub fn find(app: &App, tb: &TorBox, asked: &Value) -> Result<Value, Refused> {
         ai: app.ai_that_may_read(),
         found: found.map_err(|_| {
             let why = "The release index couldn't be reached. Try again later.";
-            (502, why.to_string())
+            Why::OutOfReach.because(why)
         })?,
         title: Title {
             language: details.s("language").into(),

@@ -3,6 +3,7 @@
 
 use super::Library;
 use crate::disk::save_whole;
+use crate::refused::{broken, Refused, Why};
 use shared::json::{self, Value};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -78,11 +79,11 @@ impl Profiles {
         known.then(|| id.to_string())
     }
 
-    pub fn create(&self, name: &str) -> Result<Profile, (u16, String)> {
-        let name = clean_name(name).map_err(|e| (400, e))?;
+    pub fn create(&self, name: &str) -> Result<Profile, Refused> {
+        let name = clean_name(name).map_err(|e| Why::Senseless.because(e))?;
         let mut now = self.lock();
         if now.len() >= 12 {
-            return Err((400, "too many profiles".into()));
+            return Why::Senseless.say("too many profiles");
         }
         // Names can be reused. A late upload must never follow a reused name.
         let id = format!("p-{}", crate::random::hex(16));
@@ -98,12 +99,12 @@ impl Profiles {
         Ok(profile)
     }
 
-    pub fn rename(&self, id: &str, name: &str) -> Result<Profile, (u16, String)> {
-        let name = clean_name(name).map_err(|e| (400, e))?;
+    pub fn rename(&self, id: &str, name: &str) -> Result<Profile, Refused> {
+        let name = clean_name(name).map_err(|e| Why::Senseless.because(e))?;
         let mut now = self.lock();
         let mut list = now.clone();
         let Some(p) = list.iter_mut().find(|p| p.id == id) else {
-            return Err((404, "profile not found".into()));
+            return Why::Missing.say("profile not found");
         };
         p.name = name;
         let out = p.clone();
@@ -119,37 +120,34 @@ impl Profiles {
         now.iter().any(|p| p.id == id).then(write)
     }
 
-    pub fn delete(&self, id: &str) -> Result<(), (u16, String)> {
+    pub fn delete(&self, id: &str) -> Result<(), Refused> {
         if id == DEFAULT_ID {
-            return Err((400, "cannot delete the default profile".into()));
+            return Why::Senseless.say("cannot delete the default profile");
         }
         let mut now = self.lock();
         let mut list = now.clone();
         list.retain(|p| p.id != id);
         if list.len() == now.len() {
-            return Err((404, "profile not found".into()));
+            return Why::Missing.say("profile not found");
         }
         if self.state.is_some() && self.library.path().is_none() {
-            return Err((503, "Library storage unavailable".into()));
+            return Why::Unavailable.say("Library storage unavailable");
         }
         self.library.delete_history(id, || self.save(&list))?;
         *now = list;
         Ok(())
     }
 
-    fn save(&self, list: &[Profile]) -> Result<(), (u16, String)> {
+    fn save(&self, list: &[Profile]) -> Result<(), Refused> {
         if self.readonly {
-            return Err((
-                503,
-                "profiles.json is damaged; refusing to overwrite".into(),
-            ));
+            return Why::Unavailable.say("profiles.json is damaged; refusing to overwrite");
         }
         let Some(dir) = &self.state else {
             return Ok(());
         };
         let arr = Value::Arr(list.iter().map(Profile::to_json).collect());
         save_whole(&dir.join("profiles.json"), arr.to_json().as_bytes())
-            .map_err(|e| (500, format!("Cannot save profiles: {e}")))
+            .map_err(|e| broken(format!("Cannot save profiles: {e}")))
     }
 }
 

@@ -5,8 +5,9 @@
 use crate::disk::save_whole;
 use crate::journal::problems::Problems;
 use crate::random;
+use crate::refused::{Refused, Why};
 use crate::saving::keeping::{Keeper, Now};
-use crate::saving::{no, placing, Refused};
+use crate::saving::placing;
 use crate::unix_now;
 use shared::json::{self, Value};
 use std::collections::HashSet;
@@ -219,7 +220,7 @@ impl Jobs {
 
     pub fn readable(&self) -> Result<(), Refused> {
         match &self.unreadable {
-            Some(e) => no(503, e),
+            Some(e) => Why::Unavailable.say(e),
             None => Ok(()),
         }
     }
@@ -271,19 +272,19 @@ impl Jobs {
         save_whole(path, v.to_json().as_bytes()).or_else(|e| {
             let why = format!("Cannot save jobs.json: {e}");
             self.problems.add("download", &why);
-            no(500, why)
+            Why::Broken.say(why)
         })
     }
 
     /// Puts a film on the list. One that is on it already isn't saved twice.
     pub fn add(&self, mut job: Job) -> Result<Job, Refused> {
         let Some(keeper) = &self.keeper else {
-            return no(503, "Saving films needs TorBox and the disk cache");
+            return Why::Unavailable.say("Saving films needs TorBox and the disk cache");
         };
         match job.kind.as_str() {
             "movie" | "show" | "" => {}
             "auto" => job.kind.clear(),
-            _ => return no(400, "kind must be movie, show or auto"),
+            _ => return Why::Senseless.say("kind must be movie, show or auto"),
         }
         if let Some(name) = job.film.and_then(|f| keeper.name(f)) {
             placing::read_name(&mut job, &name);
@@ -301,27 +302,32 @@ impl Jobs {
     pub fn act(&self, id: &str, act: &str) -> Result<Job, Refused> {
         let job = self.change(|jobs| {
             let Some(at) = jobs.iter().position(|j| j.id == id) else {
-                return no(404, "job not found");
+                return Why::Missing.say("job not found");
             };
             let was = jobs[at].state;
             let state = match act {
                 "retry" if matches!(was, State::Failed | State::Cancelled) => {
                     if jobs[at].film.is_none() {
-                        return no(409, "This was a link, which can't be tried again");
+                        return Why::NotNow.say("This was a link, which can't be tried again");
                     }
                     if let Some(same) = going(jobs, jobs[at].film) {
                         return Ok(same.clone());
                     }
                     State::Queued
                 }
-                "retry" => return no(409, "Only a failed or cancelled download can be retried"),
+                "retry" => {
+                    return Why::NotNow.say("Only a failed or cancelled download can be retried")
+                }
                 "pause" | "resume" | "cancel" if !was.is_arriving() => {
-                    return no(409, "download is already being imported or finished")
+                    return Why::NotNow.say("download is already being imported or finished")
                 }
                 "pause" => State::Paused,
                 "resume" => State::Downloading,
                 "cancel" => State::Cancelled,
-                _ => return no(400, "unknown action (use pause, resume, cancel or retry)"),
+                _ => {
+                    return Why::Senseless
+                        .say("unknown action (use pause, resume, cancel or retry)")
+                }
             };
             let job = &mut jobs[at];
             job.state = state;
@@ -471,7 +477,7 @@ impl Jobs {
         let changed = self.change(|jobs| {
             let job = jobs.iter_mut().find(|j| j.id == was.id);
             let Some(job) = job.filter(|j| j.state == was.state) else {
-                return no(409, "changed meanwhile");
+                return Why::NotNow.say("changed meanwhile");
             };
             how(job);
             job.updated = unix_now();
@@ -540,9 +546,9 @@ mod tests {
             let at = Folder::new("damaged");
             std::fs::write(at.0.join("jobs.json"), text).unwrap();
             let jobs = open(&at);
-            assert_eq!(jobs.readable().unwrap_err().0, 503);
-            assert_eq!(jobs.clear().unwrap_err().0, 503);
-            assert_eq!(jobs.act("x", "retry").unwrap_err().0, 503);
+            assert_eq!(jobs.readable().unwrap_err().why, Why::Unavailable);
+            assert_eq!(jobs.clear().unwrap_err().why, Why::Unavailable);
+            assert_eq!(jobs.act("x", "retry").unwrap_err().why, Why::Unavailable);
             let now = std::fs::read_to_string(at.0.join("jobs.json")).unwrap();
             assert_eq!(now, text);
         }

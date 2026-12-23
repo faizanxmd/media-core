@@ -16,6 +16,7 @@ use super::model::{many, one, Edition, Stored, Title, TitleKind};
 use super::shelf::{need_app_id, Found};
 use super::store::{editions_of, episodes_of_show, need_edition, need_title, title_available};
 use super::{now_f64, Error, Library, Result};
+use crate::refused::{Refused, Why};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use shared::json::Value;
 use std::collections::{HashMap, HashSet};
@@ -655,9 +656,9 @@ impl Library {
     pub(super) fn delete_history(
         &self,
         profile_id: &str,
-        save: impl FnOnce() -> std::result::Result<(), (u16, String)>,
-    ) -> std::result::Result<(), (u16, String)> {
-        let failed = |e: rusqlite::Error| (503, e.to_string());
+        save: impl FnOnce() -> std::result::Result<(), Refused>,
+    ) -> std::result::Result<(), Refused> {
+        let failed = |e: rusqlite::Error| Why::Unavailable.because(e.to_string());
         let mut c = self.lock();
         let tx = c.transaction().map_err(failed)?;
         for table in ["watch_sequences", "watch_state"] {

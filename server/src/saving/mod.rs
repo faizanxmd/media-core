@@ -9,16 +9,5 @@ pub mod jobs;
 pub mod keeping;
 mod placing;
 
-/// Why something wasn't done: the HTTP status and the words.
-pub type Refused = (u16, String);
-
-fn no<T>(status: u16, why: impl Into<String>) -> Result<T, Refused> {
-    Err((status, why.into()))
-}
-
-fn broken(e: impl std::fmt::Display) -> Refused {
-    (500, e.to_string())
-}
-
 #[cfg(test)]
 mod tests;

@@ -4,7 +4,7 @@
 use crate::app::App;
 use crate::library::folder::{ext, VIDEO_EXT};
 use crate::library::{Library, LocalVideo, MediaFile, StorageKind, TitleKind};
-use crate::saving::{broken, no, Refused};
+use crate::refused::{broken, Refused, Why};
 use shared::json::Value;
 use std::path::{Path, PathBuf};
 
@@ -23,23 +23,21 @@ pub fn delete(app: &App, id: &str) -> Result<(), Refused> {
 /// `even_the_last`.
 pub fn delete_copy(app: &App, file_id: &str, even_the_last: bool) -> Result<(), Refused> {
     let Some(file) = app.library.get_file(file_id).map_err(broken)? else {
-        return no(404, "file not found");
+        return Why::Missing.say("file not found");
     };
     let places = app.library.locations(&file.id).map_err(broken)?;
     let at = |kind| places.iter().find(|l| l.kind == kind && l.available);
     let Some(here) = at(StorageKind::LocalPermanent) else {
-        return no(409, "This copy isn't on the server");
+        return Why::NotNow.say("This copy isn't on the server");
     };
     if at(StorageKind::TorBoxRemote).is_none() && !even_the_last {
-        return no(
-            409,
-            "This is the only copy of this file. Confirm to delete it for good.",
-        );
+        return Why::NotNow
+            .say("This is the only copy of this file. Confirm to delete it for good.");
     }
     let path = match (&here.local_path, &here.rel_path) {
         (Some(p), _) if Path::new(p).is_absolute() => PathBuf::from(p),
         (_, Some(r)) => app.root.join(r),
-        _ => return no(409, "This copy's place on the server isn't known"),
+        _ => return Why::NotNow.say("This copy's place on the server isn't known"),
     };
     delete_file(&app.root, &path, &subtitles(&file))?;
     stop_deleted(app);
@@ -58,7 +56,7 @@ fn delete_item(root: &Path, library: &Library, id: &str) -> Result<Vec<String>, 
     // Only what has a path has a place in the folder.
     let named = found.and_then(|f| Some((f.title.kind, f.alias.rel_path?)));
     let Some((kind, rel)) = named else {
-        return no(404, "item not found");
+        return Why::Missing.say("item not found");
     };
     let mut videos = library.local_videos().map_err(broken)?;
     // A season is named `<show's folder>#s<number>`.
@@ -69,7 +67,7 @@ fn delete_item(root: &Path, library: &Library, id: &str) -> Result<Vec<String>, 
         TitleKind::Movie | TitleKind::Episode => v.rel == rel,
     });
     let Some(first) = videos.first() else {
-        return no(404, "item not found");
+        return Why::Missing.say("item not found");
     };
     let folder = root.join(first.folder());
     let whole_folder = match kind {
@@ -135,10 +133,10 @@ fn is_extra(name: &str) -> bool {
 fn inside(root: &Path, path: &Path) -> Result<PathBuf, Refused> {
     let root = root.canonicalize().map_err(broken)?;
     let Ok(path) = path.canonicalize() else {
-        return no(404, "target path missing");
+        return Why::Missing.say("target path missing");
     };
     if !path.starts_with(&root) || is_section(&root, &path) {
-        return no(403, "refused to delete protected path");
+        return Why::Protected.say("refused to delete protected path");
     }
     Ok(path)
 }

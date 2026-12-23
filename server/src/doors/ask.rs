@@ -3,6 +3,7 @@
 use crate::app::App;
 use crate::doors::auth::Who;
 use crate::doors::http::{Request, Response};
+use crate::refused::{Refused, Why};
 use crate::{library, Handle};
 use shared::json::{self, Value};
 use std::net::SocketAddr;
@@ -44,6 +45,21 @@ impl From<library::Error> for Refusal {
             _ => 500,
         };
         (status, e.to_string()).into()
+    }
+}
+
+impl From<Refused> for Refusal {
+    fn from(no: Refused) -> Refusal {
+        let status = match no.why {
+            Why::Senseless => 400,
+            Why::Protected => 403,
+            Why::Missing => 404,
+            Why::NotNow => 409,
+            Why::Broken => 500,
+            Why::OutOfReach => 502,
+            Why::Unavailable => 503,
+        };
+        (status, no.words).into()
     }
 }
 

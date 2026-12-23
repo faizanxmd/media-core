@@ -30,6 +30,7 @@ pub mod library;
 pub mod pictures;
 pub mod playing;
 mod random;
+pub mod refused;
 pub mod saving;
 mod server;
 pub mod system;
