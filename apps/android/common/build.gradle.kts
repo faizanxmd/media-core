@@ -6,8 +6,8 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
-// What both apps need to talk to the server: its API, the data it returns, offline copies, scrub pictures.
-// Screens and the player stay in each app.
+// What the TV and the phone share: talking to the server, offline copies, scrub pictures, and watching itself
+// (WatchActivity). How it looks and how it's controlled stay in each app.
 android {
     namespace = "app.mediacore.common"
     compileSdk = 36
@@ -22,6 +22,10 @@ android {
 kotlin { compilerOptions { jvmTarget.set(JvmTarget.JVM_17) } }
 
 dependencies {
+    api(project(":player"))
+    // PlayerView and SubtitleView only: Core Player (:player) does the playing
+    api("androidx.media3:media3-ui:1.8.0")
+    implementation("androidx.activity:activity-compose:1.10.1")
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20250517")
     implementation(platform("androidx.compose:compose-bom:2025.09.00"))

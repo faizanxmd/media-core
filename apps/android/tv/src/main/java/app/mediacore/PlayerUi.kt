@@ -22,7 +22,6 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.focusable
-import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
@@ -52,7 +51,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -72,7 +70,6 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -82,7 +79,6 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
@@ -94,7 +90,13 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.vector.addPathNodes
 import androidx.compose.ui.unit.dp
-import app.mediacore.common.ThumbStore
+import app.mediacore.common.Mode
+import app.mediacore.common.NEXT_COUNTDOWN_MS
+import app.mediacore.common.Offer
+import app.mediacore.common.PlayError
+import app.mediacore.common.TrackOption
+import app.mediacore.common.WatchActions
+import app.mediacore.common.WatchState
 import app.mediacore.common.clock
 import coil3.compose.AsyncImage
 import kotlinx.coroutines.delay
@@ -103,79 +105,25 @@ import kotlin.math.cos
 import kotlin.math.roundToInt
 import kotlin.math.sin
 
-/**
- * The player, after the big streaming apps' TV players.
- * Hidden: just the picture. Seek: a tap of Left/Right; the bar and the picture you'll land on, the film still playing.
- * Scrub: a hold of Left/Right; the film waits while the playhead runs. Full: paused, or asked for with Up/Down.
- */
-enum class Mode { Hidden, Seek, Scrub, Full }
 enum class Sheet { Tracks, Episodes }
 
-/** Everything the player overlay shows; the activity writes it, Compose reads it. */
-class PlayerState {
-    var mode by mutableStateOf(Mode.Hidden)
-    var sheet by mutableStateOf<Sheet?>(null)
-    var playing by mutableStateOf(false)
-    var buffering by mutableStateOf(true)
-    var firstFrame by mutableStateOf(false) // until then: artwork, a ring and the title instead of a black screen
-    var pos by mutableLongStateOf(0L)
-    var buffered by mutableLongStateOf(0L)
-    var dur by mutableLongStateOf(0L)
-    var scrub by mutableStateOf<Long?>(null) // where you'll land while still pressing Left/Right
-    var scrubFrom by mutableLongStateOf(0L)
-    var skipped by mutableIntStateOf(0) // seconds the last few taps of Left/Right add up to
+/** What only the TV's player shows. */
+class PlayerState : WatchState<Sheet>() {
     var taps by mutableIntStateOf(0) // one more on each tap: the skip mark turns once each time
-    var title by mutableStateOf("")
-    var sub by mutableStateOf("") // year, or "S1, E2 · Its title"
     var logo by mutableStateOf<String?>(null) // title art, when there is some
-    var cover by mutableStateOf<String?>(null)
-    var offer by mutableStateOf<Offer?>(null)
-    var nextLeft by mutableLongStateOf(0L) // ms until the next episode starts by itself
-    var hasNext by mutableStateOf(false)
-    var note by mutableStateOf<String?>(null)
-    var outage by mutableStateOf<String?>(null) // TorBox doesn't answer: how much film is saved, shown with the title
     var stallNote by mutableStateOf<String?>(null) // calm message under the spinner if buffering drags on
-    var error by mutableStateOf<PlayError?>(null)
-    var audio by mutableStateOf<List<TrackOption>>(emptyList())
-    var text by mutableStateOf<List<TrackOption>>(emptyList())
     var subSize by mutableIntStateOf(1) // 0 small, 1 medium, 2 large
-    var episodes by mutableStateOf<List<TrackOption>>(emptyList())
-    var thumbs: ThumbStore? = null // scrub pictures (TV)
-    var combos by mutableStateOf<List<TrackOption>>(emptyList()) // the likely audio and subtitle pairs, as pills under the bar
-    var tracksAt = 0 // the panel opens on audio (0) or on subtitle size (2)
-    var focusTo: String? = null // where focus lands when the controls show: the bar unless this names an icon or a pill
-    var lastKey by mutableStateOf("bar") // the icon or pill focus was last on, to come back to after a panel
+    var focusTo: String? = null // where focus lands when the controls show: the bar unless this names an icon
+    var lastKey by mutableStateOf("bar") // the icon focus was last on, to come back to after a panel
     var barFocused = false // Left/Right on the bar skip and scrub, as they do with nothing on screen
 }
 
-data class Offer(val kind: String, val title: String, val detail: String, val still: String?)
-data class PlayError(val title: String, val message: String, val detail: String)
-class TrackOption(val title: String, val detail: String, val selected: Boolean, val image: String? = null, val pick: () -> Unit)
-
-interface PlayerActions {
+interface PlayerActions : WatchActions<Sheet> {
+    /** The spinner, and the note under it, came on screen or left it. */
     fun loadingVisible(visible: Boolean, hasNote: Boolean)
-    fun togglePlay()
-    fun scrub(deltaMs: Long)
-    fun scrubTo(ms: Long, commit: Boolean)
-    fun commitScrub()
-    fun next()
-    fun takeOffer()
     fun dismissOffer()
-    fun openSheet(s: Sheet)
-    fun closeSheet()
     fun subSize(size: Int)
     fun startOver()
-    fun tapped()
-    fun retry()
-    fun close()
-}
-
-/** Seek step for a held key: 10 s taps, speeding up the longer it's held. */
-fun scrubStep(repeat: Int): Long = when {
-    repeat < 4 -> 10_000L
-    repeat < 12 -> 30_000L
-    repeat < 24 -> 60_000L
-    else -> 120_000L
 }
 
 val SubSizes = listOf("Small", "Medium", "Large")
@@ -186,7 +134,7 @@ private const val THUMB_W = 352
 private const val THUMB_H = 198
 
 @Composable
-fun PlayerOverlay(st: PlayerState, a: PlayerActions, tv: Boolean, onChrome: (Float) -> Unit) {
+fun PlayerOverlay(st: PlayerState, a: PlayerActions, onChrome: (Float) -> Unit) {
     val chrome = st.mode != Mode.Hidden && st.sheet == null && st.error == null
     // subtitles rise above whatever is showing (a fraction of the screen's height)
     val lift = when {
@@ -194,17 +142,16 @@ fun PlayerOverlay(st: PlayerState, a: PlayerActions, tv: Boolean, onChrome: (Flo
         st.sheet == Sheet.Tracks -> 0.42f // clear of the drawer, so size changes show on live subtitles
         st.sheet != null -> 0.40f
         st.mode == Mode.Full -> 0.22f
-        st.mode == Mode.Seek -> 0.14f
         else -> 0f
     }
     LaunchedEffect(lift) { onChrome(lift) }
-    Box(Modifier.fillMaxSize().pointerInput(Unit) { detectTapGestures(onTap = { a.tapped() }) }) {
+    Box(Modifier.fillMaxSize()) {
         AnimatedVisibility(!st.firstFrame && st.error == null, enter = fadeIn(tween(0)), exit = fadeOut(Move.fade(Move.Video))) { Starting(st) }
         QuietLoading(st.firstFrame && st.buffering && st.error == null && st.mode != Mode.Scrub, st.stallNote, Modifier.align(Alignment.Center), a)
 
         SkipMark(st)
 
-        AnimatedVisibility(chrome, enter = fadeIn(Move.fade(Move.Focus)), exit = fadeOut(Move.fade(Move.Screen))) { Chrome(st, a, tv) }
+        AnimatedVisibility(chrome, enter = fadeIn(Move.fade(Move.Focus)), exit = fadeOut(Move.fade(Move.Screen))) { Chrome(st, a) }
         AnimatedVisibility(
             st.sheet == Sheet.Tracks, Modifier.align(Alignment.BottomCenter),
             enter = slideInVertically(Move.slide(Move.Screen)) { it / 4 } + fadeIn(Move.fade(Move.Screen)),
@@ -213,23 +160,12 @@ fun PlayerOverlay(st: PlayerState, a: PlayerActions, tv: Boolean, onChrome: (Flo
         AnimatedVisibility(st.sheet == Sheet.Episodes, enter = fadeIn(Move.fade(Move.Screen)), exit = fadeOut(Move.fade(Move.Focus))) { EpisodesPanel(st) }
 
         val offer = st.offer
-        // not while the controls are up on the TV: focus can't reach it there, so it waits until they hide again
-        if (offer != null && st.sheet == null && st.error == null && st.mode != Mode.Scrub && st.scrub == null && !(tv && st.mode == Mode.Full)) {
-            val armed = tv && st.mode != Mode.Full // OK does it, with nothing to focus
-            val above = if (st.mode == Mode.Hidden) 72 else 1080 - ROW_Y + PLAY_D / 2 + 24 // above the bar while it shows
-            Box(Modifier.align(Alignment.BottomEnd).padding(end = SIDE.px, bottom = above.px)) {
-                if (offer.kind == "next") NextUp(st, offer, armed, a)
-                else OfferPill(offer.title, if (offer.kind == "slow") null else AppIcons.SkipNext, armed, onClick = a::takeOffer)
+        // not while the controls are up: focus can't reach it there, so it waits until they hide again
+        if (offer != null && st.sheet == null && st.error == null && st.mode == Mode.Hidden && st.scrub == null) {
+            Box(Modifier.align(Alignment.BottomEnd).padding(end = SIDE.px, bottom = 72.px)) {
+                if (offer.next) NextUp(st, offer)
+                else OfferPill(offer.title, AppIcons.SkipNext, lit = true) // OK does it, with nothing to focus
             }
-        }
-
-        val note = st.note
-        if (note != null && st.mode == Mode.Hidden) {
-            Text(
-                note, style = ts(25, 30, 600),
-                modifier = Modifier.align(Alignment.TopCenter).padding(top = TOP.px)
-                    .clip(Corner).background(Pal.Glass).padding(horizontal = 28.px, vertical = 14.px),
-            )
         }
 
         st.error?.let { ErrorCard(it, a) }
@@ -352,7 +288,6 @@ private fun BoxScope.SkipMark(st: PlayerState) {
 // - A split row below the bar: panels on the left, transport jumps on the right, matte dark keys when focused.
 
 private const val SIDE = 112
-private const val PLAY_D = 72 // offer clearance above the bar
 private const val ROW_Y = 892 // the timeline bar's vertical anchor on the 1080 board
 private const val ACTION_H = 56
 private const val STRIP_FRAMES = 7 // scrub filmstrip: odd, so one frame sits dead center
@@ -371,7 +306,7 @@ private fun lineIcon(name: String, vararg parts: Pair<String, Float>) =
     }.build()
 
 @Composable
-private fun Chrome(st: PlayerState, a: PlayerActions, tv: Boolean) {
+private fun Chrome(st: PlayerState, a: PlayerActions) {
     val full = st.mode == Mode.Full
     val bar = remember { mutableStateOf(Offset.Zero) }
     val requesters = remember { mutableMapOf<String, FocusRequester>() }
@@ -380,7 +315,7 @@ private fun Chrome(st: PlayerState, a: PlayerActions, tv: Boolean) {
     class Action(val icon: ImageVector, val word: String, val panel: Boolean, val run: () -> Unit) { var key = "" }
     // left: panels (icon + word); right: transport jumps (icon, word on focus). One ordered list, keys act/0, act/1, ...
     val leftActions = buildList {
-        if (st.audio.size > 1 || st.text.isNotEmpty()) add(Action(Captions, "Audio & Subtitles", true) { st.tracksAt = 0; a.openSheet(Sheet.Tracks) })
+        if (st.audio.size > 1 || st.text.isNotEmpty()) add(Action(Captions, "Audio & Subtitles", true) { a.openSheet(Sheet.Tracks) })
         if (st.episodes.size > 1) add(Action(AppIcons.Episodes, "Episodes", true) { a.openSheet(Sheet.Episodes) })
     }
     val rightActions = buildList {
@@ -391,7 +326,7 @@ private fun Chrome(st: PlayerState, a: PlayerActions, tv: Boolean) {
 
     val panelOpen = st.sheet != null
     LaunchedEffect(full, panelOpen) {
-        if (!tv || !full || panelOpen) return@LaunchedEffect
+        if (!full || panelOpen) return@LaunchedEffect
         delay(16)
         val want = st.focusTo?.takeIf { k -> actions.any { it.key == k } }
             ?: if (st.focusTo?.startsWith("act/") == true) actions.firstOrNull()?.key else null
@@ -775,24 +710,22 @@ private fun TracksPanel(st: PlayerState, a: PlayerActions) {
     val hairline = Pal.Ink.copy(alpha = 0.12f)
     Box(
         Modifier.fillMaxWidth().height(416.px).background(Color(0xF00D0F14))
-            .drawBehind { drawRect(hairline, size = Size(size.width, 1 * Px.screen)) }
-            .pointerInput(Unit) { detectTapGestures { } },
+            .drawBehind { drawRect(hairline, size = Size(size.width, 1 * Px.screen)) },
     ) {
         Row(Modifier.fillMaxWidth().padding(horizontal = SIDE.px, vertical = 36.px)) {
             val audio = st.audio.map { Choice(it.title, it.detail, it.selected, it.pick) }
             val text = st.text.map { Choice(it.title, it.detail, it.selected, it.pick) }
-            val sizeFirst = st.tracksAt == 2 && text.isNotEmpty()
-            TrackColumn("AUDIO", audio, Modifier.weight(1.15f), if (audio.isNotEmpty() && !sizeFirst) fr else null, first = true)
+            TrackColumn("AUDIO", audio, Modifier.weight(1.15f), if (audio.isNotEmpty()) fr else null, first = true)
             TrackDivider()
             TrackColumn(
-                "SUBTITLES", text, Modifier.weight(1.15f), if (audio.isEmpty() && !sizeFirst) fr else null,
+                "SUBTITLES", text, Modifier.weight(1.15f), if (audio.isEmpty()) fr else null,
                 empty = "None in this file", last = text.isEmpty(),
             )
             if (text.isNotEmpty()) {
                 TrackDivider()
                 TrackColumn(
                     "SUBTITLE SIZE", SubSizes.mapIndexed { i, s -> Choice(s, "", st.subSize == i) { a.subSize(i) } },
-                    Modifier.weight(0.65f), if (sizeFirst) fr else null, last = true,
+                    Modifier.weight(0.65f), null, last = true,
                 )
             }
         }
@@ -919,26 +852,23 @@ private fun EpisodeCard(p: TrackOption, fr: FocusRequester?, first: Boolean, las
 
 // ---------- offers: skip the intro, the next episode ----------
 
-/** "Skip intro": the matte dark key, lit while it's what OK would do or focused, a quieter one otherwise. */
+/**
+ * A matte dark key to press or pass over: [lit] when it's what OK does, quieter otherwise. Nothing here takes focus:
+ * the picture has the remote.
+ */
 @Composable
-private fun OfferPill(word: String, icon: ImageVector?, armed: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
-    var focused by remember { mutableStateOf(false) }
-    val lit = armed || focused
-    val fill = focusFill(lit, KeyDim, KeyMetal)
-    val edge = focusFill(lit, Pal.Ink.copy(alpha = 0.10f), Pal.Ink.copy(alpha = 0.22f))
-    val ink = focusFill(lit, Pal.Ink.copy(alpha = 0.68f), Pal.Ink)
-    val tint = focusFill(lit, Pal.Ink.copy(alpha = 0.68f), Pal.AccentText)
+private fun OfferPill(word: String, icon: ImageVector?, lit: Boolean, modifier: Modifier = Modifier) {
     Row(
-        modifier.height(BUTTONS.px).metalKey(fill, edge, width = if (lit) 1.5f else 1f, glint = if (lit) 0.13f else 0f)
-            .control(null, { focused = it }, onClick)
-            .padding(start = 24.px, end = 28.px),
+        Modifier.height(BUTTONS.px)
+            .metalKey(if (lit) KeyMetal else KeyDim, Pal.Ink.copy(alpha = if (lit) 0.22f else 0.10f), width = if (lit) 1.5f else 1f, glint = if (lit) 0.13f else 0f)
+            .then(modifier).padding(start = 24.px, end = 28.px),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (icon != null) {
-            Icon(icon, null, tint = tint, modifier = Modifier.size(26.px))
+            Icon(icon, null, tint = if (lit) Pal.AccentText else Pal.Ink.copy(alpha = 0.68f), modifier = Modifier.size(26.px))
             Spacer(Modifier.width(14.px))
         }
-        Text(word, style = ts(27, 34, 700, ink), maxLines = 1)
+        Text(word, style = ts(27, 34, 700, if (lit) Pal.Ink else Pal.Ink.copy(alpha = 0.68f)), maxLines = 1)
     }
 }
 
@@ -947,39 +877,26 @@ private fun OfferPill(word: String, icon: ImageVector?, armed: Boolean, modifier
  * OK takes the next episode, Back stays for the credits.
  */
 @Composable
-private fun NextUp(st: PlayerState, o: Offer, armed: Boolean, a: PlayerActions) {
-    val p by animateFloatAsState((1f - st.nextLeft / 10_000f).coerceIn(0f, 1f), tween(260, easing = LinearEasing), label = "next")
+private fun NextUp(st: PlayerState, o: Offer) {
+    val p by animateFloatAsState((1f - st.nextLeft / NEXT_COUNTDOWN_MS.toFloat()).coerceIn(0f, 1f), tween(260, easing = LinearEasing), label = "next")
+    val track = Pal.Ink.copy(alpha = 0.12f)
+    val accent = Pal.Accent
     Column(horizontalAlignment = Alignment.End) {
         DotLine(listOf(o.detail, o.title).filter { it.isNotEmpty() }, ts(24, 30, 600, Pal.InkSoft), gap = 12)
         Spacer(Modifier.height(16.px))
         Row(horizontalArrangement = Arrangement.spacedBy(16.px), verticalAlignment = Alignment.CenterVertically) {
-            OfferPill("Watch credits", null, armed = false, onClick = a::dismissOffer)
-            var focused by remember { mutableStateOf(false) }
-            val lit = focused || armed
-            val fill = focusFill(lit, KeyDim, KeyMetal)
-            val edge = focusFill(lit, Pal.Ink.copy(alpha = 0.10f), Pal.Ink.copy(alpha = 0.22f))
-            val ink = focusFill(lit, Pal.Ink.copy(alpha = 0.68f), Pal.Ink)
-            val tint = focusFill(lit, Pal.Ink.copy(alpha = 0.68f), Pal.AccentText)
-            val track = Pal.Ink.copy(alpha = 0.12f)
-            val accent = Pal.Accent
-            Row(
-                Modifier.height(BUTTONS.px).metalKey(fill, edge, width = if (lit) 1.5f else 1f, glint = if (lit) 0.13f else 0f)
-                    .drawWithContent {
-                        drawContent()
-                        // the countdown: a crisp line along the key's foot, filling left to right over the 10 s
-                        val h = 4 * Px.screen
-                        val y = size.height - h
-                        drawRect(track, Offset(0f, y), Size(size.width, h))
-                        drawRect(accent, Offset(0f, y), Size(size.width * p, h))
-                    }
-                    .control(null, { focused = it }, a::takeOffer)
-                    .padding(start = 24.px, end = 28.px),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Icon(AppIcons.SkipNext, null, tint = tint, modifier = Modifier.size(26.px))
-                Spacer(Modifier.width(14.px))
-                Text("Next episode", style = ts(27, 34, 700, ink), maxLines = 1)
-            }
+            OfferPill("Watch credits", null, lit = false)
+            OfferPill(
+                "Next episode", AppIcons.SkipNext, lit = true,
+                Modifier.drawWithContent {
+                    drawContent()
+                    // the countdown: a crisp line along the key's foot, filling left to right
+                    val h = 4 * Px.screen
+                    val y = size.height - h
+                    drawRect(track, Offset(0f, y), Size(size.width, h))
+                    drawRect(accent, Offset(0f, y), Size(size.width * p, h))
+                },
+            )
         }
     }
 }

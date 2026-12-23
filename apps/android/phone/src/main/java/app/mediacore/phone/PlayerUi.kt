@@ -60,6 +60,10 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import app.mediacore.common.Mode
+import app.mediacore.common.Offer
+import app.mediacore.common.PlayError
+import app.mediacore.common.TrackOption
 import app.mediacore.common.clock
 import coil3.compose.AsyncImage
 import kotlinx.coroutines.Job
@@ -106,7 +110,7 @@ fun PlayerOverlay(st: PlayerState, a: PlayerActions, onChrome: (Boolean) -> Unit
         val offer = st.offer
         if (offer != null && st.sheet == null && st.error == null && st.mode != Mode.Scrub) {
             Box(Modifier.align(Alignment.BottomEnd).safeDrawingPadding().padding(end = 20.dp, bottom = if (full) 142.dp else 20.dp)) {
-                if (offer.kind == "next") NextCard(offer, st.countdown, a::takeOffer)
+                if (offer.next) NextCard(offer, ((st.nextLeft + 999) / 1000).toInt(), a::takeOffer)
                 else Box(
                     Modifier.height(40.dp).clip(RoundedCornerShape(999.dp)).background(Ink).tap(onClick = a::takeOffer).padding(horizontal = 18.dp),
                     contentAlignment = Alignment.Center,

@@ -7,6 +7,6 @@ dependencyResolutionManagement {
 }
 rootProject.name = "media-core"
 include(":tv") // the TV app
-include(":phone") // the phone app: its screens and player are its own
-include(":common") // what both apps share: server API, data, offline copies, scrub pictures
+include(":phone") // the phone app
+include(":common") // what both apps share: talking to the server, offline copies, watching a film
 include(":player") // Core Player: our own (Rust, in /player) behind the Media3 Player API

@@ -1,14 +1,10 @@
 package app.mediacore
 
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.ui.graphics.Color
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.focusable
@@ -56,6 +52,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import app.mediacore.common.Api
+import app.mediacore.common.Opening
 import app.mediacore.common.Item
 import app.mediacore.common.objects
 import app.mediacore.player.HeadStart
@@ -129,7 +126,7 @@ fun TitlePage(nav: Nav, id: String) {
     // Instant start: what Play would start is made ready while the page is open; Play takes it over, leaving lets it go
     val warmItem = target?.item
     LaunchedEffect(warmItem?.id, warmItem?.pos, warmItem?.watched) {
-        val warmed = warmItem?.let { PlayerActivity.giveHeadStart(ctx, it) }
+        val warmed = warmItem?.let { Opening.giveHeadStart(ctx, it) }
         if (warmed != null) {
             try { kotlinx.coroutines.awaitCancellation() } finally { HeadStart.cancel(warmed) }
         }

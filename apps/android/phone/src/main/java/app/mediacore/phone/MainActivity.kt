@@ -23,7 +23,6 @@ import androidx.core.content.FileProvider
 import androidx.lifecycle.ViewModel
 import app.mediacore.common.Api
 import app.mediacore.common.Home
-import app.mediacore.common.Offline
 import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.MainScope
@@ -93,7 +92,6 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         Api.init(this)
         Api.connect(intent?.data)
-        Offline.init(this, overMetered = !phoneSettings(this).getBoolean("wifi", true))
         // always light icons: the app is dark whatever the phone's own theme is
         val bars = SystemBarStyle.dark(Color.TRANSPARENT)
         enableEdgeToEdge(statusBarStyle = bars, navigationBarStyle = bars)

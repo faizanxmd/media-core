@@ -22,7 +22,7 @@ object Offline {
     private var allowMetered = false
 
     /** [overMetered]: may a download use mobile data? Films are big, so the phone waits for Wi-Fi. */
-    fun init(c: Context, overMetered: Boolean = false) {
+    fun init(c: Context, overMetered: Boolean) {
         ctx = c.applicationContext
         allowMetered = overMetered
         dir = File(ctx.getExternalFilesDir(Environment.DIRECTORY_MOVIES) ?: ctx.filesDir, "offline").apply { mkdirs() }

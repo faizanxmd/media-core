@@ -1,6 +1,8 @@
 # Changelog
 
 ## [Unreleased]
+- Phone: when the connection drops while a film plays, the player tries twice more by itself before it shows an error, as the TV does, and it says when a film is gone from the server or its file is damaged. Two subtitle tracks with the same name are numbered.
+- Phone: a download started after watching something no longer waits for Wi-Fi when mobile data is allowed in Settings.
 - Viewing history is gone: the server no longer keeps what each profile watched, chose, opened or searched for, and deletes what it had at the first start. Where you left off, "continue watching" and playback health stay.
 - The server's records are one Journal now: recent problems, playback health and settings live in `v2/journal.db` and `v2/journal.json`. What an older server kept moves over by itself at the first start. The manager's addresses for them are under `/api/v2/journal/`.
 - A second jump right after a first one no longer now and then ends in an error instead of moving.

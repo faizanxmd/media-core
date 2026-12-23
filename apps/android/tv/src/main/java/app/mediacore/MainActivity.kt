@@ -1,40 +1,27 @@
 package app.mediacore
 
 import androidx.compose.ui.platform.AndroidUiDispatcher
-import android.app.UiModeManager
-import android.content.Context
 import android.content.Intent
-import android.content.res.Configuration
 import android.net.Uri
 import android.os.Bundle
 import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
-import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import app.mediacore.common.StudioOpening
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxHeight
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Modifier
 import androidx.core.content.FileProvider
 import app.mediacore.common.Api
 import app.mediacore.common.Home
 import app.mediacore.common.Item
 import androidx.compose.animation.core.Animatable
-import app.mediacore.common.Offline
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.launch
@@ -91,10 +78,8 @@ class MainActivity : ComponentActivity() {
         Api.connect(intent?.data)
         Px.init(this)
         Move.read(this)
-        Offline.init(this, overMetered = true)
         val bars = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
         enableEdgeToEdge(statusBarStyle = bars, navigationBarStyle = bars)
-        val tv = isTv(this)
         setContent {
             AppTheme {
                 StudioOpening(savedInstanceState == null && intent.action == android.content.Intent.ACTION_MAIN) {
@@ -102,8 +87,8 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
-        // the TV's Root paints the whole screen itself; the window's own fill under it was one more full-screen pass a frame
-        if (tv) window.setBackgroundDrawable(null)
+        // Root paints the whole screen itself; the window's own fill under it was one more full-screen pass a frame
+        window.setBackgroundDrawable(null)
     }
 
     // while the app sits open, pick up what's being watched on other devices
@@ -201,14 +186,6 @@ class MainActivity : ComponentActivity() {
             } finally {
                 updating = false
             }
-        }
-    }
-
-    companion object {
-        fun isTv(ctx: Context): Boolean {
-            val ui = ctx.getSystemService(Context.UI_MODE_SERVICE) as UiModeManager
-            return ui.currentModeType == Configuration.UI_MODE_TYPE_TELEVISION ||
-                ctx.packageManager.hasSystemFeature("android.software.leanback")
         }
     }
 }

@@ -3,6 +3,7 @@ package app.mediacore.phone
 import app.mediacore.common.Brand
 import android.app.Application
 import app.mediacore.common.Api
+import app.mediacore.common.Offline
 import coil3.ImageLoader
 import coil3.PlatformContext
 import coil3.SingletonImageLoader
@@ -14,6 +15,7 @@ class App : Application(), SingletonImageLoader.Factory {
     override fun onCreate() {
         super.onCreate()
         Brand.load(this)
+        Offline.init(this, overMetered = !phoneSettings(this).getBoolean("wifi", true))
     }
 
     override fun newImageLoader(context: PlatformContext): ImageLoader =

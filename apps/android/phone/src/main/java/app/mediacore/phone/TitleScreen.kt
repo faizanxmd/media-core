@@ -68,6 +68,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.mediacore.common.Api
+import app.mediacore.common.Opening
 import app.mediacore.common.Item
 import app.mediacore.common.Offline
 import app.mediacore.common.Person
@@ -116,7 +117,7 @@ fun TitleScreen(nav: Nav, id: String) {
     val queue = remember(main) { episodeQueue(main) }
     val target = if (show || main.type == "season") upNext ?: queue.firstOrNull() else main
     LaunchedEffect(target?.id) {
-        val warmed = target?.let { PlayerActivity.giveHeadStart(ctx, it) }
+        val warmed = target?.let { Opening.giveHeadStart(ctx, it) }
         if (warmed != null) {
             try { kotlinx.coroutines.awaitCancellation() } finally { HeadStart.cancel(warmed) }
         }

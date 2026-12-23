@@ -146,23 +146,6 @@ object Api {
         if (::prefs.isInitialized) prefs.edit().putString("profile", clean).apply()
     }
 
-    /** Strips site/release junk (e.g. "- XDMovies.com", URLs, trailing separators) from track labels. */
-    fun cleanTrackLabel(raw: String?): String {
-        if (raw.isNullOrBlank()) return ""
-        var s = raw
-            .replace(Regex("""(?i)https?://\S+"""), "")
-            .replace(Regex("""(?i)\b(?:www\.)?[a-z0-9-]+\.(?:com|org|net|cc|to|in|tv|me|xyz|info|io|co|club|pro|site|online)\b"""), "")
-            .replace(Regex("""(?i)\b(?:srt|ass|ssa|vtt|subrip|pgs|sub)\b"""), "")
-            .replace(Regex("""\s*[-–—|·•]+\s*$"""), "")
-            .replace(Regex("""^\s*[-–—|·•]+\s*"""), "")
-            .replace(Regex("""\s*[-–—|·•]\s*[-–—|·•]+\s*"""), " · ")
-            .replace(Regex("""\s{2,}"""), " ")
-            .trim()
-        // Strip empty parentheses/brackets left behind after removing a domain
-        s = s.replace(Regex("""\(\s*\)|\[\s*]"""), "").trim()
-        return s.trim(' ', '-', '–', '—', '|', '·', '•')
-    }
-
     /** The name at the start of a sentence: "The server is offline", "the server is offline". */
     val nameAtStart: String get() = if (name == "the server") "The server" else name
 
