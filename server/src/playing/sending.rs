@@ -9,7 +9,7 @@ use crate::playing::changing::{Changes, Thin};
 use crate::playing::films::Stored;
 use crate::playing::media::Media;
 use crate::playing::pace::Pace;
-use crate::server::Shared;
+use crate::server::{Counts, Shared};
 use shared::bytes::{Source, SourceStats, Who};
 use shared::media::{Packet, TrackId};
 use shared::protocol::{self, ErrCode, ServerMsg};
@@ -67,6 +67,7 @@ pub struct Sender {
     pub shared: Arc<Shared>,
     /// The connection's number, as the Journal knows it.
     pub conn: u64,
+    pub counts: Counts,
     pub out: Out,
     pub inbox: Arc<Inbox>,
     pub media: Media,
@@ -115,7 +116,7 @@ impl Sender {
             }
             for (track, kind) in asked.transforms {
                 match self.changes.add(&self.media, track, kind) {
-                    Ok(()) => self.shared.stats().transforms += 1,
+                    Ok(()) => self.counts.lock().transforms += 1,
                     Err(e) => self.tell_error(&e)?,
                 }
             }
@@ -177,7 +178,7 @@ impl Sender {
             // The player can't acknowledge what is still here.
             self.out.flush()?;
             if full {
-                self.shared.stats().window_waits += 1;
+                self.counts.lock().window_waits += 1;
             }
             self.inbox
                 .wait_until(|q| q.any() || full && q.ack.is_some());
@@ -225,7 +226,7 @@ impl Sender {
     /// Sends from the keyframe at or before `to`. `exact`: without the pictures before `to`
     /// that nothing needs.
     fn play_from(&mut self, to: Us, exact: bool) -> Result<()> {
-        self.shared.stats().seeks += 1;
+        self.counts.lock().seeks += 1;
         self.plays().moved(self.conn, 1, 0);
         let landed = self.land("seek", to, Who::Watching, |m| Ok((m.seek(to)?, ())))?;
         if let Some((kf, ())) = landed {
@@ -240,7 +241,7 @@ impl Sender {
     /// Sends one picture and then nothing: the finger is still down, and a seek comes when it
     /// lifts.
     fn show(&mut self, to: Us) -> Result<()> {
-        self.shared.stats().scrubs += 1;
+        self.counts.lock().scrubs += 1;
         self.plays().moved(self.conn, 0, 1);
         match self.land("scrub", to, Who::Dragging, |m| m.scrub(to))? {
             Some((_, Some(mut picture))) => {
@@ -324,7 +325,7 @@ impl Sender {
             }
         }
         if now.thin.as_ref().is_some_and(|thin| thin.skips(&p)) {
-            let mut stats = self.shared.stats();
+            let mut stats = self.counts.lock();
             stats.thinned += 1;
             stats.thinned_bytes += p.data.len() as u64;
             return Ok(());
@@ -353,7 +354,7 @@ impl Sender {
         self.pace.sent_bytes(n, Instant::now());
         let own = p.data.len() as u64;
         self.guard.media_bytes.fetch_add(own, Ordering::Relaxed);
-        let mut stats = self.shared.stats();
+        let mut stats = self.counts.lock();
         stats.max_in_flight = stats.max_in_flight.max(self.pace.in_flight());
         stats.bytes_out += n;
         stats.packets_out += 1;
@@ -366,7 +367,7 @@ impl Sender {
     fn tell(&mut self, msg: &ServerMsg) -> Result<()> {
         let n = self.out.tell(msg)?;
         self.pace.sent_bytes(n, Instant::now());
-        self.shared.stats().bytes_out += n;
+        self.counts.lock().bytes_out += n;
         Ok(())
     }
 

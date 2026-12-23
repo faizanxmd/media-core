@@ -3,13 +3,12 @@
 
 use crate::playing::audio_decode::{PcmDecoder, Wake};
 use crate::playing::media::Media;
-use crate::server::Shared;
+use crate::server::Counts;
 use shared::codec::dovi::P7ToP81;
 use shared::codec::{nal, RefCheck, Transform};
 use shared::media::{Packet, Track, TrackId};
 use shared::{Error, Result, Us};
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 use std::time::Duration;
 
 /// Leaving out, after an exact seek, the pictures before its target that nothing refers to:
@@ -55,7 +54,7 @@ impl Thin {
 
 /// The tracks one connection sends changed, and what changes them.
 pub struct Changes {
-    shared: Arc<Shared>,
+    counts: Counts,
     /// Video tracks sent as Dolby Vision 8.1, each with its converter.
     dovi: HashMap<TrackId, P7ToP81>,
     /// Sound tracks sent as PCM, with the most channels each may have; their decoders, made
@@ -71,9 +70,9 @@ pub struct Changes {
 const PCM_DRAIN: Duration = Duration::from_secs(5);
 
 impl Changes {
-    pub fn new(shared: Arc<Shared>, wake: Wake) -> Changes {
+    pub fn new(counts: Counts, wake: Wake) -> Changes {
         Changes {
-            shared,
+            counts,
             dovi: HashMap::new(),
             pcm: HashMap::new(),
             decoders: HashMap::new(),
@@ -121,7 +120,7 @@ impl Changes {
         if let Some(f) = self.dovi.get_mut(&p.track) {
             let (c, e) = (f.converted, f.el_dropped);
             f.convert(&mut p.data);
-            let mut stats = self.shared.stats();
+            let mut stats = self.counts.lock();
             stats.dovi_rpus += f.converted - c;
             stats.dovi_el_dropped += f.el_dropped - e;
         }
@@ -140,7 +139,7 @@ impl Changes {
         if !self.decoders.contains_key(&p.track) {
             match PcmDecoder::start(t, *max, p.pts, self.wake.clone()) {
                 Ok(d) => {
-                    self.shared.stats().pcm_decoders += 1;
+                    self.counts.lock().pcm_decoders += 1;
                     self.decoders.insert(p.track, d);
                 }
                 Err(_) => {
@@ -157,7 +156,7 @@ impl Changes {
             return Vec::new();
         }
         let out = d.take();
-        self.shared.stats().pcm_packets += out.len() as u64;
+        self.counts.lock().pcm_packets += out.len() as u64;
         out
     }
 
@@ -167,7 +166,7 @@ impl Changes {
         for d in self.decoders.values_mut() {
             out.extend(d.take());
         }
-        self.shared.stats().pcm_packets += out.len() as u64;
+        self.counts.lock().pcm_packets += out.len() as u64;
         out
     }
 
@@ -178,7 +177,7 @@ impl Changes {
             out.extend(d.finish(PCM_DRAIN));
         }
         out.sort_by_key(|p| p.pts);
-        self.shared.stats().pcm_packets += out.len() as u64;
+        self.counts.lock().pcm_packets += out.len() as u64;
         out
     }
 }

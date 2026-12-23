@@ -136,6 +136,66 @@ pub struct Stats {
     pub pcm_packets: u64,
 }
 
+impl Stats {
+    /// Another connection's counts, on top of these.
+    fn add(&mut self, other: &Stats) {
+        // Named one by one, so that a new count can't be forgotten here.
+        let Stats {
+            connections,
+            bytes_out,
+            packets_out,
+            by_track,
+            opens_forked,
+            opens_cold,
+            refused,
+            seeks,
+            scrubs,
+            thinned,
+            thinned_bytes,
+            window_waits,
+            max_in_flight,
+            transforms,
+            dovi_rpus,
+            dovi_el_dropped,
+            pcm_decoders,
+            pcm_packets,
+        } = other;
+        self.connections += connections;
+        self.bytes_out += bytes_out;
+        self.packets_out += packets_out;
+        for (track, (packets, bytes)) in by_track {
+            let sum = self.by_track.entry(*track).or_default();
+            sum.0 += packets;
+            sum.1 += bytes;
+        }
+        self.opens_forked += opens_forked;
+        self.opens_cold += opens_cold;
+        self.refused += refused;
+        self.seeks += seeks;
+        self.scrubs += scrubs;
+        self.thinned += thinned;
+        self.thinned_bytes += thinned_bytes;
+        self.window_waits += window_waits;
+        self.max_in_flight = self.max_in_flight.max(*max_in_flight);
+        self.transforms += transforms;
+        self.dovi_rpus += dovi_rpus;
+        self.dovi_el_dropped += dovi_el_dropped;
+        self.pcm_decoders += pcm_decoders;
+        self.pcm_packets += pcm_packets;
+    }
+}
+
+/// One connection's own counts: it adds to them with every packet, and never waits for
+/// another connection to do so.
+#[derive(Clone, Default)]
+pub(crate) struct Counts(Arc<Mutex<Stats>>);
+
+impl Counts {
+    pub fn lock(&self) -> MutexGuard<'_, Stats> {
+        self.0.lock().unwrap_or_else(|p| p.into_inner())
+    }
+}
+
 pub(crate) struct Shared {
     pub app: Arc<App>,
     /// Films as parsed, to fork for each open.
@@ -143,7 +203,8 @@ pub(crate) struct Shared {
     /// Films being parsed ahead right now.
     pub warming: Mutex<HashSet<Place>>,
     pub window: pace::Window,
-    pub stats: Mutex<Stats>,
+    /// The counts of connections that have ended.
+    pub ended: Mutex<Stats>,
     /// Open connections, to cut them off and to show what's playing.
     pub conns: Mutex<HashMap<u64, Conn>>,
     pub next: AtomicU64,
@@ -157,6 +218,7 @@ pub(crate) struct Conn {
     /// The film's file, or what was asked for while that isn't known.
     pub film: String,
     pub sock: TcpStream,
+    pub counts: Counts,
 }
 
 /// A film being streamed right now (`Handle::playing`).
@@ -177,8 +239,26 @@ pub struct Playing {
 }
 
 impl Shared {
-    pub fn stats(&self) -> MutexGuard<'_, Stats> {
-        self.stats.lock().unwrap_or_else(|p| p.into_inner())
+    fn ended(&self) -> MutexGuard<'_, Stats> {
+        self.ended.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Every connection's counts together, ended or not.
+    pub fn stats(&self) -> Stats {
+        let conns = self.conns();
+        let mut all = self.ended().clone();
+        conns.values().for_each(|c| all.add(&c.counts.lock()));
+        all
+    }
+
+    /// Takes a connection that has ended off the list. Its counts stay. Returns its film.
+    pub fn connection_ended(&self, id: u64) -> String {
+        let mut conns = self.conns();
+        let Some(conn) = conns.remove(&id) else {
+            return String::new();
+        };
+        self.ended().add(&conn.counts.lock());
+        conn.film
     }
     pub fn conns(&self) -> MutexGuard<'_, HashMap<u64, Conn>> {
         self.conns.lock().unwrap_or_else(|p| p.into_inner())
@@ -263,7 +343,7 @@ impl Server {
                 shelf: Shelf::new(cfg.cache_films),
                 warming: Mutex::default(),
                 window: cfg.window.sane(),
-                stats: Mutex::default(),
+                ended: Mutex::default(),
                 conns: Mutex::default(),
                 next: AtomicU64::new(0),
                 stop: AtomicBool::new(false),
@@ -348,7 +428,7 @@ impl Handle {
     }
 
     pub fn stats(&self) -> Stats {
-        self.shared.stats().clone()
+        self.shared.stats()
     }
 
     /// Connections open now.

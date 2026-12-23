@@ -16,7 +16,7 @@ use crate::playing::media::Media;
 use crate::playing::pace::Pace;
 use crate::playing::sending::{error, Now, Out, Sender};
 use crate::playing::shelf::{Key, Warmth};
-use crate::server::{Conn, Shared};
+use crate::server::{Conn, Counts, Shared};
 use shared::bytes::{Source, Who};
 use shared::protocol::{self, ClientMsg, ServerMsg};
 use shared::{Error, Result};
@@ -48,17 +48,19 @@ pub fn features() -> u32 {
 
 pub(crate) fn connection(shared: Arc<Shared>, sock: TcpStream) {
     let id = shared.next.fetch_add(1, Ordering::Relaxed);
+    let counts = Counts::default();
+    counts.lock().connections += 1;
     if let Ok(sock) = sock.try_clone() {
         let conn = Conn {
             device: None,
             film: String::new(),
             sock,
+            counts: counts.clone(),
         };
         shared.conns().insert(id, conn);
     }
-    shared.stats().connections += 1;
     let peer = sock.peer_addr().ok();
-    let res = serve(&shared, id, &sock);
+    let res = serve(&shared, id, &counts, &sock);
     let journal = &shared.app.journal;
     let how = res.as_ref().map(|_| ()).map_err(|e| e.to_string());
     if shared.log {
@@ -66,7 +68,7 @@ pub(crate) fn connection(shared: Arc<Shared>, sock: TcpStream) {
         eprintln!("core-engine: {peer:?} {how}");
     }
     journal.plays.closed(id, how);
-    let film = shared.conns().remove(&id).map_or(String::new(), |c| c.film);
+    let film = shared.connection_ended(id);
     if let Err(e) = res.as_ref().map_err(Error::to_string) {
         // A player that left, or a stranger refused at the door, isn't a problem worth listing.
         let left = matches!(res, Err(Error::Io(_) | Error::Cancelled | Error::Eof));
@@ -82,7 +84,7 @@ pub(crate) fn connection(shared: Arc<Shared>, sock: TcpStream) {
 const NOT_ALLOWED: &str = "not allowed";
 const NOT_A_PLAYER: &str = "not a core-stream client";
 
-fn serve(shared: &Arc<Shared>, conn: u64, sock: &TcpStream) -> Result<()> {
+fn serve(shared: &Arc<Shared>, conn: u64, counts: &Counts, sock: &TcpStream) -> Result<()> {
     sock.set_nodelay(true)?;
     sock.set_read_timeout(Some(HELLO_TIMEOUT))?;
     let mut r = BufReader::new(sock.try_clone()?);
@@ -112,7 +114,7 @@ fn serve(shared: &Arc<Shared>, conn: u64, sock: &TcpStream) -> Result<()> {
     let opened = who_is_it(shared, conn, &auth, from).and_then(|device| {
         let film = app.film(app.place(&path)?);
         shared.film_is(conn, film.name.clone());
-        Opened::new(shared, film, device)
+        Opened::new(shared, counts, film, device)
     });
     let Opened {
         from_torbox,
@@ -126,7 +128,7 @@ fn serve(shared: &Arc<Shared>, conn: u64, sock: &TcpStream) -> Result<()> {
     } = match opened {
         Ok(opened) => opened,
         Err(e) => {
-            shared.stats().refused += 1;
+            counts.lock().refused += 1;
             out.tell(&error(0, &e))?;
             return Err(e);
         }
@@ -143,7 +145,7 @@ fn serve(shared: &Arc<Shared>, conn: u64, sock: &TcpStream) -> Result<()> {
         keyframes: manifest.keyframes.clone(),
         features: features(),
     })?;
-    shared.stats().bytes_out += sent + protocol::MAGIC.len() as u64;
+    counts.lock().bytes_out += sent + protocol::MAGIC.len() as u64;
     start.open_ms = asked_at.elapsed().as_millis() as u64;
     plays.started(conn, start);
     if let Some(mbps) = mbps_towards(from) {
@@ -191,6 +193,7 @@ fn serve(shared: &Arc<Shared>, conn: u64, sock: &TcpStream) -> Result<()> {
     let mut sender = Sender {
         shared: shared.clone(),
         conn,
+        counts: counts.clone(),
         out,
         inbox,
         media,
@@ -200,7 +203,7 @@ fn serve(shared: &Arc<Shared>, conn: u64, sock: &TcpStream) -> Result<()> {
         guard,
         pictures,
         pace: Pace::new(shared.window, Instant::now()),
-        changes: Changes::new(shared.clone(), Arc::new(sound_ready)),
+        changes: Changes::new(counts.clone(), Arc::new(sound_ready)),
         now: Now::default(),
     };
     let res = sender.run();
@@ -245,7 +248,7 @@ struct Opened {
 }
 
 impl Opened {
-    fn new(shared: &Shared, film: Film, device: Option<String>) -> Result<Opened> {
+    fn new(shared: &Shared, counts: &Counts, film: Film, device: Option<String>) -> Result<Opened> {
         let app = &shared.app;
         let from_torbox = film.place.is_torbox();
         let (key, label) = (film.key.clone(), film.label.clone());
@@ -264,8 +267,8 @@ impl Opened {
             .take(key, src.clone())
             .inspect_err(|_| src.cancel())?;
         match warmth {
-            Warmth::Forked => shared.stats().opens_forked += 1,
-            Warmth::Cold => shared.stats().opens_cold += 1,
+            Warmth::Forked => counts.lock().opens_forked += 1,
+            Warmth::Cold => counts.lock().opens_cold += 1,
         }
         if let Some(stored) = &stored {
             let man = &media.manifest;
