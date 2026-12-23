@@ -18,10 +18,12 @@ pub mod looking;
 pub mod preferences;
 mod second_opinion;
 
+use std::sync::Arc;
+
 /// What choosing needs to remember.
 pub struct Choosing {
     pub index: index::Index,
-    pub preferences: preferences::Store,
+    pub preferences: Arc<preferences::Store>,
     pub looks: looking::Looks,
 }
 

@@ -1881,7 +1881,7 @@ async function paintSettings() {
       ${conn('DeepSeek', sys?.deepseek_ok, 'Recognizes titles and reads release preferences')}
       ${conn('TMDB', sys?.tmdb_ok, 'Matches titles and fetches artwork')}
       <p class="faint" style="margin-top:8px">Keys are set on the server, never in the browser.</p>
-      ${line(`Use DeepSeek for search and preferences<small>Title searches and written preferences are sent to DeepSeek.</small>`, `<label class="switch"><input type="checkbox" data-change="ai"${sys?.deepseek_ok && prefsInfo?.ai !== false ? ' checked' : ''}${sys?.deepseek_ok ? '' : ' disabled'}> ${sys?.deepseek_ok ? 'Use' : 'Not set up'}</label>`)}`,
+      ${line(`Use DeepSeek for search and preferences<small>Title searches, written preferences and the names of TorBox files are sent to DeepSeek.</small>`, `<label class="switch"><input type="checkbox" data-change="ai"${sys?.deepseek_ok && prefsInfo?.ai !== false ? ' checked' : ''}${sys?.deepseek_ok ? '' : ' disabled'}> ${sys?.deepseek_ok ? 'Use' : 'Not set up'}</label>`)}`,
     storage: `
       <div class="gauges"><div class="gauge"><small>Disk</small><b>${bytes(d.free)}</b> <span class="faint">free of ${bytes(d.total)}</span></div></div>
       ${line(`Server copies<small>${serverCount} ${serverCount === 1 ? 'title' : 'titles'}</small>`, btn('View titles', 'view:server', 'muted'))}

@@ -319,7 +319,9 @@ impl App {
             cache: None,
             choosing: Choosing {
                 index: Index::new(None),
-                preferences: Store::open(state.as_ref().map(|s| s.join("v2/release-prefs.json"))),
+                preferences: Arc::new(Store::open(
+                    state.as_ref().map(|s| s.join("v2/release-prefs.json")),
+                )),
                 looks: Default::default(),
             },
             cat: Arc::new(CatalogState {

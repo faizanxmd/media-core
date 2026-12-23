@@ -8,7 +8,7 @@ use server::Config;
 use shared::json::Value;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use util::*;
@@ -542,6 +542,49 @@ fn nothing_is_looked_into_while_torbox_doesnt_say_what_is_there_already() {
     assert_eq!(found.get("releases").unwrap().arr().len(), 4);
     let log = s._fakes[0].seen();
     assert!(!log.iter().any(|l| l.starts_with("POST")), "{log:?}");
+}
+
+#[test]
+fn torbox_file_names_go_to_the_ai_only_when_the_owner_lets_it_read() {
+    // The one film in the account, by id; 0: none.
+    let there = Arc::new(AtomicUsize::new(0));
+    let show = there.clone();
+    let s = setup_with(Arc::new(move |method: &str, path: &str, _: &str| {
+        let id = show.load(Ordering::Relaxed);
+        if id == 0 || !path.starts_with("/v1/api/torrents/mylist") {
+            return torbox(method, path, "");
+        }
+        let name = "\u{41f}\u{440}\u{438}\u{43c}\u{435}\u{440}.2016.mkv";
+        Some(format!(
+            r#"{{"success":true,"data":[{{"id":{id},"name":"{name}","hash":"{H_FRENCH}","size":0,"progress":1,"download_state":"cached","cached":true,"download_finished":true,"download_present":true,"files":[{{"id":1,"name":"{name}","short_name":"{name}","size":0}}]}}]}}"#
+        ))
+    }));
+    let a = s.http.addr();
+    let asked = || s.ai.seen().iter().any(|l| l.contains("Filename"));
+    // Asking for a film nobody knows has the account's films looked at again.
+    let look = || {
+        get(a, "/api/torbox", Some(ADMIN));
+        get(a, "/api/v1/stream/nobody", Some(ADMIN));
+    };
+    post_json(a, "/api/releases/prefs", Some(ADMIN), r#"{"ai":false}"#);
+    there.store(7, Ordering::Relaxed);
+    let looked_up = || s._fakes[1].seen().iter().any(|l| l.contains("%D0%9F"));
+    let until = |done: &dyn Fn() -> bool| {
+        for _ in 0..100 {
+            look();
+            if done() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        false
+    };
+    // Its title is looked up as it is.
+    assert!(until(&looked_up), "{:?}", s._fakes[1].seen());
+    assert!(!asked(), "{:?}", s.ai.seen());
+    post_json(a, "/api/releases/prefs", Some(ADMIN), r#"{"ai":true}"#);
+    there.store(8, Ordering::Relaxed);
+    assert!(until(&asked), "{:?}", s.ai.seen());
 }
 
 #[test]

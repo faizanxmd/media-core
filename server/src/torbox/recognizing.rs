@@ -213,7 +213,8 @@ impl TorBox {
 
     fn english_name(&self, video: &Video) -> Option<(String, i32)> {
         let named = format!("Filename: {}\nGuessed: {}", video.file_name, video.title);
-        let said = self.ai.as_ref()?.ask(ENGLISH_NAME, &named, 512, 20).ok()?;
+        let ai = self.ai.as_ref().filter(|_| self.preferences.ai_allowed())?;
+        let said = ai.ask(ENGLISH_NAME, &named, 512, 20).ok()?;
         let title = Some(said.s("title").trim()).filter(|t| !t.is_empty())?;
         let year = Some(said.n("year") as i32).filter(|&y| y > 0);
         Some((title.into(), year.unwrap_or(video.year)))

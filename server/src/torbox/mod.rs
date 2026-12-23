@@ -16,6 +16,7 @@ pub use account::{Torrent, TorrentFile};
 pub use opening::{cache_key, media_of, parse_stream_path, stream_key, Identity};
 
 use crate::ai::Ai;
+use crate::choosing::preferences::Store;
 use crate::library::tmdb::Tmdb;
 use crate::playing::activity::ActivityGate;
 use account::Account;
@@ -29,6 +30,8 @@ pub struct TorBox {
     recognized: Recognized,
     tmdb: Option<Arc<Tmdb>>,
     ai: Option<Arc<Ai>>,
+    /// Whether the AI may be asked.
+    preferences: Arc<Store>,
     /// The Film Store.
     store: Option<Streamer>,
     activity: ActivityGate,
@@ -40,6 +43,7 @@ impl TorBox {
         state: Option<&Path>,
         tmdb: Option<Arc<Tmdb>>,
         ai: Option<Arc<Ai>>,
+        preferences: Arc<Store>,
         store: Option<Streamer>,
         activity: ActivityGate,
     ) -> TorBox {
@@ -48,6 +52,7 @@ impl TorBox {
             recognized: Recognized::load(state.map(|s| s.join("v2/torbox-enrich.json"))),
             tmdb,
             ai,
+            preferences,
             store,
             activity,
         }

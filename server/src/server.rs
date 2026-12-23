@@ -226,13 +226,22 @@ impl Server {
             .map(|key| Arc::new(Ai::new(key, other_address(cfg.deepseek_url))));
         let store = cfg.cache.streamer(state);
         let activity = ActivityGate::with_cooldown(cfg.activity_cooldown);
+        let mut app = App::new(&cfg.root, cfg.state.clone(), auth, cfg.name, tmdb.clone());
         let torbox = web::key_from(cfg.torbox_key, state, "torbox.key").map(|key| {
             let account = Account::new(key, other_address(cfg.torbox_api_base));
             let (tmdb, ai) = (tmdb.clone(), ai.clone());
             let (store, activity) = (store.clone(), activity.clone());
-            Arc::new(TorBox::new(account, state, tmdb, ai, store, activity))
+            let preferences = app.choosing.preferences.clone();
+            Arc::new(TorBox::new(
+                account,
+                state,
+                tmdb,
+                ai,
+                preferences,
+                store,
+                activity,
+            ))
         });
-        let mut app = App::new(&cfg.root, cfg.state, auth, cfg.name, tmdb);
         app.choosing.index = Index::new(other_address(cfg.torrentio_base));
         app.activity = activity;
         app.tailnet_admin = cfg.tailnet_admin;
