@@ -85,15 +85,18 @@ impl Media {
         let mut sides = Vec::new();
         for f in side_files {
             // A broken sidecar never stops the film from playing.
-            let Ok(d) = parse(f.src.clone()) else {
+            let Ok(first) = parse(f.src.clone()) else {
                 continue;
             };
             let lang = f.label.split('.').next().unwrap_or("");
             let lang_ok =
                 (2..=3).contains(&lang.len()) && lang.bytes().all(|b| b.is_ascii_lowercase());
-            for t in d.info().of_kind(Kind::Audio) {
-                // Each sound track has a demuxer of its own: each has its own read position.
-                let Ok(mut demux) = parse(f.src.clone()) else {
+            let sounds: Vec<Track> = first.info().of_kind(Kind::Audio).cloned().collect();
+            // Each sound track has a demuxer of its own, as each has its own read position.
+            // The one that listed them serves the first, so most files are parsed once.
+            let mut unused = Some(first);
+            for t in sounds {
+                let Some(mut demux) = unused.take().or_else(|| parse(f.src.clone()).ok()) else {
                     continue;
                 };
                 demux.select(&[t.id]);
