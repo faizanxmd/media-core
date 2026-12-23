@@ -601,12 +601,16 @@ pub fn write_packet(w: &mut impl Write, gen: u64, p: &Packet) -> Result<usize> {
     let mut a: &[u8] = &e.0;
     let mut b: &[u8] = &p.data;
     while !a.is_empty() || !b.is_empty() {
-        let n = if a.is_empty() {
-            w.write(b)?
+        let wrote = if a.is_empty() {
+            w.write(b)
         } else if b.is_empty() {
-            w.write(a)?
+            w.write(a)
         } else {
-            w.write_vectored(&[IoSlice::new(a), IoSlice::new(b)])?
+            w.write_vectored(&[IoSlice::new(a), IoSlice::new(b)])
+        };
+        let n = match wrote {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            wrote => wrote?,
         };
         if n == 0 {
             return Err(Error::Io(std::io::Error::new(
@@ -721,6 +725,39 @@ mod tests {
     use super::*;
     use std::io::Cursor;
     use std::sync::Arc;
+
+    /// Every other write is interrupted by a signal.
+    struct Interrupted(Vec<u8>, bool);
+
+    impl Write for Interrupted {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.1 = !self.1;
+            if self.1 {
+                return Err(std::io::ErrorKind::Interrupted.into());
+            }
+            self.0.write(&buf[..buf.len().min(7)])
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_packet_survives_interrupted_writes() {
+        let p = Packet {
+            track: 0,
+            pts: Us::ZERO,
+            dts: None,
+            duration: None,
+            key: true,
+            data: (0..100).collect(),
+            pos: 0,
+        };
+        let (mut plain, mut out) = (Vec::new(), Interrupted(Vec::new(), false));
+        let n = write_packet(&mut plain, 1, &p).unwrap();
+        assert_eq!(write_packet(&mut out, 1, &p).unwrap(), n);
+        assert_eq!(out.0, plain);
+    }
 
     fn every_codec() -> Vec<Codec> {
         use Codec::*;

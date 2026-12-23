@@ -39,12 +39,13 @@ pub fn children(b: &[u8]) -> impl Iterator<Item = Bx<'_>> {
     let mut at = 0usize;
     std::iter::from_fn(move || {
         let (kind, head, size) = header(&b[at.min(b.len())..])?;
-        let end = if size == 0 {
-            b.len()
-        } else {
-            at.checked_add(size as usize)?
+        // One that says it is bigger than this machine can count ends the list too.
+        let size = usize::try_from(size).ok()?;
+        let end = match size {
+            0 => b.len(),
+            _ => at.checked_add(size)?,
         };
-        if end > b.len() || (size as usize) < head {
+        if end > b.len() || size < head {
             return None;
         }
         let bx = Bx {
