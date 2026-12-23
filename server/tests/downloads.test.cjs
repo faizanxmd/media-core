@@ -3,8 +3,13 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
-const html = fs.readFileSync(require.resolve('../src/doors/web.html'), 'utf8');
-const script = html.split('<script>')[1].split('</script>')[0].replace(/^(?:initAppearance|start)\(\);$/gm, '');
+const path = require('node:path');
+const doors = path.join(__dirname, '../src/doors');
+// web_page.rs names the script's files in order: take the list from there, so it can't drift.
+const parts = [...fs.readFileSync(path.join(doors, 'web_page.rs'), 'utf8').matchAll(/include_str!\("(web\/[^"]+\.js)"\)/g)];
+assert.ok(parts.length, 'web_page.rs names no script files');
+const script = parts.map(m => fs.readFileSync(path.join(doors, m[1]), 'utf8')).join('')
+  .replace(/^(?:initAppearance|start)\(\);$/gm, '');
 
 // Values made in the page's realm, compared as plain data.
 const plain = v => JSON.parse(JSON.stringify(v));

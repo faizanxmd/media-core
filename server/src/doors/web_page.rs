@@ -17,8 +17,29 @@ macro_rules! brand {
     };
 }
 
+/// The page's script, in the order the browser reads it. It is cut into files by subject,
+/// but they share one scope, so they go back into one `<script>`. The downloads test reads
+/// this list too.
+const SCRIPT: &str = concat!(
+    include_str!("web/helpers.js"),
+    include_str!("web/gate.js"),
+    include_str!("web/library.js"),
+    include_str!("web/downloads.js"),
+    include_str!("web/titles.js"),
+    include_str!("web/title.js"),
+    include_str!("web/releases.js"),
+    include_str!("web/manage.js"),
+    include_str!("web/settings.js"),
+    include_str!("web/health.js"),
+    include_str!("web/events.js"),
+    include_str!("web/opening.js"),
+    include_str!("web/start.js"),
+);
+
 static WEB_HTML: LazyLock<String> = LazyLock::new(|| {
-    include_str!("web.html")
+    include_str!("web/page.html")
+        .replace("<!-- style -->\n", include_str!("web/style.css"))
+        .replace("<!-- script -->\n", SCRIPT)
         .replace("<!-- palette -->", brand!("palette.json"))
         .replace("<!-- horizon -->", brand!("horizon.svg"))
         .replace("<!-- studio -->", brand!("studio.svg"))

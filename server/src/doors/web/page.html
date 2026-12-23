@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#0e0f12">
+<title>Media Core</title>
+<link id="favicon" rel="icon" type="image/svg+xml">
+<style>
+<!-- style -->
+</style>
+</head>
+<body>
+
+<div id="app" class="hide">
+  <header><div class="container">
+    <button class="lockup" id="home" type="button" aria-label="Titles"><img alt="Media Core" width="998" height="118"></button>
+    <label id="find"><span class="icon" id="findIcon"></span><input id="q" type="search" placeholder="Search titles" autocomplete="off" spellcheck="false" aria-label="Search titles"><kbd>/</kbd></label>
+    <button id="settingsBtn" type="button"></button>
+  </div></header>
+  <div class="container" id="attention"></div>
+  <main class="container" id="main"></main>
+</div>
+
+<div class="gatewrap hide" id="setupView">
+  <section class="gate">
+    <div class="lockup"><img alt="Media Core" width="998" height="118"></div>
+    <h1>Claim this server</h1>
+    <form class="stack" id="setupForm" autocomplete="off">
+      <input class="field" id="setupCode" placeholder="Setup code" spellcheck="false" aria-label="Setup code">
+      <input class="field" id="setupName" placeholder="Name for this browser" value="Laptop" aria-label="Name for this browser">
+      <button class="primary" type="submit">Claim this server</button>
+    </form>
+  </section>
+</div>
+
+<div class="gatewrap hide" id="authView">
+  <section class="gate">
+    <div class="lockup"><img alt="Media Core" width="998" height="118"></div>
+    <div class="stack">
+      <button class="primary" id="pairBtn" type="button">Pair this browser</button>
+      <div id="pairBox" class="hide">
+        <div class="bigcode" id="pairCode"></div>
+        <p class="faint" id="pairWait" style="text-align:center">Waiting for approval…</p>
+      </div>
+    </div>
+    <div class="or">or</div>
+    <form class="stack" id="keyForm" autocomplete="off">
+      <input class="field" id="keyInput" type="password" placeholder="Device key" aria-label="Device key">
+      <button class="muted" type="submit">Sign in</button>
+    </form>
+  </section>
+</div>
+
+<dialog id="modal"></dialog>
+<div class="dock" id="dock" aria-live="polite"></div>
+
+<script type="application/json" id="palette"><!-- palette --></script>
+<script type="image/svg+xml" id="horizon"><!-- horizon --></script>
+<script type="image/svg+xml" id="studio"><!-- studio --></script>
+<script type="application/json" id="icons"><!-- icons --></script>
+<script>
+<!-- script -->
+</script>
+</body>
+</html>
