@@ -118,16 +118,6 @@ pub fn uint(r: &mut Reader, e: &Element) -> Result<u64> {
     r.be(n as usize)
 }
 
-pub fn sint(r: &mut Reader, e: &Element) -> Result<i64> {
-    let n = need(e, 8)? as usize;
-    if n == 0 {
-        return Ok(0);
-    }
-    let v = r.be(n)?;
-    let shift = 64 - 8 * n as u32;
-    Ok(((v << shift) as i64) >> shift)
-}
-
 pub fn float(r: &mut Reader, e: &Element) -> Result<f64> {
     match need(e, 8)? {
         0 => Ok(0.0),

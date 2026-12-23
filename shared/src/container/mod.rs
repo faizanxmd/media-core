@@ -1,11 +1,8 @@
-//! Containers: turning a file's bytes into tracks and packets.
-//!
-//! Each container is one `Format`. `open` reads the first bytes, asks every format how sure it
-//! is that it can read them, and opens the best. Adding MP4 or MPEG-TS is adding a module and
-//! a line to `FORMATS`.
+//! Containers: turning a file's bytes into tracks and packets. `open` sees from a file's first
+//! bytes whether it is Matroska or MP4.
 
-pub mod mkv;
-pub mod mp4;
+mod mkv;
+mod mp4;
 
 use crate::bytes::{Reader, Source};
 use crate::codec::Transform;
@@ -142,39 +139,27 @@ pub trait Demuxer: Send {
     }
 }
 
-pub trait Format: Sync {
-    fn name(&self) -> &'static str;
-    /// How sure this format is that it can read a file starting with `head`, 0 to 100.
-    fn probe(&self, head: &[u8]) -> u8;
-    fn open(&self, r: Reader) -> Result<Box<dyn Demuxer>>;
-}
-
-/// Every container the player reads, best match wins.
-pub static FORMATS: &[&dyn Format] = &[&mkv::Matroska, &mp4::Mp4Format];
-
 pub fn open(src: Source) -> Result<Box<dyn Demuxer>> {
     open_with_chunk(src, 64 * 1024)
 }
 
-/// Opens a container with a custom `Reader` refill chunk size (e.g. 256 KiB for local server files).
+/// Opens a file reading `chunk` bytes of it at a time (more for a local file on a server).
 pub fn open_with_chunk(src: Source, chunk: usize) -> Result<Box<dyn Demuxer>> {
-    let mut head = vec![0u8; 4096];
-    let mut got = 0;
-    while got < head.len() {
-        let n = src.read_at(got as u64, &mut head[got..])?;
-        if n == 0 {
-            break;
-        }
-        got += n;
+    let unknown = || Error::unsupported("container not recognised");
+    let mut r = Reader::with_chunk(src, chunk);
+    let mut head = [0; 8];
+    r.read_exact(&mut head).map_err(|e| match e {
+        Error::Eof => unknown(),
+        e => e,
+    })?;
+    r.seek(0);
+    if head.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
+        return Ok(Box::new(mkv::Mkv::open(r)?));
     }
-    head.truncate(got);
-    let best = FORMATS
-        .iter()
-        .map(|f| (f.probe(&head), f))
-        .filter(|(score, _)| *score > 0)
-        .max_by_key(|(score, _)| *score);
-    match best {
-        Some((_, f)) => f.open(Reader::with_chunk(src, chunk)),
-        None => Err(Error::unsupported("container not recognised")),
+    match &head[4..] {
+        b"ftyp" | b"moov" | b"mdat" | b"free" | b"wide" | b"skip" => {
+            Ok(Box::new(mp4::Mp4::open(r)?))
+        }
+        _ => Err(unknown()),
     }
 }

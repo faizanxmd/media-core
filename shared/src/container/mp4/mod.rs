@@ -15,7 +15,7 @@ mod tracks;
 use self::boxes::{children, header, Bx};
 use self::samples::{Defaults, Sample};
 use self::tracks::{Shape, TrackDef};
-use super::{Demuxer, Format, IndexedKeyframe};
+use super::{Demuxer, IndexedKeyframe};
 use crate::bytes::{Reader, Source};
 use crate::error::{Error, Result};
 use crate::media::{Codec, Kind, MediaInfo, Packet, TrackId};
@@ -23,30 +23,10 @@ use crate::time::Us;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-pub struct Mp4Format;
-
-impl Format for Mp4Format {
-    fn name(&self) -> &'static str {
-        "mp4"
-    }
-    fn probe(&self, head: &[u8]) -> u8 {
-        match head.get(4..8) {
-            Some(b"ftyp") => 100,
-            Some(b"moov") | Some(b"mdat") | Some(b"free") | Some(b"wide") | Some(b"skip") => 60,
-            _ => 0,
-        }
-    }
-    fn open(&self, r: Reader) -> Result<Box<dyn Demuxer>> {
-        Ok(Box::new(Mp4::open(r)?))
-    }
-}
-
 /// Header boxes bigger than this aren't read (a broken size, or a hostile file).
 const MAX_HEADER_BOX: u64 = 256 << 20;
 /// No real sample comes near this (a 4K I-frame is a few MB).
 const MAX_SAMPLE: u32 = 64 << 20;
-/// Server-opened demuxers read local files in 256 KiB chunks; keep that size across forks.
-const FORK_CHUNK: usize = 256 * 1024;
 
 /// A fragmented file: what reading its fragments needs, and how far it has got.
 struct Fragments {
@@ -81,36 +61,43 @@ pub struct Mp4 {
     len: Option<u64>,
 }
 
-impl Mp4 {
-    fn open(mut r: Reader) -> Result<Mp4> {
+/// What the top of the file holds, up to where its media or fragments start.
+struct Top {
+    moov: Vec<u8>,
+    /// Segment indexes after moov: (box offset, its size, its body).
+    sidx: Vec<(u64, u64, Vec<u8>)>,
+    /// Where fragments start, if there are any.
+    fragments: u64,
+}
+
+impl Top {
+    /// Walks the top-level boxes until moov is found (it may come after the media).
+    fn read(r: &mut Reader) -> Result<Top> {
         let len = r.len();
-        // Walk the top-level boxes until moov is found (it may come after the media).
         let mut at = 0u64;
-        let mut moov: Option<Vec<u8>> = None;
-        let mut first_moof: Option<u64> = None;
-        // Segment indexes right after moov: (box offset, its size, its body).
-        let mut sidx: Vec<(u64, u64, Vec<u8>)> = Vec::new();
-        while let Some((kind, head, size)) = top(&mut r, at, len)? {
-            let size = if size == 0 {
-                len.map_or(0, |l| l - at)
-            } else {
-                size
+        let mut moov = None;
+        let mut sidx = Vec::new();
+        let mut first_moof = None;
+        while let Some((kind, head, size)) = top(r, at, len)? {
+            let size = match size {
+                0 => len.map_or(0, |l| l - at),
+                s => s,
             };
-            if size < head as u64 {
+            let Some(body) = size.checked_sub(head as u64) else {
                 break;
-            }
+            };
             match &kind {
+                b"moov" if size > MAX_HEADER_BOX => {
+                    return Err(Error::malformed("mp4 moov too large"));
+                }
                 b"moov" => {
-                    if size > MAX_HEADER_BOX {
-                        return Err(Error::malformed("mp4 moov too large"));
-                    }
                     r.seek(at + head as u64);
-                    moov = Some(r.read_vec((size - head as u64) as usize)?);
+                    moov = Some(r.read_vec(body as usize)?);
                 }
                 b"moof" => first_moof = first_moof.or(Some(at)),
                 b"sidx" if moov.is_some() && size <= MAX_HEADER_BOX => {
                     r.seek(at + head as u64);
-                    sidx.push((at, size, r.read_vec((size - head as u64) as usize)?));
+                    sidx.push((at, size, r.read_vec(body as usize)?));
                 }
                 _ => {}
             }
@@ -124,45 +111,60 @@ impl Mp4 {
                 break;
             }
         }
-        let moov = moov.ok_or_else(|| Error::malformed("mp4 without moov"))?;
+        Ok(Top {
+            moov: moov.ok_or_else(|| Error::malformed("mp4 without moov"))?,
+            sidx,
+            fragments: first_moof.unwrap_or(at),
+        })
+    }
+}
+
+/// The tracks moov lists, each with its samples (none yet in a fragmented file).
+fn read_tracks(moov: Bx, movie_ts: u32) -> Result<(Vec<TrackDef>, Vec<Vec<Sample>>)> {
+    let mut defs = Vec::new();
+    let mut samples = Vec::new();
+    // A track whose tables don't read isn't offered; this says why when none is left.
+    let mut broken = None;
+    for trak in children(moov.body).filter(|b| b.is(b"trak")) {
+        let Some(mut def) = tracks::parse(trak, movie_ts)? else {
+            continue;
+        };
+        let pcm_frame = match (&def.track.codec, &def.track.audio) {
+            (Codec::Pcm { bits, .. }, Some(a)) => {
+                Some(a.channels.max(1) as u32 * (*bits as u32).div_ceil(8))
+            }
+            _ => None,
+        };
+        let list = trak
+            .path(&[b"mdia", b"minf", b"stbl"])
+            .map_or(Ok(Vec::new()), |stbl| samples::from_stbl(stbl, pcm_frame));
+        match list {
+            Ok(list) => {
+                def.track.id = defs.len() as TrackId;
+                defs.push(def);
+                samples.push(list);
+            }
+            Err(e) => {
+                broken.get_or_insert(e);
+            }
+        }
+    }
+    if defs.is_empty() {
+        return Err(broken.unwrap_or_else(|| Error::unsupported("mp4 with no audio or video")));
+    }
+    Ok((defs, samples))
+}
+
+impl Mp4 {
+    pub fn open(mut r: Reader) -> Result<Mp4> {
+        let top = Top::read(&mut r)?;
         let moov = Bx {
             kind: *b"moov",
-            body: &moov,
+            body: &top.moov,
         };
-
         let (movie_ts, movie_dur) = mvhd(&moov)?;
         let mvex = moov.child(b"mvex");
-        let mut defs = Vec::new();
-        let mut samples = Vec::new();
-        // A track whose tables don't read isn't offered; this says why when none is left.
-        let mut broken = None;
-        for trak in children(moov.body).filter(|b| b.is(b"trak")) {
-            let Some(mut def) = tracks::parse(trak, movie_ts)? else {
-                continue;
-            };
-            let pcm_frame = match (&def.track.codec, &def.track.audio) {
-                (Codec::Pcm { bits, .. }, Some(a)) => {
-                    Some(a.channels.max(1) as u32 * (*bits as u32).div_ceil(8))
-                }
-                _ => None,
-            };
-            let list = match trak.path(&[b"mdia", b"minf", b"stbl"]) {
-                Some(stbl) => match samples::from_stbl(stbl, pcm_frame) {
-                    Ok(list) => list,
-                    Err(e) => {
-                        broken.get_or_insert(e);
-                        continue;
-                    }
-                },
-                None => Vec::new(),
-            };
-            def.track.id = defs.len() as TrackId;
-            defs.push(def);
-            samples.push(list);
-        }
-        if defs.is_empty() {
-            return Err(broken.unwrap_or_else(|| Error::unsupported("mp4 with no audio or video")));
-        }
+        let (mut defs, samples) = read_tracks(moov, movie_ts)?;
         for k in [Kind::Video, Kind::Audio] {
             if let Some(d) = defs.iter_mut().find(|d| d.track.kind == k) {
                 d.track.default = true;
@@ -174,7 +176,7 @@ impl Mp4 {
             .or_else(|| defs.iter().position(|d| d.track.kind == Kind::Audio));
 
         let frags = mvex.map(|m| Fragments {
-            next: Some(first_moof.unwrap_or(at)),
+            next: Some(top.fragments),
             defaults: samples::trex(m).into_iter().collect(),
             index: Vec::new(),
             base: None,
@@ -185,11 +187,11 @@ impl Mp4 {
             .and_then(|b| b.full().ok())
             .and_then(|(v, _, mut c)| c.uv(v).ok());
 
-        let duration = match (movie_dur, fragment_dur) {
-            (_, Some(d)) if d > 0 => Some(Us::from_ticks(d as i64, 1, movie_ts.max(1) as u64)),
-            (d, _) if d > 0 => Some(Us::from_ticks(d as i64, 1, movie_ts.max(1) as u64)),
-            _ => None,
-        };
+        let duration = [fragment_dur, Some(movie_dur)]
+            .into_iter()
+            .flatten()
+            .find(|&d| d > 0)
+            .map(|d| Us::from_ticks(d as i64, 1, movie_ts.max(1) as u64));
         let info = MediaInfo {
             container: "mp4",
             duration,
@@ -200,6 +202,7 @@ impl Mp4 {
         };
         let n = defs.len();
         let mut m = Mp4 {
+            len: r.len(),
             r,
             info,
             defs: defs.into(),
@@ -209,10 +212,9 @@ impl Mp4 {
             main,
             keyframes: Vec::new(),
             frags,
-            len,
         };
         if m.frags.is_some() {
-            let index = m.fragment_index(&sidx).unwrap_or_default();
+            let index = m.fragment_index(&top.sidx).unwrap_or_default();
             // The first fragment, so the first read has samples.
             m.scan_fragment()?;
             m.calibrate(index);
@@ -597,7 +599,7 @@ impl Demuxer for Mp4 {
         }
         let n = self.defs.len();
         Some(Box::new(Mp4 {
-            r: Reader::with_chunk(src, FORK_CHUNK),
+            r: self.r.onto(src),
             info: self.info.clone(),
             defs: self.defs.clone(),
             samples: self.samples.clone(),

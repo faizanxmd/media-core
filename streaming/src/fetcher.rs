@@ -212,7 +212,6 @@ impl Shared {
         u.answered += 1;
         u.first_byte_ms_total += ms as u64;
         u.first_byte_ms_last = ms as u32;
-        u.first_byte_ms_max = u.first_byte_ms_max.max(ms as u32);
         if r.total.is_some_and(|t| t != f.key.size) {
             let other = "the file at this link is not the one we have";
             return Err(Error::Refused(other.into()));

@@ -61,12 +61,8 @@ struct Durations {
 impl Durations {
     fn new(stbl: &Bx) -> Result<Durations> {
         let mut runs = Vec::new();
-        if let Some(b) = stbl.child(b"stts") {
-            let (_, _, mut c) = b.full()?;
-            for _ in 0..c.u32()? {
-                let count = c.u32()? as u64;
-                runs.push((count, c.u32()?));
-            }
+        if let Some(mut c) = table(stbl, b"stts")? {
+            runs = entries(&mut c, |c| Ok((c.u32()? as u64, c.u32()?)))?;
         }
         Ok(Durations {
             runs,
@@ -100,192 +96,194 @@ impl Durations {
 /// sample (a frame of a few bytes), millions of them, but a chunk is what is read.
 const PCM_PACKET: u64 = 64 << 10;
 
-/// The sample list of a normal (non-fragmented) track's stbl. For uncompressed sound,
-/// `pcm_frame` is the size of one frame (a sample for every channel), and the list holds
-/// packets of many frames instead.
-pub fn from_stbl(stbl: Bx, pcm_frame: Option<u32>) -> Result<Vec<Sample>> {
-    let missing = |k: &str| Error::malformed(format!("mp4 track without {k}"));
+/// A table of `stbl`, past its version and flags.
+fn table<'a>(stbl: &Bx<'a>, kind: &[u8; 4]) -> Result<Option<Cur<'a>>> {
+    match stbl.child(kind) {
+        Some(b) => Ok(Some(b.full()?.2)),
+        None => Ok(None),
+    }
+}
 
-    // Sizes: one for every sample, or a table.
-    let (fixed, n, table): (u32, u64, Vec<u32>) = if let Some(b) = stbl.child(b"stsz") {
-        let (_, _, mut c) = b.full()?;
-        let fixed = c.u32()?;
-        if fixed != 0 {
-            (fixed, c.u32()? as u64, Vec::new())
-        } else {
+/// Reads a table's length, then each of its entries.
+fn entries<T>(c: &mut Cur, read: impl Fn(&mut Cur) -> Result<T>) -> Result<Vec<T>> {
+    let n = c.u32()?;
+    (0..n).map(|_| read(c)).collect()
+}
+
+fn missing(table: &str) -> Error {
+    Error::malformed(format!("mp4 track without {table}"))
+}
+
+/// How big a track's samples are.
+enum Sizes {
+    /// This many, all of one size.
+    Same(u64, u32),
+    Each(Vec<u32>),
+}
+
+impl Sizes {
+    fn read(stbl: &Bx) -> Result<Sizes> {
+        if let Some(mut c) = table(stbl, b"stsz")? {
+            let size = c.u32()?;
+            if size != 0 {
+                return Ok(Sizes::Same(c.u32()? as u64, size));
+            }
             let n = count(&mut c)?;
-            let t = (0..n).map(|_| c.u32()).collect::<Result<_>>()?;
-            (0, n as u64, t)
+            return Ok(Sizes::Each((0..n).map(|_| c.u32()).collect::<Result<_>>()?));
         }
-    } else if let Some(b) = stbl.child(b"stz2") {
-        let (_, _, mut c) = b.full()?;
+        let mut c = table(stbl, b"stz2")?.ok_or_else(|| missing("stsz"))?;
         c.skip(3)?;
         let bits = c.u8()?;
         let n = count(&mut c)?;
-        let mut v = Vec::with_capacity(n);
-        let mut half: Option<u8> = None;
-        for _ in 0..n {
-            v.push(match bits {
-                4 => match half.take() {
-                    Some(lo) => lo as u32,
-                    None => {
-                        let x = c.u8()?;
-                        half = Some(x & 0x0F);
-                        (x >> 4) as u32
-                    }
-                },
-                8 => c.u8()? as u32,
-                16 => c.u16()? as u32,
+        let mut sizes = Vec::with_capacity(n);
+        while sizes.len() < n {
+            match bits {
+                // Two to a byte.
+                4 => {
+                    let b = c.u8()? as u32;
+                    sizes.extend([b >> 4, b & 0x0F]);
+                }
+                8 => sizes.push(c.u8()? as u32),
+                16 => sizes.push(c.u16()? as u32),
                 _ => return Err(Error::malformed("mp4 stz2 field size")),
-            });
+            }
         }
-        (0, n as u64, v)
-    } else {
-        return Err(missing("stsz"));
-    };
+        sizes.truncate(n);
+        Ok(Sizes::Each(sizes))
+    }
+}
 
-    // Chunk offsets.
-    let chunks: Vec<u64> = if let Some(b) = stbl.child(b"stco") {
-        let (_, _, mut c) = b.full()?;
-        let k = c.u32()? as usize;
-        (0..k)
-            .map(|_| c.u32().map(u64::from))
-            .collect::<Result<_>>()?
-    } else if let Some(b) = stbl.child(b"co64") {
-        let (_, _, mut c) = b.full()?;
-        let k = c.u32()? as usize;
-        (0..k).map(|_| c.u64()).collect::<Result<_>>()?
+/// Each chunk's place in the file, and how many samples it holds.
+fn chunks(stbl: &Bx) -> Result<Vec<(u64, u64)>> {
+    let offsets = if let Some(mut c) = table(stbl, b"stco")? {
+        entries(&mut c, |c| Ok(c.u32()? as u64))?
+    } else if let Some(mut c) = table(stbl, b"co64")? {
+        entries(&mut c, |c| c.u64())?
     } else {
         return Err(missing("stco"));
     };
-
-    // Samples per chunk: runs of (first chunk, samples per chunk).
-    let stsc: Vec<(u32, u32)> = {
-        let b = stbl.child(b"stsc").ok_or_else(|| missing("stsc"))?;
-        let (_, _, mut c) = b.full()?;
-        let k = c.u32()? as usize;
-        (0..k)
-            .map(|_| {
-                let first = c.u32()?;
-                let per = c.u32()?;
-                c.u32()?; // sample description index
-                Ok((first, per))
-            })
-            .collect::<Result<_>>()?
+    // Runs of chunks with as many samples: (the first one's number, from 1; samples).
+    let mut c = table(stbl, b"stsc")?.ok_or_else(|| missing("stsc"))?;
+    let runs = entries(&mut c, |c| {
+        let run = (c.u32()?, c.u32()? as u64);
+        c.u32()?; // sample description index
+        Ok(run)
+    })?;
+    let samples_in = |number: u32| match runs.partition_point(|&(first, _)| first <= number) {
+        0 => 0,
+        run => runs[run - 1].1,
     };
-    let per_chunk = |ci: usize| {
-        let chunk_no = ci as u32 + 1;
-        let run = stsc.partition_point(|&(first, _)| first <= chunk_no);
-        if run == 0 {
-            0
-        } else {
-            stsc[run - 1].1 as u64
-        }
-    };
-    let mut durs = Durations::new(&stbl)?;
+    Ok((1..)
+        .zip(offsets)
+        .map(|(number, offset)| (offset, samples_in(number)))
+        .collect())
+}
 
-    if let (Some(frame), true) = (pcm_frame, fixed != 0) {
-        // Old QuickTime files give a size of 1 for every sample whatever its real size.
-        let frame = if fixed > 1 { fixed } else { frame }.max(1) as u64;
-        let most = (PCM_PACKET / frame).max(1);
-        let mut out = Vec::new();
-        let mut sample = 0u64;
-        let mut dts = 0i64;
-        for (ci, &chunk_off) in chunks.iter().enumerate() {
-            let mut left = per_chunk(ci).min(n - sample);
-            let mut off = chunk_off;
-            while left > 0 {
-                let k = left.min(most);
-                let dur = durs.take(k);
-                out.push(Sample {
-                    offset: off,
-                    size: (k * frame) as u32,
-                    dts,
-                    cts: 0,
-                    dur: dur.min(u32::MAX as u64) as u32,
-                    key: true,
-                });
-                if out.len() > MAX_SAMPLES {
-                    return Err(Error::malformed("mp4 sample count too large"));
-                }
-                off = off.saturating_add(k * frame);
-                dts = dts.saturating_add(dur as i64);
-                sample += k;
-                left -= k;
-            }
-        }
-        return Ok(out);
-    }
-
-    if n > MAX_SAMPLES as u64 {
-        return Err(Error::malformed("mp4 sample count too large"));
-    }
-    let n = n as usize;
-    let size_of = |i: usize| if fixed != 0 { fixed } else { table[i] };
-
-    // Composition offsets (signed in practice whatever the version says).
-    let mut cts = vec![0i32; n];
-    if let Some(b) = stbl.child(b"ctts") {
-        let (_, _, mut c) = b.full()?;
-        let mut i = 0usize;
-        for _ in 0..c.u32()? {
-            let count = c.u32()? as usize;
-            let off = c.u32()? as i32;
-            let take = count.min(n - i);
-            cts[i..i + take].fill(off);
-            i += take;
-        }
-    }
-
-    // Sync samples; without stss every sample is one.
-    let keys: Option<Vec<u32>> = match stbl.child(b"stss") {
-        Some(b) => {
-            let (_, _, mut c) = b.full()?;
-            let k = c.u32()? as usize;
-            Some((0..k).map(|_| c.u32()).collect::<Result<_>>()?)
-        }
-        None => None,
-    };
-
-    let mut out = Vec::with_capacity(n);
-    let mut sample = 0usize;
+/// Uncompressed sound as packets of many frames, `frame` bytes each.
+fn pcm_packets(
+    chunks: &[(u64, u64)],
+    mut left: u64,
+    frame: u64,
+    mut durs: Durations,
+) -> Result<Vec<Sample>> {
+    let most = (PCM_PACKET / frame).max(1);
+    let mut out = Vec::new();
     let mut dts = 0i64;
-    let mut next_key = 0usize;
-    for (ci, &chunk_off) in chunks.iter().enumerate() {
-        let mut off = chunk_off;
-        for _ in 0..per_chunk(ci) {
-            if sample >= n {
-                break;
-            }
-            let key = match &keys {
-                None => true,
-                Some(k) => {
-                    while next_key < k.len() && (k[next_key] as usize) < sample + 1 {
-                        next_key += 1;
-                    }
-                    next_key < k.len() && k[next_key] as usize == sample + 1
-                }
-            };
-            let dur = durs.take(1).min(u32::MAX as u64) as u32;
-            let size = size_of(sample);
+    for &(mut offset, frames) in chunks {
+        let mut in_chunk = frames.min(left);
+        left -= in_chunk;
+        while in_chunk > 0 {
+            let k = in_chunk.min(most);
+            let dur = durs.take(k);
             out.push(Sample {
-                offset: off,
-                size,
+                offset,
+                size: (k * frame) as u32,
                 dts,
-                cts: cts[sample],
-                dur,
-                key,
+                cts: 0,
+                dur: dur.min(u32::MAX as u64) as u32,
+                key: true,
             });
-            off = off.saturating_add(size as u64);
+            if out.len() > MAX_SAMPLES {
+                return Err(Error::malformed("mp4 sample count too large"));
+            }
+            offset = offset.saturating_add(k * frame);
             dts = dts.saturating_add(dur as i64);
-            sample += 1;
+            in_chunk -= k;
         }
     }
     Ok(out)
 }
 
-/// What one traf adds: its track and samples. `moof` is the moof box's file offset, `data`
-/// where the mdat payload that follows it starts (for files that leave base offsets out).
+/// The sample list of a normal (non-fragmented) track's stbl. For uncompressed sound,
+/// `pcm_frame` is the size of one frame (a sample for every channel), and the list holds
+/// packets of many frames instead.
+pub fn from_stbl(stbl: Bx, pcm_frame: Option<u32>) -> Result<Vec<Sample>> {
+    let sizes = Sizes::read(&stbl)?;
+    let chunks = chunks(&stbl)?;
+    let mut durs = Durations::new(&stbl)?;
+    let sizes = match (sizes, pcm_frame) {
+        (Sizes::Same(n, size), Some(frame)) => {
+            // Old QuickTime files give a size of 1 for every sample whatever its real size.
+            let frame = if size > 1 { size } else { frame }.max(1);
+            return pcm_packets(&chunks, n, frame as u64, durs);
+        }
+        (Sizes::Same(n, _), None) if n > MAX_SAMPLES as u64 => {
+            return Err(Error::malformed("mp4 sample count too large"));
+        }
+        (Sizes::Same(n, size), None) => vec![size; n as usize],
+        (Sizes::Each(sizes), _) => sizes,
+    };
+    let n = sizes.len();
+
+    // Composition offsets (signed in practice whatever the version says).
+    let mut cts = Vec::with_capacity(n);
+    if let Some(mut c) = table(&stbl, b"ctts")? {
+        for _ in 0..c.u32()? {
+            let count = c.u32()? as usize;
+            let off = c.u32()? as i32;
+            cts.resize((cts.len().saturating_add(count)).min(n), off);
+        }
+    }
+    cts.resize(n, 0);
+
+    // Sync samples, by number from 1; without the table every sample is one.
+    let keys = match table(&stbl, b"stss")? {
+        Some(mut c) => {
+            let mut keys = vec![false; n];
+            for number in entries(&mut c, |c| c.u32())? {
+                if let Some(k) = keys.get_mut((number as usize).wrapping_sub(1)) {
+                    *k = true;
+                }
+            }
+            keys
+        }
+        None => vec![true; n],
+    };
+
+    let mut out = Vec::with_capacity(n);
+    let mut dts = 0i64;
+    for (mut offset, in_chunk) in chunks {
+        for _ in 0..in_chunk.min((n - out.len()) as u64) {
+            let i = out.len();
+            let dur = durs.take(1).min(u32::MAX as u64) as u32;
+            out.push(Sample {
+                offset,
+                size: sizes[i],
+                dts,
+                cts: cts[i],
+                dur,
+                key: keys[i],
+            });
+            offset = offset.saturating_add(sizes[i] as u64);
+            dts = dts.saturating_add(dur as i64);
+        }
+    }
+    Ok(out)
+}
+
+/// What one traf adds: its track and samples. `moof` is the moof box's file offset, which
+/// data offsets count from unless the traf says otherwise. `next_dts` is when a track goes on,
+/// for a traf that doesn't say.
 pub fn from_traf(
     traf: Bx,
     moof: u64,

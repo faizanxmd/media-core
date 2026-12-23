@@ -97,7 +97,6 @@ pub struct UpstreamStats {
     pub answered: u32,
     pub first_byte_ms_total: u64,
     pub first_byte_ms_last: u32,
-    pub first_byte_ms_max: u32,
     /// Times the cache's stream sat silent past its allowance and was cut off.
     pub timeouts: u32,
     /// Of those, times an open-ended request was given up for bounded ranges.
@@ -105,6 +104,20 @@ pub struct UpstreamStats {
 }
 
 pub type Source = Arc<dyn ByteSource>;
+
+/// A file in memory, for the tests of what reads files.
+#[cfg(test)]
+impl ByteSource for Vec<u8> {
+    fn len(&self) -> Option<u64> {
+        Some(self.len() as u64)
+    }
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+        let rest = self.get(offset as usize..).unwrap_or_default();
+        let n = rest.len().min(buf.len());
+        buf[..n].copy_from_slice(&rest[..n]);
+        Ok(n)
+    }
+}
 
 /// Who reads a film's bytes, and so how badly they are wanted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

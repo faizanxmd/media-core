@@ -6,45 +6,20 @@
 //! one jump: the reader never scans.
 
 mod cluster;
-pub mod ebml;
+mod ebml;
 mod ids;
 mod tracks;
 
 use self::ebml::{children, header, Element};
 use self::ids::*;
 use self::tracks::Extra;
-use super::{Demuxer, Format, IndexedKeyframe};
+use super::{Demuxer, IndexedKeyframe};
 use crate::bytes::{Reader, Source};
 use crate::error::{Error, Result};
 use crate::media::{Chapter, Kind, MediaInfo, Packet, TrackId};
 use crate::time::Us;
 use std::collections::VecDeque;
 use std::sync::Arc;
-
-pub struct Matroska;
-
-impl Format for Matroska {
-    fn name(&self) -> &'static str {
-        "matroska"
-    }
-    fn probe(&self, head: &[u8]) -> u8 {
-        if !head.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
-            return 0;
-        }
-        let has = |w: &[u8]| head.windows(w.len()).any(|x| x == w);
-        if has(b"matroska") || has(b"webm") {
-            100
-        } else {
-            50
-        }
-    }
-    fn open(&self, r: Reader) -> Result<Box<dyn Demuxer>> {
-        Ok(Box::new(Mkv::open(r)?))
-    }
-}
-
-/// Server-opened demuxers read local files in 256 KiB chunks; keep that size across forks.
-const FORK_CHUNK: usize = 256 * 1024;
 
 /// One keyframe index entry: a time, the cluster that holds it, and optionally the block's
 /// byte offset within the cluster's payload (`CueRelativePosition`, RFC 9559).
@@ -140,7 +115,7 @@ impl Mkv {
 
     /// A fresh demuxer sharing everything `open` parsed, at the first cluster.
     fn forked(&self, src: Source) -> Mkv {
-        let mut r = Reader::with_chunk(src, FORK_CHUNK);
+        let mut r = self.r.onto(src);
         r.jump(self.first_cluster);
         Mkv {
             r,
@@ -378,67 +353,34 @@ impl Mkv {
         Us::from_ticks(t, self.scale_ns, 1_000_000_000)
     }
 
-    /// Positions the reader inside a cued cluster at `rel` bytes past its payload start,
-    /// reading the cluster header and timestamp first. Falls back to `cluster_pos` if the
-    /// header or offset is invalid or out of bounds.
-    fn jump_relative(&mut self, cluster_pos: u64, rel: u64) -> Result<()> {
-        self.r.seek(cluster_pos);
-        let cl = match header(&mut self.r) {
-            Ok(e) if e.id == CLUSTER => e,
-            Ok(_) | Err(Error::Malformed(_) | Error::Eof) => {
-                self.r.jump(cluster_pos);
-                return Ok(());
-            }
-            Err(e) => return Err(e),
+    /// The block `rel` bytes into the cluster at `cluster`, as the index says: where it starts,
+    /// where its cluster ends, and its cluster's timestamp, which has to be read before
+    /// jumping into the middle. None when there can be no such block.
+    fn block_in(&mut self, cluster: u64, rel: u64) -> Result<Option<(u64, Option<u64>, i64)>> {
+        self.r.seek(cluster);
+        let cl = header(&mut self.r)?;
+        let Some(block) = cl.data.checked_add(rel).filter(|_| cl.id == CLUSTER) else {
+            return Ok(None);
         };
-        let Some(target) = cl.data.checked_add(rel) else {
-            self.r.jump(cluster_pos);
-            return Ok(());
-        };
-        let end_ok = cl.end().is_none_or(|end| target < end)
-            && self.segment_end.is_none_or(|end| target < end)
-            && self.r.len().is_none_or(|len| target < len);
-        if !end_ok {
-            self.r.jump(cluster_pos);
-            return Ok(());
+        let ends = [cl.end(), self.segment_end, self.r.len()];
+        if ends.into_iter().flatten().any(|end| block >= end) {
+            return Ok(None);
         }
-        // Read the cluster's timestamp before jumping into the middle of the cluster.
-        let mut ts = None;
-        let mut ts_end = cl.data;
-        while self.r.pos() < target {
-            let child = match header(&mut self.r) {
-                Ok(e) => e,
-                Err(Error::Malformed(_) | Error::Eof) => break,
-                Err(e) => return Err(e),
-            };
+        while self.r.pos() < block {
+            let child = header(&mut self.r)?;
             if child.id == CLUSTER_TIMESTAMP {
-                match ebml::uint(&mut self.r, &child) {
-                    Ok(v) => {
-                        ts = Some(v as i64);
-                        ts_end = child.end().unwrap_or(self.r.pos());
-                    }
-                    Err(Error::Malformed(_) | Error::Eof) => {}
-                    Err(e) => return Err(e),
-                }
-                break;
+                let ts = ebml::uint(&mut self.r, &child)? as i64;
+                return Ok((self.r.pos() <= block).then_some((block, cl.end(), ts)));
             }
             if matches!(child.id, SIMPLE_BLOCK | BLOCK_GROUP) || ids::is_top_level(child.id) {
                 break;
             }
             match child.end() {
-                Some(next) if next <= target => self.r.seek(next),
+                Some(next) if next <= block => self.r.seek(next),
                 _ => break,
             }
         }
-        if let Some(cluster_ts) = ts.filter(|_| target >= ts_end) {
-            self.in_cluster = true;
-            self.cluster_end = cl.end();
-            self.cluster_ts = cluster_ts;
-            self.r.jump(target);
-        } else {
-            self.r.jump(cluster_pos);
-        }
-        Ok(())
+        Ok(None)
     }
 
     /// Without Cues: bisect the file by cluster timestamps. About 20 small reads.
@@ -468,13 +410,12 @@ impl Mkv {
             return Ok(None);
         };
         self.r.seek(pos);
-        let e = header(&mut self.r)?;
+        header(&mut self.r)?;
         let ts_el = header(&mut self.r)?;
         if ts_el.id != CLUSTER_TIMESTAMP {
             return Ok(None);
         }
         let ts = ebml::uint(&mut self.r, &ts_el)? as i64;
-        let _ = e;
         Ok(Some((pos, self.ticks(ts))))
     }
 }
@@ -537,7 +478,17 @@ impl Demuxer for Mkv {
         // on fetching for the old place, and the header waits for that.
         self.r.jump(cue.cluster);
         if let Some(rel) = cue.relative {
-            self.jump_relative(cue.cluster, rel)?;
+            match self.block_in(cue.cluster, rel) {
+                Ok(Some((block, cluster_end, cluster_ts))) => {
+                    self.in_cluster = true;
+                    self.cluster_end = cluster_end;
+                    self.cluster_ts = cluster_ts;
+                    self.r.jump(block);
+                }
+                // The index is wrong about the block: read from the cluster's start.
+                Ok(None) | Err(Error::Malformed(_) | Error::Eof) => self.r.jump(cue.cluster),
+                Err(e) => return Err(e),
+            }
         }
         Ok(cue.time)
     }
@@ -578,24 +529,6 @@ impl Demuxer for Mkv {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bytes::ByteSource;
-
-    struct Mem(Vec<u8>);
-
-    impl ByteSource for Mem {
-        fn len(&self) -> Option<u64> {
-            Some(self.0.len() as u64)
-        }
-        fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
-            let o = offset as usize;
-            if o >= self.0.len() {
-                return Ok(0);
-            }
-            let n = buf.len().min(self.0.len() - o);
-            buf[..n].copy_from_slice(&self.0[o..o + n]);
-            Ok(n)
-        }
-    }
 
     fn id_bytes(id: u32) -> Vec<u8> {
         let raw = id.to_be_bytes();
@@ -715,7 +648,7 @@ mod tests {
     #[test]
     fn seek_honors_cue_relative_position_inside_multi_keyframe_cluster() {
         let bytes = multi_keyframe_mkv(None);
-        let mut mkv = Mkv::open(Reader::new(Arc::new(Mem(bytes)))).unwrap();
+        let mut mkv = Mkv::open(Reader::new(Arc::new(bytes))).unwrap();
         assert_eq!(mkv.keyframes(), &[Us::from_secs(1), Us::from_secs(3)]);
 
         // Seeking to 3.2 s must jump directly to the second keyframe inside the cluster,
@@ -738,7 +671,7 @@ mod tests {
     fn invalid_cue_relative_position_falls_back_to_cluster_start() {
         // An out-of-bounds CueRelativePosition must not fail: it falls back to cluster start.
         let bytes = multi_keyframe_mkv(Some(999_999));
-        let mut mkv = Mkv::open(Reader::new(Arc::new(Mem(bytes)))).unwrap();
+        let mut mkv = Mkv::open(Reader::new(Arc::new(bytes))).unwrap();
         let kf = mkv.seek(Us::from_secs(4)).unwrap();
         assert_eq!(kf, Us::from_secs(4));
         let p = mkv.read().unwrap();

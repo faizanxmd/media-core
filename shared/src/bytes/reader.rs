@@ -37,6 +37,11 @@ impl Reader {
         }
     }
 
+    /// A new reader of `src`, asking for as much at a time as this one.
+    pub fn onto(&self, src: Source) -> Reader {
+        Reader::with_chunk(src, self.chunk)
+    }
+
     pub fn source(&self) -> &Source {
         &self.src
     }
