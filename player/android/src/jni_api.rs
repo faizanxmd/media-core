@@ -489,6 +489,9 @@ pub extern "system" fn Java_app_mediacore_player_NativePlayer_snapshot(
     out: jlongArray,
 ) {
     let Some(hd) = handle(h) else { return };
+    if out.is_null() {
+        return;
+    }
     let Ok(s) = catch_unwind(AssertUnwindSafe(|| hd.player.snapshot())) else {
         return;
     };
