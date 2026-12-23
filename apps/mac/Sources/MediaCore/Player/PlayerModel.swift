@@ -141,6 +141,9 @@ final class PlayerModel: ObservableObject, RustPlayerDelegate {
 
     func start() async {
         guard let api = app.api else { error = "Not connected to a server."; return }
+        // Returns at once when the port is known.
+        await app.learnPlayPort()
+        if closed { return }
         // An item the library screens just loaded opens at once (matching what they
         // with a head start); the server is asked again alongside, for what plays next.
         let stashed = ItemStash.shared.get(request.itemID)
@@ -212,7 +215,9 @@ final class PlayerModel: ObservableObject, RustPlayerDelegate {
 
     private func open(prepared: OpenOptions? = nil) {
         guard let item, let opts = prepared ?? Self.options(app: app, item: item, startMs: startMs) else {
-            error = "This server can't stream that."
+            error = app.api != nil && app.corePort == 0
+                ? "The server didn't say where to play from. Try again."
+                : "This server can't stream that."
             return
         }
         phase = "opening"
@@ -260,10 +265,13 @@ final class PlayerModel: ObservableObject, RustPlayerDelegate {
         let complete = completesOnNext
         do {
             let page = try await load()
+            await app.learnPlayPort()
             guard !closed, !Task.isCancelled, next?.id == id else { return }
             guard app.api === progressAPI, page.item.id == id,
                   let options = Self.options(app: app, item: page.item, startMs: 0) else {
-                nextError = "The next episode is unavailable."
+                nextError = app.api != nil && app.corePort == 0
+                    ? "The server didn't say where to play from. Try again."
+                    : "The next episode is unavailable."
                 return
             }
             // Natural end already reported completion while the request was in flight.

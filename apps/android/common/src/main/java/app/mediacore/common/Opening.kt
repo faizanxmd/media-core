@@ -52,10 +52,21 @@ object Opening {
     /** Makes [media] ready to play from [startMs]. Returns its address, or null when it needs no warming. */
     fun warm(ctx: Context, media: MediaItem, startMs: Long, params: TrackSelectionParameters): String? {
         val uri = media.localConfiguration?.uri ?: return null
-        if (uri.scheme == "file") return null
+        // No port yet: nothing to connect to, and nobody is waiting. Play asks the server for it.
+        if (uri.scheme == "file" || lacksPort(media)) return null
         HeadStart.warm(ctx, uri.toString(), startMs, { authLines(uri) }, CorePlayer.prefLines(params), CorePlayer.sidecarLines(media))
         return uri.toString()
     }
+
+    /** A stream address made before the server had said which port it sends films on. */
+    fun lacksPort(media: MediaItem?): Boolean {
+        val uri = media?.localConfiguration?.uri ?: return false
+        return uri.scheme == "core" && uri.port == 0
+    }
+
+    /** [media] with its address made again, if it lacked the port and the server has said it since. */
+    fun withPort(media: MediaItem): MediaItem =
+        if (lacksPort(media)) media.buildUpon().setUri(Uri.parse(Api.playbackUrl(media.mediaId))).build() else media
 
     /** Resuming part-way backs up 2.5 s, so the scene or sentence picks up from its start. */
     private fun startPos(item: Item, fromStart: Boolean): Long = when {

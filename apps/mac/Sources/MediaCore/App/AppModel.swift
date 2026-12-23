@@ -285,9 +285,15 @@ final class AppModel: ObservableObject {
 
     // ---- playing ----
 
-    /// What the player opens to stream an item.
+    /// Asks the server which port it sends films on, when it hasn't said yet.
+    func learnPlayPort() async {
+        guard corePort == 0, let api, let hello = try? await api.hello(), self.api === api else { return }
+        corePort = hello.core_port ?? 0
+    }
+
+    /// What the player opens to stream an item; nil while there is no server or port to open.
     func playbackURL(_ id: String) -> String? {
-        guard let host = api?.base.host else { return nil }
+        guard let host = api?.base.host, corePort > 0 else { return nil }
         return "core://\(host.contains(":") ? "[\(host)]" : host):\(corePort)/\(id)" // IPv6 in brackets
     }
 

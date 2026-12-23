@@ -107,6 +107,8 @@ abstract class WatchActivity<S : Any>(
         resumePlaying = savedInstanceState?.getBoolean("playing", true) ?: true
         scope.launch {
             val result = PlaybackQueue.prepare(this@WatchActivity, intent, Opening::itemFor)
+            // Only a film that streams needs the port: a downloaded one mustn't wait for a server that's away.
+            if (Opening.lacksPort(result.getOrNull()?.items?.getOrNull(resumeIndex))) Api.learnPlayPort()
             lifecycle.withStarted {
                 if (isFinishing) return@withStarted
                 val prepared = result.getOrNull()
@@ -118,7 +120,7 @@ abstract class WatchActivity<S : Any>(
                 } else {
                     queue.addAll(prepared.entries)
                     localIds.addAll(prepared.localIds)
-                    val items = prepared.items.toMutableList()
+                    val items = prepared.items.map(Opening::withPort).toMutableList()
                     savedInstanceState?.let { restore(it, resumeIndex, items) }
                     open(items)
                 }
@@ -469,6 +471,20 @@ abstract class WatchActivity<S : Any>(
 
     override fun retry() {
         st.error = null
+        if (Opening.lacksPort(player.currentMediaItem)) {
+            scope.launch { reopenWithPort() }
+            return
+        }
+        player.prepare()
+        player.play()
+    }
+
+    /** Trying again the same address can't help when it lacks the port: asks for it and opens anew. */
+    private suspend fun reopenWithPort() {
+        Api.learnPlayPort()
+        if (!watching) return
+        val items = List(player.mediaItemCount) { Opening.withPort(player.getMediaItemAt(it)) }
+        player.setMediaItems(items, player.currentMediaItemIndex, player.currentPosition)
         player.prepare()
         player.play()
     }

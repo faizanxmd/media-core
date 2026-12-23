@@ -430,6 +430,16 @@ object Api {
         0
     }
 
+    /**
+     * Asks the server which port it sends films on, when it hasn't said yet (just after launch, or a change of
+     * server). It stays unknown if the server doesn't answer or doesn't say.
+     */
+    suspend fun learnPlayPort() {
+        if (corePort != 0) return
+        val answered = base.isNotEmpty() && withContext(Dispatchers.IO) { hello(base) } != 0
+        if (!answered) discover()
+    }
+
     /** GET with one rediscovery + retry when the current address stopped answering (left home, etc.). */
     suspend fun get(path: String, owner: Viewer? = null): JSONObject = call { b ->
         Request.Builder().url(b + path).tag(Viewer::class.java, owner).build()

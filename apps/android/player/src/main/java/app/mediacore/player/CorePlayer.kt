@@ -456,6 +456,12 @@ class CorePlayer(
         if (!prepared || released || session != null) return
         val item = items.getOrNull(index) ?: return
         val uri = item.localConfiguration?.uri ?: return
+        // A core:// address with port 0: the server never said where it sends films from. Set here, not through
+        // fail(): this runs inside handle* calls, which mustn't invalidate the state themselves.
+        if (uri.scheme == "core" && uri.port == 0) {
+            error = PlaybackException("Core Player: $NO_PLAY_PORT", null, PlaybackException.ERROR_CODE_UNSPECIFIED)
+            return
+        }
         val sf = surface ?: return // opens when the surface arrives
         val s = Session(restingUs)
         session = s
@@ -907,6 +913,9 @@ class CorePlayer(
     private fun done(): ListenableFuture<*> = Futures.immediateVoidFuture()
 
     companion object {
+        /** In the error for an address without a port, so the app can put it in its own words. */
+        const val NO_PLAY_PORT = "no port to play from"
+
         /** Volume while another app asks us to duck (ExoPlayer's 0.2). */
         private const val DUCKED = 0.2f
         /** How often Choreographer refreshes vsync phase while playing (avoids per-frame overhead). */

@@ -3,6 +3,7 @@ package app.mediacore.common
 import androidx.annotation.OptIn
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.util.UnstableApi
+import app.mediacore.player.CorePlayer
 
 /** Why a film stopped, in words. [network]: the line dropped, so trying again may well work. */
 internal class Trouble(val says: String, val network: Boolean)
@@ -15,6 +16,7 @@ internal fun troubleOf(error: PlaybackException, device: String): Trouble {
     val said = error.message.orEmpty()
     val status = Regex("server: (\\d{3})\\b").find(said)?.groupValues?.get(1)?.toIntOrNull()
     return when {
+        said.contains(CorePlayer.NO_PLAY_PORT) -> Trouble("The server didn't say where to play from. Try again.", network = false)
         status == 401 || status == 403 || said.contains("server: not allowed", ignoreCase = true) ->
             Trouble("${Api.name} refused this video. Try signing in again.", network = false)
         status == 404 || status == 410 || said.contains("server: no such file", ignoreCase = true) ->

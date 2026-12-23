@@ -179,6 +179,7 @@ class PlayerActivity : WatchActivity<Sheet>("phone", BuildConfig.VERSION_NAME, c
     private suspend fun switchCopy(j: JSONObject) {
         val id = j.optString("id")
         val local = if (id in localIds) withContext(Dispatchers.IO) { Offline.localVideo(id) } else null
+        if (local == null) Api.learnPlayPort()
         if (!watching) return
         val i = player.currentMediaItemIndex
         val old = queue.getOrNull(i) ?: return
