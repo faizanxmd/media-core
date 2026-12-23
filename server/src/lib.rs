@@ -1,12 +1,12 @@
 //! Media Core's server: runs at home and serves the library to the apps.
 //!
 //! - [`doors`]: how the apps and the web page come in, and what they may ask.
-//! - [`library`]: what there is to watch, and what was watched.
+//! - [`library`]: what there is to watch, where intros and credits are, and what was watched.
 //! - [`torbox`]: the TorBox account.
 //! - [`choosing`]: the best release of a film to take into it.
 //! - [`playing`]: sending a film to a player.
 //! - [`saving`]: bringing films into the library folder.
-//! - [`pictures`]: scrub pictures, and where intros and credits are.
+//! - [`pictures`]: scrub pictures.
 //! - [`journal`]: what happened, for finding out why.
 //! - [`app`]: holds one of each of those, for all of them to use.
 //!

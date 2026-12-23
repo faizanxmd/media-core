@@ -94,7 +94,7 @@ enum Written {
 }
 
 #[derive(Default)]
-struct Now {
+struct Recent {
     sendings: VecDeque<Sending>,
     attempts: VecDeque<Attempt>,
     http_ids: u64,
@@ -104,7 +104,7 @@ struct Now {
 /// The default one is kept nowhere.
 #[derive(Default)]
 pub struct Plays {
-    now: Mutex<Now>,
+    recent: Mutex<Recent>,
     book: Arc<Book>,
     /// Tells this run of the server apart: connections are numbered from 1 in each.
     run: String,
@@ -143,8 +143,8 @@ impl Plays {
     /// An app opened a connection for `path`.
     pub fn opened(&self, conn: u64, device: Option<String>, path: &str, attempt: &str) {
         let attempt = is_id(attempt).then(|| attempt.to_string());
-        let mut now = lock(&self.now);
-        let s = now.add(Sending::new(conn, device, plain_path(path), attempt));
+        let mut recent = lock(&self.recent);
+        let s = recent.add(Sending::new(conn, device, plain_path(path), attempt));
         self.keep(s);
     }
 
@@ -211,8 +211,8 @@ impl Plays {
         cloud: bool,
     ) -> Answering {
         let path = plain_path(path);
-        let mut now = lock(&self.now);
-        let mut latest = now.sendings.iter_mut().rev();
+        let mut recent = lock(&self.recent);
+        let mut latest = recent.sendings.iter_mut().rev();
         let same = latest.position(|s| {
             let lately = |(at, _): &(Instant, String)| at.elapsed() < SAME_HTTP;
             let recent = s.closed.as_ref().is_none_or(lately);
@@ -220,13 +220,13 @@ impl Plays {
         });
         let s = match same {
             Some(back) => {
-                let i = now.sendings.len() - 1 - back;
-                &mut now.sendings[i]
+                let i = recent.sendings.len() - 1 - back;
+                &mut recent.sendings[i]
             }
             None => {
-                now.http_ids += 1;
-                let conn = HTTP_IDS + now.http_ids;
-                let s = now.add(Sending::new(conn, device, path, None));
+                recent.http_ids += 1;
+                let conn = HTTP_IDS + recent.http_ids;
+                let s = recent.add(Sending::new(conn, device, path, None));
                 s.start = Some(Start {
                     kind: "http",
                     cached: cloud.then_some(true),
@@ -247,8 +247,8 @@ impl Plays {
     }
 
     fn with(&self, conn: u64, f: impl FnOnce(&mut Sending)) {
-        let mut now = lock(&self.now);
-        if let Some(s) = now.sendings.iter_mut().rev().find(|s| s.conn == conn) {
+        let mut recent = lock(&self.recent);
+        if let Some(s) = recent.sendings.iter_mut().rev().find(|s| s.conn == conn) {
             f(s);
         }
     }
@@ -274,12 +274,12 @@ impl Plays {
 
     /// Writes down what is open now and then, should the server go down.
     pub fn checkpoint(&self) {
-        let mut now = lock(&self.now);
-        if now.checkpoint.is_some_and(|t| t.elapsed() < CHECKPOINT) {
+        let mut recent = lock(&self.recent);
+        if recent.checkpoint.is_some_and(|t| t.elapsed() < CHECKPOINT) {
             return;
         }
-        now.checkpoint = Some(Instant::now());
-        for s in now.sendings.iter_mut().filter(|s| s.is_open()) {
+        recent.checkpoint = Some(Instant::now());
+        for s in recent.sendings.iter_mut().filter(|s| s.is_open()) {
             s.catch_up();
             self.keep(s);
         }
@@ -298,11 +298,11 @@ impl Plays {
         };
         let report = trimmed(told);
         let heard = Instant::now();
-        let mut now = lock(&self.now);
+        let mut recent = lock(&self.recent);
         let same = |a: &Attempt| a.id == id && a.device == device;
-        let i = match now.attempts.iter().position(same) {
+        let i = match recent.attempts.iter().position(same) {
             Some(i) => {
-                let a = &mut now.attempts[i];
+                let a = &mut recent.attempts[i];
                 // A report that was held up on its way doesn't undo how the playing ended.
                 if a.written == Written::Ended && is_running(&report) {
                     return Ok(None);
@@ -316,13 +316,13 @@ impl Plays {
                 i
             }
             None => {
-                if now.attempts.len() >= MAX_ATTEMPTS {
-                    now.attempts.pop_front();
+                if recent.attempts.len() >= MAX_ATTEMPTS {
+                    recent.attempts.pop_front();
                 }
                 let age = told.n("age_ms").clamp(0.0, 86_400_000.0) as u64;
                 let began = heard.checked_sub(Duration::from_millis(age));
                 let path = Some(body.s("path")).filter(|p| !p.is_empty());
-                now.attempts.push_back(Attempt {
+                recent.attempts.push_back(Attempt {
                     id: id.to_string(),
                     device,
                     platform: short(body.s("platform"), 24),
@@ -335,17 +335,17 @@ impl Plays {
                     report,
                     written: Written::No,
                 });
-                now.attempts.len() - 1
+                recent.attempts.len() - 1
             }
         };
         if self.book.keeps_plays() {
-            now.attempts[i].snapshot(heard).keep(&self.book);
+            recent.attempts[i].snapshot(heard).keep(&self.book);
         }
-        let a = &now.attempts[i];
+        let a = &recent.attempts[i];
         let outcome = a.report.s("outcome");
         let ends = a.written != Written::Ended && !outcome.is_empty() && !is_running(&a.report);
-        let ended = ends.then(|| now.played(a, outcome, a.report.s("cause"), true));
-        let a = &mut now.attempts[i];
+        let ended = ends.then(|| recent.played(a, outcome, a.report.s("cause"), true));
+        let a = &mut recent.attempts[i];
         if ends {
             a.written = Written::Ended;
         }
@@ -356,21 +356,21 @@ impl Plays {
     /// them either; each once, until it is heard of again. The app may have been closed, or
     /// the TV turned off: it isn't a crash.
     pub fn lost(&self, at: Instant) -> Vec<Played> {
-        let mut now = lock(&self.now);
+        let mut recent = lock(&self.recent);
         let is_lost = |a: &Attempt| {
             a.written == Written::No
                 && is_running(&a.report)
                 && at.saturating_duration_since(a.heard) >= LOST_AFTER
-                && !now.sent_for(a).any(Sending::is_open)
+                && !recent.sent_for(a).any(Sending::is_open)
         };
-        let lost: Vec<usize> = (0..now.attempts.len())
-            .filter(|&i| is_lost(&now.attempts[i]))
+        let lost: Vec<usize> = (0..recent.attempts.len())
+            .filter(|&i| is_lost(&recent.attempts[i]))
             .collect();
         let mut out = Vec::new();
         for i in lost {
-            let a = &now.attempts[i];
-            out.push(now.played(a, "unfinished", a.report.s("outcome"), false));
-            now.attempts[i].written = Written::Lost;
+            let a = &recent.attempts[i];
+            out.push(recent.played(a, "unfinished", a.report.s("outcome"), false));
+            recent.attempts[i].written = Written::Lost;
         }
         out
     }
@@ -379,27 +379,33 @@ impl Plays {
     /// connections no app has spoken of.
     pub fn to_json(&self) -> Value {
         let at = Instant::now();
-        let mut now = lock(&self.now);
-        let open = now.sendings.iter_mut().filter(|s| s.is_open());
+        let mut recent = lock(&self.recent);
+        let open = recent.sendings.iter_mut().filter(|s| s.is_open());
         open.for_each(Sending::catch_up);
-        let attempts = now.attempts.iter().rev().map(|a| a.snapshot(at)).collect();
-        let sendings = now.sendings.iter().rev();
+        let attempts = recent
+            .attempts
+            .iter()
+            .rev()
+            .map(|a| a.snapshot(at))
+            .collect();
+        let sendings = recent.sendings.iter().rev();
         let sendings = sendings.map(|s| self.snapshot(s, at)).collect();
         // Films don't wait while the disk is read.
-        drop(now);
+        drop(recent);
         snapshots::tell(attempts, sendings, snapshots::kept(&self.book))
     }
 
     /// Forgets all but what goes on now.
     pub fn clear_recent(&self) {
-        let mut now = lock(&self.now);
-        now.sendings.retain(Sending::is_open);
-        now.attempts
+        let mut recent = lock(&self.recent);
+        recent.sendings.retain(Sending::is_open);
+        recent
+            .attempts
             .retain(|a| is_running(&a.report) && a.heard.elapsed() < LIVE_FOR);
     }
 }
 
-impl Now {
+impl Recent {
     /// The oldest closed one makes room; with all of them open, the oldest.
     fn add(&mut self, s: Sending) -> &mut Sending {
         if self.sendings.len() >= MAX_SENDINGS {
@@ -645,9 +651,9 @@ mod tests {
         for i in 0..MAX_SENDINGS as u64 + 10 {
             p.opened(i, None, "x", "");
         }
-        let now = lock(&p.now);
-        assert_eq!(now.attempts.len(), MAX_ATTEMPTS);
-        assert_eq!(now.sendings.len(), MAX_SENDINGS);
+        let recent = lock(&p.recent);
+        assert_eq!(recent.attempts.len(), MAX_ATTEMPTS);
+        assert_eq!(recent.sendings.len(), MAX_SENDINGS);
     }
 
     #[test]

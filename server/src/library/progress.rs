@@ -12,8 +12,8 @@
 //! that of the edition played last. A show is worked through episode by episode the same
 //! way.
 
+use super::for_apps::{need_app_id, Found};
 use super::model::{many, one, Edition, Stored, Title, TitleKind};
-use super::shelf::{need_app_id, Found};
 use super::store::{editions_of, episodes_of_show, need_edition, need_title, title_available};
 use super::{now_f64, Error, Library, Result};
 use crate::refused::{Refused, Why};

@@ -5,10 +5,10 @@
 use crate::ai::Ai;
 use crate::app::App;
 use crate::choosing::advising::recommend;
+use crate::choosing::ai_choice::{self, in_its_words, left_out, Opinion, Wanted};
 use crate::choosing::index::Release;
 use crate::choosing::judging::{judge, rank, Judged, Title};
 use crate::choosing::preferences::{valid_key, Prefs};
-use crate::choosing::second_opinion::{self, in_its_words, left_out, Opinion, Wanted};
 use crate::refused::{Refused, Why};
 use crate::torbox::TorBox;
 use shared::json::Value;
@@ -128,7 +128,7 @@ impl Search<'_> {
             note: self.note,
             current: self.current,
         };
-        second_opinion::ask(self.ai?, ranked, &wanted)
+        ai_choice::ask(self.ai?, ranked, &wanted)
     }
 
     /// Looks into those releases, all at once. How many could be read.

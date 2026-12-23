@@ -6,7 +6,7 @@
 use crate::doors::ask::{json, map, not_found, refuse, Answer, Ask, Refusal};
 use crate::doors::auth::{home_addr, home_host, tailnet_addr, Who};
 use crate::doors::http::{Request, Response};
-use crate::doors::{coming_in, health, managing, torbox, watching, web_page};
+use crate::doors::{apps, devices, health, hello, managing, profiles, torbox, watching, web_page};
 use crate::Handle;
 use std::net::SocketAddr;
 use May::{Admin, Anyone, AnyoneAtHome, Paired, PairedAtHome};
@@ -58,27 +58,27 @@ pub const DOORS: &[Door] = &[
     // Finding the server and coming in
     get("/", Anyone, web_page::page),
     get("/index.html", Anyone, web_page::page),
-    get("/api/v1/hello", Anyone, coming_in::hello),
-    get("/api/v1/prove", Anyone, coming_in::prove),
-    get("/api/v1/app", Anyone, coming_in::tv_app_version),
-    get("/api/v1/app.apk", Anyone, coming_in::tv_app),
-    get("/api/v1/phone-app", Anyone, coming_in::phone_app_version),
-    get("/api/v1/phone-app.apk", Anyone, coming_in::phone_app),
-    post("/api/v1/pair/start", Anyone, coming_in::pair_start),
-    post("/api/v1/pair/poll", Anyone, coming_in::pair_poll),
-    get("/api/setup/state", Anyone, coming_in::setup_state),
-    post("/api/setup/claim", AnyoneAtHome, coming_in::setup_claim),
-    get("/api/v1/me", Paired, coming_in::me),
-    get("/api/v1/speedtest", Paired, coming_in::speedtest),
-    get("/api/devices", Admin, coming_in::devices),
-    post("/api/devices/{id}/revoke", Admin, coming_in::revoke),
-    post("/api/pair/approve", Admin, coming_in::pair_approve),
-    post("/api/pair/deny", Admin, coming_in::pair_deny),
-    get("/api/pair/{code}", Admin, coming_in::pair_waiting),
-    get("/api/v1/profiles", Paired, coming_in::profiles),
-    post("/api/profiles", Admin, coming_in::profile_add),
-    post("/api/profiles/{id}/rename", Admin, coming_in::profile_rename),
-    post("/api/profiles/{id}/delete", Admin, coming_in::profile_delete),
+    get("/api/v1/hello", Anyone, hello::hello),
+    get("/api/v1/prove", Anyone, hello::prove),
+    get("/api/v1/app", Anyone, apps::tv_app_version),
+    get("/api/v1/app.apk", Anyone, apps::tv_app),
+    get("/api/v1/phone-app", Anyone, apps::phone_app_version),
+    get("/api/v1/phone-app.apk", Anyone, apps::phone_app),
+    post("/api/v1/pair/start", Anyone, devices::pair_start),
+    post("/api/v1/pair/poll", Anyone, devices::pair_poll),
+    get("/api/setup/state", Anyone, devices::setup_state),
+    post("/api/setup/claim", AnyoneAtHome, devices::setup_claim),
+    get("/api/v1/me", Paired, hello::me),
+    get("/api/v1/speedtest", Paired, hello::speedtest),
+    get("/api/devices", Admin, devices::all),
+    post("/api/devices/{id}/revoke", Admin, devices::revoke),
+    post("/api/pair/approve", Admin, devices::pair_approve),
+    post("/api/pair/deny", Admin, devices::pair_deny),
+    get("/api/pair/{code}", Admin, devices::pair_waiting),
+    get("/api/v1/profiles", Paired, profiles::all),
+    post("/api/profiles", Admin, profiles::add),
+    post("/api/profiles/{id}/rename", Admin, profiles::rename),
+    post("/api/profiles/{id}/delete", Admin, profiles::delete),
 
     // Watching
     get("/api/v1/home", Paired, watching::home),

@@ -6,17 +6,17 @@
 //! - `looking`: looks into a release, before it is taken.
 //! - `judging`: what each release is and how it meets the preferences, best first.
 //! - `advising`: the one to take, and why in a line.
-//! - `second_opinion`: what the AI makes of them.
+//! - `ai_choice`: what the AI makes of them.
 //! - `finding`: all of these, one after the other.
 
 pub mod advising;
+mod ai_choice;
 pub mod finding;
 pub mod index;
 pub mod instructions;
 pub mod judging;
 pub mod looking;
 pub mod preferences;
-mod second_opinion;
 
 use std::sync::Arc;
 

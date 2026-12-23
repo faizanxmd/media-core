@@ -267,7 +267,7 @@ fn open_http(addr: &str, core: &Handle) -> Option<Discover> {
     eprintln!("core-engine: apps' API on http://{at}");
     let info = {
         let core = core.clone();
-        move || server::doors::coming_in::about(&core, at).to_json()
+        move || server::doors::hello::about(&core, at).to_json()
     };
     let discover =
         Discover::spawn(at, info).inspect_err(|e| eprintln!("core-engine: discovery on {at}: {e}"));

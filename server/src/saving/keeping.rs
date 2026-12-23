@@ -25,7 +25,7 @@ pub struct Keeper {
 }
 
 /// How a film's arriving goes.
-pub enum Now {
+pub enum Progress {
     Coming {
         total: u64,
         here: u64,
@@ -90,18 +90,18 @@ impl Keeper {
     }
 
     /// How a job's film is doing, seeing to it that it goes on.
-    pub fn look(&self, job: &Job, film: (u64, u64), folder: &Path) -> Now {
+    pub fn look(&self, job: &Job, film: (u64, u64), folder: &Path) -> Progress {
         // Nobody else waits while TorBox answers or the film moves.
         let mut keep = self.going().remove(&job.id).unwrap_or_default();
         let now = self.go_on(job, film, folder, &mut keep);
         self.going().insert(job.id.clone(), keep);
-        if !matches!(now, Now::Coming { .. }) {
+        if !matches!(now, Progress::Coming { .. }) {
             self.forget(&job.id);
         }
         now
     }
 
-    fn go_on(&self, job: &Job, film: (u64, u64), folder: &Path, keep: &mut Keep) -> Now {
+    fn go_on(&self, job: &Job, film: (u64, u64), folder: &Path, keep: &mut Keep) -> Progress {
         let paused = job.state == State::Paused;
         if keep.film.is_none() && keep.tried.is_none_or(|t| t.elapsed() >= AGAIN) {
             keep.tried = Some(Instant::now());
@@ -110,13 +110,13 @@ impl Keeper {
                 let file = folder.join(name);
                 let here = std::fs::metadata(&file).map_or(0, |m| m.len());
                 if here == size && size > 0 {
-                    return Now::Arrived(file);
+                    return Progress::Arrived(file);
                 }
             }
             self.open(film, keep);
         }
         if keep.film.as_ref().is_some_and(|f| f.stored.file.is_gone()) {
-            return Now::Failed("This film was deleted from TorBox".into());
+            return Progress::Failed("This film was deleted from TorBox".into());
         }
         let mut now = (job.total, job.here, 0);
         if let Some(f) = &mut keep.film {
@@ -131,7 +131,7 @@ impl Keeper {
             let short = (f.size - here).saturating_sub(self.streamer.room_to_keep());
             if short > 0 && !paused {
                 let gb = short as f64 / 1e9;
-                return Now::Failed(format!("Not enough room on the disk: {gb:.1} GB short"));
+                return Progress::Failed(format!("Not enough room on the disk: {gb:.1} GB short"));
             }
             match f.stored.file.refused() {
                 Some(why) => keep.says_no(why),
@@ -146,16 +146,16 @@ impl Keeper {
                 drop(f);
                 let file = folder.join(self.name(film).unwrap_or_else(|| "film.mkv".into()));
                 match self.move_out(&key, &file) {
-                    Ok(true) => return Now::Arrived(file),
+                    Ok(true) => return Progress::Arrived(file),
                     // Somebody just opened it.
                     Ok(false) => keep.tried = None,
-                    Err(e) => return Now::Failed(format!("Couldn't move the film: {e}")),
+                    Err(e) => return Progress::Failed(format!("Couldn't move the film: {e}")),
                 }
             }
         }
         match &keep.refused {
-            Some((since, why)) if since.elapsed() >= GIVE_UP => Now::Failed(why.clone()),
-            _ => Now::Coming { total, here, speed },
+            Some((since, why)) if since.elapsed() >= GIVE_UP => Progress::Failed(why.clone()),
+            _ => Progress::Coming { total, here, speed },
         }
     }
 

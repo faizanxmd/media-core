@@ -4,11 +4,12 @@
 use crate::journal::plays::Plays;
 use crate::pictures::capture;
 use crate::playing::activity::PlaybackGuard;
-use crate::playing::asking::{Asked, Inbox, Requests, Seek, SeekKind};
-use crate::playing::changing::{Changes, Thin};
 use crate::playing::films::Stored;
 use crate::playing::media::Media;
 use crate::playing::pace::Pace;
+use crate::playing::requests::{Asked, Inbox, Requests, Seek, SeekKind};
+use crate::playing::thinning::Thinning;
+use crate::playing::transforms::Transforms;
 use crate::server::{Counts, Shared};
 use shared::bytes::{Source, SourceStats, Who};
 use shared::media::{Packet, TrackId};
@@ -80,20 +81,19 @@ pub struct Sender {
     /// Keeps keyframes for the scrub strip as they pass.
     pub pictures: Option<capture::Session>,
     pub pace: Pace,
-    pub changes: Changes,
-    /// Where things stand.
-    pub now: Now,
+    pub transforms: Transforms,
+    pub since: SinceSeek,
 }
 
 /// What changes with every seek.
 #[derive(Default)]
-pub struct Now {
+pub struct SinceSeek {
     /// The seek that what is sent belongs to.
     gen: u64,
     /// Packets are going out; not before the first seek, after a scrub or at the end.
     streaming: bool,
     /// After an exact seek: the pictures still to leave out.
-    thin: Option<Thin>,
+    thin: Option<Thinning>,
     /// After a track switch: the only tracks sent until the film is read past this place.
     only: Option<(Vec<TrackId>, u64)>,
     /// The furthest place in the file read since the seek.
@@ -115,26 +115,26 @@ impl Sender {
                 self.tell(&ServerMsg::Weight { bytes })?;
             }
             for (track, kind) in asked.transforms {
-                match self.changes.add(&self.media, track, kind) {
+                match self.transforms.add(&self.media, track, kind) {
                     Ok(()) => self.counts.lock().transforms += 1,
                     Err(e) => self.tell_error(&e)?,
                 }
             }
             if let Some(tracks) = asked.select {
                 self.media.select(&tracks);
-                self.changes.keep_only(&tracks);
+                self.transforms.keep_only(&tracks);
             }
             if let Some(seek) = asked.seek {
                 self.go_to(seek)?;
                 continue;
             }
-            if !self.now.streaming {
+            if !self.since.streaming {
                 continue;
             }
             if asked.pcm_ready {
                 // Sound decoded since: it goes now, whatever the window says (it is what
                 // was read within it, coming out a little later).
-                for p in self.changes.ready() {
+                for p in self.transforms.ready() {
                     self.put(&p)?;
                 }
             }
@@ -170,8 +170,8 @@ impl Sender {
                 self.rest()?;
                 continue;
             }
-            let full = self.now.streaming && !self.pace.open();
-            if q.any() || self.now.streaming && !full {
+            let full = self.since.streaming && !self.pace.open();
+            if q.any() || self.since.streaming && !full {
                 return Ok(Some(std::mem::take(&mut q.asked)));
             }
             drop(q);
@@ -200,14 +200,14 @@ impl Sender {
             self.src.reads_as(Who::Watching);
             self.guard.rest(false);
             self.plays().note(self.conn, "head_start_takeover", "");
-            self.now.told_place = None;
+            self.since.told_place = None;
         }
         Ok(())
     }
 
     fn go_to(&mut self, Seek { gen, to, kind }: Seek) -> Result<()> {
-        let before = std::mem::take(&mut self.now);
-        self.now.gen = gen;
+        let before = std::mem::take(&mut self.since);
+        self.since.gen = gen;
         match kind {
             SeekKind::Scrub => self.show(to),
             SeekKind::Plain => self.play_from(to, false),
@@ -216,8 +216,8 @@ impl Sender {
                 // At least to where the stream got: the player keeps all it was sent of it,
                 // what is still on its way too.
                 let after = after.max(before.read_upto);
-                self.now.read_upto = after;
-                self.now.only = Some((only, after));
+                self.since.read_upto = after;
+                self.since.only = Some((only, after));
                 self.play_from(to, false)
             }
         }
@@ -231,9 +231,9 @@ impl Sender {
         let landed = self.land("seek", to, Who::Watching, |m| Ok((m.seek(to)?, ())))?;
         if let Some((kf, ())) = landed {
             if exact && to > kf {
-                self.now.thin = Thin::new(&self.media, to);
+                self.since.thin = Thinning::new(&self.media, to);
             }
-            self.now.streaming = true;
+            self.since.streaming = true;
         }
         Ok(())
     }
@@ -245,7 +245,7 @@ impl Sender {
         self.plays().moved(self.conn, 0, 1);
         match self.land("scrub", to, Who::Dragging, |m| m.scrub(to))? {
             Some((_, Some(mut picture))) => {
-                self.changes.video(&mut picture);
+                self.transforms.video(&mut picture);
                 self.put(&picture)?;
                 Ok(self.out.flush()?)
             }
@@ -267,7 +267,7 @@ impl Sender {
             pictures.seeked();
         }
         // What the decoders still hold belongs before the seek.
-        self.changes.restart();
+        self.transforms.restart();
         self.src.reads_as(who);
         let figures = |s: &Sender| s.from_torbox.then(|| s.src.stats());
         let (before, began) = (figures(self), Instant::now());
@@ -276,7 +276,7 @@ impl Sender {
             Err(e) => return self.film_failed(e).map(|()| None),
         };
         let (msg, detail) = answer(
-            self.now.gen,
+            self.since.gen,
             to,
             landed.0,
             began.elapsed().as_millis() as u64,
@@ -294,10 +294,10 @@ impl Sender {
             Ok(p) => self.pass_on(p),
             Err(Error::Eof) => {
                 // The decoders' last sound first.
-                for p in self.changes.finish() {
+                for p in self.transforms.finish() {
                     self.put(&p)?;
                 }
-                self.now.streaming = false;
+                self.since.streaming = false;
                 self.tell_end()
             }
             Err(e) => self.film_failed(e),
@@ -310,27 +310,27 @@ impl Sender {
         if let Some(pictures) = &mut self.pictures {
             pictures.packet(&p);
         }
-        let now = &mut self.now;
-        now.read_upto = now.read_upto.max(p.pos);
-        if now.told_place.is_none_or(|t| t.elapsed() >= TRACK_EVERY) {
-            now.told_place = Some(Instant::now());
+        let since = &mut self.since;
+        since.read_upto = since.read_upto.max(p.pos);
+        if since.told_place.is_none_or(|t| t.elapsed() >= TRACK_EVERY) {
+            since.told_place = Some(Instant::now());
             self.guard
                 .update_position(Some(p.pts.0 / 1000), Some(p.pos));
         }
-        now.only.take_if(|(_, after)| p.pos > *after);
-        now.thin.take_if(|thin| thin.over(&p));
-        if let Some((only, _)) = &now.only {
+        since.only.take_if(|(_, after)| p.pos > *after);
+        since.thin.take_if(|thin| thin.over(&p));
+        if let Some((only, _)) = &since.only {
             if !only.contains(&p.track) {
                 return Ok(());
             }
         }
-        if now.thin.as_ref().is_some_and(|thin| thin.skips(&p)) {
+        if since.thin.as_ref().is_some_and(|thin| thin.skips(&p)) {
             let mut stats = self.counts.lock();
             stats.thinned += 1;
             stats.thinned_bytes += p.data.len() as u64;
             return Ok(());
         }
-        for p in self.changes.pass(p) {
+        for p in self.transforms.pass(p) {
             self.put(&p)?;
         }
         Ok(())
@@ -339,7 +339,7 @@ impl Sender {
     /// Nothing more comes from here. A read called off because the player wants to be somewhere
     /// else, or has gone, is no failure.
     fn film_failed(&mut self, e: Error) -> Result<()> {
-        self.now.streaming = false;
+        self.since.streaming = false;
         if matches!(e, Error::Cancelled) {
             let q = self.inbox.lock();
             if q.asked.seek.is_some() || q.closed || q.deleted {
@@ -350,7 +350,7 @@ impl Sender {
     }
 
     fn put(&mut self, p: &Packet) -> Result<()> {
-        let n = protocol::write_packet(&mut self.out, self.now.gen, p)? as u64;
+        let n = protocol::write_packet(&mut self.out, self.since.gen, p)? as u64;
         self.pace.sent_bytes(n, Instant::now());
         let own = p.data.len() as u64;
         self.guard.media_bytes.fetch_add(own, Ordering::Relaxed);
@@ -372,11 +372,13 @@ impl Sender {
     }
 
     fn tell_end(&mut self) -> Result<()> {
-        self.tell(&ServerMsg::Eof { gen: self.now.gen })
+        self.tell(&ServerMsg::Eof {
+            gen: self.since.gen,
+        })
     }
 
     fn tell_error(&mut self, e: &Error) -> Result<()> {
-        self.tell(&error(self.now.gen, e))
+        self.tell(&error(self.since.gen, e))
     }
 
     fn plays(&self) -> &Plays {

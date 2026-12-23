@@ -1,59 +1,17 @@
-//! What goes out otherwise than the film has it: tracks a player can't play as they are, and
-//! pictures it would only throw away.
+//! Tracks a player can't play as the film has them, changed on their way out.
 
 use crate::playing::audio_decode::{PcmDecoder, Wake};
 use crate::playing::media::Media;
 use crate::server::Counts;
 use shared::codec::dovi::P7ToP81;
-use shared::codec::{nal, RefCheck, Transform};
+use shared::codec::{nal, Transform};
 use shared::media::{Packet, Track, TrackId};
-use shared::{Error, Result, Us};
+use shared::{Error, Result};
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
-/// Leaving out, after an exact seek, the pictures before its target that nothing refers to:
-/// the player decodes them only to throw them away. Keyframes, reference pictures, sound and
-/// subtitles all go, so the picture at the target comes out the same.
-pub struct Thin {
-    track: TrackId,
-    check: RefCheck,
-    /// NAL length size of the track's packets (0: start codes).
-    length_size: usize,
-    until: Us,
-}
-
-impl Thin {
-    /// For an exact seek to `until` on `media` as it is selected now; None when its picture
-    /// can't be thinned (no picture, or a codec whose pictures can't be told apart).
-    pub fn new(media: &Media, until: Us) -> Option<Thin> {
-        let track = media.video_track()?;
-        let t = media.manifest.info.track(track)?;
-        let (check, length_size) = RefCheck::for_track(t)?;
-        Some(Thin {
-            track,
-            check,
-            length_size,
-            until,
-        })
-    }
-
-    /// Whether nothing more can be left out: `p` is decoded at or after the target, and every
-    /// later packet shows at or after it too.
-    pub fn over(&self, p: &Packet) -> bool {
-        p.track == self.track
-            && (p.dts.unwrap_or(p.pts) >= self.until || p.pts >= self.until + Us::from_secs(5))
-    }
-
-    pub fn skips(&self, p: &Packet) -> bool {
-        p.track == self.track
-            && !p.key
-            && p.pts < self.until
-            && self.check.droppable_packet(&p.data, self.length_size)
-    }
-}
-
 /// The tracks one connection sends changed, and what changes them.
-pub struct Changes {
+pub struct Transforms {
     counts: Counts,
     /// Video tracks sent as Dolby Vision 8.1, each with its converter.
     dovi: HashMap<TrackId, P7ToP81>,
@@ -69,9 +27,9 @@ pub struct Changes {
 /// How long the end of a film waits for a decoder's last sound.
 const PCM_DRAIN: Duration = Duration::from_secs(5);
 
-impl Changes {
-    pub fn new(counts: Counts, wake: Wake) -> Changes {
-        Changes {
+impl Transforms {
+    pub fn new(counts: Counts, wake: Wake) -> Transforms {
+        Transforms {
             counts,
             dovi: HashMap::new(),
             pcm: HashMap::new(),

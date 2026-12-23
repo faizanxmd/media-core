@@ -1,21 +1,21 @@
 //! One player's connection, from hello to goodbye: who may come in, opening the film it wants,
 //! and letting go of it.
 //!
-//! One thread reads what the player asks (`asking`) and another sends (`sending`): a seek is
+//! One thread reads what the player asks (`requests`) and another sends (`sending`): a seek is
 //! seen between any two packets, so it never waits behind the rest of a stream.
 
 use crate::doors::auth::{self, home_addr};
 use crate::journal::link::mbps_towards;
 use crate::journal::sending as journal;
 use crate::playing::activity::{Over, PlaybackGuard};
-use crate::playing::asking::{self, Inbox};
-use crate::playing::changing::Changes;
 use crate::playing::films::{Bytes, Film, Stored, StoredNote};
 use crate::playing::landing::{Landing, ScrubAhead};
 use crate::playing::media::Media;
 use crate::playing::pace::Pace;
-use crate::playing::sending::{error, Now, Out, Sender};
+use crate::playing::requests::{self, Inbox};
+use crate::playing::sending::{error, Out, Sender, SinceSeek};
 use crate::playing::shelf::{Key, Warmth};
+use crate::playing::transforms::Transforms;
 use crate::server::{Conn, Counts, Shared};
 use shared::bytes::{Source, Who};
 use shared::protocol::{self, ClientMsg, ServerMsg};
@@ -179,7 +179,7 @@ fn serve(shared: &Arc<Shared>, conn: u64, counts: &Counts, sock: &TcpStream) -> 
         let (inbox, src) = (inbox.clone(), src.clone());
         std::thread::Builder::new()
             .name("core-engine-requests".into())
-            .spawn(move || asking::read(r, &inbox, &src, ahead))
+            .spawn(move || requests::read(r, &inbox, &src, ahead))
             .map_err(Error::Io)?
     };
     let sound_ready = {
@@ -203,8 +203,8 @@ fn serve(shared: &Arc<Shared>, conn: u64, counts: &Counts, sock: &TcpStream) -> 
         guard,
         pictures,
         pace: Pace::new(shared.window, Instant::now()),
-        changes: Changes::new(counts.clone(), Arc::new(sound_ready)),
-        now: Now::default(),
+        transforms: Transforms::new(counts.clone(), Arc::new(sound_ready)),
+        since: SinceSeek::default(),
     };
     let res = sender.run();
     plays.let_go(conn, src.stats(), stored.map(|s| s.file.coverage()));

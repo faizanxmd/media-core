@@ -6,7 +6,7 @@ use crate::disk::save_whole;
 use crate::journal::problems::Problems;
 use crate::random;
 use crate::refused::{Refused, Why};
-use crate::saving::keeping::{Keeper, Now};
+use crate::saving::keeping::{Keeper, Progress};
 use crate::saving::placing;
 use crate::unix_now;
 use shared::json::{self, Value};
@@ -401,17 +401,17 @@ impl Jobs {
     }
 
     /// Notes how a job's film is doing. Gives the job back when it can go to its place.
-    fn note(&self, job: &Job, now: Now) -> Option<Job> {
+    fn note(&self, job: &Job, now: Progress) -> Option<Job> {
         match now {
-            Now::Coming { total, here, speed } => {
+            Progress::Coming { total, here, speed } => {
                 self.progress(job, total, here, speed);
                 None
             }
-            Now::Failed(why) => {
+            Progress::Failed(why) => {
                 self.move_on(job, |j| j.fail(why));
                 None
             }
-            Now::Arrived(file) => {
+            Progress::Arrived(file) => {
                 let name = file.file_name().and_then(|n| n.to_str()).unwrap_or("");
                 let size = std::fs::metadata(&file).map_or(0, |m| m.len());
                 let next = self.move_on(job, |j| {
@@ -564,10 +564,10 @@ mod tests {
             let list = at.0.join("jobs.json");
             std::fs::remove_file(&list).unwrap();
             std::fs::create_dir(&list).unwrap();
-            assert!(jobs.note(&job, Now::Arrived(file.clone())).is_none());
+            assert!(jobs.note(&job, Progress::Arrived(file.clone())).is_none());
             assert!(file.exists());
             std::fs::remove_dir(&list).unwrap();
-            jobs.note(&job, Now::Arrived(file.clone())).unwrap();
+            jobs.note(&job, Progress::Arrived(file.clone())).unwrap();
 
             let place =
                 at.0.join("Movies/Dune Part Two (2024)/Dune Part Two (2024).mkv");
@@ -592,14 +592,14 @@ mod tests {
             99,
         );
         let (jobs, job, file) = arrived(&at, "show", "Fargo", "fargo.s03e04.720p.mkv");
-        assert!(jobs.note(&job, Now::Arrived(file.clone())).is_none());
+        assert!(jobs.note(&job, Progress::Arrived(file.clone())).is_none());
         assert_eq!(jobs.list()[0].state, State::Failed);
         assert!(file.exists());
         assert_eq!(std::fs::metadata(&there).unwrap().len(), 99);
         // With that one gone, trying again needs no second download.
         std::fs::remove_file(&there).unwrap();
         let job = jobs.act(&job.id, "retry").unwrap();
-        let job = jobs.note(&job, Now::Arrived(file)).unwrap();
+        let job = jobs.note(&job, Progress::Arrived(file)).unwrap();
         assert!(jobs.place(&job, &jobs.folder(&job.id), &|_| {}));
         assert!(there.exists());
     }

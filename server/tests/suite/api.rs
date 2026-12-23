@@ -424,7 +424,7 @@ fn discovery_answers_with_hello() {
     let at = http.addr();
     let c = core.clone();
     let d = server::doors::discovery::Discover::spawn("127.0.0.1:0".parse().unwrap(), move || {
-        server::doors::coming_in::about(&c, at).to_json()
+        server::doors::hello::about(&c, at).to_json()
     })
     .unwrap();
     let s = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();

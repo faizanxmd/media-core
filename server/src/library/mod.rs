@@ -8,7 +8,7 @@
 //!   database too; `old_files` brings in what older servers kept beside it.
 //! - `store` keeps titles, editions, files and places; `progress` where each person got to,
 //!   and `profiles` who there is.
-//! - `shelf` shows it all to the apps, `manager` to the manager's page.
+//! - `for_apps` shows it all to the apps, `for_manager` to the manager's page.
 //!
 //! The model is `Title → Edition → File → StorageLocation`:
 //!
@@ -32,6 +32,8 @@
 //! Ids the apps were given keep their meaning for good (`v1_aliases`).
 
 pub mod folder;
+mod for_apps;
+mod for_manager;
 pub mod markers;
 pub mod media_info;
 pub mod names;
@@ -40,21 +42,19 @@ pub mod tmdb;
 
 mod gather;
 mod local;
-mod manager;
 mod model;
 mod old_files;
 mod progress;
 mod schema;
-mod shelf;
 mod store;
 mod strips;
 
+pub use for_apps::{AppId, Found};
 pub use gather::{SyncReport, TitleHint};
 pub use local::{Details, Heard, LocalTitle, LocalVideo};
 pub use model::{Edition, MediaFile, StorageKind, StorageLocation, Title, TitleKind};
 pub use old_files::OldFiles;
 pub use progress::{Report, WatchState};
-pub use shelf::{AppId, Found};
 pub use store::{edition_label, CloudFile};
 pub use strips::ThumbJob;
 
