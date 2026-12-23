@@ -2,6 +2,10 @@
 
 If a `CLAUDE.local.md` sits next to this file, read it too for machine-specific rules.
 
+## Research requests
+
+When the owner asks for Media Core research, read [How we research Media Core](research/README.md) first. “Do some research” is enough. If no topic is given, choose one from current evidence and return a decision brief. Research is on demand and read-only unless the owner asks for more. Keep ordinary bug fixes focused.
+
 ## Match checks to the change
 
 - **Docs or configuration:** Check links or validate the configuration. Skip Rust checks.
