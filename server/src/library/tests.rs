@@ -1,5 +1,5 @@
 use super::model::StorageLocation;
-use super::progress::{apply_report, title_summary, TitleWatch};
+use super::progress::{apply_report, states_by_title, title_summary, TitleWatch};
 use super::store::*;
 use super::*;
 use crate::library::folder::{path_id, Folder};
@@ -91,7 +91,8 @@ fn report(lib: &Library, profile: &str, edition: &str, r: &Report) -> WatchState
 
 fn rolled_up(lib: &Library, profile: &str, title: &str) -> TitleWatch {
     let c = lib.lock();
-    title_summary(&c, profile, &need_title(&c, title).unwrap()).unwrap()
+    let states = states_by_title(&c, profile).unwrap();
+    title_summary(&c, &states, &need_title(&c, title).unwrap()).unwrap()
 }
 
 fn playable(lib: &Library, title: &str) -> bool {

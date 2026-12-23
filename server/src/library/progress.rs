@@ -189,9 +189,11 @@ fn states_of_title(c: &Connection, profile: &str, title_id: &str) -> Result<Vec<
     many(c, rest, [profile, title_id])
 }
 
-/// Every state of a profile, by title, most recent first.
-fn states_by_title(c: &Connection, profile: &str) -> Result<HashMap<String, Vec<WatchState>>> {
-    let mut out: HashMap<String, Vec<WatchState>> = HashMap::new();
+/// A profile's states by title, the most recent first.
+pub(super) type StatesByTitle = HashMap<String, Vec<WatchState>>;
+
+pub(super) fn states_by_title(c: &Connection, profile: &str) -> Result<StatesByTitle> {
+    let mut out = StatesByTitle::new();
     for s in many::<WatchState>(
         c,
         "WHERE profile_id = ?1 ORDER BY updated_at DESC",
@@ -372,20 +374,25 @@ fn rollup(title_id: &str, states: &[WatchState]) -> TitleWatch {
     }
 }
 
-pub(super) fn title_summary(c: &Connection, profile: &str, t: &Title) -> Result<TitleWatch> {
+/// Where a profile, whose `states` these are, is in a title.
+pub(super) fn title_summary(
+    c: &Connection,
+    states: &StatesByTitle,
+    t: &Title,
+) -> Result<TitleWatch> {
+    let of = |t: &Title| states.get(&t.id).map(Vec::as_slice).unwrap_or(&[]);
     if t.kind.playable() {
-        return Ok(rollup(&t.id, &states_of_title(c, profile, &t.id)?));
+        return Ok(rollup(&t.id, of(t)));
     }
     let eps: Vec<Title> = if t.kind == TitleKind::Show {
         episodes_of_show(c, &t.id)?
     } else {
         super::store::children_of(c, &t.id)?
     };
-    let by_title = states_by_title(c, profile)?;
     let mut all: Vec<WatchState> = Vec::new();
     let mut unseen = 0;
     for ep in &eps {
-        let st = by_title.get(&ep.id).map(Vec::as_slice).unwrap_or(&[]);
+        let st = of(ep);
         if !st.iter().any(|s| s.watched) {
             unseen += 1;
         }
@@ -404,7 +411,7 @@ pub(super) fn title_summary(c: &Connection, profile: &str, t: &Title) -> Result<
 /// state. An episode is finished if any edition is; its activity is its latest edition's.
 fn where_in_show(
     eps: &[Title],
-    by_title: &HashMap<String, Vec<WatchState>>,
+    by_title: &StatesByTitle,
 ) -> Option<(usize, f64, Option<WatchState>)> {
     let get = |t: &Title| by_title.get(&t.id).map(Vec::as_slice).unwrap_or(&[]);
     let mut last: Option<(usize, &WatchState)> = None;

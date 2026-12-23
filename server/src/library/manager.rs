@@ -2,7 +2,7 @@
 //! where each is kept.
 
 use super::model::{MergeSuggestion, StorageKind, StorageLocation, Title, TitleKind};
-use super::progress::{get_state, title_summary};
+use super::progress::{get_state, states_by_title, title_summary, StatesByTitle};
 use super::store::{
     best_storage, children_of, edition_available, editions_of, episodes_of_show, files_of,
     locations_of, merge_suggestions, need_title, title_available, titles_of_kind,
@@ -62,10 +62,11 @@ impl Library {
             let rows = st.query_map([], |r| r.get(0))?;
             rows.collect::<rusqlite::Result<_>>()?
         };
+        let states = profile_id.map(|p| states_by_title(&c, p)).transpose()?;
         titles
             .iter()
             .filter(|t| !forgotten.contains(&t.id))
-            .map(|t| title_row(&c, t, profile_id))
+            .map(|t| title_row(&c, t, states.as_ref()))
             .collect()
     }
 
@@ -149,13 +150,16 @@ impl Library {
             );
         }
         if let Some(p) = profile_id {
-            v.push("watch", title_summary(&c, p, &t)?.to_json());
+            v.push(
+                "watch",
+                title_summary(&c, &states_by_title(&c, p)?, &t)?.to_json(),
+            );
         }
         Ok(v)
     }
 }
 
-fn title_row(c: &Connection, t: &Title, profile_id: Option<&str>) -> Result<Value> {
+fn title_row(c: &Connection, t: &Title, states: Option<&StatesByTitle>) -> Result<Value> {
     let mut v = Value::obj();
     v.push("id", t.id.as_str());
     v.push("kind", t.kind.as_str());
@@ -201,8 +205,8 @@ fn title_row(c: &Connection, t: &Title, profile_id: Option<&str>) -> Result<Valu
         v.push("quality", q);
     }
     v.push("available", title_available(c, &t.id)?);
-    if let Some(p) = profile_id {
-        v.push("watch", title_summary(c, p, t)?.to_json());
+    if let Some(states) = states {
+        v.push("watch", title_summary(c, states, t)?.to_json());
     }
     Ok(v)
 }
