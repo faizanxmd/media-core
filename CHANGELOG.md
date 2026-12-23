@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- The TV empty library screen now directs you to add a title on the server website.
 - The server installer now explains where to find the macOS player when run on a Mac.
 - Deleting a film stops it wherever it is playing, and what was stored of it goes along at once. What is stored of a film deleted on TorBox's own site goes too, about ten minutes later. Before, a film deleted while it played left its stored part on the disk.
 - "Remove from Titles" keeps where you left off: add the film again and it goes on from there.

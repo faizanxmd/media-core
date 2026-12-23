@@ -1,7 +1,7 @@
 #!/bin/bash
 # Build the TV app and publish it where the engine serves it (the app updates
 # itself from /api/v1/app.apk), or build the separate phone app.
-# Usage: apps/android/build.sh [--install <tv-ip>] | apps/android/build.sh --phone
+# Usage: apps/android/build.sh [--install <tv-ip>] | apps/android/build.sh --phone | apps/android/build.sh --both
 #   --install: also push it to a device over adb (TV: Developer options > Network debugging)
 #   --phone:   build the phone app instead -> $OUT/media-core-phone.apk
 # Env (all optional): ANDROID_HOME, JAVA_HOME, GRADLE, MEDIA_CORE_APK_DIR
@@ -14,7 +14,7 @@ if [ -z "${ANDROID_HOME:-}" ]; then
     [ -d "$d" ] && ANDROID_HOME="$d" && break
   done
 fi
-[ -n "${ANDROID_HOME:-}" ] || { echo "no Android SDK: set ANDROID_HOME or run scripts/android-setup.sh" >&2; exit 1; }
+[ -n "${ANDROID_HOME:-}" ] || { echo "no Android SDK: set ANDROID_HOME to the Android SDK directory" >&2; exit 1; }
 export ANDROID_HOME
 # JDK 17
 if [ -z "${JAVA_HOME:-}" ] && [ -d /usr/lib/jvm/java-17-openjdk-amd64 ]; then

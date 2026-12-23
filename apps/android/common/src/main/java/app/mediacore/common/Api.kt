@@ -94,7 +94,7 @@ object Api {
         private set
     /** This device's key ("mc_…"), from pairing. Empty until the server has approved this device. */
     @Volatile private var token: String = ""
-    /** Active household profile id ("default" uses the primary watch.json). */
+    /** Active household profile ID for library progress. */
     @Volatile var profileId: String = "default"
         private set
     /** The server wants a key this app hasn't got: the app shows its pairing screen until this turns false. */

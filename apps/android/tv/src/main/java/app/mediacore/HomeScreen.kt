@@ -318,7 +318,7 @@ fun HomeScreen(nav: Nav, onUpdate: () -> Unit) {
                 }
             }
             if (rows.isEmpty()) Text(
-                "Nothing in the library yet. Add links on ${Api.name}'s website, at port 8780.", style = ts(29, 40, 400, Pal.InkSoft),
+                "Nothing in the library yet. Add a title on ${Api.name}'s website.", style = ts(29, 40, 400, Pal.InkSoft),
                 modifier = Modifier.offset(LEFT.px, ROW0.px),
             )
         }
