@@ -7,8 +7,8 @@
 
 use crate::disk::save_whole;
 use crate::hash::{hex, hmac_sha256, sha256};
+use crate::random;
 use shared::json::{self, Value};
-use std::io::Read;
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
@@ -158,19 +158,6 @@ impl Who {
         v.push("kind", kind);
         v
     }
-}
-
-/// Fills `buf` with cryptographically random bytes from the OS.
-pub fn rand_bytes(buf: &mut [u8]) {
-    let mut f = std::fs::File::open("/dev/urandom").expect("open /dev/urandom");
-    f.read_exact(buf).expect("read /dev/urandom");
-}
-
-/// Returns `n` random bytes encoded as lowercase hex (`2*n` chars).
-pub fn rand_hex(n: usize) -> String {
-    let mut buf = vec![0u8; n];
-    rand_bytes(&mut buf);
-    hex(&buf)
 }
 
 fn unix_now() -> i64 {
@@ -344,10 +331,10 @@ impl Auth {
                 "devices.json is damaged; refusing to overwrite",
             ));
         }
-        let raw_token = format!("mc_{}", rand_hex(24));
+        let raw_token = format!("mc_{}", random::hex(24));
         let now = unix_now();
         let dev = Device {
-            id: format!("d_{}", rand_hex(6)),
+            id: format!("d_{}", random::hex(6)),
             name: name.to_string(),
             kind: kind.to_string(),
             role: role.to_string(),

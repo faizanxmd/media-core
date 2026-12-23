@@ -8,9 +8,8 @@
 use crate::pictures::decoding::Decoder;
 use crate::pictures::strip::{self, strip_path, INTERVAL_SECS};
 use crate::pictures::unfinished::{self, part_path, By, Pictures, Unfinished};
-use crate::playing::audio_decode;
 use shared::bytes::Source;
-use shared::container::Demuxer;
+use shared::container::{Demuxer, OPEN_CHUNK};
 use shared::media::{Kind, MediaInfo, Packet, TrackId};
 use shared::{Error, Us};
 use std::path::Path;
@@ -19,8 +18,6 @@ use streaming::rough_first;
 
 /// Pictures decoded per ffmpeg run.
 pub const BATCH: usize = 16;
-/// How much a seek reads: enough for a key picture or two.
-pub const OPEN_CHUNK: usize = 256 * 1024;
 /// A key picture read after a seek must be this close to the one asked for.
 const SAME_FRAME: Us = Us(5_000);
 /// Packets read after a seek looking for the key picture before giving up on it.
@@ -55,7 +52,7 @@ pub fn make(
     if stop() {
         return Outcome::Stopped;
     }
-    if !audio_decode::available() {
+    if !crate::ffmpeg::available() {
         return Outcome::Failed("ffmpeg isn't available".into());
     }
     work(film, file_id, v2_dir, batch, stop).unwrap_or_else(|ended| ended)
@@ -336,7 +333,7 @@ pub(super) mod tests {
         codec: &[&str],
     ) -> Option<PathBuf> {
         let out = dir.join(name);
-        let ok = Command::new(audio_decode::ffmpeg())
+        let ok = Command::new(crate::ffmpeg::program())
             .args([
                 "-hide_banner",
                 "-loglevel",
@@ -439,7 +436,7 @@ pub(super) mod tests {
     }
 
     fn ffmpeg_or_skip() -> bool {
-        if audio_decode::available() {
+        if crate::ffmpeg::available() {
             true
         } else {
             eprintln!("no ffmpeg: skipped");
@@ -633,7 +630,7 @@ pub(super) mod tests {
         let sound = Path::new(env!("CARGO_MANIFEST_DIR")).join("../shared/tests/data/pcm-s8.mov");
         let run = |id: &str| make(file_src(&sound), id, &dir, BATCH, &|| false);
         assert!(matches!(run("../evil"), Outcome::Failed(_)));
-        if audio_decode::available() {
+        if crate::ffmpeg::available() {
             match run("snd") {
                 Outcome::Failed(why) => assert!(why.contains("no video"), "{why}"),
                 other => panic!("{other:?}"),

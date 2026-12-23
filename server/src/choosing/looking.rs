@@ -2,11 +2,11 @@
 //! says. For that it goes into the TorBox account for a moment.
 
 use crate::choosing::index::Release;
-use crate::pictures::making::{black_bars_at, OPEN_CHUNK};
+use crate::pictures::making::black_bars_at;
 use crate::torbox::account::Account;
 use crate::torbox::{media_of, Identity, TorBox};
 use shared::bytes::Who;
-use shared::container::{self, Demuxer};
+use shared::container::{self, Demuxer, OPEN_CHUNK};
 use shared::json::Value;
 use shared::Us;
 use std::collections::{HashMap, HashSet};

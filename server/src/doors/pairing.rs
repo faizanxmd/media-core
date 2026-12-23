@@ -6,7 +6,8 @@
 //! enough to collect the key.
 
 use crate::disk::save_whole;
-use crate::doors::auth::{hash_token, rand_bytes, rand_hex, same_secret, Auth};
+use crate::doors::auth::{hash_token, same_secret, Auth};
+use crate::random;
 use shared::json::{self, Value};
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -139,7 +140,7 @@ impl Pairing {
         while g.by_code.contains_key(&code) {
             code = rand_code(6);
         }
-        let poll = rand_hex(32);
+        let poll = random::hex(32);
         let clean = clean_name(name, def_name);
         let pp = PendingPair {
             code: code.clone(),
@@ -384,7 +385,7 @@ pub fn rand_code(n: usize) -> String {
     let mut out = String::with_capacity(n);
     let mut buf = [0u8; 32];
     while out.len() < n {
-        rand_bytes(&mut buf);
+        random::bytes(&mut buf);
         for &b in &buf {
             if b < limit && out.len() < n {
                 out.push(CODE_ALPHABET[b as usize % CODE_ALPHABET.len()] as char);

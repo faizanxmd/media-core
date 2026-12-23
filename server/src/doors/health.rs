@@ -62,8 +62,7 @@ pub fn tools(_: &Ask) -> Answer {
         "In-flight audio decoding (TrueHD / DTS-HD MA → PCM)",
     )];
     list("tools", &tools, |&(id, feature)| {
-        let paths = std::env::var_os("PATH").unwrap_or_default();
-        let installed = std::env::split_paths(&paths).any(|dir| dir.join(id).is_file());
+        let installed = crate::ffmpeg::available();
         map(vec![
             ("id", id.into()),
             ("feature", feature.into()),

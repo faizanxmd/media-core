@@ -3,8 +3,8 @@
 //! there first, so a stopped server carries on where it was.
 
 use crate::disk::save_whole;
-use crate::doors::auth::rand_hex;
 use crate::journal::problems::Problems;
+use crate::random;
 use crate::saving::keeping::{Keeper, Now};
 use crate::saving::{no, placing, Refused};
 use crate::unix_now;
@@ -80,7 +80,7 @@ impl Job {
     pub fn asked(b: &Value, film: (u64, u64)) -> Job {
         let now = unix_now();
         Job {
-            id: format!("j_{}", rand_hex(6)),
+            id: format!("j_{}", random::hex(6)),
             film: Some(film),
             kind: b.s("kind").into(),
             title: placing::safe_name(b.s("title")),

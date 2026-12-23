@@ -329,7 +329,7 @@ fn a_reconnect_picks_up_the_same_packets() {
 #[test]
 fn a_reconnect_to_a_swapped_file_fails() {
     let _one_at_a_time = ffmpeg_lock();
-    let ffmpeg = std::env::var("CORE_ENGINE_FFMPEG").unwrap_or_else(|_| "ffmpeg".into());
+    let ffmpeg = server::ffmpeg::program();
     let lib = Library::new();
     lib.add("clip.mkv", FILM);
     let srv = lib.serve();

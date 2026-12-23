@@ -112,7 +112,7 @@ pub fn read_json(answer: &[u8]) -> Result<Value, String> {
 }
 
 /// `s` as it is written inside an address.
-pub fn in_address(s: &str) -> String {
+pub fn url_encoded(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
         if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {

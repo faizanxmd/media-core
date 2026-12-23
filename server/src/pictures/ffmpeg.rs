@@ -1,7 +1,6 @@
 //! The one way background work runs ffmpeg: at the lowest priority, on one thread, and
 //! stopped the moment it is in the way.
 
-use crate::playing::audio_decode;
 use std::io::{Error, ErrorKind, Read, Result, Write};
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
@@ -23,10 +22,10 @@ pub fn quiet() -> Command {
     let mut c = match words.next() {
         Some(first) => {
             let mut c = Command::new(first);
-            c.args(words).arg(audio_decode::ffmpeg());
+            c.args(words).arg(crate::ffmpeg::program());
             c
         }
-        None => Command::new(audio_decode::ffmpeg()),
+        None => Command::new(crate::ffmpeg::program()),
     };
     c.args(["-hide_banner", "-nostdin", "-threads", "1"]);
     c

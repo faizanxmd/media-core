@@ -1,7 +1,7 @@
 //! What goes out otherwise than the film has it: tracks a player can't play as they are, and
 //! pictures it would only throw away.
 
-use crate::playing::audio_decode::{self, PcmDecoder, Wake};
+use crate::playing::audio_decode::{PcmDecoder, Wake};
 use crate::playing::media::Media;
 use crate::server::Shared;
 use shared::codec::dovi::P7ToP81;
@@ -96,7 +96,7 @@ impl Changes {
                 self.dovi.entry(track).or_insert_with(|| P7ToP81::new(len));
             }
             Transform::AudioPcm | Transform::AudioPcmMax(_) => {
-                if !audio_decode::available() {
+                if !crate::ffmpeg::available() {
                     return Err(Error::unsupported("no ffmpeg to decode sound with"));
                 }
                 let max = kind.max_channels().unwrap_or(8);

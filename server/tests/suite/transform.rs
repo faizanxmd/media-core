@@ -25,7 +25,7 @@ const DV: &str = "Movies/Dolby (2024)/Dolby (2024).mkv";
 
 /// Whether ffmpeg is here; while the guard lives, no other ffmpeg test runs.
 fn ffmpeg() -> Option<std::sync::MutexGuard<'static, ()>> {
-    let ok = server::playing::audio_decode::available();
+    let ok = server::ffmpeg::available();
     if !ok {
         eprintln!("no ffmpeg here: skipped");
         return None;
@@ -142,7 +142,7 @@ fn the_manifest_lists_what_the_server_can_change() {
     assert!(d.can_transform(Transform::DoviP81));
     assert_eq!(
         d.can_transform(Transform::AudioPcm),
-        server::playing::audio_decode::available()
+        server::ffmpeg::available()
     );
     // A track that can't be changed so is refused here, before anything is asked.
     let mut d = d;
@@ -482,7 +482,7 @@ fn a_session_with_a_head_start_keeps_its_changes() {
 fn surround_film(lib: &Library, rel: &str) -> bool {
     let to = lib.root.join(rel);
     std::fs::create_dir_all(to.parent().unwrap()).unwrap();
-    let made = std::process::Command::new(server::playing::audio_decode::ffmpeg())
+    let made = std::process::Command::new(server::ffmpeg::program())
         .args(["-v", "error", "-y", "-i"])
         .arg(data("clip.mkv"))
         .args([

@@ -77,7 +77,7 @@ impl Tmdb {
         let key = ("api_key", self.key.as_str());
         let params = params.iter().chain((!token).then_some(&key));
         let params: Vec<String> = params
-            .map(|(name, value)| format!("{name}={}", web::in_address(value)))
+            .map(|(name, value)| format!("{name}={}", web::url_encoded(value)))
             .collect();
         let url = format!("{}{path}?{}", self.api_base, params.join("&"));
         let mut question = web::ask(&url);

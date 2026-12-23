@@ -15,6 +15,7 @@
 //! connection drops it: dropping kills the child, waits for it (so no zombie is left) and
 //! joins the two threads that move its bytes, whose pipes close with it.
 
+use crate::ffmpeg;
 use shared::codec::audio::matroska_codec;
 use shared::codec::pcm_params_max;
 use shared::media::{AudioParams, Packet, Track, TrackId};
@@ -22,28 +23,9 @@ use shared::{Error, Result, Us};
 use std::io::{Read, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-
-/// The program used: `CORE_ENGINE_FFMPEG`, or `ffmpeg` on the PATH.
-pub fn ffmpeg() -> String {
-    std::env::var("CORE_ENGINE_FFMPEG").unwrap_or_else(|_| "ffmpeg".into())
-}
-
-/// Whether ffmpeg runs here (looked at once).
-pub fn available() -> bool {
-    static OK: OnceLock<bool> = OnceLock::new();
-    *OK.get_or_init(|| {
-        Command::new(ffmpeg())
-            .arg("-version")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
-    })
-}
 
 /// PCM packets are cut at most this long, so sound goes out in step with the pictures.
 const CHUNK: Duration = Duration::from_millis(50);
@@ -170,7 +152,7 @@ impl PcmDecoder {
             params.sample_rate,
             layout(params.channels)
         );
-        let mut child = Command::new(ffmpeg())
+        let mut child = Command::new(ffmpeg::program())
             .args([
                 "-hide_banner",
                 "-loglevel",
@@ -198,7 +180,7 @@ impl PcmDecoder {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
-            .map_err(|e| Error::unsupported(format!("can't start {}: {e}", ffmpeg())))?;
+            .map_err(|e| Error::unsupported(format!("can't start {}: {e}", ffmpeg::program())))?;
         let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
             let _ = child.kill();
             let _ = child.wait();
@@ -404,7 +386,7 @@ mod tests {
 
     #[test]
     fn cuts_whole_frames_with_exact_times() {
-        if !available() {
+        if !ffmpeg::available() {
             return;
         }
         let mut d = PcmDecoder::start(&ac3_track(), 8, Us::from_secs(10), Arc::new(|| {})).unwrap();
@@ -430,7 +412,7 @@ mod tests {
 
     #[test]
     fn surround_is_mixed_down_to_what_the_device_takes() {
-        if !available() {
+        if !ffmpeg::available() {
             return;
         }
         let mut t = ac3_track();
@@ -453,7 +435,7 @@ mod tests {
 
     #[test]
     fn dropping_reaps_the_child() {
-        if !available() {
+        if !ffmpeg::available() {
             return;
         }
         let d = PcmDecoder::start(&ac3_track(), 8, Us::ZERO, Arc::new(|| {})).unwrap();

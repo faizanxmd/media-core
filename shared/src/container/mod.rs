@@ -143,6 +143,9 @@ pub fn open(src: Source) -> Result<Box<dyn Demuxer>> {
     open_with_chunk(src, 64 * 1024)
 }
 
+/// How much a seek reads: enough for a key picture or two.
+pub const OPEN_CHUNK: usize = 256 * 1024;
+
 /// Opens a file reading `chunk` bytes of it at a time (more for a local file on a server).
 pub fn open_with_chunk(src: Source, chunk: usize) -> Result<Box<dyn Demuxer>> {
     let unknown = || Error::unsupported("container not recognised");

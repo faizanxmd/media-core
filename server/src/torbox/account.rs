@@ -191,7 +191,7 @@ impl Account {
         let url = format!(
             "{}/requestdl?token={}&torrent_id={torrent}&file_id={file}&zip_link=false",
             self.base,
-            web::in_address(&self.key)
+            web::url_encoded(&self.key)
         );
         let question = web::ask(&url).within(PATIENCE_SECS).refusals_too();
         let answer = question.answer().map_err(NoLink::OutOfReach)?;

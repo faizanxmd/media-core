@@ -5,7 +5,7 @@
 //! - [`quality`]: how a playing felt: waits, stalls, seeks.
 //! - [`telling`]: the plays as text, for `core-engine diag`.
 //! - [`health`]: weeks of playings, version by version.
-//! - [`keeping`]: plays that outlive a restart.
+//! - [`snapshots`]: plays that outlive a restart.
 //! - [`book`]: the one place that writes to disk.
 //!
 //! Why each piece of a film was fetched is in the film's own Journal, in `streaming`; its
@@ -15,12 +15,12 @@
 
 pub mod book;
 pub mod health;
-mod keeping;
 pub mod link;
 pub mod plays;
 pub mod problems;
 mod quality;
 pub mod sending;
+mod snapshots;
 pub mod telling;
 
 use book::Book;

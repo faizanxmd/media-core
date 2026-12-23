@@ -1,13 +1,13 @@
 //! Each playing, from both sides: what the app says of it, and the connections the server
 //! sent it over. Both name it by the id the app made up for it, so they meet by that.
 //!
-//! The newest are here in memory; `keeping` has them for some days more. The bytes shown are
+//! The newest are here in memory; `snapshots` has them for some days more. The bytes shown are
 //! bytes sent, never bytes watched: what the viewer saw is where the app says it is.
 
 use super::book::Book;
 use super::health::{engine_build, Played};
-use super::keeping::{self, Snapshot};
 use super::sending::{Sending, Start};
+use super::snapshots::{self, Snapshot};
 use super::{add, events, lock};
 use shared::bytes::SourceStats;
 use shared::json::Value;
@@ -132,7 +132,7 @@ impl Plays {
     pub fn kept_in(book: Arc<Book>) -> Plays {
         Plays {
             book,
-            run: crate::doors::auth::rand_hex(12),
+            run: crate::random::hex(12),
             ..Plays::default()
         }
     }
@@ -386,7 +386,7 @@ impl Plays {
         let sendings = sendings.map(|s| self.snapshot(s, at)).collect();
         // Films don't wait while the disk is read.
         drop(now);
-        keeping::tell(attempts, sendings, keeping::kept(&self.book))
+        snapshots::tell(attempts, sendings, snapshots::kept(&self.book))
     }
 
     /// Forgets all but what goes on now.
@@ -821,7 +821,7 @@ mod tests {
         book.delete_plays().unwrap();
         p.closed(2, Ok(()));
         book.catch_up();
-        assert!(keeping::kept(&book).is_empty());
+        assert!(snapshots::kept(&book).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

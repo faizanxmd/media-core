@@ -467,11 +467,10 @@ fn save(s: &Shared, job: &Job, mut keyframes: Vec<Keyframe>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pictures::making::{make, tests::test_dir, Outcome, OPEN_CHUNK};
+    use crate::pictures::making::{make, tests::test_dir, Outcome};
     use crate::pictures::unfinished::{part_path, progress};
-    use crate::playing::audio_decode;
     use shared::bytes::{ByteSource, FileSource, Source, SourceStats};
-    use shared::container::Demuxer;
+    use shared::container::{Demuxer, OPEN_CHUNK};
     use shared::Error;
     use std::path::Path;
     use std::process::{Command, Stdio};
@@ -479,12 +478,12 @@ mod tests {
 
     /// A 62 s H.264 film with a keyframe every second: 7 picks. None without libx264.
     fn film(dir: &Path) -> Option<PathBuf> {
-        if !audio_decode::available() {
+        if !crate::ffmpeg::available() {
             eprintln!("no ffmpeg: skipped");
             return None;
         }
         let out = dir.join("film.mkv");
-        let ok = Command::new(audio_decode::ffmpeg())
+        let ok = Command::new(crate::ffmpeg::program())
             .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi"])
             .args(["-i", "testsrc2=size=192x108:rate=10", "-t", "62"])
             .args(["-c:v", "libx264", "-preset", "ultrafast", "-g", "10"])

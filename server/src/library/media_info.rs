@@ -574,7 +574,7 @@ pub fn detect_active_aspect(
     dur: f64,
     busy: &dyn Fn() -> bool,
 ) -> Aspect {
-    if !crate::playing::audio_decode::available() || !aspect_worth_checking(w, h, dur) {
+    if !crate::ffmpeg::available() || !aspect_worth_checking(w, h, dur) {
         return Aspect::Container;
     }
     let mut boxes = Vec::with_capacity(ASPECT_SAMPLES);
@@ -717,7 +717,7 @@ pub fn fill_missing(
     // Each update rescans the library: done at most once a minute, and once at the end.
     let mut unshown = false;
     let mut shown = Instant::now();
-    let ffmpeg_ok = crate::playing::audio_decode::available();
+    let ffmpeg_ok = crate::ffmpeg::available();
     let saved = read_mediainfo_map(state);
     for it in cat.items() {
         let Some(file) = it.file.as_deref() else {
@@ -1273,7 +1273,7 @@ mod tests {
 
     #[test]
     fn probe_file_runs_no_ffmpeg_and_the_worker_finds_the_letterbox() {
-        if !crate::playing::audio_decode::available() {
+        if !crate::ffmpeg::available() {
             eprintln!("no ffmpeg: skipped");
             return;
         }
@@ -1281,7 +1281,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("scope.mkv");
-        let ok = std::process::Command::new(crate::playing::audio_decode::ffmpeg())
+        let ok = std::process::Command::new(crate::ffmpeg::program())
             .args([
                 "-hide_banner",
                 "-loglevel",

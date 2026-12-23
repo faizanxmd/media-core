@@ -95,7 +95,7 @@ fn near(got: f64, want: f64, tol: f64) -> bool {
 #[test]
 fn episodes_get_markers_while_films_and_chaptered_episodes_are_skipped() {
     let _one_at_a_time = crate::util::ffmpeg_lock();
-    if !server::playing::audio_decode::available() || !markers::chromaprint_available() {
+    if !server::ffmpeg::available() || !markers::chromaprint_available() {
         eprintln!("no ffmpeg with chromaprint: skipped");
         return;
     }

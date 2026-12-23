@@ -85,7 +85,7 @@ impl Profiles {
             return Err((400, "too many profiles".into()));
         }
         // Names can be reused. A late upload must never follow a reused name.
-        let id = format!("p-{}", crate::doors::auth::rand_hex(16));
+        let id = format!("p-{}", crate::random::hex(16));
         let profile = Profile {
             id,
             name,
@@ -203,7 +203,7 @@ mod tests {
 
     #[test]
     fn a_change_that_cannot_be_saved_changes_nothing() {
-        let dir = std::env::temp_dir().join(crate::doors::auth::rand_hex(12));
+        let dir = std::env::temp_dir().join(crate::random::hex(12));
         let library = Arc::new(Library::open(&dir.join("v2")).unwrap());
         let load = || Profiles::load(Some(&dir), library.clone());
         let ps = load();

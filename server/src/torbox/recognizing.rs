@@ -5,11 +5,10 @@
 use crate::disk::save_whole;
 use crate::library::names::guess_release;
 use crate::library::TitleHint;
-use crate::pictures::making::OPEN_CHUNK;
 use crate::torbox::opening::media_of;
 use crate::torbox::TorBox;
 use shared::bytes::Who;
-use shared::container;
+use shared::container::{self, OPEN_CHUNK};
 use shared::json::{self, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -153,7 +152,7 @@ impl TorBox {
             film.year = video.year;
         }
         if let (None, Some(tmdb), Some(_)) = (&film.tmdb, &self.tmdb, tmdb_id) {
-            film.is(tmdb.movie_meta_for(&video.title, video.year, tmdb_id));
+            film.matched(tmdb.movie_meta_for(&video.title, video.year, tmdb_id));
         }
         film.media = film.media.or(media);
         self.recognized.remember(video.id(), film);
@@ -196,7 +195,7 @@ impl TorBox {
         };
         let mut name = (video.title.clone(), video.year);
         if tmdb_id.is_some() {
-            return film.is(on_tmdb(&name));
+            return film.matched(on_tmdb(&name));
         }
         // TMDB hardly ever finds a foreign name, so that one is translated first.
         let foreign = !video.title.is_ascii() || !video.file_name.is_ascii();
@@ -208,7 +207,7 @@ impl TorBox {
         if found.is_none() && !foreign && self.tmdb.is_some() {
             found = self.english_name(video).as_ref().and_then(on_tmdb);
         }
-        film.is(found);
+        film.matched(found);
     }
 
     fn english_name(&self, video: &Video) -> Option<(String, i32)> {
@@ -232,7 +231,7 @@ impl TorBox {
 
 impl Found {
     /// It is this film of TMDB's.
-    fn is(&mut self, tmdb: Option<Value>) {
+    fn matched(&mut self, tmdb: Option<Value>) {
         let Some(it) = tmdb else { return };
         if !it.s("title").is_empty() {
             self.title = Some(it.s("title").into());

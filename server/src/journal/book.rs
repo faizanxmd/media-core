@@ -6,7 +6,7 @@
 //! counted too. Old lines go by themselves; deleting waits for the database and says whether
 //! it worked.
 
-use super::{health, keeping, lock, problems, today};
+use super::{health, lock, problems, snapshots, today};
 use rusqlite::{Connection, OpenFlags, Params, Row};
 use shared::json::{self, Value};
 use std::path::{Path, PathBuf};
@@ -278,7 +278,7 @@ fn prepare(path: &Path) -> rusqlite::Result<Connection> {
     let db = Connection::open(path)?;
     db.busy_timeout(Duration::from_secs(5))?;
     db.execute_batch(problems::TABLES)?;
-    db.execute_batch(keeping::TABLES)?;
+    db.execute_batch(snapshots::TABLES)?;
     health::make_table(&db)?;
     // The score of a rule that was tried and never used, and the viewing history.
     for gone in ["shadow_prefetch", "intervals", "view_events", "prefs"] {

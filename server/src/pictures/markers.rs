@@ -15,7 +15,6 @@
 use crate::disk::{read_map, save_map, save_whole};
 use crate::library::folder::{Catalog, Item, Kind};
 use crate::pictures::ffmpeg;
-use crate::playing::audio_decode;
 use shared::json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -468,7 +467,7 @@ enum Step<T> {
 pub fn chromaprint_available() -> bool {
     static OK: OnceLock<bool> = OnceLock::new();
     *OK.get_or_init(|| {
-        Command::new(audio_decode::ffmpeg())
+        Command::new(crate::ffmpeg::program())
             .args(["-hide_banner", "-h", "muxer=chromaprint"])
             .stdin(Stdio::null())
             .stderr(Stdio::null())
@@ -652,7 +651,7 @@ impl Markers {
         let (Some(state), Some(dir)) = (self.state.clone(), self.dir()) else {
             return pass;
         };
-        if !audio_decode::available() {
+        if !crate::ffmpeg::available() {
             return pass;
         }
         let _one_at_a_time = self.gen_lock.lock().unwrap_or_else(|p| p.into_inner());
@@ -1204,7 +1203,7 @@ frame= 10 fps=0.0 q=-0.0 size=N/A time=00:00:01.00
 
     #[test]
     fn single_dark_keyframe_is_not_inflated_into_black_span() {
-        if !audio_decode::available() {
+        if !crate::ffmpeg::available() {
             eprintln!("no ffmpeg: skipped");
             return;
         }
@@ -1216,7 +1215,7 @@ frame= 10 fps=0.0 q=-0.0 size=N/A time=00:00:01.00
         // frames 1..59 are gray (5.9 s). With `-skip_frame:v nokey` + `fps=4`, that single
         // dark keyframe would inflate into a fake 6 s black span; accurate decoding sees 0.1 s
         // (< d=0.4) and reports NO black spans.
-        let ok = Command::new(audio_decode::ffmpeg())
+        let ok = Command::new(crate::ffmpeg::program())
             .args([
                 "-hide_banner",
                 "-loglevel",

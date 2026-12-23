@@ -9,7 +9,6 @@ use crate::journal::link::mbps_towards;
 use crate::journal::sending as journal;
 use crate::playing::activity::{Over, PlaybackGuard};
 use crate::playing::asking::{self, Inbox};
-use crate::playing::audio_decode;
 use crate::playing::changing::Changes;
 use crate::playing::films::{Bytes, Film, Stored, StoredNote};
 use crate::playing::landing::{Landing, ScrubAhead};
@@ -41,7 +40,7 @@ pub fn features() -> u32 {
         | protocol::FEATURE_WAITS
         | protocol::FEATURE_VIEWER_AT
         | protocol::FEATURE_WEIGHT;
-    if audio_decode::available() {
+    if crate::ffmpeg::available() {
         f |= protocol::FEATURE_AUDIO_PCM | protocol::FEATURE_PCM_CHANNELS;
     }
     f
