@@ -294,9 +294,8 @@ pub fn stream(ask: &Ask) -> Answer {
         return Ok(r.header_if_served("Content-Disposition", &save_as));
     }
     if r.status < 300 && req.method == "GET" {
-        let cloud = app.catalog().get(id).is_none();
         let plays = &app.journal.plays;
-        let kept = plays.asked(ask.device(), &req.path, r.len(), cloud);
+        let kept = plays.asked(ask.device(), &req.path, r.len(), from_torbox);
         let before = r._guard.take();
         r = r.with_guard((before, kept));
     }

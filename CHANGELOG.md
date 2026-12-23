@@ -6,6 +6,7 @@
 - Web manager: with DeepSeek switched off, the names of TorBox files are no longer sent to it either.
 - Web manager: a release listed as 30 GB now meets "Under 30 GB". It was counted as 32.2 GB before.
 - Keeping a TorBox film on the server no longer stalls while other films fill the space set aside for streaming.
+- Playback health no longer counts a film from the server's own disk as a TorBox film when it is played over plain HTTP.
 - The TV empty library screen now directs you to add a title on the server website.
 - The server installer now explains where to find the macOS player when run on a Mac.
 - Deleting a film stops it wherever it is playing, and what was stored of it goes along at once. What is stored of a film deleted on TorBox's own site goes too, about ten minutes later. Before, a film deleted while it played left its stored part on the disk.

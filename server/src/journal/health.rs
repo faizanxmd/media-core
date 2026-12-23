@@ -295,14 +295,24 @@ fn failed_starts(plays: &[&Played]) -> usize {
     failed.count()
 }
 
-/// Orders `1.10.2` after `1.9`: numbers as numbers, the rest as text.
-fn version_order(v: &str) -> Vec<(u64, String)> {
-    v.split(['.', '-', '+'])
-        .map(|p| {
-            let n: String = p.chars().take_while(char::is_ascii_digit).collect();
-            (n.parse().unwrap_or(0), p[n.len()..].to_string())
-        })
-        .collect()
+/// A dotted version, part by part: its number, and any text after it.
+type Parts = Vec<(u64, String)>;
+
+/// Orders `1.10.2` after `1.9`: numbers as numbers, the rest as text. A pre-release
+/// (`2.0-beta`) comes before its release, as in [`crate::system::newer`].
+fn version_order(v: &str) -> (Parts, bool, Parts) {
+    let parts = |s: &str| -> Parts {
+        s.split(['.', '-', '+'])
+            .map(|p| {
+                let n: String = p.chars().take_while(char::is_ascii_digit).collect();
+                (n.parse().unwrap_or(0), p[n.len()..].to_string())
+            })
+            .collect()
+    };
+    match v.split_once('-') {
+        Some((main, pre)) => (parts(main), false, parts(pre)),
+        None => (parts(v), true, Vec::new()),
+    }
 }
 
 /// On each platform and source, the newest version against the one before. Worse is: starts a
@@ -515,6 +525,17 @@ mod tests {
         );
         plays.retain(|p| p.app_version == "1.9");
         assert!(compare(&Group::all(&plays)).is_empty());
+    }
+
+    #[test]
+    fn versions_are_ordered_by_number_with_pre_releases_first() {
+        for (old, new) in [
+            ("2.0-beta", "2.0"),
+            ("1.9", "1.10.2"),
+            ("2.0.3-dev.86", "2.0.3-dev.92"),
+        ] {
+            assert!(version_order(old) < version_order(new), "{old} < {new}");
+        }
     }
 
     #[test]
