@@ -8,12 +8,13 @@ use crate::common;
 use crate::util;
 
 use common::*;
+use playback::decoding::audio::encoding;
 use playback::player::{HeadStart, Options, Phase};
 use playback::sim::SimConfig;
 use playback::source::ProtocolDemuxer;
 use shared::bytes::HttpOptions;
-use shared::codec::dovi::{self, P7ToP81};
-use shared::codec::{audio::encoding, Transform};
+use shared::codec::dovi::{convert_rpu, P7ToP81, NAL_RPU};
+use shared::codec::{nal::hevc_type, Transform};
 use shared::container::{self, Demuxer};
 use shared::media::{Codec, Kind, Packet};
 use shared::{Error, Us};
@@ -186,9 +187,10 @@ fn dolby_vision_7_arrives_as_8_1() {
         // No enhancement layer left, and every RPU is 8.1 already.
         let nals = shared::codec::nal::split_length_prefixed(&g.data, 4).unwrap();
         for (s, e) in nals {
-            assert_ne!(dovi::nal_type(&g.data[s..e]), Some(dovi::NAL_EL));
-            if dovi::nal_type(&g.data[s..e]) == Some(dovi::NAL_RPU) {
-                assert_eq!(dovi::convert_rpu(&g.data[s..e], &mut None).unwrap(), None);
+            let unit = &g.data[s..e];
+            assert_ne!(hevc_type(unit[0]), 63, "the second layer is gone");
+            if hevc_type(unit[0]) == NAL_RPU {
+                assert_eq!(convert_rpu(unit, &mut None).unwrap(), None);
             }
         }
     }

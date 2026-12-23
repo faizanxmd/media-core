@@ -2,7 +2,7 @@
 //!
 //! - [`media`]: what a film is made of: tracks, their codecs, and packets.
 //! - [`container`]: reading film files (MKV, MP4) into those.
-//! - [`codec`]: what a hardware decoder needs to know about a track.
+//! - [`codec`]: what picture and sound streams say about themselves, and changing them.
 //! - [`bytes`]: where a film's bytes come from.
 //! - [`protocol`]: the language the server and the player talk in.
 //! - [`json`]: what the server keeps and says, and the player tells its app, as text.

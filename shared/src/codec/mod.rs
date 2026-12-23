@@ -1,23 +1,22 @@
-//! From a track to what a hardware decoder needs.
+//! What picture and sound streams say about themselves, and how one is changed on its way.
 //!
-//! `options(track)` lists the ways a track can be decoded, best first. Dolby Vision 8.1 comes
-//! back as [Dolby Vision, plain HEVC]: a TV with a DV decoder takes the first, any other screen
-//! still plays the HDR10 base layer. The platform takes the first option it has a decoder
-//! for, so "can this play?" has one answer, decided in one place.
-//!
-//! Each option carries the packet filters it needs (`Filter`), applied between demuxer and
-//! decoder: start codes for H.264/HEVC, and the Dolby Vision profile 7 to 8.1 rewrite.
+//! - [`nal`]: cutting H.264 and HEVC into units.
+//! - [`headers`]: the colours and brightness a picture stream's own headers give.
+//! - [`audio`]: the same for sound: frame lengths, Atmos, DTS-HD.
+//! - [`dovi`]: Dolby Vision 7 rewritten as 8.1.
+//! - [`bits`]: reading and writing single bits, which all of those need.
 //!
 //! A `core://` server can change a track on its side (`Transform`): Dolby Vision 7 to 8.1,
 //! or sound the device can't play decoded to PCM. The player then sees the track as it will
 //! arrive, and decodes it as such.
 
 pub mod audio;
+pub mod bits;
 pub mod dovi;
+pub mod headers;
 pub mod nal;
 
-use crate::error::{Error, Result};
-use crate::media::{AudioParams, Codec, Dovi, Kind, Packet, Track, VideoParams};
+use crate::media::{AudioParams, Codec, Kind, Track};
 
 /// A change a `core://` server makes to a track as it sends it (`ClientMsg::Transform`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -139,26 +138,7 @@ pub fn pcm_params_max(a: &AudioParams, max: u16) -> AudioParams {
     }
 }
 
-/// Everything needed to configure one decoder.
-#[derive(Clone, Debug)]
-pub struct DecoderConfig {
-    /// MediaCodec MIME type ("video/hevc", "audio/eac3").
-    pub mime: &'static str,
-    /// Codec-specific data, in csd-0, csd-1, … order.
-    pub csd: Vec<Vec<u8>>,
-    /// MediaCodec profile constant, when it matters for picking a decoder.
-    pub profile: Option<i32>,
-    pub video: Option<VideoParams>,
-    pub audio: Option<AudioParams>,
-    /// Largest input packet expected, so the decoder allocates once.
-    pub max_input: usize,
-    pub filters: Vec<FilterKind>,
-    /// How to tell pictures nothing else refers to (they can be skipped on the way to a seek target).
-    pub refs: Option<RefCheck>,
-    /// What this option is, for stats ("Dolby Vision 8.1", "HEVC Main 10").
-    pub label: String,
-}
-
+/// Finds pictures nothing else refers to: they can be skipped on the way to a seek target.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RefCheck {
     H264,
@@ -204,7 +184,7 @@ impl RefCheck {
                 (kind == 1 || kind == 5).then_some(kind == 1 && (h >> 5) & 3 == 0)
             }
             RefCheck::Hevc { layers } => {
-                let kind = (h >> 1) & 0x3F;
+                let kind = nal::hevc_type(h);
                 // VCL: even types below 16 are sub-layer non-reference pictures. Only within
                 // their own layer: a higher layer's pictures may still use them, so only the
                 // top layer's are free to skip.
@@ -218,316 +198,20 @@ impl RefCheck {
     }
 
     /// How to tell the droppable pictures of track `t` as its container holds them: the check
-    /// and the NAL length size (0: start codes). None when its pictures can't be told apart.
+    /// and the NAL length size. None when its pictures can't be told apart.
     pub fn for_track(t: &Track) -> Option<(RefCheck, usize)> {
-        let opt = options(t).ok()?.into_iter().next()?;
-        let refs = opt.refs?;
-        let len = opt
-            .filters
-            .iter()
-            .find_map(|f| match f {
-                FilterKind::AnnexB { length_size } => Some(*length_size),
-                _ => None,
-            })
-            .unwrap_or(0);
-        Some((refs, len))
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FilterKind {
-    /// Length-prefixed NAL units to start codes.
-    AnnexB { length_size: usize },
-    /// Dolby Vision profile 7 to 8.1 (`dovi`): enhancement layer dropped, RPUs rewritten.
-    /// `length_size` 0: the packets have start codes. Comes before `AnnexB`.
-    DoviP7ToP81 { length_size: usize },
-    /// PCM of another shape to 16-bit little-endian, the one shape every raw decoder takes.
-    Pcm16 {
-        bits: u8,
-        big_endian: bool,
-        float: bool,
-        /// 8-bit samples are signed.
-        signed: bool,
-    },
-}
-
-/// A packet transform between demuxer and decoder.
-pub trait Filter: Send {
-    fn apply(&mut self, p: &mut Packet) -> Result<()>;
-}
-
-struct AnnexB(usize);
-impl Filter for AnnexB {
-    fn apply(&mut self, p: &mut Packet) -> Result<()> {
-        nal::to_annexb(&mut p.data, self.0)
-    }
-}
-
-struct DoviP81(dovi::P7ToP81);
-impl Filter for DoviP81 {
-    fn apply(&mut self, p: &mut Packet) -> Result<()> {
-        self.0.convert(&mut p.data);
-        Ok(())
-    }
-}
-
-struct Pcm16 {
-    bytes: usize,
-    big_endian: bool,
-    float: bool,
-    signed: bool,
-}
-impl Filter for Pcm16 {
-    fn apply(&mut self, p: &mut Packet) -> Result<()> {
-        let n = self.bytes;
-        if n == 0 || n > 8 {
-            return Err(Error::unsupported(format!("{n}-byte PCM samples")));
-        }
-        let mut out = Vec::with_capacity(p.data.len() / n * 2);
-        for s in p.data.chunks_exact(n) {
-            let mut b = [0u8; 8];
-            // Little-endian into the low bytes.
-            for (i, &x) in s.iter().enumerate() {
-                b[if self.big_endian { n - 1 - i } else { i }] = x;
+        match t.codec {
+            Codec::H264 => {
+                let a = nal::parse_avcc(&t.private).ok()?;
+                Some((RefCheck::H264, a.length_size))
             }
-            let v: i16 = if self.float {
-                let f = match n {
-                    4 => f32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64,
-                    8 => f64::from_le_bytes(b),
-                    _ => return Err(Error::unsupported(format!("{n}-byte float PCM"))),
-                };
-                (f.clamp(-1.0, 1.0) * 32767.0) as i16
-            } else if n == 1 && self.signed {
-                (b[0] as i8 as i16) << 8
-            } else if n == 1 {
-                ((b[0] as i16) - 128) << 8
-            } else {
-                // The top two bytes of a signed little-endian sample.
-                i16::from_le_bytes([b[n - 2], b[n - 1]])
-            };
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-        p.data = out;
-        Ok(())
-    }
-}
-
-pub fn build_filters(kinds: &[FilterKind]) -> Vec<Box<dyn Filter>> {
-    kinds
-        .iter()
-        .map(|k| match *k {
-            FilterKind::AnnexB { length_size } => Box::new(AnnexB(length_size)) as Box<dyn Filter>,
-            FilterKind::DoviP7ToP81 { length_size } => {
-                Box::new(DoviP81(dovi::P7ToP81::new(length_size)))
+            Codec::Hevc => {
+                let h = nal::parse_hvcc(&t.private).ok()?;
+                Some((RefCheck::Hevc { layers: h.layers }, h.length_size))
             }
-            FilterKind::Pcm16 {
-                bits,
-                big_endian,
-                float,
-                signed,
-            } => Box::new(Pcm16 {
-                bytes: (bits as usize).div_ceil(8),
-                big_endian,
-                float,
-                signed,
-            }),
-        })
-        .collect()
-}
-
-/// The ways `t` can be decoded, best first. Empty for subtitles (decoded in `subtitle`).
-pub fn options(t: &Track) -> Result<Vec<DecoderConfig>> {
-    match t.kind {
-        Kind::Video => video(t),
-        Kind::Audio => audio::options(t),
-        Kind::Subtitle => Ok(Vec::new()),
+            _ => None,
+        }
     }
-}
-
-// MediaCodecInfo.CodecProfileLevel constants.
-const AVC_PROFILE_HIGH: i32 = 0x08;
-const AVC_PROFILE_HIGH10: i32 = 0x10;
-const AVC_PROFILE_HIGH422: i32 = 0x20;
-const AVC_PROFILE_HIGH444: i32 = 0x40;
-const HEVC_PROFILE_MAIN: i32 = 0x01;
-const HEVC_PROFILE_MAIN10: i32 = 0x02;
-const HEVC_PROFILE_MAIN10_HDR10: i32 = 0x1000;
-const DV_PROFILE_DVHE_STN: i32 = 0x20; // profile 5
-const DV_PROFILE_DVHE_DTB: i32 = 0x80; // profile 7
-const DV_PROFILE_DVHE_ST: i32 = 0x100; // profile 8
-const DV_PROFILE_DVAV_SE: i32 = 0x200; // profile 9
-
-fn video(t: &Track) -> Result<Vec<DecoderConfig>> {
-    let v = t.video.clone().unwrap_or_default();
-    // A compressed picture is never near 3/4 of a byte a pixel; a damaged size can't ask more.
-    let pixels = v.width.max(1920) as u64 * v.height.max(1080) as u64;
-    let max_input = (pixels * 3 / 4).clamp(1 << 20, 64 << 20) as usize;
-    let refs = match t.codec {
-        Codec::H264 => Some(RefCheck::H264),
-        Codec::Hevc => Some(RefCheck::Hevc {
-            // hvcC: numTemporalLayers, bits 3-5 of byte 21.
-            layers: match &t.private[..] {
-                [1, rest @ ..] if rest.len() >= 22 => (rest[20] >> 3) & 7,
-                _ => 0,
-            },
-        }),
-        _ => None,
-    };
-    let base = |mime, csd, profile, label: String, filters| DecoderConfig {
-        mime,
-        csd,
-        profile,
-        video: Some(v.clone()),
-        audio: None,
-        max_input,
-        filters,
-        refs,
-        label,
-    };
-    match &t.codec {
-        Codec::Hevc => {
-            let h = nal::parse_hvcc(&t.private)?;
-            let csd = vec![nal::annexb(&h.nals)];
-            let filters = vec![FilterKind::AnnexB {
-                length_size: h.length_size,
-            }];
-            let hdr =
-                v.color.is_hdr() || v.hdr.is_some() || v.dovi.is_some_and(|d| d.bl_compat_id == 1);
-            let profile = match (h.profile, hdr) {
-                (2, true) => HEVC_PROFILE_MAIN10_HDR10,
-                (2, false) => HEVC_PROFILE_MAIN10,
-                _ => HEVC_PROFILE_MAIN,
-            };
-            let name = if h.profile == 2 {
-                "HEVC Main 10"
-            } else {
-                "HEVC"
-            };
-            let mut out = Vec::new();
-            if let Some(d) = v.dovi {
-                if let Some(mut c) = dolby_vision(&d, csd.clone(), filters.clone(), &v, max_input) {
-                    c.refs = refs;
-                    out.push(c);
-                }
-                // Profile 7 on a TV that only takes 8: converted here as it plays.
-                if d.profile == 7 {
-                    let p81 = Dovi {
-                        profile: 8,
-                        el: false,
-                        bl_compat_id: 1,
-                        ..d
-                    };
-                    let mut f = vec![FilterKind::DoviP7ToP81 {
-                        length_size: h.length_size,
-                    }];
-                    f.extend(filters.iter().copied());
-                    if let Some(mut c) = dolby_vision(&p81, csd.clone(), f, &v, max_input) {
-                        c.refs = refs;
-                        c.label = format!("Dolby Vision 8.1 (from {})", d.label());
-                        out.push(c);
-                    }
-                }
-            }
-            // Profile 5 has no backward-compatible base layer: without DV it would show wrong colours.
-            if v.dovi.is_some_and(|d| d.profile == 5) {
-                return Ok(out);
-            }
-            let label = if hdr {
-                format!("{name} HDR10")
-            } else {
-                name.to_string()
-            };
-            out.push(base("video/hevc", csd, Some(profile), label, filters));
-            Ok(out)
-        }
-        Codec::H264 => {
-            let a = nal::parse_avcc(&t.private)?;
-            let csd = vec![nal::annexb(&a.sps), nal::annexb(&a.pps)];
-            let filters = vec![FilterKind::AnnexB {
-                length_size: a.length_size,
-            }];
-            // 10-bit and 4:2:2/4:4:4 High profiles need a decoder that lists them; an 8-bit
-            // decoder given one shows garbage.
-            let profile = match a.profile {
-                110 => Some(AVC_PROFILE_HIGH10),
-                122 => Some(AVC_PROFILE_HIGH422),
-                244 => Some(AVC_PROFILE_HIGH444),
-                100.. => Some(AVC_PROFILE_HIGH),
-                _ => None,
-            };
-            Ok(vec![base(
-                "video/avc",
-                csd,
-                profile,
-                "H.264".into(),
-                filters,
-            )])
-        }
-        Codec::Av1 => {
-            // CodecPrivate is the av1C record, which MediaCodec takes whole as csd-0.
-            let csd = if t.private.is_empty() {
-                Vec::new()
-            } else {
-                vec![t.private.to_vec()]
-            };
-            Ok(vec![base(
-                "video/av01",
-                csd,
-                None,
-                "AV1".into(),
-                Vec::new(),
-            )])
-        }
-        Codec::Vp9 => Ok(vec![base(
-            "video/x-vnd.on2.vp9",
-            Vec::new(),
-            None,
-            "VP9".into(),
-            Vec::new(),
-        )]),
-        Codec::Mpeg2 => {
-            let csd = if t.private.is_empty() {
-                Vec::new()
-            } else {
-                vec![t.private.to_vec()]
-            };
-            Ok(vec![base(
-                "video/mpeg2",
-                csd,
-                None,
-                "MPEG-2".into(),
-                Vec::new(),
-            )])
-        }
-        c => Err(Error::unsupported(format!("video codec {}", c.label()))),
-    }
-}
-
-fn dolby_vision(
-    d: &Dovi,
-    csd: Vec<Vec<u8>>,
-    filters: Vec<FilterKind>,
-    v: &VideoParams,
-    max_input: usize,
-) -> Option<DecoderConfig> {
-    let profile = match d.profile {
-        5 => DV_PROFILE_DVHE_STN,
-        7 => DV_PROFILE_DVHE_DTB,
-        8 => DV_PROFILE_DVHE_ST,
-        9 => DV_PROFILE_DVAV_SE,
-        _ => return None,
-    };
-    Some(DecoderConfig {
-        mime: "video/dolby-vision",
-        csd,
-        profile: Some(profile),
-        video: Some(v.clone()),
-        audio: None,
-        max_input,
-        filters,
-        refs: None,
-        label: format!("Dolby Vision {}", d.label()),
-    })
 }
 
 #[cfg(test)]
@@ -583,38 +267,6 @@ mod tests {
         );
         assert_eq!(Transform::from_code(3, None), None);
         assert_eq!(Transform::from_code(2, None), Some(Transform::AudioPcm));
-    }
-
-    #[test]
-    fn pcm_to_16_bit() {
-        let run = |bits, big_endian, float, data: Vec<u8>| {
-            let mut f = build_filters(&[FilterKind::Pcm16 {
-                bits,
-                big_endian,
-                float,
-                signed: big_endian && bits == 8,
-            }]);
-            let mut p = Packet {
-                track: 0,
-                pts: crate::time::Us::ZERO,
-                dts: None,
-                duration: None,
-                key: true,
-                data,
-                pos: 0,
-            };
-            f[0].apply(&mut p).unwrap();
-            p.data
-        };
-        // 24-bit 0x123456 little- and big-endian; -1.0 and 0.5 as float.
-        assert_eq!(run(24, false, false, vec![0x56, 0x34, 0x12]), [0x34, 0x12]);
-        assert_eq!(run(24, true, false, vec![0x12, 0x34, 0x56]), [0x34, 0x12]);
-        let mut fl = (-1.0f32).to_le_bytes().to_vec();
-        fl.extend_from_slice(&0.5f32.to_le_bytes());
-        assert_eq!(run(32, false, true, fl), [0x01, 0x80, 0xFF, 0x3F]);
-        assert_eq!(run(8, false, false, vec![0x80, 0xFF]), [0, 0, 0, 0x7F]);
-        // Signed 8-bit (MOV's twos): 0x80 is the most negative, 0x7F the most positive.
-        assert_eq!(run(8, true, false, vec![0x80, 0x7F]), [0, 0x80, 0, 0x7F]);
     }
 
     #[test]

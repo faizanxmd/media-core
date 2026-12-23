@@ -10,9 +10,8 @@
 //! can fail in every call (and stay failed, as a MediaCodec does), there may be only one
 //! decoder of a kind, and outputs can die, die again, or panic the thread that writes to them.
 
+use crate::decoding::{audio::encoding, DecoderConfig};
 use crate::platform::*;
-use shared::codec::audio::encoding;
-use shared::codec::DecoderConfig;
 use shared::error::{Error, Result};
 use shared::time::Us;
 use std::collections::{BTreeMap, VecDeque};

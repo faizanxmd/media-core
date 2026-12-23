@@ -10,8 +10,9 @@ use super::sys::*;
 use crate::annexb::{self, Family, InFlight};
 use crate::sink::Sink;
 use crate::slots::Slots;
+use playback::decoding::DecoderConfig;
 use playback::platform::{VideoDecoder, VideoOut};
-use shared::codec::DecoderConfig;
+use shared::codec::headers;
 use shared::media::{Color, HdrStatic};
 use shared::{Error, Result, Us};
 use std::collections::VecDeque;
@@ -97,11 +98,8 @@ extern "C" fn on_output(
 /// dynamic range, mastering display colour volume (SMPTE ST 2086), and content light level.
 fn hevc_extensions(params: &[Vec<u8>], base_color: Color, hdr: Option<HdrStatic>) -> Option<Owned> {
     let mut color = base_color;
-    for nal in params {
-        if let Some(c) = shared::codec::nal::hevc_sps_color(nal) {
-            shared::codec::nal::merge_color(&mut color, c);
-            break;
-        }
+    if let Some(c) = params.iter().find_map(|n| headers::hevc_sps(n)?.color) {
+        headers::merge_color(&mut color, c);
     }
     let mut owned_data: Vec<Owned> = Vec::new();
     let mut pairs: Vec<(CFStringRef, CFTypeRef)> = Vec::new();

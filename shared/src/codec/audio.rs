@@ -1,90 +1,15 @@
-//! Audio tracks: decode to PCM, or pass the compressed stream to the TV untouched.
-//!
-//! Passing through is best when the device can do it: the TV's own Dolby or DTS decoder does
-//! the work, with its own processing (Atmos, dialogue enhancement) and no CPU cost here.
+//! What a sound stream's own frames say (how long they play, Atmos, DTS-HD), and the setup
+//! bytes a decoder needs for one.
 
-use super::DecoderConfig;
-use crate::error::{Error, Result};
+use super::bits::{BitReader, BitWriter};
 use crate::media::{Codec, Track};
 use crate::time::Us;
-
-/// AudioFormat.ENCODING_* constants for compressed output.
-pub mod encoding {
-    pub const PCM_16: i32 = 2;
-    pub const PCM_FLOAT: i32 = 4;
-    pub const AC3: i32 = 5;
-    pub const E_AC3: i32 = 6;
-    pub const E_AC3_JOC: i32 = 18;
-    pub const DTS: i32 = 7;
-    pub const DTS_HD: i32 = 8;
-    pub const DOLBY_TRUEHD: i32 = 14;
-}
-
-/// One way to play an audio track, best first.
-#[derive(Clone, Debug)]
-pub enum AudioOption {
-    /// Hand the compressed frames to the audio output as `encoding`.
-    Passthrough { encoding: i32, label: String },
-    /// Decode with this config, output PCM.
-    Decode(DecoderConfig),
-}
-
-impl AudioOption {
-    pub fn label(&self) -> &str {
-        match self {
-            AudioOption::Passthrough { label, .. } => label,
-            AudioOption::Decode(c) => &c.label,
-        }
-    }
-}
-
-pub fn audio_options(t: &Track) -> Result<Vec<AudioOption>> {
-    let mut out = Vec::new();
-    let pass = |encoding, what: &str| AudioOption::Passthrough {
-        encoding,
-        label: format!("{what} (to the TV)"),
-    };
-    match t.codec {
-        Codec::Eac3 => out.push(pass(encoding::E_AC3, "DD+")),
-        Codec::Ac3 => out.push(pass(encoding::AC3, "DD")),
-        // Plain DTS goes as DTS: sent as DTS-HD, TVs open a 192 kHz high-bitrate link for it,
-        // and some play it badly or not at all. A DTS-HD stream the file doesn't name as
-        // one (MKV says A_DTS for both) is found in its first frame (`dts_exss`).
-        Codec::Dts if dts_hd(t) => {
-            out.push(pass(encoding::DTS_HD, "DTS-HD"));
-            out.push(pass(encoding::DTS, "DTS"));
-        }
-        Codec::Dts => {
-            out.push(pass(encoding::DTS, "DTS"));
-            out.push(pass(encoding::DTS_HD, "DTS-HD"));
-        }
-        Codec::TrueHd => out.push(pass(encoding::DOLBY_TRUEHD, "TrueHD")),
-        _ => {}
-    }
-    for c in options(t)? {
-        out.push(AudioOption::Decode(c));
-    }
-    Ok(out)
-}
-
-/// Does the container say DTS track `t` is DTS-HD (lossless, high resolution or Express), or
-/// has it more channels than the DTS core carries?
-pub fn dts_hd(t: &Track) -> bool {
-    matches!(
-        t.codec_id.as_str(),
-        "dtsh" | "dtsl" | "dtse" | "dtsx" | "A_DTS/LOSSLESS" | "A_DTS/EXPRESS"
-    ) || t.audio.as_ref().is_some_and(|a| a.channels > 6)
-}
 
 /// Does this DTS frame carry a DTS-HD extension substream (sync word 0x64582025), after its
 /// core or on its own?
 pub fn dts_exss(f: &[u8]) -> bool {
     f.windows(4).any(|w| w == [0x64, 0x58, 0x20, 0x25])
 }
-
-/// TrueHD access units last 40 samples at 48 or 44.1 kHz (twice and four times as many at the
-/// higher rates): the same time, 1/1200 s, across a family.
-pub const TRUEHD_UNIT: Us = Us(833);
 
 /// The Matroska codec id a server decoding `t` to PCM (`Transform::AudioPcm`) hands its
 /// decoder, with the codec private data it goes with. None for sound it can't decode.
@@ -124,98 +49,6 @@ pub fn server_decodable(t: &Track) -> bool {
     matroska_codec(t).is_some()
 }
 
-/// Decoder configs for `t` (PCM output).
-pub fn options(t: &Track) -> Result<Vec<DecoderConfig>> {
-    let a = t.audio.clone().unwrap_or_default();
-    let cfg = |mime, csd: Vec<Vec<u8>>, label: &str| DecoderConfig {
-        mime,
-        csd,
-        profile: None,
-        video: None,
-        audio: Some(a.clone()),
-        // Room for a 7.1 24-bit FLAC or PCM frame; decoders only read it as a hint.
-        max_input: 1 << 18,
-        filters: Vec::new(),
-        refs: None,
-        label: format!("{label} {}", channels(a.channels)),
-    };
-    let private = t.private.to_vec();
-    Ok(match &t.codec {
-        Codec::Aac => {
-            let csd = if private.is_empty() {
-                let (rate, ch) = t
-                    .audio
-                    .as_ref()
-                    .map_or((48_000, 2), |a| (a.sample_rate, a.channels));
-                vec![aac_config(2, rate, rate, ch)]
-            } else {
-                vec![private]
-            };
-            vec![cfg("audio/mp4a-latm", csd, "AAC")]
-        }
-        Codec::Ac3 => vec![cfg("audio/ac3", vec![], "DD")],
-        Codec::Eac3 => vec![
-            // Decoded here, Atmos objects fold into the channels: it's DD+ either way.
-            cfg("audio/eac3-joc", vec![], "DD+"),
-            cfg("audio/eac3", vec![], "DD+"),
-        ],
-        Codec::Dts => vec![
-            cfg("audio/vnd.dts.hd", vec![], "DTS-HD"),
-            cfg("audio/vnd.dts", vec![], "DTS"),
-        ],
-        Codec::TrueHd => vec![cfg("audio/true-hd", vec![], "TrueHD")],
-        Codec::Flac => vec![cfg("audio/flac", vec![private], "FLAC")],
-        Codec::Opus => {
-            // csd-1 and csd-2: pre-skip and seek pre-roll, in nanoseconds, little-endian.
-            let pre_skip = if private.len() >= 12 {
-                u16::from_le_bytes([private[10], private[11]]) as u64
-            } else {
-                0
-            };
-            let pre_skip_ns = pre_skip * 1_000_000_000 / 48_000;
-            vec![cfg(
-                "audio/opus",
-                vec![
-                    private,
-                    pre_skip_ns.to_le_bytes().to_vec(),
-                    80_000_000u64.to_le_bytes().to_vec(),
-                ],
-                "Opus",
-            )]
-        }
-        Codec::Vorbis => vec![cfg("audio/vorbis", xiph_headers(&private)?, "Vorbis")],
-        Codec::Mp3 => vec![cfg("audio/mpeg", vec![], "MP3")],
-        &Codec::Pcm {
-            bits,
-            big_endian,
-            float,
-            signed,
-        } => {
-            let mut c = cfg("audio/raw", vec![], "PCM");
-            if bits != 16 || big_endian || float {
-                c.filters = vec![super::FilterKind::Pcm16 {
-                    bits,
-                    big_endian,
-                    float,
-                    signed,
-                }];
-            }
-            vec![c]
-        }
-        c => return Err(Error::unsupported(format!("audio codec {}", c.label()))),
-    })
-}
-
-fn channels(n: u16) -> String {
-    match n {
-        1 => "mono".into(),
-        2 => "stereo".into(),
-        6 => "5.1".into(),
-        8 => "7.1".into(),
-        n => format!("{n} ch"),
-    }
-}
-
 /// An AudioSpecificConfig, for files that leave it out: audio object `object` (2 is LC) at
 /// `rate`, `channels` of it. An `out_rate` other than `rate` is HE-AAC: SBR doubles the
 /// core's rate, said outright so no decoder takes the core rate for the real one.
@@ -223,62 +56,20 @@ pub fn aac_config(object: u8, rate: u32, out_rate: u32, channels: u16) -> Vec<u8
     const RATES: [u32; 13] = [
         96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350,
     ];
-    let idx = |r: u32| RATES.iter().position(|x| *x == r).unwrap_or(3) as u32;
-    let ch = (channels as u32).min(15);
-    // (bits, value), most significant first.
-    let mut fields = vec![];
-    if out_rate != rate && out_rate > 0 {
-        fields.extend([
-            (5, 5),
-            (4, idx(rate)),
-            (4, ch),
-            (4, idx(out_rate)),
-            (5, object as u32),
-        ]);
-    } else {
-        fields.extend([(5, object as u32), (4, idx(rate)), (4, ch)]);
+    let rate_number = |r: u32| RATES.iter().position(|x| *x == r).unwrap_or(3) as u64;
+    let object = u64::from(object);
+    let mut w = BitWriter::default();
+    let sbr = out_rate != rate && out_rate > 0;
+    w.bits(5, if sbr { 5 } else { object });
+    w.bits(4, rate_number(rate));
+    w.bits(4, u64::from(channels.min(15)));
+    if sbr {
+        w.bits(4, rate_number(out_rate));
+        w.bits(5, object);
     }
     // GASpecificConfig: 1024-sample frames, no core coder, no extension.
-    fields.push((3, 0));
-    let mut out = Vec::new();
-    let (mut acc, mut n) = (0u32, 0u32);
-    for (bits, v) in fields {
-        acc = (acc << bits) | (v & ((1 << bits) - 1));
-        n += bits;
-        while n >= 8 {
-            out.push((acc >> (n - 8)) as u8);
-            n -= 8;
-        }
-    }
-    if n > 0 {
-        out.push((acc << (8 - n)) as u8);
-    }
-    out
-}
-
-/// Vorbis CodecPrivate: Xiph-laced identification, comment and setup headers.
-/// MediaCodec wants identification as csd-0 and setup as csd-1.
-fn xiph_headers(p: &[u8]) -> Result<Vec<Vec<u8>>> {
-    let bad = || Error::malformed("bad Vorbis headers");
-    if p.first() != Some(&2) {
-        return Err(bad());
-    }
-    let mut i = 1;
-    let mut sizes = [0usize; 2];
-    for s in sizes.iter_mut() {
-        loop {
-            let b = *p.get(i).ok_or_else(bad)?;
-            i += 1;
-            *s += b as usize;
-            if b != 255 {
-                break;
-            }
-        }
-    }
-    let id = p.get(i..i + sizes[0]).ok_or_else(bad)?.to_vec();
-    let setup_at = i + sizes[0] + sizes[1];
-    let setup = p.get(setup_at..).ok_or_else(bad)?.to_vec();
-    Ok(vec![id, setup])
+    w.bits(3, 0);
+    w.out
 }
 
 /// How long one compressed frame plays, read from its header (AC-3, E-AC-3, DTS). Passthrough
@@ -335,38 +126,35 @@ pub fn eac3_atmos(f: &[u8]) -> bool {
 
 /// The additional bitstream info of an E-AC-3 frame: the fields before it are skipped exactly.
 fn eac3_addbsi(f: &[u8]) -> Option<Vec<u8>> {
-    let mut b = Bits {
-        d: f.get(2..)?,
-        at: 0,
-    };
+    let mut b = BitReader::new(f.get(2..)?);
     if f.get(..2)? != [0x0B, 0x77] {
         return None;
     }
-    let strmtyp = b.get(2)?;
+    let strmtyp = b.bits(2)?;
     b.skip(3 + 11)?; // substreamid, frmsiz
-    let fscod = b.get(2)?;
+    let fscod = b.bits(2)?;
     let numblkscod = if fscod == 3 {
         b.skip(2)?;
         3
     } else {
-        b.get(2)?
+        b.bits(2)?
     };
     let blocks = [1, 2, 3, 6][numblkscod as usize];
-    let acmod = b.get(3)?;
-    let lfeon = b.get(1)? == 1;
-    if b.get(5)? != 16 {
+    let acmod = b.bits(3)?;
+    let lfeon = b.bit()?;
+    if b.bits(5)? != 16 {
         return None; // bsid: not E-AC-3
     }
     b.skip(5)?; // dialnorm
-    b.opt(8)?; // compr
+    optional(&mut b, 8)?; // compr
     if acmod == 0 {
         b.skip(5)?;
-        b.opt(8)?;
+        optional(&mut b, 8)?;
     }
     if strmtyp == 1 {
-        b.opt(16)?; // chanmap
+        optional(&mut b, 16)?; // chanmap
     }
-    if b.get(1)? == 1 {
+    if b.bit()? {
         // mixmdate
         if acmod > 2 {
             b.skip(2)?;
@@ -378,42 +166,42 @@ fn eac3_addbsi(f: &[u8]) -> Option<Vec<u8>> {
             b.skip(6)?;
         }
         if lfeon {
-            b.opt(5)?;
+            optional(&mut b, 5)?;
         }
         if strmtyp == 0 {
-            b.opt(6)?; // pgmscl
+            optional(&mut b, 6)?; // pgmscl
             if acmod == 0 {
-                b.opt(6)?;
+                optional(&mut b, 6)?;
             }
-            b.opt(6)?; // extpgmscl
-            match b.get(2)? {
+            optional(&mut b, 6)?; // extpgmscl
+            match b.bits(2)? {
                 1 => b.skip(5)?,
                 2 => b.skip(12)?,
                 3 => {
-                    let len = b.get(5)? as usize;
+                    let len = b.bits(5)? as usize;
                     b.skip((len + 2) * 8)?;
                 }
                 _ => {}
             }
             if acmod < 2 {
-                b.opt(14)?;
+                optional(&mut b, 14)?;
                 if acmod == 0 {
-                    b.opt(14)?;
+                    optional(&mut b, 14)?;
                 }
             }
-            if b.get(1)? == 1 {
+            if b.bit()? {
                 // frmmixcfginfoe
                 if numblkscod == 0 {
                     b.skip(5)?;
                 } else {
                     for _ in 0..blocks {
-                        b.opt(5)?;
+                        optional(&mut b, 5)?;
                     }
                 }
             }
         }
     }
-    if b.get(1)? == 1 {
+    if b.bit()? {
         // infomdate
         b.skip(5)?;
         if acmod == 2 {
@@ -422,9 +210,9 @@ fn eac3_addbsi(f: &[u8]) -> Option<Vec<u8>> {
         if acmod >= 6 {
             b.skip(2)?;
         }
-        b.opt(8)?; // audprodi
+        optional(&mut b, 8)?; // audprodi
         if acmod == 0 {
-            b.opt(8)?;
+            optional(&mut b, 8)?;
         }
         if fscod < 3 {
             b.skip(1)?;
@@ -433,43 +221,22 @@ fn eac3_addbsi(f: &[u8]) -> Option<Vec<u8>> {
     if strmtyp == 0 && numblkscod != 3 {
         b.skip(1)?; // convsync
     }
-    if strmtyp == 2 && (numblkscod == 3 || b.get(1)? == 1) {
+    if strmtyp == 2 && (numblkscod == 3 || b.bit()?) {
         b.skip(6)?; // frmsizecod
     }
-    if b.get(1)? == 0 {
+    if !b.bit()? {
         return Some(Vec::new());
     }
-    let len = b.get(6)? as usize + 1;
-    (0..len).map(|_| b.get(8).map(|x| x as u8)).collect()
+    let len = b.bits(6)? as usize + 1;
+    (0..len).map(|_| b.bits(8).map(|x| x as u8)).collect()
 }
 
-/// A big-endian bit reader over a frame header.
-struct Bits<'a> {
-    d: &'a [u8],
-    at: usize,
-}
-
-impl Bits<'_> {
-    fn get(&mut self, n: usize) -> Option<u32> {
-        let mut v = 0u32;
-        for _ in 0..n {
-            let byte = *self.d.get(self.at / 8)?;
-            v = (v << 1) | ((byte >> (7 - self.at % 8)) & 1) as u32;
-            self.at += 1;
-        }
-        Some(v)
+/// A flag, then `n` bits if it is set.
+fn optional(b: &mut BitReader, n: usize) -> Option<()> {
+    if b.bit()? {
+        b.skip(n)?;
     }
-    fn skip(&mut self, n: usize) -> Option<()> {
-        self.at += n;
-        (self.at <= self.d.len() * 8).then_some(())
-    }
-    /// A flag, then `n` bits if it is set.
-    fn opt(&mut self, n: usize) -> Option<()> {
-        if self.get(1)? == 1 {
-            self.skip(n)?;
-        }
-        Some(())
-    }
+    Some(())
 }
 
 #[cfg(test)]
@@ -537,76 +304,19 @@ mod tests {
         assert_eq!(frame_duration(&truehd(8)), Some(Us(907)));
     }
 
-    fn dts_track(codec_id: &str, channels: u16) -> Track {
-        Track {
-            id: 0,
-            kind: crate::media::Kind::Audio,
-            codec: Codec::Dts,
-            codec_id: codec_id.into(),
-            private: std::sync::Arc::from(Vec::new()),
-            language: String::new(),
-            name: String::new(),
-            default: false,
-            forced: false,
-            hearing_impaired: false,
-            commentary: false,
-            video: None,
-            audio: Some(crate::media::AudioParams {
-                sample_rate: 48_000,
-                channels,
-                bits: 16,
-            }),
-        }
-    }
-
-    fn first_passthrough(t: &Track) -> i32 {
-        match audio_options(t).unwrap().first() {
-            Some(AudioOption::Passthrough { encoding, .. }) => *encoding,
-            o => panic!("{o:?}"),
-        }
-    }
-
-    #[test]
-    fn plain_dts_goes_as_dts_and_dts_hd_as_dts_hd() {
-        assert_eq!(first_passthrough(&dts_track("A_DTS", 6)), encoding::DTS);
-        assert_eq!(first_passthrough(&dts_track("dtsc", 2)), encoding::DTS);
-        assert_eq!(first_passthrough(&dts_track("dtsl", 6)), encoding::DTS_HD);
-        assert_eq!(
-            first_passthrough(&dts_track("A_DTS/LOSSLESS", 6)),
-            encoding::DTS_HD
-        );
-        assert_eq!(first_passthrough(&dts_track("A_DTS", 8)), encoding::DTS_HD);
-        // Either way the other one is still there to fall back on.
-        assert_eq!(audio_options(&dts_track("A_DTS", 6)).unwrap().len(), 4);
-        let core = [0x7F, 0xFE, 0x80, 0x01, 0, 0, 0, 0];
-        assert!(!dts_exss(&core));
-        let mut hd = core.to_vec();
-        hd.extend_from_slice(&[0x64, 0x58, 0x20, 0x25, 0, 0]);
-        assert!(dts_exss(&hd));
-    }
-
-    /// Writes bits big-endian, for building headers.
-    fn bits(fields: &[(u32, usize)]) -> Vec<u8> {
-        let mut out = Vec::new();
-        let mut at = 0;
+    fn bits(fields: &[(u64, u32)]) -> Vec<u8> {
+        let mut w = BitWriter::default();
         for &(v, n) in fields {
-            for i in (0..n).rev() {
-                if at % 8 == 0 {
-                    out.push(0);
-                }
-                let bit = (v >> i) & 1;
-                *out.last_mut().unwrap() |= (bit as u8) << (7 - at % 8);
-                at += 1;
-            }
+            w.bits(n, v);
         }
-        out.resize(out.len() + 8, 0);
-        out
+        w.out.extend([0; 8]);
+        w.out
     }
 
     #[test]
     fn finds_atmos_in_eac3() {
         // 5.1, 6 blocks, no metadata, then addbsi = [1]: the Atmos (JOC) flag.
-        let head = |addbsie: u32| {
+        let head = |addbsie: u64| {
             let mut f = vec![0x0B, 0x77];
             f.extend(bits(&[
                 (0, 2),    // strmtyp

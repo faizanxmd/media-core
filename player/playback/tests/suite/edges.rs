@@ -4,10 +4,10 @@
 use crate::common;
 
 use common::*;
+use playback::decoding::audio::encoding;
 use playback::player::{Event, Options, Phase, Player, SeekMode};
 use playback::sim::{SimConfig, SimPlatform};
 use shared::bytes::HttpOptions;
-use shared::codec::audio::encoding;
 use shared::media::{Kind, TrackId};
 use shared::Us;
 use std::sync::{Arc, Mutex};

@@ -4,7 +4,7 @@
 //! they run, but nothing here depends on Android. `sim` implements them in software with
 //! realistic timing, which is how the whole player is tested on a desktop.
 
-use shared::codec::DecoderConfig;
+use crate::decoding::DecoderConfig;
 use shared::error::Result;
 use shared::time::Us;
 use std::time::Duration;

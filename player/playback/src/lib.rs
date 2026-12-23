@@ -13,9 +13,9 @@
 //! knows about Android. The platform hands in decoders and outputs through `platform`,
 //! and `sim` provides fake ones so the whole player runs and is tested on a desktop.
 //!
-//! Adding a container (MP4, TS, WebM) means one new `container::Format`; adding a codec means
-//! one entry in `codec::options`. Nothing else changes.
+//! Files are read in `shared::container`. A new codec is one entry in `decoding::options`.
 
+pub mod decoding;
 pub mod platform;
 pub mod player;
 pub mod raw_pcm;

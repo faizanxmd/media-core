@@ -3,8 +3,8 @@
 use crate::codec::{
     log, BufferInfo, Output, RawCodec, BUFFER_FLAG_CODEC_CONFIG, BUFFER_FLAG_END_OF_STREAM,
 };
+use playback::decoding::DecoderConfig;
 use playback::platform::{AudioDecoder, AudioFormat, Pcm, VideoDecoder, VideoOut};
-use shared::codec::DecoderConfig;
 use shared::{Result, Us};
 use std::time::Duration;
 

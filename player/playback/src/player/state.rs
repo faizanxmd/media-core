@@ -104,10 +104,10 @@ pub(super) enum AudioPath {
     Decode {
         decoder: Box<dyn AudioDecoder>,
         /// Packet transforms before the decoder (PCM the decoder can't take as it is).
-        filters: Vec<Box<dyn shared::codec::Filter>>,
+        filters: Vec<Box<dyn crate::decoding::Filter>>,
         label: String,
         /// What the decoder was made for: a failed one is replaced with another of the same.
-        cfg: Box<shared::codec::DecoderConfig>,
+        cfg: Box<crate::decoding::DecoderConfig>,
     },
 }
 

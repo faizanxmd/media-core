@@ -6,15 +6,7 @@
 //! 16-bit PCM only. Saying no to every compressed format is what makes the player ask a
 //! `core://` server to decode TrueHD, DTS-HD MA, AC-3 and E-AC-3 to PCM on its side.
 
-use shared::codec::DecoderConfig;
-
-// MediaCodecInfo.CodecProfileLevel constants, as `codec::options` sets them.
-const AVC_HIGH10: i32 = 0x10;
-const AVC_HIGH422: i32 = 0x20;
-const AVC_HIGH444: i32 = 0x40;
-const HEVC_MAIN10: i32 = 0x02;
-const HEVC_MAIN10_HDR10: i32 = 0x1000;
-const DV_PROFILE_8: i32 = 0x100;
+use playback::decoding::{profile, DecoderConfig};
 
 #[derive(Clone, Debug)]
 pub struct Caps {
@@ -82,13 +74,21 @@ impl Caps {
         }
         match cfg.mime {
             "video/avc" => {
-                self.h264 && !matches!(cfg.profile, Some(AVC_HIGH10 | AVC_HIGH422 | AVC_HIGH444))
+                self.h264
+                    && !matches!(
+                        cfg.profile,
+                        Some(profile::AVC_HIGH10 | profile::AVC_HIGH422 | profile::AVC_HIGH444)
+                    )
             }
             "video/hevc" => match cfg.profile {
-                Some(HEVC_MAIN10 | HEVC_MAIN10_HDR10) => self.hevc && self.hevc_main10,
+                Some(profile::HEVC_MAIN10 | profile::HEVC_MAIN10_HDR10) => {
+                    self.hevc && self.hevc_main10
+                }
                 _ => self.hevc,
             },
-            "video/dolby-vision" => self.dolby_vision && cfg.profile == Some(DV_PROFILE_8),
+            "video/dolby-vision" => {
+                self.dolby_vision && cfg.profile == Some(profile::DOLBY_VISION_8)
+            }
             _ => false,
         }
     }
@@ -97,7 +97,8 @@ impl Caps {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use shared::codec::{self, FilterKind, Transform};
+    use playback::decoding::{self, FilterKind};
+    use shared::codec::Transform;
     use shared::media::{AudioParams, Codec, Dovi, Kind, Track, VideoParams};
     use std::sync::Arc;
 
@@ -151,8 +152,8 @@ mod tests {
         }
     }
 
-    fn first_fit(c: &Caps, t: &Track) -> Option<codec::DecoderConfig> {
-        codec::options(t)
+    fn first_fit(c: &Caps, t: &Track) -> Option<decoding::DecoderConfig> {
+        decoding::options(t)
             .unwrap()
             .into_iter()
             .find(|o| c.supports(o))
@@ -178,7 +179,7 @@ mod tests {
         assert_eq!(p8.mime, "video/dolby-vision");
         // Profile 7: converted on its way in (or by the server, `adapt`).
         let p7 = first_fit(&c, &hevc(3840, 2160, Some(dovi(7)))).unwrap();
-        assert_eq!(p7.profile, Some(DV_PROFILE_8));
+        assert_eq!(p7.profile, Some(profile::DOLBY_VISION_8));
         assert!(p7
             .filters
             .iter()

@@ -2,9 +2,9 @@
 
 use crate::caps::Caps;
 use crate::sink::Sink;
+use playback::decoding::DecoderConfig;
 use playback::platform::{AudioDecoder, AudioFormat, AudioOutput, Platform, VideoDecoder};
 use playback::raw_pcm::RawPcm;
-use shared::codec::DecoderConfig;
 use shared::Result;
 use std::sync::Arc;
 use std::time::Duration;
@@ -96,7 +96,8 @@ impl Platform for Device {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use shared::codec::{self, Transform};
+    use playback::decoding;
+    use shared::codec::Transform;
     use shared::media::{AudioParams, Codec, Kind, Track};
     use shared::Us;
 
@@ -125,11 +126,11 @@ mod tests {
             caps: Caps::default(),
             sink: None,
         };
-        let cfg = codec::options(&t).unwrap().remove(0);
+        let cfg = decoding::options(&t).unwrap().remove(0);
         assert!(!d.supports(&cfg));
         assert!(!d.passthrough(6, 48_000, 6));
         Transform::AudioPcm.apply_to(&mut t);
-        let cfg = codec::options(&t).unwrap().remove(0);
+        let cfg = decoding::options(&t).unwrap().remove(0);
         assert!(d.supports(&cfg));
         let mut dec = d.audio_decoder(&cfg).unwrap();
         assert_eq!(dec.format().unwrap().channels, 6);

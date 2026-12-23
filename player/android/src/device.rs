@@ -8,9 +8,9 @@ use crate::mediacodec::Codec;
 use crate::ndk::{self, ANativeWindow};
 use jni::objects::GlobalRef;
 use jni::JavaVM;
+use playback::decoding::DecoderConfig;
 use playback::platform::{AudioDecoder, AudioFormat, AudioOutput, Platform, VideoDecoder};
 use playback::raw_pcm::RawPcm;
-use shared::codec::DecoderConfig;
 use shared::Result;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -189,8 +189,9 @@ impl Platform for Device {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use playback::decoding;
     use playback::platform::AudioDecoder;
-    use shared::codec::{self, Transform};
+    use shared::codec::Transform;
     use shared::media::{AudioParams, Codec, Kind, Track};
     use shared::Us;
 
@@ -220,7 +221,7 @@ mod tests {
     fn server_decoded_sound_needs_no_mediacodec() {
         let mut t = truehd();
         Transform::AudioPcm.apply_to(&mut t);
-        let cfg = codec::options(&t).unwrap().remove(0);
+        let cfg = decoding::options(&t).unwrap().remove(0);
         assert!(plain_pcm(&cfg));
         // 7.1 at 48 kHz, 16-bit: frames of 16 bytes, passed through with their times.
         let mut d = RawPcm::new(&cfg);
@@ -231,7 +232,7 @@ mod tests {
         assert_eq!((pcm.pts, pcm.data.len()), (Us::from_ms(40), 160));
         assert!(d.dequeue(std::time::Duration::ZERO).unwrap().is_none());
         // The source track itself would need a TrueHD decoder.
-        let cfg = codec::options(&truehd()).unwrap().remove(0);
+        let cfg = decoding::options(&truehd()).unwrap().remove(0);
         assert!(!plain_pcm(&cfg));
     }
 
@@ -239,7 +240,7 @@ mod tests {
     fn pcm_slots_fill_and_flush() {
         let mut t = truehd();
         Transform::AudioPcm.apply_to(&mut t);
-        let cfg = codec::options(&t).unwrap().remove(0);
+        let cfg = decoding::options(&t).unwrap().remove(0);
         let mut d = RawPcm::new(&cfg);
         let mut taken = 0;
         while d.queue(&[0u8; 32], Us::ZERO).unwrap() {

@@ -1,6 +1,6 @@
 //! What the device can decode and pass through, as Kotlin lists it (`DeviceCaps.kt`).
 
-use shared::codec::DecoderConfig;
+use playback::decoding::{profile, DecoderConfig};
 
 #[derive(Clone, Debug)]
 pub struct DecoderInfo {
@@ -121,7 +121,7 @@ fn fits(d: &DecoderInfo, cfg: &DecoderConfig) -> bool {
     d.profiles.iter().any(|(dp, _)| {
         *dp == p
             // HEVC Main 10 decoders play HDR10 even when they don't list the HDR10 profile.
-            || (!dolby && p == 0x1000 && *dp == 0x2)
+            || (!dolby && p == profile::HEVC_MAIN10_HDR10 && *dp == profile::HEVC_MAIN10)
             // Every H.264 decoder plays 8-bit High, listed or not.
             || (cfg.mime == "video/avc" && p == 0x08)
     })
@@ -243,7 +243,7 @@ mod tests {
     }
 
     fn first_fit(c: &Caps, t: &shared::media::Track) -> DecoderConfig {
-        shared::codec::options(t)
+        playback::decoding::options(t)
             .unwrap()
             .into_iter()
             .find(|o| c.candidates(o).next().is_some())
@@ -252,7 +252,8 @@ mod tests {
 
     #[test]
     fn profile_7_plays_as_8_1_on_a_profile_8_tv() {
-        use shared::codec::{FilterKind, Transform};
+        use playback::decoding::FilterKind;
+        use shared::codec::Transform;
         // The TV's DV decoder lists profile 8 only: 7 is converted here as it plays.
         let c = caps();
         let cfg = first_fit(&c, &p7_track());

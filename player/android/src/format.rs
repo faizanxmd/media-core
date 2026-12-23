@@ -1,7 +1,7 @@
 //! A MediaFormat as plain data: what a decoder is configured with, built and checked without
 //! Android (`mediacodec` turns it into a real AMediaFormat).
 
-use shared::codec::DecoderConfig;
+use playback::decoding::DecoderConfig;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {

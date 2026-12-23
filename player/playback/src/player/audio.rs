@@ -9,8 +9,8 @@ use super::clock::Mode;
 use super::queue::Pop;
 use super::select;
 use super::state::{lock, AudioPath, AudioWant, Core, HwToken, Msg};
+use crate::decoding::audio::{encoding, TRUEHD_UNIT};
 use crate::platform::{AudioDecoder, AudioFormat, AudioOutput, Pcm};
-use shared::codec::audio::encoding;
 use shared::error::{Error, Result};
 use shared::media::{Kind, Packet};
 use shared::time::Us;
@@ -122,7 +122,7 @@ fn exact_ns(dur: Us, rate: u32) -> i64 {
 /// How long one passthrough packet plays: the container's word, else its header's, else the
 /// usual length.
 fn passthrough_dur(p: &Packet, truehd: bool, rate: u32) -> (Us, i64) {
-    let unit = shared::codec::audio::TRUEHD_UNIT;
+    let unit = TRUEHD_UNIT;
     let dur = p
         .duration
         .or_else(|| shared::codec::audio::frame_duration(&p.data))

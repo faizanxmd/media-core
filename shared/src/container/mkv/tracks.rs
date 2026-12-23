@@ -3,6 +3,7 @@
 use super::ebml::{self, children, Element};
 use super::ids::*;
 use crate::bytes::Reader;
+use crate::codec::{audio::aac_config, headers};
 use crate::error::Result;
 use crate::media::*;
 use crate::time::Us;
@@ -252,7 +253,12 @@ fn encodings(r: &mut Reader, ee: &Element, t: &mut Raw) -> Result<()> {
 }
 
 pub fn codec_for(id: &str, private: &[u8], audio: Option<&AudioParams>) -> Codec {
-    let bits = audio.map(|a| a.bits as u8).unwrap_or(16);
+    let pcm = |big_endian, float| Codec::Pcm {
+        bits: audio.map_or(16, |a| a.bits as u8),
+        big_endian,
+        float,
+        signed: false,
+    };
     match id {
         "V_MPEG4/ISO/AVC" => Codec::H264,
         "V_MPEGH/ISO/HEVC" => Codec::Hevc,
@@ -266,24 +272,9 @@ pub fn codec_for(id: &str, private: &[u8], audio: Option<&AudioParams>) -> Codec
         "A_OPUS" => Codec::Opus,
         "A_VORBIS" => Codec::Vorbis,
         "A_MPEG/L3" | "A_MPEG/L2" => Codec::Mp3,
-        "A_PCM/INT/LIT" => Codec::Pcm {
-            bits,
-            big_endian: false,
-            float: false,
-            signed: false,
-        },
-        "A_PCM/INT/BIG" => Codec::Pcm {
-            bits,
-            big_endian: true,
-            float: false,
-            signed: false,
-        },
-        "A_PCM/FLOAT/IEEE" => Codec::Pcm {
-            bits,
-            big_endian: false,
-            float: true,
-            signed: false,
-        },
+        "A_PCM/INT/LIT" => pcm(false, false),
+        "A_PCM/INT/BIG" => pcm(true, false),
+        "A_PCM/FLOAT/IEEE" => pcm(false, true),
         "S_TEXT/UTF8" | "S_TEXT/ASCII" => Codec::Srt,
         "S_TEXT/ASS" | "S_TEXT/SSA" | "S_ASS" | "S_SSA" => Codec::Ass,
         "S_TEXT/WEBVTT" => Codec::WebVtt,
@@ -322,8 +313,7 @@ fn build(mut t: Raw, id: TrackId) -> Option<(Track, Extra)> {
             if id.ends_with("/SBR") && a.sample_rate == t.core_rate {
                 a.sample_rate = t.core_rate.saturating_mul(2);
             }
-            t.private =
-                crate::codec::audio::aac_config(object, t.core_rate, a.sample_rate, a.channels);
+            t.private = aac_config(object, t.core_rate, a.sample_rate, a.channels);
         }
     }
     let mut video = t.video;
@@ -332,50 +322,29 @@ fn build(mut t: Raw, id: TrackId) -> Option<(Track, Extra)> {
         if t.default_duration_ns > 0 {
             v.fps = Some(1e9 / t.default_duration_ns as f64);
         }
-        if !t.private.is_empty() {
-            match codec {
-                Codec::Hevc => {
-                    let (color, hdr) = crate::codec::nal::hvcc_color_and_hdr(&t.private);
-                    if let Some(c) = color {
-                        crate::codec::nal::merge_color(&mut v.color, c);
-                    }
-                    crate::codec::nal::merge_hdr(&mut v.hdr, hdr);
-                }
-                Codec::H264 => {
-                    if let Some(c) = crate::codec::nal::avcc_color(&t.private) {
-                        crate::codec::nal::merge_color(&mut v.color, c);
-                    }
-                }
-                _ => {}
-            }
-        }
+        headers::fill_in(v, &codec, &t.private);
     }
     let language = if !t.language_bcp47.is_empty() {
         t.language_bcp47
     } else {
         t.language
     };
-    let commentary = t.commentary || t.name.to_lowercase().contains("comment");
-    let hearing_impaired = t.hearing_impaired || {
-        let n = t.name.to_lowercase();
-        n.contains("sdh") || n.contains("hearing")
-    };
-    let forced = t.forced || t.name.to_lowercase().contains("forced");
-    let track = Track {
+    let mut track = Track {
         id,
         kind,
         codec,
         codec_id: t.codec_id,
         private: Arc::from(t.private),
-        language: crate::media::normalise_language(&language),
+        language: normalise_language(&language),
         name: t.name,
         default: t.default,
-        forced,
-        hearing_impaired,
-        commentary,
+        forced: t.forced,
+        hearing_impaired: t.hearing_impaired,
+        commentary: t.commentary,
         video,
         audio: t.audio,
     };
+    track.read_name();
     let extra = Extra {
         number: t.number,
         strip: t.strip,
@@ -390,6 +359,7 @@ fn build(mut t: Raw, id: TrackId) -> Option<(Track, Extra)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::codec::headers::tests::{hdr10_hvcc, BT709_FULL, HDR10};
 
     fn aac(id: &str, core: u32, out: u32) -> Track {
         let t = Raw {
@@ -429,217 +399,30 @@ mod tests {
         );
     }
 
-    fn minimal_hevc_hvcc(color: Color, cll: Option<(u16, u16)>) -> Vec<u8> {
-        // Minimal valid HEVC SPS with VUI colour description.
-        let mut bits = Vec::<u8>::new();
-        let push = |bits: &mut Vec<u8>, val: u32, n: u32| {
-            for i in (0..n).rev() {
-                bits.push(((val >> i) & 1) as u8);
-            }
-        };
-        let push_ue = |bits: &mut Vec<u8>, v: u32| {
-            let cn = v as u64 + 1;
-            let len = 64 - cn.leading_zeros();
-            for _ in 0..len - 1 {
-                bits.push(0);
-            }
-            for i in (0..len).rev() {
-                bits.push(((cn >> i) & 1) as u8);
-            }
-        };
-        push(&mut bits, 0, 4); // vps_id
-        push(&mut bits, 0, 3); // max_sub_layers_minus1 = 0
-        push(&mut bits, 1, 1); // temporal_id_nesting
-        bits.extend(std::iter::repeat_n(0u8, 96)); // general profile_tier_level
-        push_ue(&mut bits, 0); // sps_id
-        push_ue(&mut bits, 1); // chroma_format_idc = 4:2:0
-        push_ue(&mut bits, 3840); // width
-        push_ue(&mut bits, 2160); // height
-        bits.push(0); // conformance_window_flag
-        push_ue(&mut bits, 2); // bit_depth_luma_minus8
-        push_ue(&mut bits, 2); // bit_depth_chroma_minus8
-        push_ue(&mut bits, 4); // log2_max_poc_lsb_minus4
-        bits.push(0); // sub_layer_ordering_info_present_flag
-        for _ in 0..3 {
-            push_ue(&mut bits, 0);
-        }
-        for _ in 0..6 {
-            push_ue(&mut bits, 0);
-        }
-        bits.push(0); // scaling_list_enabled
-        bits.push(0); // amp_enabled
-        bits.push(0); // sao_enabled
-        bits.push(0); // pcm_enabled
-        push_ue(&mut bits, 0); // num_st_rps
-        bits.push(0); // lt_ref_pics
-        bits.push(0); // temporal_mvp
-        bits.push(0); // strong_intra_smoothing
-        bits.push(1); // vui_parameters_present_flag
-        bits.push(0); // aspect_ratio_info_present_flag
-        bits.push(0); // overscan_info_present_flag
-        bits.push(1); // video_signal_type_present_flag
-        push(&mut bits, 5, 3); // video_format
-        bits.push(if color.range == 2 { 1 } else { 0 });
-        bits.push(1); // colour_description_present_flag
-        push(&mut bits, color.primaries as u32, 8);
-        push(&mut bits, color.transfer as u32, 8);
-        push(&mut bits, color.matrix as u32, 8);
-        bits.push(1); // rbsp_stop_one_bit
-        while !bits.len().is_multiple_of(8) {
-            bits.push(0);
-        }
-        let rbsp: Vec<u8> = bits
-            .chunks(8)
-            .map(|c| c.iter().fold(0u8, |a, &b| (a << 1) | b))
-            .collect();
-        let mut sps = vec![33 << 1, 1];
-        let mut zeros = 0u32;
-        for b in rbsp {
-            if zeros >= 2 && b <= 3 {
-                sps.push(3);
-                zeros = 0;
-            }
-            sps.push(b);
-            zeros = if b == 0 { zeros + 1 } else { 0 };
-        }
-
-        let mut nals: Vec<(u8, Vec<u8>)> = vec![(33, sps)];
-        if let Some((max_cll, max_fall)) = cll {
-            let mut sei = vec![39 << 1, 1, 144, 4];
-            sei.extend_from_slice(&max_cll.to_be_bytes());
-            sei.extend_from_slice(&max_fall.to_be_bytes());
-            sei.push(0x80);
-            nals.push((39, sei));
-        }
-
-        let mut hvcc = vec![0u8; 23];
-        hvcc[0] = 1;
-        hvcc[1] = 2; // Main 10
-        hvcc[12] = 153;
-        hvcc[16] = 0xFD;
-        hvcc[17] = 0xFA;
-        hvcc[18] = 0xFA;
-        hvcc[21] = 0x0F;
-        hvcc[22] = nals.len() as u8;
-        for (k, n) in nals {
-            hvcc.push(0x80 | k);
-            hvcc.extend_from_slice(&1u16.to_be_bytes());
-            hvcc.extend_from_slice(&(n.len() as u16).to_be_bytes());
-            hvcc.extend_from_slice(&n);
-        }
-        hvcc
-    }
-
     #[test]
-    fn hevc_bitstream_fills_missing_colour_and_container_wins_when_present() {
-        let hdr10 = Color {
-            primaries: 9,
-            transfer: 16,
-            matrix: 9,
-            range: 1,
+    fn what_the_file_leaves_out_about_the_picture_comes_from_its_setup_bytes() {
+        let film = |color| {
+            let raw = Raw {
+                number: 1,
+                kind: 1,
+                enabled: true,
+                codec_id: "V_MPEGH/ISO/HEVC".into(),
+                private: hdr10_hvcc(),
+                video: Some(VideoParams {
+                    color,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            build(raw, 0).unwrap().0.video.unwrap()
         };
-        let hvcc = minimal_hevc_hvcc(hdr10, Some((1000, 400)));
-
-        // Container omits Colour -> bitstream VUI and SEI fill in.
-        let t = build(
-            Raw {
-                number: 1,
-                kind: 1,
-                enabled: true,
-                codec_id: "V_MPEGH/ISO/HEVC".into(),
-                private: hvcc.clone(),
-                video: Some(VideoParams {
-                    width: 3840,
-                    height: 2160,
-                    ..Default::default()
-                }),
-                ..Default::default()
-            },
-            0,
-        )
-        .unwrap()
-        .0;
-        let v = t.video.unwrap();
-        assert_eq!(v.color, hdr10);
-        assert_eq!(v.hdr.map(|h| (h.max_cll, h.max_fall)), Some((1000, 400)));
-
-        // Container explicitly sets BT.709 -> container wins over bitstream.
-        let bt709 = Color {
-            primaries: 1,
-            transfer: 1,
-            matrix: 1,
-            range: 2,
-        };
-        let t = build(
-            Raw {
-                number: 1,
-                kind: 1,
-                enabled: true,
-                codec_id: "V_MPEGH/ISO/HEVC".into(),
-                private: hvcc.clone(),
-                video: Some(VideoParams {
-                    width: 3840,
-                    height: 2160,
-                    color: bt709,
-                    hdr: Some(HdrStatic {
-                        max_cll: 600,
-                        max_fall: 250,
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            },
-            0,
-        )
-        .unwrap()
-        .0;
-        let v = t.video.unwrap();
-        assert_eq!(v.color, bt709);
-        assert_eq!(v.hdr.map(|h| (h.max_cll, h.max_fall)), Some((600, 250)));
-
-        // Container sets H.273 unspecified (2) -> bitstream fills concrete values.
-        let t = build(
-            Raw {
-                number: 1,
-                kind: 1,
-                enabled: true,
-                codec_id: "V_MPEGH/ISO/HEVC".into(),
-                private: hvcc,
-                video: Some(VideoParams {
-                    width: 3840,
-                    height: 2160,
-                    color: Color {
-                        primaries: 2,
-                        transfer: 2,
-                        matrix: 2,
-                        range: 0,
-                    },
-                    ..Default::default()
-                }),
-                ..Default::default()
-            },
-            0,
-        )
-        .unwrap()
-        .0;
-        assert_eq!(t.video.unwrap().color, hdr10);
+        let v = film(Color::default());
+        assert_eq!((v.color, v.hdr.unwrap().max_cll), (HDR10, 1000));
+        assert_eq!(film(BT709_FULL).color, BT709_FULL);
     }
 
     #[test]
     fn pixel_crop_sets_display_aspect_only_when_display_size_absent() {
-        struct Mem(Vec<u8>);
-        impl crate::bytes::ByteSource for Mem {
-            fn len(&self) -> Option<u64> {
-                Some(self.0.len() as u64)
-            }
-            fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
-                let s = (offset as usize).min(self.0.len());
-                let n = buf.len().min(self.0.len() - s);
-                buf[..n].copy_from_slice(&self.0[s..s + n]);
-                Ok(n)
-            }
-        }
         let ebml_u16 = |out: &mut Vec<u8>, id: u32, val: u16| {
             if id > 0xFF {
                 out.extend_from_slice(&(id as u16).to_be_bytes());
@@ -657,7 +440,7 @@ mod tests {
         ebml_u16(&mut body, PIXEL_CROP_TOP, 276);
         ebml_u16(&mut body, PIXEL_CROP_BOTTOM, 276);
         let len = body.len() as u64;
-        let mut r = Reader::new(Arc::new(Mem(body)));
+        let mut r = Reader::new(Arc::new(body));
         let ve = Element {
             id: VIDEO,
             data: 0,
@@ -675,7 +458,7 @@ mod tests {
         ebml_u16(&mut body, DISPLAY_WIDTH, 3840);
         ebml_u16(&mut body, DISPLAY_HEIGHT, 1600);
         let len = body.len() as u64;
-        let mut r = Reader::new(Arc::new(Mem(body)));
+        let mut r = Reader::new(Arc::new(body));
         let ve = Element {
             id: VIDEO,
             data: 0,

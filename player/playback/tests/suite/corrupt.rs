@@ -2,10 +2,11 @@
 //! Each test clip is damaged in hundreds of seeded ways (flipped bytes, zeroed runs,
 //! truncation), then opened, read to the end, and seeked around.
 
-use playback::subtitles;
+use playback::{decoding, subtitles};
 use shared::bytes::{ByteSource, Source};
+use shared::codec::audio::frame_duration;
 use shared::media::{Codec, Kind, Packet, Track};
-use shared::{codec, container, Error, Result, Us};
+use shared::{container, Error, Result, Us};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use testing::{Rng, CLIPS, MKV, MP4};
@@ -62,16 +63,16 @@ fn survive(data: Vec<u8>) {
     // Everything after the demuxer that reads the file's bytes: codec setup, the packet
     // filters (length prefixes to start codes), frame headers and subtitle decoders.
     let tracks = d.info().tracks.clone();
-    let mut filters: Vec<Vec<Box<dyn codec::Filter>>> = Vec::new();
+    let mut filters: Vec<Vec<Box<dyn decoding::Filter>>> = Vec::new();
     let mut subs: Vec<Option<Box<dyn subtitles::Decoder>>> = Vec::new();
     for t in &tracks {
         let cfgs = match t.kind {
-            Kind::Audio => codec::audio::options(t).unwrap_or_default(),
-            _ => codec::options(t).unwrap_or_default(),
+            Kind::Audio => decoding::audio::options(t).unwrap_or_default(),
+            _ => decoding::options(t).unwrap_or_default(),
         };
         filters.push(
             cfgs.first()
-                .map_or(Vec::new(), |c| codec::build_filters(&c.filters)),
+                .map_or(Vec::new(), |c| decoding::build_filters(&c.filters)),
         );
         subs.push(subtitles::decoder(t));
     }
@@ -87,7 +88,7 @@ fn survive(data: Vec<u8>) {
                             let _ = f.apply(&mut p);
                         }
                     }
-                    let _ = codec::audio::frame_duration(&p.data);
+                    let _ = frame_duration(&p.data);
                     if let Some(Some(s)) = subs.get_mut(i) {
                         let _ = s.decode(&p);
                     }

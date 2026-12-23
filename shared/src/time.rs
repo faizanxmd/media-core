@@ -2,7 +2,7 @@
 //! and AudioTrack use, so no conversions happen on the hot path.
 
 use std::fmt;
-use std::ops::{Add, AddAssign, Sub, SubAssign};
+use std::ops::{Add, AddAssign, Sub};
 
 /// A point or span on the media timeline, in microseconds.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
@@ -55,14 +55,10 @@ impl Sub for Us {
         Us(self.0.saturating_sub(o.0))
     }
 }
+
 impl AddAssign for Us {
     fn add_assign(&mut self, o: Us) {
         *self = *self + o;
-    }
-}
-impl SubAssign for Us {
-    fn sub_assign(&mut self, o: Us) {
-        *self = *self - o;
     }
 }
 

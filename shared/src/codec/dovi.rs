@@ -19,23 +19,20 @@
 //! The RPU is parsed only as far as needed to find those pieces; what lies between them is
 //! copied as bits. An RPU that can't be read is passed on as it came (and counted).
 
+use super::bits::{escape, unescape, BitReader, BitWriter};
+use super::nal::{self, hevc_type};
 use crate::error::{Error, Result};
 
 /// NAL unit types (HEVC): Dolby's RPU, and the enhancement layer.
 pub const NAL_RPU: u8 = 62;
-pub const NAL_EL: u8 = 63;
+const NAL_EL: u8 = 63;
 /// The byte every RPU payload starts with, and the one it ends with.
 const RPU_PREFIX: u8 = 0x19;
 const RPU_END: u8 = 0x80;
 
-/// HEVC NAL unit type of the unit starting at `nal[0]`.
-pub fn nal_type(nal: &[u8]) -> Option<u8> {
-    nal.first().map(|b| (b >> 1) & 0x3F)
-}
-
 /// CRC-32 as MPEG-2 (and Dolby's RPU) computes it: polynomial 0x04C11DB7, initial value
 /// all ones, not reflected, no final XOR.
-pub fn crc32_mpeg2(data: &[u8]) -> u32 {
+fn crc32_mpeg2(data: &[u8]) -> u32 {
     static TABLE: std::sync::OnceLock<[u32; 256]> = std::sync::OnceLock::new();
     let t = TABLE.get_or_init(|| {
         let mut t = [0u32; 256];
@@ -56,165 +53,6 @@ pub fn crc32_mpeg2(data: &[u8]) -> u32 {
         (crc << 8) ^ t[((crc >> 24) as u8 ^ b) as usize]
     })
 }
-
-/// Removes HEVC emulation prevention: the `03` in every `00 00 03`.
-pub fn unescape(ebsp: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(ebsp.len());
-    let mut zeros = 0;
-    for &b in ebsp {
-        if zeros >= 2 && b == 3 {
-            zeros = 0;
-            continue;
-        }
-        zeros = if b == 0 { zeros + 1 } else { 0 };
-        out.push(b);
-    }
-    out
-}
-
-/// Adds HEVC emulation prevention: a `03` after any two zero bytes that come before a byte of
-/// 3 or less, so no start code can appear inside the unit.
-pub fn escape(rbsp: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(rbsp.len() + rbsp.len() / 64 + 4);
-    let mut zeros = 0;
-    for &b in rbsp {
-        if zeros >= 2 && b <= 3 {
-            out.push(3);
-            zeros = 0;
-        }
-        zeros = if b == 0 { zeros + 1 } else { 0 };
-        out.push(b);
-    }
-    out
-}
-
-// ---------- bits ----------
-
-pub(crate) struct BitReader<'a> {
-    d: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> BitReader<'a> {
-    pub(crate) fn new(d: &'a [u8]) -> Self {
-        BitReader { d, pos: 0 }
-    }
-    fn bad() -> Error {
-        Error::malformed("Dolby Vision RPU ends early")
-    }
-    pub(crate) fn pos(&self) -> usize {
-        self.pos
-    }
-    fn len(&self) -> usize {
-        self.d.len() * 8
-    }
-    pub(crate) fn bit(&mut self) -> Result<bool> {
-        let byte = *self.d.get(self.pos / 8).ok_or_else(Self::bad)?;
-        let v = (byte >> (7 - self.pos % 8)) & 1 == 1;
-        self.pos += 1;
-        Ok(v)
-    }
-    pub(crate) fn bits(&mut self, n: u32) -> Result<u64> {
-        if n > 64 {
-            return Err(Error::malformed("Dolby Vision RPU: field too wide"));
-        }
-        if self.pos + n as usize > self.len() {
-            return Err(Self::bad());
-        }
-        let mut v = 0u64;
-        for _ in 0..n {
-            v = (v << 1) | u64::from(self.bit()?);
-        }
-        Ok(v)
-    }
-    pub(crate) fn skip(&mut self, n: usize) -> Result<()> {
-        if self.pos + n > self.len() {
-            return Err(Self::bad());
-        }
-        self.pos += n;
-        Ok(())
-    }
-    /// Exp-Golomb, unsigned.
-    pub(crate) fn ue(&mut self) -> Result<u64> {
-        let mut zeros = 0u32;
-        while !self.bit()? {
-            zeros += 1;
-            if zeros > 32 {
-                return Err(Error::malformed("Dolby Vision RPU: bad Exp-Golomb code"));
-            }
-        }
-        Ok((1u64 << zeros) - 1 + self.bits(zeros)?)
-    }
-    /// Exp-Golomb, signed.
-    pub(crate) fn se(&mut self) -> Result<i64> {
-        let k = self.ue()?;
-        Ok(if k & 1 == 1 {
-            k.div_ceil(2) as i64
-        } else {
-            -((k / 2) as i64)
-        })
-    }
-    fn align(&mut self) -> Result<()> {
-        while !self.pos.is_multiple_of(8) {
-            if self.bit()? {
-                return Err(Error::malformed("Dolby Vision RPU: alignment bit set"));
-            }
-        }
-        Ok(())
-    }
-}
-
-#[derive(Default)]
-pub(crate) struct BitWriter {
-    pub(crate) out: Vec<u8>,
-    bits: usize,
-}
-
-impl BitWriter {
-    pub(crate) fn bit(&mut self, v: bool) {
-        if self.bits.is_multiple_of(8) {
-            self.out.push(0);
-        }
-        if v {
-            *self.out.last_mut().expect("a byte") |= 0x80 >> (self.bits % 8);
-        }
-        self.bits += 1;
-    }
-    pub(crate) fn bits(&mut self, n: u32, v: u64) {
-        for i in (0..n).rev() {
-            self.bit((v >> i) & 1 == 1);
-        }
-    }
-    pub(crate) fn ue(&mut self, v: u64) {
-        let x = v + 1;
-        let len = 64 - x.leading_zeros();
-        self.bits(len - 1, 0);
-        self.bits(len, x);
-    }
-    pub(crate) fn se(&mut self, v: i64) {
-        self.ue(if v > 0 {
-            (v as u64) * 2 - 1
-        } else {
-            v.unsigned_abs() * 2
-        });
-    }
-    fn append(&mut self, other: &BitWriter) {
-        self.copy(&other.out, 0, other.bits);
-    }
-    /// Bits `from..to` of `src`, as they are.
-    fn copy(&mut self, src: &[u8], from: usize, to: usize) {
-        for i in from..to {
-            self.bit((src[i / 8] >> (7 - i % 8)) & 1 == 1);
-        }
-    }
-    pub(crate) fn align(&mut self) {
-        while !self.bits.is_multiple_of(8) {
-            self.bit(false);
-        }
-    }
-}
-
-// ---------- the RPU ----------
 
 /// What the sequence header said last; RPUs without one go by it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -238,11 +76,21 @@ impl SeqInfo {
 }
 
 /// A piece of the payload (in bits, after the 0x19 prefix) written differently.
-enum Cut {
-    /// Bits `from..to` become these.
-    Put(usize, usize, BitWriter),
-    /// Bits `from..to` were alignment: zeros up to the next byte of the new payload instead.
-    Align(usize, usize),
+struct Cut {
+    from: usize,
+    to: usize,
+    /// None: these bits were alignment, so zeros up to the next byte of the new payload.
+    with: Option<BitWriter>,
+}
+
+impl Cut {
+    fn put(from: usize, to: usize, with: BitWriter) -> Cut {
+        let with = Some(with);
+        Cut { from, to, with }
+    }
+    fn drop(from: usize, to: usize) -> Cut {
+        Cut::put(from, to, BitWriter::default())
+    }
 }
 
 /// The YCbCr to RGB and RGB to LMS matrices (and offsets) of profile 8.1, which the
@@ -255,7 +103,17 @@ const P81_RGB_TO_LMS: [i16; 9] = [7222, 8771, 390, 2654, 12430, 1300, 0, 422, 15
 const MAX_PIECES: u64 = 8;
 const NLQ_PIVOTS: usize = 2;
 
-fn coef_signed(r: &mut BitReader, s: &SeqInfo) -> Result<()> {
+/// Passes over the zeros up to the next whole byte.
+fn align(r: &mut BitReader) -> Option<()> {
+    while !r.pos().is_multiple_of(8) {
+        if r.bit()? {
+            return None;
+        }
+    }
+    Some(())
+}
+
+fn coef_signed(r: &mut BitReader, s: &SeqInfo) -> Option<()> {
     if s.coefficient_data_type == 0 {
         r.se()?;
     }
@@ -263,13 +121,13 @@ fn coef_signed(r: &mut BitReader, s: &SeqInfo) -> Result<()> {
 }
 
 /// An unsigned coefficient's (integer part, fraction).
-fn coef_unsigned(r: &mut BitReader, s: &SeqInfo) -> Result<(u64, u64)> {
+fn coef_unsigned(r: &mut BitReader, s: &SeqInfo) -> Option<(u64, u64)> {
     let int = if s.coefficient_data_type == 0 {
         r.ue()?
     } else {
         0
     };
-    Ok((int, r.bits(s.frac_bits())?))
+    Some((int, r.bits(s.frac_bits())?))
 }
 
 /// The identity mapping of profile 8.1 (`dovi_tool`'s `set_empty_p81_mapping`): per
@@ -296,20 +154,21 @@ fn identity_mapping(s: &SeqInfo) -> (BitWriter, BitWriter) {
 }
 
 /// Walks one RPU payload (prefix byte removed, CRC and end byte cut off) and lists what
-/// changes for profile 8.1. None: not an RPU of the kind this converts.
-fn plan(p: &[u8], seq: &mut Option<SeqInfo>) -> Result<Option<Vec<Cut>>> {
+/// changes for profile 8.1: nothing in an RPU of a kind this doesn't convert. None: it can't be
+/// read.
+fn plan(p: &[u8], seq: &mut Option<SeqInfo>) -> Option<Vec<Cut>> {
     let mut r = BitReader::new(p);
     let mut cuts = Vec::new();
     let rpu_type = r.bits(6)?;
     let rpu_format = r.bits(11)?;
     if rpu_type != 2 {
-        return Ok(None);
+        return Some(Vec::new());
     }
     let has_el = rpu_format & 0x700 == 0;
     let profile = r.bits(4)?;
     let _level = r.bits(4)?;
     if profile != 1 {
-        return Ok(None); // profile 5 (or other): nothing to do here
+        return Some(Vec::new()); // profile 5 (or other): nothing to do here
     }
     let mut compressed_dm = false;
     if r.bit()? {
@@ -323,13 +182,11 @@ fn plan(p: &[u8], seq: &mut Option<SeqInfo>) -> Result<Option<Vec<Cut>>> {
             0 => {
                 s.coefficient_log2_denom = r.ue()? as u32;
                 if s.coefficient_log2_denom > 32 {
-                    return Err(Error::malformed(
-                        "Dolby Vision RPU: bad coefficient precision",
-                    ));
+                    return None; // bad coefficient precision
                 }
             }
             1 => {}
-            _ => return Err(Error::malformed("Dolby Vision RPU: bad coefficient type")),
+            _ => return None,
         }
         let _vdr_rpu_normalized_idc = r.bits(2)?;
         let _bl_video_full_range_flag = r.bit()?;
@@ -339,7 +196,7 @@ fn plan(p: &[u8], seq: &mut Option<SeqInfo>) -> Result<Option<Vec<Cut>>> {
             s.el_bit_depth_minus8 = (r.ue()? & 0xFF) as u32;
             let _vdr_bit_depth_minus8 = r.ue()?;
             if s.bl_bit_depth_minus8 > 8 || s.el_bit_depth_minus8 > 8 {
-                return Err(Error::malformed("Dolby Vision RPU: bad bit depth"));
+                return None; // bad bit depth
             }
             let _spatial_resampling_filter_flag = r.bit()?;
             compressed_dm = r.bits(3)? == 1;
@@ -349,17 +206,13 @@ fn plan(p: &[u8], seq: &mut Option<SeqInfo>) -> Result<Option<Vec<Cut>>> {
             let mut w = BitWriter::default();
             w.bit(false);
             w.bit(true);
-            cuts.push(Cut::Put(at, at + 2, w));
+            cuts.push(Cut::put(at, at + 2, w));
         } else {
             s.disable_residual = true;
         }
         *seq = Some(s);
     }
-    let Some(s) = *seq else {
-        return Err(Error::malformed(
-            "Dolby Vision RPU before any sequence header",
-        ));
-    };
+    let s = (*seq)?;
     let bl = s.bl_bit_depth_minus8 as usize + 8;
     let dm_present = r.bit()?;
     if r.bit()? {
@@ -373,7 +226,7 @@ fn plan(p: &[u8], seq: &mut Option<SeqInfo>) -> Result<Option<Vec<Cut>>> {
         for n in pieces.iter_mut() {
             *n = r.ue()? + 1;
             if *n > MAX_PIECES {
-                return Err(Error::malformed("Dolby Vision RPU: too many pivots"));
+                return None; // too many pivots
             }
             r.skip((*n as usize + 1) * bl)?;
         }
@@ -383,10 +236,10 @@ fn plan(p: &[u8], seq: &mut Option<SeqInfo>) -> Result<Option<Vec<Cut>>> {
             // nlq_method_idc and the NLQ pivots go.
             let at = r.pos();
             if r.bits(3)? != 0 {
-                return Err(Error::unsupported("Dolby Vision RPU: NLQ method"));
+                return None; // NLQ method
             }
             r.skip(NLQ_PIVOTS * bl)?;
-            cuts.push(Cut::Put(at, r.pos(), BitWriter::default()));
+            cuts.push(Cut::drop(at, r.pos()));
         }
         // Partitions: always one in 8.1.
         let at = r.pos();
@@ -395,7 +248,7 @@ fn plan(p: &[u8], seq: &mut Option<SeqInfo>) -> Result<Option<Vec<Cut>>> {
             let mut w = BitWriter::default();
             w.ue(0);
             w.ue(0);
-            cuts.push(Cut::Put(at, r.pos(), w));
+            cuts.push(Cut::put(at, r.pos(), w));
         }
         // rpu_data_mapping
         let curves_at = r.pos();
@@ -405,14 +258,10 @@ fn plan(p: &[u8], seq: &mut Option<SeqInfo>) -> Result<Option<Vec<Cut>>> {
                     0 => {
                         let order = r.ue()?;
                         if order > 1 {
-                            return Err(Error::malformed(
-                                "Dolby Vision RPU: polynomial order too high",
-                            ));
+                            return None; // polynomial order too high
                         }
                         if order == 0 && r.bit()? {
-                            return Err(Error::unsupported(
-                                "Dolby Vision RPU with linear interpolation",
-                            ));
+                            return None; // with linear interpolation
                         }
                         for _ in 0..order + 2 {
                             coef_signed(&mut r, &s)?;
@@ -421,18 +270,14 @@ fn plan(p: &[u8], seq: &mut Option<SeqInfo>) -> Result<Option<Vec<Cut>>> {
                     1 => {
                         let order = r.bits(2)?;
                         if order > 2 {
-                            return Err(Error::malformed("Dolby Vision RPU: MMR order"));
+                            return None; // MMR order
                         }
                         coef_signed(&mut r, &s)?;
                         for _ in 0..(order + 1) * 7 {
                             coef_signed(&mut r, &s)?;
                         }
                     }
-                    x => {
-                        return Err(Error::malformed(format!(
-                            "Dolby Vision RPU: mapping_idc {x}"
-                        )))
-                    }
+                    _ => return None,
                 }
             }
         }
@@ -453,20 +298,12 @@ fn plan(p: &[u8], seq: &mut Option<SeqInfo>) -> Result<Option<Vec<Cut>>> {
                 // integer part, so it never reads as minimal.
                 mel &= offset == 0 && in_max == (1, 0) && slope == (0, 0) && threshold == (0, 0);
             }
-            cuts.push(Cut::Put(start, r.pos(), BitWriter::default()));
+            cuts.push(Cut::drop(start, r.pos()));
             if !mel {
                 let (pivots, curves) = identity_mapping(&s);
-                // In order: the pivots come before the NLQ method's cut.
-                let i = cuts
-                    .iter()
-                    .position(|c| matches!(c, Cut::Put(f, ..) if *f > pivots_at))
-                    .unwrap_or(cuts.len());
-                cuts.insert(i, Cut::Put(pivots_at, pivots_end, pivots));
-                let i = cuts
-                    .iter()
-                    .position(|c| matches!(c, Cut::Put(f, ..) if *f >= curves_end))
-                    .unwrap_or(cuts.len());
-                cuts.insert(i, Cut::Put(curves_at, curves_end, curves));
+                cuts.push(Cut::put(pivots_at, pivots_end, pivots));
+                cuts.push(Cut::put(curves_at, curves_end, curves));
+                cuts.sort_by_key(|c| c.from);
             }
         }
     }
@@ -475,14 +312,14 @@ fn plan(p: &[u8], seq: &mut Option<SeqInfo>) -> Result<Option<Vec<Cut>>> {
     }
     // Alignment, then anything else before the CRC, which goes along as it is.
     let end = r.pos();
-    r.align()?;
-    cuts.push(Cut::Put(end, r.pos(), BitWriter::default()));
-    Ok(Some(cuts))
+    align(&mut r)?;
+    cuts.push(Cut::drop(end, r.pos()));
+    Some(cuts)
 }
 
 /// vdr_dm_data_payload: the matrices (set to 8.1's), the signal description, then the CM
 /// v2.9 extension blocks and, when there is room for them, the CM v4.0 ones.
-fn dm_payload(r: &mut BitReader, cuts: &mut Vec<Cut>, compressed: bool) -> Result<()> {
+fn dm_payload(r: &mut BitReader, cuts: &mut Vec<Cut>, compressed: bool) -> Option<()> {
     r.ue()?; // affected_dm_metadata_id
     r.ue()?; // current_dm_metadata_id
     r.ue()?; // scene_refresh_flag
@@ -499,7 +336,7 @@ fn dm_payload(r: &mut BitReader, cuts: &mut Vec<Cut>, compressed: bool) -> Resul
         for c in P81_RGB_TO_LMS {
             w.bits(16, c as u16 as u64);
         }
-        cuts.push(Cut::Put(at, r.pos(), w));
+        cuts.push(Cut::put(at, r.pos(), w));
         // signal_eotf and its parameters, signal_bit_depth.
         r.skip(16 + 16 + 16 + 32 + 5)?;
         // signal_color_space: 0 (YCbCr).
@@ -507,44 +344,42 @@ fn dm_payload(r: &mut BitReader, cuts: &mut Vec<Cut>, compressed: bool) -> Resul
         r.skip(2)?;
         let mut w = BitWriter::default();
         w.bits(2, 0);
-        cuts.push(Cut::Put(at, at + 2, w));
+        cuts.push(Cut::put(at, at + 2, w));
         // Chroma format, range; source_min_pq, source_max_pq, source_diagonal.
         r.skip(2 + 2 + 12 + 12 + 10)?;
     }
     ext_blocks(r, cuts)?;
-    if r.len() - r.pos() >= 16 {
+    if r.left() >= 16 {
         ext_blocks(r, cuts)?;
     }
-    Ok(())
+    Some(())
 }
 
-fn ext_blocks(r: &mut BitReader, cuts: &mut Vec<Cut>) -> Result<()> {
+fn ext_blocks(r: &mut BitReader, cuts: &mut Vec<Cut>) -> Option<()> {
     let n = r.ue()?;
     if n > 255 {
-        return Err(Error::malformed(
-            "Dolby Vision RPU: too many extension blocks",
-        ));
+        return None; // too many extension blocks
     }
     let at = r.pos();
-    r.align()?;
-    cuts.push(Cut::Align(at, r.pos()));
+    align(r)?;
+    cuts.push(Cut {
+        from: at,
+        to: r.pos(),
+        with: None,
+    });
     for _ in 0..n {
         let len = r.ue()?;
         let _level = r.bits(8)?;
-        let bits = usize::try_from(len)
-            .ok()
-            .and_then(|l| l.checked_mul(8))
-            .ok_or_else(|| Error::malformed("Dolby Vision RPU: extension block too long"))?;
-        r.skip(bits)?;
+        r.skip(usize::try_from(len).ok()?.checked_mul(8)?)?;
     }
-    Ok(())
+    Some(())
 }
 
 /// One RPU NAL unit (2-byte header included, emulation prevention in place) as profile 8.1,
 /// exactly as `dovi_tool -m 2` writes it. Ok(None): it already is one (or isn't an RPU of
 /// the kind this changes); leave it as it is.
 pub fn convert_rpu(nal: &[u8], seq: &mut Option<SeqInfo>) -> Result<Option<Vec<u8>>> {
-    if nal.len() < 3 || nal_type(nal) != Some(NAL_RPU) {
+    if nal.len() < 3 || hevc_type(nal[0]) != NAL_RPU {
         return Ok(None);
     }
     let mut rbsp = unescape(&nal[2..]);
@@ -559,21 +394,16 @@ pub fn convert_rpu(nal: &[u8], seq: &mut Option<SeqInfo>) -> Result<Option<Vec<u
     if crc32_mpeg2(payload) != crc {
         return Err(Error::malformed("Dolby Vision RPU: CRC mismatch"));
     }
-    let Some(cuts) = plan(payload, seq)? else {
-        return Ok(None);
-    };
+    let cuts = plan(payload, seq).ok_or_else(|| Error::malformed("unreadable Dolby Vision RPU"))?;
     let mut w = BitWriter::default();
     let mut at = 0;
     for cut in &cuts {
-        let (from, to) = match cut {
-            Cut::Put(f, t, _) | Cut::Align(f, t) => (*f, *t),
-        };
-        w.copy(payload, at, from);
-        match cut {
-            Cut::Put(_, _, with) => w.append(with),
-            Cut::Align(..) => w.align(),
+        w.copy(payload, at, cut.from);
+        match &cut.with {
+            Some(with) => w.append(with),
+            None => w.align(),
         }
-        at = to;
+        at = cut.to;
     }
     w.copy(payload, at, payload.len() * 8);
     w.align();
@@ -612,179 +442,57 @@ impl P7ToP81 {
         }
     }
 
-    /// Converts one access unit in place.
-    ///
-    /// In real Profile 7 streams the base-layer picture precedes the enhancement layer and RPU,
-    /// so everything before the first EL/RPU unit stays untouched in place (zero allocation and
-    /// zero copy of the base layer).
+    /// Converts one access unit in place. The picture itself comes before the enhancement
+    /// layer and the RPU, so it isn't moved: only what follows the first of those is written
+    /// again.
     pub fn convert(&mut self, data: &mut Vec<u8>) {
-        let prefixed = (1..=4).contains(&self.length_size);
-        let (nals, annexb) = match prefixed
-            .then(|| super::nal::split_length_prefixed(data, self.length_size))
-            .flatten()
-        {
-            Some(n) => (n, false),
+        let ls = self.length_size;
+        let by_length = nal::split_length_prefixed(data, ls);
+        let start_codes = by_length.is_none();
+        let units = match by_length {
+            Some(units) => units,
             // Read as start codes only when it has them: a damaged length-prefixed unit is
             // passed on as it came, not rebuilt from start codes found by chance in its data.
-            None if !prefixed || super::nal::starts_with_start_code(data) => {
-                (super::nal::split_annexb(data), true)
-            }
+            None if ls == 0 || nal::starts_with_start_code(data) => nal::split_annexb(data),
             None => return,
         };
-        let Some(first_mod) = nals
-            .iter()
-            .position(|&(s, e)| s < e && matches!(nal_type(&data[s..e]), Some(NAL_RPU | NAL_EL)))
-        else {
+        let dolby = |&(s, e): &(usize, usize)| s < e && hevc_type(data[s]) >= NAL_RPU;
+        let Some(first) = units.iter().position(dolby) else {
             return;
         };
-        let max = if annexb || self.length_size >= 4 {
-            u32::MAX as usize
-        } else {
-            (1usize << (8 * self.length_size)) - 1
-        };
-
-        // Fast in-place path for length-prefixed access units (MKV/MP4): keep all leading
-        // base-layer NALs untouched in `data` and compact only from `first_mod` onward.
-        if !annexb {
-            let ls = self.length_size;
-            let mut w = nals[first_mod].0 - ls;
-            let mut overflow_from = None;
-            for (idx, &(s, e)) in nals.iter().enumerate().skip(first_mod) {
-                if s >= e {
-                    continue;
-                }
-                let nal = &data[s..e];
-                match nal_type(nal) {
-                    Some(NAL_EL) => {
-                        self.el_dropped += 1;
-                    }
-                    Some(NAL_RPU) => {
-                        let replaced = match convert_rpu(nal, &mut self.seq) {
-                            Ok(Some(n)) if n.len() <= max => {
-                                self.converted += 1;
-                                Some(n)
-                            }
-                            Ok(_) => None,
-                            Err(_) => {
-                                self.failed += 1;
-                                None
-                            }
-                        };
-                        let unit_len = replaced.as_ref().map_or(e - s, Vec::len);
-                        let need = ls + unit_len;
-                        // Ensure writing won't overwrite any subsequent unread NAL.
-                        let limit = nals.get(idx + 1).map_or(data.len(), |&(ns, _)| ns - ls);
-                        if w + need > limit {
-                            // Rare case: rewritten RPU expanded past the next NAL's start.
-                            let mut tail = Vec::with_capacity(data.len() - w + need);
-                            let unit = replaced.as_deref().unwrap_or(&data[s..e]);
-                            write_len_prefix(&mut tail, ls, unit.len());
-                            tail.extend_from_slice(unit);
-                            overflow_from = Some((idx + 1, tail));
-                            break;
-                        }
-                        if let Some(new_rpu) = replaced {
-                            write_len_prefix_at(&mut data[w..w + ls], new_rpu.len());
-                            data[w + ls..w + need].copy_from_slice(&new_rpu);
-                        } else if w != s - ls {
-                            data.copy_within(s - ls..e, w);
-                        }
-                        w += need;
-                    }
-                    _ => {
-                        let span = e - (s - ls);
-                        if w != s - ls {
-                            data.copy_within(s - ls..e, w);
-                        }
-                        w += span;
-                    }
-                }
-            }
-            if let Some((next_idx, mut tail)) = overflow_from {
-                for &(s, e) in &nals[next_idx..] {
-                    if s >= e {
-                        continue;
-                    }
-                    let nal = &data[s..e];
-                    let new;
-                    let unit: &[u8] = match nal_type(nal) {
-                        Some(NAL_EL) => {
-                            self.el_dropped += 1;
-                            continue;
-                        }
-                        Some(NAL_RPU) => match convert_rpu(nal, &mut self.seq) {
-                            Ok(Some(n)) if n.len() <= max => {
-                                self.converted += 1;
-                                new = n;
-                                &new
-                            }
-                            Ok(_) => nal,
-                            Err(_) => {
-                                self.failed += 1;
-                                nal
-                            }
-                        },
-                        _ => nal,
-                    };
-                    write_len_prefix(&mut tail, ls, unit.len());
-                    tail.extend_from_slice(unit);
-                }
-                data.truncate(w);
-                data.extend_from_slice(&tail);
-            } else {
-                data.truncate(w);
-            }
-            return;
-        }
-
-        // Annex B path (start codes).
-        let mut out = Vec::with_capacity(data.len());
-        for (s, e) in nals {
-            if s >= e {
-                continue;
-            }
-            let nal = &data[s..e];
+        let mut tail = Vec::new();
+        for &(s, e) in units[first..].iter().filter(|(s, e)| s < e) {
+            let mut unit = &data[s..e];
             let new;
-            let unit: &[u8] = match nal_type(nal) {
-                Some(NAL_EL) => {
+            match hevc_type(unit[0]) {
+                NAL_EL => {
                     self.el_dropped += 1;
                     continue;
                 }
-                Some(NAL_RPU) => match convert_rpu(nal, &mut self.seq) {
-                    Ok(Some(n)) if n.len() <= max => {
+                NAL_RPU => match convert_rpu(unit, &mut self.seq) {
+                    Ok(Some(rpu)) => {
                         self.converted += 1;
-                        new = n;
-                        &new
+                        new = rpu;
+                        unit = &new;
                     }
-                    Ok(_) => nal,
-                    Err(_) => {
-                        self.failed += 1;
-                        nal
-                    }
+                    Ok(None) => {}
+                    Err(_) => self.failed += 1,
                 },
-                _ => nal,
-            };
-            out.extend_from_slice(&[0, 0, 0, 1]);
-            out.extend_from_slice(unit);
+                _ => {}
+            }
+            if start_codes {
+                tail.extend_from_slice(&[0, 0, 0, 1]);
+            } else {
+                tail.extend_from_slice(&(unit.len() as u32).to_be_bytes()[4 - ls..]);
+            }
+            tail.extend_from_slice(unit);
         }
-        *data = out;
-    }
-}
-
-#[inline]
-fn write_len_prefix(out: &mut Vec<u8>, length_size: usize, len: usize) {
-    let n = len as u64;
-    for i in (0..length_size).rev() {
-        out.push((n >> (8 * i)) as u8);
-    }
-}
-
-#[inline]
-fn write_len_prefix_at(dst: &mut [u8], len: usize) {
-    let n = len as u64;
-    let ls = dst.len();
-    for (idx, b) in dst.iter_mut().enumerate() {
-        *b = (n >> (8 * (ls - 1 - idx))) as u8;
+        let keep = match first {
+            0 => 0,
+            n => units[n - 1].1,
+        };
+        data.truncate(keep);
+        data.extend_from_slice(&tail);
     }
 }
 
@@ -1058,40 +766,6 @@ pub(crate) mod tests {
         // The CRC-32/MPEG-2 check value.
         assert_eq!(crc32_mpeg2(b"123456789"), 0x0376_E6E7);
         assert_eq!(crc32_mpeg2(b""), 0xFFFF_FFFF);
-    }
-
-    #[test]
-    fn emulation_prevention_round_trips() {
-        let raw = [0, 0, 0, 0, 0, 1, 0, 0, 2, 0, 0, 3, 0, 0, 4, 0, 0];
-        let esc = escape(&raw);
-        assert_eq!(
-            esc,
-            [0, 0, 3, 0, 0, 3, 0, 1, 0, 0, 3, 2, 0, 0, 3, 3, 0, 0, 4, 0, 0]
-        );
-        assert_eq!(unescape(&esc), raw);
-        // No three-byte start code survives escaping.
-        for w in esc.windows(3) {
-            assert!(!(w[0] == 0 && w[1] == 0 && w[2] <= 2), "{w:?}");
-        }
-    }
-
-    #[test]
-    fn exp_golomb_round_trips() {
-        let mut w = BitWriter::default();
-        for v in [0u64, 1, 2, 3, 7, 8, 255, 65_535, 1 << 31] {
-            w.ue(v);
-        }
-        for v in [0i64, 1, -1, 2, -2, 1000, -1000] {
-            w.se(v);
-        }
-        w.align();
-        let mut r = BitReader::new(&w.out);
-        for v in [0u64, 1, 2, 3, 7, 8, 255, 65_535, 1 << 31] {
-            assert_eq!(r.ue().unwrap(), v);
-        }
-        for v in [0i64, 1, -1, 2, -2, 1000, -1000] {
-            assert_eq!(r.se().unwrap(), v);
-        }
     }
 
     /// The conversion of `rpu` equals the same RPU written as profile 8.1 from the start.

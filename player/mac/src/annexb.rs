@@ -10,8 +10,10 @@
 //! clobber each other), as are access unit delimiters and Dolby Vision's own NAL units, which
 //! it doesn't read.
 
-use shared::codec::nal::{hvcc_bit_depth, split_annexb};
-use shared::codec::DecoderConfig;
+use playback::decoding::{profile, DecoderConfig};
+use shared::codec::bits::{unescape, BitReader};
+use shared::codec::headers::hevc_sps;
+use shared::codec::nal::split_annexb;
 use shared::media::HdrStatic;
 use std::collections::BTreeMap;
 
@@ -81,200 +83,38 @@ impl Family {
     }
 }
 
-/// Strips H.264/HEVC emulation prevention bytes (`00 00 03` -> `00 00`).
-fn rbsp(data: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(data.len());
-    let mut zeros = 0u32;
-    for &b in data {
-        if zeros >= 2 && b == 3 {
-            zeros = 0;
-            continue;
-        }
-        if b == 0 {
-            zeros += 1;
-        } else {
-            zeros = 0;
-        }
-        out.push(b);
-    }
-    out
-}
-
-struct BitReader<'a> {
-    data: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> BitReader<'a> {
-    fn new(data: &'a [u8]) -> Self {
-        Self { data, pos: 0 }
-    }
-
-    fn total_bits(&self) -> usize {
-        self.data.len().saturating_mul(8)
-    }
-
-    fn bit(&mut self) -> Option<u8> {
-        if self.pos >= self.total_bits() {
-            return None;
-        }
-        let byte = self.data[self.pos >> 3];
-        let shift = 7 - (self.pos & 7);
-        self.pos += 1;
-        Some((byte >> shift) & 1)
-    }
-
-    fn bits(&mut self, n: u32) -> Option<u32> {
-        if n > 32 {
-            return None;
-        }
-        let mut v = 0u32;
-        for _ in 0..n {
-            v = (v << 1) | self.bit()? as u32;
-        }
-        Some(v)
-    }
-
-    fn skip(&mut self, n: usize) -> Option<()> {
-        let end = self.pos.checked_add(n)?;
-        if end > self.total_bits() {
-            return None;
-        }
-        self.pos = end;
-        Some(())
-    }
-
-    fn ue(&mut self) -> Option<u32> {
-        let mut zeros = 0u32;
-        while self.bit()? == 0 {
-            zeros += 1;
-            if zeros > 31 {
-                return None;
-            }
-        }
-        if zeros == 0 {
-            return Some(0);
-        }
-        let suffix = self.bits(zeros)? as u64;
-        let val = ((1u64 << zeros) - 1) + suffix;
-        u32::try_from(val).ok()
-    }
-}
-
-/// ITU-T H.265 7.3.3 `profile_tier_level(1, max_sub_layers_minus1)`.
-fn skip_hevc_ptl(r: &mut BitReader, max_sub_layers_minus1: usize) -> Option<()> {
-    r.skip(96)?;
-    let mut sub_profile = [false; 8];
-    let mut sub_level = [false; 8];
-    for i in 0..max_sub_layers_minus1 {
-        sub_profile[i] = r.bit()? != 0;
-        sub_level[i] = r.bit()? != 0;
-    }
-    if max_sub_layers_minus1 > 0 {
-        r.skip((8 - max_sub_layers_minus1) * 2)?;
-    }
-    for i in 0..max_sub_layers_minus1 {
-        if sub_profile[i] {
-            r.skip(88)?;
-        }
-        if sub_level[i] {
-            r.skip(8)?;
-        }
-    }
-    Some(())
-}
-
-/// Parses `(sps_seq_parameter_set_id, Option<max_bit_depth>)` from an HEVC SPS NAL unit.
-fn parse_hevc_sps_id_and_depth(nal: &[u8]) -> Option<(u32, Option<u8>)> {
-    if nal.len() < 3 || (nal[0] & 0x80) != 0 || ((nal[0] >> 1) & 0x3f) != 33 {
-        return None;
-    }
-    let data = rbsp(&nal[2..]);
-    let mut r = BitReader::new(&data);
-    r.skip(4)?; // sps_video_parameter_set_id
-    let max_sub_layers = r.bits(3)? as usize;
-    if max_sub_layers > 6 {
-        return None;
-    }
-    r.bit()?; // sps_temporal_id_nesting_flag
-    skip_hevc_ptl(&mut r, max_sub_layers)?;
-    let sps_id = r.ue()?;
-    if sps_id > 15 {
-        return None;
-    }
-    let depth = (|| -> Option<u8> {
-        let chroma_format_idc = r.ue()?;
-        if chroma_format_idc == 3 {
-            r.bit()?; // separate_colour_plane_flag
-        }
-        r.ue()?; // pic_width_in_luma_samples
-        r.ue()?; // pic_height_in_luma_samples
-        if r.bit()? != 0 {
-            for _ in 0..4 {
-                r.ue()?;
-            }
-        }
-        let luma_minus8 = r.ue()?;
-        let chroma_minus8 = r.ue()?;
-        Some(8u8.saturating_add(luma_minus8.max(chroma_minus8).min(8) as u8))
-    })();
-    Some((sps_id, depth))
-}
-
-/// Parses the bitstream parameter-set ID of an H.264 SPS/PPS or HEVC VPS/SPS/PPS NAL unit.
-pub fn param_id(f: Family, nal: &[u8]) -> Option<u32> {
+/// The number a parameter set goes by, as pictures and other sets refer to it.
+pub fn param_id(f: Family, nal: &[u8]) -> Option<u64> {
     let &first = nal.first()?;
     if first & 0x80 != 0 {
         return None;
     }
     let ty = f.nal_type(first);
-    match (f, ty) {
+    let header = match f {
+        Family::H264 => 1,
+        Family::Hevc => 2,
+    };
+    let data = unescape(nal.get(header..)?);
+    let mut r = BitReader::new(&data);
+    let (id, most) = match (f, ty) {
         (Family::H264, 7) => {
-            if nal.len() < 5 {
-                return None;
-            }
-            let data = rbsp(&nal[1..]);
-            let mut r = BitReader::new(&data);
             r.skip(24)?; // profile_idc + constraints + level_idc
-            let id = r.ue()?;
-            (id <= 31).then_some(id)
+            (r.ue()?, 31)
         }
-        (Family::H264, 8) => {
-            if nal.len() < 2 {
-                return None;
-            }
-            let data = rbsp(&nal[1..]);
-            let mut r = BitReader::new(&data);
-            let id = r.ue()?;
-            (id <= 255).then_some(id)
-        }
-        (Family::Hevc, 32) => {
-            if nal.len() < 3 {
-                return None;
-            }
-            let data = rbsp(&nal[2..]);
-            let mut r = BitReader::new(&data);
-            r.bits(4)
-        }
-        (Family::Hevc, 33) => parse_hevc_sps_id_and_depth(nal).map(|(id, _)| id),
-        (Family::Hevc, 34) => {
-            if nal.len() < 3 {
-                return None;
-            }
-            let data = rbsp(&nal[2..]);
-            let mut r = BitReader::new(&data);
-            let id = r.ue()?;
-            (id <= 63).then_some(id)
-        }
-        _ => None,
-    }
+        (Family::H264, 8) => (r.ue()?, 255),
+        (Family::Hevc, 32) => (r.bits(4)?, 15),
+        (Family::Hevc, 33) => (hevc_sps(nal)?.id, 15),
+        (Family::Hevc, 34) => (r.ue()?, 63),
+        _ => return None,
+    };
+    (id <= most).then_some(id)
 }
 
 /// Key within a parameter-set slot: parsed bitstream ID when available, else raw bytes so
 /// synthetic/truncated sets still deduplicate deterministically.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum ParamKey {
-    Id(u32),
+    Id(u64),
     Raw(Vec<u8>),
 }
 
@@ -384,18 +224,22 @@ pub fn length_prefixed_has_irap(f: Family, lp: &[u8]) -> bool {
 pub fn hevc_bit_depth(params: &[Vec<u8>]) -> Option<u8> {
     params
         .iter()
-        .filter_map(|nal| parse_hevc_sps_id_and_depth(nal).and_then(|(_, depth)| depth))
+        .filter_map(|nal| hevc_sps(nal)?.bit_depth)
         .max()
 }
 
 /// True when an HEVC stream requires a 10-bit pixel buffer (`x420`) rather than 8-bit (`420v`).
-/// Checks Dolby Vision MIME, Main 10 / HDR10 profiles, HDR colour/metadata, SPS bit depth > 8,
-/// and raw hvcC bit depth > 8 when present.
+/// Checks Dolby Vision MIME, Main 10 / HDR10 profiles, HDR colour/metadata and SPS bit depth.
 pub fn hevc_ten_bit(cfg: &DecoderConfig, params: Option<&[Vec<u8>]>) -> bool {
     if Family::of(cfg.mime) != Some(Family::Hevc) {
         return false;
     }
-    if cfg.mime == "video/dolby-vision" || matches!(cfg.profile, Some(0x02 | 0x1000)) {
+    if cfg.mime == "video/dolby-vision"
+        || matches!(
+            cfg.profile,
+            Some(profile::HEVC_MAIN10 | profile::HEVC_MAIN10_HDR10)
+        )
+    {
         return true;
     }
     if cfg
@@ -405,13 +249,7 @@ pub fn hevc_ten_bit(cfg: &DecoderConfig, params: Option<&[Vec<u8>]>) -> bool {
     {
         return true;
     }
-    if params.and_then(hevc_bit_depth).is_some_and(|b| b > 8) {
-        return true;
-    }
-    cfg.csd
-        .iter()
-        .filter_map(|c| hvcc_bit_depth(c))
-        .any(|b| b > 8)
+    params.and_then(hevc_bit_depth).is_some_and(|b| b > 8)
 }
 
 /// Packs SMPTE ST 2086 mastering display colour volume (24 bytes, big-endian) as required by
@@ -538,7 +376,8 @@ impl InFlight {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use shared::codec::nal::hevc_sei_hdr;
+    use shared::codec::bits::{escape, BitWriter};
+    use shared::codec::headers::hevc_picture_hdr;
     use shared::media::{Color, VideoParams};
 
     fn au(nals: &[&[u8]]) -> Vec<u8> {
@@ -550,112 +389,58 @@ mod tests {
         v
     }
 
-    struct BitWriter {
-        bytes: Vec<u8>,
-        cur: u8,
-        used: u8,
+    /// A NAL unit: its header, then what `write` puts in it.
+    fn unit(header: &[u8], write: impl FnOnce(&mut BitWriter)) -> Vec<u8> {
+        let mut w = BitWriter::default();
+        write(&mut w);
+        [header, &w.finish()].concat()
     }
 
-    impl BitWriter {
-        fn new() -> Self {
-            Self {
-                bytes: Vec::new(),
-                cur: 0,
-                used: 0,
-            }
-        }
-        fn bit(&mut self, b: u8) {
-            self.cur = (self.cur << 1) | (b & 1);
-            self.used += 1;
-            if self.used == 8 {
-                self.bytes.push(self.cur);
-                self.cur = 0;
-                self.used = 0;
-            }
-        }
-        fn bits(&mut self, val: u32, n: u32) {
-            for i in (0..n).rev() {
-                self.bit(((val >> i) & 1) as u8);
-            }
-        }
-        fn ue(&mut self, val: u32) {
-            let code = val as u64 + 1;
-            let bits = 64 - code.leading_zeros();
-            for _ in 0..(bits - 1) {
-                self.bit(0);
-            }
-            for i in (0..bits).rev() {
-                self.bit(((code >> i) & 1) as u8);
-            }
-        }
-        fn finish(mut self) -> Vec<u8> {
-            self.bit(1);
-            if self.used > 0 {
-                self.bytes.push(self.cur << (8 - self.used));
-            }
-            self.bytes
-        }
+    fn h264_sps(id: u64, tail: u64) -> Vec<u8> {
+        unit(&[0x67], |w| {
+            w.bits(24, 0x640029); // High, no constraints, level 4.1
+            w.ue(id);
+            w.bits(8, tail);
+        })
     }
 
-    fn h264_sps(id: u32, tail: u8) -> Vec<u8> {
-        let mut w = BitWriter::new();
-        w.bits(100, 8); // High
-        w.bits(0, 8);
-        w.bits(41, 8);
-        w.ue(id);
-        w.bits(tail as u32, 8);
-        let mut nal = vec![0x67];
-        nal.extend_from_slice(&w.finish());
-        nal
+    /// An H.264 or HEVC PPS, by its header.
+    fn pps(header: &[u8], id: u64, sps_id: u64, tail: u64) -> Vec<u8> {
+        unit(header, |w| {
+            w.ue(id);
+            w.ue(sps_id);
+            w.bits(8, tail);
+        })
     }
 
-    fn h264_pps(id: u32, sps_id: u32, tail: u8) -> Vec<u8> {
-        let mut w = BitWriter::new();
-        w.ue(id);
-        w.ue(sps_id);
-        w.bits(tail as u32, 8);
-        let mut nal = vec![0x68];
-        nal.extend_from_slice(&w.finish());
-        nal
+    fn h264_pps(id: u64, sps_id: u64, tail: u64) -> Vec<u8> {
+        pps(&[0x68], id, sps_id, tail)
     }
 
-    fn hevc_vps(id: u32, tail: u8) -> Vec<u8> {
-        let mut w = BitWriter::new();
-        w.bits(id, 4);
-        w.bits(tail as u32, 12);
-        let mut nal = vec![32 << 1, 1];
-        nal.extend_from_slice(&w.finish());
-        nal
+    fn hevc_pps(id: u64, sps_id: u64, tail: u64) -> Vec<u8> {
+        pps(&[34 << 1, 1], id, sps_id, tail)
     }
 
-    fn hevc_sps(id: u32, bit_depth_luma: u8, bit_depth_chroma: u8) -> Vec<u8> {
-        let mut w = BitWriter::new();
-        w.bits(0, 4); // vps_id
-        w.bits(0, 3); // max_sub_layers_minus1 = 0
-        w.bit(1); // temporal_id_nesting_flag
-        w.bits(0, 32);
-        w.bits(0, 32);
-        w.bits(0, 32); // 96-bit PTL
-        w.ue(id);
-        w.ue(1); // chroma_format_idc = 4:2:0
-        w.ue(3840);
-        w.ue(2160);
-        w.bit(0); // conformance_window_flag
-        w.ue(bit_depth_luma.saturating_sub(8) as u32);
-        w.ue(bit_depth_chroma.saturating_sub(8) as u32);
-        let mut nal = vec![33 << 1, 1];
-        nal.extend_from_slice(&w.finish());
-        nal
+    fn hevc_vps(id: u64, tail: u64) -> Vec<u8> {
+        unit(&[32 << 1, 1], |w| {
+            w.bits(4, id);
+            w.bits(12, tail);
+        })
     }
 
-    fn hevc_pps(id: u32, sps_id: u32, tail: u8) -> Vec<u8> {
-        let mut w = BitWriter::new();
-        w.ue(id);
-        w.ue(sps_id);
-        w.bits(tail as u32, 8);
-        let mut nal = vec![34 << 1, 1];
-        nal.extend_from_slice(&w.finish());
-        nal
+    fn hevc_sps(id: u64, bit_depth: u64) -> Vec<u8> {
+        unit(&[33 << 1, 1], |w| {
+            w.bits(8, 1); // vps id 0, one layer, temporal_id_nesting_flag
+            w.bits(32, 0);
+            w.bits(64, 0); // profile, tier and level
+            w.ue(id);
+            w.ue(1); // chroma_format_idc = 4:2:0
+            w.ue(3840);
+            w.ue(2160);
+            w.bit(false); // conformance_window_flag
+            w.ue(bit_depth - 8);
+            w.ue(bit_depth - 8);
+        })
     }
 
     #[test]
@@ -726,14 +511,14 @@ mod tests {
         assert_eq!(param_id(Family::H264, &h264_pps(0, 0, 1)), Some(0));
         assert_eq!(param_id(Family::H264, &h264_pps(12, 5, 1)), Some(12));
         assert_eq!(param_id(Family::Hevc, &hevc_vps(3, 1)), Some(3));
-        assert_eq!(param_id(Family::Hevc, &hevc_sps(2, 10, 10)), Some(2));
+        assert_eq!(param_id(Family::Hevc, &hevc_sps(2, 10)), Some(2));
         assert_eq!(param_id(Family::Hevc, &hevc_pps(7, 2, 1)), Some(7));
     }
 
     #[test]
     fn merge_param_sets_preserves_other_pps_ids_and_order() {
         let vps0 = hevc_vps(0, 1);
-        let sps0 = hevc_sps(0, 10, 10);
+        let sps0 = hevc_sps(0, 10);
         let pps0 = hevc_pps(0, 0, 0x11);
         let pps1 = hevc_pps(1, 0, 0x22);
         let pps1_updated = hevc_pps(1, 0, 0x33);
@@ -820,8 +605,8 @@ mod tests {
             refs: None,
             label: "HEVC".into(),
         };
-        let sps8 = vec![hevc_sps(0, 8, 8)];
-        let sps10 = vec![hevc_sps(0, 10, 10)];
+        let sps8 = vec![hevc_sps(0, 8)];
+        let sps10 = vec![hevc_sps(0, 10)];
         assert_eq!(hevc_bit_depth(&sps8), Some(8));
         assert_eq!(hevc_bit_depth(&sps10), Some(10));
         assert!(!hevc_ten_bit(&base_cfg, Some(&sps8)));
@@ -841,14 +626,6 @@ mod tests {
         let mut m10_cfg = base_cfg.clone();
         m10_cfg.profile = Some(0x02);
         assert!(hevc_ten_bit(&m10_cfg, None));
-        // Raw hvcC record with 10-bit luma depth triggers ten_bit even with Main profile.
-        let mut hvcc10 = vec![0u8; 23];
-        hvcc10[0] = 1;
-        hvcc10[1] = 1; // profile 1
-        hvcc10[17] = 0xFA; // reserved 0xF8 | bitDepthLumaMinus8 = 2 (10-bit)
-        let mut hvcc_cfg = base_cfg.clone();
-        hvcc_cfg.csd = vec![hvcc10];
-        assert!(hevc_ten_bit(&hvcc_cfg, None));
         // H.264 stays 8-bit.
         let mut avc_cfg = base_cfg;
         avc_cfg.mime = "video/avc";
@@ -869,13 +646,10 @@ mod tests {
         let clli = hdr10_content_light_level(&hdr).unwrap();
 
         // Build a synthetic prefix SEI NAL containing payload 137 (mdcv) and 144 (clli)
-        // and verify `shared::codec::nal::hevc_sei_hdr` decodes the exact same values.
-        let mut sei = vec![39 << 1, 1, 137, 24];
-        sei.extend_from_slice(&mdcv);
-        sei.extend_from_slice(&[144, 4]);
-        sei.extend_from_slice(&clli);
-        sei.push(0x80);
-        let parsed = hevc_sei_hdr(&sei).unwrap();
+        // and verify the parser reads the same values back.
+        let body = [&[137, 24][..], &mdcv, &[144, 4], &clli, &[0x80]].concat();
+        let sei = [&[0, 0, 0, 1, 39 << 1, 1][..], &escape(&body)].concat();
+        let parsed = hevc_picture_hdr(&sei).unwrap();
         assert!((parsed.primaries[0].0 - hdr.primaries[0].0).abs() < 1e-4);
         assert!((parsed.primaries[1].1 - hdr.primaries[1].1).abs() < 1e-4);
         assert!((parsed.primaries[2].0 - hdr.primaries[2].0).abs() < 1e-4);

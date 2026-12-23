@@ -235,6 +235,16 @@ pub struct Track {
     pub audio: Option<AudioParams>,
 }
 
+impl Track {
+    /// Many files say what a track is for only in its name ("English SDH", "Forced").
+    pub fn read_name(&mut self) {
+        let name = self.name.to_lowercase();
+        self.forced |= name.contains("forced");
+        self.hearing_impaired |= name.contains("sdh") || name.contains("hearing");
+        self.commentary |= name.contains("comment");
+    }
+}
+
 /// Everything known about an opened file before any packet is read.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct MediaInfo {

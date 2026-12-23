@@ -13,7 +13,7 @@ use super::select::VideoSetup;
 use super::state::{Core, HwToken, Msg};
 use super::Event;
 use crate::platform::{VideoDecoder, VideoOut};
-use shared::codec::nal;
+use shared::codec::headers;
 use shared::error::{Error, Result};
 use shared::media::{Kind, Packet};
 use shared::time::Us;
@@ -155,7 +155,7 @@ struct Lane {
 
 /// HEVC PQ (or unmarked) video made without mastering data: its first keyframe's prefix SEI may
 /// carry it.
-fn wants_sei_hdr(cfg: &shared::codec::DecoderConfig) -> bool {
+fn wants_sei_hdr(cfg: &crate::decoding::DecoderConfig) -> bool {
     cfg.mime == "video/hevc"
         && cfg
             .video
@@ -534,7 +534,7 @@ impl Lane {
     /// filters leave it), for a stream whose container didn't carry it: told to the decoder now,
     /// and kept in the config so a replacement decoder is made with it.
     fn hdr_from_sei(&mut self, data: &[u8]) {
-        let Some(h) = nal::hevc_au_sei_hdr(data, 0) else {
+        let Some(h) = headers::hevc_picture_hdr(data) else {
             return;
         };
         if let Some(v) = self.s.cfg.video.as_mut() {

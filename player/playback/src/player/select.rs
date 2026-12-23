@@ -2,9 +2,10 @@
 
 use super::state::AudioPath;
 use super::TrackInfo;
+use crate::decoding::audio::{audio_options, AudioOption};
+use crate::decoding::{self, build_filters, Filter, FilterKind};
 use crate::platform::{AudioFormat, Platform, VideoDecoder};
-use shared::codec::audio::{audio_options, AudioOption};
-use shared::codec::{self, build_filters, Filter, FilterKind, Transform};
+use shared::codec::{pcm_params, RefCheck, Transform};
 use shared::container::Demuxer;
 use shared::error::{Error, Result};
 use shared::media::{Kind, MediaInfo, Track, TrackId};
@@ -42,10 +43,10 @@ pub(super) struct VideoSetup {
     pub track: TrackId,
     pub decoder: Box<dyn VideoDecoder>,
     pub filters: Vec<Box<dyn Filter>>,
-    pub refs: Option<codec::RefCheck>,
+    pub refs: Option<RefCheck>,
     pub label: String,
     /// What the decoder was made for: a failed one is replaced with another of the same.
-    pub cfg: codec::DecoderConfig,
+    pub cfg: decoding::DecoderConfig,
 }
 
 /// The main video track: the file's default, or its first.
@@ -59,14 +60,14 @@ fn main_video(info: &MediaInfo) -> Option<&Track> {
 /// (`video` makes one, for the same track).
 pub(super) fn video_track(info: &MediaInfo, p: &dyn Platform) -> Option<TrackId> {
     let t = main_video(info)?;
-    let ok = codec::options(t).is_ok_and(|o| o.iter().any(|c| p.supports(c)));
+    let ok = decoding::options(t).is_ok_and(|o| o.iter().any(|c| p.supports(c)));
     ok.then_some(t.id)
 }
 
 /// The main video track with the best decoder the device has for it.
 pub(super) fn video(info: &MediaInfo, p: &dyn Platform) -> Option<Result<VideoSetup>> {
     let t = main_video(info)?;
-    let options = match codec::options(t) {
+    let options = match decoding::options(t) {
         Ok(o) => o,
         Err(e) => return Some(Err(e)),
     };
@@ -116,7 +117,7 @@ pub(super) fn adapt(demux: &mut dyn Demuxer, p: &dyn Platform, prefs: &Prefs) ->
     let mut asks: Vec<(TrackId, Transform, String)> = Vec::new();
     let info = demux.info();
     if let Some(t) = main_video(info) {
-        let best = codec::options(t)
+        let best = decoding::options(t)
             .ok()
             .and_then(|o| o.into_iter().find(|c| p.supports(c)));
         let local = best.is_some_and(|c| {
@@ -141,7 +142,7 @@ pub(super) fn adapt(demux: &mut dyn Demuxer, p: &dyn Platform, prefs: &Prefs) ->
             // Mixed down on the server only when it would send more channels than are heard.
             let kind = match pcm_kind {
                 Transform::AudioPcmMax(n) => {
-                    let all = codec::pcm_params(&t.audio.clone().unwrap_or_default());
+                    let all = pcm_params(&t.audio.clone().unwrap_or_default());
                     if all.channels > n {
                         pcm_kind
                     } else {
@@ -213,7 +214,7 @@ pub(super) fn audio_path(t: &Track, p: &dyn Platform, prefs: &Prefs) -> Result<A
                     if let Some(decoder) = p.audio_decoder(&cfg) {
                         return Ok(AudioPath::Decode {
                             decoder,
-                            filters: shared::codec::build_filters(&cfg.filters),
+                            filters: build_filters(&cfg.filters),
                             label: cfg.label.clone(),
                             cfg: Box::new(cfg),
                         });
@@ -306,7 +307,7 @@ pub(super) fn track_infos(info: &MediaInfo, p: &dyn Platform, prefs: &Prefs) -> 
                     Some(o) => (o.label().to_string(), true),
                     None => (t.codec.label(), false),
                 },
-                Kind::Video => match codec::options(t) {
+                Kind::Video => match decoding::options(t) {
                     Ok(opts) => match opts.iter().find(|c| p.supports(c)) {
                         Some(c) => (c.label.clone(), true),
                         None => (t.codec.label(), false),

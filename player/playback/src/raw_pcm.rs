@@ -1,7 +1,7 @@
 //! Sound that needs no decoder.
 
+use crate::decoding::{audio::encoding, DecoderConfig};
 use crate::platform::{AudioDecoder, AudioFormat, Pcm};
-use shared::codec::{audio::encoding, DecoderConfig};
 use shared::error::Result;
 use shared::time::Us;
 use std::collections::VecDeque;

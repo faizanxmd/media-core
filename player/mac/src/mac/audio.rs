@@ -255,7 +255,7 @@ fn check(st: OSStatus, what: &str) -> Result<()> {
 impl AuOutput {
     /// An output for `f` (16-bit PCM); `max_channels` caps what the device is sent (0: ask it).
     pub fn open(f: &AudioFormat, max_channels: u16) -> Result<AuOutput> {
-        if f.encoding != shared::codec::audio::encoding::PCM_16 {
+        if f.encoding != playback::decoding::audio::encoding::PCM_16 {
             return Err(Error::platform(format!(
                 "CoreAudio: only 16-bit PCM plays here (encoding {})",
                 f.encoding
