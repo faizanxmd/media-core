@@ -350,7 +350,7 @@ impl PoolKey {
     }
 }
 
-/// Idle connections kept at most: a few per film being played is plenty.
+/// Idle connections kept at most to one server: a few per film being played is plenty.
 const POOL_MAX: usize = 8;
 /// An idle connection older than this is dropped: servers close theirs after about as long.
 const POOL_IDLE: Duration = Duration::from_secs(20);
@@ -364,8 +364,9 @@ fn pool() -> std::sync::MutexGuard<'static, Vec<(PoolKey, BufReader<Conn>, Insta
 fn pool_put(key: PoolKey, body: BufReader<Conn>) {
     let mut p = pool();
     p.retain(|(_, _, at)| at.elapsed() < POOL_IDLE);
-    if p.len() >= POOL_MAX {
-        p.remove(0);
+    let mut same = p.iter().enumerate().filter(|(_, (k, _, _))| *k == key);
+    if let (Some((oldest, _)), true) = (same.next(), same.count() + 1 >= POOL_MAX) {
+        p.remove(oldest);
     }
     p.push((key, body, Instant::now()));
 }
@@ -734,6 +735,28 @@ mod tests {
         assert_eq!(remembered(&url.host, url.port), None);
         assert_eq!(remembered(&url.host, url.port), Some(at));
         assert_eq!(remembered(&url.host, url.port + 1), None);
+    }
+
+    #[test]
+    fn one_servers_idle_connections_never_push_out_anothers() {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = server.local_addr().unwrap();
+        let key = |host: &str| PoolKey {
+            tls: false,
+            host: host.into(),
+            port: at.port(),
+        };
+        let put = |host: &str| {
+            let sock = TcpStream::connect(at).unwrap();
+            pool_put(key(host), BufReader::new(Conn::Plain(sock)));
+        };
+        put("quiet.invalid");
+        for _ in 0..POOL_MAX + 3 {
+            put("busy.invalid");
+        }
+        let idle = |host: &str| pool().iter().filter(|(k, _, _)| *k == key(host)).count();
+        assert_eq!(idle("quiet.invalid"), 1);
+        assert_eq!(idle("busy.invalid"), POOL_MAX);
     }
 
     #[test]
