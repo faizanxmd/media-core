@@ -77,4 +77,5 @@ jobs:
           path: |
             apps/mac/build/Media-Core-macOS.dmg
             apps/mac/build/Media-Core-macOS.zip
+          retention-days: 14
           if-no-files-found: error
