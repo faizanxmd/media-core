@@ -18,11 +18,12 @@ class ProgressTest {
     private fun watch(owner: Viewer) = store.forViewer(owner, film()).optJSONObject("watch")
 
     @Test fun homeCacheRequiresBothThePairingAndTheProfile() {
-        assertFalse(river.ownsHome(JSONObject()))
-        val saved = JSONObject(river.stampHome(JSONObject()).toString())
-        assertTrue(river.ownsHome(saved))
-        assertFalse(sky.ownsHome(saved))
-        assertFalse(other.ownsHome(saved))
+        assertNull(river.openHome("{}"))
+        val saved = river.sealHome(Api.Answer("{\"a\":\n1}", "\"tag\""))
+        assertEquals("{\"a\":\n1}", river.openHome(saved)?.text)
+        assertEquals("\"tag\"", river.openHome(saved)?.tag)
+        assertNull(sky.openHome(saved))
+        assertNull(other.openHome(saved))
     }
 
     @Test fun downloadedWatchIsPrivateAndDoesNotOverwritePendingProgress() {

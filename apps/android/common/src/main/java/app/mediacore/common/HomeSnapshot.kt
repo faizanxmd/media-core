@@ -5,32 +5,33 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
-/** Home includes watch history. Check ownership both on disk and after requests complete. */
-class HomeSnapshot private constructor(val home: Home, val text: String, val owner: Viewer) {
+/**
+ * Home as the server sent it. It includes watch history, so whose it is is checked both on disk and after requests
+ * complete. On disk: whose it is and the server's name for this answer (its ETag), a line each, then the answer.
+ */
+class HomeSnapshot private constructor(val home: Home, val owner: Viewer, private val answer: Api.Answer) {
     companion object {
         suspend fun restore(cache: File): HomeSnapshot? = withContext(Dispatchers.IO) {
             val owner = Api.viewer()
-            runCatching {
-                val text = cache.readText()
-                val data = JSONObject(text)
-                if (owner.ownsHome(data)) HomeSnapshot(Home.parse(data), text, owner) else null
-            }.getOrNull()
+            runCatching { owner.openHome(cache.readText())?.let { read(it, owner) } }.getOrNull()
         }
 
-        suspend fun refresh(cache: File, previous: String?): HomeSnapshot? {
+        /** The server's Home, or null when it is what [previous] already says. */
+        suspend fun refresh(cache: File, previous: HomeSnapshot?): HomeSnapshot? {
             Api.settled()
             if (Api.base.isEmpty()) Api.discover() ?: throw java.io.IOException(Api.unreachable)
             val owner = Api.viewer()
             Offline.sync(owner)
             if (owner != Api.viewer()) return null
-            val data = Api.get("/api/v1/home", owner)
+            val last = previous?.takeIf { it.owner == owner }?.answer
+            val answer = Api.getUnless("/api/v1/home", owner, last?.tag.orEmpty()) ?: return null
+            if (answer.text == last?.text || owner != Api.viewer()) return null
             return withContext(Dispatchers.IO) {
-                val text = owner.stampHome(data).toString()
-                if (text == previous || owner != Api.viewer()) return@withContext null
-                val result = HomeSnapshot(Home.parse(data), text, owner)
-                runCatching { cache.writeText(text) }
-                result
+                read(answer, owner).also { runCatching { cache.writeText(owner.sealHome(answer)) } }
             }
         }
+
+        private fun read(answer: Api.Answer, owner: Viewer) =
+            HomeSnapshot(Home.parse(JSONObject(answer.text)), owner, answer)
     }
 }

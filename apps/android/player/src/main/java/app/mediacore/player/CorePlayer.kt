@@ -59,6 +59,7 @@ class CorePlayer(
     private val opener = Executors.newSingleThreadExecutor { r -> Thread(r, "core-open") }
 
     private var items: List<MediaItem> = emptyList()
+    private var resting: List<MediaItemData> = emptyList() // [items] as they are while not open: the state is asked for often
     private var index = 0
     private var prepared = false
     private var playWhenReady = false
@@ -180,7 +181,7 @@ class CorePlayer(
             .setCurrentCues(cues)
             .setNewlyRenderedFirstFrame(firstFrame)
         if (items.isNotEmpty()) {
-            b.setPlaylist(items.mapIndexed { i, item -> itemData(i, item, s) })
+            b.setPlaylist(resting.toMutableList().also { if (s != null) it[index] = itemData(index, items[index], s) })
                 .setCurrentMediaItemIndex(index)
                 .setContentPositionMs(PositionSupplier { positionUs() / 1000 })
                 .setContentBufferedPositionMs(PositionSupplier { bufferedUs() / 1000 })
@@ -191,15 +192,14 @@ class CorePlayer(
         return b.build()
     }
 
-    private fun itemData(i: Int, item: MediaItem, s: Session?): MediaItemData {
-        val here = i == index && s != null
-        return MediaItemData.Builder("$i/${item.mediaId}")
+    /** What the player says of an item; [s] when it is the one open. */
+    private fun itemData(i: Int, item: MediaItem, s: Session?): MediaItemData =
+        MediaItemData.Builder("$i/${item.mediaId}")
             .setMediaItem(item)
             .setIsSeekable(true)
-            .setDurationUs(if (here) s!!.durationUs else C.TIME_UNSET)
-            .apply { if (here) s!!.tracks?.let { setTracks(it.tracks(s.video, s.audio, s.text)) } }
+            .setDurationUs(s?.durationUs ?: C.TIME_UNSET)
+            .apply { s?.tracks?.let { setTracks(it.tracks(s.video, s.audio, s.text)) } }
             .build()
-    }
 
     private fun positionUs(): Long {
         val s = session ?: return restingUs
@@ -220,6 +220,7 @@ class CorePlayer(
     override fun handleSetMediaItems(mediaItems: MutableList<MediaItem>, startIndex: Int, startPositionMs: Long): ListenableFuture<*> {
         closeSession()
         items = mediaItems.toList()
+        resting = items.mapIndexed { i, item -> itemData(i, item, null) }
         index = if (startIndex == C.INDEX_UNSET) 0 else startIndex.coerceIn(0, (items.size - 1).coerceAtLeast(0))
         restingUs = if (startPositionMs == C.TIME_UNSET) 0 else startPositionMs * 1000
         ended = false

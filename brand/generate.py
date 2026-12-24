@@ -81,7 +81,7 @@ def quality_badges(write):
 def generate(write):
     quality_badges(write)
     for scene in sorted((ROOT / "brand/profiles").glob("*.svg")):
-        write(ANDROID / "phone/src/main/res/drawable-nodpi" / f"profile_{scene.stem}.png", raster(scene.read_text(), 384))
+        write(ANDROID / "phone/src/main/res/drawable-nodpi" / f"profile_{scene.stem}.webp", raster(scene.read_text(), 384))
     for name, palette in PALETTE.items():
         key = name.lower().replace(" ", "_")
         mark, word = artwork(palette)
@@ -91,9 +91,8 @@ def generate(write):
         assert holes == 10
         for prefix, image in (("horizon", raster(mark, 256)), ("studio", raster(word, 1497)),
                               ("lens", raster(lens, 840))):
-            filename = f"{prefix}_{key}.png"
-            write(RES / "drawable-nodpi" / filename, image)
-            write(MAC / "Sources/MediaCore/Brand" / filename, image)
+            write(RES / "drawable-nodpi" / f"{prefix}_{key}.webp", image)
+            write(MAC / "Sources/MediaCore/Brand" / f"{prefix}_{key}.png", image)
 
         inside = mark.split(">", 1)[1].rsplit("</svg>", 1)[0]
         dock = raster(DOCK.replace("<!-- Horizon -->", inside), 1024)
@@ -144,6 +143,8 @@ if __name__ == "__main__":
             path.parent.mkdir(parents=True, exist_ok=True)
             if isinstance(content, bytes):
                 path.write_bytes(content)
+            elif path.suffix == ".webp":  # the same pixels in two thirds of the bytes
+                content.save(path, lossless=True, quality=100, method=6, exact=True)
             else:
                 content.save(path, optimize=True)
 

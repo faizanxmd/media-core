@@ -445,6 +445,16 @@ object Api {
         Request.Builder().url(b + path).tag(Viewer::class.java, owner).build()
     }
 
+    /** What the server said, and its name for exactly this answer ("" from a server that gives none). */
+    class Answer(val text: String, val tag: String)
+
+    /** Like [get], as text; null when the server's answer is still the one it called [tag]. */
+    suspend fun getUnless(path: String, owner: Viewer, tag: String): Answer? {
+        fun ask(b: String) = Request.Builder().url(b + path).tag(Viewer::class.java, owner)
+            .apply { if (tag.isNotEmpty()) header("If-None-Match", tag) }.build()
+        return reach { b -> read(ask(b)) }
+    }
+
     /** A list of films or shows, parsed away from the UI thread. */
     suspend fun items(path: String): List<Item> {
         val j = get(path)
@@ -459,18 +469,24 @@ object Api {
             .post(body.toString().toRequestBody("application/json".toMediaType())).build()
     }
 
-    private suspend fun call(build: (String) -> Request): JSONObject {
+    private suspend fun call(build: (String) -> Request): JSONObject = reach { b ->
+        withContext(Dispatchers.IO) { JSONObject(read(build(b))?.text.orEmpty()) }
+    }
+
+    /** Asks at the address we have, and once more after looking for the server again. */
+    private suspend fun <T> reach(ask: suspend (String) -> T): T {
         if (base.isEmpty()) discover() ?: throw IOException(unreachable)
         return try {
-            exec(build(base))
+            ask(base)
         } catch (e: IOException) {
             discover() ?: throw IOException(unreachable)
-            exec(build(base))
+            ask(base)
         }
     }
 
-    private suspend fun exec(req: Request): JSONObject = withContext(Dispatchers.IO) {
+    private suspend fun read(req: Request): Answer? = withContext(Dispatchers.IO) {
         http.newCall(req).execute().use { r ->
+            if (r.code == 304) return@use null
             val s = r.body?.string() ?: ""
             if (!r.isSuccessful) {
                 val j = runCatching { JSONObject(s) }.getOrNull()
@@ -479,7 +495,7 @@ object Api {
                 val msg = j?.optString("message").orEmpty().ifEmpty { code }
                 throw ServerError(msg.ifEmpty { "HTTP ${r.code}" })
             }
-            JSONObject(s)
+            Answer(s, r.header("ETag").orEmpty())
         }
     }
 

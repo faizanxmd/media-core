@@ -28,13 +28,13 @@ abstract class AppState<S : Any>(first: S, private val prefsName: String) {
 
     var home by mutableStateOf<Home?>(null)
         private set
-    private var homeText: String? = null // what [home] was read from: an identical answer changes nothing on screen
+    private var last: HomeSnapshot? = null // what [home] came from: an identical answer changes nothing on screen
 
     private fun homeFile(ctx: Context) = File(ctx.cacheDir, "home.json")
 
     private fun take(snapshot: HomeSnapshot) {
         if (snapshot.owner != Api.viewer()) return // another profile was picked meanwhile
-        homeText = snapshot.text
+        last = snapshot
         home = snapshot.home
     }
 
@@ -46,13 +46,13 @@ abstract class AppState<S : Any>(first: S, private val prefsName: String) {
 
     /** Asks the server for Home. Throws when it doesn't answer. */
     suspend fun loadHome(ctx: Context) {
-        HomeSnapshot.refresh(homeFile(ctx), homeText)?.let(::take)
+        HomeSnapshot.refresh(homeFile(ctx), last)?.let(::take)
     }
 
     /** Drops everything that belonged to the last profile or server. */
     open fun forget(ctx: Context) {
         home = null
-        homeText = null
+        last = null
         homeFile(ctx).delete()
     }
 

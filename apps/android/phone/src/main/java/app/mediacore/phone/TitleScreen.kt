@@ -225,7 +225,7 @@ private fun Head(
     val remaining = timeLeft(target)
     val len = main.durMs.takeIf { it > 0 } ?: ((meta?.runtime ?: 0) * 60000L)
     val facts = listOfNotNull(main.displayYear.takeIf { it > 0 }?.toString(),
-        if (show) "${main.seasons.size} seasons" else len.takeIf { it > 0 }?.let(::hm),
+        if (show) main.seasons.size.let { n -> if (n == 1) "1 season" else "$n seasons" } else len.takeIf { it > 0 }?.let(::hm),
         meta?.genres?.firstOrNull())
     Column {
         // One continuous image behind the header, title, facts and playback controls.

@@ -6,8 +6,11 @@ import java.util.UUID
 /** A local pairing identifier survives address changes. It never goes on the wire. */
 data class Viewer(val server: String, val profile: String) {
     internal val prefix get() = "v2/$server/$profile/"
-    internal fun stampHome(data: JSONObject): JSONObject = data.put("_viewer", prefix)
-    internal fun ownsHome(data: JSONObject) = data.optString("_viewer") == prefix
+    internal fun sealHome(answer: Api.Answer) = "$prefix\n${answer.tag}\n${answer.text}"
+
+    /** What [sealHome] kept, if it was this viewer's. */
+    internal fun openHome(kept: String): Api.Answer? =
+        kept.split('\n', limit = 3).takeIf { it.size == 3 && it[0] == prefix }?.let { Api.Answer(it[2], it[1]) }
 }
 
 /** Created once per player, before asynchronous delivery can reorder reports. */
