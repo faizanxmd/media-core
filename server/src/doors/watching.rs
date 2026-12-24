@@ -39,6 +39,9 @@ pub fn shows(ask: &Ask) -> Answer {
     })
 }
 
+/// How many of the films under "continue watching" are made ready while someone is at Home.
+const READY_AT_HOME: usize = 2;
+
 pub fn home(ask: &Ask) -> Answer {
     look_for_news(ask.app);
     from_library(ask, "home", || {
@@ -48,6 +51,10 @@ pub fn home(ask: &Ask) -> Answer {
             Some(p) => ask.app.library.continue_watching_for_app(&p, 40)?,
             None => vec![],
         };
+        // Most likely played next, and straight from here: Play then has nothing to fetch first.
+        for film in going_on.iter().take(READY_AT_HOME) {
+            ask.core.make_ready(film.s("id"));
+        }
         let mut recent: Vec<_> = movies.iter().chain(&shows).collect();
         recent.sort_by(|a, b| b.n("added").total_cmp(&a.n("added")));
         let recent: Vec<Value> = recent.into_iter().take(20).cloned().collect();

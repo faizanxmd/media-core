@@ -103,6 +103,12 @@ fn item_page_warms_play_scrub_report_and_continue_watching() {
     let home = get(api, "/api/v1/home", Some(KEY)).json();
     let cont = home.get("continue").unwrap().arr();
     assert_eq!(cont.len(), 1, "{}", home.to_json());
+    // And its file is parsed meanwhile: Play is one press away.
+    let t = Instant::now();
+    while !core.is_warm(&e2) {
+        assert!(t.elapsed() < Duration::from_secs(10), "not made ready");
+        std::thread::sleep(Duration::from_millis(20));
+    }
     assert_eq!(cont[0].s("id"), e2);
     let show = get(
         api,

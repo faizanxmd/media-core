@@ -65,7 +65,8 @@ pub(crate) fn connection(shared: Arc<Shared>, sock: TcpStream) {
     let how = res.as_ref().map(|_| ()).map_err(|e| e.to_string());
     if shared.log {
         let how = how.as_ref().map_or_else(|e| e.as_str(), |()| "done");
-        eprintln!("core-engine: {peer:?} {how}");
+        let peer = peer.map_or_else(|| "someone".to_string(), |p| p.to_string());
+        eprintln!("core-engine: {peer} {how}");
     }
     journal.plays.closed(id, how);
     let film = shared.connection_ended(id);
