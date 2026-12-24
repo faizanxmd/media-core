@@ -21,7 +21,8 @@ let tick = 0;
 setInterval(() => {
   if (!signed || document.hidden) return;
   tick++;
-  loadJobs().catch(() => {});
+  // Every 2 s while something downloads, every 10 s to notice that something does.
+  if (running.size || tick % 5 === 0) loadJobs().catch(() => {});
   if (tick % 2 === 0) pollDevices().then(() => { if (page.name === 'settings') paintDevices(); }).catch(() => {});
   if (tick % 3 === 0) loadStrip().catch(() => {});
   if (tick % 15 === 0) { loadTools().catch(() => {}); if (page.name === 'titles' && !$('modal').open) loadLibrary().catch(() => {}); }

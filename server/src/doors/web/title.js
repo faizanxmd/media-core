@@ -93,16 +93,6 @@ function sourceLine(d) {
   if (hasLoc(f, 'torbox_remote')) return '<span class="pill cloud">Cloud · Ready to stream</span>';
   return '<span class="pill warn">Unavailable</span>';
 }
-function fileFacts(f) {
-  const i = f?.info || {};
-  return [
-    ['Picture', esc([i.res, shortHdr(i.hdr) || (i.res ? 'SDR' : '')].filter(Boolean).join(' ') || '—')],
-    ['Audio', esc(i.tracks?.[0] || i.audio || '—')],
-    ['Bitrate', i.mbps ? `${i.mbps} Mb/s` : '—'],
-    ['Aspect ratio', esc(aspect(i) || '—')],
-    ['Size', f?.size ? bytes(f.size) : '—'],
-  ];
-}
 function copyLabel(e, f) {
   if (e.label && e.label !== 'Default') return e.label;
   const i = f?.info || {};

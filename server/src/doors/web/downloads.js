@@ -7,14 +7,26 @@ const running = new Set();
 function track(j) { if (j?.id && j.state !== 'done' && j.state !== 'failed' && j.state !== 'cancelled') running.add(j.id); }
 const jobName = j => (j.title || 'Download') + (j.year ? ` (${j.year})` : '') + (j.season ? ` · S${pad(j.season)}${j.episode ? 'E' + pad(j.episode) : ''}` : '');
 const pct = j => j.total_bytes ? Math.min(100, j.done_bytes * 100 / j.total_bytes) : 0;
+// Which titles have a name, and which downloads belong to a title: looked up once for every list the server sends.
+let named = { titles: null, byName: null }, jobsBy = { titles: null, jobs: null, byTitle: null };
+const into = (map, key, value) => map.has(key) ? map.get(key).push(value) : map.set(key, [value]);
 // The title a download belongs to, by its name and year.
 function titleOfJob(j) {
-  const n = norm(j.title);
-  if (!n) return null;
-  return titles.find(t => t.kind === (j.season ? 'show' : 'movie') && norm(t.title) === n && (!j.year || !t.year || t.year === j.year))
-    || titles.find(t => norm(t.title) === n) || null;
+  if (named.titles !== titles) {
+    named = { titles, byName: new Map() };
+    for (const t of titles) into(named.byName, norm(t.title), t);
+  }
+  const n = norm(j.title), same = n && named.byName.get(n);
+  if (!same) return null;
+  return same.find(t => t.kind === (j.season ? 'show' : 'movie') && (!j.year || !t.year || t.year === j.year)) || same[0];
 }
-const jobsOf = t => jobs.filter(j => titleOfJob(j) === t);
+function jobsOf(t) {
+  if (jobsBy.titles !== titles || jobsBy.jobs !== jobs) {
+    jobsBy = { titles, jobs, byTitle: new Map() };
+    for (const j of jobs) into(jobsBy.byTitle, titleOfJob(j), j);
+  }
+  return jobsBy.byTitle.get(t) || [];
+}
 let pollNumber = 0, lastApplied = 0;
 async function loadJobs() {
   const poll = ++pollNumber;
