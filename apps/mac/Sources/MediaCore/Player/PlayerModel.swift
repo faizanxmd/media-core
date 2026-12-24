@@ -365,16 +365,16 @@ final class PlayerModel: ObservableObject, RustPlayerDelegate {
 
     /// Setting a published value redraws the window even when it is the same value, so it is only
     /// set when it differs: a paused film redraws nothing.
-    private func set<T: Equatable>(_ key: ReferenceWritableKeyPath<PlayerModel, T>, _ value: T) {
+    private func show<T: Equatable>(_ key: ReferenceWritableKeyPath<PlayerModel, T>, _ value: T) {
         if self[keyPath: key] != value { self[keyPath: key] = value }
     }
 
     private func tick() {
         if let s = rustPlayer.snapshot() {
-            if scrubMs == nil { set(\.positionMs, s.position_us / 1000) }
-            if s.duration_us > 0 { set(\.durationMs, s.duration_us / 1000) }
-            set(\.bufferedMs, s.buffered_us / 1000)
-            set(\.playing, s.playing)
+            if scrubMs == nil { show(\.positionMs, s.position_us / 1000) }
+            if s.duration_us > 0 { show(\.durationMs, s.duration_us / 1000) }
+            show(\.bufferedMs, s.buffered_us / 1000)
+            show(\.playing, s.playing)
         }
         if playing, Date().timeIntervalSince(lastReport) > 10 { report(ended: false) }
         if Date().timeIntervalSince(lastDiag) > 30 { sendDiag() }
