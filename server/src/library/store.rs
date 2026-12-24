@@ -233,7 +233,8 @@ impl Stored for Episode {
 pub(super) fn episodes_of(c: &Connection, id: &str) -> Result<Vec<Episode>> {
     many(
         c,
-        "WHERE kind = 'episode' AND (show_id = ?1 OR parent_id = ?1)
+        // "+": found by its show. The index on kind would go through every episode there is.
+        "WHERE +kind = 'episode' AND (show_id = ?1 OR parent_id = ?1)
          ORDER BY season_num = 0, season_num, episode_num, sort_key, rowid",
         [id],
     )
@@ -399,7 +400,7 @@ pub(super) fn ensure_episode(
     episode: i32,
     title: &str,
 ) -> Result<Title> {
-    let rest = "WHERE kind = 'episode' AND parent_id = ?1 AND episode_num = ?2
+    let rest = "WHERE +kind = 'episode' AND parent_id = ?1 AND episode_num = ?2
          ORDER BY rowid LIMIT 1";
     if let Some(t) = one(c, rest, params![season.id, episode])? {
         return Ok(t);
