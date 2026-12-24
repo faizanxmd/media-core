@@ -99,14 +99,9 @@ impl ScrubPictures {
 
     /// What is being made, what waits and what went wrong, for the playback health page.
     pub fn report(&self) -> Value {
-        let mut on_disk = HashMap::new();
-        let folder = self.dir.iter().map(|d| d.join("thumbs"));
-        for entry in folder.flat_map(std::fs::read_dir).flatten().flatten() {
-            let path = entry.path();
-            if path.extension().is_some_and(|e| e == "part") {
-                on_disk.extend(unfinished::progress(&path).map(|p| (p.file_id.clone(), p)));
-            }
-        }
+        let begun = self.dir.as_deref().map_or_else(Vec::new, unfinished::all);
+        let mut on_disk: HashMap<_, _> =
+            begun.into_iter().map(|p| (p.file_id.clone(), p)).collect();
         let notes = lock(&self.notes).clone();
         let known = notes.into_iter().map(|(id, note)| {
             let progress = on_disk.remove(&id);

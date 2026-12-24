@@ -136,6 +136,14 @@ pub struct Progress {
     pub saved_at: Option<i64>,
 }
 
+/// How far each unfinished strip is.
+pub fn all(v2_dir: &Path) -> Vec<Progress> {
+    let entries = std::fs::read_dir(v2_dir.join("thumbs"));
+    let paths = entries.into_iter().flatten().flatten().map(|e| e.path());
+    let parts = paths.filter(|p| p.extension().is_some_and(|e| e == "part"));
+    parts.filter_map(|p| progress(&p)).collect()
+}
+
 /// How far the unfinished strip at `path` is; None when there is none.
 pub fn progress(path: &Path) -> Option<Progress> {
     let (file_id, total, pictures) = open(path)?;

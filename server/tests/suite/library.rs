@@ -1045,7 +1045,7 @@ fn audit_show(s: &Setup, local: bool) -> Value {
     };
     let db = &s.core.app().library;
     db.sync_torbox_torrents(&[t], &Default::default()).unwrap();
-    let shows = db.shelf(Some("default"), TitleKind::Show, None).unwrap();
+    let shows = db.shelf(Some("default"), TitleKind::Show).unwrap();
     assert_eq!(shows.len(), 1);
     assert_eq!(shows[0].n("count"), if local { 2. } else { 1. });
     let grid = get(s.api(), "/api/v1/shows", Some(KEY)).json();
@@ -1209,7 +1209,7 @@ fn audit_first_refresh_outage() {
         cfg.torbox_api_base = Some(format!("http://{}", unused.local_addr().unwrap()));
     });
     let on_the_shelf = || {
-        let films = core.app().library.shelf(None, TitleKind::Movie, None);
+        let films = core.app().library.shelf(None, TitleKind::Movie);
         films.unwrap().iter().any(|f| f.s("title_id") == title)
     };
     assert!(on_the_shelf());

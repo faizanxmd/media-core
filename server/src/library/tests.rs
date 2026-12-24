@@ -416,10 +416,7 @@ fn torbox_sync_survives_removal_and_readd_with_a_new_torrent_id() {
     lib.set_thumb_count(&film_file.id, 120).unwrap();
     let r = lib.sync_torbox_torrents(&[], &HashMap::new()).unwrap();
     assert_eq!(r.marked_unavailable, 3);
-    assert!(lib
-        .shelf(Some("pat"), TitleKind::Movie, None)
-        .unwrap()
-        .is_empty());
+    assert!(lib.shelf(Some("pat"), TitleKind::Movie).unwrap().is_empty());
     assert!(lib.continue_watching("pat", 10).unwrap().is_empty());
 
     // Added again: TorBox hands out a new torrent id, the file is the same.
@@ -449,7 +446,7 @@ fn torbox_sync_survives_removal_and_readd_with_a_new_torrent_id() {
     let cw = lib.continue_watching("pat", 10).unwrap();
     assert_eq!(cw.len(), 1);
     assert_eq!(cw[0].state.as_ref().unwrap().pos_ms, 1_800_000);
-    let movies = lib.shelf(Some("pat"), TitleKind::Movie, None).unwrap();
+    let movies = lib.shelf(Some("pat"), TitleKind::Movie).unwrap();
     let m = find(&movies, &film_v1);
     assert_eq!(m.s("source"), "torbox");
     assert_eq!(m.n("torrent_id") as u64, 777);
@@ -675,7 +672,7 @@ fn promoting_a_torbox_file_keeps_file_edition_thumbs_and_progress() {
     );
     // Still shown under the id it was first given (a phone's offline copy matches).
     assert_eq!(lib.app_id_of(None, &film.id).unwrap(), cloud_id);
-    let movies = lib.shelf(Some("pat"), TitleKind::Movie, None).unwrap();
+    let movies = lib.shelf(Some("pat"), TitleKind::Movie).unwrap();
     assert_eq!(find(&movies, &cloud_id).s("source"), "local");
 
     // The library scan then finds that file at that path: no new file or edition.
@@ -896,7 +893,7 @@ fn the_shelf_shows_what_the_folder_holds() {
     let lib = Library::open_in_memory().unwrap();
     sync(&lib, &root);
 
-    let movies = lib.shelf(Some("pat"), TitleKind::Movie, None).unwrap();
+    let movies = lib.shelf(Some("pat"), TitleKind::Movie).unwrap();
     assert_eq!(movies.len(), folder.films.len());
     for (it, v) in folder.films.iter().zip(&movies) {
         assert_eq!(v.s("id"), it.id, "same order, same ids");
@@ -907,7 +904,7 @@ fn the_shelf_shows_what_the_folder_holds() {
         assert_eq!(v.n("size") as i64, it.size);
         assert_eq!(v.n("added") as i64, it.added);
     }
-    let shows = lib.shelf(Some("pat"), TitleKind::Show, None).unwrap();
+    let shows = lib.shelf(Some("pat"), TitleKind::Show).unwrap();
     assert_eq!(shows.len(), folder.shows.len());
     let on_disk = &folder.shows[0];
     let show = find(&shows, &on_disk.id);
@@ -986,7 +983,7 @@ fn a_local_film_and_its_torbox_copy_share_a_title_not_an_edition() {
     assert_eq!(films.len(), 1);
     assert_eq!(lib.editions(&films[0].id).unwrap().len(), 2);
     // One grid item, shown from the library.
-    let movies = lib.shelf(None, TitleKind::Movie, None).unwrap();
+    let movies = lib.shelf(None, TitleKind::Movie).unwrap();
     assert_eq!(movies.len(), 1);
     assert_eq!(
         movies[0].s("id"),
@@ -1000,7 +997,7 @@ fn a_local_film_and_its_torbox_copy_share_a_title_not_an_edition() {
     // Playing the TorBox edition makes it the one this profile sees.
     lib.report_progress("pat", "tb_501_0", &progress(900_000, 7_000_000, 0.0))
         .unwrap();
-    let movies = lib.shelf(Some("pat"), TitleKind::Movie, None).unwrap();
+    let movies = lib.shelf(Some("pat"), TitleKind::Movie).unwrap();
     assert_eq!(movies[0].s("source"), "torbox");
     assert_eq!(movies[0].get("watch").unwrap().n("pos") as i64, 900_000);
 }
@@ -1038,8 +1035,7 @@ fn concurrent_callers_share_one_connection() {
                         ..progress(100_000 + k * 1000, 7_000_000, 0.0)
                     };
                     report(&lib, &format!("p{n}"), &ed, &r);
-                    lib.shelf(Some(&format!("p{n}")), TitleKind::Movie, None)
-                        .unwrap();
+                    lib.shelf(Some(&format!("p{n}")), TitleKind::Movie).unwrap();
                 }
             })
         })

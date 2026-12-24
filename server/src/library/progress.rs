@@ -12,12 +12,14 @@
 //! that of the edition played last. A show is worked through episode by episode the same
 //! way.
 
-use super::for_apps::{need_app_id, Found};
-use super::model::{many, one, Edition, Stored, Title, TitleKind};
-use super::store::{editions_of, episodes_of_show, need_edition, need_title, title_available};
+use super::for_apps::{edition_shown, need_app_id, Found};
+use super::model::{many, one, Cells, Edition, Stored, Title, TitleKind};
+use super::store::{
+    edition_available, episodes_of, need_edition, need_title, title_available, Episode,
+};
 use super::{now_f64, Error, Library, Result};
 use crate::refused::{Refused, Why};
-use rusqlite::{params, Connection, OptionalExtension, Row};
+use rusqlite::{params, Connection, OptionalExtension};
 use shared::json::Value;
 use std::collections::{HashMap, HashSet};
 
@@ -43,21 +45,22 @@ pub struct WatchState {
 }
 
 impl Stored for WatchState {
-    const SELECT: &'static str =
-        "SELECT profile_id, edition_id, title_id, pos_ms, dur_ms, watched, \
-        plays, last_file_id, updated_at FROM watch_state";
+    const TABLE: &'static str = "watch_state";
+    const COLUMNS: &'static str =
+        "profile_id, edition_id, title_id, pos_ms, dur_ms, watched, plays, last_file_id, \
+        updated_at";
 
-    fn from_row(r: &Row) -> rusqlite::Result<WatchState> {
+    fn read(cells: &mut Cells) -> rusqlite::Result<Self> {
         Ok(WatchState {
-            profile_id: r.get(0)?,
-            edition_id: r.get(1)?,
-            title_id: r.get(2)?,
-            pos_ms: r.get(3)?,
-            dur_ms: r.get(4)?,
-            watched: r.get(5)?,
-            plays: r.get(6)?,
-            last_file_id: r.get(7)?,
-            updated_at: r.get(8)?,
+            profile_id: cells.take()?,
+            edition_id: cells.take()?,
+            title_id: cells.take()?,
+            pos_ms: cells.take()?,
+            dur_ms: cells.take()?,
+            watched: cells.take()?,
+            plays: cells.take()?,
+            last_file_id: cells.take()?,
+            updated_at: cells.take()?,
         })
     }
 }
@@ -205,27 +208,6 @@ pub(super) fn states_by_title(c: &Connection, profile: &str) -> Result<StatesByT
     Ok(out)
 }
 
-/// Films and episodes this profile has finished (in any edition).
-pub(super) fn watched_titles(c: &Connection, profile: &str) -> Result<HashSet<String>> {
-    let mut st = c.prepare_cached(
-        "SELECT DISTINCT title_id FROM watch_state WHERE profile_id = ?1 AND watched = 1",
-    )?;
-    let rows = st.query_map([profile], |r| r.get::<_, String>(0))?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
-}
-
-/// Films and episodes the server can play now.
-pub(super) fn available_titles(c: &Connection) -> Result<HashSet<String>> {
-    let mut st = c.prepare_cached(
-        "SELECT DISTINCT e.title_id FROM storage_locations l
-           JOIN files f ON f.id = l.file_id
-           JOIN editions e ON e.id = f.edition_id
-         WHERE l.available = 1 AND l.kind IN ('local_permanent', 'torbox_remote')",
-    )?;
-    let rows = st.query_map([], |r| r.get::<_, String>(0))?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
-}
-
 fn write_state(c: &Connection, s: &WatchState) -> Result<()> {
     debug_assert!(!(s.watched && s.pos_ms > 0));
     c.execute(
@@ -328,40 +310,6 @@ fn mark(c: &Connection, profile: &str, e: &Edition, watched: bool, at: f64) -> R
     write_state(c, &s)
 }
 
-/// The edition a profile should see for a title: the one it played last if the server can
-/// play it, else the default one it can play, else any it can play, else the default.
-pub(super) fn display_edition(
-    c: &Connection,
-    profile: Option<&str>,
-    title_id: &str,
-) -> Result<Option<Edition>> {
-    let eds = editions_of(c, title_id)?;
-    if eds.is_empty() {
-        return Ok(None);
-    }
-    if eds.len() == 1 {
-        return Ok(eds.into_iter().next());
-    }
-    let mut avail = Vec::with_capacity(eds.len());
-    for e in &eds {
-        avail.push(super::store::edition_available(c, &e.id)?);
-    }
-    if let Some(p) = profile {
-        for s in states_of_title(c, p, title_id)? {
-            if let Some(i) = eds.iter().position(|e| e.id == s.edition_id) {
-                if avail[i] {
-                    return Ok(Some(eds[i].clone()));
-                }
-            }
-        }
-    }
-    // Editions come default first.
-    if let Some(i) = avail.iter().position(|&a| a) {
-        return Ok(Some(eds[i].clone()));
-    }
-    Ok(eds.into_iter().next())
-}
-
 fn rollup(title_id: &str, states: &[WatchState]) -> TitleWatch {
     // `states` are most recent first.
     TitleWatch {
@@ -375,35 +323,32 @@ fn rollup(title_id: &str, states: &[WatchState]) -> TitleWatch {
     }
 }
 
+/// A title's states, the most recent first.
+fn states_of<'a>(states: &'a StatesByTitle, title_id: &str) -> &'a [WatchState] {
+    states.get(title_id).map_or(&[], Vec::as_slice)
+}
+
+fn finished(states: &StatesByTitle, title_id: &str) -> bool {
+    states_of(states, title_id).iter().any(|s| s.watched)
+}
+
 /// Where a profile, whose `states` these are, is in a title.
 pub(super) fn title_summary(
     c: &Connection,
     states: &StatesByTitle,
     t: &Title,
 ) -> Result<TitleWatch> {
-    let of = |t: &Title| states.get(&t.id).map(Vec::as_slice).unwrap_or(&[]);
     if t.kind.playable() {
-        return Ok(rollup(&t.id, of(t)));
+        return Ok(rollup(&t.id, states_of(states, &t.id)));
     }
-    let eps: Vec<Title> = if t.kind == TitleKind::Show {
-        episodes_of_show(c, &t.id)?
-    } else {
-        super::store::children_of(c, &t.id)?
-    };
-    let mut all: Vec<WatchState> = Vec::new();
-    let mut unseen = 0;
-    for ep in &eps {
-        let st = of(ep);
-        if !st.iter().any(|s| s.watched) {
-            unseen += 1;
-        }
-        all.extend(st.iter().cloned());
-    }
+    let eps = episodes_of(c, &t.id)?;
+    let of_eps = eps.iter().flat_map(|e| states_of(states, &e.id));
+    let mut all: Vec<WatchState> = of_eps.cloned().collect();
     all.sort_by(|a, b| b.updated_at.total_cmp(&a.updated_at));
     let mut out = rollup(&t.id, &all);
-    out.watched = !eps.is_empty() && unseen == 0;
-    out.unseen = unseen;
     out.total = eps.len();
+    out.unseen = eps.iter().filter(|e| !finished(states, &e.id)).count();
+    out.watched = out.total > 0 && out.unseen == 0;
     Ok(out)
 }
 
@@ -411,29 +356,31 @@ pub(super) fn title_summary(
 /// part-way, else the next one not finished; with when it was last there and the part-way
 /// state. An episode is finished if any edition is; its activity is its latest edition's.
 fn where_in_show(
-    eps: &[Title],
-    by_title: &StatesByTitle,
+    eps: &[Episode],
+    states: &StatesByTitle,
 ) -> Option<(usize, f64, Option<WatchState>)> {
-    let get = |t: &Title| by_title.get(&t.id).map(Vec::as_slice).unwrap_or(&[]);
-    let mut last: Option<(usize, &WatchState)> = None;
-    for (n, ep) in eps.iter().enumerate() {
-        // The episode's most recent state that counts as activity.
-        if let Some(s) = get(ep).iter().find(|s| s.watched || s.pos_ms > 0) {
-            if last.is_none_or(|(_, l)| s.updated_at >= l.updated_at) {
-                last = Some((n, s));
-            }
+    let activity = eps.iter().enumerate().filter_map(|(n, ep)| {
+        let mut of_ep = states_of(states, &ep.id).iter();
+        Some((n, of_ep.find(|s| s.watched || s.pos_ms > 0)?))
+    });
+    let (n, last) = activity.max_by(|a, b| a.1.updated_at.total_cmp(&b.1.updated_at))?;
+    if last.part_way() {
+        return Some((n, last.updated_at, Some(last.clone())));
+    }
+    let mut after = eps.iter().skip(n + 1);
+    let next = after.position(|ep| !finished(states, &ep.id))?;
+    Some((n + 1 + next, last.updated_at, None))
+}
+
+/// The episodes of a show the server can play now, in viewing order.
+fn playable_episodes(c: &Connection, show_id: &str) -> Result<Vec<Episode>> {
+    let mut eps = Vec::new();
+    for e in episodes_of(c, show_id)? {
+        if title_available(c, &e.id)? {
+            eps.push(e);
         }
     }
-    let (n, s) = last?;
-    if s.part_way() {
-        return Some((n, s.updated_at, Some(s.clone())));
-    }
-    let at = s.updated_at;
-    eps.iter()
-        .enumerate()
-        .skip(n + 1)
-        .find(|(_, ep)| !get(ep).iter().any(|s| s.watched))
-        .map(|(i, _)| (i, at, None))
+    Ok(eps)
 }
 
 impl Library {
@@ -459,13 +406,13 @@ impl Library {
     }
 
     pub fn watch_state(&self, profile_id: &str, edition_id: &str) -> Result<Option<WatchState>> {
-        get_state(&self.lock(), profile_id, edition_id)
+        get_state(&*self.read()?, profile_id, edition_id)
     }
 
     /// The most recent place any profile got to in the film or episode `app_id` names.
     pub fn latest_progress(&self, app_id: &str) -> Result<Option<WatchState>> {
         one(
-            &self.lock(),
+            &*self.read()?,
             "WHERE edition_id = (SELECT f.edition_id FROM v1_aliases a
                  JOIN files f ON f.id = a.file_id WHERE a.v1_id = ?1)
              ORDER BY updated_at DESC LIMIT 1",
@@ -480,23 +427,25 @@ impl Library {
         let mut c = self.lock();
         let tx = c.transaction()?;
         let Found { title, edition, .. } = need_app_id(&tx, app_id)?;
-        let targets: Vec<Title> = match title.kind {
-            TitleKind::Movie | TitleKind::Episode => vec![title],
-            TitleKind::Show => episodes_of_show(&tx, &title.id)?,
-            TitleKind::Season => super::store::children_of(&tx, &title.id)?,
+        let targets = match title.kind.playable() {
+            true => vec![title.id],
+            false => episodes_of(&tx, &title.id)?
+                .into_iter()
+                .map(|e| e.id)
+                .collect(),
         };
         let at = now_f64();
         for t in &targets {
-            if watched {
-                let seen = || display_edition(&tx, Some(profile_id), &t.id);
-                if let Some(e) = edition.clone().map_or_else(seen, |e| Ok(Some(e)))? {
-                    mark(&tx, profile_id, &e, true, at)?;
+            let editions = match (&edition, watched) {
+                (_, false) => {
+                    let states = states_of_title(&tx, profile_id, t)?;
+                    states.into_iter().map(|s| s.edition_id).collect()
                 }
-            } else {
-                for s in states_of_title(&tx, profile_id, &t.id)? {
-                    let e = need_edition(&tx, &s.edition_id)?;
-                    mark(&tx, profile_id, &e, false, at)?;
-                }
+                (Some(e), true) => vec![e.id.clone()],
+                (None, true) => edition_shown(&tx, profile_id, t)?.into_iter().collect(),
+            };
+            for id in editions {
+                mark(&tx, profile_id, &need_edition(&tx, &id)?, watched, at)?;
             }
         }
         tx.commit()?;
@@ -507,64 +456,55 @@ impl Library {
     /// each show it's working through (shows untouched for four months drop off), newest
     /// first. Only what the server can play now.
     pub fn continue_watching(&self, profile_id: &str, limit: usize) -> Result<Vec<ContinueEntry>> {
-        let c = self.lock();
-        let by_title = states_by_title(&c, profile_id)?;
-        let avail = available_titles(&c)?;
+        let c = self.read()?;
+        let states = states_by_title(&c, profile_id)?;
         let mut out: Vec<ContinueEntry> = Vec::new();
         let mut shows: HashSet<String> = HashSet::new();
-        for (title_id, states) in &by_title {
-            let Some(last) = states.first() else { continue };
-            let t = need_title(&c, title_id)?;
-            match t.kind {
-                TitleKind::Movie => {
-                    if last.part_way() && avail.contains(title_id) {
-                        let s = states
-                            .iter()
-                            .find(|s| {
-                                s.part_way()
-                                    && super::store::edition_available(&c, &s.edition_id)
-                                        .unwrap_or(false)
-                            })
-                            .cloned();
-                        if let Some(s) = s {
-                            out.push(ContinueEntry {
-                                title_id: t.id.clone(),
-                                edition_id: s.edition_id.clone(),
-                                show_id: None,
-                                at: s.updated_at,
-                                state: Some(s),
-                            });
-                        }
-                    }
+        let mut st = c.prepare_cached(
+            "SELECT id, show_id FROM titles WHERE id IN
+                 (SELECT title_id FROM watch_state WHERE profile_id = ?1)",
+        )?;
+        let seen = st.query_map([profile_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        for title in seen {
+            let (title_id, show_id): (String, Option<String>) = title?;
+            if let Some(show) = show_id {
+                shows.insert(show);
+                continue;
+            }
+            let of_film = states_of(&states, &title_id);
+            if !of_film.first().is_some_and(WatchState::part_way) {
+                continue;
+            }
+            for s in of_film.iter().filter(|s| s.part_way()) {
+                if edition_available(&c, &s.edition_id)? {
+                    out.push(ContinueEntry {
+                        title_id,
+                        edition_id: s.edition_id.clone(),
+                        show_id: None,
+                        at: s.updated_at,
+                        state: Some(s.clone()),
+                    });
+                    break;
                 }
-                TitleKind::Episode => {
-                    if let Some(sh) = t.show_id {
-                        shows.insert(sh);
-                    }
-                }
-                _ => {}
             }
         }
         let now = now_f64();
         for show_id in shows {
-            let eps: Vec<Title> = episodes_of_show(&c, &show_id)?
-                .into_iter()
-                .filter(|e| avail.contains(&e.id))
-                .collect();
-            let Some((n, at, state)) = where_in_show(&eps, &by_title) else {
+            let eps = playable_episodes(&c, &show_id)?;
+            let Some((n, at, state)) = where_in_show(&eps, &states) else {
                 continue;
             };
             if now - at > CONTINUE_WINDOW_SECS {
                 continue;
             }
-            let ep = &eps[n];
+            let title_id = eps[n].id.clone();
             let edition = match &state {
                 Some(s) => Some(s.edition_id.clone()),
-                None => display_edition(&c, Some(profile_id), &ep.id)?.map(|e| e.id),
+                None => edition_shown(&c, profile_id, &title_id)?,
             };
             let Some(edition_id) = edition else { continue };
             out.push(ContinueEntry {
-                title_id: ep.id.clone(),
+                title_id,
                 edition_id,
                 show_id: Some(show_id),
                 at,
@@ -590,60 +530,38 @@ impl Library {
         season: Option<&str>,
         replay: bool,
     ) -> Result<Option<Title>> {
-        let c = self.lock();
-        let show = need_title(&c, show_id)?;
-        if show.kind != TitleKind::Show {
+        let c = self.read()?;
+        if need_title(&c, show_id)?.kind != TitleKind::Show {
             return Err(Error::Invalid(format!("{show_id} is not a show")));
         }
-        let by_title = states_by_title(&c, profile_id)?;
-        let mut eps = Vec::new();
-        for e in episodes_of_show(&c, show_id)? {
-            if season.is_some() && e.parent_id.as_deref() != season {
-                continue;
+        let states = states_by_title(&c, profile_id)?;
+        let mut eps = playable_episodes(&c, show_id)?;
+        eps.retain(|e| season.is_none() || e.season_id.as_deref() == season);
+        let started = |e: &Episode| {
+            let mut of_ep = states_of(&states, &e.id).iter();
+            of_ep.any(|s| s.watched || s.pos_ms > 0)
+        };
+        let next = match where_in_show(&eps, &states) {
+            Some((n, _, _)) => eps.get(n),
+            None if replay || !eps.iter().any(started) => {
+                let unfinished = eps.iter().find(|e| !finished(&states, &e.id));
+                unfinished.or(eps.first())
             }
-            if title_available(&c, &e.id)? {
-                eps.push(e);
-            }
-        }
-        let started = eps.iter().any(|e| {
-            by_title
-                .get(&e.id)
-                .is_some_and(|st| st.iter().any(|s| s.watched || s.pos_ms > 0))
-        });
-        if !started {
-            return Ok(eps.into_iter().next());
-        }
-        let next = where_in_show(&eps, &by_title).map(|(n, _, _)| &eps[n]);
-        Ok(next
-            .or_else(|| {
-                if !replay {
-                    return None;
-                }
-                eps.iter()
-                    .find(|e| {
-                        !by_title
-                            .get(&e.id)
-                            .is_some_and(|states| states.iter().any(|w| w.watched))
-                    })
-                    .or_else(|| eps.first())
-            })
-            .cloned())
+            None => None,
+        };
+        next.map(|e| need_title(&c, &e.id)).transpose()
     }
 
     /// The episode after this one in its show (autoplay), the server can play.
     pub fn episode_after(&self, episode_id: &str) -> Result<Option<Title>> {
-        let c = self.lock();
-        let ep = need_title(&c, episode_id)?;
-        let Some(show) = ep.show_id.as_deref() else {
+        let c = self.read()?;
+        let Some(show) = need_title(&c, episode_id)?.show_id else {
             return Ok(None);
         };
-        let eps = episodes_of_show(&c, show)?;
-        let Some(at) = eps.iter().position(|e| e.id == ep.id) else {
-            return Ok(None);
-        };
-        for e in &eps[at + 1..] {
+        let eps = episodes_of(&c, &show)?;
+        for e in eps.iter().skip_while(|e| e.id != episode_id).skip(1) {
             if title_available(&c, &e.id)? {
-                return Ok(Some(e.clone()));
+                return need_title(&c, &e.id).map(Some);
             }
         }
         Ok(None)

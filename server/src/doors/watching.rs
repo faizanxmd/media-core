@@ -5,7 +5,7 @@ use crate::doors::ask::{done, done_with, list, not_found, refuse, say, say_value
 use crate::doors::http::{serve_file, serve_source, Response};
 use crate::library::names::norm_title;
 use crate::library::{self, StorageKind, Title, TitleKind};
-use crate::pictures::showing::{count_in, showing, Showing};
+use crate::pictures::showing::{showing, Showing};
 use crate::playing::activity::Over;
 use shared::bytes::Who;
 use shared::json::Value;
@@ -20,32 +20,28 @@ fn look_for_news(app: &App) {
     app.sync_torbox_if_due();
 }
 
-fn shelf(ask: &Ask, kind: TitleKind, named: Option<&str>) -> library::Result<Vec<Value>> {
-    let profile = ask.profile();
-    let mut items = ask.app.library.shelf(profile.as_deref(), kind, named)?;
-    items.iter_mut().for_each(|i| count_in(ask.app, i));
-    Ok(items)
+fn shelf(ask: &Ask, kind: TitleKind) -> library::Result<Vec<Value>> {
+    ask.app.library.shelf(ask.profile().as_deref(), kind)
 }
 
 pub fn movies(ask: &Ask) -> Answer {
     look_for_news(ask.app);
-    say(vec![("items", shelf(ask, TitleKind::Movie, None)?.into())])
+    say(vec![("items", shelf(ask, TitleKind::Movie)?.into())])
 }
 
 pub fn shows(ask: &Ask) -> Answer {
     look_for_news(ask.app);
-    say(vec![("items", shelf(ask, TitleKind::Show, None)?.into())])
+    say(vec![("items", shelf(ask, TitleKind::Show)?.into())])
 }
 
 pub fn home(ask: &Ask) -> Answer {
     look_for_news(ask.app);
-    let movies = shelf(ask, TitleKind::Movie, None)?;
-    let shows = shelf(ask, TitleKind::Show, None)?;
-    let mut going_on = match ask.profile() {
+    let movies = shelf(ask, TitleKind::Movie)?;
+    let shows = shelf(ask, TitleKind::Show)?;
+    let going_on = match ask.profile() {
         Some(p) => ask.app.library.continue_watching_for_app(&p, 40)?,
         None => vec![],
     };
-    going_on.iter_mut().for_each(|i| count_in(ask.app, i));
     let mut recent: Vec<_> = movies.iter().chain(&shows).collect();
     recent.sort_by(|a, b| b.n("added").total_cmp(&a.n("added")));
     let recent: Vec<Value> = recent.into_iter().take(20).cloned().collect();
@@ -61,8 +57,9 @@ pub fn home(ask: &Ask) -> Answer {
 pub fn search(ask: &Ask) -> Answer {
     look_for_news(ask.app);
     let q = norm_title(ask.query("q").unwrap_or(""));
-    let mut items = shelf(ask, TitleKind::Movie, Some(&q))?;
-    items.extend(shelf(ask, TitleKind::Show, Some(&q))?);
+    let (lib, profile) = (&ask.app.library, ask.profile());
+    let mut items = lib.search(profile.as_deref(), TitleKind::Movie, &q)?;
+    items.extend(lib.search(profile.as_deref(), TitleKind::Show, &q)?);
     say(vec![("items", items.into())])
 }
 
@@ -86,7 +83,7 @@ pub fn item(ask: &Ask) -> Answer {
 
 /// The page of a title that can be played, with what comes next.
 fn page(ask: &Ask, id: &str) -> Option<Vec<(&'static str, Value)>> {
-    let (app, lib) = (ask.app, &ask.app.library);
+    let lib = &ask.app.library;
     let profile = ask.profile();
     let p = profile.as_deref();
     let r = lib.by_app_id(id).ok().flatten()?;
@@ -100,11 +97,7 @@ fn page(ask: &Ask, id: &str) -> Option<Vec<(&'static str, Value)>> {
     if r.file.is_some() && !r.locations.iter().any(can_play) {
         return None;
     }
-    let item_of = |id: &str| {
-        let mut v = lib.item_for_app(p, id).ok().flatten()?;
-        count_in(app, &mut v);
-        Some(v)
-    };
+    let item_of = |id: &str| lib.item_for_app(p, id).ok().flatten();
     let page_of = |t: Title| item_of(&lib.app_id_of(p, &t.id).ok()?);
 
     let mut out = vec![("item", item_of(id)?)];
@@ -133,8 +126,7 @@ fn page(ask: &Ask, id: &str) -> Option<Vec<(&'static str, Value)>> {
 pub fn copies(ask: &Ask) -> Answer {
     let profile = ask.profile();
     let id = ask.parts[0];
-    let mut copies = ask.app.library.copies_for_app(profile.as_deref(), id)?;
-    copies.iter_mut().for_each(|c| count_in(ask.app, c));
+    let copies = ask.app.library.copies_for_app(profile.as_deref(), id)?;
     list("copies", &copies, Value::clone)
 }
 
@@ -208,10 +200,9 @@ pub fn watched(ask: &Ask) -> Answer {
     let on = b.get("watched").and_then(Value::bool).unwrap_or(false);
     let profile = ask.profile().ok_or(NO_PROFILE)?;
     write_down(app, &profile, id, || lib.set_watched(&profile, id, on))?;
-    let Some(mut item) = lib.item_for_app(Some(&profile), id)? else {
+    let Some(item) = lib.item_for_app(Some(&profile), id)? else {
         return not_found();
     };
-    count_in(app, &mut item);
     done_with(vec![("item", item)])
 }
 

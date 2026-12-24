@@ -110,6 +110,33 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub struct Library {
     conn: Mutex<Connection>,
     path: Option<PathBuf>,
+    names: Mutex<Names>,
+}
+
+/// What searches look through (`for_apps::searched`), by title.
+#[derive(Default)]
+struct Names {
+    /// The `Library::version` it is of.
+    version: Option<i64>,
+    lines: Vec<(String, String)>,
+}
+
+/// The library as it is at one moment. All that is read through it is one transaction, so
+/// SQLite takes its locks once and not for every query.
+struct Reading<'a>(MutexGuard<'a, Connection>);
+
+impl std::ops::Deref for Reading<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        &self.0
+    }
+}
+
+impl Drop for Reading<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.execute_batch("COMMIT");
+    }
 }
 
 impl Library {
@@ -138,12 +165,27 @@ impl Library {
         Ok(Library {
             conn: Mutex::new(conn),
             path,
+            names: Mutex::default(),
         })
     }
 
     /// Where the database lives (`None` in memory).
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
+    }
+
+    fn read(&self) -> Result<Reading<'_>> {
+        let c = self.lock();
+        c.execute_batch("BEGIN")?;
+        Ok(Reading(c))
+    }
+
+    /// Goes up with every row written, so what was made from the library stays good for as
+    /// long as this is the same.
+    pub fn version(&self) -> Result<i64> {
+        let c = self.lock();
+        let mut st = c.prepare_cached("SELECT total_changes()")?;
+        Ok(st.query_row([], |r| r.get(0))?)
     }
 
     fn lock(&self) -> MutexGuard<'_, Connection> {

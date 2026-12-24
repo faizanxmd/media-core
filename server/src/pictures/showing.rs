@@ -4,8 +4,7 @@
 use crate::app::App;
 use crate::library::MediaFile;
 use crate::pictures::strip::strip_path;
-use crate::pictures::unfinished::{as_strip, part_path, progress};
-use shared::json::Value;
+use crate::pictures::unfinished::as_strip;
 use std::path::PathBuf;
 
 pub enum Showing {
@@ -35,25 +34,6 @@ pub fn showing(app: &App, id: &str, have: Option<&str>) -> Option<Showing> {
     } else {
         Showing::Partial(strip)
     })
-}
-
-/// Says in an item's JSON, and in those of the episodes in it, how many pictures there are
-/// when the library doesn't know of a finished strip.
-pub fn count_in(app: &App, item: &mut Value) {
-    if matches!(item.s("type"), "movie" | "episode") && item.get("thumbs").is_none() {
-        let film = film(app, item.s("id"));
-        let so_far = film.and_then(|(dir, film)| progress(&part_path(&dir, &film.id)));
-        if let Some(p) = so_far.filter(|p| p.pictures > 0) {
-            item.push("thumbs", p.pictures as i64);
-            item.push("thumbs_partial", true);
-        }
-    }
-    let Value::Obj(fields) = item else { return };
-    for (key, inside) in fields {
-        if let ("seasons" | "episodes", Value::Arr(items)) = (key.as_str(), inside) {
-            items.iter_mut().for_each(|i| count_in(app, i));
-        }
-    }
 }
 
 /// The folder strips are in, and the film an app's id names.

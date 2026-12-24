@@ -1,16 +1,16 @@
 //! The library as the manager's page sees it: every title with its editions, their files and
 //! where each is kept.
 
-use super::model::{MergeSuggestion, StorageKind, StorageLocation, Title, TitleKind};
+use super::model::{json_col, MergeSuggestion, StorageKind, StorageLocation, Title, TitleKind};
 use super::progress::{get_state, states_by_title, title_summary, StatesByTitle};
 use super::store::{
-    best_storage, children_of, edition_available, editions_of, episodes_of_show, files_of,
-    locations_of, merge_suggestions, need_title, title_available, titles_of_kind,
+    best_storage, children_of, edition_available, editions_of, episodes_of, files_of, locations_of,
+    merge_suggestions, need_title, title_available, titles_of_kind,
 };
 use super::{Library, Result};
 use rusqlite::Connection;
 use shared::json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// What a title holds, added up over its files.
 #[derive(Default)]
@@ -19,42 +19,61 @@ struct Tally {
     files: usize,
     bytes: i64,
     quality: QualitySummary,
+    /// How many of the files are kept where.
+    places: BTreeMap<String, usize>,
 }
 
-/// The files under these films or episodes: those the server can play now and where they
-/// are, or all of them when it can play none.
-fn tally(c: &Connection, playable: &[Title]) -> Result<(Tally, Vec<(&'static str, usize)>)> {
-    let (mut now, mut all) = (Tally::default(), Tally::default());
-    let mut places: HashMap<&'static str, usize> = HashMap::new();
-    for t in playable {
-        for e in editions_of(c, &t.id)? {
-            let before = now.files;
-            for f in files_of(c, &e.id)? {
-                let count = |t: &mut Tally| {
-                    t.files += 1;
-                    t.bytes += f.size_bytes;
-                    t.quality.add(f.mediainfo.as_ref(), e.is_default);
-                };
-                count(&mut all);
-                if let Some(best) = best_storage(c, &f.id)? {
-                    count(&mut now);
-                    *places.entry(best.kind.as_str()).or_default() += 1;
-                }
-            }
-            all.editions += 1;
-            now.editions += usize::from(now.files > before);
-        }
+impl Tally {
+    fn add(&mut self, bytes: i64, info: Option<&Value>, is_default: bool, new_edition: bool) {
+        self.editions += usize::from(new_edition);
+        self.files += 1;
+        self.bytes += bytes;
+        self.quality.add(info, is_default);
     }
-    let mut places: Vec<_> = places.into_iter().collect();
-    places.sort_unstable();
-    Ok((if now.files == 0 { all } else { now }, places))
+}
+
+/// What each film and show holds: the files the server can play now, or all of them when it
+/// can play none.
+fn tallies(c: &Connection) -> Result<HashMap<String, Tally>> {
+    let mut st = c.prepare_cached(
+        "SELECT COALESCE(t.show_id, t.id), e.id, e.is_default, f.size_bytes,
+             CASE WHEN json_valid(f.mediainfo_json) THEN json_object(
+                 'res', f.mediainfo_json ->> 'res', 'hdr', f.mediainfo_json ->> 'hdr',
+                 'audio', f.mediainfo_json ->> 'audio', 'ar', f.mediainfo_json ->> 'ar') END,
+             (SELECT kind FROM storage_locations WHERE file_id = f.id AND available = 1
+                 AND kind IN ('local_permanent', 'torbox_remote')
+                 ORDER BY kind = 'torbox_remote', id LIMIT 1)
+         FROM titles t JOIN editions e ON e.title_id = t.id JOIN files f ON f.edition_id = e.id
+         ORDER BY t.season_num = 0, t.season_num, t.episode_num, t.sort_key, t.rowid,
+             e.is_default DESC, e.created_at, e.rowid, f.added_at, f.rowid",
+    )?;
+    let mut both: HashMap<String, (Tally, Tally)> = HashMap::new();
+    let mut before = (String::new(), String::new());
+    let mut rows = st.query([])?;
+    while let Some(r) = rows.next()? {
+        let (title, edition, is_default): (String, String, bool) =
+            (r.get(0)?, r.get(1)?, r.get(2)?);
+        let (bytes, info, place): (i64, _, Option<String>) =
+            (r.get(3)?, json_col(r, 4)?, r.get(5)?);
+        let (now, all) = both.entry(title).or_default();
+        all.add(bytes, info.as_ref(), is_default, before.0 != edition);
+        if let Some(place) = place {
+            now.add(bytes, info.as_ref(), is_default, before.1 != edition);
+            *now.places.entry(place).or_default() += 1;
+            before.1.clone_from(&edition);
+        }
+        before.0 = edition;
+    }
+    let played = |(now, all): (Tally, Tally)| if now.files == 0 { all } else { now };
+    Ok(both.into_iter().map(|(id, t)| (id, played(t))).collect())
 }
 
 impl Library {
     /// Every film and show: what it has, where that is kept, and (with a profile) how far
     /// that profile is.
     pub fn titles_for_manager(&self, profile_id: Option<&str>) -> Result<Vec<Value>> {
-        let c = self.lock();
+        let c = self.read()?;
+        let mut held = tallies(&c)?;
         let mut titles = titles_of_kind(&c, TitleKind::Movie)?;
         titles.extend(titles_of_kind(&c, TitleKind::Show)?);
         let forgotten: HashSet<String> = {
@@ -66,7 +85,14 @@ impl Library {
         titles
             .iter()
             .filter(|t| !forgotten.contains(&t.id))
-            .map(|t| title_row(&c, t, states.as_ref()))
+            .map(|t| {
+                title_row(
+                    &c,
+                    t,
+                    held.remove(&t.id).unwrap_or_default(),
+                    states.as_ref(),
+                )
+            })
             .collect()
     }
 
@@ -79,7 +105,7 @@ impl Library {
         profile_id: Option<&str>,
         coverage: &std::collections::HashMap<String, i64>,
     ) -> Result<Value> {
-        let c = self.lock();
+        let c = self.read()?;
         let t = need_title(&c, title_id)?;
         let mut v = t.to_json();
         v.push("available", title_available(&c, &t.id)?);
@@ -159,7 +185,12 @@ impl Library {
     }
 }
 
-fn title_row(c: &Connection, t: &Title, states: Option<&StatesByTitle>) -> Result<Value> {
+fn title_row(
+    c: &Connection,
+    t: &Title,
+    held: Tally,
+    states: Option<&StatesByTitle>,
+) -> Result<Value> {
     let mut v = Value::obj();
     v.push("id", t.id.as_str());
     v.push("kind", t.kind.as_str());
@@ -186,25 +217,21 @@ fn title_row(c: &Connection, t: &Title, states: Option<&StatesByTitle>) -> Resul
             v.push("poster", p);
         }
     }
-    let (held, places) = if t.kind == TitleKind::Show {
-        let episodes = episodes_of_show(c, &t.id)?;
-        v.push("episodes", episodes.len());
-        tally(c, &episodes)?
-    } else {
-        tally(c, std::slice::from_ref(t))?
-    };
+    if t.kind == TitleKind::Show {
+        v.push("episodes", episodes_of(c, &t.id)?.len());
+    }
     v.push("editions", held.editions);
     let mut storage = Value::obj();
     storage.push("files", held.files);
     storage.push("bytes", held.bytes);
-    for (kind, n) in places {
-        storage.push(kind, n);
+    for (kind, n) in &held.places {
+        storage.push(kind, *n);
     }
     v.push("storage", storage);
     if let Some(q) = held.quality.to_json() {
         v.push("quality", q);
     }
-    v.push("available", title_available(c, &t.id)?);
+    v.push("available", !held.places.is_empty());
     if let Some(states) = states {
         v.push("watch", title_summary(c, states, t)?.to_json());
     }

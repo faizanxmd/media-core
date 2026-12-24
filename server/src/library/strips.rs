@@ -3,8 +3,11 @@
 use super::model::StorageKind;
 use super::store::{get_file, locations_of};
 use super::{Error, Library, Result};
+use crate::pictures::unfinished;
 use crate::playing::films::Place;
 use rusqlite::{params, Connection};
+use std::collections::HashMap;
+use std::path::Path;
 
 /// A file waiting for its scrub strip, and where its bytes can be read.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -25,6 +28,14 @@ impl Library {
             return Err(Error::NotFound(format!("file {file_id}")));
         }
         Ok(())
+    }
+
+    /// How many pictures there are of the strips still being made, by file.
+    pub(super) fn strips_so_far(&self) -> HashMap<String, i64> {
+        let dir = self.path().and_then(Path::parent);
+        let parts = dir.map_or_else(Vec::new, unfinished::all);
+        let shown = parts.into_iter().filter(|p| p.pictures > 0);
+        shown.map(|p| (p.file_id, p.pictures as i64)).collect()
     }
 
     /// Files without a scrub strip that the server can read now, local copies first.

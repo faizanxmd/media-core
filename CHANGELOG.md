@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- Home, search and the manager's list open many times faster in a big library. The server asks its database once for a shelf, not several times for each film.
 - The library database is the only record of your films now. What was read out of and heard in the files, and which TMDB title a folder was matched to, moved into it. The older files beside it are read at the start and never changed.
 - Subtitles beside a film on the server also show when the app opens that film by its TorBox entry.
 - Looking for a better release can no longer remove one of your own films from TorBox when TorBox fails to say what is in the account.

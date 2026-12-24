@@ -6,8 +6,8 @@
 //! methods take the lock once and call them.
 
 use super::model::{
-    json_text, many, one, Edition, MediaFile, MergeSuggestion, StorageKind, StorageLocation, Title,
-    TitleKind,
+    json_text, many, one, Cells, Edition, MediaFile, MergeSuggestion, StorageKind, StorageLocation,
+    Stored, Title, TitleKind,
 };
 use super::{opaque_id, Error, Library, Result};
 use crate::library::names::{norm_title, sort_key};
@@ -210,9 +210,33 @@ pub(super) fn children_of(c: &Connection, parent_id: &str) -> Result<Vec<Title>>
     )
 }
 
-/// A show's episodes in viewing order: the main run, then specials.
-pub(super) fn episodes_of_show(c: &Connection, show_id: &str) -> Result<Vec<Title>> {
-    many(c, "WHERE show_id = ?1 AND kind = 'episode' ORDER BY season_num = 0, season_num, episode_num, sort_key, rowid", [show_id])
+/// An episode, as far as counting and choosing need it.
+#[derive(Clone, Debug)]
+pub(super) struct Episode {
+    pub id: String,
+    pub season_id: Option<String>,
+}
+
+impl Stored for Episode {
+    const TABLE: &'static str = "titles";
+    const COLUMNS: &'static str = "id, parent_id";
+
+    fn read(cells: &mut Cells) -> rusqlite::Result<Self> {
+        Ok(Episode {
+            id: cells.take()?,
+            season_id: cells.take()?,
+        })
+    }
+}
+
+/// The episodes of a show or season in viewing order: the main run, then specials.
+pub(super) fn episodes_of(c: &Connection, id: &str) -> Result<Vec<Episode>> {
+    many(
+        c,
+        "WHERE kind = 'episode' AND (show_id = ?1 OR parent_id = ?1)
+         ORDER BY season_num = 0, season_num, episode_num, sort_key, rowid",
+        [id],
+    )
 }
 
 pub(super) fn titles_of_kind(c: &Connection, kind: TitleKind) -> Result<Vec<Title>> {
@@ -255,27 +279,6 @@ pub(super) fn best_storage(c: &Connection, file_id: &str) -> Result<Option<Stora
          ORDER BY kind = 'torbox_remote', id LIMIT 1",
         [file_id],
     )
-}
-
-/// The file to play for an edition: the first with a whole copy the server can read, local
-/// copies first.
-pub(super) fn best_file_of_edition(
-    c: &Connection,
-    edition_id: &str,
-) -> Result<Option<(MediaFile, StorageLocation)>> {
-    let mut best: Option<(MediaFile, StorageLocation)> = None;
-    for f in files_of(c, edition_id)? {
-        if let Some(choice) = best_storage(c, &f.id)? {
-            let local = choice.kind == StorageKind::LocalPermanent;
-            let had_local = best
-                .as_ref()
-                .is_some_and(|(_, b)| b.kind == StorageKind::LocalPermanent);
-            if best.is_none() || (local && !had_local) {
-                best = Some((f, choice));
-            }
-        }
-    }
-    Ok(best)
 }
 
 // ---------------------------------------------------------------------------------------
@@ -471,7 +474,9 @@ pub(super) fn update_timeline(
              chapters_json = COALESCE(?3, chapters_json),
              intro_start_s = ?4, intro_end_s = ?5,
              credits_start_s = ?6, credits_end_s = ?7
-         WHERE id = ?1"
+         WHERE id = ?1 AND (duration_ms, chapters_json, intro_start_s, intro_end_s,
+                 credits_start_s, credits_end_s)
+             IS NOT (COALESCE(?2, duration_ms), COALESCE(?3, chapters_json), ?4, ?5, ?6, ?7)"
     } else {
         "UPDATE editions SET
              duration_ms = COALESCE(duration_ms, ?2),
@@ -550,7 +555,10 @@ pub(super) fn update_file_facts(c: &Connection, file_id: &str, facts: &FileFacts
              mediainfo_json = CASE info_version WHEN 0 THEN COALESCE(?5, mediainfo_json)
                  ELSE mediainfo_json END,
              manifest_json = COALESCE(?6, manifest_json)
-         WHERE id = ?1",
+         WHERE id = ?1 AND (filename IS NOT ?2 OR size_bytes IS NOT ?3
+             OR (info_version = 0 AND (duration_ms IS NOT COALESCE(?4, duration_ms)
+                 OR mediainfo_json IS NOT COALESCE(?5, mediainfo_json)))
+             OR manifest_json IS NOT COALESCE(?6, manifest_json))",
         params![
             file_id,
             facts.filename,
@@ -583,7 +591,13 @@ pub(super) fn upsert_location(
              cache_key = excluded.cache_key,
              cached_bytes = excluded.cached_bytes,
              available = excluded.available,
-             updated_at = excluded.updated_at",
+             updated_at = excluded.updated_at
+         -- One that is listed but not ready says so each time: `at_torbox_since` asks when.
+         WHERE excluded.available = 0 OR (local_path, rel_path, infohash, torbox_torrent_id, torbox_file_id, cache_key,
+                 cached_bytes, available)
+             IS NOT (excluded.local_path, excluded.rel_path, excluded.infohash,
+                 excluded.torbox_torrent_id, excluded.torbox_file_id, excluded.cache_key,
+                 excluded.cached_bytes, excluded.available)",
         params![
             file_id,
             kind.as_str(),
@@ -619,7 +633,9 @@ pub(super) fn set_alias(
              title_id = excluded.title_id,
              edition_id = excluded.edition_id,
              file_id = excluded.file_id,
-             rel_path = COALESCE(excluded.rel_path, rel_path)",
+             rel_path = COALESCE(excluded.rel_path, rel_path)
+         WHERE (title_id, edition_id, file_id, rel_path) IS NOT (excluded.title_id,
+             excluded.edition_id, excluded.file_id, COALESCE(excluded.rel_path, rel_path))",
         params![
             app_id,
             title_id,
@@ -691,42 +707,42 @@ pub(super) fn merge_suggestions(c: &Connection, title_id: &str) -> Result<Vec<Me
 
 impl Library {
     pub fn get_title(&self, id: &str) -> Result<Option<Title>> {
-        get_title(&self.lock(), id)
+        get_title(&*self.read()?, id)
     }
 
     pub fn get_edition(&self, id: &str) -> Result<Option<Edition>> {
-        get_edition(&self.lock(), id)
+        get_edition(&*self.read()?, id)
     }
 
     pub fn get_file(&self, id: &str) -> Result<Option<MediaFile>> {
-        get_file(&self.lock(), id)
+        get_file(&*self.read()?, id)
     }
 
     pub fn file_by_identity(&self, identity_key: &str) -> Result<Option<MediaFile>> {
-        file_by_identity(&self.lock(), identity_key)
+        file_by_identity(&*self.read()?, identity_key)
     }
 
     /// A title's editions, the default first.
     pub fn editions(&self, title_id: &str) -> Result<Vec<Edition>> {
-        editions_of(&self.lock(), title_id)
+        editions_of(&*self.read()?, title_id)
     }
 
     pub fn files(&self, edition_id: &str) -> Result<Vec<MediaFile>> {
-        files_of(&self.lock(), edition_id)
+        files_of(&*self.read()?, edition_id)
     }
 
     pub fn locations(&self, file_id: &str) -> Result<Vec<StorageLocation>> {
-        locations_of(&self.lock(), file_id)
+        locations_of(&*self.read()?, file_id)
     }
 
     /// A show's seasons or a season's episodes, in order.
     pub fn children(&self, title_id: &str) -> Result<Vec<Title>> {
-        children_of(&self.lock(), title_id)
+        children_of(&*self.read()?, title_id)
     }
 
     /// Every title of a kind, by sort key.
     pub fn titles(&self, kind: TitleKind) -> Result<Vec<Title>> {
-        titles_of_kind(&self.lock(), kind)
+        titles_of_kind(&*self.read()?, kind)
     }
 
     /// The file a TorBox `(torrent id, file id)` currently holds.

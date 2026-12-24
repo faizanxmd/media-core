@@ -2,7 +2,8 @@
 //! JSON.
 
 use super::Result;
-use rusqlite::{Connection, OptionalExtension, Params, Row};
+use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ValueRef};
+use rusqlite::{Connection, Params, Row};
 use shared::json::{self, Value};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -75,31 +76,79 @@ impl StorageKind {
 
 /// What is kept as a row of its own table.
 pub(super) trait Stored: Sized {
-    /// Every column `from_row` reads, in its order.
-    const SELECT: &'static str;
+    const TABLE: &'static str;
+    /// Every column `read` reads, in its order.
+    const COLUMNS: &'static str;
 
-    fn from_row(r: &Row) -> rusqlite::Result<Self>;
+    fn read(cells: &mut Cells) -> rusqlite::Result<Self>;
+
+    /// The columns of the table called `name` in a query.
+    fn columns_of(name: &str) -> String {
+        let columns = Self::COLUMNS.split(", ");
+        let named: Vec<String> = columns.map(|c| format!("{name}.{c}")).collect();
+        named.join(", ")
+    }
+}
+
+/// A row, read from left to right.
+pub(super) struct Cells<'r, 's> {
+    row: &'r Row<'s>,
+    at: usize,
+}
+
+impl<'r, 's> Cells<'r, 's> {
+    pub(super) fn of(row: &'r Row<'s>) -> Self {
+        Cells { row, at: 0 }
+    }
+
+    pub(super) fn take<T: FromSql>(&mut self) -> rusqlite::Result<T> {
+        self.at += 1;
+        self.row.get(self.at - 1)
+    }
+
+    /// A JSON column: `None` when NULL or not valid JSON.
+    pub(super) fn json(&mut self) -> rusqlite::Result<Option<Value>> {
+        self.at += 1;
+        json_col(self.row, self.at - 1)
+    }
+
+    fn span(&mut self) -> rusqlite::Result<Option<(f64, f64)>> {
+        let (a, b): (Option<f64>, Option<f64>) = (self.take()?, self.take()?);
+        Ok(a.zip(b))
+    }
+
+    /// What an outer join found, if anything. The first column is never NULL in the table.
+    pub(super) fn maybe<T: Stored>(&mut self) -> rusqlite::Result<Option<T>> {
+        if self.row.get_ref(self.at)? == ValueRef::Null {
+            self.at += T::COLUMNS.split(", ").count();
+            return Ok(None);
+        }
+        T::read(self).map(Some)
+    }
 }
 
 /// The rows `rest` (its `WHERE` and `ORDER BY`) picks out.
 pub(super) fn many<T: Stored>(c: &Connection, rest: &str, with: impl Params) -> Result<Vec<T>> {
-    let mut st = c.prepare_cached(&format!("{} {rest}", T::SELECT))?;
-    let rows = st.query_map(with, T::from_row)?;
+    let mut st = c.prepare_cached(&format!("SELECT {} FROM {} {rest}", T::COLUMNS, T::TABLE))?;
+    let rows = st.query_map(with, |r| T::read(&mut Cells::of(r)))?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 /// The first of them, if there is any.
 pub(super) fn one<T: Stored>(c: &Connection, rest: &str, with: impl Params) -> Result<Option<T>> {
-    let mut st = c.prepare_cached(&format!("{} {rest}", T::SELECT))?;
-    Ok(st.query_row(with, T::from_row).optional()?)
+    Ok(many(c, rest, with)?.into_iter().next())
 }
 
-fn bad_text(col: usize, what: &str) -> rusqlite::Error {
-    rusqlite::Error::FromSqlConversionFailure(
-        col,
-        rusqlite::types::Type::Text,
-        format!("unknown {what}").into(),
-    )
+impl FromSql for TitleKind {
+    fn column_result(v: ValueRef) -> FromSqlResult<Self> {
+        TitleKind::parse(v.as_str()?).ok_or(FromSqlError::InvalidType)
+    }
+}
+
+impl FromSql for StorageKind {
+    fn column_result(v: ValueRef) -> FromSqlResult<Self> {
+        StorageKind::parse(v.as_str()?).ok_or(FromSqlError::InvalidType)
+    }
 }
 
 /// A JSON column: `None` when NULL or not valid JSON.
@@ -131,25 +180,26 @@ pub struct Title {
 }
 
 impl Stored for Title {
-    const SELECT: &'static str = "SELECT id, kind, title, sort_key, year, parent_id, show_id, \
-        season_num, episode_num, tmdb_id, metadata_json, added_at, updated_at FROM titles";
+    const TABLE: &'static str = "titles";
+    const COLUMNS: &'static str =
+        "id, kind, title, sort_key, year, parent_id, show_id, season_num, episode_num, \
+        tmdb_id, metadata_json, added_at, updated_at";
 
-    fn from_row(r: &Row) -> rusqlite::Result<Self> {
-        let kind: String = r.get(1)?;
+    fn read(cells: &mut Cells) -> rusqlite::Result<Self> {
         Ok(Title {
-            id: r.get(0)?,
-            kind: TitleKind::parse(&kind).ok_or_else(|| bad_text(1, "title kind"))?,
-            title: r.get(2)?,
-            sort_key: r.get(3)?,
-            year: r.get(4)?,
-            parent_id: r.get(5)?,
-            show_id: r.get(6)?,
-            season_num: r.get(7)?,
-            episode_num: r.get(8)?,
-            tmdb_id: r.get(9)?,
-            metadata: json_col(r, 10)?,
-            added_at: r.get(11)?,
-            updated_at: r.get(12)?,
+            id: cells.take()?,
+            kind: cells.take()?,
+            title: cells.take()?,
+            sort_key: cells.take()?,
+            year: cells.take()?,
+            parent_id: cells.take()?,
+            show_id: cells.take()?,
+            season_num: cells.take()?,
+            episode_num: cells.take()?,
+            tmdb_id: cells.take()?,
+            metadata: cells.json()?,
+            added_at: cells.take()?,
+            updated_at: cells.take()?,
         })
     }
 }
@@ -200,13 +250,8 @@ pub struct Edition {
     pub created_at: i64,
 }
 
-fn span(r: &Row, a: usize, b: usize) -> rusqlite::Result<Option<(f64, f64)>> {
-    let a: Option<f64> = r.get(a)?;
-    let b: Option<f64> = r.get(b)?;
-    Ok(a.zip(b))
-}
-
-fn span_json((start, end): (f64, f64)) -> Value {
+/// A stretch of film as the apps read it.
+pub(super) fn span_json((start, end): (f64, f64)) -> Value {
     let mut o = Value::obj();
     o.push("start", start);
     o.push("end", end);
@@ -214,20 +259,22 @@ fn span_json((start, end): (f64, f64)) -> Value {
 }
 
 impl Stored for Edition {
-    const SELECT: &'static str = "SELECT id, title_id, label, duration_ms, chapters_json, \
-        intro_start_s, intro_end_s, credits_start_s, credits_end_s, is_default, created_at FROM editions";
+    const TABLE: &'static str = "editions";
+    const COLUMNS: &'static str =
+        "id, title_id, label, duration_ms, chapters_json, intro_start_s, intro_end_s, \
+        credits_start_s, credits_end_s, is_default, created_at";
 
-    fn from_row(r: &Row) -> rusqlite::Result<Self> {
+    fn read(cells: &mut Cells) -> rusqlite::Result<Self> {
         Ok(Edition {
-            id: r.get(0)?,
-            title_id: r.get(1)?,
-            label: r.get(2)?,
-            duration_ms: r.get(3)?,
-            chapters: json_col(r, 4)?,
-            intro: span(r, 5, 6)?,
-            credits: span(r, 7, 8)?,
-            is_default: r.get(9)?,
-            created_at: r.get(10)?,
+            id: cells.take()?,
+            title_id: cells.take()?,
+            label: cells.take()?,
+            duration_ms: cells.take()?,
+            chapters: cells.json()?,
+            intro: cells.span()?,
+            credits: cells.span()?,
+            is_default: cells.take()?,
+            created_at: cells.take()?,
         })
     }
 }
@@ -273,21 +320,23 @@ pub struct MediaFile {
 }
 
 impl Stored for MediaFile {
-    const SELECT: &'static str = "SELECT id, edition_id, identity_key, filename, size_bytes, \
-        duration_ms, mediainfo_json, manifest_json, thumb_count, added_at FROM files";
+    const TABLE: &'static str = "files";
+    const COLUMNS: &'static str =
+        "id, edition_id, identity_key, filename, size_bytes, duration_ms, mediainfo_json, \
+        manifest_json, thumb_count, added_at";
 
-    fn from_row(r: &Row) -> rusqlite::Result<Self> {
+    fn read(cells: &mut Cells) -> rusqlite::Result<Self> {
         Ok(MediaFile {
-            id: r.get(0)?,
-            edition_id: r.get(1)?,
-            identity_key: r.get(2)?,
-            filename: r.get(3)?,
-            size_bytes: r.get(4)?,
-            duration_ms: r.get(5)?,
-            mediainfo: json_col(r, 6)?,
-            manifest: json_col(r, 7)?,
-            thumb_count: r.get(8)?,
-            added_at: r.get(9)?,
+            id: cells.take()?,
+            edition_id: cells.take()?,
+            identity_key: cells.take()?,
+            filename: cells.take()?,
+            size_bytes: cells.take()?,
+            duration_ms: cells.take()?,
+            mediainfo: cells.json()?,
+            manifest: cells.json()?,
+            thumb_count: cells.take()?,
+            added_at: cells.take()?,
         })
     }
 }
@@ -334,26 +383,26 @@ pub struct StorageLocation {
 }
 
 impl Stored for StorageLocation {
-    const SELECT: &'static str = "SELECT id, file_id, kind, local_path, rel_path, infohash, \
-        torbox_torrent_id, torbox_file_id, cache_key, cached_bytes, device_id, available, \
-        updated_at FROM storage_locations";
+    const TABLE: &'static str = "storage_locations";
+    const COLUMNS: &'static str =
+        "id, file_id, kind, local_path, rel_path, infohash, torbox_torrent_id, \
+        torbox_file_id, cache_key, cached_bytes, device_id, available, updated_at";
 
-    fn from_row(r: &Row) -> rusqlite::Result<Self> {
-        let kind: String = r.get(2)?;
+    fn read(cells: &mut Cells) -> rusqlite::Result<Self> {
         Ok(StorageLocation {
-            id: r.get(0)?,
-            file_id: r.get(1)?,
-            kind: StorageKind::parse(&kind).ok_or_else(|| bad_text(2, "storage kind"))?,
-            local_path: r.get(3)?,
-            rel_path: r.get(4)?,
-            infohash: r.get(5)?,
-            torbox_torrent_id: r.get(6)?,
-            torbox_file_id: r.get(7)?,
-            cache_key: r.get(8)?,
-            cached_bytes: r.get(9)?,
-            device_id: r.get(10)?,
-            available: r.get(11)?,
-            updated_at: r.get(12)?,
+            id: cells.take()?,
+            file_id: cells.take()?,
+            kind: cells.take()?,
+            local_path: cells.take()?,
+            rel_path: cells.take()?,
+            infohash: cells.take()?,
+            torbox_torrent_id: cells.take()?,
+            torbox_file_id: cells.take()?,
+            cache_key: cells.take()?,
+            cached_bytes: cells.take()?,
+            device_id: cells.take()?,
+            available: cells.take()?,
+            updated_at: cells.take()?,
         })
     }
 }
