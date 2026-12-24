@@ -3,6 +3,7 @@
 use crate::app::{is_item_id, App};
 use crate::doors::ask::{done, done_with, list, not_found, refuse, say, say_value, Answer, Ask};
 use crate::doors::http::{serve_file, serve_source, Response};
+use crate::doors::packing::from_library;
 use crate::library::names::norm_title;
 use crate::library::{self, StorageKind, Title, TitleKind};
 use crate::pictures::showing::{showing, Showing};
@@ -26,32 +27,38 @@ fn shelf(ask: &Ask, kind: TitleKind) -> library::Result<Vec<Value>> {
 
 pub fn movies(ask: &Ask) -> Answer {
     look_for_news(ask.app);
-    say(vec![("items", shelf(ask, TitleKind::Movie)?.into())])
+    from_library(ask, "movies", || {
+        Ok(vec![("items", shelf(ask, TitleKind::Movie)?.into())])
+    })
 }
 
 pub fn shows(ask: &Ask) -> Answer {
     look_for_news(ask.app);
-    say(vec![("items", shelf(ask, TitleKind::Show)?.into())])
+    from_library(ask, "shows", || {
+        Ok(vec![("items", shelf(ask, TitleKind::Show)?.into())])
+    })
 }
 
 pub fn home(ask: &Ask) -> Answer {
     look_for_news(ask.app);
-    let movies = shelf(ask, TitleKind::Movie)?;
-    let shows = shelf(ask, TitleKind::Show)?;
-    let going_on = match ask.profile() {
-        Some(p) => ask.app.library.continue_watching_for_app(&p, 40)?,
-        None => vec![],
-    };
-    let mut recent: Vec<_> = movies.iter().chain(&shows).collect();
-    recent.sort_by(|a, b| b.n("added").total_cmp(&a.n("added")));
-    let recent: Vec<Value> = recent.into_iter().take(20).cloned().collect();
-    say(vec![
-        ("continue", going_on.into()),
-        ("recent", recent.into()),
-        ("movies", movies.into()),
-        ("shows", shows.into()),
-        ("downloading", Value::Null),
-    ])
+    from_library(ask, "home", || {
+        let movies = shelf(ask, TitleKind::Movie)?;
+        let shows = shelf(ask, TitleKind::Show)?;
+        let going_on = match ask.profile() {
+            Some(p) => ask.app.library.continue_watching_for_app(&p, 40)?,
+            None => vec![],
+        };
+        let mut recent: Vec<_> = movies.iter().chain(&shows).collect();
+        recent.sort_by(|a, b| b.n("added").total_cmp(&a.n("added")));
+        let recent: Vec<Value> = recent.into_iter().take(20).cloned().collect();
+        Ok(vec![
+            ("continue", going_on.into()),
+            ("recent", recent.into()),
+            ("movies", movies.into()),
+            ("shows", shows.into()),
+            ("downloading", Value::Null),
+        ])
+    })
 }
 
 pub fn search(ask: &Ask) -> Answer {
@@ -328,7 +335,7 @@ pub fn scrub_pictures(ask: &Ask) -> Answer {
 }
 
 const IMG_SIZES: &[&str] = &[
-    "w92", "w154", "w185", "w300", "w342", "w500", "w780", "w1280", "original",
+    "w92", "w154", "w185", "w300", "w342", "w500", "w780", "w1280", "w1920", "original",
 ];
 
 /// A TMDB image file name: `[A-Za-z0-9_-]{5,64}\.(jpg|png)`.

@@ -553,7 +553,12 @@ pub fn probe_punch_hole(dir: &Path) -> bool {
 /// Bytes an unprivileged writer may still use on the file system holding `dir`, when the
 /// platform can tell (64-bit Linux, Android and macOS).
 pub fn free_space(dir: &Path) -> Option<u64> {
-    statvfs::available(dir)
+    space(dir).map(|(_, free)| free)
+}
+
+/// How big the file system holding `dir` is, and `free_space`.
+pub fn space(dir: &Path) -> Option<(u64, u64)> {
+    statvfs::space(dir)
 }
 
 #[cfg(all(
@@ -585,7 +590,7 @@ mod statvfs {
         fn statvfs(path: *const std::ffi::c_char, buf: *mut u8) -> i32;
     }
 
-    pub fn available(dir: &Path) -> Option<u64> {
+    pub fn space(dir: &Path) -> Option<(u64, u64)> {
         let c = CString::new(dir.as_os_str().as_bytes()).ok()?;
         // Far bigger than any platform's struct statvfs, 8-byte aligned: the call can't write
         // past it whatever the exact layout.
@@ -602,11 +607,11 @@ mod statvfs {
         } else {
             head.bsize
         };
-        let _ = (head.blocks, head.bfree);
+        let _ = head.bfree;
         // A no-op where the counts are already 64-bit; macOS's are 32.
         #[allow(clippy::useless_conversion)]
-        let avail = u64::from(head.bavail);
-        Some(avail.saturating_mul(unit))
+        let (all, free) = (u64::from(head.blocks), u64::from(head.bavail));
+        Some((all.saturating_mul(unit), free.saturating_mul(unit)))
     }
 }
 
@@ -619,7 +624,7 @@ mod statvfs {
 
     /// Unknown here (32-bit layouts differ by C library): the budget and a full disk's
     /// write errors are the only limits.
-    pub fn available(_dir: &Path) -> Option<u64> {
+    pub fn space(_dir: &Path) -> Option<(u64, u64)> {
         None
     }
 }

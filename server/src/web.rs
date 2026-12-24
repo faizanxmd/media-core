@@ -1,11 +1,10 @@
 //! Asking other sites for something: TorBox, TMDB, the release index, the AI, new versions.
 //!
-//! `curl` does the talking. The address and the key go to it on its input, never as words of
-//! its command, which anyone on this machine could read.
+//! `streaming::http` does the talking, over connections it keeps open for the next question.
 
 use shared::json::{self, Value};
-use std::io::Write;
-use std::process::{Command, Stdio};
+use std::time::Duration;
+use streaming::Url;
 
 /// One question for a site.
 pub struct Question<'a> {
@@ -56,54 +55,53 @@ impl<'a> Question<'a> {
     }
 
     pub fn answer(self) -> Result<Vec<u8>, String> {
-        let config = self.config()?;
-        let how = if self.refusals_too { "-sSL" } else { "-fsSL" };
-        let mut curl = Command::new("curl")
-            .args([how, "--max-time", &self.patience_secs.to_string()])
-            .args(["--config", "-"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("Couldn't run curl: {e}"))?;
-        if let Some(mut stdin) = curl.stdin.take() {
-            let _ = stdin.write_all(config.as_bytes());
+        let words = [self.url.as_str(), self.key.unwrap_or("")];
+        if words
+            .iter()
+            .any(|w| w.bytes().any(|b| b.is_ascii_control()))
+        {
+            return Err("control character in a request".into());
         }
-        let out = curl.wait_with_output().map_err(|e| e.to_string())?;
-        if !out.status.success() {
-            let why = String::from_utf8_lossy(&out.stderr);
-            return Err(format!("No answer: {}", why.trim()));
+        let no = |e: shared::Error| format!("No answer: {e}");
+        let key = self.key.map(|k| ("Authorization", format!("Bearer {k}")));
+        let form = (!self.form.is_empty())
+            .then(|| form(&self.form))
+            .transpose()?;
+        let json = |body: String| ("application/json".to_string(), body.into_bytes());
+        let question = streaming::Question {
+            url: Url::parse(&self.url).map_err(no)?,
+            headers: key.into_iter().collect(),
+            body: self.body.map(json).or(form),
+            patience: Duration::from_secs(self.patience_secs.into()),
+        };
+        match question.answer().map_err(no)? {
+            (status, _) if status >= 400 && !self.refusals_too => {
+                Err(format!("No answer: status {status}"))
+            }
+            (_, said) => Ok(said),
         }
-        Ok(out.stdout)
     }
 
     pub fn json(self) -> Result<Value, String> {
         read_json(&self.answer()?)
     }
+}
 
-    fn config(&self) -> Result<String, String> {
-        let mut lines = vec![("url", self.url.clone())];
-        if let Some(key) = self.key {
-            lines.push(("header", format!("Authorization: Bearer {key}")));
+/// A form as a browser sends it, and its `Content-Type`.
+fn form(fields: &[(&str, &str)]) -> Result<(String, Vec<u8>), String> {
+    const EDGE: &str = "core-engine-form-7d1c";
+    let mut body = String::new();
+    for (name, value) in fields {
+        if value.contains(EDGE) || name.contains(['"', '\r', '\n']) {
+            return Err("a form that can't be sent".into());
         }
-        for (name, value) in &self.form {
-            lines.push(("form-string", format!("{name}={value}")));
-        }
-        if let Some(body) = &self.body {
-            lines.push(("header", "Content-Type: application/json".into()));
-            lines.push(("data-raw", body.clone()));
-        }
-        let mut config = String::new();
-        for (what, value) in lines {
-            // A line break would let a value give curl orders of its own.
-            if value.bytes().any(|b| b.is_ascii_control()) {
-                return Err("control character in a request".into());
-            }
-            let value = value.replace('\\', "\\\\").replace('"', "\\\"");
-            config.push_str(&format!("{what} = \"{value}\"\n"));
-        }
-        Ok(config)
+        body.push_str(&format!(
+            "--{EDGE}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
+        ));
     }
+    body.push_str(&format!("--{EDGE}--\r\n"));
+    let kind = format!("multipart/form-data; boundary={EDGE}");
+    Ok((kind, body.into_bytes()))
 }
 
 pub fn read_json(answer: &[u8]) -> Result<Value, String> {
@@ -143,7 +141,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn nothing_in_a_question_gives_curl_orders() {
+    fn nothing_in_a_question_adds_to_the_request() {
         for bad in [
             "https://api.example.com/3/movie/1\noutput = /tmp/x",
             "https://api.example.com/3/movie/1\r\nHost: evil",
@@ -151,10 +149,19 @@ mod tests {
         ] {
             assert!(ask(bad).answer().is_err(), "{bad:?}");
         }
-        let key = "key\nurl = file:///etc/passwd";
+        let key = "key\r\nHost: evil";
         let asked = ask("https://api.example.com/3/movie/1").key(key);
         assert!(asked.answer().is_err());
-        let quoted = ask("https://a.example/\"x\\").config().unwrap();
-        assert_eq!(quoted, "url = \"https://a.example/\\\"x\\\\\"\n");
+    }
+
+    #[test]
+    fn a_form_is_written_field_by_field() {
+        let (kind, body) = form(&[("magnet", "magnet:?x"), ("seed", "3")]).unwrap();
+        let edge = kind.strip_prefix("multipart/form-data; boundary=").unwrap();
+        let body = String::from_utf8(body).unwrap();
+        let parts: Vec<_> = body.split(&format!("--{edge}")).collect();
+        assert_eq!(parts.len(), 4);
+        assert!(parts[1].ends_with("name=\"magnet\"\r\n\r\nmagnet:?x\r\n"));
+        assert_eq!(parts[3], "--\r\n");
     }
 }

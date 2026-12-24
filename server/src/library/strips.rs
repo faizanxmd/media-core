@@ -30,6 +30,14 @@ impl Library {
         Ok(())
     }
 
+    /// Changes with every picture added to a strip still being made.
+    pub(super) fn strips_version(&self) -> u64 {
+        let dir = self.path().and_then(Path::parent);
+        let parts = dir.map_or_else(Vec::new, unfinished::files);
+        let sizes = parts.iter().filter_map(|p| p.metadata().ok());
+        sizes.map(|m| m.len()).sum()
+    }
+
     /// How many pictures there are of the strips still being made, by file.
     pub(super) fn strips_so_far(&self) -> HashMap<String, i64> {
         let dir = self.path().and_then(Path::parent);

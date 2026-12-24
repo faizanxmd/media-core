@@ -113,11 +113,20 @@ pub struct Library {
     names: Mutex<Names>,
 }
 
+/// How the library is now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Version {
+    /// How many rows were ever written since the start.
+    rows: i64,
+    /// Bytes in the scrub strips still being made.
+    strips: u64,
+}
+
 /// What searches look through (`for_apps::searched`), by title.
 #[derive(Default)]
 struct Names {
     /// The `Library::version` it is of.
-    version: Option<i64>,
+    version: Option<Version>,
     lines: Vec<(String, String)>,
 }
 
@@ -180,12 +189,13 @@ impl Library {
         Ok(Reading(c))
     }
 
-    /// Goes up with every row written, so what was made from the library stays good for as
-    /// long as this is the same.
-    pub fn version(&self) -> Result<i64> {
+    /// What was made from the library stays good for as long as this is the same.
+    pub fn version(&self) -> Result<Version> {
+        let strips = self.strips_version();
         let c = self.lock();
         let mut st = c.prepare_cached("SELECT total_changes()")?;
-        Ok(st.query_row([], |r| r.get(0))?)
+        let rows = st.query_row([], |r| r.get(0))?;
+        Ok(Version { rows, strips })
     }
 
     fn lock(&self) -> MutexGuard<'_, Connection> {

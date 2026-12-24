@@ -24,7 +24,6 @@ impl Discover {
         info: impl Fn() -> String + Send + 'static,
     ) -> std::io::Result<Discover> {
         let sock = UdpSocket::bind(addr)?;
-        sock.set_read_timeout(Some(Duration::from_millis(250)))?;
         let addr = sock.local_addr()?;
         let stop = Arc::new(AtomicBool::new(false));
         let quit = stop.clone();
@@ -42,6 +41,12 @@ impl Discover {
 impl Drop for Discover {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        // It waits for a probe: any word wakes it.
+        let mut here = self.addr;
+        if here.ip().is_unspecified() {
+            here.set_ip(std::net::Ipv4Addr::LOCALHOST.into());
+        }
+        let _ = UdpSocket::bind("0.0.0.0:0").and_then(|s| s.send_to(b"", here));
     }
 }
 

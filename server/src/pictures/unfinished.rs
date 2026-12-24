@@ -136,12 +136,17 @@ pub struct Progress {
     pub saved_at: Option<i64>,
 }
 
-/// How far each unfinished strip is.
-pub fn all(v2_dir: &Path) -> Vec<Progress> {
+/// Every unfinished strip's file.
+pub fn files(v2_dir: &Path) -> Vec<PathBuf> {
     let entries = std::fs::read_dir(v2_dir.join("thumbs"));
     let paths = entries.into_iter().flatten().flatten().map(|e| e.path());
     let parts = paths.filter(|p| p.extension().is_some_and(|e| e == "part"));
-    parts.filter_map(|p| progress(&p)).collect()
+    parts.collect()
+}
+
+/// How far each unfinished strip is.
+pub fn all(v2_dir: &Path) -> Vec<Progress> {
+    files(v2_dir).iter().filter_map(|p| progress(p)).collect()
 }
 
 /// How far the unfinished strip at `path` is; None when there is none.

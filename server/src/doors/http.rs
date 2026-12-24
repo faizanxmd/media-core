@@ -2,7 +2,9 @@
 //! bodies by `Content-Length` only, byte ranges for files. Nothing more is needed on a home
 //! network, and it keeps the server free of an async runtime.
 
+use crate::doors::packing;
 use crate::Handle;
+use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{BufRead, BufReader, IoSlice, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
@@ -22,7 +24,7 @@ const MAX_HTTP_CONNS: usize = 128;
 const FILE_COPY_BUF: usize = 256 << 10;
 
 /// Writes two slices with `write_vectored` (one `writev` syscall, zero combined allocation).
-fn write_pair(w: &mut impl Write, a: &[u8], b: &[u8]) -> std::io::Result<()> {
+fn write_pair(w: &mut impl std::io::Write, a: &[u8], b: &[u8]) -> std::io::Result<()> {
     let mut a = a;
     let mut b = b;
     while !a.is_empty() || !b.is_empty() {
@@ -78,7 +80,7 @@ impl Request {
 }
 
 pub enum Body {
-    Bytes(Vec<u8>),
+    Bytes(Arc<Vec<u8>>),
     /// `len` bytes of a file from `start`.
     File {
         file: File,
@@ -113,6 +115,11 @@ pub struct Response {
 
 impl Response {
     pub fn new(status: u16, content_type: &str, body: Vec<u8>) -> Response {
+        Response::shared(status, content_type, Arc::new(body))
+    }
+
+    /// The same bytes for whoever asks, without a copy for each.
+    pub fn shared(status: u16, content_type: &str, body: Arc<Vec<u8>>) -> Response {
         Response {
             status,
             headers: vec![("Content-Type".into(), content_type.into())],
@@ -313,11 +320,12 @@ pub fn write_response(
         body,
         _guard,
     } = resp;
-    let mut h = format!("HTTP/1.1 {} {}\r\n", status, reason(status));
+    let mut h = String::with_capacity(256);
+    let _ = write!(h, "HTTP/1.1 {status} {}\r\n", reason(status));
     for (k, v) in &headers {
-        h.push_str(&format!("{k}: {v}\r\n"));
+        let _ = write!(h, "{k}: {v}\r\n");
     }
-    h.push_str(&format!("Content-Length: {body_len}\r\n"));
+    let _ = write!(h, "Content-Length: {body_len}\r\n");
     if !keep {
         h.push_str("Connection: close\r\n");
     }
@@ -504,6 +512,7 @@ fn connection(core: &Handle, local: SocketAddr, sock: TcpStream) {
             .is_some_and(|c| c.eq_ignore_ascii_case("close"));
         let head = req.method == "HEAD";
         let resp = crate::doors::entrance::handle(core, local, &req);
+        let resp = packing::pack(&req, resp);
         if write_response(&mut w, head, resp, keep).is_err() || !keep {
             break;
         }

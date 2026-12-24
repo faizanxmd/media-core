@@ -563,11 +563,7 @@ impl Request<'_> {
             connected(body.get_ref().tcp());
             match self.exchange_on(body, &key, true) {
                 // Gone before answering: the server had closed it. A timeout is a slow server.
-                Err(Error::Io(e))
-                    if !matches!(
-                        e.kind(),
-                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
-                    ) => {}
+                Err(Error::Io(e)) if !is_slow(&e) => {}
                 Err(Error::Http(m))
                     if m.starts_with("bad status line") || m == "headers ended early" => {}
                 done => return done,
@@ -613,44 +609,12 @@ impl Request<'_> {
             conn.flush()?;
         }
 
-        let mut line = String::new();
-        body.read_line(&mut line)?;
-        let status: u16 = line
-            .split_whitespace()
-            .nth(1)
-            .and_then(|s| s.parse().ok())
-            .ok_or_else(|| Error::Http(format!("bad status line {line:?}")))?;
-        // HTTP/1.1 keeps the connection open unless the server says otherwise.
-        let mut keep = line.starts_with("HTTP/1.1") && self.to.is_some();
-
-        let mut length = None;
-        let mut content_range = None;
-        let mut location = None;
-        let mut chunked = false;
-        let mut accepts_ranges = false;
-        loop {
-            line.clear();
-            if body.read_line(&mut line)? == 0 {
-                return Err(Error::Http("headers ended early".into()));
-            }
-            let l = line.trim_end();
-            if l.is_empty() {
-                break;
-            }
-            let Some((k, v)) = l.split_once(':') else {
-                continue;
-            };
-            let v = v.trim();
-            match k.to_ascii_lowercase().as_str() {
-                "content-length" => length = v.parse::<u64>().ok(),
-                "content-range" => content_range = parse_content_range(v),
-                "transfer-encoding" => chunked = v.to_ascii_lowercase().contains("chunked"),
-                "location" => location = Some(v.to_string()),
-                "accept-ranges" => accepts_ranges = v.eq_ignore_ascii_case("bytes"),
-                "connection" => keep &= !v.to_ascii_lowercase().contains("close"),
-                _ => {}
-            }
-        }
+        let head = Head::read(&mut body)?;
+        let status = head.status;
+        let keep = head.keep && self.to.is_some();
+        let content_range = head.get("content-range").and_then(parse_content_range);
+        let is_bytes = |v: &str| v.eq_ignore_ascii_case("bytes");
+        let accepts_ranges = head.get("accept-ranges").is_some_and(is_bytes);
 
         match status {
             206 => {}
@@ -658,6 +622,7 @@ impl Request<'_> {
             200 => return Err(Error::Http("server ignores byte ranges".into())),
             416 => return Err(Error::Eof),
             301 | 302 | 303 | 307 | 308 => {
+                let location = head.get("location").map(str::to_string);
                 return location
                     .map(Reply::Moved)
                     .ok_or_else(|| Error::Http(format!("{status} without Location")));
@@ -670,10 +635,12 @@ impl Request<'_> {
             404 | 410 => return Err(Error::Refused(format!("{status}: the file is gone"))),
             s => return Err(Error::Http(format!("status {s}"))),
         }
-        if chunked {
+        if head.chunked() {
             return Err(Error::Http("chunked body on a media file".into()));
         }
-        let length = length.ok_or_else(|| Error::Http("no Content-Length".into()))?;
+        let length = head
+            .length()
+            .ok_or_else(|| Error::Http("no Content-Length".into()))?;
         let total = match (status, content_range) {
             (206, Some((s, e, t))) => {
                 // Exactly the bytes asked for, or the reader would take one place for another.
@@ -702,6 +669,220 @@ impl Request<'_> {
             left: length,
             reuse: keep.then(|| key.clone()),
         }))
+    }
+}
+
+/// What a server says before the body.
+struct Head {
+    status: u16,
+    /// It leaves the connection open for another request.
+    keep: bool,
+    /// Names in lower case.
+    headers: Vec<(String, String)>,
+}
+
+impl Head {
+    fn read(from: &mut impl BufRead) -> Result<Head> {
+        let mut line = String::new();
+        from.read_line(&mut line)?;
+        let status = line.split_whitespace().nth(1).and_then(|s| s.parse().ok());
+        let status = status.ok_or_else(|| Error::Http(format!("bad status line {line:?}")))?;
+        // HTTP/1.1 keeps the connection open unless the server says otherwise.
+        let mut keep = line.starts_with("HTTP/1.1");
+        let mut headers = Vec::new();
+        loop {
+            line.clear();
+            if from.read_line(&mut line)? == 0 {
+                return Err(Error::Http("headers ended early".into()));
+            }
+            let l = line.trim_end();
+            if l.is_empty() {
+                break;
+            }
+            let Some((k, v)) = l.split_once(':') else {
+                continue;
+            };
+            headers.push((k.to_ascii_lowercase(), v.trim().to_string()));
+        }
+        let head = Head {
+            status,
+            keep: false,
+            headers,
+        };
+        let says = head.get("connection").unwrap_or_default();
+        keep &= !says.to_ascii_lowercase().contains("close");
+        Ok(Head { keep, ..head })
+    }
+
+    fn get(&self, name: &str) -> Option<&str> {
+        let found = self.headers.iter().find(|(k, _)| k == name)?;
+        Some(&found.1)
+    }
+
+    fn length(&self) -> Option<u64> {
+        self.get("content-length")?.parse().ok()
+    }
+
+    fn chunked(&self) -> bool {
+        let how = self.get("transfer-encoding").unwrap_or_default();
+        how.to_ascii_lowercase().contains("chunked")
+    }
+}
+
+/// A question for a site, answered in one piece: a list, a link, a picture.
+pub struct Question<'a> {
+    pub url: Url,
+    /// Only for this server, not for one it sends us on to.
+    pub headers: Vec<(&'a str, String)>,
+    /// What is sent along, and its `Content-Type`.
+    pub body: Option<(String, Vec<u8>)>,
+    /// How long the whole of it may take.
+    pub patience: Duration,
+}
+
+/// The longest answer taken.
+const LONGEST_ANSWER: u64 = 64 << 20;
+/// How often a site may send us on.
+const MOVES: usize = 5;
+
+impl Question<'_> {
+    /// The status, and what was said.
+    pub fn answer(mut self) -> Result<(u16, Vec<u8>)> {
+        let until = Instant::now() + self.patience;
+        for _ in 0..=MOVES {
+            let (head, said) = self.exchange(until)?;
+            let next = match (head.status, head.get("location")) {
+                (301 | 302 | 303 | 307 | 308, Some(to)) => self.url.join(to)?,
+                (status, _) => return Ok((status, said)),
+            };
+            if !matches!(head.status, 307 | 308) {
+                self.body = None;
+            }
+            if !next.same_server(&self.url) {
+                self.headers.clear();
+            }
+            self.url = next;
+        }
+        Err(Error::Http("sent on too many times".into()))
+    }
+
+    fn exchange(&self, until: Instant) -> Result<(Head, Vec<u8>)> {
+        let key = PoolKey::of(&self.url);
+        // Something sent along may do something there: never on a connection that could turn
+        // out closed, when nobody knows whether it arrived.
+        if let Some(mut conn) = self.body.is_none().then(|| pool_take(&key)).flatten() {
+            match self.exchange_on(&mut conn, until) {
+                Err(Error::Io(e)) if !is_slow(&e) => {}
+                Err(Error::Http(m))
+                    if m.starts_with("bad status line") || m == "headers ended early" => {}
+                done => return done.inspect(|(head, _)| give_back(head, key, conn)),
+            }
+        }
+        let conn = connect(&self.url, left(until)?, &mut |_| {})?;
+        let mut conn = BufReader::with_capacity(16 << 10, conn);
+        let done = self.exchange_on(&mut conn, until)?;
+        give_back(&done.0, key, conn);
+        Ok(done)
+    }
+
+    fn exchange_on(&self, conn: &mut BufReader<Conn>, until: Instant) -> Result<(Head, Vec<u8>)> {
+        let method = if self.body.is_some() { "POST" } else { "GET" };
+        let mut head = format!(
+            "{method} {} HTTP/1.1\r\nHost: {}\r\nAccept: */*\r\nUser-Agent: core-engine\r\n",
+            self.url.path,
+            self.url.host_header(),
+        );
+        for (k, v) in &self.headers {
+            head.push_str(&format!("{k}: {v}\r\n"));
+        }
+        if let Some((kind, body)) = &self.body {
+            let length = body.len();
+            head.push_str(&format!(
+                "Content-Type: {kind}\r\nContent-Length: {length}\r\n"
+            ));
+        }
+        head.push_str("\r\n");
+        count_request(&PoolKey::of(&self.url));
+        let time = |conn: &BufReader<Conn>| -> Result<()> {
+            let sock = conn.get_ref().tcp();
+            sock.set_read_timeout(Some(left(until)?))?;
+            Ok(sock.set_write_timeout(Some(left(until)?))?)
+        };
+        time(conn)?;
+        let body = self.body.as_ref().map_or(&[][..], |(_, b)| b);
+        conn.get_mut()
+            .write_all(&[head.as_bytes(), body].concat())?;
+        conn.get_mut().flush()?;
+        let mut head = Head::read(conn)?;
+        let mut said = Vec::new();
+        let mut take = |conn: &mut BufReader<Conn>, mut n: u64| -> Result<()> {
+            if said.len() as u64 + n > LONGEST_ANSWER {
+                return Err(Error::Http("the answer is too long".into()));
+            }
+            while n > 0 {
+                time(conn)?;
+                let here = conn.fill_buf()?;
+                let some = here.len().min(n as usize);
+                if some == 0 {
+                    return Err(Error::Http("the answer ended early".into()));
+                }
+                said.extend_from_slice(&here[..some]);
+                conn.consume(some);
+                n -= some as u64;
+            }
+            Ok(())
+        };
+        if head.chunked() {
+            let mut line = String::new();
+            loop {
+                time(conn)?;
+                line.clear();
+                conn.read_line(&mut line)?;
+                let size = line.split(';').next().unwrap_or("").trim();
+                let size = u64::from_str_radix(size, 16);
+                let size = size.map_err(|_| Error::Http("a bad chunk".into()))?;
+                if size == 0 {
+                    break;
+                }
+                take(conn, size)?;
+                conn.read_line(&mut line)?;
+            }
+            // What may follow the last chunk ends with an empty line.
+            loop {
+                line.clear();
+                if conn.read_line(&mut line)? == 0 || line.trim_end().is_empty() {
+                    break;
+                }
+            }
+        } else if let Some(n) = head.length() {
+            take(conn, n)?;
+        } else if !matches!(head.status, 204 | 304) {
+            // It ends when the server hangs up.
+            head.keep = false;
+            time(conn)?;
+            conn.take(LONGEST_ANSWER).read_to_end(&mut said)?;
+        }
+        Ok((head, said))
+    }
+}
+
+/// How much of its time a question has left.
+fn left(until: Instant) -> Result<Duration> {
+    let left = until.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return Err(Error::Io(std::io::ErrorKind::TimedOut.into()));
+    }
+    Ok(left)
+}
+
+fn is_slow(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{TimedOut, WouldBlock};
+    matches!(e.kind(), TimedOut | WouldBlock)
+}
+
+fn give_back(head: &Head, key: PoolKey, conn: BufReader<Conn>) {
+    if head.keep && conn.buffer().is_empty() {
+        pool_put(key, conn);
     }
 }
 
@@ -757,6 +938,89 @@ mod tests {
         let idle = |host: &str| pool().iter().filter(|(k, _, _)| *k == key(host)).count();
         assert_eq!(idle("quiet.invalid"), 1);
         assert_eq!(idle("busy.invalid"), POOL_MAX);
+    }
+
+    /// A site that says these, one for each request, on as few connections as it can. It
+    /// tells what it was asked, and on which connection.
+    fn site(answers: Vec<String>) -> (Url, std::sync::mpsc::Receiver<(usize, String)>) {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/a", server.local_addr().unwrap());
+        let (tell, told) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut answers = answers.into_iter().peekable();
+            for (n, sock) in server.incoming().enumerate() {
+                let mut sock = BufReader::new(sock.unwrap());
+                while answers.peek().is_some() {
+                    let mut asked = String::new();
+                    while !asked.ends_with("\r\n\r\n") {
+                        if sock.read_line(&mut asked).unwrap_or(0) == 0 {
+                            break;
+                        }
+                    }
+                    if asked.is_empty() {
+                        break;
+                    }
+                    let length = asked
+                        .lines()
+                        .find_map(|l| l.strip_prefix("Content-Length: "));
+                    let mut body = vec![0; length.map_or(0, |l| l.parse().unwrap())];
+                    sock.read_exact(&mut body).unwrap();
+                    asked.push_str(std::str::from_utf8(&body).unwrap());
+                    let _ = tell.send((n, asked));
+                    let answer = answers.next().unwrap();
+                    sock.get_mut().write_all(answer.as_bytes()).unwrap();
+                    if !answer.contains("Content-Length") && !answer.contains("chunked") {
+                        break;
+                    }
+                }
+            }
+        });
+        (Url::parse(&url).unwrap(), told)
+    }
+
+    fn question(url: &Url) -> Question<'_> {
+        Question {
+            url: url.clone(),
+            headers: vec![("Authorization", "Bearer k".into())],
+            body: None,
+            patience: Duration::from_secs(5),
+        }
+    }
+
+    #[test]
+    fn questions_to_one_site_share_a_connection() {
+        let (url, told) = site(vec![
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi".into(),
+            "HTTP/1.1 404 No\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2;x\r\nde\r\n0\r\n\r\n".into(),
+            "HTTP/1.1 302 On\r\nLocation: /b\r\nContent-Length: 0\r\n\r\n".into(),
+            "HTTP/1.1 200 OK\r\n\r\nto the end".into(),
+        ]);
+        assert_eq!(question(&url).answer().unwrap(), (200, b"hi".to_vec()));
+        assert_eq!(question(&url).answer().unwrap(), (404, b"abcde".to_vec()));
+        assert_eq!(
+            question(&url).answer().unwrap(),
+            (200, b"to the end".to_vec())
+        );
+        let asked: Vec<_> = told.iter().take(4).collect();
+        assert!(asked.iter().all(|(conn, _)| *conn == 0), "{asked:?}");
+        assert!(asked[3].1.starts_with("GET /b ") && asked[3].1.contains("Bearer k"));
+    }
+
+    #[test]
+    fn what_is_sent_along_arrives_and_a_key_stays_with_its_site() {
+        let (other, told_other) = site(vec!["HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".into()]);
+        let port = other.port;
+        let moved = format!(
+            "HTTP/1.1 302 On\r\nLocation: http://127.0.0.1:{port}/\r\nContent-Length: 0\r\n\r\n"
+        );
+        let (url, told) = site(vec![moved]);
+        let mut q = question(&url);
+        q.body = Some(("application/json".into(), b"{}".to_vec()));
+        assert_eq!(q.answer().unwrap(), (200, vec![]));
+        let sent = told.recv().unwrap().1;
+        assert!(sent.starts_with("POST /a ") && sent.ends_with("\r\n\r\n{}"));
+        let there = told_other.recv().unwrap().1;
+        assert!(there.starts_with("GET / ") && !there.contains("Bearer"));
     }
 
     #[test]

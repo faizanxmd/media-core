@@ -1,14 +1,14 @@
 //! The manager's web page: one page with everything in it, also before pairing.
 
 use crate::doors::ask::{Answer, Ask};
-use crate::doors::http::Response;
+use crate::doors::packing::Ready;
 use shared::json::Value;
 use std::sync::LazyLock;
 
-pub fn page(_: &Ask) -> Answer {
-    let html = WEB_HTML.as_bytes().to_vec();
-    let page = Response::new(200, "text/html; charset=utf-8", html);
-    Ok(page.header("Cache-Control", "no-store"))
+pub fn page(ask: &Ask) -> Answer {
+    static PAGE: LazyLock<Ready> =
+        LazyLock::new(|| Ready::new("text/html; charset=utf-8", WEB_HTML.as_bytes().to_vec()));
+    Ok(PAGE.answer(ask.req))
 }
 
 macro_rules! brand {

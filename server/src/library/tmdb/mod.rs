@@ -67,7 +67,12 @@ impl Tmdb {
     pub fn fetch_image(&self, size: &str, file: &str) -> Option<PathBuf> {
         let kept = self.artwork.join(format!("{size}_{file}"));
         if !kept.is_file() {
-            let url = format!("{}/{size}/{file}", self.img_base);
+            // What TMDB calls a 1080p backdrop.
+            let theirs = match size {
+                "w1920" => "w1920_and_h1080_bestv2",
+                same => same,
+            };
+            let url = format!("{}/{theirs}/{file}", self.img_base);
             let bytes = web::ask(&url).answer().ok().filter(|b| !b.is_empty())?;
             save_whole(&kept, &bytes).ok()?;
         }

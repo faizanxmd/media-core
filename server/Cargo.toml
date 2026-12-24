@@ -11,6 +11,7 @@ name = "core-engine"
 path = "src/main.rs"
 
 [dependencies]
+miniz_oxide = "0.8"
 # The library: one SQLite file in the state folder. Bundled, so the server needs no system SQLite.
 rusqlite = { version = "0.32", features = ["bundled"] }
 shared = { path = "../shared" }

@@ -10,6 +10,7 @@ use crate::choosing::index::Index;
 use crate::choosing::preferences::Store;
 use crate::choosing::Choosing;
 use crate::doors::auth::Auth;
+use crate::doors::packing::Kept;
 use crate::doors::pairing::Pairing;
 use crate::journal::{problems::Problems, Journal};
 use crate::library::folder::{signature, Folder};
@@ -237,6 +238,8 @@ pub struct App {
     pub cache: Option<Streamer>,
     /// Which releases there are, which the owner likes, and what is in them.
     pub choosing: Choosing,
+    /// Answers for the apps, as long as nothing in the library changes.
+    pub kept: Kept,
     folder: Arc<FolderWatch>,
     aspect_lock: Mutex<()>,
     torbox_synced: Mutex<Option<Instant>>,
@@ -302,6 +305,7 @@ impl App {
             scrub: ScrubPictures::new(state.as_ref().map(|s| s.join("v2")), &library),
             journal,
             cpu: Cpu::default(),
+            kept: Kept::default(),
             updates: Arc::new(Updates::new("")),
             started: Instant::now(),
             tailnet_admin: false,

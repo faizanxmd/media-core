@@ -1,32 +1,14 @@
 //! The machine the server runs on, for the admin page: the library disk's size and free
 //! space, memory, how busy the processor is, and whether a newer release is out.
 //!
-//! Linux numbers come from `/proc`; the disk from `df -Pk` (POSIX, so macOS too). Anything
+//! Linux numbers come from `/proc`; the disk from `statvfs`. Anything
 //! that can't be read is left out rather than guessed.
 
 use shared::json::Value;
 use std::path::Path;
-use std::process::Command;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
-
-/// Bytes on the file system holding `path`: (total, free for us).
-pub fn disk(path: &Path) -> Option<(u64, u64)> {
-    let out = Command::new("df").arg("-Pk").arg(path).output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    parse_df(&String::from_utf8_lossy(&out.stdout))
-}
-
-fn parse_df(text: &str) -> Option<(u64, u64)> {
-    // Filesystem 1024-blocks Used Available Capacity Mounted-on
-    let line = text.lines().nth(1)?;
-    let cols: Vec<&str> = line.split_whitespace().collect();
-    let total: u64 = cols.get(1)?.parse().ok()?;
-    let avail: u64 = cols.get(3)?.parse().ok()?;
-    Some((total * 1024, avail * 1024))
-}
+use streaming::film_file;
 
 /// Memory in bytes: (total, available).
 pub fn memory() -> Option<(u64, u64)> {
@@ -84,16 +66,15 @@ fn parse_stat(text: &str) -> Option<(u64, u64)> {
     Some((total - idle, total))
 }
 
-/// How busy the processors are, in percent, measured since the last call (or over a quarter
-/// of a second when there's no recent one).
+/// How busy the processors are, in percent, since the last call (or the start).
 pub struct Cpu {
-    last: Mutex<Option<(Instant, u64, u64)>>,
+    last: Mutex<Option<(u64, u64)>>,
 }
 
 impl Default for Cpu {
     fn default() -> Self {
         Cpu {
-            last: Mutex::new(None),
+            last: Mutex::new(cpu_times()),
         }
     }
 }
@@ -101,19 +82,11 @@ impl Default for Cpu {
 impl Cpu {
     pub fn percent(&self) -> Option<f64> {
         let mut last = self.last.lock().unwrap_or_else(|p| p.into_inner());
-        let fresh = last.filter(|(at, _, _)| at.elapsed() < Duration::from_secs(60));
-        let (b0, t0) = match fresh {
-            Some((at, b, t)) if at.elapsed() >= Duration::from_millis(200) => (b, t),
-            _ => {
-                let (b, t) = cpu_times()?;
-                std::thread::sleep(Duration::from_millis(250));
-                (b, t)
-            }
-        };
-        let (b1, t1) = cpu_times()?;
-        *last = Some((Instant::now(), b1, t1));
-        let dt = t1.saturating_sub(t0);
-        (dt > 0).then(|| (b1.saturating_sub(b0) as f64 * 100.0 / dt as f64).clamp(0.0, 100.0))
+        let (busy, all) = cpu_times()?;
+        let (busy_then, all_then) = last.replace((busy, all))?;
+        let passed = all.saturating_sub(all_then);
+        let worked = busy.saturating_sub(busy_then) as f64;
+        (passed > 0).then(|| (worked * 100.0 / passed as f64).clamp(0.0, 100.0))
     }
 }
 
@@ -214,7 +187,7 @@ pub fn newer(latest: &str, current: &str) -> bool {
 /// Everything above as one JSON object for `/api/system`.
 pub fn machine(root: &Path, cpu: &Cpu) -> Value {
     let mut v = Value::obj();
-    if let Some((total, free)) = disk(root) {
+    if let Some((total, free)) = film_file::space(root) {
         let mut d = Value::obj();
         d.push("total", total as i64);
         d.push("free", free as i64);
@@ -244,10 +217,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reads_df_meminfo_and_stat() {
-        let df = "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/sda1 1000 400 500 45% /srv\n";
-        assert_eq!(parse_df(df), Some((1_024_000, 512_000)));
-        assert_eq!(parse_df("Filesystem\n"), None);
+    fn reads_meminfo_and_stat() {
         let mem = "MemTotal:       16000 kB\nMemFree:  100 kB\nMemAvailable:    8000 kB\n";
         assert_eq!(parse_meminfo(mem), Some((16_384_000, 8_192_000)));
         let stat = "cpu  100 0 100 700 100 0 0 0 0 0\ncpu0 1 2 3 4\n";

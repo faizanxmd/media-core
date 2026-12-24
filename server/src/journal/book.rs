@@ -285,6 +285,9 @@ fn prepare(path: &Path) -> rusqlite::Result<Connection> {
         db.execute_batch(&format!("DROP TABLE IF EXISTS {gone}"))?;
     }
     let _: String = db.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?;
+    // A power cut may cost the last lines, never the file. Waiting for the disk after every line
+    // would hold up whatever else the disk is doing, such as sending a film.
+    db.execute_batch("PRAGMA synchronous = NORMAL")?;
     Ok(db)
 }
 

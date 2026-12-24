@@ -1,6 +1,12 @@
 # Changelog
 
 ## [Unreleased]
+- Opening Home again when nothing changed costs next to nothing: the server says "same as before" in a few bytes. Lists and the web manager's page travel compressed.
+- The server keeps its connections to TorBox and TMDB open between questions instead of starting a new program for each one, so it no longer needs `curl`.
+- The web manager stays quick with a big library and many downloads, and asks the server far less often while nothing downloads.
+- TV, phone and Mac: big backdrops arrive at 1080p instead of the 4K original, about a third of the bytes. Update the server before the apps.
+- Mac: a paused film no longer redraws the player ten times a second, and the picture cache has a size limit.
+- Phone: a show with one season says "1 season".
 - Home, search and the manager's list open many times faster in a big library. The server asks its database once for a shelf, not several times for each film.
 - The library database is the only record of your films now. What was read out of and heard in the files, and which TMDB title a folder was matched to, moved into it. The older files beside it are read at the start and never changed.
 - Subtitles beside a film on the server also show when the app opens that film by its TorBox entry.

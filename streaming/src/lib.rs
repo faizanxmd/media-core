@@ -19,7 +19,7 @@
 //! - [`router`]: asks the home's router how much the others use.
 
 mod fetcher;
-mod film_file;
+pub mod film_file;
 pub mod film_map;
 mod film_store;
 mod http;
@@ -34,7 +34,7 @@ mod web_link;
 
 pub use film_file::CacheKey;
 pub use film_map::{rough_first, KeyPicture};
-pub use http::Url;
+pub use http::{Question, Url};
 pub use router::Router;
 pub use streamer::{Coverage, FilmReader, OpenFilm, Streamer, StreamerConfig};
 pub use web_link::open;

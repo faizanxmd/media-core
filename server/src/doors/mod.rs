@@ -13,6 +13,7 @@ pub mod health;
 pub mod hello;
 pub mod http;
 pub mod managing;
+pub mod packing;
 pub mod pairing;
 pub mod profiles;
 pub mod torbox;
