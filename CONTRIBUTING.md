@@ -8,7 +8,7 @@ git config core.hooksPath .githooks
 Run the regular checks from the repository root before opening a PR.
 
 ```sh
-cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
+cargo fmt --check && cargo clippy --all-targets -- -D warnings && scripts/test.py
 node --test server/tests/downloads.test.cjs
 sh scripts/test-install.sh
 scripts/check-private.sh && scripts/check-repo-rules.sh

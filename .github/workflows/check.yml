@@ -38,7 +38,7 @@ jobs:
           rust=true
           android=true
           if [[ -n "$files" ]]; then
-            grep -qE '^(shared/|streaming/|server/|player/|rehearsal/|brand/|Cargo\.|\.github/workflows/check\.yml$)' <<< "$files" || rust=false
+            grep -qE '^(shared/|streaming/|server/|player/|rehearsal/|brand/|Cargo\.|scripts/test\.py$|\.github/workflows/check\.yml$)' <<< "$files" || rust=false
             grep -qE '^(apps/android/|shared/|streaming/|player/|Cargo\.|\.github/workflows/check\.yml$)' <<< "$files" || android=false
           fi
           echo "rust=$rust" >> "$GITHUB_OUTPUT"
@@ -71,7 +71,7 @@ jobs:
         run: |
           cargo fmt --check
           cargo clippy --all-targets -- -D warnings
-          cargo test
+          scripts/test.py
 
   apps:
     needs: changes

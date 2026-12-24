@@ -12,7 +12,7 @@ When the owner asks for Media Core research, read [How we research Media Core](r
 - **Isolated fix:** One focused test is enough if it covers the changed behavior. Verify it actually ran.
 - **Shared code or multiple affected paths:** Run the relevant module or package tests. Include an integration test when the change crosses components.
 - **Rust edits:** Also run `cargo fmt -p PACKAGE --check` and `cargo clippy -p PACKAGE --all-targets -- -D warnings` for each affected package.
-- **Before a release or when the impact is unclear:** Run the full suite with `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test`.
+- **Before a release or when the impact is unclear:** Run the full suite with `cargo fmt --check && cargo clippy --all-targets -- -D warnings && scripts/test.py` (every test, side by side).
 
 Before committing, run `scripts/check-private.sh && scripts/check-repo-rules.sh` from the repo root.
 
