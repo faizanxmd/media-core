@@ -86,7 +86,7 @@ struct DetailView: View {
     @ViewBuilder
     private func header(_ item: Item) -> some View {
         ZStack(alignment: .bottomLeading) {
-            RemoteImage(url: app.api?.image(item.meta?.backdrop, size: "original"), alignment: .top)
+            RemoteImage(url: app.api?.image(item.meta?.backdrop, size: "w1920"), alignment: .top)
                 .frame(height: 520)
                 .frame(maxWidth: .infinity)
                 .clipped()

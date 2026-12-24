@@ -50,20 +50,22 @@ struct TrackInfo: Identifiable, Hashable {
         return parts.isEmpty ? "Track \(id)" : parts.joined(separator: " · ")
     }
 
+    /// Web addresses, file endings, empty brackets and stray dashes in a track's name, and what replaces them.
+    private static let unwanted: [(NSRegularExpression, String)] = [
+        (#"(?i)https?://\S+"#, ""),
+        (#"(?i)\b(?:www\.)?[a-z0-9-]+\.(?:com|org|net|cc|to|in|tv|me|xyz|info|io|co|club|pro|site|online)\b"#, ""),
+        (#"(?i)\.?\b(?:srt|ass|ssa|vtt|subrip|pgs|sub)\b"#, ""),
+        (#"\([\s\-–—|·•]*\)|\[[\s\-–—|·•]*\]"#, ""),
+        (#"\s*[-–—|·•]+\s*$"#, ""),
+        (#"^\s*[-–—|·•]+\s*"#, ""),
+        (#"\s{2,}"#, " "),
+    ].compactMap { p, with in (try? NSRegularExpression(pattern: p)).map { ($0, with) } }
+
     private static func cleanName(_ raw: String) -> String {
         guard !raw.isEmpty else { return "" }
         var s = raw
-        let patterns = [
-            #"(?i)https?://\S+"#,
-            #"(?i)\b(?:www\.)?[a-z0-9-]+\.(?:com|org|net|cc|to|in|tv|me|xyz|info|io|co|club|pro|site|online)\b"#,
-            #"(?i)\.?\b(?:srt|ass|ssa|vtt|subrip|pgs|sub)\b"#,
-            #"\([\s\-–—|·•]*\)|\[[\s\-–—|·•]*\]"#,
-            #"\s*[-–—|·•]+\s*$"#,
-            #"^\s*[-–—|·•]+\s*"#,
-            #"\s{2,}"#,
-        ]
-        for p in patterns {
-            s = s.replacingOccurrences(of: p, with: p == #"\s{2,}"# ? " " : "", options: .regularExpression)
+        for (pattern, with) in unwanted {
+            s = pattern.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: with)
         }
         return s.trimmingCharacters(in: CharacterSet(charactersIn: " .-–—|·•"))
     }

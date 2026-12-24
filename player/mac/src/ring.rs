@@ -152,22 +152,21 @@ impl Ring {
     /// it held.
     pub fn render(&mut self, out: &mut [i16], host_ns: i64) -> usize {
         self.last = Some((self.consumed, host_ns));
-        let frames = out.len() / self.out_ch;
-        let mut real = 0;
-        for f in 0..frames {
-            if self.data.len() < self.frame_bytes() {
-                out[f * self.out_ch..].fill(0);
-                break;
+        let real = (out.len() / self.out_ch).min(self.data.len() / self.frame_bytes());
+        let (heard, silent) = out.split_at_mut(real * self.out_ch);
+        let bytes = real * self.frame_bytes();
+        // Whole frames, but the queue may wrap in the middle of one (even of one sample).
+        let (a, b) = self.data.as_slices();
+        let mut queued = a.iter().chain(b).copied();
+        for o in heard.chunks_exact_mut(self.out_ch) {
+            for s in &mut self.frame {
+                let (lo, hi) = (queued.next(), queued.next());
+                *s = i16::from_le_bytes([lo.unwrap_or(0), hi.unwrap_or(0)]);
             }
-            for c in 0..self.in_ch {
-                let lo = self.data.pop_front().unwrap_or(0);
-                let hi = self.data.pop_front().unwrap_or(0);
-                self.frame[c] = i16::from_le_bytes([lo, hi]);
-            }
-            let o = &mut out[f * self.out_ch..(f + 1) * self.out_ch];
             mix(&self.frame, o, self.volume);
-            real += 1;
         }
+        self.data.drain(..bytes);
+        silent.fill(0);
         self.consumed += real as u64;
         real
     }

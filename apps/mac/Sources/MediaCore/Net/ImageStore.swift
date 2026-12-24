@@ -12,11 +12,12 @@ final class ImageStore {
     private let diskDir: URL?
 
     init() {
-        cache.countLimit = 600
+        cache.totalCostLimit = 160 << 20 // bytes of decoded pictures
         if let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first {
             let dir = base.appendingPathComponent("MediaCore/images", isDirectory: true)
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             diskDir = dir
+            Task.detached(priority: .background) { Self.prune(dir, to: 300 << 20) }
         } else {
             diskDir = nil
         }
@@ -40,8 +41,23 @@ final class ImageStore {
         inFlight[url] = t
         let img = await t.value
         inFlight[url] = nil
-        if let img { cache.setObject(img, forKey: url as NSURL) }
+        if let img { cache.setObject(img, forKey: url as NSURL, cost: Int(img.size.width * img.size.height) * 4) }
         return img
+    }
+
+    /// Deletes the oldest pictures in `dir` until the rest take at most `limit` bytes.
+    nonisolated static func prune(_ dir: URL, to limit: Int) {
+        let keys: Set<URLResourceKey> = [.fileSizeKey, .contentModificationDateKey]
+        let files = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: Array(keys))) ?? []
+        let sized = files.compactMap { file -> (URL, Int, Date)? in
+            guard let v = try? file.resourceValues(forKeys: keys), let size = v.fileSize else { return nil }
+            return (file, size, v.contentModificationDate ?? .distantPast)
+        }
+        var total = 0
+        for (file, size, _) in sized.sorted(by: { $0.2 > $1.2 }) {
+            total += size
+            if total > limit { try? FileManager.default.removeItem(at: file) }
+        }
     }
 
     nonisolated private static func key(_ url: URL) -> String {
@@ -51,7 +67,7 @@ final class ImageStore {
 
     nonisolated private static func maxPixel(for url: URL) -> Int {
         let s = url.absoluteString
-        if s.contains("original") { return 1600 }
+        if s.contains("w1920") { return 1920 }
         if s.contains("w780") || s.contains("w500") { return 800 }
         return 520
     }
