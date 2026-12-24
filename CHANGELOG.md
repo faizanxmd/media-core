@@ -1,6 +1,8 @@
 # Changelog
 
 ## [Unreleased]
+- The first two films under Continue Watching are made ready while you are on Home, so Play starts sooner from there.
+- `scripts/backup.py` also saves the key that signs the apps and your release preferences, and `--to` (or `MEDIA_CORE_BACKUP_DIR`) puts the archives on another disk.
 - Opening Home again when nothing changed costs next to nothing: the server says "same as before" in a few bytes. Lists and the web manager's page travel compressed.
 - The server keeps its connections to TorBox and TMDB open between questions instead of starting a new program for each one, so it no longer needs `curl`.
 - The web manager stays quick with a big library and many downloads, and asks the server far less often while nothing downloads.
