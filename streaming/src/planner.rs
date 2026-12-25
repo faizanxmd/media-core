@@ -600,27 +600,36 @@ fn spare(
     let mut near = Vec::new();
     for (n, film) in home.films.iter().enumerate().filter(|(_, f)| !f.kept) {
         let map = film.map;
-        let mut keep: Vec<Range<Piece>> = film.landing.to_vec();
-        keep.push(0..HEAD);
-        keep.push(map.pieces().saturating_sub(TAIL)..map.pieces());
+        let mut gone = Held::none(map.pieces());
+        for (_, piece) in already.iter().filter(|(film, _)| *film == n) {
+            gone.add(*piece);
+        }
+        // What stays, or goes already.
+        let mut keep = gone.clone();
+        for pieces in film.landing {
+            keep.add_all(pieces.clone());
+        }
+        keep.add_all(0..HEAD);
+        keep.add_all(map.pieces().saturating_sub(TAIL)..map.pieces());
         let mut first = map.pieces();
         for r in film.readers {
-            keep.extend(r.asked.map(|p| p..p + map.picture()));
+            if let Some(p) = r.asked {
+                keep.add_all(p..p + map.picture());
+            }
             let Some(at) = r.at else { continue };
             let behind = match r.who {
                 Who::Copying => map.ahead(at, 0.0).start,
                 _ => map.behind(at, KEEP_BEHIND + r.lead).start,
             };
             first = first.min(behind);
-            keep.push(behind..map.ahead(at, RESERVE).end);
+            keep.add_all(behind..map.ahead(at, RESERVE).end);
         }
-        let can_go = |p: &Piece| !keep.iter().any(|r| r.contains(p)) && !already.contains(&(n, *p));
         if wish.why == Why::Rest && wish.film != n {
             continue;
         }
         let enough = needed.max(DROP_AT_ONCE);
-        let plain = |p: &Piece| !map.is_preview(*p);
-        let before = film.loose.held_in(0..first).filter(plain).filter(can_go);
+        let not_plain = [&keep, map.preview_pieces()];
+        let before = film.loose.held_but(0..first, &not_plain);
         watched.extend(before.take(enough).map(|p| (n, p)));
         if wish.why == Why::Rest {
             // The start of the film doesn't push out more of the start of the film.
@@ -629,35 +638,25 @@ fn spare(
             }
             continue;
         }
-        let after = film.loose.held_in(first..map.pieces()).rev();
-        far.extend(
-            after
-                .filter(plain)
-                .filter(can_go)
-                .take(enough)
-                .map(|p| (n, p)),
-        );
+        let after = film.loose.held_but(first..map.pieces(), &not_plain).rev();
+        far.extend(after.take(enough).map(|p| (n, p)));
         if wish.why <= Why::Reserve {
             let worth_less = |p: &Piece| {
                 map.is_preview(*p) && (wish.why < Why::RoughPictures || !map.is_rough(*p))
             };
-            let shown = film.loose.held_in(0..map.pieces()).rev();
-            let shown = shown.filter(worth_less).filter(can_go);
+            let but = [&keep];
+            let shown = film.loose.held_but(0..map.pieces(), &but).rev();
+            let shown = shown.filter(worth_less);
             pictures.extend(shown.take(enough).map(|p| (n, p)));
         }
         if wish.why.is_urgent() && n == wish.film {
             // With hardly any room, even a little back and further on have to go, and the
             // film's own start: whoever waits must never wait for room.
             let here = wish.pieces.start;
-            let before = film.loose.held_in(0..here);
-            let after = film.loose.held_in(beyond..map.pieces()).rev();
-            near.extend(
-                before
-                    .chain(after)
-                    .filter(|p| !already.contains(&(n, *p)))
-                    .take(needed)
-                    .map(|p| (n, p)),
-            );
+            let but = [&gone];
+            let before = film.loose.held_but(0..here, &but);
+            let after = film.loose.held_but(beyond..map.pieces(), &but).rev();
+            near.extend(before.chain(after).take(needed).map(|p| (n, p)));
         }
     }
     let mut least_first: Vec<(usize, Piece)> =

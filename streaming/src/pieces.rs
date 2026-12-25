@@ -81,13 +81,101 @@ impl Held {
         None
     }
 
+    /// Adds every piece in the range.
+    pub fn add_all(&mut self, pieces: Range<Piece>) {
+        let pieces = pieces.start..pieces.end.min(self.len);
+        for w in words(&pieces) {
+            let new = part(w, &pieces) & !self.words[w];
+            self.words[w] |= new;
+            self.count += new.count_ones();
+        }
+    }
+
     /// The pieces we hold in this range, in order from either end.
     pub fn held_in(&self, pieces: Range<Piece>) -> impl DoubleEndedIterator<Item = Piece> + '_ {
-        let (start, end) = (pieces.start, pieces.end.min(self.len));
-        let words = start as usize / 64..(end as usize).div_ceil(64).max(start as usize / 64);
-        words
-            .filter(|&w| self.words[w] != 0)
-            .flat_map(|w| (w as Piece * 64)..(w as Piece * 64 + 64))
-            .filter(move |&p| p >= start && p < end && self.has(p))
+        self.held_but(pieces, &[])
+    }
+
+    /// The same, without what any of `others` (of the same film) holds.
+    pub fn held_but<'a>(
+        &'a self,
+        pieces: Range<Piece>,
+        others: &'a [&'a Held],
+    ) -> impl DoubleEndedIterator<Item = Piece> + 'a {
+        let pieces = pieces.start..pieces.end.min(self.len);
+        words(&pieces).flat_map(move |w| {
+            let held = self.words[w] & part(w, &pieces);
+            let left = others.iter().fold(held, |left, o| left & !o.words[w]);
+            Ones(left).map(move |bit| w as Piece * 64 + bit)
+        })
+    }
+}
+
+/// The words that hold these pieces.
+fn words(pieces: &Range<Piece>) -> Range<usize> {
+    if pieces.is_empty() {
+        return 0..0;
+    }
+    pieces.start as usize / 64..(pieces.end as usize).div_ceil(64)
+}
+
+/// The part of word `w` that these pieces (which it holds some of) are in.
+fn part(w: usize, pieces: &Range<Piece>) -> u64 {
+    let first = w as Piece * 64;
+    let from = pieces.start.saturating_sub(first);
+    let after = (first + 64).saturating_sub(pieces.end);
+    (!0 << from) & (!0 >> after)
+}
+
+/// Which bits are set, from either end.
+struct Ones(u64);
+
+impl Iterator for Ones {
+    type Item = u32;
+
+    fn next(&mut self) -> Option<u32> {
+        let bit = (self.0 != 0).then(|| self.0.trailing_zeros())?;
+        self.0 &= self.0 - 1;
+        Some(bit)
+    }
+}
+
+impl DoubleEndedIterator for Ones {
+    fn next_back(&mut self) -> Option<u32> {
+        let bit = (self.0 != 0).then(|| 63 - self.0.leading_zeros())?;
+        self.0 &= !(1 << bit);
+        Some(bit)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn many_pieces_at_once_are_the_same_as_one_by_one() {
+        let len = 200;
+        let (mut held, mut other) = (Held::none(len), Held::none(len));
+        (0..len).filter(|p| p % 3 != 0).for_each(|p| held.add(p));
+        (0..len).filter(|p| p % 7 == 0).for_each(|p| other.add(p));
+        let edges = [0, 1, 63, 64, 65, 127, 128, 199, 200, 201, 300];
+        for start in edges {
+            for end in edges {
+                let one_by_one: Vec<Piece> = (start..end.min(len))
+                    .filter(|&p| held.has(p) && !other.has(p))
+                    .collect();
+                let others = [&other];
+                let but = || held.held_but(start..end, &others);
+                assert_eq!(but().collect::<Vec<_>>(), one_by_one, "{start}..{end}");
+                let mut back: Vec<_> = but().rev().collect();
+                back.reverse();
+                assert_eq!(back, one_by_one, "{start}..{end} from the back");
+
+                let (mut all, mut each) = (held.clone(), held.clone());
+                all.add_all(start..end);
+                (start..end).for_each(|p| each.add(p));
+                assert_eq!((all.words, all.count), (each.words, each.count));
+            }
+        }
     }
 }

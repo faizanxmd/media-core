@@ -159,6 +159,11 @@ impl FilmMap {
         turns.map(|&n| (n % ROUGH == 0, &self.previews[n]))
     }
 
+    /// Every piece a preview picture is in.
+    pub fn preview_pieces(&self) -> &Held {
+        &self.preview_pieces
+    }
+
     pub fn is_preview(&self, piece: Piece) -> bool {
         self.preview_pieces.has(piece)
     }
