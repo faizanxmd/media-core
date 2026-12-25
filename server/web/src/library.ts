@@ -15,6 +15,15 @@ export interface Title {
   added_at?: number;
   /** Whether there is a copy that plays. */
   available?: boolean;
+  /** How many episodes of a series are here. */
+  episodes?: number;
+  /** The ids the apps know it by. */
+  v1_ids?: string[];
+  storage?: { bytes?: number };
+  /** Picture and sound at a glance. `mixed`: not all files are like that. */
+  quality?: { res?: string; hdr?: string; audio?: string; mixed?: boolean };
+  /** What it is in the server's own folder, if it is there. */
+  on_server?: { match?: 'ok' | 'none' | 'pending' | 'off' };
 }
 
 export type Trouble =
@@ -69,5 +78,5 @@ export function shelf(titles: Title[]): Title[] {
 export const posterUrl = (poster: string, width: number) =>
   `/api/v1/img/w${width}/${encodeURIComponent(poster.replace(/^\//, ''))}`;
 
-/** A title's page: the manager in use today has it. */
+/** A title's page. */
 export const titlePage = (id: string) => `/#title/${encodeURIComponent(id)}`;

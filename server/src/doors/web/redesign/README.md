@@ -1,6 +1,6 @@
 # The web manager's new look
 
-This is the approved design of the web manager, as pages you can click through. Everything in it is made up: titles, posters, releases and devices. The server does not include or serve this folder. The real pages are made in [server/web](../../../../web/README.md), one at a time, and stand at `/new` until they can replace the site.
+This is the approved design of the web manager, as pages you can click through. Everything in it is made up: titles, posters, releases and devices. The server does not include or serve this folder. The real pages are made in [server/web](../../../../web/README.md).
 
 Open `page.html` in a browser. `page.html#check` clicks through every page and prints the result in the console.
 

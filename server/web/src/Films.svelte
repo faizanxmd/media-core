@@ -9,7 +9,7 @@
   const PLACES = 12;
 </script>
 
-<h1 class="hid">Films</h1>
+<h1 class="hid" tabindex="-1">Films</h1>
 {#if shelf.films?.length}
   <ul class="wall">
     {#each shelf.films as film (film.id)}

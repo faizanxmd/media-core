@@ -1,15 +1,15 @@
 <script lang="ts">
   import Poster from './Poster.svelte';
   import { askTmdb, isLink, results, type Hit, type Trouble } from './search.ts';
+  import { useManager } from './manager.svelte.ts';
   import type { Shelf } from './shelf.svelte.ts';
 
   interface Props {
     text: string;
     shelf: Shelf;
-    /** Everything there is to show is on the page. */
-    onsettled: () => void;
   }
-  let { text, shelf, onsettled }: Props = $props();
+  const app = useManager();
+  let { text, shelf }: Props = $props();
 
   /** TMDB is asked once the typing rests. */
   const REST = 250;
@@ -53,14 +53,11 @@
     else rest = setTimeout(() => ask(now), REST);
     return stop;
   });
-  $effect(() => {
-    if (settled) onsettled();
-  });
 
   /** Enter: the first result, unless a better one may still come. Then TMDB is asked at once. */
   export function openFirst() {
     const first = found[0];
-    if (first && (settled || first.owned)) location.assign(first.href);
+    if (first && (settled || first.owned)) app.go(first.href);
     else if (!settled && (!asking || asking.signal.aborted)) ask(text);
   }
 
@@ -70,7 +67,7 @@
   };
 </script>
 
-<h1 class="hid">Search</h1>
+<h1 class="hid" tabindex="-1">Search</h1>
 <p class="hid" role="status">
   {settled ? (found.length === 1 ? '1 result' : `${found.length || 'No'} results`) : 'Searching'}
 </p>
@@ -99,10 +96,10 @@
   <div class="trouble" role="alert">
     {#if last.trouble === 'off'}
       <p>TMDB isn’t set up</p>
-      <a class="b" href="/#settings/connections">Settings</a>
+      <a class="b get" href="/#settings/connections">Settings</a>
     {:else}
       <p>{last.trouble === 'offline' ? 'Can’t reach the server' : 'TMDB didn’t answer'}</p>
-      <button class="b" onclick={again}>Try again</button>
+      <button class="b get" onclick={again}>Try again</button>
     {/if}
   </div>
 {/if}
@@ -112,13 +109,13 @@
     gap: 34px 24px;
     padding-bottom: 60px;
   }
-  a:not(.b) {
+  a:not(.get) {
     display: block;
   }
-  a:not(.b):focus-visible {
+  a:not(.get):focus-visible {
     outline: none;
   }
-  a:not(.b):is(:hover, :focus-visible) > :global(.poster) {
+  a:not(.get):is(:hover, :focus-visible) > :global(.poster) {
     outline: 4px solid var(--l);
     outline-offset: 3px;
   }

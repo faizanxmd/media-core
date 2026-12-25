@@ -1,7 +1,8 @@
 # Changelog
 
 ## [Unreleased]
-- Web Manager: the new Films page, posters only, and search can be tried at `/new`. Everything else still opens in the manager you know.
+- The server's page is a new Web Manager. Films and series are a wall of posters, and search finds both what is here and what isn't. A title's page shows its releases as dots, by kind and bitrate, with filters and a line to write what you want. You add one with Get and delete with a few seconds to undo. Allowing devices, downloads and warnings are under Notifications, and preferences, storage, devices, connections and the system under Settings.
+- The manager you know stays at `/old`, with a link at the foot of every new page. Release preferences for one title, "Fix match", linking progress and playback health are there. Old links and bookmarks open the same page in the new manager.
 - Web manager: "Add season" puts a whole season in Titles to stream from TorBox, like a film. Before, a season could only be downloaded to the server.
 - There is one way to add a title and one way to delete it. Delete takes it out of Titles, TorBox, the server's disk and what was stored for playback, all at once, and keeps where you left off. The web manager gives you a few seconds to undo it. When TorBox doesn't answer, the title still goes, and the server keeps asking TorBox until it is gone there too. If other titles came in the same download, it says so and asks first.
 - The server decides what to store at home. The choices for that are gone from the web manager ("Save to server", "Download", "Save cloud episodes", "Clear cloud cache", "Remove server copy" and the settings for them). A title says in a few words when it is fully or partly stored at home.

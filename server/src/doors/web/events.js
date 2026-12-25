@@ -23,7 +23,6 @@ document.addEventListener('click', e => {
       try { await api(`/api/devices/${encodeURIComponent(ds.device)}/revoke`, 'POST'); toast(`${ds.name} removed`); await pollDevices(); paintDevices(); } catch (err) { fail(err); }
     }),
     'releases:find': () => d && findReleases(d),
-    'releases:all': () => { const r = relCache.get(relKey(d)); if (r) { r.showAll = true; paintTitlePage(d); } },
     'releases:clearAsk': () => d && findReleases(d, { note: '', skipProbe: true }),
     'releases:outside': () => { const r = relCache.get(relKey(d)); if (r) { r.showOutside = true; paintTitlePage(d); } },
     'release:inspect': () => { const r = relCache.get(relKey(d)); if (r) { r.open = r.open === ds.hash ? null : ds.hash; paintTitlePage(d); document.querySelector(`[data-act="release:inspect"][data-hash="${ds.hash}"]`)?.focus({ preventScroll: true }); } },
@@ -74,6 +73,8 @@ document.addEventListener('change', async e => {
   }
 });
 $('home').onclick = () => { $('q').value = ''; go('titles'); };
+// The same page in the new manager, which knows these addresses too.
+$('newer').onclick = e => { e.currentTarget.href = '/' + location.hash; };
 $('settingsBtn').onclick = () => {
   if (page.name === 'settings') return go(page.section ? 'settings' : settingsReturn);
   settingsReturn = location.hash.slice(1) || 'titles';

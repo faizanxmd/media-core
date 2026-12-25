@@ -1,27 +1,28 @@
-//! The manager's web page: one page with everything in it, also before pairing.
+//! The Web Manager, and the older one it replaces: pages anyone may load, also before pairing.
+//! What they show is behind the other doors.
 
 use crate::doors::ask::{not_found, Answer, Ask};
 use crate::doors::packing::Ready;
 use shared::json::Value;
 use std::sync::LazyLock;
 
+/// The Web Manager. Made by `npm run build` in `server/web`.
 pub fn page(ask: &Ask) -> Answer {
+    file(ask, "index.html")
+}
+
+pub fn part(ask: &Ask) -> Answer {
+    file(ask, ask.parts[0])
+}
+
+/// The manager before it, for what the new one can't do yet.
+pub fn old_page(ask: &Ask) -> Answer {
     static PAGE: LazyLock<Ready> =
         LazyLock::new(|| Ready::new("text/html; charset=utf-8", WEB_HTML.as_bytes().to_vec()));
     Ok(PAGE.answer(ask.req))
 }
 
-/// The Web Manager's new look, as far as it is made. It isn't linked from the page above yet:
-/// both are here until it can do everything. Made by `npm run build` in `server/web`.
-pub fn new_page(ask: &Ask) -> Answer {
-    new_file(ask, "index.html")
-}
-
-pub fn new_part(ask: &Ask) -> Answer {
-    new_file(ask, ask.parts[0])
-}
-
-fn new_file(ask: &Ask, name: &str) -> Answer {
+fn file(ask: &Ask, name: &str) -> Answer {
     static FILES: LazyLock<[(&str, Ready); 5]> = LazyLock::new(|| {
         macro_rules! built {
             ($name:literal, $kind:literal) => {
@@ -54,7 +55,7 @@ macro_rules! brand {
     };
 }
 
-/// The page's script, in the order the browser reads it. It is cut into files by subject,
+/// The old page's script, in the order the browser reads it. It is cut into files by subject,
 /// but they share one scope, so they go back into one `<script>`. The downloads test reads
 /// this list too.
 const SCRIPT: &str = concat!(
