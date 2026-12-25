@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
+    <title>Media Core</title>
+    <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@75..125,400..900&display=block" />
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body>
+    <header>
+      <label
+        ><svg width="20" height="20" viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="2.6" aria-hidden="true">
+          <circle cx="9.5" cy="9.5" r="6.5" />
+          <path d="m14.5 14.5 5.5 5.5" /></svg
+        ><input
+          id="q"
+          type="search"
+          placeholder="Search"
+          aria-label="Search films and series"
+          autocomplete="off"
+          spellcheck="false" /></label
+      ><button data-go="films">Films</button><button data-go="notes">Notifications<sup id="nn"></sup></button
+      ><button data-go="settings">Settings</button>
+    </header>
+    <main id="m"></main>
+    <div id="u" role="status" hidden></div>
+    <script src="sample.js"></script>
+    <script src="state.js"></script>
+    <script src="films.js"></script>
+    <script src="releases.js"></script>
+    <script src="title.js"></script>
+    <script src="notifications.js"></script>
+    <script src="settings.js"></script>
+    <script src="events.js"></script>
+    <script src="check.js"></script>
+  </body>
+</html>

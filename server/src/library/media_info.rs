@@ -21,8 +21,9 @@ use std::sync::Arc;
 
 /// The version of a file's details. Raise it when they say more than before and files must be
 /// read again.
-pub const MI_VERSION: i64 = 8;
-/// Details of this older version are still shown while the background worker reads the file again.
+pub const MI_VERSION: i64 = 9;
+/// Details from this older version on are still shown while the background worker reads the
+/// file again.
 pub const MI_LEGACY: i64 = 7;
 /// The way a picture's active shape (`ar`) is measured. One measured in an older way (or not at
 /// all yet) is not shown until the film is looked at again.
@@ -45,6 +46,7 @@ const FIELDS: &[&str] = &[
     "w",
     "chapters",
     "h",
+    "dar",
     "ar",
     "container",
     "acodec",
@@ -190,6 +192,11 @@ fn push_picture(out: &mut Value, t: &Track, first: Option<&[u8]>) {
             if pixels > 0 {
                 out.push(key, pixels as i64);
             }
+        }
+        // The shape of the whole frame as shown: w:h, unless the pixels aren't square.
+        if v.width > 0 && v.height > 0 {
+            let shape = v.width as f64 * v.pixel_aspect() / v.height as f64;
+            out.push("dar", (shape * 1000.0).round() / 1000.0);
         }
     }
     let (codec, bits) = video_codec_and_bits(t);
@@ -772,7 +779,11 @@ pub fn fill_missing(library: &Library, busy: &dyn Fn() -> bool) -> super::Result
         }
         let mut interrupted = false;
         if measure {
-            let (w, h) = (info.n("w") as u32, info.n("h") as u32);
+            let (w, mut h) = (info.n("w") as u32, info.n("h") as u32);
+            // It counts in square pixels.
+            if (info.n("dar") * h as f64 / w as f64 - 1.0).abs() > 0.01 {
+                h = 0;
+            }
             match detect_active_aspect(&video.path, w, h, info.n("dur"), busy) {
                 Aspect::Preempted => interrupted = true,
                 Aspect::Ratio(ar) => {
@@ -1125,6 +1136,27 @@ mod tests {
             hdr_label(pq, Some("8.1".into()), true).as_deref(),
             Some("Dolby Vision 8.1")
         );
+    }
+
+    #[test]
+    fn the_shape_of_the_frame_counts_pixels_that_are_not_square() {
+        let shape = |width, height, display| {
+            let mut t = audio_track(1, Codec::Mpeg2, "V_MPEG2", "", "", 0);
+            t.video = Some(VideoParams {
+                width,
+                height,
+                display,
+                ..VideoParams::default()
+            });
+            let mut out = Value::obj();
+            push_picture(&mut out, &t, None);
+            assert_eq!((out.n("w"), out.n("h")), (width as f64, height as f64));
+            out.get("dar").and_then(Value::num)
+        };
+        assert_eq!(shape(3840, 1608, None), Some(2.388));
+        assert_eq!(shape(720, 576, Some((1024, 576))), Some(1.778));
+        assert_eq!(shape(720, 576, Some((1, 0))), Some(1.25));
+        assert_eq!(shape(0, 576, None), None);
     }
 
     #[test]

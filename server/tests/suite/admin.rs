@@ -585,3 +585,42 @@ fn diag_exposes_paused_thumb_checkpoint_and_thumbs_endpoint_serves_partial_strip
     };
     assert_eq!((have(64), have(12)), (204, 200));
 }
+
+/// The Web Manager comes before pairing, with everything its page names, and the older one is
+/// still beside it. The library itself still asks who is looking.
+#[test]
+fn the_web_manager_is_there_before_pairing_and_the_old_one_beside_it() {
+    let s = setup();
+    let a = s.http.addr();
+    let page = get(a, "/", None);
+    assert_eq!(page.status, 200);
+    assert!(page
+        .header("content-type")
+        .unwrap()
+        .starts_with("text/html"));
+    let page = page.text();
+    let parts: Vec<&str> = page.split('"').filter(|w| w.starts_with("/web/")).collect();
+    assert!(parts.len() >= 4, "{page}");
+    for part in parts {
+        let r = get(a, part, None);
+        assert_eq!(r.status, 200, "{part}");
+        let kind = match part.rsplit_once('.').unwrap().1 {
+            "js" => "text/javascript",
+            "css" => "text/css",
+            "woff2" => "font/woff2",
+            _ => "image/svg+xml",
+        };
+        assert!(
+            r.header("content-type").unwrap().starts_with(kind),
+            "{part}"
+        );
+    }
+    assert_eq!(get(a, "/?q=low%20tide", None).text(), page);
+    assert_eq!(get(a, "/index.html", None).text(), page);
+    assert_eq!(get(a, "/web/nothing.js", None).status, 404);
+    let old = get(a, "/old", None);
+    assert_eq!(old.status, 200);
+    assert!(old.text().contains("id=\"setupForm\"") && !page.contains("setupForm"));
+    assert_eq!(get(a, "/api/v2/library", None).status, 401);
+    assert_eq!(get(a, "/api/v2/library", Some(KEY)).status, 403);
+}

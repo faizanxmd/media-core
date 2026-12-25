@@ -1,10 +1,15 @@
 # Changelog
 
 ## [Unreleased]
+- The server's page is a new Web Manager. Films and series are a wall of posters, and search finds both what is here and what isn't. A title's page shows its releases as dots, by kind and bitrate, with filters and a line to write what you want. You add one with Get and delete with a few seconds to undo. Allowing devices, downloads and warnings are under Notifications, and preferences, storage, devices, connections and the system under Settings.
+- The manager you know stays at `/old`, with a link at the foot of every new page. Release preferences for one title, "Fix match", linking progress and playback health are there. Old links and bookmarks open the same page in the new manager.
+- Old manager: opening Devices by its address no longer says "No paired devices" for the first few seconds.
+- Films whose file gives the picture's shape as a ratio (some DVD and DV rips in MKV) play at the right width. A file that marks its black bars for cropping is no longer stretched.
 - Web manager: "Add season" puts a whole season in Titles to stream from TorBox, like a film. Before, a season could only be downloaded to the server.
 - There is one way to add a title and one way to delete it. Delete takes it out of Titles, TorBox, the server's disk and what was stored for playback, all at once, and keeps where you left off. The web manager gives you a few seconds to undo it. When TorBox doesn't answer, the title still goes, and the server keeps asking TorBox until it is gone there too. If other titles came in the same download, it says so and asks first.
 - The server decides what to store at home. The choices for that are gone from the web manager ("Save to server", "Download", "Save cloud episodes", "Clear cloud cache", "Remove server copy" and the settings for them). A title says in a few words when it is fully or partly stored at home.
 - `POST /api/library/delete` also takes a library title id, or `file_id` for one copy, and `GET` says what else would go. `/api/torbox/delete`, `/api/v2/files/remove-local` and `/api/v2/titles/forget` are gone.
+- `info.dar` is the shape of a film's whole frame as shown, right for DVDs too. The server reads each file on its disk again once for it; a TorBox film it already knew doesn't have it.
 - Series from TorBox get their own name, poster and TMDB match. Before, their episodes were looked up as films, so a series could show up as an unrelated film.
 - The first two films under Continue Watching are made ready while you are on Home, so Play starts sooner from there.
 - `scripts/backup.py` also saves the key that signs the apps and your release preferences, and `--to` (or `MEDIA_CORE_BACKUP_DIR`) puts the archives on another disk.
@@ -24,6 +29,9 @@
 - A TorBox file that TMDB doesn't know is looked up again after a minute, then ever less often, down to once a day. Before, TMDB and DeepSeek were asked about it again and again, as often as every half minute.
 - Web manager: a release listed as 30 GB now meets "Under 30 GB". It was counted as 32.2 GB before.
 - Keeping a TorBox film on the server no longer stalls while other films fill the space set aside for streaming.
+- Web manager: what you type when looking for a release now counts as a rule. The server itself checks every release against it: sizes from and to, bitrate ("at least 20 Mbps"), picture, sound, language, the cut, what you don't want ("no remux"), and "the smallest". "Prefer" and "if possible" stay wishes. What it can't check it tells you.
+- Web manager: DeepSeek only reads the words you type. It no longer sees or picks releases, so it can't recommend one that breaks your rules or say that nothing fits when something does. When it can't be reached, the server reads the words by itself.
+- `POST /api/releases/find` says how it read a `note` in `asked` (`rules`, `order`, `unsupported`, `source`, `notice`). `ai_analyzed` and the AI's `pick`, `summary` and `warn` are gone. In `POST /api/releases/interpret`, what is plainly asked for ("4K") is now required, not preferred.
 - Playback health no longer counts a film from the server's own disk as a TorBox film when it is played over plain HTTP.
 - Pressing Play before the server has said where it sends films from now asks it first, and says so plainly when it doesn't answer. Before, the player tried an address that can't work.
 - The TV empty library screen now directs you to add a title on the server website.

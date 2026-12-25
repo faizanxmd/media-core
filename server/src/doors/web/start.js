@@ -13,7 +13,7 @@ async function start() {
   route();
   loadLibrary().catch(fail);
   loadJobs().catch(() => {});
-  pollDevices().catch(() => {});
+  pollDevices().then(() => { if (page.name === 'settings') paintDevices(); }).catch(() => {});
   loadTools().catch(() => {});
 }
 window.addEventListener('hashchange', route);

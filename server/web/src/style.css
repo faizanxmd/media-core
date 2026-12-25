@@ -1,0 +1,327 @@
+/* The look every page shares. Other shades are mixed from the page's two colours: `--g`, what it
+   stands on, and `--hot`, what stands out. A title's page takes both from its poster. */
+@font-face {
+  font-family: Archivo;
+  src: url('./archivo.woff2') format('woff2');
+  font-weight: 100 900;
+  font-stretch: 62% 125%;
+  font-display: block;
+}
+/* Named as colours, so that a page can fade from one to the next. */
+@property --g {
+  syntax: '<color>';
+  inherits: true;
+  initial-value: #0f0e0d;
+}
+@property --hot {
+  syntax: '<color>';
+  inherits: true;
+  initial-value: #efe6dc;
+}
+:root {
+  --l: color-mix(in srgb, var(--hot) 24%, #fff);
+  --d: color-mix(in srgb, var(--hot) 48%, #a8a29d);
+  --r: color-mix(in srgb, var(--hot) 21%, var(--g));
+  --s: color-mix(in srgb, var(--hot) 9%, var(--g));
+  --s2: color-mix(in srgb, var(--hot) 15%, var(--g));
+  --s3: color-mix(in srgb, var(--hot) 27%, var(--g));
+  --warn: color-mix(in srgb, #ffab5e 75%, var(--hot));
+  background: var(--g);
+  transition:
+    --g 0.35s,
+    --hot 0.35s;
+}
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    transition: none;
+  }
+}
+[hidden] {
+  display: none !important;
+}
+* {
+  box-sizing: border-box;
+  margin: 0;
+}
+body {
+  background: var(--g);
+  color: var(--l);
+  font:
+    500 17px/1.35 Archivo,
+    sans-serif;
+  font-variant-numeric: tabular-nums;
+  min-height: 100vh;
+}
+a {
+  color: inherit;
+  text-decoration: none;
+}
+:focus-visible {
+  outline: 3px solid var(--l);
+  outline-offset: 3px;
+}
+h1,
+h2 {
+  font-weight: 835;
+  font-stretch: 88%;
+  letter-spacing: -0.04em;
+  line-height: 0.98;
+  text-wrap: balance;
+  outline: 0;
+}
+h1 {
+  font-size: clamp(38px, 5.4cqw, 72px);
+}
+h3 {
+  font-size: 20px;
+  font-weight: 760;
+  font-stretch: 94%;
+  letter-spacing: -0.02em;
+  line-height: 1.15;
+}
+button,
+input,
+select {
+  border: 0;
+  border-radius: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+}
+button {
+  font-weight: 700;
+  text-align: left;
+  cursor: pointer;
+}
+button:disabled {
+  cursor: default;
+  opacity: 0.42;
+}
+input::placeholder {
+  color: var(--d);
+  opacity: 1;
+}
+h2 {
+  font-size: 34px;
+}
+/* Posters in rows. */
+.wall {
+  display: grid;
+  grid-template-columns: repeat(6, 1fr);
+  gap: 20px;
+  padding: 20px 0 64px;
+  list-style: none;
+}
+/* Places kept for what is coming. A quick answer shows none first. */
+.waiting {
+  animation: appear 0.3s 0.25s both;
+}
+.waiting i {
+  aspect-ratio: 2/3;
+  background: var(--s);
+}
+@keyframes appear {
+  from {
+    opacity: 0;
+  }
+}
+header,
+main {
+  max-width: 1440px;
+  margin: auto;
+  padding: 0 64px;
+}
+main {
+  container-type: inline-size;
+}
+/* For screen readers only. */
+.hid {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  white-space: nowrap;
+  clip-path: inset(50%);
+}
+.b {
+  display: inline-flex;
+  align-items: center;
+  height: 46px;
+  padding: 0 18px;
+  background: var(--s2);
+  font-size: 16px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+.b:hover:not(:disabled):not([aria-expanded='true']) {
+  background: var(--s3);
+}
+.b[aria-expanded='true'] {
+  background: var(--l);
+  color: var(--g);
+}
+.b.get {
+  justify-content: center;
+  min-width: 84px;
+  background: var(--l);
+  color: var(--g);
+}
+.b.get:hover:not(:disabled) {
+  background: #fff;
+}
+/* What is seldom pressed. */
+.x {
+  padding: 11px 8px;
+  color: var(--d);
+  font-size: 16px;
+  white-space: nowrap;
+}
+.x:hover:enabled {
+  color: var(--l);
+}
+.m {
+  color: var(--d);
+}
+.acts,
+.spread {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.spread {
+  justify-content: space-between;
+}
+/* A part of a page. */
+section {
+  margin-top: 40px;
+  padding-top: 36px;
+  border-top: 1px solid var(--r);
+}
+.page {
+  max-width: 980px;
+  padding: 20px 0 60px;
+}
+.page h1 {
+  margin-bottom: 26px;
+}
+/* What there is, and what can be done about it. */
+.line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+  min-height: 68px;
+  padding: 10px 0;
+}
+.line + .line {
+  border-top: 1px solid var(--r);
+}
+section.line {
+  padding-top: 24px;
+}
+.line > p {
+  min-width: 0;
+  margin-right: auto;
+  font-weight: 640;
+  overflow-wrap: anywhere;
+}
+.line small {
+  display: block;
+  margin-top: 2px;
+  color: var(--d);
+  font-size: 15px;
+  font-weight: 500;
+}
+.line small.warn {
+  color: var(--warn);
+}
+.bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 36px;
+  padding-top: 16px;
+  border-top: 1px solid var(--r);
+}
+.bar p {
+  margin-right: auto;
+}
+.hint {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 16px;
+  padding: 26px 0;
+  color: var(--d);
+}
+.hint .b {
+  color: var(--l);
+}
+.alert {
+  margin-top: 14px;
+  padding-left: 12px;
+  border-left: 2px solid var(--warn);
+  color: var(--warn);
+  font-size: 16px;
+}
+.code {
+  font-weight: 835;
+  font-stretch: 88%;
+  letter-spacing: 0.02em;
+  line-height: 1.1;
+  white-space: nowrap;
+}
+/* A field with its own arrow. */
+.ask {
+  display: flex;
+  flex: 1;
+  min-width: 260px;
+  background: var(--s2);
+  border-bottom: 1px solid color-mix(in srgb, var(--hot) 55%, var(--g));
+}
+.ask:focus-within {
+  outline: 1px solid var(--hot);
+}
+.ask input {
+  flex: 1;
+  width: 0;
+  height: 48px;
+  padding: 0 14px;
+  outline: 0;
+  font-size: 16px;
+}
+.ask button {
+  padding: 0 16px;
+  font-size: 22px;
+}
+.prog {
+  height: 4px;
+  background: var(--s3);
+}
+.prog i {
+  display: block;
+  height: 100%;
+  background: var(--hot);
+}
+@media (max-width: 1180px) {
+  header,
+  main {
+    padding: 0 24px;
+  }
+  h2 {
+    font-size: 26px;
+  }
+  .wall {
+    grid-template-columns: repeat(4, 1fr);
+    gap: 14px;
+    padding-top: 8px;
+  }
+}
+@media (max-width: 640px) {
+  .wall {
+    grid-template-columns: repeat(3, 1fr);
+    gap: 10px;
+  }
+}

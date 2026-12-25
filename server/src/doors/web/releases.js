@@ -70,38 +70,6 @@ function releaseActionsHtml(d, x, isRec, mine) {
   if (d.editions.some(e => e.available)) return btn('Switch', 'release:switch', isRec ? 'primary' : 'muted', '', data) + btn('+ Copy', 'release:add', 'minor', '', data);
   return btn('Add', 'release:add', isRec ? 'primary' : 'muted', '', data);
 }
-function pickCardHtml(d, x, isRec) {
-  const f = x.facts || {}, r = relCache.get(relKey(d));
-  const open = r?.open === x.hash;
-  const mine = owned(d, x.hash);
-  const imax = Boolean(x.imax) || (x.checks || []).some(c => c.key === 'framing' && c.state !== 'unmet' && /imax/i.test(c.label)) || /\bimax\b/i.test(x.title);
-  const role = x.pick || (isRec ? 'Best overall' : 'Option');
-  const warn = x.warn || (!x.cached ? 'Not instant' : f.dub ? 'Dubbed' : '');
-  const eye = [
-    `<span class="role">${esc(role)}</span>`,
-    mine ? '<span class="owned">Your copy</span>' : '',
-    warn ? `<span class="warnText">${esc(warn)}</span>` : '',
-  ].filter(Boolean).join('<span>·</span>');
-  const logos = specLogosHtml({
-    res: f.res || x.resolution,
-    hdr: f.hdr,
-    audio: f.audio,
-    tracks: f.tracks,
-    source: f.source,
-    imax,
-    languages: f.languages,
-    dub: f.dub,
-  });
-  const mbps = Number(f.mbps || 0);
-  const size = x.size_text || (x.size_bytes ? bytes(x.size_bytes) : '—');
-  const statsHtml = `<div class="pickStats">${mbps ? `<span class="rate${mbps >= 40 ? ' hi' : ''}" title="${f.probed ? 'Verified bitrate' : 'Estimated bitrate'}">${f.probed ? '<i class="dot"></i>' : ''}${mbps} <small>Mb/s</small></span><span class="sep">·</span>` : ''}<span class="sz">${esc(size)}</span></div>`;
-  const acts = releaseActionsHtml(d, x, isRec, mine);
-  return `<div class="pickCard${isRec ? ' rec' : ''}"><div class="pickTop"><div class="pickHead">
-    <div class="pickEyebrow">${eye}</div>
-    <div class="pickLogos">${logos || `<strong>${esc(x.label || x.resolution || 'Release')}</strong>`}</div>
-    <div class="pickFoot">${x.summary ? `<p class="pickSummary">${esc(x.summary)}</p>` : ''}${btn(open ? 'Hide' : 'Details', 'release:inspect', 'minor', '', `data-hash="${esc(x.hash)}"`)}</div>
-  </div><div class="pickRight">${statsHtml}${acts ? `<div class="buttons">${acts}</div>` : ''}</div></div>${open ? releaseInspectHtml(x) : ''}</div>`;
-}
 function releasesHtml(d) {
   const where = d.kind === 'show' ? `S${pad(d.season)}E${pad(d.episode)} · ` : '';
   if (!d.tmdb) return `<section><div class="heading"><h2>${where}Releases</h2></div><p class="faint" style="margin-top:12px">Match this title on TMDB to look up releases.${d.t ? ' ' + btn('Fix match', 'title:match', 'minor') : ''}</p></section>`;
@@ -112,9 +80,9 @@ function releasesHtml(d) {
     <div class="releaseActions">${btn(icon('adjust') + 'Preferences', 'prefs:title', 'muted')}${findBtn}</div></div>`;
   if (!r) return head + '</section>';
   const askVal = r.ask || '';
-  const askBar = `<form class="askBar" data-submit="releases:ask"><input class="field" id="relAsk" type="search" value="${esc(askVal)}" placeholder="Ask DeepSeek… e.g. under 25 GB, English Atmos, or IMAX only" autocomplete="off">
+  const askBar = `<form class="askBar" data-submit="releases:ask"><input class="field" id="relAsk" type="search" value="${esc(askVal)}" placeholder="What you want, e.g. under 25 GB, English Atmos, or IMAX only" autocomplete="off">
     <button type="submit" class="muted"${r.busy ? ' disabled' : ''}>Ask</button>${askVal ? btn('Clear', 'releases:clearAsk', 'minor') : ''}</form>`;
-  if (r.busy) return head + askBar + '<p class="faint" style="margin:12px 0">DeepSeek is analyzing available releases…</p><div class="skel"></div><div class="skel"></div></section>';
+  if (r.busy) return head + askBar + '<p class="faint" style="margin:12px 0">Looking for releases…</p><div class="skel"></div><div class="skel"></div></section>';
   if (r.error) return head + askBar + `<div class="reason noMatch"><div class="recHead">${icon('info')}<strong>${esc(r.error)}</strong></div></div></section>`;
   const list = r.releases || [];
   const rec = r.recommended != null ? list[r.recommended] : null;
@@ -123,35 +91,30 @@ function releasesHtml(d) {
     : r.keep_current
       ? `<div class="reason"><div class="recHead">${icon('info')}<strong>Keep your current copy</strong><span>Best match</span></div><p>${esc(cap(r.reason))}</p></div>`
       : `<div class="reason noMatch"><div class="recHead">${icon('info')}<strong>No release meets all requirements</strong></div><p>${esc(cap(r.reason))} ${btn('Edit preferences', 'prefs:title', 'minor')}</p></div>`;
+  // Told on its own as well: the reason may be cut short.
+  const told = [r.asked?.unsupported?.length ? `Not applied: ${r.asked.unsupported.join('; ')}.` : '', r.asked?.notice].filter(Boolean).join(' ');
+  const asked = told ? `<p class="faint" style="margin-top:10px">${esc(told)}</p>` : '';
   const main = list.filter(x => !x.excluded), outside = list.filter(x => x.excluded);
-  const picks = main.filter(x => x.pick || x === rec);
-  const useCards = Boolean(r.ai_analyzed && picks.length);
-  const rest = useCards ? main.filter(x => !picks.includes(x)) : main;
-  const picksHtml = useCards ? `<div class="picks">${picks.map(x => pickCardHtml(d, x, x === rec)).join('')}</div>` : '';
-  const tableHtml = rows => `<div class="comparison"><div class="compare labels2"><span>Release</span><span>Picture</span><span>Audio</span><span>Bitrate</span><span>Size</span></div>${rows.map(x => releaseRow(d, x, x === rec)).join('')}</div>`;
-  const allHtml = useCards
-    ? (rest.length ? (r.showAll ? `<div class="outside"><p class="faint">All other releases (${rest.length}).</p>${tableHtml(rest)}</div>`
-      : `<p class="faint outside">${btn(`Show all ${main.length} releases`, 'releases:all', 'minor')}</p>`) : '')
-    : (main.length ? tableHtml(main) : '');
+  const allHtml = main.length ? `<div class="comparison"><div class="compare labels2"><span>Release</span><span>Picture</span><span>Audio</span><span>Bitrate</span><span>Size</span></div>${main.map(x => releaseRow(d, x, x === rec)).join('')}</div>` : '';
   const more = outside.length ? (r.showOutside
     ? `<div class="outside"><p class="faint">Outside your requirements. You can still add one by hand.</p>${outside.map(x => releaseRow(d, x, false)).join('')}</div>`
     : `<p class="faint outside">${btn(`Show ${outside.length} outside requirements`, 'releases:outside', 'minor')}</p>`) : '';
   const note = r.probed ? `<p class="faint" style="margin-top:10px">Verified ${r.probed} file header${r.probed === 1 ? '' : 's'}.</p>` : '';
-  return head + askBar + box + picksHtml + allHtml + more + note + '</section>';
+  return head + askBar + box + asked + allHtml + more + note + '</section>';
 }
 const owned = (d, hash) => d.editions.some(e => (e.files || []).some(f => String(f.identity_key || '').toLowerCase().startsWith('torbox:' + hash) || locs(f).some(l => String(l.infohash || '').toLowerCase() === hash)));
 function releaseRow(d, x, isRec) {
   const f = x.facts || {}, r = relCache.get(relKey(d));
   const open = r?.open === x.hash;
   const mine = owned(d, x.hash);
-  const imax = Boolean(x.imax) || (x.checks || []).some(c => c.key === 'framing' && c.state !== 'unmet' && /imax/i.test(c.label)) || /\bimax\b/i.test(x.title);
+  const imax = (x.checks || []).some(c => c.key === 'framing' && c.state !== 'unmet' && /imax/i.test(c.label)) || /\bimax\b/i.test(x.title);
   const badges = [
     isRec ? '<span class="tag pref">Recommended</span>' : '',
     mine ? '<span class="tag ok">Your copy</span>' : '',
     x.cached ? '<span class="tag ok">Instant</span>' : '<span class="tag">Needs download</span>',
     f.probed ? '<span class="tag">Verified</span>' : '',
     imax ? '<span class="tag pref">IMAX</span>' : '',
-    x.warn ? `<span class="tag warn">${esc(x.warn)}</span>` : (f.dub ? '<span class="tag warn">Dubbed</span>' : ''),
+    f.dub ? '<span class="tag warn">Dubbed</span>' : '',
   ].filter(Boolean).join('');
   const frame = f.spot ? `${f.spot.ratio.toFixed(2)}:1 in one frame` : f.w && f.h ? `${(f.w / f.h).toFixed(2)}:1 frame` : '';
   const audio = (f.tracks || [])[0] || [f.audio, (f.languages || []).join(', ')].filter(Boolean).join(' · ') || '<span class="faint">Not read</span>';
@@ -203,7 +166,6 @@ async function findReleases(d, opts = {}) {
         v.ask = note;
         v.verifying = false;
         v.open = cur.open;
-        v.showAll = cur.showAll;
         v.showOutside = cur.showOutside;
         relCache.set(k, v);
         if (page.name === 'title' && page.data && relKey(page.data) === k) paintTitlePage(page.data);

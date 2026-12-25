@@ -556,3 +556,32 @@ fn the_report_tells_track_choices_by_language() {
     let j = r.p().report();
     assert!(j.contains(&format!("\"{}|", other.language)), "{j}");
 }
+
+/// A display size given as a bare ratio (DisplayUnit 3) reaches the app as the shape of the
+/// pixels.
+#[test]
+fn a_ratio_in_the_file_shapes_the_picture() {
+    let mut film = std::fs::read(MKV).unwrap();
+    // The clip is 96×64. Its colour settings (15 bytes) make room for "3:1, as a ratio".
+    let colour = [0x55, 0xB0, 0x8C];
+    let at = film.windows(3).position(|w| w == colour).unwrap();
+    let ratio = [
+        0x54, 0xB0, 0x81, 3, 0x54, 0xBA, 0x81, 1, 0x54, 0xB2, 0x81, 3, 0xEC, 0x81, 0,
+    ];
+    film[at..at + 15].copy_from_slice(&ratio);
+    let file = std::env::temp_dir().join(format!("player-ratio-{}.mkv", std::process::id()));
+    std::fs::write(&file, film).unwrap();
+    let pixels = |r: &Run| {
+        let events = r.events.lock().unwrap();
+        events.iter().find_map(|e| match e {
+            &Event::VideoSize { aspect, .. } => Some(aspect),
+            _ => None,
+        })
+    };
+    for (film, shape) in [(file.to_str().unwrap(), 2.0), (MKV, 1.0)] {
+        let r = start(film, Options::default());
+        r.wait(5.0, "the picture's size", |r| pixels(r).is_some());
+        assert_eq!(pixels(&r), Some(shape), "{film}");
+    }
+    let _ = std::fs::remove_file(&file);
+}

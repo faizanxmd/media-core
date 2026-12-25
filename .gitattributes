@@ -5,4 +5,5 @@ gradlew text eol=lf
 *.jar binary
 *.woff2 binary
 *.png binary
+server/web/dist/** -text linguist-generated
 *.ttf binary

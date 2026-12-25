@@ -2,21 +2,23 @@
 //!
 //! - `index`: the releases there are.
 //! - `preferences`: what the owner wants of them, always and for one title.
-//! - `instructions`: reads that from a sentence somebody wrote.
+//! - `wishes`: what one search is for: those, and what was typed for it.
+//! - `instructions`: reads wishes from a sentence somebody wrote, by the AI.
+//! - `known_words`: the same without the AI, and a check on it.
 //! - `looking`: looks into a release, before it is taken.
 //! - `judging`: what each release is and how it meets the preferences, best first.
 //! - `advising`: the one to take, and why in a line.
-//! - `ai_choice`: what the AI makes of them.
 //! - `finding`: all of these, one after the other.
 
 pub mod advising;
-mod ai_choice;
 pub mod finding;
 pub mod index;
 pub mod instructions;
 pub mod judging;
+mod known_words;
 pub mod looking;
 pub mod preferences;
+pub mod wishes;
 
 use std::sync::Arc;
 
@@ -25,6 +27,7 @@ pub struct Choosing {
     pub index: index::Index,
     pub preferences: Arc<preferences::Store>,
     pub looks: looking::Looks,
+    pub readings: instructions::Readings,
 }
 
 /// `s` in at most `max` characters, cut at a word where it can be, ending in "…" when cut.

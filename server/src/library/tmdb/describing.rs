@@ -140,6 +140,7 @@ fn describe(v: &Value, id: i64, show: bool) -> Value {
         m.all("cast", cast(credits));
         if !show {
             m.all("director", crew(credits, "Director"));
+            m.all("cinematography", crew(credits, "Director of Photography"));
         }
         m.all("music", crew(credits, "Original Music Composer"));
     }

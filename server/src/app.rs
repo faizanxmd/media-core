@@ -318,6 +318,7 @@ impl App {
                     state.as_ref().map(|s| s.join("v2/release-prefs.json")),
                 )),
                 looks: Default::default(),
+                readings: Default::default(),
             },
             folder: Arc::new(folder),
             aspect_lock: Mutex::new(()),

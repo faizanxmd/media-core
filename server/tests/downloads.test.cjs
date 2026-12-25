@@ -283,6 +283,21 @@ test('the recommendation reason stays within 120 characters, whatever the server
   for (const text of ['', 'short', 'x'.repeat(500), 'word '.repeat(60)]) assert.ok([...ctx.cap(text)].length <= 120);
 });
 
+test('what was asked for but not applied is shown, also when the reason is cut short', async () => {
+  const { ctx, get } = manager(async () => ({
+    recommended: 0, reason: 'x'.repeat(200), releases: [release('aaa')],
+    asked: { rules: [], unsupported: ['a <b>commentary</b>'], notice: 'Used basic matching.' },
+  }));
+  const d = arrival();
+  ctx.held = d;
+  vm.runInContext('page = { name: "title", data: held }', ctx);
+  await ctx.findReleases(d, { note: 'with a commentary' });
+  const html = get('main').innerHTML;
+  assert.match(html, /Not applied: a &lt;b&gt;commentary&lt;\/b&gt;\. Used basic matching\./);
+  assert.match(html, /class="comparison"/);
+  assert.doesNotMatch(html, /DeepSeek/);
+});
+
 test('releases outside the requirements stay hidden until asked for, and say so when nothing fits', async () => {
   const { ctx, get } = manager(async () => ({
     recommended: null, reason: 'No instant release has English audio.', releases: [release('bbb', { excluded: true, eligible: false })],

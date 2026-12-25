@@ -38,7 +38,10 @@ header{background:#111216;border-bottom:1px solid var(--line);position:sticky;to
 header .container{height:76px;display:grid;grid-template-columns:1fr minmax(320px,47%) 1fr;align-items:center;gap:25px}
 .lockup{width:min(168px,100%);display:block}
 .lockup img{display:block;width:100%;height:auto}
-#settingsBtn{justify-self:end;color:#c6c8ce;padding:10px 0;font-weight:500}
+#headEnd{justify-self:end;display:flex;align-items:center;gap:22px}
+#newer{color:#c6c8ce;font-weight:500;white-space:nowrap}
+#newer:hover{color:var(--ink)}
+#settingsBtn{color:#c6c8ce;padding:10px 0;font-weight:500}
 #settingsBtn:hover,.minor:hover,.tool:hover,.crumb:hover{color:var(--ink)}
 #settingsBtn svg{width:20px;height:20px}
 #find{display:flex;align-items:center;gap:10px;padding:10px 14px;background:#1a1c22;border:1px solid #ffffff16;border-radius:10px;color:var(--ink2)}
@@ -165,24 +168,6 @@ small{display:block;font-size:12px;color:var(--ink2);margin-top:3px}
 .tag.warn{color:var(--amber);border-color:rgba(217,164,65,.35)}
 .askBar{display:flex;gap:8px;align-items:center;margin:14px 0 4px}
 .askBar .field{flex:1;min-width:0;font-size:13px;padding:9px 13px}
-.picks{display:grid;gap:10px;margin-top:16px}
-.pickCard{background:var(--g1);border:1px solid var(--line2);border-left:3px solid transparent;border-radius:12px;padding:15px 18px;transition:border-color .15s,background .15s}
-.pickCard.rec{border-color:rgba(var(--accent-rgb),.3);border-left-color:var(--accent);background:rgba(var(--accent-rgb),.05)}
-.pickTop{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:18px;align-items:center}
-.pickRight{display:flex;align-items:center;gap:16px;flex-wrap:wrap;justify-content:flex-end}
-.pickStats{display:flex;align-items:center;gap:12px;font-size:13.5px;font-variant-numeric:tabular-nums;white-space:nowrap}
-.pickStats .rate{font-weight:600;color:var(--ink);display:inline-flex;align-items:center;gap:5px}
-.pickStats .rate.hi{color:#b7e3cc}
-.pickStats .rate small{display:inline;font-size:11px;font-weight:500;color:var(--ink2);margin:0}
-.pickStats .dot{width:6px;height:6px;border-radius:50%;background:var(--green)}
-.pickStats .sz{font-weight:600;color:var(--ink);min-width:62px;text-align:right}
-.pickStats .sep{color:var(--ink2);opacity:.35}
-.pickHead{min-width:0}
-.pickEyebrow{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px;font-size:11px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:var(--ink2)}
-.pickEyebrow .role{color:var(--ink)}
-.pickCard.rec .pickEyebrow .role{color:var(--accent)}
-.pickEyebrow .owned{color:var(--green)}
-.pickEyebrow .warnText{color:var(--amber)}
 .pickLogos{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
 .mlogo{display:inline-flex;align-items:center;gap:5px;color:#eef1f6;line-height:1;white-space:nowrap}
 .mlogo svg{height:16px;width:auto;display:block;flex:none}
@@ -201,11 +186,6 @@ small{display:block;font-size:12px;color:var(--ink2);margin-top:3px}
 .mbadge{display:inline-flex;align-items:center;gap:4px;height:21px;padding:0 7px;border-radius:4px;font-size:10.5px;font-weight:600;letter-spacing:.05em;text-transform:uppercase;background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.12);color:#b8c0cc;white-space:nowrap;line-height:1}
 .mbadge.remux{color:#e6ecf4;border-color:rgba(255,255,255,.22);background:rgba(255,255,255,.08)}
 .mbadge.lang{background:rgba(217,164,65,.12);border-color:rgba(217,164,65,.32);color:var(--amber)}
-.pickFoot{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:9px}
-.pickSummary{margin:0;font-size:13px;line-height:1.45;color:#9ea5b2}
-.pickFoot .minor{padding:1px 5px;font-size:12px}
-.pickCard .inspect{margin:14px 0 0;background:var(--g0);border:1px solid var(--line2)}
-@media(max-width:820px){.pickTop{grid-template-columns:minmax(0,1fr) auto}}
 .verifying{display:inline-flex;align-items:center;gap:7px;font-size:12px;color:var(--accent)}
 .verifying::before{content:"";width:7px;height:7px;border-radius:50%;background:var(--accent);animation:pulse 1.2s ease-in-out infinite}
 @keyframes pulse{0%,100%{opacity:.35}50%{opacity:1}}

@@ -116,7 +116,7 @@ fn entry(r: &mut Reader, te: &Element) -> Result<Raw> {
 
 fn video(r: &mut Reader, ve: &Element) -> Result<VideoParams> {
     let mut v = VideoParams::default();
-    let (mut dw, mut dh, mut unit) = (0u64, 0u64, 0u64);
+    let (mut dw, mut dh, mut unit) = (None, None, 0u64);
     let (mut crop_top, mut crop_bottom, mut crop_left, mut crop_right) = (0u64, 0u64, 0u64, 0u64);
     children(r, ve, |r, e| {
         match e.id {
@@ -126,25 +126,48 @@ fn video(r: &mut Reader, ve: &Element) -> Result<VideoParams> {
             PIXEL_CROP_TOP => crop_top = ebml::uint(r, e)?,
             PIXEL_CROP_LEFT => crop_left = ebml::uint(r, e)?,
             PIXEL_CROP_RIGHT => crop_right = ebml::uint(r, e)?,
-            DISPLAY_WIDTH => dw = ebml::uint(r, e)?,
-            DISPLAY_HEIGHT => dh = ebml::uint(r, e)?,
+            DISPLAY_WIDTH => dw = Some(ebml::uint(r, e)?),
+            DISPLAY_HEIGHT => dh = Some(ebml::uint(r, e)?),
             DISPLAY_UNIT => unit = ebml::uint(r, e)?,
             COLOUR => colour(r, e, &mut v)?,
             _ => {}
         }
         Ok(())
     })?;
-    // DisplayUnit 0 is pixels; only then do the numbers mean an aspect we can use.
-    if unit == 0 && dw > 0 && dh > 0 && (dw as u32, dh as u32) != (v.width, v.height) {
-        v.display = Some((dw as u32, dh as u32));
-    } else if dw == 0 && dh == 0 && (crop_top | crop_bottom | crop_left | crop_right) != 0 {
-        let cw = (v.width as u64).saturating_sub(crop_left.saturating_add(crop_right));
-        let ch = (v.height as u64).saturating_sub(crop_top.saturating_add(crop_bottom));
-        if cw > 0 && ch > 0 && cw * v.height as u64 != ch * v.width as u64 {
-            v.display = Some((cw as u32, ch as u32));
-        }
-    }
+    let cropped = (
+        (v.width as u64).saturating_sub(crop_left.saturating_add(crop_right)),
+        (v.height as u64).saturating_sub(crop_top.saturating_add(crop_bottom)),
+    );
+    v.display = display(&v, cropped, (dw, dh), unit);
     Ok(v)
+}
+
+/// How the whole coded frame is to be shown, when its pixels aren't square.
+///
+/// DisplayWidth and DisplayHeight are of the picture left after PixelCrop, and nobody here
+/// cuts that off, so they only say what shape its pixels have. In pixels (unit 0) a missing
+/// one is the cropped size; in centimetres, inches (1, 2) or as a bare ratio (3) both must be
+/// there. Unit 4 is "unknown".
+fn display(
+    v: &VideoParams,
+    (cw, ch): (u64, u64),
+    (dw, dh): (Option<u64>, Option<u64>),
+    unit: u64,
+) -> Option<(u32, u32)> {
+    let (dw, dh) = match unit {
+        0 => (dw.unwrap_or(cw), dh.unwrap_or(ch)),
+        1..=3 => (dw?, dh?),
+        _ => return None,
+    };
+    if [cw, ch, dw, dh].contains(&0) {
+        return None;
+    }
+    let pixel = (dw as f64 / dh as f64) / (cw as f64 / ch as f64);
+    if !PIXEL_ASPECTS.contains(&pixel) {
+        return None;
+    }
+    let width = (v.width as f64 * pixel).round() as u32;
+    (width != v.width).then_some((width, v.height))
 }
 
 fn colour(r: &mut Reader, ce: &Element, v: &mut VideoParams) -> Result<()> {
@@ -421,50 +444,113 @@ mod tests {
         assert_eq!(film(BT709_FULL).color, BT709_FULL);
     }
 
+    /// The picture settings of a track with these elements.
+    fn picture(elements: &[(u32, u64)]) -> VideoParams {
+        let mut body = Vec::new();
+        for &(id, val) in elements {
+            let id = id.to_be_bytes();
+            body.extend_from_slice(&id[id.iter().position(|&b| b != 0).unwrap()..]);
+            body.push(0x88); // eight bytes follow
+            body.extend_from_slice(&val.to_be_bytes());
+        }
+        let size = Some(body.len() as u64);
+        let ve = Element {
+            id: VIDEO,
+            data: 0,
+            size,
+        };
+        video(&mut Reader::new(Arc::new(body)), &ve).unwrap()
+    }
+
+    fn sized(w: u64, h: u64, more: &[(u32, u64)]) -> VideoParams {
+        picture(&[&[(PIXEL_WIDTH, w), (PIXEL_HEIGHT, h)], more].concat())
+    }
+
     #[test]
-    fn pixel_crop_sets_display_aspect_only_when_display_size_absent() {
-        let ebml_u16 = |out: &mut Vec<u8>, id: u32, val: u16| {
-            if id > 0xFF {
-                out.extend_from_slice(&(id as u16).to_be_bytes());
-            } else {
-                out.push(id as u8);
-            }
-            out.push(0x82); // size = 2
-            out.extend_from_slice(&val.to_be_bytes());
+    fn display_size_says_the_shape_of_the_pixels_in_any_unit() {
+        let shown = |w, h, dw, dh, unit| {
+            let size = [
+                (DISPLAY_WIDTH, dw),
+                (DISPLAY_HEIGHT, dh),
+                (DISPLAY_UNIT, unit),
+            ];
+            sized(w, h, &size).display
         };
+        // A wide DVD in pixels, as a ratio, and in centimetres.
+        assert_eq!(shown(720, 576, 1024, 576, 0), Some((1024, 576)));
+        assert_eq!(shown(720, 576, 16, 9, 3), Some((1024, 576)));
+        assert_eq!(shown(720, 576, 32, 18, 1), Some((1024, 576)));
+        // Only the height differs: the same shape at the coded height.
+        assert_eq!(shown(720, 480, 720, 540, 0), Some((640, 480)));
+        // Square pixels, however they are written.
+        assert_eq!(shown(1920, 1080, 1920, 1080, 0), None);
+        assert_eq!(shown(1920, 1080, 1280, 720, 0), None);
+        assert_eq!(shown(1920, 1080, 16, 9, 3), None);
+        assert_eq!(shown(3840, 1608, 3840, 1608, 3), None);
+        // The unit comes first in some files.
+        let first = [(DISPLAY_UNIT, 3), (DISPLAY_WIDTH, 4), (DISPLAY_HEIGHT, 3)];
+        assert_eq!(sized(720, 576, &first).display, Some((768, 576)));
+    }
 
-        // 3840x2160 with top/bottom crop of 276 each -> effective display 3840x1608, coded dims kept.
-        let mut body = Vec::new();
-        ebml_u16(&mut body, PIXEL_WIDTH, 3840);
-        ebml_u16(&mut body, PIXEL_HEIGHT, 2160);
-        ebml_u16(&mut body, PIXEL_CROP_TOP, 276);
-        ebml_u16(&mut body, PIXEL_CROP_BOTTOM, 276);
-        let len = body.len() as u64;
-        let mut r = Reader::new(Arc::new(body));
-        let ve = Element {
-            id: VIDEO,
-            data: 0,
-            size: Some(len),
-        };
-        let v = video(&mut r, &ve).unwrap();
-        assert_eq!((v.width, v.height), (3840, 2160));
-        assert_eq!(v.display, Some((3840, 1608)));
+    #[test]
+    fn a_display_size_that_makes_no_sense_is_left_out() {
+        for (dw, dh, unit) in [
+            (0, 9, 3),
+            (16, 0, 3),
+            (0, 0, 0),
+            (16, 9, 4),
+            (16, 9, 77),
+            (1, u64::MAX, 3),
+            (u64::MAX, 1, 0),
+            // 2^32 once became 0.
+            (1 << 32, 1, 0),
+            (1920, 1, 0),
+        ] {
+            let size = [
+                (DISPLAY_WIDTH, dw),
+                (DISPLAY_HEIGHT, dh),
+                (DISPLAY_UNIT, unit),
+            ];
+            let v = sized(720, 576, &size);
+            assert_eq!((v.display, v.pixel_aspect()), (None, 1.0), "{size:?}");
+        }
+        // One of the two missing: the coded size in pixels, nothing as a ratio.
+        let wide = [(DISPLAY_WIDTH, 1024)];
+        assert_eq!(sized(720, 576, &wide).display, Some((1024, 576)));
+        let half = [(DISPLAY_WIDTH, 16), (DISPLAY_UNIT, 3)];
+        assert_eq!(sized(720, 576, &half).display, None);
+        // No frame size at all.
+        let none = picture(&[(DISPLAY_WIDTH, 16), (DISPLAY_HEIGHT, 9), (DISPLAY_UNIT, 3)]);
+        assert_eq!(none.display, None);
+    }
 
-        // Explicit DisplayWidth/DisplayHeight wins over PixelCrop.
-        let mut body = Vec::new();
-        ebml_u16(&mut body, PIXEL_WIDTH, 3840);
-        ebml_u16(&mut body, PIXEL_HEIGHT, 2160);
-        ebml_u16(&mut body, PIXEL_CROP_TOP, 276);
-        ebml_u16(&mut body, DISPLAY_WIDTH, 3840);
-        ebml_u16(&mut body, DISPLAY_HEIGHT, 1600);
-        let len = body.len() as u64;
-        let mut r = Reader::new(Arc::new(body));
-        let ve = Element {
-            id: VIDEO,
-            data: 0,
-            size: Some(len),
-        };
-        let v = video(&mut r, &ve).unwrap();
-        assert_eq!(v.display, Some((3840, 1600)));
+    /// The player shows the whole frame, bars and all: a crop must not stretch it.
+    #[test]
+    fn a_crop_never_changes_the_shape_of_the_pixels() {
+        let crop = [(PIXEL_CROP_TOP, 276), (PIXEL_CROP_BOTTOM, 276)];
+        let with = |more: &[(u32, u64)]| sized(3840, 2160, &[&crop, more].concat());
+        let v = with(&[]);
+        assert_eq!((v.width, v.height, v.display), (3840, 2160, None));
+        // The size after cropping, in pixels and as a ratio (160:67).
+        let pixels = [(DISPLAY_WIDTH, 3840), (DISPLAY_HEIGHT, 1608)];
+        assert_eq!(with(&pixels).display, None);
+        let ratio = [
+            (DISPLAY_WIDTH, 160),
+            (DISPLAY_HEIGHT, 67),
+            (DISPLAY_UNIT, 3),
+        ];
+        assert_eq!(with(&ratio).display, None);
+        // Non-square pixels stay so beside a crop.
+        let dvd = [
+            (PIXEL_CROP_LEFT, 8),
+            (PIXEL_CROP_RIGHT, 8),
+            (DISPLAY_WIDTH, 704 * 16),
+            (DISPLAY_HEIGHT, 576 * 11),
+        ];
+        let v = sized(720, 576, &dvd);
+        assert_eq!(v.display, Some((1047, 576)));
+        assert!((v.pixel_aspect() - 16.0 / 11.0).abs() < 0.001);
+        // A crop of everything says nothing.
+        assert_eq!(sized(720, 576, &[(PIXEL_CROP_TOP, u64::MAX)]).display, None);
     }
 }

@@ -33,6 +33,9 @@ __pycache__/
 *.swp
 .DS_Store
 
+# The web manager's tools. What they make, server/web/dist, is kept: the server is built from it
+node_modules/
+
 # Rust
 /target/
 
