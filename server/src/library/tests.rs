@@ -1288,3 +1288,39 @@ fn what_a_copy_here_says_goes_before_what_torboxs_says() {
     assert_eq!(file.mediainfo, Some(kept.info));
     assert_eq!(file.duration_ms, Some(3_600_000));
 }
+
+#[test]
+fn a_show_that_was_taken_for_a_film_gets_its_own_name_back() {
+    let lib = Library::open_in_memory().unwrap();
+    let hash = "4444444444444444444444444444444444444444";
+    let name = "Harbour.Lights.S05.1080p";
+    let season = [torrent(
+        14,
+        hash,
+        name,
+        &[(1, "Harbour.Lights.S05E01.mkv", GB)],
+    )];
+    let sync = |title: &str, id: i64, version: i64| {
+        let mut told = Value::obj();
+        told.push("title", title);
+        told.push("v", version);
+        let hint = TitleHint {
+            title: Some(title.into()),
+            year: 2020,
+            tmdb_id: Some(id),
+            metadata: Some(told),
+            ..TitleHint::default()
+        };
+        let hints = HashMap::from([(hash.to_string(), hint)]);
+        lib.sync_torbox_torrents(&season, &hints).unwrap();
+        let shows = lib.titles(TitleKind::Show).unwrap();
+        assert_eq!(shows.len(), 1);
+        (shows[0].title.clone(), shows[0].tmdb_id)
+    };
+    // The film with the show's number, as TMDB's films were asked for it.
+    assert_eq!(sync("Some Film", 77, 5), ("Some Film".into(), Some(77)));
+    let right = ("Harbour Lights".to_string(), Some(78));
+    assert_eq!(sync("Harbour Lights", 78, 6), right);
+    // Once it is a show's, another answer doesn't change it.
+    assert_eq!(sync("Another Show", 79, 6), right);
+}

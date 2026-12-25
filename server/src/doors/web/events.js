@@ -15,6 +15,7 @@ document.addEventListener('click', e => {
     episode: () => go(showRoute(d.season, Number(ds.ep))),
     'season:cloud': () => saveCloudSeason(d, el),
     'season:find': () => findSeason(d),
+    'season:add': () => addSeason(d, ds.hash),
     'season:check': () => checkSeason(d, ds.hash),
     'job:pause': () => jobAct(ds.job, 'pause'), 'job:resume': () => jobAct(ds.job, 'resume'),
     'job:cancel': () => jobAct(ds.job, 'cancel'), 'job:retry': () => jobAct(ds.job, 'retry'),
