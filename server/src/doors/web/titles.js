@@ -13,8 +13,6 @@ function pictureCell(q) {
   if (!q) return '<span class="faint">—</span>';
   return `${badge(q.res)} ${esc(shortHdr(q.hdr))}`;
 }
-const onServer = t => t.storage?.local_permanent || 0;
-const inCloud = t => (t.storage?.torbox_remote || 0) + (t.storage?.managed_sparse_cache || 0);
 const isArchived = t => (t.storage?.files || 0) === 0 && !jobsOf(t).some(j => LIVE.includes(j.state));
 function attention(t) {
   return !isArchived(t) && (needsMatch(t) || missingOf(t) > 0 || !t.available || jobsOf(t).some(j => j.state === 'failed'));
@@ -22,8 +20,7 @@ function attention(t) {
 function visibleTitles() {
   const f = view.filter;
   const list = titles.filter(t => !isArchived(t) && (f === 'all' || (f === 'movie' && t.kind === 'movie') || (f === 'show' && t.kind === 'show')
-    || (f === 'downloading' && jobsOf(t).some(j => LIVE.includes(j.state))) || (f === 'attention' && attention(t))
-    || (f === 'server' && onServer(t)) || (f === 'torbox' && inCloud(t))));
+    || (f === 'downloading' && jobsOf(t).some(j => LIVE.includes(j.state))) || (f === 'attention' && attention(t))));
   const by = {
     added: (a, b) => (b.added_at || 0) - (a.added_at || 0),
     name: (a, b) => a.title.localeCompare(b.title),
@@ -42,11 +39,7 @@ function statusOf(t) {
   if (!t.available) return ['<span class="warning">Unavailable</span>', ''];
   if (needsMatch(t)) return ['<span class="warning">Needs a match</span>', btn('Fix', 'open', 'muted', 'Fix the match for ' + t.title, `data-id="${esc(t.id)}"`)];
   if (missingOf(t)) return [`<span class="warning">${missingOf(t)} missing</span>`, ''];
-  const files = t.storage?.files || 0, local = onServer(t);
-  if (files && local >= files) return [`<span class="pill on">${icon('downloaded')}On server</span>`, ''];
-  if (local) return [`<span class="pill on">${local}/${files} on server</span>`, ''];
-  if (inCloud(t)) return ['<span class="pill cloud">Cloud</span>', ''];
-  return ['<span class="faint">No copy</span>', ''];
+  return ['<span class="faint">Ready</span>', ''];
 }
 function titleRow(t) {
   const [state, action] = statusOf(t);

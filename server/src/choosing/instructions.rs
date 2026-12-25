@@ -62,7 +62,6 @@ fn from_ai(said: &Value, text: &str) -> Understood {
         prefs: Prefs {
             rules: rules.collect(),
             note: text.into(),
-            ..Prefs::default()
         },
         unsupported: parts
             .map(|p| cap(p, PART_MAX))

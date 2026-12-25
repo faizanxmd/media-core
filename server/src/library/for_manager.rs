@@ -76,11 +76,7 @@ impl Library {
         let mut held = tallies(&c)?;
         let mut titles = titles_of_kind(&c, TitleKind::Movie)?;
         titles.extend(titles_of_kind(&c, TitleKind::Show)?);
-        let forgotten: HashSet<String> = {
-            let mut st = c.prepare_cached("SELECT id FROM titles WHERE forgotten = 1")?;
-            let rows = st.query_map([], |r| r.get(0))?;
-            rows.collect::<rusqlite::Result<_>>()?
-        };
+        let forgotten = forgotten(&c)?;
         let states = profile_id.map(|p| states_by_title(&c, p)).transpose()?;
         titles
             .iter()
@@ -89,6 +85,7 @@ impl Library {
                 title_row(
                     &c,
                     t,
+                    &forgotten,
                     held.remove(&t.id).unwrap_or_default(),
                     states.as_ref(),
                 )
@@ -169,7 +166,9 @@ impl Library {
                 );
             }
         } else {
-            let kids = children_of(&c, &t.id)?;
+            let forgotten = forgotten(&c)?;
+            let mut kids = children_of(&c, &t.id)?;
+            kids.retain(|t| !forgotten.contains(&t.id));
             v.push(
                 "children",
                 kids.iter().map(Title::to_json).collect::<Vec<_>>(),
@@ -185,9 +184,17 @@ impl Library {
     }
 }
 
+/// The titles that were deleted, and are kept only for where people are in them.
+fn forgotten(c: &Connection) -> Result<HashSet<String>> {
+    let mut st = c.prepare_cached("SELECT id FROM titles WHERE forgotten = 1")?;
+    let rows = st.query_map([], |r| r.get(0))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 fn title_row(
     c: &Connection,
     t: &Title,
+    forgotten: &HashSet<String>,
     held: Tally,
     states: Option<&StatesByTitle>,
 ) -> Result<Value> {
@@ -218,7 +225,9 @@ fn title_row(
         }
     }
     if t.kind == TitleKind::Show {
-        v.push("episodes", episodes_of(c, &t.id)?.len());
+        let episodes = episodes_of(c, &t.id)?.into_iter();
+        let there = episodes.filter(|e| !forgotten.contains(&e.id));
+        v.push("episodes", there.count());
     }
     v.push("editions", held.editions);
     let mut storage = Value::obj();

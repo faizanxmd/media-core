@@ -37,8 +37,6 @@ pub struct Rule {
 pub struct Prefs {
     pub rules: BTreeMap<String, Rule>,
     pub note: String,
-    /// "stream" or "server": what adding a release does. Empty: as the defaults, or stream.
-    pub storage: String,
 }
 
 impl Rule {
@@ -92,10 +90,6 @@ impl Prefs {
             }
         }
         p.note = cap(v.s("note"), NOTE_MAX);
-        p.storage = v.s("storage").into();
-        if !["", "stream", "server"].contains(&v.s("storage")) {
-            return Err(format!("Unknown storage choice: {}", p.storage));
-        }
         Ok(p)
     }
 
@@ -112,10 +106,8 @@ impl Prefs {
                 o.push(key, rule);
             }
         }
-        for (name, text) in [("note", &self.note), ("storage", &self.storage)] {
-            if !text.is_empty() {
-                o.push(name, text.as_str());
-            }
+        if !self.note.is_empty() {
+            o.push("note", self.note.as_str());
         }
         o
     }
@@ -127,9 +119,6 @@ impl Prefs {
             out.rules.extend(own.rules.clone());
             if !own.note.is_empty() {
                 out.note = own.note.clone();
-            }
-            if !own.storage.is_empty() {
-                out.storage = own.storage.clone();
             }
         }
         out.rules.retain(|_, r| r.value != "any");
@@ -293,14 +282,14 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("mc-prefs-{}", std::process::id()));
         let path = dir.join("release-prefs.json");
         let s = Store::open(Some(path.clone()));
-        s.set_defaults(prefs(r#"{"picture":{"value":"4k"},"storage":"server"}"#))
+        s.set_defaults(prefs(r#"{"picture":{"value":"4k"}}"#))
             .unwrap();
         let own = prefs(r#"{"framing":{"value":"imax","required":true}}"#);
         s.set_title("movie:157336", Some(own)).unwrap();
         assert!(s.set_title("../x", None).is_err());
         s.set_ai(false).unwrap();
         let s = Store::open(Some(path));
-        assert_eq!(s.defaults().storage, "server");
+        assert_eq!(s.defaults().rules["picture"].value, "4k");
         assert!(s.effective(Some("movie:157336")).rules["framing"].required);
         assert!(!s.effective(Some("movie:1")).rules.contains_key("framing"));
         assert!(!s.ai_allowed());

@@ -305,7 +305,7 @@ test('adding a release grabs it once with the title, and Switch keeps the old co
   const posts = [];
   let ready = true;
   const { ctx, notifications } = manager(async (path, method, body) => {
-    if (path === '/api/releases/find') return { recommended: 0, reason: 'Best.', prefs: { storage: 'stream' }, releases: [release('ccc')] };
+    if (path === '/api/releases/find') return { recommended: 0, reason: 'Best.', releases: [release('ccc')] };
     if (method === 'POST') {
       posts.push([path, body]);
       if (path === '/api/torbox/grab') return { ready, title_id: 'tt', edition_id: 'new' };
@@ -327,35 +327,82 @@ test('adding a release grabs it once with the title, and Switch keeps the old co
   posts.length = 0; ready = false;
   await ctx.addRelease(owned, 'ccc', true);
   assert.deepEqual(posts.map(p => p[0]), ['/api/torbox/grab']);
-  // Save to server goes along when chosen.
-  posts.length = 0; ready = true;
-  vm.runInContext("addMode['movie:329865'] = 'server'", ctx);
-  await ctx.addRelease(owned, 'ccc', false);
-  assert.equal(posts[0][1].mode, 'server');
-  assert.equal(posts.length, 1);
 });
 
-test('removing a server copy asks first, and only says last for the only copy', async () => {
-  const posts = [];
-  const { ctx, get } = manager(async (path, method, body) => {
-    if (method === 'POST') posts.push([path, body]);
-    return {};
+// A page whose timers run when the test says so.
+function deleter(api) {
+  const m = manager(api);
+  const timers = new Map();
+  let n = 0;
+  Object.assign(m.ctx, {
+    setTimeout: fn => { timers.set(++n, fn); return n; }, clearTimeout: id => timers.delete(id),
+    location: { hash: '' }, encodeURIComponent, scrollY: 0, scrollTo() {},
   });
-  const file = (id, kinds) => ({ id, filename: id + '.mkv', size: 4e9, locations: kinds.map(kind => ({ kind, available: true, torbox_torrent_id: 7 })) });
-  const d = arrival([{ id: 'e', label: 'Default', is_default: true, available: true, files: [file('both', ['local_permanent', 'torbox_remote']), file('only', ['local_permanent'])] }]);
-  ctx.removeLocal(d, 'both');
+  return { ...m, timers };
+}
+
+test('Delete can be undone, and is sent once when it no longer can', async () => {
+  const posts = [];
+  const { ctx, timers, notifications } = deleter(async (path, method, body, opts) => {
+    if (method === 'POST') posts.push([path, body, opts?.keepalive]);
+    if (path === '/api/v2/library') return { titles: [{ id: 'a', title: 'Arrival' }, { id: 'b', title: 'Sicario' }] };
+    return { also: [] };
+  });
+  const names = () => plain(vm.runInContext('titles.map(t => t.title)', ctx));
+  await ctx.loadLibrary();
+  await ctx.remove({ id: 'a' }, 'Arrival');
+  assert.deepEqual(names(), ['Sicario']);
+  await ctx.loadLibrary();
+  assert.deepEqual(names(), ['Sicario'], 'a refresh does not bring it back');
   assert.equal(posts.length, 0);
-  assert.match(get('modal').innerHTML, /stays available through TorBox/);
+  assert.equal(notifications.at(-1).action, 'Undo');
+  notifications.at(-1).onAction();
+  await new Promise(r => setImmediate(r));
+  assert.deepEqual(names(), ['Arrival', 'Sicario']);
+  assert.equal(timers.size, 0);
+
+  await ctx.remove({ id: 'a' }, 'Arrival');
+  await [...timers.values()][0]();
+  assert.deepEqual(plain(posts), [['/api/library/delete', { id: 'a' }, false]]);
+  // Too late.
+  notifications.at(-1).onAction();
+  // Leaving the page doesn't lose one.
+  await ctx.remove({ file_id: 'f' }, 'this copy');
+  await ctx.removeAll(true);
+  assert.deepEqual(plain(posts.slice(1)), [['/api/library/delete', { file_id: 'f' }, true]]);
+});
+
+test('Delete asks only when something else would go along', async () => {
+  const posts = [];
+  const { ctx, get, timers } = deleter(async (path, method, body) => {
+    if (method === 'POST') posts.push(body);
+    return path.startsWith('/api/library/delete?id=s1') ? { also: ['Dark season 2'] } : {};
+  });
+  await ctx.remove({ id: 's1' }, 'Dark season 1');
+  assert.equal(timers.size, 0);
+  assert.match(get('modal').innerHTML, /one download with Dark season 2/);
   await vm.runInContext('confirmAction()', ctx);
-  ctx.removeLocal(d, 'only');
-  assert.match(get('modal').innerHTML, /only copy of only.mkv[\s\S]*for good/);
-  await vm.runInContext('confirmAction()', ctx);
-  assert.deepEqual(plain(posts.filter(p => p[0] === '/api/v2/files/remove-local').map(p => p[1])), [{ file_id: 'both', last: false }, { file_id: 'only', last: true }]);
-  ctx.removeTorbox(d, 'both');
-  assert.match(get('modal').innerHTML, /whole TorBox upload[\s\S]*server copy stays/);
-  assert.ok(!posts.some(p => p[0] === '/api/torbox/delete'));
-  await vm.runInContext('confirmAction()', ctx);
-  assert.deepEqual(plain(posts.find(p => p[0] === '/api/torbox/delete')[1]), { torrent_id: 7 });
+  await [...timers.values()][0]();
+  assert.deepEqual(plain(posts), [{ id: 's1', also: true }]);
+});
+
+test('a title says in one line how much of it is stored, and offers no storage choices', async () => {
+  const { ctx, get } = manager(async () => ({}));
+  const shown = (kinds, cache_coverage) => {
+    const file = { id: 'f', filename: 'a.mkv', size: 4e9, cache_coverage, locations: kinds.map(kind => ({ kind, available: true })) };
+    ctx.d = arrival([{ id: 'e', label: 'Default', is_default: true, available: true, files: [file] }]);
+    ctx.d.t = { id: 't', kind: 'movie', title: 'Arrival' };
+    ctx.d.openCopy = 'f';
+    vm.runInContext('page = { name: "title", data: d }; paintTitlePage(d)', ctx);
+    const html = get('main').innerHTML;
+    assert.doesNotMatch(html, /server|cache|TorBox|cloud|Download/i);
+    assert.equal(html.match(/>Delete</g).length, 1);
+    return html.match(/(Fully|Partly) stored at home/)?.[1];
+  };
+  assert.equal(shown(['local_permanent']), 'Fully');
+  assert.equal(shown(['torbox_remote'], 1), 'Fully');
+  assert.equal(shown(['torbox_remote'], 0.4), 'Partly');
+  assert.equal(shown(['torbox_remote'], 0), undefined);
 });
 
 test('search shows titles already here and offers releases for the rest', async () => {
@@ -533,12 +580,7 @@ const seasonPage = () => ({
   details: { title: 'Forest', year: 2020 }, eps: [], editions: [],
   target: { kind: 'show', tmdb: 42, season: 2, episode: 0 },
 });
-const packFile = (short_name, id) => ({ short_name, id, size: 1000, is_video: true });
-const pack = {
-  id: 7, hash: 'a'.repeat(40), ready: true,
-  files: [packFile('Forest.S01E01.mkv', 9), packFile('Forest.S02E03.mkv', 4),
-    packFile('Forest.S02E01.mkv', 0), packFile('Forest.2x02.mkv', 3)],
-};
+const pack = { hash: 'a'.repeat(40) };
 
 test('series open at season scope and episode deep links retain the season', async () => {
   const { ctx, get } = manager(async path => {
@@ -557,43 +599,22 @@ test('series open at season scope and episode deep links retain the season', asy
   assert.equal(ctx.showRoute(1), 'tmdb/show/42/1');
 });
 
-test('season file checks reject incomplete and ambiguous packs and isolate one episode', () => {
-  const { ctx } = manager();
-  const d = seasonPage();
-  assert.deepEqual(plain(ctx.seasonFiles(pack, d)).map(([n, f]) => [n, f.id]), [[1, 0], [2, 3], [3, 4]]);
-  assert.deepEqual(plain(ctx.seasonFiles(pack, d, 2)).map(([, f]) => f.id), [3]);
-  assert.throws(() => ctx.seasonFiles({ files: pack.files.slice(1, 3) }, d), /2 of 3/);
-  for (const name of ['Forest.S02E01.mkv', 'Forest.S02E01E02.mkv']) {
-    assert.throws(() => ctx.seasonFiles({ files: [...pack.files, packFile(name, 5)] }, d), /Ambiguous/);
-  }
-});
-
-test('season discovery checks the pack, skips local and active episodes, and queues only after confirmation', async () => {
-  const downloads = [], seen = [];
-  const { ctx, get } = manager(async (path, method, body) => {
-    if (path.startsWith('/api/torbox/discover')) {
-      seen.push(path);
-      const series = { hash: 'b'.repeat(40), title: 'Forest collection' };
-      if (path.includes('season=1&')) return { releases: [series] };
-      return { releases: [series, { hash: pack.hash, title: 'Forest.S02' }, { hash: String(seen.length).repeat(40), title: 'Individual' }] };
-    }
-    if (path === '/api/torbox') return { torrents: [pack] };
-    if (path === '/api/v2/title/one') return { title: { editions: [{ files: [{ locations: [{kind:'local_permanent',available:true}] }] }] } };
-    if (path === '/api/torbox/download') { downloads.push(body); return {job:{id:'queued',state:'queued'}}; }
-    return {};
+test('season discovery keeps to releases of the whole season', async () => {
+  const seen = [];
+  const { ctx, get } = manager(async path => {
+    if (!path.startsWith('/api/torbox/discover')) return {};
+    seen.push(path);
+    const series = { hash: 'b'.repeat(40), title: 'Forest collection' };
+    if (path.includes('season=1&')) return { releases: [series] };
+    return { releases: [series, { hash: pack.hash, title: 'Forest.S02' }, { hash: String(seen.length).repeat(40), title: 'Individual' }] };
   });
   ctx.d = seasonPage();
-  ctx.d.eps = [{ id: 'one', episode: 1 }];
-  vm.runInContext("page = {name:'title',data:d}; jobs = [{state:'queued',title:'Forest',season:2,episode:2}]", ctx);
+  vm.runInContext("page = {name:'title',data:d}", ctx);
   await ctx.findSeason(ctx.d);
   assert.match(seen[0], /season=2&episode=1/);
   assert.match(seen[1], /season=2&episode=3/);
-  assert.doesNotMatch(get('main').innerHTML, /Individual|Forest collection/);
-  await ctx.checkSeason(ctx.d, pack.hash);
-  assert.equal(downloads.length, 0);
-  assert.match(get('modal').innerHTML, /Download 1 episode/);
-  await vm.runInContext("page = {name:'titles'}; confirmAction()", ctx);
-  assert.deepEqual(plain(downloads), [{torrent_id:7,file_id:4,kind:'show',title:'Forest',year:2020,season:2,episode:3}]);
+  assert.match(get('main').innerHTML, /Forest\.S02/);
+  assert.doesNotMatch(get('main').innerHTML, /Individual|Forest collection|server/);
 });
 
 test('Settings links open isolated subpages with only their own requests', async () => {
@@ -620,63 +641,6 @@ test('Settings links open isolated subpages with only their own requests', async
   assert.deepEqual(paths, ['/api/v2/journal/plays', '/api/v2/journal/health']);
 });
 
-test('saving an episode selects its own file even when grab returns a different season', async () => {
-  const calls = [];
-  const { ctx } = manager(async (path, method, body) => {
-    if (method === 'POST') calls.push([path, body]);
-    if (path === '/api/torbox/grab') return { ready:true, torrent_id:7, file_id:9 };
-    if (path === '/api/torbox') return { torrents:[pack] };
-    if (path === '/api/torbox/download') return { job:{id:'two',state:'queued'} };
-    return {};
-  });
-  ctx.d = seasonPage();
-  ctx.d.episode = ctx.d.target.episode = 2;
-  ctx.pack = pack;
-  vm.runInContext("relCache.set(relKey(d), {prefs:{storage:'server'}, releases:[pack]})", ctx);
-  await ctx.addRelease(ctx.d, pack.hash, false);
-  assert.equal(calls.length, 2);
-  assert.equal(calls[0][1].mode, 'stream');
-  assert.equal(calls[1][0], '/api/torbox/download');
-  assert.equal(calls[1][1].file_id, 3);
-  assert.equal(calls[1][1].episode, 2);
-});
-
-test('a season continues after a failed job and names the episode needing retry', async () => {
-  const calls = [];
-  const { ctx, notifications } = manager(async (path, method, body) => {
-    if (path === '/api/torbox/download') {
-      calls.push(body.episode);
-      if (body.episode === 2) throw Error('Unavailable');
-      return { job:{id:String(body.episode),state:'queued'} };
-    }
-    return {};
-  });
-  await ctx.queueSeason(seasonPage(), [1, 2, 3].map(n => [n, {id:n,torrent:7}]));
-  assert.deepEqual(calls, [1, 2, 3]);
-  assert.match(notifications[0].text, /2 queued.*episodes 2/);
-});
-
-test('checking a new pack asks separately before a cloud addition and before server downloads', async () => {
-  let added = false;
-  const posts = [];
-  const { ctx, get } = manager(async (path, method, body) => {
-    if (method === 'POST') posts.push([path, body]);
-    if (path === '/api/torbox/add') { added = true; return {}; }
-    if (path === '/api/torbox') return { torrents: added ? [pack] : [] };
-    return {};
-  });
-  ctx.d = seasonPage();
-  ctx.pack = {...pack, title:'Forest.S02'};
-  vm.runInContext("page = {name:'title',data:d}; seasonPacks.set(relKey(d), {packs:[pack]})", ctx);
-  await ctx.checkSeason(ctx.d, pack.hash);
-  assert.match(get('modal').innerHTML, /Add to TorBox/);
-  assert.equal(posts.length, 0);
-  await vm.runInContext('closeModal(); confirmAction()', ctx);
-  assert.deepEqual(plain(posts), [['/api/torbox/add', {magnet:'magnet:?xt=urn:btih:' + pack.hash}]]);
-  assert.match(get('modal').innerHTML, /Download Season 2/);
-  assert.match(get('modal').innerHTML, /Episodes 1, 2, 3/);
-});
-
 test('adding a season puts the pack in Titles to stream and downloads nothing', async () => {
   const posts = [];
   let ready = true;
@@ -692,7 +656,7 @@ test('adding a season puts the pack in Titles to stream and downloads nothing', 
   await ctx.addSeason(ctx.d, pack.hash);
   assert.deepEqual(plain(posts), [['/api/torbox/grab', {hash:pack.hash, mode:'stream', kind:'show', tmdb:ctx.d.tmdb, title:'Forest', year:2020}]]);
   assert.notEqual(get('modal').open, true);
-  assert.match(notifications[0].text, /stream from TorBox/);
+  assert.equal(notifications[0].text, 'Added to Titles.');
   ready = false;
   await ctx.addSeason(ctx.d, pack.hash);
   assert.match(notifications[1].text, /fetching this season/);

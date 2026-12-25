@@ -6,7 +6,7 @@ use crate::doors::ask::{done, done_with, list, map, refuse, say, say_value};
 use crate::doors::ask::{Answer, Ask, Refusal};
 use crate::library::tmdb::Tmdb;
 use crate::library::{self, LocalTitle, TitleKind};
-use crate::saving::deleting;
+use crate::saving::deleting::Going;
 use crate::saving::jobs::Job;
 use shared::json::Value;
 use std::collections::HashMap;
@@ -64,8 +64,22 @@ pub fn rescan(ask: &Ask) -> Answer {
     done_with(vec![("items", ask.app.library_items().into())])
 }
 
-pub fn delete_item(ask: &Ask) -> Answer {
-    deleting::delete(ask.app, ask.json()?.s("id"))?;
+/// `?id=` or `?file_id=`: what else would go if it were deleted (`also`).
+pub fn delete_check(ask: &Ask) -> Answer {
+    let named = |k| ask.query(k).unwrap_or("");
+    let going = Going::find(ask.app, named("id"), named("file_id"))?;
+    let also = going.also.into_iter().map(Value::from);
+    say(vec![("also", also.collect::<Vec<_>>().into())])
+}
+
+/// `{id}`: deletes a title everywhere. `{file_id}`: only that copy of it. `also: true` when
+/// other titles may go with it.
+pub fn delete(ask: &Ask) -> Answer {
+    ask.library_can_change()?;
+    let b = ask.json()?;
+    let going = Going::find(ask.app, b.s("id").trim(), b.s("file_id").trim())?;
+    let with_others = b.get("also").and_then(Value::bool) == Some(true);
+    going.delete(ask.app, with_others)?;
     done()
 }
 
@@ -217,29 +231,6 @@ pub fn default_edition(ask: &Ask) -> Answer {
         None => return refuse(404, "no such edition"),
     }
     done_with(vec![("title", title_json(ask, title)?)])
-}
-
-/// Removes a title that can't be played any more.
-pub fn forget_title(ask: &Ask) -> Answer {
-    ask.library_can_change()?;
-    let b = ask.json()?;
-    let id = b.s("title_id").trim();
-    if id.is_empty() {
-        return refuse(400, "title_id is required");
-    }
-    match ask.app.library.forget_title(id) {
-        Ok(_) => done(),
-        Err(e) => refuse(500, e.to_string()),
-    }
-}
-
-/// Deletes one file's copy on the server; the only copy there is needs `last: true`.
-pub fn delete_copy(ask: &Ask) -> Answer {
-    ask.library_can_change()?;
-    let b = ask.json()?;
-    let even_the_last = b.get("last").and_then(Value::bool) == Some(true);
-    deleting::delete_copy(ask.app, b.s("file_id").trim(), even_the_last)?;
-    done()
 }
 
 // Downloads into the library folder.

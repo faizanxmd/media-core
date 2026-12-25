@@ -73,8 +73,7 @@ select{cursor:pointer;color:#d0d3d9;font-size:13px;appearance:none;-webkit-appea
 .primary,.episode.selected{background:var(--accent);color:var(--g0);font-weight:600}
 .primary:hover:not(:disabled){filter:brightness(.93)}
 .retry{color:#e5b571}
-.minor,.dangerText{padding:7px;font-size:13px;color:var(--ink2)}
-.dangerText{color:#e59090}
+.minor{padding:7px;font-size:13px;color:var(--ink2)}
 .danger{color:#ffbdbd;background:#582c31}
 .tool{width:30px;height:32px;border-radius:8px;color:var(--ink2);justify-content:center}
 .tool:hover{background:var(--g3)}
@@ -160,8 +159,6 @@ small{display:block;font-size:12px;color:var(--ink2);margin-top:3px}
 .copyCard .inspect{margin:14px 0 0;background:var(--g0);border:1px solid var(--line2)}
 .copyBar{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:14px}
 .pill{display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:500;padding:3px 9px;border-radius:999px;background:var(--g2);color:var(--ink2);border:1px solid var(--line2);white-space:nowrap}
-.pill.on{color:var(--green);background:rgba(126,184,154,.12);border-color:rgba(126,184,154,.3)}
-.pill.cloud{color:#b7c9e6;background:rgba(130,165,220,.12);border-color:rgba(130,165,220,.28)}
 .pill.warn{color:var(--amber);background:rgba(217,164,65,.12);border-color:rgba(217,164,65,.32)}
 .pill.rec{color:var(--accent);background:rgba(var(--accent-rgb),.12);border-color:rgba(var(--accent-rgb),.32)}
 .tag.ok{color:var(--green);border-color:rgba(126,184,154,.35)}

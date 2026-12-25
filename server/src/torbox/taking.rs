@@ -1,4 +1,4 @@
-//! Taking a release into the TorBox account and the library, and giving one up.
+//! Taking a release into the TorBox account and the library, and letting go of one.
 
 use crate::app::App;
 use crate::torbox::recognizing::Video;
@@ -21,7 +21,7 @@ pub fn take(app: &App, tb: &Arc<TorBox>, asked: &Value) -> Result<Result<Taken, 
     if hash.len() != 40 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("Invalid 40-character torrent info-hash".into());
     }
-    app.choosing.looks.claim(&hash);
+    tb.keep(&app.choosing.looks, &hash)?;
     let torrent = tb.account.add_release(&hash, false)?;
     let Some(t) = tb.account.torrent(torrent)?.filter(|t| t.ready) else {
         return Ok(Err(torrent));
@@ -82,19 +82,17 @@ pub fn take(app: &App, tb: &Arc<TorBox>, asked: &Value) -> Result<Result<Taken, 
     }))
 }
 
-/// Deletes a torrent from the account, and here what only it had: its films in the
-/// library, what is stored of them, and their scrub pictures. Whoever is watching one is told
-/// that it is gone.
-pub fn give_up(app: &App, tb: &TorBox, torrent: u64) -> Result<(), String> {
+/// Lets go of a torrent that is leaving the account: its films in the library, what is
+/// stored of them, and their scrub pictures. Whoever is watching one is told that it is gone.
+pub fn give_up(app: &App, torrent: u64) {
     let films = app.library.torbox_files(torrent).unwrap_or_default();
-    tb.account.delete(torrent)?;
     let unnamed = format!("torbox/{torrent}/");
     app.activity.stop(|s| {
         let key = &s.file_key;
         s.cloud && (key.starts_with(&unnamed) || films.iter().any(|(id, _)| id == key))
     });
     let gone = app.library.prune_torbox_torrent(torrent);
-    for (file_id, _) in gone.unwrap_or_default() {
+    for file_id in gone.unwrap_or_default() {
         if let Some(v2) = app.v2_dir() {
             crate::pictures::making::remove(&v2, &file_id);
         }
@@ -105,6 +103,4 @@ pub fn give_up(app: &App, tb: &TorBox, torrent: u64) -> Result<(), String> {
             let _ = cache.delete(&key);
         }
     }
-    app.sync_torbox_library();
-    Ok(())
 }
