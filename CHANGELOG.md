@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- Web Manager: a title's page says which release it suggests, above the dots, with Get beside it. Before, only the colour of a row showed it, and a filter could leave no suggestion at all.
 
 ## [2.1.0] - 2026-12-26
 - The server's page is a new Web Manager. Films and series are a wall of posters, and search finds both what is here and what isn't. A title's page shows its releases as dots, by kind and bitrate, with filters and a line to write what you want. You add one with Get and delete with a few seconds to undo. Allowing devices, downloads and warnings are under Notifications, and preferences, storage, devices, connections and the system under Settings.
