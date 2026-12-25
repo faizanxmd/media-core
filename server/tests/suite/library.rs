@@ -1166,7 +1166,12 @@ fn audit_cache_throughput() {
         cdn.asked.lock().unwrap().len() - count
     );
     let asked = cdn.asked.lock().unwrap();
-    let again: Vec<u64> = asked[count..].iter().map(|a| a.from >> 18).collect();
+    // Only what was read: a request for what comes after it may still be arriving from before.
+    let again: Vec<u64> = asked[count..]
+        .iter()
+        .filter(|a| a.from < 32 << 20)
+        .map(|a| a.from >> 18)
+        .collect();
     assert!(again.is_empty(), "asked again from pieces {again:?}");
 }
 
