@@ -78,7 +78,7 @@ fn dated<T>(e: &Value, found: T) -> Dated<T> {
 fn details(e: &Value) -> Option<Dated<Details>> {
     let version = e.n("v") as i64;
     let info = e.get("info").filter(|i| matches!(i, Value::Obj(_)))?;
-    if version != MI_VERSION && version != MI_LEGACY {
+    if !(MI_LEGACY..=MI_VERSION).contains(&version) {
         return None;
     }
     let shape_version = e.n("arv") as i64;

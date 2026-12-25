@@ -9,6 +9,7 @@
 - There is one way to add a title and one way to delete it. Delete takes it out of Titles, TorBox, the server's disk and what was stored for playback, all at once, and keeps where you left off. The web manager gives you a few seconds to undo it. When TorBox doesn't answer, the title still goes, and the server keeps asking TorBox until it is gone there too. If other titles came in the same download, it says so and asks first.
 - The server decides what to store at home. The choices for that are gone from the web manager ("Save to server", "Download", "Save cloud episodes", "Clear cloud cache", "Remove server copy" and the settings for them). A title says in a few words when it is fully or partly stored at home.
 - `POST /api/library/delete` also takes a library title id, or `file_id` for one copy, and `GET` says what else would go. `/api/torbox/delete`, `/api/v2/files/remove-local` and `/api/v2/titles/forget` are gone.
+- `info.dar` is the shape of a film's whole frame as shown, right for DVDs too. The server reads each file on its disk again once for it; a TorBox film it already knew doesn't have it.
 - Series from TorBox get their own name, poster and TMDB match. Before, their episodes were looked up as films, so a series could show up as an unrelated film.
 - The first two films under Continue Watching are made ready while you are on Home, so Play starts sooner from there.
 - `scripts/backup.py` also saves the key that signs the apps and your release preferences, and `--to` (or `MEDIA_CORE_BACKUP_DIR`) puts the archives on another disk.
