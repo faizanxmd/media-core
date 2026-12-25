@@ -625,7 +625,7 @@ mod tests {
     fn a_scene_too_heavy_for_the_cable_is_waited_for_once() {
         let clip = Path::new(env!("CARGO_MANIFEST_DIR")).join("../shared/tests/data/clip.mkv");
         std::fs::create_dir_all(place()).unwrap();
-        let film = Film::with_battle(&clip, HOURS, USUAL, Some((600.0..640.0, 110.0)));
+        let film = Film::with_battle(&clip, HOURS, USUAL, Some((600.0..620.0, 127.0)));
         let h = Home::new(vec![Arc::new(film)], FAST_LINE, None);
         let server = h.server.addr();
         let tv = cable::lay(server, CABLE_MBPS);
@@ -636,7 +636,7 @@ mod tests {
         assert_eq!(v.sit(5.0).times, 0);
         let landed = v.jump(600.0);
         assert!(landed.moving.is_some_and(|ms| ms > 4000.0), "{landed:?}");
-        assert_eq!(v.sit(30.0).times, 0);
+        assert_eq!(v.sit(15.0).times, 0);
     }
 
     #[test]

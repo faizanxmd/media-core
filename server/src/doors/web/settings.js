@@ -79,11 +79,11 @@ function rulesFromForm() {
   return out;
 }
 async function saveRules() {
-  const { key, p } = prefsState;
+  const { key } = prefsState;
   const rules = rulesFromForm();
   try {
-    if (key) await api('/api/releases/prefs', 'POST', { key, title: { ...rules, storage: p.title?.storage || '' } });
-    else await api('/api/releases/prefs', 'POST', { defaults: { ...rules, storage: p.defaults?.storage || '' } });
+    if (key) await api('/api/releases/prefs', 'POST', { key, title: rules });
+    else await api('/api/releases/prefs', 'POST', { defaults: rules });
     closeModal();
     toast(key ? 'Preferences saved for this title' : 'Default preferences saved');
     refindAfterPrefs();
@@ -104,8 +104,8 @@ let prefsInfo = null, settingsReturn = 'titles';
 const settingsGroups = [
   ['Library', [
     ['activity', 'Activity', 'Now playing and downloads'],
-    ['releases', 'Release preferences', 'Quality, language and where to save releases'],
-    ['storage', 'Storage and library', 'Server copies, cache and library scans'],
+    ['releases', 'Release preferences', 'Quality and language'],
+    ['storage', 'Storage and library', 'Disk space and library scans'],
   ]],
   ['Manager', [
     ['appearance', 'Appearance', 'Accent colour'],
@@ -124,7 +124,6 @@ async function paintSettings() {
   const sw = Object.entries(palette).map(([k, v]) => `<button type="button" data-act="accent" data-accent="${esc(k)}" aria-pressed="${k === choice}" aria-label="${esc(k)}" title="${esc(k)}"><i style="background:#${esc(v.accent)}"></i></button>`).join('');
   const d = sys?.machine?.disk || {}, mem = sys?.machine?.memory || {};
   const memUsed = (mem.total || 0) - (mem.available || 0);
-  const store = prefsInfo?.defaults?.storage || 'stream';
   const conn = (name, ok, what, extra = '') => line(`<strong>${name}</strong><small>${what}</small>`, `<span class="${ok ? 'good' : 'faint'}">${ok ? 'Connected' : 'Not set up'}</span>${extra}`);
   const up = sys?.uptime || 0, u = sys?.update || {};
   const section = page.section;
@@ -135,26 +134,23 @@ async function paintSettings() {
     setHtml($('main'), `<div class="prefs settingsHome"><div class="top"><h1>Settings</h1></div><nav class="settingsOverview" aria-label="Settings">${groups}</nav></div>`);
     return;
   }
-  const serverCount = titles.filter(onServer).length;
   const content = {
     activity: `
       <div id="playing"></div><div id="jobs"></div>`,
     releases: `
-      ${line('Release preferences<small>Used for every title without its own</small>', btn(icon('adjust') + 'Edit defaults', 'prefs:defaults', 'muted'))}
-      ${line('When adding a release', `<select aria-label="When adding a release" data-change="storage"><option value="stream"${store === 'stream' ? ' selected' : ''}>Stream from TorBox</option><option value="server"${store === 'server' ? ' selected' : ''}>Save to server</option></select>`)}`,
+      ${line('Release preferences<small>Used for every title without its own</small>', btn(icon('adjust') + 'Edit defaults', 'prefs:defaults', 'muted'))}`,
     appearance: `
       ${line('Accent', `<div class="swatches">${sw}</div>`)}`,
     devices: `
       <div id="devs"></div>`,
     connections: `
-      ${conn('TorBox', sys?.torbox_ok, 'Releases, streaming and cloud copies')}
+      ${conn('TorBox', sys?.torbox_ok, 'Releases and streaming')}
       ${conn('DeepSeek', sys?.deepseek_ok, 'Recognizes titles and reads release preferences')}
       ${conn('TMDB', sys?.tmdb_ok, 'Matches titles and fetches artwork')}
       <p class="faint" style="margin-top:8px">Keys are set on the server, never in the browser.</p>
       ${line(`Use DeepSeek for search and preferences<small>Title searches, written preferences and the names of TorBox files are sent to DeepSeek.</small>`, `<label class="switch"><input type="checkbox" data-change="ai"${sys?.deepseek_ok && prefsInfo?.ai !== false ? ' checked' : ''}${sys?.deepseek_ok ? '' : ' disabled'}> ${sys?.deepseek_ok ? 'Use' : 'Not set up'}</label>`)}`,
     storage: `
       <div class="gauges"><div class="gauge"><small>Disk</small><b>${bytes(d.free)}</b> <span class="faint">free of ${bytes(d.total)}</span></div></div>
-      ${line(`Server copies<small>${serverCount} ${serverCount === 1 ? 'title' : 'titles'}</small>`, btn('View titles', 'view:server', 'muted'))}
       <div id="cacheLine"></div>
       ${line('Library<small>Look for new or removed files, and refresh details from TMDB</small>', `<span class="buttons">${btn('Rescan', 'lib:rescan', 'muted')}${btn('Refresh TMDB', 'lib:tmdb', 'muted')}</span>`)}`,
     playback: `
@@ -180,11 +176,11 @@ async function loadSettingsData() {
     section === 'system' && api('/api/v2/journal/problems'),
     ['system', 'playback'].includes(section) && api('/api/v2/journal/plays').catch(() => null),
     section === 'storage' && api('/api/v2/cache').catch(() => null),
-    ['connections', 'releases'].includes(section) && api('/api/releases/prefs'),
+    section === 'connections' && api('/api/releases/prefs'),
   ]);
   if (page !== current) return;
   // The defaults drawn above came from the last read: draw again once if they changed.
-  if (pr && (pr.defaults?.storage !== prefsInfo?.defaults?.storage || pr.ai !== prefsInfo?.ai)) { prefsInfo = pr; paintSettings(); return; }
+  if (pr && pr.ai !== prefsInfo?.ai) { prefsInfo = pr; paintSettings(); return; }
   const plays = pl?.playing || [];
   setHtml($('playing'), plays.map(p => line(`<strong>${esc(p.show ? `${p.show} · S${pad(p.season)}E${pad(p.episode)}` : p.title)}</strong><small>${esc(p.device || '')}</small>`, `<span class="x">${p.pos != null ? clock(p.pos) + (p.dur ? ' / ' + clock(p.dur) : '') : ''}</span>`)).join(''));
   const evs = (ev?.problems || []).slice().sort((a, b) => b.at - a.at);
@@ -192,7 +188,7 @@ async function loadSettingsData() {
   setHtml($('problems'), evs.length ? evs.slice(0, 20).map(e => line(`<span class="${/err|fail/i.test(e.kind) ? 'err' : ''}">${esc(e.message)}</span>`, `<span class="x">${when(e.at)}</span>`)).join('') : '<p class="faint">None</p>');
   if (section === 'playback') paintAttempts(dg);
   if (section === 'system') paintThumbJobs(dg?.thumbs);
-  if (cache) setHtml($('cacheLine'), line(`Cloud cache<small>Parts of TorBox files kept here for smooth playback</small>`, `<span class="x">${cache.enabled ? `${bytes(cache.disk_usage)} of ${bytes(cache.max_bytes)}` : 'Off'}</span>`));
+  if (cache) setHtml($('cacheLine'), line(`Stored for playback<small>The server chooses what to store and makes room by itself</small>`, `<span class="x">${cache.enabled ? `${bytes(cache.disk_usage)} of ${bytes(cache.max_bytes)}` : 'Off'}</span>`));
   if (section === 'playback') await paintHealth();
 }
 function paintDevices() {

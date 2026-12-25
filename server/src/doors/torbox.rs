@@ -4,7 +4,7 @@ use crate::app::App;
 use crate::choosing::finding;
 use crate::choosing::instructions::understand;
 use crate::choosing::preferences::{valid_key, Prefs, CRITERIA};
-use crate::doors::ask::{done, done_with, map, refuse, say, say_value, Answer, Ask, Refusal};
+use crate::doors::ask::{done_with, map, refuse, say, say_value, Answer, Ask, Refusal};
 use crate::saving::jobs::Job;
 use crate::torbox::{taking, TorBox};
 use shared::json::Value;
@@ -21,7 +21,12 @@ fn at_fault(status: u16) -> impl Fn(String) -> (u16, String) {
 
 pub fn account(ask: &Ask) -> Answer {
     let torrents = match &ask.app.torbox {
-        Some(tb) => tb.account.torrents_now().map_err(at_fault(502))?,
+        Some(tb) => {
+            let mut all = tb.account.torrents_now().map_err(at_fault(502))?;
+            let leaving = tb.leaving.now();
+            all.retain(|t| !leaving.contains(&t.hash.to_ascii_lowercase()));
+            all
+        }
         None => vec![],
     };
     let torrents: Vec<Value> = torrents.iter().map(|t| t.to_json()).collect();
@@ -35,7 +40,13 @@ pub fn account(ask: &Ask) -> Answer {
 pub fn add(ask: &Ask) -> Answer {
     let tb = torbox(ask.app)?;
     let b = ask.json()?;
-    let added = tb.account.add(b.s("magnet"), false);
+    let magnet = b.s("magnet");
+    if let Some((_, hash)) = magnet.split_once("urn:btih:") {
+        let hash = hash.split('&').next().unwrap_or_default();
+        let kept = tb.keep(&ask.app.choosing.looks, hash);
+        kept.map_err(at_fault(500))?;
+    }
+    let added = tb.account.add(magnet, false);
     let added = added.map_err(at_fault(400))?;
     let torrent = map(vec![
         ("torrent_id", (added.torrent_id as i64).into()),
@@ -59,13 +70,6 @@ pub fn download(ask: &Ask) -> Answer {
     let film = (torrent_id(&b)?, b.n("file_id") as u64);
     let job = ask.app.jobs.add(Job::asked(&b, film))?;
     done_with(vec![("job", job.to_json())])
-}
-
-pub fn delete(ask: &Ask) -> Answer {
-    let tb = torbox(ask.app)?;
-    let id = torrent_id(&ask.json()?)?;
-    taking::give_up(ask.app, tb, id).map_err(at_fault(502))?;
-    done()
 }
 
 /// Every release there is of a title, as the index lists them.

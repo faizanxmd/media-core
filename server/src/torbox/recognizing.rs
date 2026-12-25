@@ -4,20 +4,26 @@
 
 use crate::disk::save_whole;
 use crate::library::names::guess_release;
-use crate::library::TitleHint;
+use crate::library::{TitleHint, TitleKind};
+use crate::torbox::account::TorrentFile;
 use crate::torbox::opening::media_of;
-use crate::torbox::TorBox;
+use crate::torbox::{TorBox, Torrent};
 use shared::bytes::Who;
 use shared::container::{self, OPEN_CHUNK};
 use shared::json::{self, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 /// Smaller videos are samples.
 const A_FILM: u64 = 50 << 20;
 /// Files looked into at once, of those nobody asked for.
 const AT_ONCE: usize = 2;
+/// A file that keeps something unknown is looked into again after this long, then after twice
+/// as long each time, up to a day.
+const AGAIN: Duration = Duration::from_secs(60);
+const AGAIN_AT_MOST: Duration = Duration::from_secs(24 * 3600);
 
 const ENGLISH_NAME: &str = r#"Extract the clean official English movie title and 4-digit release year from a torrent filename (translate foreign titles like Russian/Japanese/French/Hindi into their official English TMDB title). Return ONLY JSON: {"title":"English Title","year":2016}"#;
 
@@ -30,11 +36,51 @@ pub struct Video {
     /// As far as the file's name tells.
     pub title: String,
     pub year: i32,
+    /// An episode: `title` and `year` are its show's.
+    pub episode: bool,
 }
 
 impl Video {
     fn id(&self) -> String {
         format!("tb_{}_{}", self.torrent, self.file)
+    }
+
+    fn kind(&self) -> TitleKind {
+        match self.episode {
+            true => TitleKind::Show,
+            false => TitleKind::Movie,
+        }
+    }
+
+    /// The films and episodes in a torrent, by what their names say.
+    pub fn all_in(t: &Torrent) -> Vec<Video> {
+        let a_film = |size| size == 0 || size >= A_FILM;
+        let pack = guess_release(&t.name);
+        let files = t.files.iter().filter(|f| f.is_video && a_film(f.size));
+        let video = |f: &TorrentFile| {
+            let name = match f.short_name.as_str() {
+                "" => &t.name,
+                name => name,
+            };
+            let guess = guess_release(name);
+            let names = [
+                if pack.show { pack.title.as_str() } else { "" },
+                guess.title.as_str(),
+            ];
+            let title = names.into_iter().find(|t| !t.is_empty());
+            Video {
+                torrent: t.id,
+                file: f.id,
+                file_name: name.into(),
+                title: title.unwrap_or(name).into(),
+                year: match pack.year {
+                    year if pack.show && year > 0 => year,
+                    _ => guess.year,
+                },
+                episode: pack.show || (guess.show && guess.episode > 0),
+            }
+        };
+        files.map(video).collect()
     }
 }
 
@@ -45,6 +91,8 @@ struct Found {
     year: i32,
     tmdb: Option<Value>,
     media: Option<Value>,
+    /// `title`, `year` and `tmdb` are a show's.
+    show: bool,
 }
 
 /// What was found out about all of them, by `Video::id`.
@@ -54,6 +102,8 @@ pub struct Recognized {
     found: Mutex<HashMap<String, Found>>,
     /// Those being looked into now.
     looking: Mutex<HashSet<String>>,
+    /// Those a look left something unknown of: when to look again, and how long that wait is.
+    later: Mutex<HashMap<String, (Instant, Duration)>>,
 }
 
 impl Recognized {
@@ -65,6 +115,7 @@ impl Recognized {
             path,
             found: Mutex::new(saved.map(|(id, v)| (id.clone(), Found::read(v))).collect()),
             looking: Mutex::default(),
+            later: Mutex::default(),
         }
     }
 
@@ -76,8 +127,33 @@ impl Recognized {
         self.looking.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    fn of(&self, id: &str) -> Found {
-        self.found().get(id).cloned().unwrap_or_default()
+    fn later(&self) -> MutexGuard<'_, HashMap<String, (Instant, Duration)>> {
+        self.later.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn is_due(&self, id: &str) -> bool {
+        let later = self.later().get(id).copied();
+        later.is_none_or(|(at, _)| Instant::now() >= at)
+    }
+
+    fn put_off(&self, id: &str) {
+        let mut later = self.later();
+        let last = later.get(id).map(|&(_, wait)| wait);
+        let wait = last.map_or(AGAIN, |wait| (wait * 2).min(AGAIN_AT_MOST));
+        later.insert(id.into(), (Instant::now() + wait, wait));
+    }
+
+    fn of(&self, video: &Video) -> Found {
+        let found = self.found().get(&video.id()).cloned().unwrap_or_default();
+        if found.show == video.episode {
+            return found;
+        }
+        // An episode that was looked up as a film: only what is in the file still holds.
+        Found {
+            media: found.media,
+            show: video.episode,
+            ..Found::default()
+        }
     }
 
     fn remember(&self, id: String, film: Found) {
@@ -99,14 +175,13 @@ impl Recognized {
 
 impl TorBox {
     /// What is known of each film and episode of the account, by id. Those that aren't fully
-    /// known yet are looked into meanwhile, a few at a time.
+    /// known yet are looked into meanwhile, a few at a time, and ever less often.
     pub fn title_hints(self: &Arc<TorBox>) -> HashMap<String, TitleHint> {
         let mut hints = HashMap::new();
         for video in self.videos() {
             let id = video.id();
-            let found = self.recognized.of(&id);
-            let no_title = found.tmdb.is_none() && self.tmdb.is_some();
-            if no_title || found.media.is_none() {
+            let found = self.recognized.of(&video);
+            if !self.all_known(&found) && self.recognized.is_due(&id) {
                 self.recognize(video, None);
             }
             if found != Found::default() {
@@ -116,43 +191,26 @@ impl TorBox {
         hints
     }
 
+    fn all_known(&self, film: &Found) -> bool {
+        film.media.is_some() && (film.tmdb.is_some() || self.tmdb.is_none())
+    }
+
     fn videos(&self) -> Vec<Video> {
-        let mut videos = Vec::new();
         let all = self.account.torrents().unwrap_or_default();
-        for t in all.into_iter().filter(|t| t.ready) {
-            let a_film = |size| size == 0 || size >= A_FILM;
-            for f in t.files.iter().filter(|f| f.is_video && a_film(f.size)) {
-                let name = match f.short_name.as_str() {
-                    "" => &t.name,
-                    name => name,
-                };
-                let guess = guess_release(name);
-                let title = match guess.title.as_str() {
-                    "" => name,
-                    title => title,
-                };
-                videos.push(Video {
-                    torrent: t.id,
-                    file: f.id,
-                    file_name: name.into(),
-                    title: title.into(),
-                    year: guess.year,
-                });
-            }
-        }
-        videos
+        let ready = all.iter().filter(|t| t.ready);
+        ready.flat_map(Video::all_in).collect()
     }
 
     /// Remembers what whoever chose this film already knows of it, so that it comes into the
     /// library with its title and poster. Waits for TMDB.
     pub fn introduce(&self, video: &Video, tmdb_id: Option<i64>, media: Option<Value>) {
-        let mut film = self.recognized.of(&video.id());
+        let mut film = self.recognized.of(video);
         film.title.get_or_insert_with(|| video.title.clone());
         if film.year == 0 {
             film.year = video.year;
         }
         if let (None, Some(tmdb), Some(_)) = (&film.tmdb, &self.tmdb, tmdb_id) {
-            film.matched(tmdb.movie_meta_for(&video.title, video.year, tmdb_id));
+            film.matched(tmdb.meta_for(video.kind(), &video.title, video.year, tmdb_id));
         }
         film.media = film.media.or(media);
         self.recognized.remember(video.id(), film);
@@ -172,12 +230,17 @@ impl TorBox {
         let me = self.clone();
         let look = move || {
             let id = video.id();
-            let mut film = me.recognized.of(&id);
+            let mut film = me.recognized.of(&video);
             if film.tmdb.is_none() || tmdb_id.is_some() {
                 me.find_title(&video, tmdb_id, &mut film);
             }
             if film.media.is_none() && !me.someone_watches() {
                 film.media = me.read_header(&video);
+            }
+            if me.all_known(&film) {
+                me.recognized.later().remove(&id);
+            } else {
+                me.recognized.put_off(&id);
             }
             me.recognized.remember(id.clone(), film);
             me.recognized.looking().remove(&id);
@@ -191,7 +254,7 @@ impl TorBox {
     fn find_title(&self, video: &Video, tmdb_id: Option<i64>, film: &mut Found) {
         let on_tmdb = |(title, year): &(String, i32)| {
             let tmdb = self.tmdb.as_ref()?;
-            tmdb.movie_meta_for(title, *year, tmdb_id)
+            tmdb.meta_for(video.kind(), title, *year, tmdb_id)
         };
         let mut name = (video.title.clone(), video.year);
         if tmdb_id.is_some() {
@@ -261,6 +324,7 @@ impl Found {
             year: v.n("year") as i32,
             tmdb: v.get("tmdb").cloned(),
             media: v.get("media").cloned(),
+            show: v.get("show").and_then(Value::bool) == Some(true),
         }
     }
 
@@ -276,6 +340,9 @@ impl Found {
             if let Some(part) = part {
                 o.push(name, part.clone());
             }
+        }
+        if self.show {
+            o.push("show", true);
         }
         o
     }

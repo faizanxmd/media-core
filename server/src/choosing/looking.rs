@@ -4,20 +4,22 @@
 use crate::choosing::index::Release;
 use crate::pictures::making::black_bars_at;
 use crate::torbox::account::Account;
-use crate::torbox::{media_of, Identity, TorBox};
+use crate::torbox::{media_of, Identity, TorBox, Torrent};
 use shared::bytes::Who;
 use shared::container::{self, Demuxer, OPEN_CHUNK};
 use shared::json::Value;
 use shared::Us;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 /// Longest one release is looked into while its finder waits.
 const PATIENCE: Duration = Duration::from_secs(30);
 /// How long a look is remembered, so that other preferences don't mean looking again.
 const REMEMBERED: Duration = Duration::from_secs(6 * 3600);
+/// Longest it takes TorBox to put a release in the account and list it.
+const ADDING: Duration = Duration::from_secs(60);
 
 /// What a look showed: nothing when the release couldn't be read.
 #[derive(Clone, Debug, Default)]
@@ -40,36 +42,67 @@ pub struct Spot {
 #[derive(Default)]
 pub struct Looks {
     taken: Mutex<HashMap<String, (Look, Instant)>>,
-    /// Releases that are in the account only while they are looked into.
-    borrowed: Mutex<HashSet<String>>,
+    /// Releases that are in the account only while they are looked into, and when it was
+    /// last seen what is in there.
+    borrowed: Mutex<HashMap<String, Instant>>,
+    /// Releases the owner added, and when. One of these stays, whoever is looking into it.
+    claimed: Mutex<HashMap<String, Instant>>,
+    /// Read while a borrowed release leaves, so that it can't be claimed halfway.
+    leaving: RwLock<()>,
+}
+
+/// What was in the account before a search looked into anything.
+pub struct Before {
+    torrents: Vec<Torrent>,
+    at: Instant,
+}
+
+impl Before {
+    pub fn now(account: &Account) -> Result<Before, String> {
+        let at = Instant::now();
+        let torrents = account.torrents_now()?;
+        Ok(Before { torrents, at })
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl Looks {
-    fn taken(&self) -> MutexGuard<'_, HashMap<String, (Look, Instant)>> {
-        self.taken.lock().unwrap_or_else(|p| p.into_inner())
-    }
-
-    fn borrowed(&self) -> MutexGuard<'_, HashSet<String>> {
-        self.borrowed.lock().unwrap_or_else(|p| p.into_inner())
-    }
-
     /// The look taken at a release before.
     pub fn at(&self, hash: &str) -> Option<Look> {
-        let taken = self.taken();
+        let taken = lock(&self.taken);
         let (look, at) = taken.get(hash)?;
         (at.elapsed() < REMEMBERED).then(|| look.clone())
     }
 
     /// Whether a torrent is in the account only for a look, and so not in the library.
     pub fn borrows(&self, hash: &str) -> bool {
-        self.borrowed().contains(&hash.to_ascii_lowercase())
+        let hash = hash.to_ascii_lowercase();
+        let since = lock(&self.borrowed).get(&hash).copied();
+        since.is_some_and(|since| !self.is_claimed(&hash, since))
     }
 
-    /// Looks into a release that is ready at TorBox, and remembers what was there. `mine`:
-    /// it is in the account already, and stays. `measure`: look for black bars too.
-    pub fn take(&self, tb: &TorBox, r: &Release, mine: bool, measure: bool) -> Look {
-        let look = self.look(tb, r, mine, measure).unwrap_or_default();
-        let mut taken = self.taken();
+    /// The owner is about to add this release: from now on no look takes it away again.
+    pub fn claim(&self, hash: &str) {
+        let _none = self.leaving.write().unwrap_or_else(PoisonError::into_inner);
+        let mut claimed = lock(&self.claimed);
+        claimed.retain(|_, at| at.elapsed() < REMEMBERED);
+        claimed.insert(hash.to_ascii_lowercase(), Instant::now());
+    }
+
+    /// Whether the owner added it too late to be in what the account held at `since`.
+    fn is_claimed(&self, hash: &str, since: Instant) -> bool {
+        let claimed = lock(&self.claimed).get(hash).copied();
+        claimed.is_some_and(|at| at + ADDING >= since)
+    }
+
+    /// Looks into a release that is ready at TorBox, and remembers what was there. What was
+    /// in the account `before` stays. `measure`: look for black bars too.
+    pub fn take(&self, tb: &TorBox, r: &Release, before: &Before, measure: bool) -> Look {
+        let look = self.look(tb, r, before, measure).unwrap_or_default();
+        let mut taken = lock(&self.taken);
         taken.retain(|_, (_, at)| at.elapsed() < REMEMBERED);
         taken.insert(r.hash.clone(), (look.clone(), Instant::now()));
         look
@@ -77,10 +110,17 @@ impl Looks {
 
     /// It is opened like any film, so it waits its turn behind whoever is watching, and when
     /// it is picked its beginning is here already.
-    fn look(&self, tb: &TorBox, r: &Release, mine: bool, measure: bool) -> Option<Look> {
-        let mut borrowed = (!mine).then(|| Borrowed::new(self, &tb.account, &r.hash));
+    fn look(&self, tb: &TorBox, r: &Release, before: &Before, measure: bool) -> Option<Look> {
+        let mut there = before.torrents.iter();
+        let mine = there.any(|t| t.hash.eq_ignore_ascii_case(&r.hash));
+        let mut borrowed = (!mine).then(|| Borrowed::new(self, &tb.account, &r.hash, before.at));
         let torrent = tb.account.add_release(&r.hash, true).ok()?;
-        if let Some(b) = &mut borrowed {
+        if torrent == 0 {
+            return None;
+        }
+        // TorBox may answer with an equal torrent under another hash, which can be the owner's.
+        let added = !before.torrents.iter().any(|t| t.id == torrent);
+        if let Some(b) = borrowed.as_mut().filter(|_| added) {
             b.torrent = torrent;
         }
         let t = tb.account.torrent(torrent).ok()??;
@@ -113,17 +153,20 @@ struct Borrowed<'a> {
     looks: &'a Looks,
     account: &'a Account,
     hash: String,
+    since: Instant,
+    /// 0 while there is nothing to take away.
     torrent: u64,
 }
 
 impl<'a> Borrowed<'a> {
-    fn new(looks: &'a Looks, account: &'a Account, hash: &str) -> Self {
+    fn new(looks: &'a Looks, account: &'a Account, hash: &str, since: Instant) -> Self {
         let hash = hash.to_ascii_lowercase();
-        looks.borrowed().insert(hash.clone());
+        lock(&looks.borrowed).insert(hash.clone(), since);
         Borrowed {
             looks,
             account,
             hash,
+            since,
             torrent: 0,
         }
     }
@@ -131,10 +174,12 @@ impl<'a> Borrowed<'a> {
 
 impl Drop for Borrowed<'_> {
     fn drop(&mut self) {
-        if self.torrent > 0 {
+        let leaving = self.looks.leaving.read();
+        let _whole = leaving.unwrap_or_else(PoisonError::into_inner);
+        if self.torrent > 0 && !self.looks.is_claimed(&self.hash, self.since) {
             let _ = self.account.delete(self.torrent);
         }
-        self.looks.borrowed().remove(&self.hash);
+        lock(&self.looks.borrowed).remove(&self.hash);
     }
 }
 

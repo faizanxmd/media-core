@@ -366,6 +366,9 @@ impl App {
         let mut torrents = tb.account.torrents().ok()?;
         torrents.retain(|t| !self.choosing.looks.borrows(&t.hash));
         let hints = tb.title_hints();
+        // Held until they are in, so that none of these is deleted meanwhile.
+        let leaving = tb.leaving.now();
+        torrents.retain(|t| !leaving.contains(&t.hash.to_ascii_lowercase()));
         match self.library.sync_torbox_torrents(&torrents, &hints) {
             Ok(r) => {
                 wake_for_new_files(&self.markers, &r);
@@ -395,7 +398,28 @@ impl App {
             .is_none_or(|t| t.elapsed() >= TORBOX_SYNC_EVERY);
         if due && self.sync_torbox_library().is_some() {
             self.clear_deleted_films();
+            self.clear_torbox();
         }
+    }
+
+    /// Has TorBox delete what the owner deleted. Nobody waits for it: until it has, this is
+    /// done again with each `sync_torbox_if_due`.
+    pub fn clear_torbox(&self) {
+        let Some(tb) = self.torbox.clone() else {
+            return;
+        };
+        if tb.leaving.now().is_empty() {
+            return;
+        }
+        let problems = self.journal.problems.clone();
+        let ask = move || {
+            if let Err(e) = tb.leaving.ask(&tb.account) {
+                let what = "TorBox hasn't deleted a title yet; it is asked again";
+                problems.add("torbox", format!("{what}: {e}"));
+            }
+        };
+        let thread = std::thread::Builder::new().name("torbox-delete".into());
+        let _ = thread.spawn(ask);
     }
 
     /// Deletes what is stored of films that are gone from TorBox, however they went: deleted

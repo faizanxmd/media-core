@@ -79,6 +79,8 @@ async function fill(el) {
 function pics(root) { root?.querySelectorAll?.('img[data-src]:not([src])').forEach(el => seen.observe(el)); }
 const poster = (p, cls = 'poster', size = 'w154') => p ? `<img class="${cls}" data-src="${esc(img(p, size))}" alt="" decoding="async">` : `<span class="${cls}"></span>`;
 
+// How long a message with something to press stays.
+const OFFER_MS = 9000;
 function toast(text, opts = {}) {
   const el = document.createElement(opts.go ? 'button' : 'div');
   el.className = 'toast' + (opts.bad ? ' bad' : '');
@@ -92,14 +94,14 @@ function toast(text, opts = {}) {
     el.appendChild(b);
   }
   $('dock').appendChild(el);
-  setTimeout(() => el.remove(), opts.bad ? 7000 : opts.go || opts.action ? 9000 : 4500);
+  setTimeout(() => el.remove(), opts.bad ? 7000 : opts.go || opts.action ? OFFER_MS : 4500);
 }
 
-async function api(path, method = 'GET', body = null, { raw = false, signal } = {}) {
+async function api(path, method = 'GET', body = null, { raw = false, signal, keepalive } = {}) {
   const headers = {};
   if (token) headers.Authorization = 'Bearer ' + token;
   if (method === 'POST') headers['Content-Type'] = 'application/json';
-  const res = await fetch(path, { method, headers, credentials: 'same-origin', signal,
+  const res = await fetch(path, { method, headers, credentials: 'same-origin', signal, keepalive,
     body: method === 'POST' ? JSON.stringify(body || {}) : undefined });
   const data = await res.json().catch(() => ({}));
   if (raw) return { ok: res.ok, status: res.status, data };

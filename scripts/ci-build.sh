@@ -13,15 +13,17 @@ OUT="${MEDIA_CORE_APK_DIR:-$HOME/.local/share/media-core/app}"
 WORKFLOW=build.yml
 
 publish() {
-  local tmp n
+  local tmp n from
   tmp=$(mktemp -d)
-  gh run download "$1" -n apks -D "$tmp"
+  gh run download "$1" -p 'apks*' -D "$tmp" # a folder for each app
   mkdir -p "$OUT"
   for n in media-core media-core-phone; do
-    [ -f "$tmp/$n.apk" ] || continue
+    from=$(find "$tmp" -name "$n.apk")
+    [ -n "$from" ] || continue
+    from=${from%/*}
     # the APK first: the version file is what makes the apps offer it
-    cp "$tmp/$n.apk" "$OUT/$n.apk.tmp" && mv "$OUT/$n.apk.tmp" "$OUT/$n.apk"
-    cp "$tmp/$n.json" "$OUT/$n.json.tmp" && mv "$OUT/$n.json.tmp" "$OUT/$n.json"
+    cp "$from/$n.apk" "$OUT/$n.apk.tmp" && mv "$OUT/$n.apk.tmp" "$OUT/$n.apk"
+    cp "$from/$n.json" "$OUT/$n.json.tmp" && mv "$OUT/$n.json.tmp" "$OUT/$n.json"
     echo "published $n: $(cat "$OUT/$n.json")"
   done
   rm -rf "$tmp"
@@ -32,7 +34,8 @@ latest_run() {
 }
 
 if [ "${1:-}" = --latest ]; then
-  id=$(gh api 'repos/{owner}/{repo}/actions/artifacts?name=apks&per_page=1' --jq '.artifacts[0].workflow_run.id // ""')
+  id=$(gh api 'repos/{owner}/{repo}/actions/artifacts?per_page=100' \
+    --jq '[.artifacts[] | select(.name | startswith("apks"))][0].workflow_run.id // ""')
   [ -n "$id" ] || { echo "no finished build to publish" >&2; exit 1; }
   publish "$id"
   exit 0

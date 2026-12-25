@@ -2,7 +2,6 @@
 /* ---------- releases ---------- */
 const relCache = new Map();
 const relKey = d => d.target ? JSON.stringify(d.target) : '';
-let addMode = {};
 function releaseInspectHtml(x) {
   const f = x.facts || {};
   const facts = [
@@ -107,11 +106,10 @@ function releasesHtml(d) {
   const where = d.kind === 'show' ? `S${pad(d.season)}E${pad(d.episode)} · ` : '';
   if (!d.tmdb) return `<section><div class="heading"><h2>${where}Releases</h2></div><p class="faint" style="margin-top:12px">Match this title on TMDB to look up releases.${d.t ? ' ' + btn('Fix match', 'title:match', 'minor') : ''}</p></section>`;
   const r = relCache.get(relKey(d));
-  const mode = addMode[d.key] || r?.prefs?.storage || 'stream';
   const findBtn = !r ? btn('Find releases', 'releases:find', 'primary') : !r.busy ? btn(icon('refresh'), 'releases:find', 'tool', 'Look again') : '';
   const verifying = r?.verifying ? '<span class="verifying">Verifying top files…</span>' : '';
   const head = `<section><div class="heading"><h2>${where}${d.editions.some(e => e.available) ? 'Releases' : 'Available releases'}</h2>${verifying}
-    <div class="releaseActions">${btn(icon('adjust') + 'Preferences', 'prefs:title', 'muted')}<select aria-label="Storage for new releases" data-change="mode"><option value="stream"${mode === 'stream' ? ' selected' : ''}>Stream from TorBox</option><option value="server"${mode === 'server' ? ' selected' : ''}>Save to server</option></select>${findBtn}</div></div>`;
+    <div class="releaseActions">${btn(icon('adjust') + 'Preferences', 'prefs:title', 'muted')}${findBtn}</div></div>`;
   if (!r) return head + '</section>';
   const askVal = r.ask || '';
   const askBar = `<form class="askBar" data-submit="releases:ask"><input class="field" id="relAsk" type="search" value="${esc(askVal)}" placeholder="Ask DeepSeek… e.g. under 25 GB, English Atmos, or IMAX only" autocomplete="off">
@@ -225,27 +223,15 @@ async function addRelease(d, hash, makePreferred) {
   const r = relCache.get(relKey(d)), x = r?.releases?.find(y => y.hash === hash);
   if (!x) return;
   const m = metaOf(d);
-  const mode = addMode[d.key] || r?.prefs?.storage || 'stream';
-  const body = { hash: x.hash, filename: x.filename, mode, kind: d.kind, title: d.t?.title || m.title || '', year: d.t?.year || m.year || 0, tmdb: d.tmdb };
+  const body = { hash: x.hash, filename: x.filename, mode: 'stream', kind: d.kind, title: d.t?.title || m.title || '', year: d.t?.year || m.year || 0, tmdb: d.tmdb };
   if (d.kind === 'show') { body.season = d.season; body.episode = d.episode; }
   try {
-    // Grab can fall back to the largest video. Never queue that fallback as a specific episode.
-    const episodeDownload = d.kind === 'show' && mode === 'server';
-    const g = await api('/api/torbox/grab', 'POST', episodeDownload ? {...body, mode:'stream'} : body);
+    await removeAll();
+    const g = await api('/api/torbox/grab', 'POST', body);
     if (!g.ready) { toast('TorBox is fetching this release. It appears in Titles when it is ready.'); return; }
-    if (episodeDownload) {
-      const {torrents} = await api('/api/torbox');
-      const torrent = torrents.find(t => t.id === g.torrent_id);
-      if (!torrent?.ready) throw Error('The episode is not ready in TorBox yet.');
-      const [[, file]] = seasonFiles(torrent, d, d.episode);
-      const {job} = await api('/api/torbox/download', 'POST', {...body, torrent_id:torrent.id, file_id:file.id});
-      track(job);
-      if (file.id !== g.file_id) makePreferred = false;
-    } else if (g.job) track(g.job);
     if (makePreferred && g.title_id && g.edition_id) await api('/api/v2/editions/default', 'POST', { title_id: g.title_id, edition_id: g.edition_id });
-    toast(makePreferred ? 'Preferred release changed. The previous copy stays.' : mode === 'server' ? 'Added. Saving to the server.' : 'Added to Titles.');
+    toast(makePreferred ? 'Preferred release changed. The previous copy stays.' : 'Added to Titles.');
     titleCache.clear();
     await loadLibrary();
-    loadJobs().catch(() => {});
   } catch (err) { fail(err); }
 }
