@@ -3,11 +3,12 @@
 //! What was seen in the file counts before what its name says. A Required criterion that
 //! isn't met excludes a release; one that nobody could confirm keeps it from being
 //! recommended. Among the rest, what is ready at TorBox comes first, then the most
-//! preferences met, then what can be seen and heard, then the smaller file.
+//! preferences met, then what can be seen and heard, then the smaller file. When somebody
+//! asks for the smallest or the largest, the size decides before all that.
 
 use crate::choosing::index::{sharpness, Release, GB};
 use crate::choosing::looking::Look;
-use crate::choosing::preferences::{Prefs, Rule, CRITERIA};
+use crate::choosing::wishes::{Order, Term, Wish};
 use shared::json::Value;
 use std::cmp::Reverse;
 
@@ -63,6 +64,8 @@ pub struct Facts {
     /// "remux", "WEB-DL", … and how good that is, up to 4.
     source: (&'static str, u8),
     pub mbps: Option<f64>,
+    /// The file itself says so; else it is worked out from the size.
+    mbps_seen: bool,
     /// The frame's width and height, by the file.
     pub frame: Option<(u32, u32)>,
     pub languages: Vec<String>,
@@ -103,6 +106,13 @@ impl Name {
             }
         }
         found
+    }
+
+    /// "2160p.WEB.H265": after the resolution, or it may be in the film's name.
+    fn only_says_web(&self) -> bool {
+        let words = self.0.split_whitespace();
+        let resolution = |w: &&str| !matches!(*w, "2160p" | "1080p" | "720p" | "480p");
+        words.skip_while(resolution).any(|w| w == "web")
     }
 
     fn in_many_languages(&self) -> bool {
@@ -150,8 +160,9 @@ fn source(name: &Name) -> (&'static str, u8) {
     match () {
         _ if name.has(&["remux", "bdremux"]) => ("remux", 4),
         _ if name.has(&["web dl", "webdl"]) => ("WEB-DL", 3),
-        _ if name.has(&["webrip"]) => ("WEBRip", 2),
+        _ if name.has(&["webrip", "web rip"]) => ("WEBRip", 2),
         _ if name.has(&["bluray", "blu ray", "bdrip", "brrip"]) => ("Blu-ray", 3),
+        _ if name.only_says_web() => ("WEB-DL", 3),
         _ if name.has(&["hdtv"]) => ("HDTV", 1),
         _ if name.has(&["dvdrip", "dvd", "sdtv", "scr"]) => ("", 1),
         _ => ("", 2),
@@ -197,6 +208,7 @@ impl Facts {
             hdr: media.map_or(hdr_by_name(&name), |m| m.s("hdr")).into(),
             source: source(&name),
             mbps: seen("mbps").or(by_size),
+            mbps_seen: seen("mbps").is_some(),
             frame: seen("w").zip(seen("h")).map(|(w, h)| (w as u32, h as u32)),
             dub: named_all
                 && !title.language.is_empty()
@@ -211,6 +223,11 @@ impl Facts {
             probed: media.is_some(),
             name,
         }
+    }
+
+    /// Its picture was made larger than it was.
+    fn upscaled(&self) -> bool {
+        self.name.has(&["upscaled", "upscale", "ai upscale"])
     }
 
     /// Too few bits for its size of picture to look good.
@@ -228,34 +245,95 @@ impl Facts {
 /// Whether a release has what one criterion asks, and what was seen.
 type Verdict = (State, String);
 
-fn check(key: &str, rule: &Rule, j: &Judged, title: &Title) -> Verdict {
-    match key {
-        "framing" => framing(rule, j),
-        "picture" => picture(&rule.value, j),
-        "hdr" => hdr(&rule.value, &j.facts),
-        "language" => match rule.value.as_str() {
-            "english" => language("English", &j.facts, title),
-            "original" => language(&title.language, &j.facts, title),
-            _ => language(&rule.param, &j.facts, title),
-        },
-        "audio" => sound(&rule.value, &j.facts),
-        _ => size(&rule.param, &j.release),
+/// How a wish is met: by the best of its terms, or by having none of them.
+fn check(wish: &Wish, j: &Judged, title: &Title) -> Verdict {
+    let verdicts = wish.terms.iter().map(|term| match wish.refused {
+        true => without(term, j, title),
+        false => has(term, j, title),
+    });
+    let how_well = |(state, _): &Verdict| match state {
+        State::Unmet => 0,
+        State::Unknown => 1,
+        State::Labelled => 2,
+        State::Confirmed => 3,
+    };
+    let verdict = match wish.refused {
+        true => verdicts.min_by_key(how_well),
+        // The first of the best.
+        false => verdicts.rev().max_by_key(how_well),
+    };
+    verdict.unwrap_or((State::Unknown, String::new()))
+}
+
+fn has(term: &Term, j: &Judged, title: &Title) -> Verdict {
+    let (f, r) = (&j.facts, &j.release);
+    match term {
+        Term::Imax | Term::OpenMatte | Term::OriginalFraming | Term::Ratio(_) => framing(term, j),
+        Term::Extended | Term::DirectorsCut | Term::Theatrical => edition(term, &f.name),
+        Term::Resolution(wanted) => resolution(wanted, j),
+        Term::Remux | Term::BluRay | Term::WebDl => made_from(term, f),
+        Term::Hdr | Term::DolbyVision | Term::Hdr10 | Term::Sdr => hdr(term, f),
+        Term::Spoken(wanted) => language(wanted, f, title),
+        Term::SpokenOriginal => language(&title.language, f, title),
+        Term::Lossless => sound(false, f),
+        Term::Atmos => sound(true, f),
+        Term::MaxGb(most) => size(r, |gb| gb <= *most),
+        Term::MinGb(least) => size(r, |gb| gb >= *least),
+        Term::MaxMbps(most) => bitrate(f, *most, |mbps| mbps <= *most),
+        Term::MinMbps(least) => bitrate(f, *least, |mbps| mbps >= *least),
+    }
+}
+
+/// Whether a release is free of something. Names say what there is, not what there isn't, so
+/// a name that doesn't mention it will do, unless it leaves that open.
+fn without(term: &Term, j: &Judged, title: &Title) -> Verdict {
+    let f = &j.facts;
+    let (state, note) = match term {
+        // Most Dolby Vision has an HDR10 picture in it, but "no HDR10" isn't about that.
+        Term::Hdr10 if f.hdr.starts_with("Dolby Vision") => (State::Unmet, f.hdr.clone()),
+        // This is about where it was made from, and a WEBRip is from the web too.
+        Term::WebDl if f.source.0 == "WEBRip" => (State::Labelled, f.source.0.into()),
+        _ => has(term, j, title),
+    };
+    let left_open = match term {
+        Term::Resolution(_) => true,
+        Term::Spoken(_) | Term::SpokenOriginal => {
+            wanted_language(term, title).is_empty()
+                || (!f.languages_seen && f.name.in_many_languages())
+        }
+        _ => false,
+    };
+    let in_file = f.probed && !matches!(term.key(), "edition" | "framing");
+    match state {
+        State::Confirmed | State::Labelled => (State::Unmet, note),
+        State::Unknown if left_open => (State::Unknown, note),
+        State::Unmet if in_file && !matches!(term, Term::Remux | Term::BluRay | Term::WebDl) => {
+            (State::Confirmed, note)
+        }
+        _ => (State::Labelled, note),
+    }
+}
+
+fn wanted_language<'a>(term: &'a Term, title: &'a Title) -> &'a str {
+    match term {
+        Term::Spoken(language) => language,
+        _ => &title.language,
     }
 }
 
 /// A name can claim IMAX or open matte. The frame can only prove it wrong: a wide one has no
 /// room for the taller picture.
-fn framing(rule: &Rule, j: &Judged) -> Verdict {
+fn framing(wanted: &Term, j: &Judged) -> Verdict {
     let name = &j.facts.name;
     let (imax, open_matte) = (name.has(&["imax"]), name.has(OPEN_MATTE));
     let shape = j.facts.frame.map(|(w, h)| w as f64 / h as f64);
-    let (claimed, what) = match rule.value.as_str() {
-        "original" if imax || open_matte => {
+    let (claimed, what) = match wanted {
+        Term::OriginalFraming if imax || open_matte => {
             return (State::Unmet, "Labelled expanded framing".into());
         }
-        "original" => return (State::Labelled, "No expanded-framing label".into()),
-        "ratio" => return ratio(rule.param.parse().unwrap_or(0.0), shape),
-        "imax" => (imax, "IMAX"),
+        Term::OriginalFraming => return (State::Labelled, "No expanded-framing label".into()),
+        Term::Ratio(wanted) => return ratio(*wanted, shape),
+        Term::Imax => (imax, "IMAX"),
         _ => (open_matte, "open matte"),
     };
     let spot = j.look.as_ref().and_then(|l| l.spot);
@@ -283,16 +361,30 @@ fn ratio(wanted: f64, shape: Option<f64>) -> Verdict {
     }
 }
 
-fn picture(wanted: &str, j: &Judged) -> Verdict {
-    let f = &j.facts;
-    if wanted == "disc" {
-        return match f.source {
-            ("remux", _) => (State::Labelled, "Labelled remux".into()),
-            ("", _) => (State::Unknown, "Source not stated".into()),
-            (other, _) => (State::Unmet, other.into()),
-        };
+/// Which cut it is, by its name: files don't say.
+fn edition(wanted: &Term, name: &Name) -> Verdict {
+    let extended = name.has(&["extended"]);
+    let directors = name.has(&["directors cut", "director s cut"]);
+    let other = name.has(&["uncut", "unrated", "final cut", "special edition"]);
+    let (there, what) = match wanted {
+        Term::Extended => (extended, "extended"),
+        Term::DirectorsCut => (directors, "director's cut"),
+        _ if name.has(&["theatrical"]) => (true, "theatrical"),
+        _ if extended || directors || other => {
+            return (State::Unmet, "Labelled another cut".into());
+        }
+        // Names hardly ever say so.
+        _ => return (State::Labelled, "No other cut named".into()),
+    };
+    if there {
+        (State::Labelled, format!("Labelled {what}"))
+    } else {
+        (State::Unmet, format!("Not labelled {what}"))
     }
-    let wanted = if wanted == "4k" { "4K" } else { "1080p" };
+}
+
+fn resolution(wanted: &str, j: &Judged) -> Verdict {
+    let f = &j.facts;
     match (f.res.as_str(), f.probed) {
         ("", _) => (State::Unknown, "Resolution not stated".into()),
         (res, true) if res == wanted => (State::Confirmed, format!("{res} file")),
@@ -304,14 +396,29 @@ fn picture(wanted: &str, j: &Judged) -> Verdict {
     }
 }
 
-fn hdr(wanted: &str, f: &Facts) -> Verdict {
+/// What it was made from. A remux is from a Blu-ray too.
+fn made_from(wanted: &Term, f: &Facts) -> Verdict {
+    let it = f.source.0;
+    let met = match wanted {
+        Term::Remux => it == "remux",
+        Term::BluRay => matches!(it, "remux" | "Blu-ray"),
+        _ => it == "WEB-DL",
+    };
+    match it {
+        "" => (State::Unknown, "Source not stated".into()),
+        _ if met => (State::Labelled, format!("Labelled {it}")),
+        _ => (State::Unmet, it.into()),
+    }
+}
+
+fn hdr(wanted: &Term, f: &Facts) -> Verdict {
     let it = f.hdr.as_str();
     let dolby_vision = it.starts_with("Dolby Vision");
     let met = match wanted {
-        "hdr" => !it.is_empty(),
-        "dv" => dolby_vision,
+        Term::Hdr => !it.is_empty(),
+        Term::DolbyVision => dolby_vision,
         // All Dolby Vision but profile 5 has an HDR10 picture in it.
-        "hdr10" => {
+        Term::Hdr10 => {
             it.starts_with("HDR10")
                 || (dolby_vision && !it.ends_with(" 5"))
                 || (!f.probed && (it == "HDR" || f.name.has(&["hdr10"])))
@@ -352,14 +459,14 @@ fn language(wanted: &str, f: &Facts, title: &Title) -> Verdict {
     }
 }
 
-fn sound(wanted: &str, f: &Facts) -> Verdict {
+fn sound(atmos: bool, f: &Facts) -> Verdict {
     const ATMOS: (&str, &[&str], &[&str]) = ("Atmos", &["atmos"], &["atmos"]);
     const NO_LOSS: (&str, &[&str], &[&str]) = (
         "Lossless",
         &["truehd", "dts-hd ma", "dts:x", "flac", "pcm"],
         LOSSLESS,
     );
-    let (what, in_file, in_name) = if wanted == "atmos" { ATMOS } else { NO_LOSS };
+    let (what, in_file, in_name) = if atmos { ATMOS } else { NO_LOSS };
     if !f.sound.is_empty() {
         let is = |track: &String| in_file.iter().any(|k| track.contains(k));
         return match f.sound.iter().any(is) {
@@ -369,48 +476,44 @@ fn sound(wanted: &str, f: &Facts) -> Verdict {
     }
     if f.name.has(in_name) {
         (State::Labelled, format!("Labelled {what}"))
-    } else if wanted == "lossless" && f.name.has(LOSSY) {
+    } else if !atmos && f.name.has(LOSSY) {
         (State::Unmet, "Labelled lossy audio".into())
     } else {
         (State::Unknown, format!("{what} not confirmed"))
     }
 }
 
-fn size(most_gb: &str, r: &Release) -> Verdict {
+fn size(r: &Release, will_do: impl Fn(f64) -> bool) -> Verdict {
     let gb = r.size_bytes as f64 / GB as f64;
-    let most: f64 = most_gb.parse().unwrap_or(0.0);
     match r.size_bytes {
         0 => (State::Unknown, "Size not stated".into()),
-        _ if gb <= most => (State::Confirmed, format!("{gb:.1} GB")),
+        _ if will_do(gb) => (State::Confirmed, format!("{gb:.1} GB")),
         _ => (State::Unmet, format!("{gb:.1} GB")),
     }
 }
 
-/// What a rule is called on the page.
-fn label(key: &str, rule: &Rule) -> String {
-    let label = match (key, rule.value.as_str()) {
-        ("framing", "original") => "Original framing",
-        ("framing", "imax") => "Expanded IMAX",
-        ("framing", "open_matte") => "Open matte",
-        ("framing", _) => return format!("{}:1 framing", rule.param),
-        ("picture", "4k") => "4K",
-        ("picture", "disc") => "Disc quality",
-        ("hdr", "hdr") => "HDR",
-        ("hdr", "dv") => "Dolby Vision",
-        ("hdr", "hdr10") => "HDR10",
-        ("hdr", "sdr") => "SDR",
-        ("language", "english") => "English audio",
-        ("language", "original") => "Original-language audio",
-        ("language", _) => return format!("{} audio", rule.param),
-        ("audio", "lossless") => "Lossless audio",
-        ("audio", "atmos") => "Atmos",
-        ("size", _) => return format!("Under {} GB", rule.param),
-        (_, value) => value,
+/// Before the file is read its bitrate is worked out from the size and the film's length,
+/// which are rounded: too near the limit, that doesn't decide.
+fn bitrate(f: &Facts, limit: f64, will_do: impl Fn(f64) -> bool) -> Verdict {
+    let Some(mbps) = f.mbps else {
+        return (State::Unknown, "Bitrate not known".into());
     };
-    label.into()
+    if f.mbps_seen {
+        let seen = format!("{mbps:.1} Mb/s");
+        return match will_do(mbps) {
+            true => (State::Confirmed, seen),
+            false => (State::Unmet, seen),
+        };
+    }
+    let about = format!("About {mbps:.1} Mb/s by its size");
+    match will_do(mbps) {
+        _ if (mbps - limit).abs() < limit * 0.03 => (State::Unknown, about),
+        true => (State::Labelled, about),
+        false => (State::Unmet, about),
+    }
 }
 
-pub fn judge(release: Release, look: Option<Look>, prefs: &Prefs, title: &Title) -> Judged {
+pub fn judge(release: Release, look: Option<Look>, wishes: &[Wish], title: &Title) -> Judged {
     let media = look.as_ref().and_then(|l| l.media.as_ref());
     let mut j = Judged {
         facts: Facts::of(&release, media, title),
@@ -418,28 +521,31 @@ pub fn judge(release: Release, look: Option<Look>, prefs: &Prefs, title: &Title)
         release,
         look,
     };
-    for (key, _) in CRITERIA {
-        if let Some(rule) = prefs.rules.get(*key).filter(|r| r.value != "any") {
-            let (state, note) = check(key, rule, &j, title);
-            j.checks.push(Check {
-                key,
-                label: label(key, rule),
-                required: rule.required,
-                state,
-                note,
-            });
-        }
+    for wish in wishes {
+        let (state, note) = check(wish, &j, title);
+        j.checks.push(Check {
+            key: wish.key(),
+            label: wish.label(),
+            required: wish.required,
+            state,
+            note,
+        });
     }
     j
 }
 
 /// Best first.
-pub fn rank(releases: &mut [Judged]) {
+pub fn rank(releases: &mut [Judged], order: Option<Order>) {
     releases.sort_by_cached_key(|j| {
         let r = &j.release;
-        let place = (j.excluded(), !j.eligible(), !r.cached);
         // One whose size isn't known comes after those whose size is.
         let size = Some(r.size_bytes).filter(|&s| s > 0).unwrap_or(u64::MAX);
+        let by_size = match order {
+            None => 0,
+            Some(Order::Smallest) => size,
+            Some(Order::Largest) => u64::MAX - r.size_bytes,
+        };
+        let place = (j.excluded(), !j.eligible(), by_size, !r.cached);
         let good = Reverse((j.preferences_met(), j.quality()));
         (place, good, size, Reverse(r.seeders))
     });
@@ -487,7 +593,7 @@ impl Judged {
         !self.excluded() && !self.pending()
     }
 
-    fn preferences_met(&self) -> usize {
+    pub fn preferences_met(&self) -> usize {
         self.checks
             .iter()
             .filter(|c| !c.required && c.met())
@@ -495,7 +601,7 @@ impl Judged {
     }
 
     /// What can be seen and heard, the most important first: the title's own language over a
-    /// dub, then sharpness, the kind of HDR, the source, and enough bits for all that.
+    /// dub and no blown-up picture, then sharpness, the kind of HDR, the source, and enough bits for all that.
     pub fn quality(&self) -> (bool, u8, u8, u8, bool) {
         let f = &self.facts;
         let hdr = match f.hdr.as_str() {
@@ -504,7 +610,13 @@ impl Judged {
             dolby if dolby.starts_with("Dolby Vision") => 3,
             _ => 1,
         };
-        (!f.dub, sharpness(&f.res), hdr, f.source.1, !f.starved())
+        (
+            !f.dub && !f.upscaled(),
+            sharpness(&f.res),
+            hdr,
+            f.source.1,
+            !f.starved(),
+        )
     }
 
     /// "4K Dolby Vision WEB-DL"
@@ -540,7 +652,7 @@ impl Judged {
         }
         if let Some(mbps) = f.mbps {
             o.push("mbps", (mbps * 10.0).round() / 10.0);
-            o.push("mbps_from", if f.probed { "file" } else { "size" });
+            o.push("mbps_from", if f.mbps_seen { "file" } else { "size" });
         }
         if let Some((w, h)) = f.frame {
             o.push("w", w as i64);

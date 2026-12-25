@@ -167,13 +167,13 @@ fn torbox(_: &str, path: &str, _: &str) -> Option<String> {
     None
 }
 
-/// DeepSeek answering with a sensible reading plus things that must be dropped: an unknown
-/// key, an unknown value and a long "unsupported" phrase.
+/// DeepSeek answering with a sensible reading plus things that can't be used: an unknown
+/// key, an unknown word and a long "unsupported" phrase.
 fn deepseek(_: &str, path: &str, input: &str) -> Option<String> {
     if path != "/chat" {
         return None;
     }
-    let content = r#"{"framing":{"value":"imax","required":false},"language":{"value":"english","required":true},"mastering":{"value":"best"},"hdr":{"value":"super-hdr","required":true},"unsupported":["make it look like the cinema I went to in 2016, the one with the very large screen downtown"]}"#;
+    let content = r#"{"prefer":["imax"],"must":["lang:english","super-hdr"],"mastering":"best","unsupported":["make it look like the cinema I went to in 2016, the one with the very large screen downtown"]}"#;
     let content = if input.contains("two titles") {
         r#"{"titles":[{"title":"Dark","kind":"show","year":2017},{"title":"Arrival","kind":"movie","year":2016},{"title":"Dark","kind":"show","year":2017}]}"#
     } else if input.contains("arivl") {
@@ -296,10 +296,12 @@ fn instructions_go_to_the_ai_alone_and_fall_back_to_basic_matching() {
             .and_then(Value::bool),
         Some(true)
     );
-    // Unknown keys and values from the model are dropped; long text is capped.
+    // Unknown keys from the model are dropped and unknown words told; long text is capped.
     assert!(prefs.get("mastering").is_none());
     assert!(prefs.get("hdr").is_none());
-    for u in got.get("unsupported").unwrap().arr() {
+    let told = got.get("unsupported").unwrap().arr();
+    assert_eq!(told[0].str(), Some("super-hdr"));
+    for u in told {
         assert!(u.str().unwrap().chars().count() <= 60);
     }
     // Only the instruction went out: no library titles, keys or file names.
@@ -886,36 +888,33 @@ fn a_release_is_as_big_as_the_index_says() {
     assert_eq!(size.unwrap().s("state"), "confirmed", "{}", r.to_json());
 }
 
-/// Searches with an AI that answers `said`, where `@` and the start of a release's hash stand
-/// for the number it was shown under.
-fn find_when_the_ai_says(searches: &[(&str, &str)], check: impl Fn(usize, &Value)) {
-    let said = Arc::new(Mutex::new(String::new()));
-    let now = said.clone();
-    let ai = move |_: &str, _: &str, input: &str| {
-        let asked = shared::json::parse(input).ok()?;
-        let question = asked.get("messages")?.arr().last()?.s("content");
-        let question = shared::json::parse(question).ok()?;
-        let mut answer = now.lock().unwrap().clone();
-        for c in question.get("candidates")?.arr() {
-            let name = match c.n("size_gb") as i64 {
-                78 => "@remux",
-                21 => "@imax",
-                7 => "@1080",
-                _ => "@french",
-            };
-            answer = answer.replace(name, &c.n("i").to_string());
-        }
-        Some(ai_says(&answer))
-    };
-    let s = setup_with_ai(Arc::new(torbox), Arc::new(ai));
-    for (i, (wanted, answer)) in searches.iter().enumerate() {
-        *said.lock().unwrap() = answer.to_string();
-        let asked = format!(r#"{{"kind":"movie","tmdb":329865,"probe":false,{wanted}}}"#);
-        let found = find(s.http.addr(), &asked);
-        assert_eq!(found.get("ai_analyzed").and_then(Value::bool), Some(true));
+/// A server whose AI says what it is told to.
+struct Finder {
+    s: Setup,
+    said: Arc<Mutex<String>>,
+}
+
+impl Finder {
+    fn new() -> Finder {
+        let said = Arc::new(Mutex::new(String::new()));
+        let now = said.clone();
+        let ai = move |_: &str, _: &str, _: &str| {
+            let said = now.lock().unwrap();
+            (!said.is_empty()).then(|| ai_says(&said))
+        };
+        let s = setup_with_ai(Arc::new(torbox), Arc::new(ai));
+        Finder { s, said }
+    }
+
+    /// Searches while the AI answers `said`, or is down when that is empty. `asked` is what
+    /// the page sends besides the title.
+    fn find(&self, asked: &str, said: &str) -> Value {
+        *self.said.lock().unwrap() = said.into();
+        let asked = format!(r#"{{"kind":"movie","tmdb":329865,"probe":false,{asked}}}"#);
+        let found = find(self.s.http.addr(), &asked);
         // Whatever is recommended, all of them can still be looked through.
         assert_eq!(found.get("releases").unwrap().arr().len(), 4);
-        check(i, &found);
+        found
     }
 }
 
@@ -931,78 +930,210 @@ fn at_most(gb: u32, required: bool) -> String {
     format!(r#""prefs":{{"size":{{"value":"max","param":"{gb}","required":{required}}}}}"#)
 }
 
+/// The film takes 116 minutes: its releases have about 96, 26, 9 and 23 Mb/s.
 #[test]
-fn the_ai_cannot_recommend_what_fails_a_requirement() {
-    let (four, ten) = (at_most(4, true), at_most(10, true));
+fn typed_limits_are_kept_by_the_server() {
+    let f = Finder::new();
+    for (note, said, wanted, starts) in [
+        (
+            "must be under 10 GB",
+            r#"{"max_gb":10}"#,
+            H_1080,
+            "1080p WEB-DL, instant.",
+        ),
+        (
+            "under 4 GB",
+            r#"{"max_gb":4}"#,
+            "",
+            "No release meets Under 4 GB.",
+        ),
+        (
+            "at least 40 GB",
+            r#"{"min_gb":40}"#,
+            H_REMUX,
+            "4K Dolby Vision remux",
+        ),
+        (
+            "10 to 20 GB",
+            r#"{"min_gb":10,"max_gb":20}"#,
+            H_FRENCH,
+            "4K HDR WEB-DL",
+        ),
+        (
+            "at least 30 Mbps",
+            r#"{"min_mbps":30}"#,
+            H_REMUX,
+            "4K Dolby Vision remux",
+        ),
+        (
+            "at least 200 Mbps",
+            r#"{"min_mbps":200}"#,
+            "",
+            "No release meets At least 200 Mb/s.",
+        ),
+        (
+            "under 15 Mbps",
+            r#"{"max_mbps":15}"#,
+            H_1080,
+            "1080p WEB-DL",
+        ),
+        (
+            "4K, no Dolby Vision",
+            r#"{"must":["4k"],"avoid":["dv"]}"#,
+            H_FRENCH,
+            "4K HDR WEB-DL",
+        ),
+        ("no 4K", r#"{"avoid":["4k"]}"#, H_1080, "1080p WEB-DL"),
+        (
+            "the smallest",
+            r#"{"order":"smallest"}"#,
+            H_1080,
+            "1080p WEB-DL, instant. The smallest",
+        ),
+        // Required, it isn't instant; preferred, what is instant comes first.
+        (
+            "remux",
+            r#"{"must":["remux"]}"#,
+            H_REMUX,
+            "4K Dolby Vision remux",
+        ),
+        (
+            "prefer remux",
+            r#"{"prefer":["remux"]}"#,
+            H_IMAX,
+            "4K Dolby Vision WEB-DL, instant.",
+        ),
+        // The AI turned it around.
+        (
+            "no IMAX, 4K, at least 20 GB",
+            r#"{"must":["imax","4k"],"max_gb":20}"#,
+            H_REMUX,
+            "4K",
+        ),
+    ] {
+        let words = format!(r#""note":"{note}""#);
+        // By the server's own words while the AI is down, and then with it.
+        for said in ["", said] {
+            let found = f.find(&words, said);
+            let why = reason(&found);
+            assert_eq!(recommended(&found), wanted, "{note}: {why}");
+            assert!(why.starts_with(starts), "{note}: {why}");
+            let asked = found.get("asked").unwrap();
+            assert_eq!(
+                asked.s("source"),
+                if said.is_empty() { "basic" } else { "ai" }
+            );
+            assert_eq!(asked.get("notice").is_some(), said.is_empty());
+            assert_eq!(found.s("note"), note);
+        }
+    }
+}
+
+#[test]
+fn the_ai_reads_the_words_and_never_the_releases() {
+    // Whatever it says of releases counts for nothing.
+    let said = r#"{"max_gb":10,"recommended":0,"keep_current":true,"reason":"The AI's.","items":[{"i":0}]}"#;
+    let both = format!(r#""note":"under 10 GB",{}"#, at_most(30, true));
+    let f = Finder::new();
+    // Without words there is nothing to read.
+    let found = f.find(&at_most(10, true), said);
+    assert_eq!(recommended(&found), H_1080);
+    assert!(f.s.ai.seen().is_empty() && found.get("asked").is_none());
+    let found = f.find(&both, said);
+    assert_eq!(recommended(&found), H_1080);
+    let sent = f.s.ai.seen();
+    assert_eq!(sent.len(), 1);
+    for private in ["Arrival", "WEB-DL-GRP", "seeders", "329865", H_1080] {
+        assert!(!sent[0].contains(private), "{private} was sent");
+    }
+}
+
+#[test]
+fn saved_preferences_hold_beside_the_typed_words() {
+    let f = Finder::new();
+    let saved = |gb| format!(r#""note":"4K",{}"#, at_most(gb, true));
+    let four = r#"{"must":["4k"]}"#;
+    let found = f.find(&saved(20), four);
+    assert_eq!(recommended(&found), H_FRENCH);
+    let found = f.find(&saved(10), four);
+    assert_eq!(recommended(&found), "");
+    // One that is only preferred doesn't rule out.
+    let words = format!(r#""note":"4K",{}"#, at_most(10, false));
+    assert_eq!(recommended(&f.find(&words, four)), H_IMAX);
+    // What nobody can confirm isn't recommended either.
     let atmos = r#""prefs":{"audio":{"value":"atmos","required":true}}"#;
-    let remux = r#"{"recommended":@remux,"reason":"The AI's.","items":[{"i":@remux,"pick":"Best overall"},{"i":@1080}]}"#;
-    let unknown = r#"{"recommended":99,"reason":"The AI's.","items":[{"i":@remux}]}"#;
-    let own_exclusion = r#"{"recommended":@french,"reason":"The AI's.","items":[{"i":@french,"exclude":true},{"i":@imax}]}"#;
-    let unsure = r#"{"recommended":@1080,"reason":"The AI's.","items":[{"i":@1080}]}"#;
-    let all_out =
-        r#"{"recommended":@1080,"reason":"The AI's.","items":[{"i":@1080,"exclude":true}]}"#;
-    let searches = [
-        (&*four, remux, "", "No release meets Under 4 GB."),
-        (&*four, unknown, "", "No release meets Under 4 GB."),
-        (&*ten, remux, H_1080, "1080p WEB-DL, instant."),
-        (&*ten, unknown, H_1080, "1080p WEB-DL, instant."),
-        (r#""note":"x""#, own_exclusion, H_IMAX, "4K Dolby Vision"),
-        // Nobody knows whether it has Atmos: that isn't enough for a requirement.
-        (atmos, unsure, H_IMAX, "4K Dolby Vision"),
-        // The only one that meets the requirement is one the AI rules out.
-        (&*ten, all_out, "", "Nothing here fits"),
-    ];
-    let asked: Vec<_> = searches.iter().map(|s| (s.0, s.1)).collect();
-    find_when_the_ai_says(&asked, |i, found| {
-        assert_eq!(recommended(found), searches[i].2, "{i}: {}", reason(found));
-        assert!(
-            reason(found).starts_with(searches[i].3),
-            "{i}: {}",
-            reason(found)
-        );
-    });
+    assert_eq!(recommended(&f.find(atmos, "")), H_IMAX);
 }
 
 #[test]
-fn what_the_ai_may_recommend_stays_its_choice() {
-    let (four_at_best, thirty) = (at_most(4, false), at_most(30, true));
-    let remux = r#"{"recommended":@remux,"reason":"The AI's.","items":[{"i":@remux}]}"#;
-    // Not what the server would take, and not among the items either.
-    let smaller = r#"{"recommended":@1080,"reason":"The AI's.","items":[{"i":@imax}]}"#;
-    let none = r#"{"recommended":null,"reason":"The AI's.","items":[{"i":@imax}]}"#;
-    let searches = [
-        (&*four_at_best, remux, H_REMUX),
-        (&*thirty, smaller, H_1080),
-        (&*thirty, none, ""),
-    ];
-    let asked: Vec<_> = searches.iter().map(|s| (s.0, s.1)).collect();
-    find_when_the_ai_says(&asked, |i, found| {
-        assert_eq!(recommended(found), searches[i].2, "{i}");
-        assert_eq!(reason(found), "The AI's.", "{i}");
-    });
+fn what_couldnt_be_applied_is_told_with_the_reason() {
+    let f = Finder::new();
+    let said = r#"{"max_gb":10,"must":["hevc"],"unsupported":["a gaffer's commentary"]}"#;
+    let words = r#""note":"under 10 GB, HEVC, a gaffer's commentary""#;
+    let found = f.find(words, said);
+    assert_eq!(recommended(&found), H_1080);
+    let told = found.get("asked").unwrap().get("unsupported").unwrap();
+    assert_eq!(told.to_json(), r#"["hevc","a gaffer's commentary"]"#);
+    let why = reason(&found);
+    assert!(
+        why.ends_with("Not applied: hevc; a gaffer's commentary"),
+        "{why}"
+    );
 }
 
 #[test]
-fn the_current_copy_is_not_kept_when_it_fails_a_requirement() {
-    let keep = r#"{"recommended":null,"keep_current":true,"reason":"Keep it.","items":[{"i":@remux},{"i":@1080}]}"#;
-    let have = |hash: &str| format!(r#""current":{{"hash":"{hash}"}},{}"#, at_most(10, true));
-    let (too_big, fits, unlisted) = (have(H_REMUX), have(H_1080), have(""));
-    let none = at_most(10, true);
-    let searches = [
-        (&*too_big, false, H_1080),
-        (&*fits, true, ""),
-        // A copy that isn't among the releases can't be judged here.
-        (&*unlisted, true, ""),
-        // There is no copy to keep.
-        (&*none, false, H_1080),
-    ];
-    let asked: Vec<_> = searches.iter().map(|s| (s.0, keep)).collect();
-    find_when_the_ai_says(&asked, |i, found| {
-        let kept = found.get("keep_current").and_then(Value::bool);
-        assert_eq!(kept, Some(searches[i].1), "{i}");
-        assert_eq!(recommended(found), searches[i].2, "{i}");
-        assert_eq!(reason(found) == "Keep it.", searches[i].1, "{i}");
-    });
+fn a_copy_is_kept_only_when_it_fits_and_nothing_is_better() {
+    let f = Finder::new();
+    let have = |res: &str, hdr: &str, name: &str, gb: u64| {
+        let size = gb << 30;
+        format!(
+            r#""current":{{"hash":"","filename":"{name}.mkv","res":"{res}","hdr":"{hdr}","tracks":["DD+ 5.1 · English"],"size_bytes":{size}}}"#
+        )
+    };
+    let best = have("4K", "Dolby Vision", "Mine.2160p.REMUX", 60);
+    let small = have("1080p", "", "Mine.1080p.WEB-DL", 5);
+    let ten = at_most(10, true);
+    for (asked, kept, wanted) in [
+        (best.clone(), true, ""),
+        (small.clone(), false, H_IMAX),
+        (format!("{best},{ten}"), false, H_1080),
+        (format!("{small},{ten}"), true, ""),
+        // Only a hash: judged as the release it is.
+        (
+            format!(r#""current":{{"hash":"{H_REMUX}"}},{ten}"#),
+            false,
+            H_1080,
+        ),
+        (
+            format!(r#""current":{{"hash":"{H_1080}"}},{ten}"#),
+            true,
+            "",
+        ),
+        // Nothing is known of this one.
+        (format!(r#""current":{{"hash":""}},{ten}"#), false, H_1080),
+        // It fits where nothing else does.
+        (format!("{small},{}", at_most(6, true)), true, ""),
+    ] {
+        let found = f.find(&asked, "");
+        let said = found.get("keep_current").and_then(Value::bool);
+        assert_eq!(said, Some(kept), "{asked}: {}", reason(&found));
+        assert_eq!(recommended(&found), wanted, "{asked}");
+    }
+}
+
+#[test]
+fn the_same_words_are_read_once() {
+    let f = Finder::new();
+    let (asked, said) = (r#""note":"under 10 GB""#, r#"{"max_gb":10}"#);
+    f.find(asked, said);
+    f.find(asked, said);
+    assert_eq!(f.s.ai.seen().len(), 1);
+    // Switched off, not even what it said before counts.
+    let a = f.s.http.addr();
+    post_json(a, "/api/releases/prefs", Some(ADMIN), r#"{"ai":false}"#);
+    let found = f.find(asked, said);
+    assert_eq!(found.get("asked").unwrap().s("source"), "basic");
+    assert_eq!(recommended(&found), H_1080);
 }
 
 #[test]
