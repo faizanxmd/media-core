@@ -199,13 +199,33 @@ impl Dovi {
 pub struct VideoParams {
     pub width: u32,
     pub height: u32,
-    /// Display aspect, when the container sets one different from width:height.
+    /// The size the whole coded frame is shown at, when its pixels aren't square. It says
+    /// nothing about black bars inside the frame.
     pub display: Option<(u32, u32)>,
     /// Frames per second, when known.
     pub fps: Option<f64>,
     pub color: Color,
     pub hdr: Option<HdrStatic>,
     pub dovi: Option<Dovi>,
+}
+
+/// Pixel shapes that exist; anything else in a file is a mistake.
+pub const PIXEL_ASPECTS: std::ops::RangeInclusive<f64> = 0.25..=4.0;
+
+impl VideoParams {
+    /// How much wider than high a pixel is shown (1 for square ones, and when the file makes
+    /// no sense).
+    pub fn pixel_aspect(&self) -> f64 {
+        let Some((dw, dh)) = self.display else {
+            return 1.0;
+        };
+        let pixel = dw as f64 * self.height as f64 / (dh as f64 * self.width as f64);
+        if PIXEL_ASPECTS.contains(&pixel) {
+            pixel
+        } else {
+            1.0
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]

@@ -207,7 +207,7 @@ fn open_with(core: &Arc<Core>, source: Source, demux: Box<dyn Demuxer>) -> Resul
         let aspect = info
             .track(v.track)
             .and_then(|t| t.video.as_ref())
-            .map_or(1.0, display_aspect);
+            .map_or(1.0, |v| v.pixel_aspect() as f32);
         let (c, h) = (core.clone(), hw.share());
         lanes.push(spawn(
             "cp-video",
@@ -286,14 +286,4 @@ fn open_with(core: &Arc<Core>, source: Source, demux: Box<dyn Demuxer>) -> Resul
         scrub_mark: 0,
         scrub_ms_sum: 0,
     })
-}
-
-/// Pixel aspect ratio of the picture as it should be shown.
-fn display_aspect(v: &shared::media::VideoParams) -> f32 {
-    match v.display {
-        Some((dw, dh)) if v.width > 0 && v.height > 0 => {
-            (dw as f32 / dh as f32) / (v.width as f32 / v.height as f32)
-        }
-        _ => 1.0,
-    }
 }
