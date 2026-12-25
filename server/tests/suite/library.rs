@@ -184,6 +184,8 @@ fn setup(cache: bool, before: impl FnOnce(&std::path::Path)) -> Setup {
         c.torbox_api_base = Some(format!("http://{t}"));
         c.cache = CacheSettings {
             enabled: cache,
+            // How full the disk is that the tests run on mustn't matter.
+            min_free_bytes: 0,
             ..CacheSettings::default()
         };
     });
@@ -631,7 +633,7 @@ fn v2_title_cache_and_edition_merge() {
     let c = get(a, "/api/v2/cache", Some(ADMIN)).json();
     assert_eq!(c.get("enabled").unwrap().bool(), Some(true));
     assert_eq!(c.n("max_bytes"), (40u64 << 30) as f64);
-    assert_eq!(c.n("min_free_bytes"), (20u64 << 30) as f64);
+    assert_eq!(c.n("min_free_bytes"), 0.0);
     assert!(c.get("disk_ok").is_some() && c.get("punch_hole_supported").is_some());
     assert_eq!(c.get("playing").unwrap().bool(), Some(false));
     assert!(c.get("sessions").unwrap().arr().is_empty());
@@ -1119,7 +1121,10 @@ fn audit_cache_throughput() {
     use shared::bytes::{ByteSource, HttpOptions, Who};
     use streaming::{CacheKey, Streamer, StreamerConfig};
     let lib = Library::new();
-    let m = Streamer::new(StreamerConfig::new(lib.dir.join("speed")));
+    let m = Streamer::new(StreamerConfig {
+        min_free_bytes: 0,
+        ..StreamerConfig::new(lib.dir.join("speed"))
+    });
     let pattern = Arc::new(common::pattern(48 << 20));
     let cdn = common::serve(pattern.clone(), common::Mood::Trickles(9_000_000));
     let key = CacheKey::new("speed", pattern.len() as u64);
