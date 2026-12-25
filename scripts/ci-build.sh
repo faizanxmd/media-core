@@ -63,7 +63,7 @@ done
 [ -n "$id" ] || { echo "the build didn't appear on GitHub" >&2; exit 1; }
 
 echo "building $what from $(git rev-parse --short HEAD): run $id"
-gh run watch "$id" --exit-status --interval 30 >/dev/null || {
+gh run watch "$id" --exit-status --interval 5 >/dev/null || {
   echo "build failed: gh run view $id --log-failed" >&2
   exit 1
 }

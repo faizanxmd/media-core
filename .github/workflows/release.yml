@@ -1,5 +1,6 @@
 # A release, on a version tag vX.Y.Z (or vX.Y.Z-rc.N, published as a pre-release).
-# verify -> engine (the server: core-engine binaries) + apps (signed TV & Phone APKs) -> publish:
+# verify (check.yml), engine (the server: core-engine binaries), apps (signed TV & Phone APKs) and
+# macos run at the same time. Only when all of them passed, publish:
 # one release with every file, a single SHA256SUMS, install.sh, and build attestations.
 name: Release
 
@@ -11,11 +12,9 @@ permissions:
   contents: read
 
 jobs:
-  verify:
+  changelog:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    env:
-      RUSTFLAGS: -C link-arg=-fuse-ld=lld
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: CHANGELOG has this version
@@ -24,26 +23,17 @@ jobs:
         run: |
           v=${TAG#v}; v=${v%%-*}
           grep -q "^## \[$v\]" CHANGELOG.md || { echo "CHANGELOG.md has no '## [$v]' heading"; exit 1; }
-      - name: Toolchain, lld, and ffmpeg
-        run: |
-          rustup component add rustfmt clippy
-          pkgs=""
-          command -v ld.lld >/dev/null || pkgs="$pkgs lld"
-          command -v ffmpeg >/dev/null || pkgs="$pkgs ffmpeg"
-          if [ -n "$pkgs" ]; then
-            sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq
-            # shellcheck disable=SC2086
-            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends $pkgs >/dev/null
-          fi
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - name: Format, clippy, and test
-        run: |
-          cargo fmt --check
-          cargo clippy --all-targets -- -D warnings
-          scripts/test.py
+
+  verify:
+    needs: changelog
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/check.yml
+    secrets: inherit
 
   engine:
-    needs: verify
+    needs: changelog
     strategy:
       fail-fast: false
       matrix:
@@ -85,14 +75,14 @@ jobs:
           if-no-files-found: error
 
   apps:
-    needs: verify
+    needs: changelog
     uses: ./.github/workflows/build.yml
     with:
       what: both
     secrets: inherit
 
   macos:
-    needs: verify
+    needs: changelog
     runs-on: macos-26
     timeout-minutes: 40
     steps:
@@ -112,12 +102,7 @@ jobs:
       - name: Build Media Core.app (Apple Silicon) and DMG
         run: |
           apps/mac/build.sh
-          stage=$(mktemp -d)
-          cp -R "apps/mac/build/Media Core.app" "$stage/"
-          ln -s /Applications "$stage/Applications"
-          rm -f apps/mac/build/Media-Core-macOS.dmg
-          hdiutil create -volname "Media Core" -srcfolder "$stage" -ov -format UDZO apps/mac/build/Media-Core-macOS.dmg
-          rm -rf "$stage"
+          apps/mac/dmg.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: macos-dmg
@@ -126,7 +111,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    needs: [engine, apps, macos]
+    needs: [verify, engine, apps, macos]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:

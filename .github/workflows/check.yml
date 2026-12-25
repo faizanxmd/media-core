@@ -1,20 +1,27 @@
-# Runs on every push and pull request: Rust workspace checks, Android compile (debug, unsigned),
-# workflow lint, and a scan for secrets and private details.
+# Runs on every push and pull request, and before a release (release.yml calls it): Rust checks and
+# tests, the timed rehearsal, Android compile (debug, unsigned), workflow lint, and a scan for
+# secrets and private details. Each job runs on a machine of its own, at the same time.
 name: Check
 
 on:
   push:
+    branches: ["**"] # not tags: release.yml runs this itself
   pull_request:
+  workflow_call:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: check-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
 
 jobs:
+  # Which jobs what changed needs.
   changes:
+    permissions:
+      contents: read
+      actions: read
     runs-on: ubuntu-24.04
     outputs:
       rust: ${{ steps.filter.outputs.rust }}
@@ -25,53 +32,63 @@ jobs:
           fetch-depth: 0
       - id: filter
         env:
-          BEFORE: ${{ github.event.before }}
+          GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
-          # Test the entire push. New branches and unavailable bases run both jobs.
+          # Everything since this branch last passed, so a failure is never skipped over. A tag, a new
+          # branch, or a base that is gone: everything runs.
           files=""
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
             files=$(git diff --no-renames --name-only "origin/$GITHUB_BASE_REF...HEAD") || files=""
-          elif [[ "$GITHUB_REF" != refs/heads/main && "$BEFORE" =~ [1-9a-f] ]]; then
-            files=$(git diff --no-renames --name-only "$BEFORE" HEAD) || files=""
+          elif [[ "$GITHUB_REF" == refs/heads/* ]]; then
+            passed=$(gh run list --workflow check.yml --branch "$GITHUB_REF_NAME" --event push --status success \
+              --limit 1 --json headSha --jq '.[0].headSha // ""') || passed=""
+            if [[ -n "$passed" ]] && git merge-base --is-ancestor "$passed" HEAD; then
+              files=$(git diff --no-renames --name-only "$passed" HEAD) || files=""
+            fi
           fi
           rust=true
           android=true
           if [[ -n "$files" ]]; then
-            grep -qE '^(shared/|streaming/|server/|player/|rehearsal/|brand/|Cargo\.|scripts/test\.py$|\.github/workflows/check\.yml$)' <<< "$files" || rust=false
+            grep -qE '^(shared/|streaming/|server/|player/|rehearsal/|brand/|Cargo\.|scripts/(test|backup)\.py$|\.github/workflows/check\.yml$)' <<< "$files" || rust=false
             grep -qE '^(apps/android/|shared/|streaming/|player/|Cargo\.|\.github/workflows/check\.yml$)' <<< "$files" || android=false
           fi
           echo "rust=$rust" >> "$GITHUB_OUTPUT"
           echo "android=$android" >> "$GITHUB_OUTPUT"
 
-  player:
+  rust:
     needs: changes
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
-    env:
-      RUSTFLAGS: -C link-arg=-fuse-ld=lld
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - name: Toolchain, lld, and ffmpeg
-        run: |
-          rustup component add rustfmt clippy
-          pkgs=""
-          command -v ld.lld >/dev/null || pkgs="$pkgs lld"
-          command -v ffmpeg >/dev/null || pkgs="$pkgs ffmpeg"
-          if [ -n "$pkgs" ]; then
-            sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq
-            # shellcheck disable=SC2086
-            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends $pkgs >/dev/null
-          fi
       - name: Web manager download tests
         run: node --test server/tests/downloads.test.cjs
       - name: Format, clippy, and test
         run: |
+          rustup component add rustfmt clippy
+          # The tests need ffmpeg: it installs while they compile.
+          (sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive \
+            apt-get install -y -qq --no-install-recommends ffmpeg) > "$RUNNER_TEMP/ffmpeg.log" 2>&1 &
+          ffmpeg=$!
           cargo fmt --check
           cargo clippy --all-targets -- -D warnings
-          scripts/test.py
+          cargo test --no-run
+          wait "$ffmpeg" || { cat "$RUNNER_TEMP/ffmpeg.log"; exit 1; }
+          scripts/test.py --without-rehearsal
+
+  # Real evenings in real time: on a machine of its own, so nothing else slows it down.
+  rehearsal:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo test -p rehearsal
 
   apps:
     needs: changes
@@ -85,6 +102,12 @@ jobs:
           distribution: temurin
           java-version: "17"
           cache: gradle
+      # What Gradle already compiled, so only what changed is compiled again.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.gradle/caches/build-cache-1
+          key: gradle-build-check-${{ github.sha }}
+          restore-keys: gradle-build-check-
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: android-check
@@ -93,7 +116,7 @@ jobs:
         run: rustup target add aarch64-linux-android
       - name: Compile (no signing, nothing published)
         working-directory: apps/android
-        run: ./gradlew --no-daemon --parallel --build-cache --stacktrace -Pabis=arm64-v8a :common:testDebugUnitTest :common:compileDebugKotlin :tv:compileDebugKotlin :phone:compileDebugKotlin
+        run: ./gradlew --no-daemon --parallel --build-cache -Dorg.gradle.jvmargs=-Xmx6g --stacktrace -Pabis=arm64-v8a :common:testDebugUnitTest :common:compileDebugKotlin :tv:compileDebugKotlin :phone:compileDebugKotlin
 
   lint:
     runs-on: ubuntu-24.04
@@ -103,14 +126,16 @@ jobs:
       - name: Workflows (actionlint)
         run: |
           v=1.7.12
-          curl -sSfL "https://github.com/rhysd/actionlint/releases/download/v$v/actionlint_${v}_linux_amd64.tar.gz" | tar -xz actionlint
+          curl -sSfLo actionlint.tgz "https://github.com/rhysd/actionlint/releases/download/v$v/actionlint_${v}_linux_amd64.tar.gz"
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  actionlint.tgz" | sha256sum -c
+          tar -xzf actionlint.tgz actionlint
           ./actionlint
       - name: Shell scripts (shellcheck + dash)
         run: |
           shellcheck -s sh install.sh scripts/test-install.sh
           sh -n install.sh
           sh scripts/test-install.sh
-          shellcheck scripts/check-repo-rules.sh
+          shellcheck scripts/check-repo-rules.sh apps/mac/dmg.sh
           scripts/check-repo-rules.sh
 
   private:
