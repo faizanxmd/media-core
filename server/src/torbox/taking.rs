@@ -21,6 +21,7 @@ pub fn take(app: &App, tb: &Arc<TorBox>, asked: &Value) -> Result<Result<Taken, 
     if hash.len() != 40 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("Invalid 40-character torrent info-hash".into());
     }
+    app.choosing.looks.claim(&hash);
     let torrent = tb.account.add_release(&hash, false)?;
     let Some(t) = tb.account.torrent(torrent)?.filter(|t| t.ready) else {
         return Ok(Err(torrent));

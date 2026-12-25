@@ -422,7 +422,10 @@ struct Files {
 
 impl Files {
     fn start(body: Vec<u8>) -> Files {
-        let ln = TcpListener::bind("127.0.0.1:0").unwrap();
+        Files::serve(TcpListener::bind("127.0.0.1:0").unwrap(), body)
+    }
+
+    fn serve(ln: TcpListener, body: Vec<u8>) -> Files {
         let addr = ln.local_addr().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = stop.clone();
@@ -523,6 +526,118 @@ fn probing_reads_the_few_best_instant_releases_once_and_removes_what_it_added() 
     // Asked again, the same files aren't read twice.
     let again = find(a, r#"{"kind":"movie","tmdb":329865}"#);
     assert_eq!(again.n("probed"), 0.0);
+}
+
+/// A film TorBox has ready, as it lists one: big enough for the library.
+fn ready(id: u64, hash: &str) -> String {
+    format!(
+        r#"{{"id":{id},"name":"Arrival.2016","hash":"{hash}","size":314572800,"progress":1,"download_state":"cached","cached":true,"download_finished":true,"download_present":true,"files":[{{"id":1,"name":"Arrival.2016/Arrival.2016.mkv","short_name":"Arrival.2016.mkv","size":314572800}}]}}"#
+    )
+}
+
+const LISTED: [(u64, &str); 3] = [(22, H_IMAX), (33, H_1080), (44, H_FRENCH)];
+
+/// The torrents that were deleted from the account.
+fn deleted(s: &Setup) -> Vec<u64> {
+    let log = s._fakes[0].seen();
+    let orders = log.iter().filter(|l| l.contains("controltorrent"));
+    let ids = LISTED.map(|(id, _)| id);
+    let mut gone: Vec<u64> = orders
+        .filter_map(|l| ids.into_iter().find(|id| l.contains(&format!(":{id}"))))
+        .collect();
+    gone.sort();
+    gone
+}
+
+/// Adds the IMAX release by `add` while a search is reading it, then lets the search end.
+fn add_during_a_look(add: impl Fn(SocketAddr)) -> Setup {
+    // Says nothing until the release is added, so that the look at it goes on.
+    let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+    let link = format!("http://{}/film.mkv", silent.local_addr().unwrap());
+    let added = AtomicBool::new(false);
+    let s = setup_with(Arc::new(move |method: &str, path: &str, body: &str| {
+        let ok = |data: &str| Some(format!(r#"{{"success":true,"data":{data}}}"#));
+        if path.contains("/createtorrent") {
+            let (id, _) = LISTED.into_iter().find(|(_, h)| body.contains(h))?;
+            if !body.contains("add_only_if_cached") {
+                added.store(true, Ordering::Relaxed);
+            }
+            return ok(&format!(r#"{{"torrent_id":{id},"hash":""}}"#));
+        }
+        if path.contains("/controltorrent") {
+            return ok("null");
+        }
+        if path.contains("/requestdl") {
+            return path
+                .contains("torrent_id=22")
+                .then(|| ok(&format!(r#""{link}""#)))?;
+        }
+        if let Some((_, id)) = path.split_once("/mylist?id=") {
+            let (id, hash) = LISTED
+                .into_iter()
+                .find(|(n, _)| id.starts_with(&n.to_string()))?;
+            return ok(&ready(id, hash));
+        }
+        if path.contains("/mylist") && added.load(Ordering::Relaxed) {
+            return ok(&format!("[{}]", ready(22, H_IMAX)));
+        }
+        torbox(method, path, body)
+    }));
+    let a = s.http.addr();
+    std::thread::scope(|threads| {
+        let search = threads.spawn(|| find(a, r#"{"kind":"movie","tmdb":329865}"#));
+        let reading = silent.accept().unwrap();
+        add(a);
+        drop(reading);
+        let clip = std::fs::read(data("clip.mkv")).unwrap();
+        let _clip = Files::serve(silent, clip);
+        search.join().unwrap();
+    });
+    s
+}
+
+#[test]
+fn a_release_added_while_it_is_looked_into_stays() {
+    let s = add_during_a_look(|a| {
+        let asked = format!(r#"{{"hash":"{H_IMAX}","title":"Arrival","year":2016,"tmdb":329865}}"#);
+        let r = post_json(a, "/api/torbox/grab", Some(ADMIN), &asked);
+        assert_eq!(r.status, 200, "{}", r.text());
+        // It is in the library at once, not only when the search is over.
+        assert!(!r.json().s("title_id").is_empty(), "{}", r.text());
+    });
+    assert_eq!(deleted(&s), [33, 44]);
+}
+
+#[test]
+fn a_magnet_link_added_while_it_is_looked_into_stays() {
+    let s = add_during_a_look(|a| {
+        let asked = format!(r#"{{"magnet":"magnet:?xt=urn:btih:{H_IMAX}&dn=Arrival"}}"#);
+        let r = post_json(a, "/api/torbox/add", Some(ADMIN), &asked);
+        assert_eq!(r.status, 200, "{}", r.text());
+    });
+    assert_eq!(deleted(&s), [33, 44]);
+}
+
+#[test]
+fn a_look_never_removes_a_torrent_that_was_there_under_another_hash() {
+    let s = setup_with(Arc::new(|method: &str, path: &str, body: &str| {
+        if path.contains("/createtorrent") {
+            let (id, _) = LISTED.into_iter().find(|(_, h)| body.contains(h))?;
+            return Some(format!(
+                r#"{{"success":true,"data":{{"torrent_id":{id},"hash":""}}}}"#
+            ));
+        }
+        if path.contains("/mylist?bypass") {
+            let mine = ready(22, H_REMUX);
+            return Some(format!(r#"{{"success":true,"data":[{mine}]}}"#));
+        }
+        if path.contains("/controltorrent") {
+            return Some(r#"{"success":true}"#.into());
+        }
+        torbox(method, path, body)
+    }));
+    find(s.http.addr(), r#"{"kind":"movie","tmdb":329865}"#);
+    assert_eq!(deleted(&s), [33, 44]);
 }
 
 #[test]
