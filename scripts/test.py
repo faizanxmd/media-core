@@ -3,7 +3,7 @@
 
 They are built together first, and keep their files in memory where there is room, which on a
 slow disk is most of the wait. The rehearsal times itself, so it runs last, alone, on the disk.
-Usage: scripts/test.py [--without-rehearsal] [-p PACKAGE]... [part of a test's name]"""
+Usage: scripts/test.py [-p PACKAGE]... [--without PACKAGE]... [part of a test's name]"""
 import json
 import os
 import shutil
@@ -15,14 +15,14 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 args = sys.argv[1:]
-rehearse = "--without-rehearsal" not in args
-if not rehearse:
-    args.remove("--without-rehearsal")
 packages = []
-while "-p" in args:
-    at = args.index("-p")
-    packages += args[at:at + 2]
-    del args[at:at + 2]
+for option, cargo_option in (("-p", "-p"), ("--without", "--exclude")):
+    while option in args:
+        at = args.index(option)
+        packages += [cargo_option, args[at + 1]]
+        del args[at:at + 2]
+if "--exclude" in packages:
+    packages.append("--workspace")
 
 os.environ["PATH"] = f"{Path.home()}/.cargo/bin:{os.environ['PATH']}"
 build = subprocess.run(["cargo", "test", "--no-run", "--message-format=json-render-diagnostics", *packages],
@@ -62,7 +62,9 @@ def run(program, scratch=None):
 
 
 together = [p for p in programs if "rehearsal" not in p[2].parts]
-alone = [p for p in programs if "rehearsal" in p[2].parts and rehearse]
+# The longest first, so that none of them is left to run by itself at the end.
+together.sort(key=lambda p: p[0] not in ("integration", "streamer", "server"))
+alone = [p for p in programs if "rehearsal" in p[2].parts]
 with (tempfile.TemporaryDirectory(prefix="media-core-tests-", dir=memory_folder()) as scratch,
       ThreadPoolExecutor(3) as at_once):
     good = list(at_once.map(lambda p: run(p, scratch), together))
