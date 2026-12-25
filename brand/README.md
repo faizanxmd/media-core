@@ -116,7 +116,7 @@ Continue watching sits above Recently added. Each row has a still, original titl
 
 Start with a mixed grid, labels on and Balanced spacing. Keep sorting and filtering beside Recently added. Offer grouping by year in the same collection. Changing the view must preserve Continue watching and never add destinations to navigation. Check gesture handling on a physical phone, especially when a swipe crosses from the shelf into the grid.
 
-Use one list of search results. On details, fade the backdrop behind the original logo, metadata and controls. Place Download and Info beside Play. Offer Restart when there is a position or watch history. More holds the watched toggle, plus Fix match and Delete from disk for admins. Show three lines of synopsis with Read more when needed. Keep the faint backdrop on Media information. Series retain the season selector and episode rows.
+Use one list of search results. On details, fade the backdrop behind the original logo, metadata and controls. Place Download and Info beside Play. Offer Restart when there is a position or watch history. More holds the watched toggle, plus Fix match and Delete for admins. Show three lines of synopsis with Read more when needed. Keep the faint backdrop on Media information. Series retain the season selector and episode rows.
 
 ### Phone player C
 

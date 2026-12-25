@@ -6,7 +6,7 @@ name: Check
 on:
   push:
     branches: ["**"] # not tags: release.yml runs this itself
-  pull_request:
+  pull_request: # from a fork: the jobs skip our own branches, whose push has already run them
   workflow_call:
 
 concurrency:
@@ -19,6 +19,7 @@ permissions:
 jobs:
   # Which jobs what changed needs.
   changes:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
     permissions:
       contents: read
       actions: read
@@ -27,36 +28,39 @@ jobs:
       rust: ${{ steps.filter.outputs.rust }}
       android: ${{ steps.filter.outputs.android }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
       - id: filter
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
         shell: bash
         run: |
           # Everything since this branch last passed, so a failure is never skipped over. A tag, a new
-          # branch, or a base that is gone: everything runs.
+          # branch, or a base that is gone: everything runs. GitHub compares them, which is quicker
+          # than fetching the history here.
+          base=$BASE
+          if [[ "$GITHUB_EVENT_NAME" != pull_request && "$GITHUB_REF" == refs/heads/* ]]; then
+            base=$(gh run list --workflow check.yml --branch "$GITHUB_REF_NAME" --event push --status success \
+              --limit 1 --json headSha --jq '.[0].headSha // ""') || base=""
+          fi
           files=""
-          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
-            files=$(git diff --no-renames --name-only "origin/$GITHUB_BASE_REF...HEAD") || files=""
-          elif [[ "$GITHUB_REF" == refs/heads/* ]]; then
-            passed=$(gh run list --workflow check.yml --branch "$GITHUB_REF_NAME" --event push --status success \
-              --limit 1 --json headSha --jq '.[0].headSha // ""') || passed=""
-            if [[ -n "$passed" ]] && git merge-base --is-ancestor "$passed" HEAD; then
-              files=$(git diff --no-renames --name-only "$passed" HEAD) || files=""
-            fi
+          if [[ -n "$base" ]]; then
+            # Nothing when the base isn't an ancestor (pushed over), or when the list is cut off at 300.
+            files=$(gh api "repos/$GH_REPO/compare/$base...$HEAD" --jq '
+              select((.status == "ahead" or env.GITHUB_EVENT_NAME == "pull_request") and (.files | length) < 300)
+              | .files[] | .filename, (.previous_filename // empty)') || files=""
           fi
           rust=true
           android=true
           if [[ -n "$files" ]]; then
-            grep -qE '^(shared/|streaming/|server/|player/|rehearsal/|brand/|Cargo\.|scripts/(test|backup)\.py$|\.github/workflows/check\.yml$)' <<< "$files" || rust=false
+            grep -qE '^(shared/|streaming/|server/|player/|rehearsal/|brand/|Cargo\.|scripts/(test|backup)\.py$|\.github/actions/|\.github/workflows/check\.yml$)' <<< "$files" || rust=false
             grep -qE '^(apps/android/|shared/|streaming/|player/|Cargo\.|\.github/workflows/check\.yml$)' <<< "$files" || android=false
           fi
           echo "rust=$rust" >> "$GITHUB_OUTPUT"
           echo "android=$android" >> "$GITHUB_OUTPUT"
 
-  rust:
+  clippy:
     needs: changes
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-24.04
@@ -66,18 +70,37 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Web manager download tests
         run: node --test server/tests/downloads.test.cjs
-      - name: Format, clippy, and test
+      - name: Format and clippy
         run: |
           rustup component add rustfmt clippy
-          # The tests need ffmpeg: it installs while they compile.
-          (sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive \
-            apt-get install -y -qq --no-install-recommends ffmpeg) > "$RUNNER_TEMP/ffmpeg.log" 2>&1 &
-          ffmpeg=$!
           cargo fmt --check
           cargo clippy --all-targets -- -D warnings
-          cargo test --no-run
-          wait "$ffmpeg" || { cat "$RUNNER_TEMP/ffmpeg.log"; exit 1; }
-          scripts/test.py --without-rehearsal
+
+  # The server's tests, and everybody else's (a new package is among those by itself).
+  rust:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - tests: server
+            only: -p server
+          - tests: others
+            only: --without server --without rehearsal
+    name: rust (${{ matrix.tests }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0" # less to compile and link; a panic still says where it was
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/ffmpeg
+        if: matrix.tests == 'server'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.tests }}
+      - run: scripts/test.py ${{ matrix.only }}
 
   # Real evenings in real time: on a machine of its own, so nothing else slows it down.
   rehearsal:
@@ -85,6 +108,8 @@ jobs:
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0" # less to compile and link; a panic still says where it was
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -108,17 +133,27 @@ jobs:
           path: ~/.gradle/caches/build-cache-1
           key: gradle-build-check-${{ github.sha }}
           restore-keys: gradle-build-check-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: android-check
-      - name: Rust for Core Player
-        # the runner has rustup and the NDK (ANDROID_NDK_HOME); player/android/build.sh does the rest
-        run: rustup target add aarch64-linux-android
       - name: Compile (no signing, nothing published)
         working-directory: apps/android
-        run: ./gradlew --no-daemon --parallel --build-cache -Dorg.gradle.jvmargs=-Xmx6g --stacktrace -Pabis=arm64-v8a :common:testDebugUnitTest :common:compileDebugKotlin :tv:compileDebugKotlin :phone:compileDebugKotlin
+        # The player's library is for packaging only: android-player builds it.
+        run: ./gradlew --no-daemon --parallel --build-cache -Dorg.gradle.jvmargs=-Xmx6g --stacktrace -x :player:buildRust :common:testDebugUnitTest :common:compileDebugKotlin :tv:compileDebugKotlin :phone:compileDebugKotlin
+
+  # The player as the phone loads it (the runner has rustup and the NDK).
+  android-player:
+    needs: changes
+    if: needs.changes.outputs.android == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: android-player
+      - run: rustup target add aarch64-linux-android
+      - run: player/android/build.sh --debug --abi arm64-v8a
 
   lint:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -139,6 +174,7 @@ jobs:
           scripts/check-repo-rules.sh
 
   private:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:

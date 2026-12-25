@@ -17,7 +17,7 @@ use super::store::{
     set_alias, update_file_facts, update_title_text, upsert_location, FileFacts, LocationUpsert,
     NewTitle, Timeline,
 };
-use super::tmdb::{details_in, match_in, tmeta};
+use super::tmdb::{details_in, match_in, of_a_show, tmeta};
 use super::{Library, Result};
 use crate::library::folder::{title_folder, Folder, Season, Show, Sub, Video};
 use crate::library::names::{ep_parts, guess_release, Release};
@@ -150,7 +150,7 @@ impl Library {
                    JOIN editions e ON e.id = f.edition_id
                    JOIN titles t ON t.id = e.title_id
                  WHERE l.available = 1 AND l.kind IN ('local_permanent', 'torbox_remote')
-                   AND titles.id IN (t.id, t.show_id))",
+                   AND titles.id IN (t.id, t.parent_id, t.show_id))",
             [],
         )?;
         let after = counts()?;
@@ -678,6 +678,14 @@ fn fill_title_meta(c: &Connection, title: &Title, h: &TitleHint) -> Result<()> {
         (TitleKind::Episode, Some(show)) => show.clone(),
         _ => title.id.clone(),
     };
+    if let (Some(told), Some(name)) = (&h.metadata, &h.title) {
+        // Episodes were once looked up as films: the film's name and text go.
+        let has = need_title(c, &target)?;
+        let film = has.metadata.as_ref().is_some_and(|m| !of_a_show(m));
+        if has.kind == TitleKind::Show && film && of_a_show(told) {
+            return update_title_text(c, &target, name, h.year, h.tmdb_id, Some(told));
+        }
+    }
     c.execute(
         "UPDATE titles SET tmdb_id = COALESCE(tmdb_id, ?2),
              metadata_json = COALESCE(metadata_json, ?3),

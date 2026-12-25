@@ -98,12 +98,11 @@ pub const DOORS: &[Door] = &[
 
     // Looking after the library
     post("/api/library/match", Admin, managing::match_title),
-    post("/api/library/delete", Admin, managing::delete_item),
+    get("/api/library/delete", Admin, managing::delete_check),
+    post("/api/library/delete", Admin, managing::delete),
     post("/api/library/rescan", Admin, managing::rescan),
     get("/api/v2/library", Admin, managing::titles),
     get("/api/v2/title/{id}", Admin, managing::title),
-    post("/api/v2/titles/forget", Admin, managing::forget_title),
-    post("/api/v2/files/remove-local", Admin, managing::delete_copy),
     post("/api/v2/editions/merge", Admin, managing::merge_editions),
     post("/api/v2/editions/split", Admin, managing::split_edition),
     post("/api/v2/editions/default", Admin, managing::default_edition),
@@ -120,7 +119,6 @@ pub const DOORS: &[Door] = &[
     post("/api/torbox/grab", Admin, torbox::grab),
     post("/api/torbox/add", Admin, torbox::add),
     post("/api/torbox/download", Admin, torbox::download),
-    post("/api/torbox/delete", Admin, torbox::delete),
     get("/api/releases/prefs", Admin, torbox::prefs),
     post("/api/releases/prefs", Admin, torbox::prefs_save),
     post("/api/releases/interpret", Admin, torbox::interpret),

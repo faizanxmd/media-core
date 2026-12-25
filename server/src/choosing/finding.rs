@@ -8,6 +8,7 @@ use crate::choosing::advising::{reason_for, recommend};
 use crate::choosing::ai_choice::{self, in_its_words, left_out, Opinion, Wanted};
 use crate::choosing::index::Release;
 use crate::choosing::judging::{judge, rank, Judged, Title};
+use crate::choosing::looking::Before;
 use crate::choosing::preferences::{valid_key, Prefs};
 use crate::refused::{Refused, Why};
 use crate::torbox::TorBox;
@@ -135,14 +136,13 @@ impl Search<'_> {
     fn look_into(&self, to_see: &[Release]) -> usize {
         // A look removes what it added. Without knowing what was there already, it could take
         // away one of the owner's own.
-        let Ok(mine) = self.tb.account.torrents_now() else {
+        let Ok(before) = Before::now(&self.tb.account) else {
             return 0;
         };
-        let is_mine = |r: &Release| mine.iter().any(|t| t.hash.eq_ignore_ascii_case(&r.hash));
         let framing_matters = self.prefs.rules.contains_key("framing");
         let look = |r| {
             let looks = &self.app.choosing.looks;
-            looks.take(self.tb, r, is_mine(r), framing_matters)
+            looks.take(self.tb, r, &before, framing_matters)
         };
         std::thread::scope(|threads| {
             let looks: Vec<_> = to_see

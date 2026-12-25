@@ -1,0 +1,33 @@
+# ffmpeg from Ubuntu, for the tests. Installing it takes half a minute, so the files it adds to this
+# version of the runner's image are kept, and put back in a few seconds.
+name: ffmpeg
+description: Puts Ubuntu's ffmpeg on the runner
+runs:
+  using: composite
+  steps:
+    - id: image
+      shell: bash
+      run: echo "version=$ImageOS-$ImageVersion" >> "$GITHUB_OUTPUT"
+    - id: kept
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/ffmpeg.tar
+        key: ffmpeg-libs-${{ steps.image.outputs.version }}
+    - shell: bash
+      env:
+        KEPT: ${{ steps.kept.outputs.cache-hit }}
+      run: |
+        if [[ "$KEPT" == true ]]; then
+          sudo tar -xf ~/ffmpeg.tar -C /
+          sudo ldconfig
+        else
+          touch "$RUNNER_TEMP/before"
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends ffmpeg
+          # The programs and libraries that came with it, links included. Not all of /usr: looking
+          # through that takes minutes.
+          sudo find /usr/bin /usr/lib/x86_64-linux-gnu /etc/alternatives -newercc "$RUNNER_TEMP/before" ! -type d -print0 |
+            sudo tar -cf ~/ffmpeg.tar --null -T -
+          sudo chown "$USER" ~/ffmpeg.tar
+        fi
+        ffmpeg -hide_banner -version | head -1

@@ -1,6 +1,11 @@
 # Changelog
 
 ## [Unreleased]
+- Web manager: "Add season" puts a whole season in Titles to stream from TorBox, like a film. Before, a season could only be downloaded to the server.
+- There is one way to add a title and one way to delete it. Delete takes it out of Titles, TorBox, the server's disk and what was stored for playback, all at once, and keeps where you left off. The web manager gives you a few seconds to undo it. When TorBox doesn't answer, the title still goes, and the server keeps asking TorBox until it is gone there too. If other titles came in the same download, it says so and asks first.
+- The server decides what to store at home. The choices for that are gone from the web manager ("Save to server", "Download", "Save cloud episodes", "Clear cloud cache", "Remove server copy" and the settings for them). A title says in a few words when it is fully or partly stored at home.
+- `POST /api/library/delete` also takes a library title id, or `file_id` for one copy, and `GET` says what else would go. `/api/torbox/delete`, `/api/v2/files/remove-local` and `/api/v2/titles/forget` are gone.
+- Series from TorBox get their own name, poster and TMDB match. Before, their episodes were looked up as films, so a series could show up as an unrelated film.
 - The first two films under Continue Watching are made ready while you are on Home, so Play starts sooner from there.
 - `scripts/backup.py` also saves the key that signs the apps and your release preferences, and `--to` (or `MEDIA_CORE_BACKUP_DIR`) puts the archives on another disk.
 - Opening Home again when nothing changed costs next to nothing: the server says "same as before" in a few bytes. Lists and the web manager's page travel compressed.
@@ -13,8 +18,10 @@
 - The library database is the only record of your films now. What was read out of and heard in the files, and which TMDB title a folder was matched to, moved into it. The older files beside it are read at the start and never changed.
 - Subtitles beside a film on the server also show when the app opens that film by its TorBox entry.
 - Looking for a better release can no longer remove one of your own films from TorBox when TorBox fails to say what is in the account.
+- A release you add while the server is still looking into it stays in TorBox and shows in the library at once. Before, it could disappear when the look ended.
 - Web manager: "Fix match" opens again.
 - Web manager: with DeepSeek switched off, the names of TorBox files are no longer sent to it either.
+- A TorBox file that TMDB doesn't know is looked up again after a minute, then ever less often, down to once a day. Before, TMDB and DeepSeek were asked about it again and again, as often as every half minute.
 - Web manager: a release listed as 30 GB now meets "Under 30 GB". It was counted as 32.2 GB before.
 - Keeping a TorBox film on the server no longer stalls while other films fill the space set aside for streaming.
 - Web manager: the AI can no longer recommend a release that fails or isn't known to meet one of your requirements, such as a 68 GB file when 4 GB is the most. The best release that does meet them is recommended instead, or none.
@@ -23,7 +30,7 @@
 - The TV empty library screen now directs you to add a title on the server website.
 - The server installer now explains where to find the macOS player when run on a Mac.
 - Deleting a film stops it wherever it is playing, and what was stored of it goes along at once. What is stored of a film deleted on TorBox's own site goes too, about ten minutes later. Before, a film deleted while it played left its stored part on the disk.
-- "Remove from Titles" keeps where you left off: add the film again and it goes on from there.
+- A deleted film keeps where you left off: add it again and it goes on from there.
 - Of a TorBox film too big to keep whole on the server's disk, about 30 minutes ahead and 10 minutes back are stored, instead of as much as fits.
 - A scene that needs more than the network carries is waited for once, before it plays, instead of stopping in the middle of it again and again. The server tells the player how heavy the film is from place to place (with the new apps).
 - Playback health says why a film stopped: how fast it came, whether the server itself was waiting for it, and how fast the server's own network cable is.

@@ -6,7 +6,8 @@ try { Object.assign(view, JSON.parse(localStorage.getItem('mc_view') || '{}')); 
 let page = { name: 'titles' };
 let libraryLoaded = false;
 
-const FILTERS = [['all', 'All titles'], ['movie', 'Films'], ['show', 'Series'], ['downloading', 'Downloading'], ['attention', 'Needs attention'], ['server', 'On server'], ['torbox', 'In TorBox']];
+const FILTERS = [['all', 'All titles'], ['movie', 'Films'], ['show', 'Series'], ['downloading', 'Downloading'], ['attention', 'Needs attention']];
+if (!FILTERS.some(([id]) => id === view.filter)) view.filter = 'all';
 const SORTS = [['added', 'Recently added'], ['name', 'Name A–Z'], ['size', 'Largest first'], ['year', 'Release year']];
 
 /* ---------- routing ---------- */
@@ -52,7 +53,7 @@ function render() {
 
 /* ---------- loading ---------- */
 async function loadLibrary() {
-  titles = (await api('/api/v2/library')).titles || [];
+  titles = still((await api('/api/v2/library')).titles);
   libraryLoaded = true;
   if (page.name === 'titles') paintTitles();
   else if (page.name === 'settings' && page.section === 'storage') paintSettings();

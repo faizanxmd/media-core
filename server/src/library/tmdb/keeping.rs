@@ -25,6 +25,11 @@ pub fn tmeta(v: &Value) -> Value {
     fields(v, FIELDS)
 }
 
+/// Whether these are a show's details, not a film's: a show's are written as a later version.
+pub(in crate::library) fn of_a_show(details: &Value) -> bool {
+    details.n("v") as i64 >= SHOW_VERSION
+}
+
 /// TMDB's id for a film's or show's folder: 0 when nothing fitted, None before it was looked up.
 pub(in crate::library) fn match_in(c: &Connection, folder: &str) -> Result<Option<i64>> {
     let mut st = c.prepare_cached("SELECT tmdb_id FROM tmdb_matches WHERE folder = ?1")?;
@@ -186,13 +191,23 @@ impl Tmdb {
         keep().map_err(|e| e.to_string())
     }
 
-    /// The details of a film that isn't in the library folder, by its id or else its name.
-    pub fn movie_meta_for(&self, title: &str, year: i32, tmdb_id: Option<i64>) -> Option<Value> {
-        let find = |title: &str| self.find(TitleKind::Movie, title, year);
+    /// The details of a film or show that isn't in the library folder, by its id or else its
+    /// name.
+    pub fn meta_for(
+        &self,
+        kind: TitleKind,
+        title: &str,
+        year: i32,
+        tmdb_id: Option<i64>,
+    ) -> Option<Value> {
+        let show = kind == TitleKind::Show;
+        let find = |title: &str, year| self.find(kind, title, year);
         let id = match tmdb_id.filter(|&id| id > 0) {
             Some(id) => id,
-            None => match find(title)? {
-                0 if title.contains(" Vol ") => find(&title.replace(" Vol ", " Vol. "))?,
+            None => match find(title, year)? {
+                0 if title.contains(" Vol ") => find(&title.replace(" Vol ", " Vol. "), year)?,
+                // The year in a season's name is often that season's.
+                0 if show && year > 0 => find(title, 0)?,
                 id => id,
             },
         };
@@ -200,14 +215,18 @@ impl Tmdb {
             return None;
         }
         let key = id.to_string();
-        let kept = self.library.tmdb_details(TitleKind::Movie, &key);
+        let kept = self.library.tmdb_details(kind, &key);
         let kept = kept.ok().flatten();
-        if let Some(m) = kept.filter(|m| m.n("v") as i64 >= FILM_VERSION) {
+        let version = if show { SHOW_VERSION } else { FILM_VERSION };
+        if let Some(m) = kept.filter(|m| m.n("v") as i64 >= version) {
             return Some(tmeta(&m));
         }
-        let m = self.film(id)?;
+        let m = match show {
+            true => self.show(id, unix_now() as f64)?,
+            false => self.film(id)?,
+        };
         // Not kept, it is only looked up again.
-        let _ = self.library.keep_tmdb_details(TitleKind::Movie, &key, &m);
+        let _ = self.library.keep_tmdb_details(kind, &key, &m);
         Some(tmeta(&m))
     }
 
