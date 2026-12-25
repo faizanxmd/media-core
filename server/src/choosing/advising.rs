@@ -3,19 +3,41 @@
 use crate::choosing::cap;
 use crate::choosing::index::GB;
 use crate::choosing::judging::{Judged, State};
+use crate::choosing::wishes::Order;
 use std::cmp::Reverse;
 
 /// The longest reason, in characters, whoever gives it.
 pub const REASON_MAX: usize = 120;
 
-/// The place of the best release in `ranked`, if any will do, and the reason.
-pub fn recommend(ranked: &[Judged]) -> (Option<usize>, String) {
+/// The place of the best release in `ranked`, if any will do, and the reason in at most
+/// `most` characters.
+pub fn recommend(ranked: &[Judged], order: Option<Order>, most: usize) -> (Option<usize>, String) {
     let best = ranked.iter().position(Judged::eligible);
     let why = match best {
-        Some(i) => why_this(&ranked[i], ranked),
+        Some(i) => why_this(&ranked[i], ranked, order, most),
         None => why_none(ranked),
     };
-    (best, cap(&why, REASON_MAX))
+    (best, cap(&why, most))
+}
+
+/// Whether the copy they have is as good as `best`, the best there is, and why it stays.
+pub fn keep(current: &Judged, best: Option<&Judged>, order: Option<Order>) -> Option<&'static str> {
+    if !current.eligible() {
+        return None;
+    }
+    let Some(best) = best else {
+        return Some("Your copy fits, and no other release does.");
+    };
+    let (mine, other) = (current.release.size_bytes, best.release.size_bytes);
+    let worth = |j: &Judged| (j.preferences_met(), j.quality());
+    let same = !current.release.hash.is_empty() && current.release.hash == best.release.hash;
+    let as_good = match order {
+        _ if same => true,
+        Some(Order::Smallest) => mine > 0 && mine <= other,
+        Some(Order::Largest) => mine >= other,
+        None => worth(current) >= worth(best),
+    };
+    as_good.then_some("Your copy is as good as the best release here.")
 }
 
 /// Names what is required that most releases don't have.
@@ -42,13 +64,14 @@ fn why_none(ranked: &[Judged]) -> String {
     format!("No release meets {names}.")
 }
 
-fn why_this(best: &Judged, ranked: &[Judged]) -> String {
+fn why_this(best: &Judged, ranked: &[Judged], order: Option<Order>, most: usize) -> String {
     let what = match best.describe() {
         unknown if unknown.is_empty() => "Best match".into(),
         what => what,
     };
     let instant = if best.release.cached { ", instant" } else { "" };
     let mut reasons = vec![format!("{what}{instant}")];
+    reasons.extend(order.map(|o| format!("{} that fits", o.label())));
     reasons.extend(about_the_preferences(best));
     reasons.extend(beside_the_others(best, ranked));
     if best.facts.starved() {
@@ -58,7 +81,7 @@ fn why_this(best: &Judged, ranked: &[Judged]) -> String {
     let mut why = reasons.remove(0);
     for reason in reasons {
         let longer = format!("{why}. {reason}");
-        if longer.chars().count() >= REASON_MAX {
+        if longer.chars().count() >= most {
             break;
         }
         why = longer;
@@ -107,7 +130,12 @@ mod tests {
     use crate::choosing::judging::{judge, rank, Title};
     use crate::choosing::looking::{Look, Spot};
     use crate::choosing::preferences::Prefs;
+    use crate::choosing::wishes::{self, Term, Wish};
     use shared::json::{self, Value};
+
+    fn recommend(ranked: &[Judged]) -> (Option<usize>, String) {
+        super::recommend(ranked, None, REASON_MAX)
+    }
 
     fn release(hash: char, name: &str, gb: f64, cached: bool) -> (Release, Option<Look>) {
         let resolution = ["2160p", "1080p"].into_iter().find(|r| name.contains(r));
@@ -139,13 +167,16 @@ mod tests {
         let prefs = json::parse(prefs)
             .and_then(|v| Prefs::from_json(&v))
             .unwrap();
+        let wishes = wishes::all(&prefs, &[]);
         let title = Title {
             language: "English".into(),
             runtime: 150,
         };
         let releases = releases.into_iter();
-        let mut all: Vec<Judged> = releases.map(|(r, l)| judge(r, l, &prefs, &title)).collect();
-        rank(&mut all);
+        let mut all: Vec<Judged> = releases
+            .map(|(r, l)| judge(r, l, &wishes, &title))
+            .collect();
+        rank(&mut all, None);
         all
     }
 
@@ -232,6 +263,73 @@ mod tests {
         let tall = judged(r#"{"w":3840,"h":2160}"#, Some(1.78));
         assert_eq!(tall.checks[0].state, State::Labelled);
         assert_eq!(tall.checks[0].note, "Labelled IMAX, one frame 1.78:1");
+    }
+
+    /// How one release of a film of two and a half hours meets one wish.
+    fn state(name: &str, gb: f64, term: Term, refused: bool) -> State {
+        let title = Title {
+            language: "English".into(),
+            runtime: 150,
+        };
+        let wish = Wish::new(term, refused, true);
+        judge(release('a', name, gb, true).0, None, &[wish], &title).checks[0].state
+    }
+
+    #[test]
+    fn names_are_read_for_what_was_typed() {
+        use State::{Labelled, Unknown, Unmet};
+        let web = "Film.2014.2160p.WEB.H265.DDP5.1";
+        for (name, term, refused, wanted) in [
+            (web, Term::WebDl, true, Unmet),
+            (
+                "Charlottes.Web.2014.1080p.BluRay",
+                Term::WebDl,
+                true,
+                Labelled,
+            ),
+            ("Film.1080p.WEBRip", Term::WebDl, true, Unmet),
+            ("Film.2160p.BluRay.REMUX", Term::BluRay, false, Labelled),
+            ("Film.EXTENDED.1080p", Term::Extended, false, Labelled),
+            ("Film.EXTENDED.1080p", Term::Theatrical, false, Unmet),
+            (web, Term::Extended, false, Unmet),
+            // Most Dolby Vision has HDR10 in it.
+            ("Film.2160p.DV.HDR10", Term::Hdr10, false, Labelled),
+            ("Film.2160p.DV.HDR10", Term::Hdr10, true, Labelled),
+            ("Film.2160p.DV.HDR10", Term::Hdr, true, Unmet),
+            // What a name leaves open isn't taken for a no.
+            (web, Term::Spoken("Hindi".into()), true, Labelled),
+            (
+                "Film.MULTi.1080p",
+                Term::Spoken("Hindi".into()),
+                true,
+                Unknown,
+            ),
+            ("Film.BluRay", Term::Resolution("4K"), true, Unknown),
+        ] {
+            let got = state(name, 20.0, term.clone(), refused);
+            assert_eq!(got, wanted, "{name} {term:?} {refused}");
+        }
+    }
+
+    #[test]
+    fn a_bitrate_worked_out_from_the_size_decides_unless_it_is_close() {
+        // 20 GB in 150 minutes is 19.1 Mb/s.
+        let by_size = |least| state("Film.1080p", 20.0, Term::MinMbps(least), false);
+        assert_eq!(by_size(15.0), State::Labelled);
+        assert_eq!(by_size(19.3), State::Unknown);
+        assert_eq!(by_size(25.0), State::Unmet);
+    }
+
+    #[test]
+    fn a_blown_up_picture_comes_after_a_real_one() {
+        let all = ranked(
+            vec![
+                release('a', "Film.2160p.AI.Upscaled.x265", 15.0, true),
+                release('b', "Film.1080p.BluRay", 14.0, true),
+            ],
+            "{}",
+        );
+        assert_eq!(order(&all), "ba");
     }
 
     #[test]

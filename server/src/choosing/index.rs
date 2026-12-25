@@ -194,6 +194,23 @@ fn bytes(number: &str, unit: &str) -> u64 {
 }
 
 impl Release {
+    /// A file somebody has already, as far as its name and size tell.
+    pub fn owned(hash: &str, filename: &str, size_bytes: u64) -> Release {
+        let (resolution, hdr) = quality(filename);
+        Release {
+            hash: hash.trim().to_ascii_lowercase(),
+            title: filename.into(),
+            filename: filename.into(),
+            resolution: resolution.into(),
+            hdr,
+            size_text: String::new(),
+            size_bytes,
+            seeders: 0,
+            source: String::new(),
+            cached: true,
+        }
+    }
+
     pub fn to_json(&self) -> Value {
         let mut o = Value::obj();
         o.push("hash", self.hash.as_str());

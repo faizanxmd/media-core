@@ -26,6 +26,9 @@
 - A TorBox file that TMDB doesn't know is looked up again after a minute, then ever less often, down to once a day. Before, TMDB and DeepSeek were asked about it again and again, as often as every half minute.
 - Web manager: a release listed as 30 GB now meets "Under 30 GB". It was counted as 32.2 GB before.
 - Keeping a TorBox film on the server no longer stalls while other films fill the space set aside for streaming.
+- Web manager: what you type when looking for a release now counts as a rule. The server itself checks every release against it: sizes from and to, bitrate ("at least 20 Mbps"), picture, sound, language, the cut, what you don't want ("no remux"), and "the smallest". "Prefer" and "if possible" stay wishes. What it can't check it tells you.
+- Web manager: DeepSeek only reads the words you type. It no longer sees or picks releases, so it can't recommend one that breaks your rules or say that nothing fits when something does. When it can't be reached, the server reads the words by itself.
+- `POST /api/releases/find` says how it read a `note` in `asked` (`rules`, `order`, `unsupported`, `source`, `notice`). `ai_analyzed` and the AI's `pick`, `summary` and `warn` are gone. In `POST /api/releases/interpret`, what is plainly asked for ("4K") is now required, not preferred.
 - Playback health no longer counts a film from the server's own disk as a TorBox film when it is played over plain HTTP.
 - Pressing Play before the server has said where it sends films from now asks it first, and says so plainly when it doesn't answer. Before, the player tried an address that can't work.
 - The TV empty library screen now directs you to add a title on the server website.

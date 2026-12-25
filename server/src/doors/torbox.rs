@@ -2,7 +2,6 @@
 
 use crate::app::App;
 use crate::choosing::finding;
-use crate::choosing::instructions::understand;
 use crate::choosing::preferences::{valid_key, Prefs, CRITERIA};
 use crate::doors::ask::{done_with, map, refuse, say, say_value, Answer, Ask, Refusal};
 use crate::saving::jobs::Job;
@@ -143,9 +142,9 @@ pub fn find(ask: &Ask) -> Answer {
 /// without it (switched off, not set up or failing) a local reader does the job.
 pub fn interpret(ask: &Ask) -> Answer {
     let b = ask.json()?;
-    let ai = ask.app.ai_that_may_read();
-    let ai = ai.map(|ai| move |prompt: &str, text: &str| ai.ask(prompt, text, 512, 20));
-    say_value(&understand(b.s("text"), ai).to_json())
+    let readings = &ask.app.choosing.readings;
+    let understood = readings.read(b.s("text"), ask.app.ai_that_may_read());
+    say_value(&understood.to_json())
 }
 
 pub fn prefs(ask: &Ask) -> Answer {
