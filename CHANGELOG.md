@@ -1,6 +1,8 @@
 # Changelog
 
 ## [Unreleased]
+
+## [2.1.0] - 2026-12-26
 - The server's page is a new Web Manager. Films and series are a wall of posters, and search finds both what is here and what isn't. A title's page shows its releases as dots, by kind and bitrate, with filters and a line to write what you want. You add one with Get and delete with a few seconds to undo. Allowing devices, downloads and warnings are under Notifications, and preferences, storage, devices, connections and the system under Settings.
 - The manager you know stays at `/old`, with a link at the foot of every new page. Release preferences for one title, "Fix match", linking progress and playback health are there. Old links and bookmarks open the same page in the new manager.
 - Old manager: opening Devices by its address no longer says "No paired devices" for the first few seconds.
