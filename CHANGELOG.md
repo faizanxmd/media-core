@@ -17,6 +17,7 @@
 - Web manager: with DeepSeek switched off, the names of TorBox files are no longer sent to it either.
 - Web manager: a release listed as 30 GB now meets "Under 30 GB". It was counted as 32.2 GB before.
 - Keeping a TorBox film on the server no longer stalls while other films fill the space set aside for streaming.
+- Web manager: the AI can no longer recommend a release that fails or isn't known to meet one of your requirements, such as a 68 GB file when 4 GB is the most. The best release that does meet them is recommended instead, or none.
 - Playback health no longer counts a film from the server's own disk as a TorBox film when it is played over plain HTTP.
 - Pressing Play before the server has said where it sends films from now asks it first, and says so plainly when it doesn't answer. Before, the player tried an address that can't work.
 - The TV empty library screen now directs you to add a title on the server website.

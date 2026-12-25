@@ -4,7 +4,7 @@
 
 use crate::ai::Ai;
 use crate::app::App;
-use crate::choosing::advising::recommend;
+use crate::choosing::advising::{reason_for, recommend};
 use crate::choosing::ai_choice::{self, in_its_words, left_out, Opinion, Wanted};
 use crate::choosing::index::Release;
 use crate::choosing::judging::{judge, rank, Judged, Title};
@@ -99,7 +99,7 @@ pub fn find(app: &App, tb: &TorBox, asked: &Value) -> Result<Value, Refused> {
     o.push("probed", seen);
     o.push("total", ranked.len());
     match opinion {
-        Some(opinion) => advise_as_the_ai(&mut o, &ranked, &opinion),
+        Some(opinion) => advise_as_the_ai(&mut o, &ranked, &opinion, search.current),
         None => {
             let (best, why) = recommend(&ranked);
             let listed = ranked.iter().take(LISTED).map(Judged::to_json);
@@ -170,21 +170,49 @@ fn worth_a_look(ranked: &[Judged], opinion: Option<&Opinion>) -> Vec<Release> {
         .collect()
 }
 
-fn advise_as_the_ai(o: &mut Value, ranked: &[Judged], opinion: &Opinion) {
-    let order = opinion.order(ranked);
-    let is_best = |(j, _): &(&Judged, _)| Some(&j.release.hash) == opinion.recommended.as_ref();
-    let reason = match (opinion.reason.as_str(), opinion.keep_current) {
-        ("", true) => "Your current copy already matches your preferences.",
-        ("", false) => "Best match among available releases.",
-        (reason, _) => reason,
+/// The AI's advice, as far as it keeps to what is required. Where it doesn't, the best of the
+/// others is recommended, or none.
+fn advise_as_the_ai(o: &mut Value, ranked: &[Judged], opinion: &Opinion, current: Option<&Value>) {
+    let mut order = opinion.order(ranked);
+    order.truncate(LISTED);
+    let will_do = |(j, said): &(&Judged, _)| j.eligible() && !left_out(*said);
+    let chosen = opinion.recommended.as_ref();
+    let chosen = chosen.and_then(|hash| {
+        let is_it = |one: &(&Judged, _)| one.0.release.hash == *hash && will_do(one);
+        order.iter().position(is_it)
+    });
+    let fails = |hash: &str| {
+        let is_it = |j: &&Judged| j.release.hash.eq_ignore_ascii_case(hash);
+        ranked.iter().find(is_it).is_some_and(Judged::excluded)
     };
-    let listed = order.iter().take(LISTED).map(|(j, said)| match said {
+    let keep_current = opinion.keep_current && current.is_some_and(|c| !fails(c.s("hash").trim()));
+    let wants_none = !opinion.keep_current && opinion.recommended.is_none();
+
+    let said = opinion.reason.as_str();
+    let (best, reason) = if keep_current || chosen.is_some() || (wants_none && !said.is_empty()) {
+        let reason = match said {
+            "" if keep_current => "Your current copy already matches your preferences.",
+            "" => "Best match among available releases.",
+            said => said,
+        };
+        (chosen, reason.to_string())
+    } else {
+        let best = order.iter().position(will_do);
+        let reason = match best {
+            None if ranked.iter().any(Judged::eligible) => {
+                "Nothing here fits what you asked for.".into()
+            }
+            _ => reason_for(best.map(|i| order[i].0), ranked),
+        };
+        (best, reason)
+    };
+    let listed = order.iter().map(|(j, said)| match said {
         Some(said) => in_its_words(j, said),
         None => j.to_json(),
     });
     o.push("ai_analyzed", true);
-    o.push("recommended", order.iter().position(is_best));
-    o.push("keep_current", opinion.keep_current);
+    o.push("recommended", best);
+    o.push("keep_current", keep_current);
     o.push("reason", reason);
     o.push("releases", listed.collect::<Vec<_>>());
 }

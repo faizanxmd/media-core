@@ -11,11 +11,16 @@ pub const REASON_MAX: usize = 120;
 /// The place of the best release in `ranked`, if any will do, and the reason.
 pub fn recommend(ranked: &[Judged]) -> (Option<usize>, String) {
     let best = ranked.iter().position(Judged::eligible);
+    (best, reason_for(best.map(|i| &ranked[i]), ranked))
+}
+
+/// Why `best` is the one to take of `ranked`, or why there is none.
+pub fn reason_for(best: Option<&Judged>, ranked: &[Judged]) -> String {
     let why = match best {
-        Some(i) => why_this(&ranked[i], ranked),
+        Some(best) => why_this(best, ranked),
         None => why_none(ranked),
     };
-    (best, cap(&why, REASON_MAX))
+    cap(&why, REASON_MAX)
 }
 
 /// Names what is required that most releases don't have.

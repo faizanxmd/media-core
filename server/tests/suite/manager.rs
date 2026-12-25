@@ -181,13 +181,18 @@ fn deepseek(_: &str, path: &str, input: &str) -> Option<String> {
     } else {
         content
     };
+    Some(ai_says(content))
+}
+
+/// What DeepSeek sends when `content` is what its AI wrote.
+fn ai_says(content: &str) -> String {
     let mut msg = Value::obj();
     msg.push("content", content);
     let mut choice = Value::obj();
     choice.push("message", msg);
     let mut root = Value::obj();
     root.push("choices", Value::Arr(vec![choice]));
-    Some(root.to_json())
+    root.to_json()
 }
 
 struct Setup {
@@ -199,10 +204,14 @@ struct Setup {
 }
 
 fn setup_with(torbox_answer: Arc<Answer>) -> Setup {
+    setup_with_ai(torbox_answer, Arc::new(deepseek))
+}
+
+fn setup_with_ai(torbox_answer: Arc<Answer>, ai_answer: Arc<Answer>) -> Setup {
     let tm = Fake::start(Arc::new(tmdb));
     let ti = Fake::start(Arc::new(torrentio));
     let tb = Fake::start(torbox_answer);
-    let ai = Fake::start(Arc::new(deepseek));
+    let ai = Fake::start(ai_answer);
     let lib = Library::new();
     lib.add("clip.mkv", "Movies/Arrival (2016)/Arrival (2016).mkv");
     lib.add("clip.mkv", "Movies/Sicario (2015)/Sicario (2015).mkv");
@@ -556,6 +565,125 @@ fn a_release_is_as_big_as_the_index_says() {
     let checks = r.get("checks").unwrap().arr();
     let size = checks.iter().find(|c| c.s("label") == "Under 21 GB");
     assert_eq!(size.unwrap().s("state"), "confirmed", "{}", r.to_json());
+}
+
+/// Searches with an AI that answers `said`, where `@` and the start of a release's hash stand
+/// for the number it was shown under.
+fn find_when_the_ai_says(searches: &[(&str, &str)], check: impl Fn(usize, &Value)) {
+    let said = Arc::new(Mutex::new(String::new()));
+    let now = said.clone();
+    let ai = move |_: &str, _: &str, input: &str| {
+        let asked = shared::json::parse(input).ok()?;
+        let question = asked.get("messages")?.arr().last()?.s("content");
+        let question = shared::json::parse(question).ok()?;
+        let mut answer = now.lock().unwrap().clone();
+        for c in question.get("candidates")?.arr() {
+            let name = match c.n("size_gb") as i64 {
+                78 => "@remux",
+                21 => "@imax",
+                7 => "@1080",
+                _ => "@french",
+            };
+            answer = answer.replace(name, &c.n("i").to_string());
+        }
+        Some(ai_says(&answer))
+    };
+    let s = setup_with_ai(Arc::new(torbox), Arc::new(ai));
+    for (i, (wanted, answer)) in searches.iter().enumerate() {
+        *said.lock().unwrap() = answer.to_string();
+        let asked = format!(r#"{{"kind":"movie","tmdb":329865,"probe":false,{wanted}}}"#);
+        let found = find(s.http.addr(), &asked);
+        assert_eq!(found.get("ai_analyzed").and_then(Value::bool), Some(true));
+        // Whatever is recommended, all of them can still be looked through.
+        assert_eq!(found.get("releases").unwrap().arr().len(), 4);
+        check(i, &found);
+    }
+}
+
+/// The hash of what is recommended, or "".
+fn recommended(found: &Value) -> &str {
+    let place = found.get("recommended").and_then(Value::num);
+    place.map_or("", |i| {
+        found.get("releases").unwrap().arr()[i as usize].s("hash")
+    })
+}
+
+fn at_most(gb: u32, required: bool) -> String {
+    format!(r#""prefs":{{"size":{{"value":"max","param":"{gb}","required":{required}}}}}"#)
+}
+
+#[test]
+fn the_ai_cannot_recommend_what_fails_a_requirement() {
+    let (four, ten) = (at_most(4, true), at_most(10, true));
+    let atmos = r#""prefs":{"audio":{"value":"atmos","required":true}}"#;
+    let remux = r#"{"recommended":@remux,"reason":"The AI's.","items":[{"i":@remux,"pick":"Best overall"},{"i":@1080}]}"#;
+    let unknown = r#"{"recommended":99,"reason":"The AI's.","items":[{"i":@remux}]}"#;
+    let own_exclusion = r#"{"recommended":@french,"reason":"The AI's.","items":[{"i":@french,"exclude":true},{"i":@imax}]}"#;
+    let unsure = r#"{"recommended":@1080,"reason":"The AI's.","items":[{"i":@1080}]}"#;
+    let all_out =
+        r#"{"recommended":@1080,"reason":"The AI's.","items":[{"i":@1080,"exclude":true}]}"#;
+    let searches = [
+        (&*four, remux, "", "No release meets Under 4 GB."),
+        (&*four, unknown, "", "No release meets Under 4 GB."),
+        (&*ten, remux, H_1080, "1080p WEB-DL, instant."),
+        (&*ten, unknown, H_1080, "1080p WEB-DL, instant."),
+        (r#""note":"x""#, own_exclusion, H_IMAX, "4K Dolby Vision"),
+        // Nobody knows whether it has Atmos: that isn't enough for a requirement.
+        (atmos, unsure, H_IMAX, "4K Dolby Vision"),
+        // The only one that meets the requirement is one the AI rules out.
+        (&*ten, all_out, "", "Nothing here fits"),
+    ];
+    let asked: Vec<_> = searches.iter().map(|s| (s.0, s.1)).collect();
+    find_when_the_ai_says(&asked, |i, found| {
+        assert_eq!(recommended(found), searches[i].2, "{i}: {}", reason(found));
+        assert!(
+            reason(found).starts_with(searches[i].3),
+            "{i}: {}",
+            reason(found)
+        );
+    });
+}
+
+#[test]
+fn what_the_ai_may_recommend_stays_its_choice() {
+    let (four_at_best, thirty) = (at_most(4, false), at_most(30, true));
+    let remux = r#"{"recommended":@remux,"reason":"The AI's.","items":[{"i":@remux}]}"#;
+    // Not what the server would take, and not among the items either.
+    let smaller = r#"{"recommended":@1080,"reason":"The AI's.","items":[{"i":@imax}]}"#;
+    let none = r#"{"recommended":null,"reason":"The AI's.","items":[{"i":@imax}]}"#;
+    let searches = [
+        (&*four_at_best, remux, H_REMUX),
+        (&*thirty, smaller, H_1080),
+        (&*thirty, none, ""),
+    ];
+    let asked: Vec<_> = searches.iter().map(|s| (s.0, s.1)).collect();
+    find_when_the_ai_says(&asked, |i, found| {
+        assert_eq!(recommended(found), searches[i].2, "{i}");
+        assert_eq!(reason(found), "The AI's.", "{i}");
+    });
+}
+
+#[test]
+fn the_current_copy_is_not_kept_when_it_fails_a_requirement() {
+    let keep = r#"{"recommended":null,"keep_current":true,"reason":"Keep it.","items":[{"i":@remux},{"i":@1080}]}"#;
+    let have = |hash: &str| format!(r#""current":{{"hash":"{hash}"}},{}"#, at_most(10, true));
+    let (too_big, fits, unlisted) = (have(H_REMUX), have(H_1080), have(""));
+    let none = at_most(10, true);
+    let searches = [
+        (&*too_big, false, H_1080),
+        (&*fits, true, ""),
+        // A copy that isn't among the releases can't be judged here.
+        (&*unlisted, true, ""),
+        // There is no copy to keep.
+        (&*none, false, H_1080),
+    ];
+    let asked: Vec<_> = searches.iter().map(|s| (s.0, keep)).collect();
+    find_when_the_ai_says(&asked, |i, found| {
+        let kept = found.get("keep_current").and_then(Value::bool);
+        assert_eq!(kept, Some(searches[i].1), "{i}");
+        assert_eq!(recommended(found), searches[i].2, "{i}");
+        assert_eq!(reason(found) == "Keep it.", searches[i].1, "{i}");
+    });
 }
 
 #[test]

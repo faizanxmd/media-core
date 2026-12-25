@@ -46,6 +46,7 @@ pub struct Opinion {
     pub picks: Vec<(String, Value)>,
     pub recommended: Option<String>,
     pub keep_current: bool,
+    /// Empty when it gave none, or recommends something it was never shown.
     pub reason: String,
 }
 
@@ -173,12 +174,15 @@ fn read(said: &Value, shown: &[&Judged]) -> Option<Opinion> {
     }
     let yes = |k| said.get(k).and_then(Value::bool) == Some(true);
     let keep_current = yes("keep_current");
-    let recommended = hash(said.get("recommended")).filter(|_| !keep_current);
+    let named = said.get("recommended").filter(|_| !keep_current);
+    let recommended = hash(named);
+    let made_up = recommended.is_none() && named.is_some_and(|v| !matches!(v, Value::Null));
+    let reason = if made_up { "" } else { said.s("reason") };
     (!picks.is_empty()).then(|| Opinion {
         picks,
         recommended,
         keep_current,
-        reason: cap(said.s("reason"), REASON_MAX),
+        reason: cap(reason, REASON_MAX),
     })
 }
 
