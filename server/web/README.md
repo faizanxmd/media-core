@@ -1,6 +1,8 @@
 # The new Web Manager
 
-The manager in its [approved design](../src/doors/web/redesign/README.md), made one page at a time. The server hands it out at `/new`; the manager at `/` stays the one in use until this one can do everything. So far there is **Films**. A poster, Search, Notifications and Settings open in the manager in use, and so does signing in.
+The manager in its [approved design](../src/doors/web/redesign/README.md), made one page at a time. The server hands it out at `/new`; the manager at `/` stays the one in use until this one can do everything. So far there are **Films** and **Search**. A title, Notifications and Settings open in the manager in use, and so does signing in.
+
+Search looks through the films here at once and asks TMDB by name once the typing rests. It never asks the server's AI (`kind=smart`).
 
 It is Svelte, TypeScript and plain CSS. `npm run build` leaves plain files in `dist`, which are kept in git and built into the server (`../src/doors/web_page.rs`), so building or running the server needs no Node.
 

@@ -2,9 +2,21 @@
   import type { Attachment } from 'svelte/attachments';
   import { posterUrl, withKey, type Title } from './library.ts';
 
-  let { film, key }: { film: Title; key: string } = $props();
+  interface Props {
+    film: Pick<Title, 'title' | 'year' | 'poster'>;
+    key: string;
+    /** The name stands under the poster already. */
+    captioned?: boolean;
+    sizes?: string;
+  }
+  let {
+    film,
+    key,
+    captioned = false,
+    sizes = '(max-width: 640px) 31vw, (max-width: 1180px) 23vw, 202px',
+  }: Props = $props();
 
-  // Drawn anew for each picture (`{#key}` in Films), so how it starts is all it needs to know.
+  // Drawn anew for each picture (`{#key}` where it is used), so how it starts is all it needs to know.
   // svelte-ignore state_referenced_locally
   let picture = $state<'coming' | 'here' | 'missing'>(film.poster ? 'coming' : 'missing');
 
@@ -43,7 +55,9 @@
 </script>
 
 <span class="poster">
-  <span class={picture === 'missing' ? 'name' : 'hid'}><b>{film.title}</b> {film.year || ''}</span>
+  {#if !captioned}
+    <span class={picture === 'missing' ? 'name' : 'hid'}><b>{film.title}</b> {film.year || ''}</span>
+  {/if}
   {#if film.poster && picture !== 'missing'}
     {#if key}
       <img class={picture} alt="" {onload} {onerror} {@attach fetched(film.poster)} />
@@ -52,7 +66,7 @@
         class={picture}
         alt=""
         loading="lazy"
-        sizes="(max-width: 640px) 31vw, (max-width: 1180px) 23vw, 202px"
+        {sizes}
         srcset="{posterUrl(film.poster, 342)} 342w, {posterUrl(film.poster, 500)} 500w"
         src={posterUrl(film.poster, 342)}
         {onload}

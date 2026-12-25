@@ -615,6 +615,7 @@ fn the_new_web_manager_stands_beside_the_one_in_use() {
             "{part}"
         );
     }
+    assert_eq!(get(a, "/new?q=low%20tide", None).text(), page);
     assert_eq!(get(a, "/new/nothing.js", None).status, 404);
     assert!(!get(a, "/", None).text().contains("/new"));
     assert_eq!(get(a, "/api/v2/library", None).status, 401);

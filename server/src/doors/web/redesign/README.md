@@ -19,7 +19,7 @@ Open `page.html` in a browser. `page.html#check` clicks through every page and p
 
 Read the page being replaced first (`titles.js`, `title.js`, `releases.js`, `manage.js`, `settings.js` in the folder above). It handles cases this design skips. `sample.js` describes the data each page needs and goes away at the end.
 
-1. Films (`/api/v2/library`, done) and search (`/api/tmdb/search`).
+1. Films (`/api/v2/library`) and search (`/api/tmdb/search`). Done.
 2. A title's page (`/api/v2/title/{id}`, `/api/tmdb/details`) and its releases (`/api/releases/find`, `interpret`, `prefs`).
 3. Its actions: get (`/api/torbox/grab`, `add`), switch (`/api/v2/editions/default`), save (`/api/torbox/download`), remove from the server (`/api/v2/files/remove-local`), delete (`/api/library/delete`, `/api/torbox/delete`), wrong film (`/api/library/match`), progress (`/api/jobs`).
 4. Series: seasons, episodes and whole-season packs (`/api/torbox/discover`).
@@ -28,7 +28,7 @@ Read the page being replaced first (`titles.js`, `title.js`, `releases.js`, `man
 
 ## Still to decide
 
-- **Waiting and failing.** Films has its waiting, failing and empty states. Finding releases takes seconds, and TorBox, TMDB or the server can be down. The other pages have no waiting or error state yet.
+- **Waiting and failing.** Films and search have their waiting, failing and empty states. Finding releases takes seconds, and TorBox, TMDB or the server can be down. The other pages have no waiting or error state yet.
 - **Undo.** The server deletes at once. The request has to wait until Undo is over, also when the page is closed first.
 - **Checking files.** The server answers quickly, then reads a few files and may change its suggestion. A row must not move just as you click it.
 - **Page colour.** Something has to pick it from the poster, dark enough for light text.

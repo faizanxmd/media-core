@@ -1,8 +1,12 @@
 // The library as the server tells it (`/api/v2/library`), and which of it stands on the shelf.
 
-/** What this page reads of a title. */
+export type Kind = 'movie' | 'show';
+
+/** What these pages read of a title. */
 export interface Title {
   id: string;
+  kind?: Kind;
+  tmdb_id?: number;
   title: string;
   year?: number;
   /** TMDB's name for the picture, like `/abc.jpg`. Missing until the title is matched. */

@@ -12,6 +12,9 @@
   --d: color-mix(in srgb, #fff 70%, var(--g));
   --s: color-mix(in srgb, #fff 13%, var(--g));
 }
+[hidden] {
+  display: none !important;
+}
 * {
   box-sizing: border-box;
   margin: 0;
@@ -40,6 +43,27 @@ h2 {
   letter-spacing: -0.03em;
   word-spacing: 0.06em;
   line-height: 0.95;
+}
+/* Posters in rows. */
+.wall {
+  display: grid;
+  grid-template-columns: repeat(6, 1fr);
+  gap: 20px;
+  padding: 20px 0 64px;
+  list-style: none;
+}
+/* Places kept for what is coming. A quick answer shows none first. */
+.waiting {
+  animation: appear 0.3s 0.25s both;
+}
+.waiting i {
+  aspect-ratio: 2/3;
+  background: var(--s);
+}
+@keyframes appear {
+  from {
+    opacity: 0;
+  }
 }
 header,
 main {
@@ -80,5 +104,16 @@ main {
   }
   h2 {
     font-size: 26px;
+  }
+  .wall {
+    grid-template-columns: repeat(4, 1fr);
+    gap: 14px;
+    padding-top: 8px;
+  }
+}
+@media (max-width: 640px) {
+  .wall {
+    grid-template-columns: repeat(3, 1fr);
+    gap: 10px;
   }
 }
