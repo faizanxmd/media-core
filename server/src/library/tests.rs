@@ -1,4 +1,4 @@
-use super::model::StorageLocation;
+use super::model::{StorageLocation, STEPS};
 use super::progress::{apply_report, states_by_title, title_summary, TitleWatch};
 use super::store::*;
 use super::*;
@@ -214,6 +214,34 @@ fn title_edition_file_location_crud_and_foreign_keys() {
     assert!(lib.get_edition(&e.id).unwrap().is_none());
     assert!(lib.get_file(&f.id).unwrap().is_none());
     assert!(lib.locations(&f.id).unwrap().is_empty());
+}
+
+/// A wrong index makes no wrong answer, only a slow one, so the work is counted.
+#[test]
+fn one_shows_episodes_cost_the_same_in_a_big_library() {
+    let work = |shows: i32| {
+        let lib = Library::open_in_memory().unwrap();
+        let c = lib.lock();
+        let mut season = None;
+        for n in 0..shows {
+            let show = NewTitle::new(TitleKind::Show, &format!("Show {n}"), 2019);
+            let show = insert_title(&c, &show).unwrap();
+            let s = ensure_season(&c, &show, 1).unwrap();
+            for e in 1..=5 {
+                ensure_episode(&c, &s, e, "An Episode").unwrap();
+            }
+            season = Some(s);
+        }
+        let season = season.unwrap();
+        let show = season.parent_id.clone().unwrap();
+        STEPS.set(0);
+        assert_eq!(episodes_of(&c, &show).unwrap().len(), 5);
+        assert_eq!(episodes_of(&c, &season.id).unwrap().len(), 5);
+        ensure_episode(&c, &season, 3, "An Episode").unwrap();
+        STEPS.get()
+    };
+    let (small, big) = (work(5), work(200));
+    assert!(big < small * 2, "{small} steps, and {big} in a big library");
 }
 
 fn sample_library(root: &Path) {

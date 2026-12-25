@@ -131,7 +131,16 @@ impl<'r, 's> Cells<'r, 's> {
 pub(super) fn many<T: Stored>(c: &Connection, rest: &str, with: impl Params) -> Result<Vec<T>> {
     let mut st = c.prepare_cached(&format!("SELECT {} FROM {} {rest}", T::COLUMNS, T::TABLE))?;
     let rows = st.query_map(with, |r| T::read(&mut Cells::of(r)))?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    let rows = rows.collect::<rusqlite::Result<_>>()?;
+    #[cfg(test)]
+    STEPS.set(STEPS.get() + st.reset_status(rusqlite::StatementStatus::VmStep));
+    Ok(rows)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How much work SQLite did for `many` on this thread, in steps.
+    pub(super) static STEPS: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
 }
 
 /// The first of them, if there is any.
