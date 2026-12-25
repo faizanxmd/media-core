@@ -108,15 +108,24 @@ jobs:
           path: ~/.gradle/caches/build-cache-1
           key: gradle-build-check-${{ github.sha }}
           restore-keys: gradle-build-check-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: android-check
-      - name: Rust for Core Player
-        # the runner has rustup and the NDK (ANDROID_NDK_HOME); player/android/build.sh does the rest
-        run: rustup target add aarch64-linux-android
       - name: Compile (no signing, nothing published)
         working-directory: apps/android
-        run: ./gradlew --no-daemon --parallel --build-cache -Dorg.gradle.jvmargs=-Xmx6g --stacktrace -Pabis=arm64-v8a :common:testDebugUnitTest :common:compileDebugKotlin :tv:compileDebugKotlin :phone:compileDebugKotlin
+        # The player's library is for packaging only: android-player builds it.
+        run: ./gradlew --no-daemon --parallel --build-cache -Dorg.gradle.jvmargs=-Xmx6g --stacktrace -x :player:buildRust :common:testDebugUnitTest :common:compileDebugKotlin :tv:compileDebugKotlin :phone:compileDebugKotlin
+
+  # The player as the phone loads it (the runner has rustup and the NDK).
+  android-player:
+    needs: changes
+    if: needs.changes.outputs.android == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: android-player
+      - run: rustup target add aarch64-linux-android
+      - run: player/android/build.sh --debug --abi arm64-v8a
 
   lint:
     runs-on: ubuntu-24.04
