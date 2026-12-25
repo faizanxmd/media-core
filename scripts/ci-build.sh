@@ -18,8 +18,9 @@ publish() {
   gh run download "$1" -p 'apks*' -D "$tmp" # a folder for each app
   mkdir -p "$OUT"
   for n in media-core media-core-phone; do
-    from=$(find "$tmp" -name "$n.apk" -printf '%h')
+    from=$(find "$tmp" -name "$n.apk")
     [ -n "$from" ] || continue
+    from=${from%/*}
     # the APK first: the version file is what makes the apps offer it
     cp "$from/$n.apk" "$OUT/$n.apk.tmp" && mv "$OUT/$n.apk.tmp" "$OUT/$n.apk"
     cp "$from/$n.json" "$OUT/$n.json.tmp" && mv "$OUT/$n.json.tmp" "$OUT/$n.json"
