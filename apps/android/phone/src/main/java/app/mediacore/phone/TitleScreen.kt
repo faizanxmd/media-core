@@ -137,7 +137,7 @@ fun TitleScreen(nav: Nav, id: String) {
     }
     var details by remember(id) { mutableStateOf(false) }
     var fixing by remember(id) { mutableStateOf(false) }
-    var deleting by remember(id) { mutableStateOf(false) }
+    var deleting by remember(id) { mutableStateOf<List<String>?>(null) } // asks before deleting: what else would go
     var dropping by remember(id) { mutableStateOf<Pair<Item, Boolean>?>(null) } // an offline copy to take back, and whether it is complete
     var offlineBump by remember(id) { mutableIntStateOf(0) } // wakes the download watchers after a change
     var season by remember(main.id) {
@@ -161,7 +161,17 @@ fun TitleScreen(nav: Nav, id: String) {
             Head(
                 nav, main, target, show, allWatched, offlineBump,
                 onPlay = play, onWatched = { setWatched(!allWatched) }, onDetails = { details = true },
-                onOffline = onOffline, onFix = { fixing = true }, onDelete = { deleting = true },
+                onOffline = onOffline, onFix = { fixing = true },
+                onDelete = {
+                    scope.launch {
+                        try {
+                            val also = Api.get("/api/library/delete?id=${main.id}").optJSONArray("also")
+                            deleting = List(also?.length() ?: 0) { also!!.getString(it) }
+                        } catch (e: Exception) {
+                            Toast.makeText(ctx, e.message ?: Api.unreachable, Toast.LENGTH_LONG).show()
+                        }
+                    }
+                },
             )
         }
         if (show && main.seasons.isNotEmpty()) {
@@ -187,14 +197,15 @@ fun TitleScreen(nav: Nav, id: String) {
         nav.refresh++
         scope.launch { load() }
     }
-    if (deleting) ConfirmSheet(
+    deleting?.let { also -> ConfirmSheet(
         "Delete ${main.displayTitle}?",
-        "This removes its files from ${Api.name}'s disk, for every device. It can't be undone.",
-        "Delete from disk",
+        if (also.isEmpty()) "It goes for every device."
+        else "It came as one download with ${also.joinToString(", ")}. Deleting it deletes that too.",
+        "Delete",
         onConfirm = {
             scope.launch {
                 try {
-                    Api.post("/api/library/delete", JSONObject().put("id", main.id))
+                    Api.post("/api/library/delete", JSONObject().put("id", main.id).put("also", also.isNotEmpty()))
                     nav.titles.remove(id)
                     nav.refresh++
                     Toast.makeText(ctx, "${main.displayTitle} deleted", Toast.LENGTH_SHORT).show()
@@ -204,8 +215,8 @@ fun TitleScreen(nav: Nav, id: String) {
                 }
             }
         },
-        onDismiss = { deleting = false },
-    )
+        onDismiss = { deleting = null },
+    ) }
     dropping?.let { (it, done) -> DropCopySheet(it, done, scope, onDropped = { offlineBump++ }) { dropping = null } }
 }
 
@@ -248,7 +259,7 @@ private fun Head(
                             }
                             if (nav.admin) {
                                 DropdownMenuItem(text = { Text("Fix match", style = Type.Label) }, onClick = { menu = false; onFix() })
-                                DropdownMenuItem(text = { Text("Delete from disk", style = Type.Label, color = Red) }, onClick = { menu = false; onDelete() })
+                                DropdownMenuItem(text = { Text("Delete", style = Type.Label, color = Red) }, onClick = { menu = false; onDelete() })
                             }
                         }
                     }

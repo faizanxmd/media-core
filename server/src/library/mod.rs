@@ -8,6 +8,7 @@
 //!   database too; `old_files` brings in what older servers kept beside it.
 //! - `store` keeps titles, editions, files and places; `progress` where each person got to,
 //!   and `profiles` who there is.
+//! - `letting_go` takes out what was deleted.
 //! - `for_apps` shows it all to the apps, `for_manager` to the manager's page.
 //!
 //! The model is `Title → Edition → File → StorageLocation`:
@@ -41,6 +42,7 @@ pub mod profiles;
 pub mod tmdb;
 
 mod gather;
+mod letting_go;
 mod local;
 mod model;
 mod old_files;
@@ -51,6 +53,7 @@ mod strips;
 
 pub use for_apps::{AppId, Found};
 pub use gather::{SyncReport, TitleHint};
+pub use letting_go::{Bundle, Held};
 pub use local::{Details, Heard, LocalTitle, LocalVideo};
 pub use model::{Edition, MediaFile, StorageKind, StorageLocation, Title, TitleKind};
 pub use old_files::OldFiles;

@@ -1088,7 +1088,7 @@ fn a_film_deleted_from_torbox_leaves_no_ghost_of_its_cached_part() {
         .unwrap();
 
     let removed = lib.prune_torbox_torrent(501).unwrap();
-    assert!(removed.iter().any(|(id, _)| *id == file.id));
+    assert!(removed.contains(&file.id));
     assert!(lib.titles(TitleKind::Movie).unwrap().is_empty());
     // A player that still had it open says what it holds, too late.
     assert!(lib
@@ -1183,7 +1183,7 @@ fn a_title_taken_off_the_list_keeps_where_people_are_in_it() {
     assert!(lib.at_torbox_since(i64::MAX).unwrap().is_empty());
     assert_eq!(lib.at_torbox_since(0).unwrap(), [file.identity_key]);
     assert_eq!(listed(), 1);
-    assert!(lib.forget_title(&film.id).unwrap());
+    lib.let_go(&[], &[film.id]).unwrap();
     assert_eq!(listed(), 0);
     sync(&[]);
     assert_eq!(listed(), 0);
@@ -1200,7 +1200,7 @@ fn a_title_taken_off_the_list_keeps_where_people_are_in_it() {
     sync(&[release(11, one)]);
     let film = lib.titles(TitleKind::Movie).unwrap().remove(0);
     sync(&[]);
-    lib.forget_title(&film.id).unwrap();
+    lib.let_go(&[], &[film.id]).unwrap();
     assert!(lib.titles(TitleKind::Movie).unwrap().is_empty());
 }
 

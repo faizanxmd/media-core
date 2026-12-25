@@ -1,75 +1,53 @@
 
-/* ---------- copies: preferred, save, remove ---------- */
-function fileById(d, id) { for (const e of d.editions) for (const f of e.files || []) if (f.id === id) return [e, f]; return [null, null]; }
+/* ---------- delete ---------- */
+// What was deleted here, by id. Nothing is sent until there is no more Undo.
+const deleting = new Map();
+const still = list => (list || []).filter(x => !deleting.has(x.id));
+// `what` is {id} of a title, season or episode, or {file_id} of one copy. It goes everywhere:
+// TorBox, this server and Titles.
+async function remove(what, name) {
+  try {
+    const { also = [] } = await api('/api/library/delete?' + Object.entries(what).map(([k, v]) => k + '=' + encodeURIComponent(v)).join(''));
+    if (!also.length) return removeSoon(what, name);
+    confirmDo('Delete', `${name} came as one download with ${also.join(', ')}. Deleting it deletes that too.`, () => removeSoon({ ...what, also: true }, name));
+  } catch (err) { fail(err); }
+}
+function removeSoon(what, name) {
+  const id = what.id || what.file_id;
+  if (deleting.has(id)) return;
+  const timer = setTimeout(() => removeNow(id), OFFER_MS);
+  deleting.set(id, { what, timer });
+  toast('Deleted ' + name, { action: 'Undo', onAction: () => {
+    if (deleting.get(id)?.timer !== timer) return;
+    clearTimeout(timer);
+    deleting.delete(id);
+    loadLibrary().catch(fail);
+  } });
+  if (page.name === 'title' && page.data?.t?.id === id) go('titles');
+  titles = still(titles);
+  render();
+}
+async function removeNow(id, keepalive = false) {
+  const it = deleting.get(id);
+  if (!it?.timer) return;
+  clearTimeout(it.timer);
+  it.timer = 0;
+  try { await api('/api/library/delete', 'POST', it.what, { keepalive }); }
+  catch (err) { fail(err); }
+  deleting.delete(id);
+  titleCache.clear();
+  await loadLibrary().catch(fail);
+  loadStrip().catch(() => {});
+}
+// Before something is added: it may be what was just deleted.
+function removeAll(keepalive) { return Promise.all([...deleting.keys()].map(id => removeNow(id, keepalive))); }
+window.addEventListener('pagehide', () => removeAll(true));
+
+/* ---------- copies: preferred, progress ---------- */
 async function afterChange(text) {
   toast(text);
   titleCache.clear();
   await loadLibrary().catch(fail);
-}
-function removeLocal(d, fileId) {
-  const [, f] = fileById(d, fileId);
-  if (!f) return;
-  const last = !hasLoc(f, 'torbox_remote');
-  const others = d.editions.length > 1 ? ' Other copies of the title stay.' : '';
-  confirmDo('Remove server copy', last
-    ? `This is the only copy of ${f.filename}. Removing it deletes ${bytes(f.size)} from the server for good.${others}`
-    : `Frees ${bytes(f.size)} on the server. This copy stays available through TorBox.`,
-  async () => {
-    try { await api('/api/v2/files/remove-local', 'POST', { file_id: f.id, last }); await afterChange('Server copy removed'); loadStrip().catch(() => {}); }
-    catch (err) { fail(err); }
-  });
-}
-function evictFileCache(d, fileId) {
-  const [, f] = fileById(d, fileId);
-  if (!f) return;
-  confirmDo(
-    'Clear cloud cache',
-    `Removes only the local cached parts of ${f.filename} for a cold playback test. Watch progress and library entries are preserved. Refused while the file is playing.`,
-    async () => {
-      try {
-        const r = await api('/api/v2/cache/evict', 'POST', { file_id: f.id, confirm: true });
-        await afterChange(r.evicted ? `Cloud cache cleared (${bytes(r.freed_bytes || 0)} freed)` : 'Cloud cache was already cold');
-      } catch (err) { fail(err); }
-    },
-  );
-}
-function removeTorbox(d, fileId) {
-  const [, f] = fileById(d, fileId);
-  const l = locs(f).find(x => x.kind === 'torbox_remote');
-  if (!l) return;
-  const onSrv = hasLoc(f, 'local_permanent');
-  confirmDo(onSrv ? 'Delete from TorBox' : 'Delete copy', onSrv
-    ? `Deletes the whole TorBox upload for ${f.filename}. Your server copy stays.`
-    : `Deletes the whole TorBox upload for ${f.filename} and removes it from Titles.`,
-    async () => {
-      try {
-        await api('/api/torbox/delete', 'POST', { torrent_id: l.torbox_torrent_id });
-        const wasOnly = !onSrv && d.editions.filter(e => e.available).length <= 1;
-        await afterChange(onSrv ? 'Removed from TorBox' : 'Deleted');
-        if (wasOnly && page.name === 'title') go('titles');
-      } catch (err) { fail(err); }
-    });
-}
-function forgetTitle(titleId) {
-  confirmDo('Remove from Titles', 'Removes this unavailable title from your library. Where you left off is kept, in case you add it again.', async () => {
-    try {
-      await api('/api/v2/titles/forget', 'POST', { title_id: titleId });
-      await afterChange('Removed from Titles');
-      if (page.name === 'title') go('titles');
-    } catch (err) { fail(err); }
-  });
-}
-async function saveToServer(d, fileId) {
-  const [, f] = fileById(d, fileId);
-  const l = locs(f).find(x => x.kind === 'torbox_remote' && x.available);
-  if (!l) return;
-  const m = metaOf(d);
-  try {
-    const r = await api('/api/torbox/download', 'POST', { torrent_id: l.torbox_torrent_id, file_id: l.torbox_file_id, kind: d.kind, title: d.t?.title || m.title || '', year: d.t?.year || 0, season: d.season || 0, episode: d.episode || 0 });
-    track(r.job);
-    toast('Saving to the server', { action: 'Cancel', onAction: () => jobAct(r.job.id, 'cancel') });
-    await loadJobs();
-  } catch (err) { fail(err); }
 }
 async function makePreferred(d, editionId) {
   try { await api('/api/v2/editions/default', 'POST', { title_id: d.titleId, edition_id: editionId }); await afterChange('Preferred copy changed'); }
@@ -102,13 +80,11 @@ async function linkPick(keep, absorb) {
   } catch (err) { closeModal(); fail(err); return false; }
 }
 
-/* ---------- title settings: match, delete from server ---------- */
+/* ---------- title settings: preferences, match ---------- */
 function titleSettings(d) {
   const here = hereOf(d.t);
   show(d.t.title, `${line('Release preferences', btn(icon('adjust') + 'Edit', 'prefs:title', 'muted'))}
-    ${here && here.match !== 'off' ? line('TMDB match', btn('Fix match', 'title:match', 'muted')) : ''}
-    ${here?.size ? line(`Server copies <small>${bytes(here.size)}</small>`, btn('Delete from server', 'title:delete', 'dangerText')) : ''}
-    <p class="faint">TorBox copies are removed one at a time under Copies.</p>`);
+    ${here && here.match !== 'off' ? line('TMDB match', btn('Fix match', 'title:match', 'muted')) : ''}`);
 }
 function fixMatch(d) {
   const t = d.t, here = hereOf(t);
@@ -137,11 +113,4 @@ function fixMatch(d) {
   $('mFind').onsubmit = e => { e.preventDefault(); search(); };
   search();
 }
-function deleteFromServer(d) {
-  const t = d.t, here = hereOf(t);
-  if (!here) return;
-  confirmDo('Delete from server', `Deletes every server copy of ${t.title} (${bytes(here.size)}) from disk. TorBox copies stay. This can't be undone.`, async () => {
-    try { await api('/api/library/delete', 'POST', { id: here.id }); await afterChange(`Deleted ${t.title} · ${bytes(here.size)} freed`); loadStrip().catch(() => {}); go('titles'); }
-    catch (err) { fail(err); }
-  });
-}
+

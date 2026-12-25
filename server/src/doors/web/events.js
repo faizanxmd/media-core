@@ -13,10 +13,8 @@ document.addEventListener('click', e => {
     open: () => go('title/' + encodeURIComponent(ds.id)),
     tmdb: () => go(`tmdb/${ds.kind}/${ds.tmdb}`),
     episode: () => go(showRoute(d.season, Number(ds.ep))),
-    'season:cloud': () => saveCloudSeason(d, el),
     'season:find': () => findSeason(d),
     'season:add': () => addSeason(d, ds.hash),
-    'season:check': () => checkSeason(d, ds.hash),
     'job:pause': () => jobAct(ds.job, 'pause'), 'job:resume': () => jobAct(ds.job, 'resume'),
     'job:cancel': () => jobAct(ds.job, 'cancel'), 'job:retry': () => jobAct(ds.job, 'retry'),
     'jobs:clear': clearJobs,
@@ -36,20 +34,17 @@ document.addEventListener('click', e => {
     'copy:inspect': () => { if (d) { d.openCopy = d.openCopy === ds.file ? null : ds.file; paintTitlePage(d); } },
     'copies:dead': () => { if (d) { d.showDead = true; paintTitlePage(d); } },
     'link:pick': () => linkPick(ds.keep, ds.absorb),
-    'file:save': () => saveToServer(d, ds.file),
-    'file:unlocal': () => removeLocal(d, ds.file),
-    'file:untorbox': () => removeTorbox(d, ds.file),
-    'file:evictcache': () => evictFileCache(d, ds.file),
     'title:settings': () => titleSettings(d),
     'title:match': () => fixMatch(d),
-    'title:delete': () => deleteFromServer(d),
-    'title:forget': () => forgetTitle(ds.id || d?.titleId),
+    'title:delete': () => remove({ id: d.t.id }, d.t.title),
+    'season:delete': () => remove({ id: d.t.children.find(s => s.season === d.season).id }, `${d.t.title} season ${d.season}`),
+    'episode:delete': () => remove({ id: d.titleId }, episodeName(d)),
+    'copy:delete': () => remove({ file_id: ds.file }, d.editions.length > 1 ? 'this copy of ' + episodeName(d) : episodeName(d)),
     'prefs:title': () => openPrefs(d?.key, d?.t?.title || metaOf(d || {}).title || 'This title'),
     'prefs:defaults': () => openPrefs('', 'All titles'),
     'prefs:read': readNote,
     'prefs:reset': resetRules,
     accent: () => { setAccent(ds.accent); paintSettings(); },
-    'view:server': () => { view.filter = 'server'; saveView(); go('titles'); },
     'lib:rescan': async () => { el.disabled = true; try { const r = await api('/api/library/rescan', 'POST'); toast(`Found ${r.items || 0} items`); titleCache.clear(); await loadLibrary(); } catch (err) { fail(err); } finally { el.disabled = false; } },
     'lib:tmdb': async () => { el.disabled = true; try { const r = await api('/api/tmdb/sync', 'POST'); toast(`Updated ${r.updated || 0} titles`); titleCache.clear(); await loadLibrary(); } catch (err) { fail(err); } finally { el.disabled = false; } },
     'problems:clear': async () => { try { await api('/api/v2/journal/problems/clear', 'POST'); loadSettingsData(); } catch (err) { fail(err); } },
@@ -72,12 +67,8 @@ document.addEventListener('change', async e => {
   const d = page.data;
   if (a === 'filter' || a === 'sort') { view[a] = el.value; saveView(); paintTitles(); }
   else if (a === 'season') go(showRoute(el.value));
-  else if (a === 'mode' && d) addMode[d.key] = el.value;
   else if (a === 'prefs:sync') syncRules();
-  else if (a === 'storage') {
-    try { const p = await api('/api/releases/prefs'); await api('/api/releases/prefs', 'POST', { defaults: { ...p.defaults, storage: el.value } }); toast('Saved'); prefsInfo = null; relCache.clear(); }
-    catch (err) { fail(err); }
-  } else if (a === 'ai') {
+  else if (a === 'ai') {
     try { await api('/api/releases/prefs', 'POST', { ai: el.checked }); toast(el.checked ? 'DeepSeek reads written preferences' : 'Written preferences are read on this server'); }
     catch (err) { el.checked = !el.checked; fail(err); }
   }

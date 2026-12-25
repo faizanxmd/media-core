@@ -150,7 +150,7 @@ impl Library {
                    JOIN editions e ON e.id = f.edition_id
                    JOIN titles t ON t.id = e.title_id
                  WHERE l.available = 1 AND l.kind IN ('local_permanent', 'torbox_remote')
-                   AND titles.id IN (t.id, t.show_id))",
+                   AND titles.id IN (t.id, t.parent_id, t.show_id))",
             [],
         )?;
         let after = counts()?;
