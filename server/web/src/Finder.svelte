@@ -241,6 +241,7 @@
     margin: 20px 0 12px;
   }
   .find > button {
+    min-height: 48px;
     padding: 0 16px;
     background: var(--s2);
     font-size: 15px;
@@ -400,6 +401,9 @@
     font-weight: 500;
   }
   @container (max-width: 700px) {
+    .find .ask {
+      flex-basis: 100%;
+    }
     .find > button {
       flex: auto;
       text-align: center;

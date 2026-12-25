@@ -37,10 +37,10 @@
   function reading(id: string | undefined, then: (t: Whole) => void) {
     void app.version;
     void tries;
+    trouble = '';
     if (!id) return;
     const left = new AbortController();
-    trouble = '';
-    read(id, left.signal).then(
+    app.reads(read(id, left.signal)).then(
       t => !left.signal.aborted && then(t),
       e => !left.signal.aborted && (trouble = why(e)),
     );

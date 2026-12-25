@@ -42,7 +42,7 @@
     // Whether it is here isn't known yet.
     if (!of || (!own && !shelf.all)) return;
     const left = new AbortController();
-    read(of, left.signal).catch(e => {
+    app.reads(read(of, left.signal)).catch(e => {
       if (left.signal.aborted) return;
       const missing = e instanceof Failed && e.status === 404;
       if (got?.of !== of || missing) trouble = { of, text: missing ? 'This title isn’t here any more' : why(e), again: !missing };

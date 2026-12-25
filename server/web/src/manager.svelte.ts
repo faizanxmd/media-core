@@ -1,4 +1,4 @@
-import { getContext, setContext } from 'svelte';
+import { getContext, setContext, tick } from 'svelte';
 import { talker } from './api.ts';
 import { Desk } from './desk.svelte.ts';
 import { Finds } from './finds.svelte.ts';
@@ -14,10 +14,21 @@ export class Manager {
   );
   /** Goes up when a title's page has to be read again. */
   version = $state(0);
+  /** Over once the open page has it too, so that nothing deleted shows up again in between. */
   readonly changed = async () => {
     await this.shelf.look(true);
     this.version++;
+    await tick();
+    await Promise.allSettled(this.#reads);
   };
+  #reads = new Set<Promise<unknown>>();
+  /** A page reads what it shows. */
+  reads<T>(what: Promise<T>): Promise<T> {
+    this.#reads.add(what);
+    const over = () => this.#reads.delete(what);
+    what.then(over, over);
+    return what;
+  }
   readonly leaving = new Leaving(this.ask, this.changed);
   readonly finds = new Finds(this.ask);
   readonly desk = new Desk(this.ask, this.shelf, (f, ok) => {

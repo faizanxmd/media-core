@@ -42,6 +42,9 @@
     margin-right: auto;
     font-weight: 640;
   }
+  .b {
+    flex: none;
+  }
   .b:not(.get) {
     background: var(--s3);
   }

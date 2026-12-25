@@ -15,7 +15,7 @@
       ? ([
           ['TorBox', desk.system.torbox_ok, 'Finds releases and streams them'],
           ['TMDB', desk.system.tmdb_ok, 'Names, posters and descriptions'],
-          ['DeepSeek', desk.system.deepseek_ok, 'Reads what you ask for'],
+          ['DeepSeek', desk.system.deepseek_ok, 'Reads what you ask for, and helps name TorBox files'],
         ] as const)
       : [],
   );
@@ -38,8 +38,8 @@
 {#if services.length}<p class="m keys">Keys are set on the server, never in the browser.</p>{/if}
 {#if prefs?.ai_ready}
   <section class="line">
-    <p>Let DeepSeek read what I ask for<small>It gets your words, titles and the names of TorBox files</small></p>
-    <button class="switch" role="switch" aria-checked={prefs.ai} aria-label="Let DeepSeek read what I ask for" disabled={busy} onclick={turn}>{prefs.ai ? 'On' : 'Off'}</button>
+    <p>Use DeepSeek<small>It gets what you write about releases, searches in the old manager, and names of TorBox files. It never sees or picks releases.</small></p>
+    <button class="switch" role="switch" aria-checked={prefs.ai} aria-label="Use DeepSeek" disabled={busy} onclick={turn}>{prefs.ai ? 'On' : 'Off'}</button>
   </section>
 {/if}
 
