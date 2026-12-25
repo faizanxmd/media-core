@@ -28,25 +28,28 @@ jobs:
       rust: ${{ steps.filter.outputs.rust }}
       android: ${{ steps.filter.outputs.android }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
       - id: filter
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
         shell: bash
         run: |
           # Everything since this branch last passed, so a failure is never skipped over. A tag, a new
-          # branch, or a base that is gone: everything runs.
+          # branch, or a base that is gone: everything runs. GitHub compares them, which is quicker
+          # than fetching the history here.
+          base=$BASE
+          if [[ "$GITHUB_EVENT_NAME" != pull_request && "$GITHUB_REF" == refs/heads/* ]]; then
+            base=$(gh run list --workflow check.yml --branch "$GITHUB_REF_NAME" --event push --status success \
+              --limit 1 --json headSha --jq '.[0].headSha // ""') || base=""
+          fi
           files=""
-          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
-            files=$(git diff --no-renames --name-only "origin/$GITHUB_BASE_REF...HEAD") || files=""
-          elif [[ "$GITHUB_REF" == refs/heads/* ]]; then
-            passed=$(gh run list --workflow check.yml --branch "$GITHUB_REF_NAME" --event push --status success \
-              --limit 1 --json headSha --jq '.[0].headSha // ""') || passed=""
-            if [[ -n "$passed" ]] && git merge-base --is-ancestor "$passed" HEAD; then
-              files=$(git diff --no-renames --name-only "$passed" HEAD) || files=""
-            fi
+          if [[ -n "$base" ]]; then
+            # Nothing when the base isn't an ancestor (pushed over), or when the list is cut off at 300.
+            files=$(gh api "repos/$GH_REPO/compare/$base...$HEAD" --jq '
+              select((.status == "ahead" or env.GITHUB_EVENT_NAME == "pull_request") and (.files | length) < 300)
+              | .files[] | .filename, (.previous_filename // empty)') || files=""
           fi
           rust=true
           android=true
