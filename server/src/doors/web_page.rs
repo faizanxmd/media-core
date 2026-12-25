@@ -1,6 +1,6 @@
 //! The manager's web page: one page with everything in it, also before pairing.
 
-use crate::doors::ask::{Answer, Ask};
+use crate::doors::ask::{not_found, Answer, Ask};
 use crate::doors::packing::Ready;
 use shared::json::Value;
 use std::sync::LazyLock;
@@ -9,6 +9,43 @@ pub fn page(ask: &Ask) -> Answer {
     static PAGE: LazyLock<Ready> =
         LazyLock::new(|| Ready::new("text/html; charset=utf-8", WEB_HTML.as_bytes().to_vec()));
     Ok(PAGE.answer(ask.req))
+}
+
+/// The Web Manager's new look, as far as it is made. It isn't linked from the page above yet:
+/// both are here until it can do everything. Made by `npm run build` in `server/web`.
+pub fn new_page(ask: &Ask) -> Answer {
+    new_file(ask, "index.html")
+}
+
+pub fn new_part(ask: &Ask) -> Answer {
+    new_file(ask, ask.parts[0])
+}
+
+fn new_file(ask: &Ask, name: &str) -> Answer {
+    static FILES: LazyLock<[(&str, Ready); 5]> = LazyLock::new(|| {
+        macro_rules! built {
+            ($name:literal, $kind:literal) => {
+                (
+                    $name,
+                    Ready::new(
+                        $kind,
+                        include_bytes!(concat!("../../web/dist/", $name)).to_vec(),
+                    ),
+                )
+            };
+        }
+        [
+            built!("index.html", "text/html; charset=utf-8"),
+            built!("app.js", "text/javascript; charset=utf-8"),
+            built!("index.css", "text/css; charset=utf-8"),
+            built!("archivo.woff2", "font/woff2"),
+            built!("studio.svg", "image/svg+xml"),
+        ]
+    });
+    match FILES.iter().find(|(n, _)| *n == name) {
+        Some((_, file)) => Ok(file.answer(ask.req)),
+        None => not_found(),
+    }
 }
 
 macro_rules! brand {

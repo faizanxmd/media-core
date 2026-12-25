@@ -19,6 +19,7 @@ Before committing, run `scripts/check-private.sh && scripts/check-repo-rules.sh`
 ## Where things are
 
 - `server/`: runs at home. One folder a job: `doors` (API, web page, sign-in), `library`, `torbox` (the account), `choosing` (which release to take), `playing`, `saving`, `pictures`, `journal` (what happened, for finding out why).
+- `server/web/`: the new Web Manager (Svelte), at `/new` until it replaces the page in `doors/web`. After a change run `npm run check && npm test && npm run build` there and commit `dist` too: the server is built from it, without Node.
 - `streaming/`: brings films over the network: Planner (decides), Fetcher, Film Store, Journal, Manners.
 - `player/`: runs inside the apps: `playback`, and what connects it to `android` and `mac`.
 - `shared/`: what server and player both need: reading film files, and the Protocol they talk in.

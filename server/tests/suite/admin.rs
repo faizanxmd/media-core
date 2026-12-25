@@ -585,3 +585,38 @@ fn diag_exposes_paused_thumb_checkpoint_and_thumbs_endpoint_serves_partial_strip
     };
     assert_eq!((have(64), have(12)), (204, 200));
 }
+
+/// The new Web Manager comes before pairing like the page in use, which stays as it is, and
+/// everything its page names is there. The library itself still asks who is looking.
+#[test]
+fn the_new_web_manager_stands_beside_the_one_in_use() {
+    let s = setup();
+    let a = s.http.addr();
+    let page = get(a, "/new", None);
+    assert_eq!(page.status, 200);
+    assert!(page
+        .header("content-type")
+        .unwrap()
+        .starts_with("text/html"));
+    let page = page.text();
+    let parts: Vec<&str> = page.split('"').filter(|w| w.starts_with("/new/")).collect();
+    assert!(parts.len() >= 4, "{page}");
+    for part in parts {
+        let r = get(a, part, None);
+        assert_eq!(r.status, 200, "{part}");
+        let kind = match part.rsplit_once('.').unwrap().1 {
+            "js" => "text/javascript",
+            "css" => "text/css",
+            "woff2" => "font/woff2",
+            _ => "image/svg+xml",
+        };
+        assert!(
+            r.header("content-type").unwrap().starts_with(kind),
+            "{part}"
+        );
+    }
+    assert_eq!(get(a, "/new/nothing.js", None).status, 404);
+    assert!(!get(a, "/", None).text().contains("/new"));
+    assert_eq!(get(a, "/api/v2/library", None).status, 401);
+    assert_eq!(get(a, "/api/v2/library", Some(KEY)).status, 403);
+}

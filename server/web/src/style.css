@@ -1,0 +1,84 @@
+/* The look every page shares. Other shades are mixed from the page's one colour, `--g`. */
+@font-face {
+  font-family: Archivo;
+  src: url('./archivo.woff2') format('woff2');
+  font-weight: 100 900;
+  font-stretch: 62% 125%;
+  font-display: block;
+}
+:root {
+  --g: #0f0e0d;
+  --l: color-mix(in srgb, #fff 90%, var(--g));
+  --d: color-mix(in srgb, #fff 70%, var(--g));
+  --s: color-mix(in srgb, #fff 13%, var(--g));
+}
+* {
+  box-sizing: border-box;
+  margin: 0;
+}
+body {
+  background: var(--g);
+  color: var(--l);
+  font:
+    500 17px/1.35 Archivo,
+    sans-serif;
+  font-variant-numeric: tabular-nums;
+  min-height: 100vh;
+}
+a {
+  color: inherit;
+  text-decoration: none;
+}
+:focus-visible {
+  outline: 3px solid var(--l);
+  outline-offset: 3px;
+}
+h2 {
+  font-size: 34px;
+  font-weight: 820;
+  font-stretch: 88%;
+  letter-spacing: -0.03em;
+  word-spacing: 0.06em;
+  line-height: 0.95;
+}
+header,
+main {
+  max-width: 1440px;
+  margin: auto;
+  padding: 0 64px;
+}
+/* For screen readers only. */
+.hid {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  white-space: nowrap;
+  clip-path: inset(50%);
+}
+.b {
+  display: inline-flex;
+  align-items: center;
+  height: 46px;
+  padding: 0 22px;
+  border: 0;
+  border-radius: 0;
+  background: var(--l);
+  color: var(--g);
+  font: inherit;
+  font-weight: 740;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.b:hover {
+  background: #fff;
+}
+@media (max-width: 1180px) {
+  header,
+  main {
+    padding: 0 24px;
+  }
+  h2 {
+    font-size: 26px;
+  }
+}

@@ -58,6 +58,8 @@ pub const DOORS: &[Door] = &[
     // Finding the server and coming in
     get("/", Anyone, web_page::page),
     get("/index.html", Anyone, web_page::page),
+    get("/new", Anyone, web_page::new_page),
+    get("/new/{file}", Anyone, web_page::new_part),
     get("/api/v1/hello", Anyone, hello::hello),
     get("/api/v1/prove", Anyone, hello::prove),
     get("/api/v1/app", Anyone, apps::tv_app_version),

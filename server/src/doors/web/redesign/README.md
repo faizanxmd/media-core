@@ -1,6 +1,6 @@
 # The web manager's new look
 
-This is the approved design of the web manager, as pages you can click through. Everything in it is made up: titles, posters, releases and devices. The server does not include or serve this folder, so the site stays as it is until the pages are connected.
+This is the approved design of the web manager, as pages you can click through. Everything in it is made up: titles, posters, releases and devices. The server does not include or serve this folder. The real pages are made in [server/web](../../../../web/README.md), one at a time, and stand at `/new` until they can replace the site.
 
 Open `page.html` in a browser. `page.html#check` clicks through every page and prints the result in the console.
 
@@ -19,7 +19,7 @@ Open `page.html` in a browser. `page.html#check` clicks through every page and p
 
 Read the page being replaced first (`titles.js`, `title.js`, `releases.js`, `manage.js`, `settings.js` in the folder above). It handles cases this design skips. `sample.js` describes the data each page needs and goes away at the end.
 
-1. Films (`/api/v2/library`) and search (`/api/tmdb/search`).
+1. Films (`/api/v2/library`, done) and search (`/api/tmdb/search`).
 2. A title's page (`/api/v2/title/{id}`, `/api/tmdb/details`) and its releases (`/api/releases/find`, `interpret`, `prefs`).
 3. Its actions: get (`/api/torbox/grab`, `add`), switch (`/api/v2/editions/default`), save (`/api/torbox/download`), remove from the server (`/api/v2/files/remove-local`), delete (`/api/library/delete`, `/api/torbox/delete`), wrong film (`/api/library/match`), progress (`/api/jobs`).
 4. Series: seasons, episodes and whole-season packs (`/api/torbox/discover`).
@@ -28,9 +28,8 @@ Read the page being replaced first (`titles.js`, `title.js`, `releases.js`, `man
 
 ## Still to decide
 
-- **Waiting and failing.** Finding releases takes seconds, and TorBox, TMDB or the server can be down. No page has a waiting or error state yet.
+- **Waiting and failing.** Films has its waiting, failing and empty states. Finding releases takes seconds, and TorBox, TMDB or the server can be down. The other pages have no waiting or error state yet.
 - **Undo.** The server deletes at once. The request has to wait until Undo is over, also when the page is closed first.
 - **Checking files.** The server answers quickly, then reads a few files and may change its suggestion. A row must not move just as you click it.
 - **Page colour.** Something has to pick it from the poster, dark enough for light text.
-- **Font.** Archivo comes from Google here. The server should serve it.
 - **Not designed:** first setup and sign-in, filters and sorting, merging copies, clearing the playback cache, many downloads at once, what is playing now, and playback timelines.
