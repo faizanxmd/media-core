@@ -60,9 +60,11 @@ jobs:
             grep -qE '^(apps/android/|shared/|streaming/|player/|Cargo\.|\.github/workflows/check\.yml$)' <<< "$files" || android=false
             grep -qE '^(server/web/|brand/studio\.svg$|\.github/workflows/check\.yml$)' <<< "$files" || web=false
           fi
-          echo "rust=$rust" >> "$GITHUB_OUTPUT"
-          echo "android=$android" >> "$GITHUB_OUTPUT"
-          echo "web=$web" >> "$GITHUB_OUTPUT"
+          {
+            echo "rust=$rust"
+            echo "android=$android"
+            echo "web=$web"
+          } >> "$GITHUB_OUTPUT"
 
   clippy:
     needs: changes
