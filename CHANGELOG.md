@@ -13,6 +13,7 @@
 - The library database is the only record of your films now. What was read out of and heard in the files, and which TMDB title a folder was matched to, moved into it. The older files beside it are read at the start and never changed.
 - Subtitles beside a film on the server also show when the app opens that film by its TorBox entry.
 - Looking for a better release can no longer remove one of your own films from TorBox when TorBox fails to say what is in the account.
+- A release you add while the server is still looking into it stays in TorBox and shows in the library at once. Before, it could disappear when the look ended.
 - Web manager: "Fix match" opens again.
 - Web manager: with DeepSeek switched off, the names of TorBox files are no longer sent to it either.
 - Web manager: a release listed as 30 GB now meets "Under 30 GB". It was counted as 32.2 GB before.

@@ -35,7 +35,12 @@ pub fn account(ask: &Ask) -> Answer {
 pub fn add(ask: &Ask) -> Answer {
     let tb = torbox(ask.app)?;
     let b = ask.json()?;
-    let added = tb.account.add(b.s("magnet"), false);
+    let magnet = b.s("magnet");
+    if let Some((_, hash)) = magnet.split_once("urn:btih:") {
+        let hash = hash.split('&').next().unwrap_or_default();
+        ask.app.choosing.looks.claim(hash);
+    }
+    let added = tb.account.add(magnet, false);
     let added = added.map_err(at_fault(400))?;
     let torrent = map(vec![
         ("torrent_id", (added.torrent_id as i64).into()),
