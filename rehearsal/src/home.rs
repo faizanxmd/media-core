@@ -6,11 +6,12 @@ use crate::torbox::TorBox;
 use server::pictures::{strip, unfinished};
 use server::{Config, Handle, Router, Server};
 use shared::json::{self, Value};
+use std::fs::File;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 /// The offline film's place in the library.
@@ -25,7 +26,18 @@ pub struct Line {
 
 /// Everything this run writes is in here. Removed at the very end: a server that has been
 /// shut down may still write its last lines.
+///
+/// Two at once jam a slow disk, and every film "never" starts: the second waits here.
 pub fn place() -> PathBuf {
+    static ALONE: OnceLock<File> = OnceLock::new();
+    ALONE.get_or_init(|| {
+        let lock = File::create(std::env::temp_dir().join("rehearsal.lock")).unwrap();
+        if lock.try_lock().is_err() {
+            eprintln!("another rehearsal is playing: waiting for it to end");
+            lock.lock().unwrap();
+        }
+        lock
+    });
     std::env::temp_dir().join(format!("rehearsal-{}", std::process::id()))
 }
 

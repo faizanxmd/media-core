@@ -24,6 +24,7 @@ while "-p" in args:
     packages += args[at:at + 2]
     del args[at:at + 2]
 
+os.environ["PATH"] = f"{Path.home()}/.cargo/bin:{os.environ['PATH']}"
 build = subprocess.run(["cargo", "test", "--no-run", "--message-format=json-render-diagnostics", *packages],
                        stdout=subprocess.PIPE, text=True)
 if build.returncode:

@@ -3,6 +3,7 @@
 #   1. No broken relative markdown links in tracked *.md files.
 #   2. No stale references to the deleted Go engine/ server in tracked *.md files (except CHANGELOG.md).
 #   3. No real user state paths in Rust integration tests under any package's tests/.
+#      Nor leave servers running.
 #   4. The server and the player never use each other (tests may), and the Planner only decides.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
@@ -38,6 +39,12 @@ done < <(git ls-files '*.md')
 # 3. Tests must never touch real user state paths
 if git grep -nE '(\.config/media-core|\.local/share/media-core|media-core-rust-live)' -- '*/tests/' >&2; then
   echo "real state path referenced in tests" >&2
+  fail=1
+fi
+
+# 3b. Tests start servers with the helpers that stop them: hundreds left running use up the threads
+if git grep -nE '(Server|Http)::bind' -- 'server/tests/suite/' >&2; then
+  echo "use start_server and serve_http (server/tests/util), which stop when the test ends" >&2
   fail=1
 fi
 
