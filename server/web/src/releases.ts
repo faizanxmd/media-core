@@ -28,6 +28,8 @@ export interface Release {
   checks?: { label: string; required: boolean; state: 'confirmed' | 'labelled' | 'unmet' | 'unknown'; note?: string }[];
   /** It lacks something that is required. */
   excluded?: boolean;
+  /** It is known to have all that is required. */
+  eligible?: boolean;
 }
 
 export interface Found {
@@ -79,6 +81,17 @@ const HAS: Record<Filter, (r: Release) => boolean> = {
 export const has = (r: Release, f: Filter) => HAS[f](r);
 
 export const fits = (r: Release, filters: readonly Filter[]) => !r.excluded && filters.every(f => has(r, f));
+
+/**
+ * The one to get: the server's choice, or the next best when a filter rules that out. The server
+ * lists the best first. None when it found none that will do, or when the copy they have is as good.
+ */
+export function suggested({ releases, recommended, keep_current }: Found, filters: readonly Filter[]): Release | undefined {
+  const best = recommended == null ? undefined : releases[recommended];
+  if (best && fits(best, filters)) return best;
+  if (!best && !(keep_current && filters.length)) return undefined;
+  return releases.find(r => r.eligible && fits(r, filters));
+}
 
 export const sizeOf = (r: Release) => r.size_text || (r.size_bytes ? bytes(r.size_bytes) : '');
 
