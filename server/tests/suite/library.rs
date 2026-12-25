@@ -677,7 +677,7 @@ fn cache_switched_off_still_plays_straight_from_torbox() {
 /// films; the apps get them, and the worker stands aside while anything plays.
 #[test]
 fn scrub_strips_for_library_and_cloud_files() {
-    let _one_at_a_time = util::ffmpeg_lock();
+    let _ffmpeg = util::uses_ffmpeg();
     if std::process::Command::new("ffmpeg")
         .arg("-version")
         .output()
@@ -1165,7 +1165,9 @@ fn audit_cache_throughput() {
         start.elapsed(),
         cdn.asked.lock().unwrap().len() - count
     );
-    assert_eq!(cdn.asked.lock().unwrap().len(), count);
+    let asked = cdn.asked.lock().unwrap();
+    let again: Vec<u64> = asked[count..].iter().map(|a| a.from >> 18).collect();
+    assert!(again.is_empty(), "asked again from pieces {again:?}");
 }
 
 #[test]
@@ -1244,7 +1246,7 @@ fn audit_duplicate_continue() {
 
 #[test]
 fn audit_real_strip_replacement() {
-    let _lock = util::ffmpeg_lock();
+    let _ffmpeg = util::uses_ffmpeg();
     let s = setup(false, |_| {});
     let app = s.core.app();
     assert_eq!(make_missing(app, &|| false), 1);

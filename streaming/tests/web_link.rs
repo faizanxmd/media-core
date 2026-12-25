@@ -11,7 +11,8 @@ use testing::*;
 #[ignore = "slow soak"]
 fn reads_exactly_through_dropped_connections() {
     let data = Arc::new(pattern(3 << 20));
-    let url = serve(data.clone(), Mood::Drops(200 << 10)).url;
+    let server = serve(data.clone(), Mood::Drops(200 << 10));
+    let url = server.url.clone();
     let src = streaming::open(&url, small_cache()).unwrap();
     assert_eq!(src.len(), Some(data.len() as u64));
     // In order, then jumping about.
@@ -41,7 +42,8 @@ fn reads_exactly_through_dropped_connections() {
 #[ignore = "slow soak"]
 fn a_clean_network_never_reconnects() {
     let data = Arc::new(pattern(2 << 20));
-    let url = serve(data.clone(), Mood::Good).url;
+    let server = serve(data.clone(), Mood::Good);
+    let url = server.url.clone();
     let src = streaming::open(&url, small_cache()).unwrap();
     let mut buf = vec![0u8; 64 << 10];
     for off in [0usize, 100_000, 1_500_000, 300_000, 2_000_000, 2_097_000] {
@@ -147,7 +149,8 @@ fn a_server_that_cant_send_parts_is_not_played() {
 #[ignore = "slow soak"]
 fn a_file_gone_mid_play_fails_at_once() {
     let data = Arc::new(pattern(4 << 20));
-    let url = serve(data.clone(), Mood::GoneAfter(1)).url;
+    let server = serve(data.clone(), Mood::GoneAfter(1));
+    let url = server.url.clone();
     let src = streaming::open(&url, small_cache()).unwrap();
     let mut buf = vec![0u8; 1000];
     let t = Instant::now();
@@ -161,7 +164,8 @@ fn a_file_gone_mid_play_fails_at_once() {
 #[ignore = "slow soak"]
 fn a_slow_server_that_keeps_sending_is_waited_for() {
     let data = Arc::new(pattern(1 << 20));
-    let url = serve(data.clone(), Mood::Trickles(100 << 10)).url;
+    let server = serve(data.clone(), Mood::Trickles(100 << 10));
+    let url = server.url.clone();
     let opts = shared::bytes::HttpOptions {
         read_timeout: Duration::from_secs(1),
         ..small_cache()
@@ -204,7 +208,8 @@ fn an_interrupt_frees_a_read_waiting_on_the_network() {
 #[ignore = "slow soak"]
 fn an_interrupt_or_cancel_frees_a_far_read_on_a_server_that_never_answers() {
     for cancel in [false, true] {
-        let url = serve(Arc::new(pattern(4 << 20)), Mood::ThenSilent(100 << 10)).url;
+        let server = serve(Arc::new(pattern(4 << 20)), Mood::ThenSilent(100 << 10));
+        let url = server.url.clone();
         let src = streaming::open(&url, small_cache()).unwrap();
         // Far away, over a connection that never answers.
         let s = src.clone();
@@ -227,7 +232,8 @@ fn an_interrupt_or_cancel_frees_a_far_read_on_a_server_that_never_answers() {
 #[test]
 #[ignore = "slow soak"]
 fn halting_stops_a_source_still_opening() {
-    let url = serve(Arc::new(pattern(1 << 20)), Mood::Silent).url;
+    let server = serve(Arc::new(pattern(1 << 20)), Mood::Silent);
+    let url = server.url.clone();
     let halt = Arc::new(shared::bytes::Halt::default());
     let opts = shared::bytes::HttpOptions {
         halt: Some(halt.clone()),

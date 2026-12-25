@@ -6,7 +6,7 @@ use crate::util;
 use server::doors::entrance::{May, DOORS};
 use server::hash::{hex, hmac_sha256};
 use server::library::folder::path_id;
-use server::{Config, Handle, Server};
+use server::{Config, Handle};
 use std::time::Duration;
 use util::*;
 
@@ -33,7 +33,7 @@ fn setup(f: impl FnOnce(&mut Config)) -> (Library, Handle, server::doors::http::
     cfg.state = Some(state);
     cfg.name = "Test Library".into();
     f(&mut cfg);
-    let core = Server::bind("127.0.0.1:0", cfg).unwrap().spawn();
+    let core = start_server(cfg);
     let http = serve_http(&core);
     (lib, core, http)
 }
@@ -620,7 +620,7 @@ fn playback_sequences_are_scoped_to_the_viewer_and_episode() {
 /// Each picture comes with its exact time, so a scrub lands on the very picture shown.
 #[test]
 fn scrub_strips_carry_their_times() {
-    let _one_at_a_time = util::ffmpeg_lock();
+    let _ffmpeg = util::uses_ffmpeg();
     if std::process::Command::new("ffmpeg")
         .arg("-version")
         .output()

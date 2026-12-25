@@ -485,7 +485,9 @@ impl HttpHandle {
 
     /// Stops accepting; open connections end when idle.
     pub fn shutdown(&self) {
-        self.stop.store(true, Ordering::Release);
+        if self.stop.swap(true, Ordering::AcqRel) {
+            return; // Its port may be somebody else's by now.
+        }
         let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(200));
     }
 }

@@ -541,8 +541,11 @@ impl Handle {
 
     /// Stops accepting and cuts every connection; progress not saved yet is saved.
     pub fn shutdown(&self) {
-        self.shared.stop.store(true, Ordering::Release);
+        let stopped = self.shared.stop.swap(true, Ordering::AcqRel);
         self.drop_connections();
+        if stopped {
+            return; // Its port may be somebody else's by now.
+        }
         // Wake the accept loop.
         let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(200));
     }

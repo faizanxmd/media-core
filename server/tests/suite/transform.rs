@@ -24,13 +24,13 @@ use util::*;
 const DV: &str = "Movies/Dolby (2024)/Dolby (2024).mkv";
 
 /// Whether ffmpeg is here; while the guard lives, no other ffmpeg test runs.
-fn ffmpeg() -> Option<std::sync::MutexGuard<'static, ()>> {
+fn ffmpeg() -> Option<std::sync::RwLockWriteGuard<'static, ()>> {
     let ok = server::ffmpeg::available();
     if !ok {
         eprintln!("no ffmpeg here: skipped");
         return None;
     }
-    Some(util::ffmpeg_lock())
+    Some(util::counts_ffmpeg())
 }
 
 /// ffmpeg processes this test process started (the server runs inside it), zombies included.

@@ -2,90 +2,61 @@
 //! points and an end tune, a film ends on rolling credits. Skipped when ffmpeg can't
 //! fingerprint sound.
 
-use crate::util::Library;
+use crate::util::{start_server, Library};
 use server::library::folder::path_id;
 use server::library::{markers, Edition, Heard};
-use server::{Config, Server};
+use server::Config;
+use std::f64::consts::TAU;
+use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-/// A tune of quarter-second notes that never repeats (chromaprint hears it as music).
-fn tune(seed: u32) -> String {
+const RATE: u32 = 22_050;
+
+/// `secs` of a tune of quarter-second notes that never repeats (chromaprint hears it as music).
+fn tune(seed: u32, secs: f64) -> impl Iterator<Item = i16> {
     // A note from a hash of the note's number: no loop for the matcher to slip along.
-    let note = |rate: u32, salt: u32| {
-        format!("floor(12*abs(mod(sin(floor(t*{rate})*12.9898+{salt})*43758.5453,1)))")
+    let note = |t: f64, rate: f64, salt: u32| {
+        let hash = ((t * rate).floor() * 12.9898 + f64::from(salt)).sin() * 43_758.545_3;
+        ((hash.fract().abs() * 12.0).floor() / 12.0).exp2()
     };
-    format!(
-        "0.3*sin(2*PI*t*220*pow(2,{}/12))+0.2*sin(2*PI*t*330*pow(2,{}/12))",
-        note(4, seed * 7 + 1),
-        note(3, seed * 13 + 5)
-    )
+    (0..(secs * f64::from(RATE)) as u32).map(move |n| {
+        let t = f64::from(n) / f64::from(RATE);
+        let sound = 0.3 * (TAU * t * 220.0 * note(t, 4.0, seed * 7 + 1)).sin()
+            + 0.2 * (TAU * t * 330.0 * note(t, 3.0, seed * 13 + 5)).sin();
+        (sound * 32_767.0) as i16
+    })
 }
 
 /// Writes an `len` s clip: tunes of its own, then each `(at, secs, tune)`; gray pictures, black from
 /// `black_from` s on.
 fn clip(to: &Path, len: f64, tunes: &[(f64, f64, u32)], seed: u32, black_from: Option<f64>) {
     std::fs::create_dir_all(to.parent().unwrap()).unwrap();
-    let mut inputs: Vec<String> = Vec::new();
+    let mut sound: Vec<u8> = Vec::new();
+    let mut add = |which, secs| sound.extend(tune(which, secs).flat_map(i16::to_le_bytes));
     let mut t = 0.0;
-    let mut k = 0;
-    let mut filler = |d: f64, inputs: &mut Vec<String>| {
-        if d > 0.0 {
-            k += 1;
-            inputs.push(format!(
-                "aevalsrc='{}':d={d}:s=22050",
-                tune(10 + seed * 10 + k)
-            ));
-        }
-    };
-    for &(at, secs, which) in tunes {
-        filler(at - t, &mut inputs);
-        inputs.push(format!("aevalsrc='{}':d={secs}:s=22050", tune(which)));
+    for (own, &(at, secs, which)) in (11 + seed * 10..).zip(tunes) {
+        add(own, at - t);
+        add(which, secs);
         t = at + secs;
     }
-    filler(len - t, &mut inputs);
-    let mut cmd = Command::new("ffmpeg");
-    cmd.args(["-hide_banner", "-loglevel", "error", "-y"]);
-    for i in &inputs {
-        cmd.args(["-f", "lavfi", "-i", i]);
-    }
-    let gray = black_from.unwrap_or(len);
-    cmd.args([
-        "-f",
-        "lavfi",
-        "-i",
-        &format!("color=c=gray:s=64x36:r=5:d={gray}"),
-    ]);
-    cmd.args([
-        "-f",
-        "lavfi",
-        "-i",
-        &format!("color=c=black:s=64x36:r=5:d={}", len - gray),
-    ]);
-    let n = inputs.len();
-    let filter = format!(
-        "{}concat=n={n}:v=0:a=1[a];[{n}:v][{}:v]concat=n=2:v=1:a=0[v]",
-        (0..n).map(|i| format!("[{i}:a]")).collect::<String>(),
-        n + 1
-    );
-    let ok = cmd
-        .args(["-filter_complex", &filter, "-map", "[v]", "-map", "[a]"])
-        .args([
-            "-c:v",
-            "mpeg4",
-            "-c:a",
-            "aac",
-            "-ac",
-            "1",
-            "-t",
-            &len.to_string(),
-        ])
+    add(11 + seed * 10 + tunes.len() as u32, len - t);
+    let black = black_from.unwrap_or(len);
+    let mut ffmpeg = Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-y"])
+        .args(["-f", "s16le", "-ar", &RATE.to_string(), "-i", "pipe:0"])
+        .args(["-f", "lavfi", "-i"])
+        .arg(format!(
+            "color=c=gray:s=64x36:r=5:d={len},drawbox=c=black:t=fill:enable='gte(t,{black})'"
+        ))
+        .args(["-c:v", "mpeg4", "-c:a", "flac", "-t", &len.to_string()])
         .arg(to)
-        .stdin(Stdio::null())
-        .status()
+        .stdin(Stdio::piped())
+        .spawn()
         .unwrap();
-    assert!(ok.success(), "made {}", to.display());
+    ffmpeg.stdin.take().unwrap().write_all(&sound).unwrap();
+    assert!(ffmpeg.wait().unwrap().success(), "made {}", to.display());
 }
 
 fn near(got: f64, want: f64, tol: f64) -> bool {
@@ -94,7 +65,7 @@ fn near(got: f64, want: f64, tol: f64) -> bool {
 
 #[test]
 fn episodes_get_markers_while_films_and_chaptered_episodes_are_skipped() {
-    let _one_at_a_time = crate::util::ffmpeg_lock();
+    let _ffmpeg = crate::util::uses_ffmpeg();
     if !server::ffmpeg::available() || !markers::chromaprint_available() {
         eprintln!("no ffmpeg with chromaprint: skipped");
         return;
@@ -104,22 +75,20 @@ fn episodes_get_markers_while_films_and_chaptered_episodes_are_skipped() {
     // (where the title tune starts, the episode's length): 30 s tune, 25 s end tune
     // 6 s before the end.
     let eps = [(4.0, 120.0), (17.0, 126.0), (0.0, 118.0)];
-    for (k, &(at, len)) in eps.iter().enumerate() {
-        let rel = format!("{season}/Show - S01E0{}.mkv", k + 1);
-        let tunes = [(at, 30.0, 1), (len - 31.0, 25.0, 2)];
-        clip(&lib.root.join(rel), len, &tunes, k as u32 + 1, None);
-    }
     // A lone episode with rolling black credits: detected via keyframe-only video cues.
     let lone = "TV Shows/Mini/Season 01/Mini - S01E01.mkv";
-    clip(&lib.root.join(lone), 80.0, &[], 8, Some(52.0));
-
     // A film with rolling black credits: movies are NEVER video-scanned by markers.
     let film = "Movies/A Film (2020)/A Film (2020).mkv";
-    clip(&lib.root.join(film), 80.0, &[], 9, Some(52.0));
-
     // A chaptered episode whose mediainfo already carries Intro + End Credits: skipped completely.
     let chap_rel = "TV Shows/Chaptered/Season 01/Chaptered - S01E01.mkv";
     let chap_path = lib.root.join(chap_rel);
+    for (k, &(at, len)) in eps.iter().enumerate() {
+        let to = format!("{season}/Show - S01E0{}.mkv", k + 1);
+        let tunes = [(at, 30.0, 1), (len - 31.0, 25.0, 2)];
+        clip(&lib.root.join(to), len, &tunes, k as u32 + 1, None);
+    }
+    clip(&lib.root.join(lone), 80.0, &[], 8, Some(52.0));
+    clip(&lib.root.join(film), 80.0, &[], 9, Some(52.0));
     clip(&chap_path, 60.0, &[], 7, Some(40.0));
     let chap_meta = std::fs::metadata(&chap_path).unwrap();
     let chap_mtime = chap_meta
@@ -139,7 +108,7 @@ fn episodes_get_markers_while_films_and_chaptered_episodes_are_skipped() {
 
     let mut cfg = Config::new(&lib.root);
     cfg.state = Some(state.clone());
-    let core = Server::bind("127.0.0.1:0", cfg).unwrap().spawn();
+    let core = start_server(cfg);
     let app = core.app();
 
     let heard = |rel: &str| -> Option<Heard> {

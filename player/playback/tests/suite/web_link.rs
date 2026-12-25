@@ -13,7 +13,8 @@ use std::time::{Duration, Instant};
 #[ignore = "slow soak"]
 fn plays_over_a_flaky_network() {
     let clip = std::fs::read(MKV).unwrap();
-    let url = serve(Arc::new(clip), Mood::Drops(48 << 10)).url;
+    let server = serve(Arc::new(clip), Mood::Drops(48 << 10));
+    let url = server.url.clone();
     let platform = Arc::new(SimPlatform::new(SimConfig::default()));
     let world = platform.world.clone();
     let errors = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -48,7 +49,8 @@ fn plays_over_a_flaky_network() {
 #[test]
 #[ignore = "slow soak"]
 fn closing_never_waits_on_a_silent_server() {
-    let url = serve(Arc::new(pattern(1 << 20)), Mood::Silent).url;
+    let server = serve(Arc::new(pattern(1 << 20)), Mood::Silent);
+    let url = server.url.clone();
     let platform = Arc::new(SimPlatform::new(SimConfig::default()));
     let p = Player::open(&url, platform, Arc::new(|_e: Event| {}), Options::default());
     std::thread::sleep(Duration::from_millis(300));

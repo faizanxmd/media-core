@@ -9,7 +9,7 @@ use crate::util;
 use common::*;
 use playback::player::{HeadStart, HeadStartState, Options, Phase, SeekMode};
 use server::library::folder::path_id;
-use server::{Config, Server};
+use server::Config;
 use shared::Us;
 use std::time::{Duration, Instant};
 use util::*;
@@ -27,7 +27,7 @@ fn item_page_warms_play_scrub_report_and_continue_watching() {
     pair_device(&state, KEY, "tv");
     let mut cfg = Config::new(&lib.root);
     cfg.state = Some(state.clone());
-    let core = Server::bind("127.0.0.1:0", cfg).unwrap().spawn();
+    let core = start_server(cfg);
     let http = serve_http(&core);
     let api = http.addr();
     let (e1, e2) = (path_id(EP1), path_id(EP2));

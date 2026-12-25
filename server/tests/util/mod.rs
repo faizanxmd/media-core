@@ -2,11 +2,12 @@
 #![allow(dead_code)]
 
 use server::{Config, Handle, Server};
+use std::cell::RefCell;
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Duration;
 
 pub fn data(name: &str) -> PathBuf {
@@ -15,11 +16,37 @@ pub fn data(name: &str) -> PathBuf {
         .join(name)
 }
 
-/// Serialises integration tests that spawn `ffmpeg` so `transform`'s child-process check
-/// never sees another test's `ffmpeg`.
-pub fn ffmpeg_lock() -> std::sync::MutexGuard<'static, ()> {
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    LOCK.lock().unwrap_or_else(|p| p.into_inner())
+static FFMPEG: RwLock<()> = RwLock::new(());
+
+/// For a test that starts `ffmpeg`: others may as well, but not one that counts them.
+pub fn uses_ffmpeg() -> RwLockReadGuard<'static, ()> {
+    FFMPEG.read().unwrap_or_else(|p| p.into_inner())
+}
+
+/// For a test that checks that every `ffmpeg` is gone: no other starts one meanwhile.
+pub fn counts_ffmpeg() -> RwLockWriteGuard<'static, ()> {
+    FFMPEG.write().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Stops a server when the test (its thread) ends. Otherwise all of them run until the last test
+/// is done, hundreds of threads together.
+fn stop_after(stop: impl Fn() + 'static) {
+    struct Running(Vec<Box<dyn Fn()>>);
+    impl Drop for Running {
+        fn drop(&mut self) {
+            self.0.iter().for_each(|stop| stop());
+        }
+    }
+    thread_local!(static RUNNING: RefCell<Running> = const { RefCell::new(Running(Vec::new())) });
+    RUNNING.with_borrow_mut(|r| r.0.push(Box::new(stop)));
+}
+
+/// A server on a port of its own, until the test ends.
+pub fn start_server(cfg: Config) -> Handle {
+    let core = Server::bind("127.0.0.1:0", cfg).unwrap().spawn();
+    let running = core.clone();
+    stop_after(move || running.shutdown());
+    core
 }
 
 /// A folder under the system's temp dir, removed when dropped.
@@ -56,7 +83,7 @@ impl Library {
     pub fn serve_with(&self, f: impl FnOnce(&mut Config)) -> Handle {
         let mut cfg = Config::new(&self.root);
         f(&mut cfg);
-        Server::bind("127.0.0.1:0", cfg).unwrap().spawn()
+        start_server(cfg)
     }
 }
 
@@ -269,9 +296,12 @@ pub fn post_json(addr: SocketAddr, path: &str, key: Option<&str>, body: &str) ->
 
 /// The apps' API in front of `core`, on a port of its own.
 pub fn serve_http(core: &Handle) -> server::doors::http::HttpHandle {
-    server::doors::http::Http::bind("127.0.0.1:0", core.clone())
+    let http = server::doors::http::Http::bind("127.0.0.1:0", core.clone())
         .unwrap()
-        .spawn()
+        .spawn();
+    let running = http.clone();
+    stop_after(move || running.shutdown());
+    http
 }
 
 /// A made-up device key, and `devices.json` holding its hash, in `state`.

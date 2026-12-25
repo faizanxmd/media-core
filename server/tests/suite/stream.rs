@@ -328,7 +328,7 @@ fn a_reconnect_picks_up_the_same_packets() {
 /// count (the same film remuxed with its tracks in another order) is not taken for it.
 #[test]
 fn a_reconnect_to_a_swapped_file_fails() {
-    let _one_at_a_time = ffmpeg_lock();
+    let _ffmpeg = uses_ffmpeg();
     let ffmpeg = server::ffmpeg::program();
     let lib = Library::new();
     lib.add("clip.mkv", FILM);

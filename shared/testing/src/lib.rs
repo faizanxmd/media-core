@@ -4,6 +4,7 @@
 use shared::bytes::HttpOptions;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -152,6 +153,16 @@ pub struct Server {
     /// While set, every new connection gets this mood instead, and the ones open are cut: an
     /// outage (Hangs, Busy) or the file going away (GoneAfter(0)) mid-film.
     pub fault: Arc<Mutex<Option<Mood>>>,
+    over: Arc<AtomicBool>,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.over.store(true, Ordering::Relaxed);
+        // Wake it, to see that.
+        let at = self.url["http://".len()..].trim_end_matches("/clip");
+        let _ = TcpStream::connect(at);
+    }
 }
 
 impl Server {
@@ -168,8 +179,13 @@ pub fn serve(body: Arc<dyn Body>, mood: Mood) -> Server {
     let fault: Arc<Mutex<Option<Mood>>> = Arc::default();
     let asked: Arc<Mutex<Vec<Asked>>> = Arc::default();
     let (count, f, log) = (connections.clone(), fault.clone(), asked.clone());
+    let over = Arc::new(AtomicBool::new(false));
+    let ends = over.clone();
     std::thread::spawn(move || {
         for (i, s) in l.incoming().flatten().enumerate() {
+            if ends.load(Ordering::Relaxed) {
+                return;
+            }
             *count.lock().unwrap() += 1;
             let b = body.clone();
             let mood = f.lock().unwrap().map_or(mood.pick(i), |m| m.pick(0));
@@ -186,6 +202,7 @@ pub fn serve(body: Arc<dyn Body>, mood: Mood) -> Server {
         connections,
         asked,
         fault,
+        over,
     }
 }
 
