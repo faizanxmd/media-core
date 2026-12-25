@@ -16,6 +16,7 @@
 - A release you add while the server is still looking into it stays in TorBox and shows in the library at once. Before, it could disappear when the look ended.
 - Web manager: "Fix match" opens again.
 - Web manager: with DeepSeek switched off, the names of TorBox files are no longer sent to it either.
+- A TorBox file that TMDB doesn't know is looked up again after a minute, then ever less often, down to once a day. Before, TMDB and DeepSeek were asked about it again and again, as often as every half minute.
 - Web manager: a release listed as 30 GB now meets "Under 30 GB". It was counted as 32.2 GB before.
 - Keeping a TorBox film on the server no longer stalls while other films fill the space set aside for streaming.
 - Playback health no longer counts a film from the server's own disk as a TorBox film when it is played over plain HTTP.

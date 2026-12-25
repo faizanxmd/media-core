@@ -13,11 +13,16 @@ use shared::json::{self, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 /// Smaller videos are samples.
 const A_FILM: u64 = 50 << 20;
 /// Files looked into at once, of those nobody asked for.
 const AT_ONCE: usize = 2;
+/// A file that keeps something unknown is looked into again after this long, then after twice
+/// as long each time, up to a day.
+const AGAIN: Duration = Duration::from_secs(60);
+const AGAIN_AT_MOST: Duration = Duration::from_secs(24 * 3600);
 
 const ENGLISH_NAME: &str = r#"Extract the clean official English movie title and 4-digit release year from a torrent filename (translate foreign titles like Russian/Japanese/French/Hindi into their official English TMDB title). Return ONLY JSON: {"title":"English Title","year":2016}"#;
 
@@ -54,6 +59,8 @@ pub struct Recognized {
     found: Mutex<HashMap<String, Found>>,
     /// Those being looked into now.
     looking: Mutex<HashSet<String>>,
+    /// Those a look left something unknown of: when to look again, and how long that wait is.
+    later: Mutex<HashMap<String, (Instant, Duration)>>,
 }
 
 impl Recognized {
@@ -65,6 +72,7 @@ impl Recognized {
             path,
             found: Mutex::new(saved.map(|(id, v)| (id.clone(), Found::read(v))).collect()),
             looking: Mutex::default(),
+            later: Mutex::default(),
         }
     }
 
@@ -74,6 +82,22 @@ impl Recognized {
 
     fn looking(&self) -> MutexGuard<'_, HashSet<String>> {
         self.looking.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn later(&self) -> MutexGuard<'_, HashMap<String, (Instant, Duration)>> {
+        self.later.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn is_due(&self, id: &str) -> bool {
+        let later = self.later().get(id).copied();
+        later.is_none_or(|(at, _)| Instant::now() >= at)
+    }
+
+    fn put_off(&self, id: &str) {
+        let mut later = self.later();
+        let last = later.get(id).map(|&(_, wait)| wait);
+        let wait = last.map_or(AGAIN, |wait| (wait * 2).min(AGAIN_AT_MOST));
+        later.insert(id.into(), (Instant::now() + wait, wait));
     }
 
     fn of(&self, id: &str) -> Found {
@@ -99,14 +123,13 @@ impl Recognized {
 
 impl TorBox {
     /// What is known of each film and episode of the account, by id. Those that aren't fully
-    /// known yet are looked into meanwhile, a few at a time.
+    /// known yet are looked into meanwhile, a few at a time, and ever less often.
     pub fn title_hints(self: &Arc<TorBox>) -> HashMap<String, TitleHint> {
         let mut hints = HashMap::new();
         for video in self.videos() {
             let id = video.id();
             let found = self.recognized.of(&id);
-            let no_title = found.tmdb.is_none() && self.tmdb.is_some();
-            if no_title || found.media.is_none() {
+            if !self.all_known(&found) && self.recognized.is_due(&id) {
                 self.recognize(video, None);
             }
             if found != Found::default() {
@@ -114,6 +137,10 @@ impl TorBox {
             }
         }
         hints
+    }
+
+    fn all_known(&self, film: &Found) -> bool {
+        film.media.is_some() && (film.tmdb.is_some() || self.tmdb.is_none())
     }
 
     fn videos(&self) -> Vec<Video> {
@@ -178,6 +205,11 @@ impl TorBox {
             }
             if film.media.is_none() && !me.someone_watches() {
                 film.media = me.read_header(&video);
+            }
+            if me.all_known(&film) {
+                me.recognized.later().remove(&id);
+            } else {
+                me.recognized.put_off(&id);
             }
             me.recognized.remember(id.clone(), film);
             me.recognized.looking().remove(&id);

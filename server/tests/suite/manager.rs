@@ -714,6 +714,14 @@ fn torbox_file_names_go_to_the_ai_only_when_the_owner_lets_it_read() {
     post_json(a, "/api/releases/prefs", Some(ADMIN), r#"{"ai":true}"#);
     there.store(8, Ordering::Relaxed);
     assert!(until(&asked), "{:?}", s.ai.seen());
+    // It couldn't tell. Looking at the account again doesn't mean asking again each time.
+    for _ in 0..20 {
+        look();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let log = s.ai.seen();
+    let times = log.iter().filter(|l| l.contains("Filename")).count();
+    assert_eq!(times, 1, "{log:?}");
 }
 
 #[test]
