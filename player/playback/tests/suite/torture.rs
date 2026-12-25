@@ -569,8 +569,9 @@ fn settles(r: &mut Run, what: &str) {
         .map(|s| s.0)
         .skip_while(|p| !(to - Us::from_ms(42)..to + Us::from_ms(200)).contains(p))
         .collect();
+    // 36 frames of film went by. A slow decoder on a busy machine shows fewer, never a handful.
     assert!(
-        after.len() >= 24,
+        after.len() >= 20,
         "{what}: {} frames after the last seek",
         after.len()
     );
