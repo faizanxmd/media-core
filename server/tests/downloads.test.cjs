@@ -676,3 +676,24 @@ test('checking a new pack asks separately before a cloud addition and before ser
   assert.match(get('modal').innerHTML, /Download Season 2/);
   assert.match(get('modal').innerHTML, /Episodes 1, 2, 3/);
 });
+
+test('adding a season puts the pack in Titles to stream and downloads nothing', async () => {
+  const posts = [];
+  let ready = true;
+  const { ctx, get, notifications } = manager(async (path, method, body) => {
+    if (method === 'POST') posts.push([path, body]);
+    if (path === '/api/torbox/grab') return { ready, torrent_id:7, file_id:9 };
+    return {};
+  });
+  ctx.d = seasonPage();
+  ctx.pack = {...pack, title:'Forest.S02'};
+  vm.runInContext("page = {name:'title',data:d}; seasonPacks.set(relKey(d), {packs:[pack]}); paintTitlePage(d)", ctx);
+  assert.match(get('main').innerHTML, /season:add[^>]*>Add season/);
+  await ctx.addSeason(ctx.d, pack.hash);
+  assert.deepEqual(plain(posts), [['/api/torbox/grab', {hash:pack.hash, mode:'stream', kind:'show', tmdb:ctx.d.tmdb, title:'Forest', year:2020}]]);
+  assert.notEqual(get('modal').open, true);
+  assert.match(notifications[0].text, /stream from TorBox/);
+  ready = false;
+  await ctx.addSeason(ctx.d, pack.hash);
+  assert.match(notifications[1].text, /fetching this season/);
+});

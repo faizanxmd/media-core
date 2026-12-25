@@ -15,7 +15,7 @@ pub struct Taken {
 }
 
 /// Adds the release `asked` for (`hash`, `filename`, and the `tmdb`, `title` and `year` it
-/// is of). `Err` holds the torrent's id when TorBox still has to fetch it.
+/// is of). Of a `kind` "show" all episodes in it come along. `Err` holds the torrent's id when TorBox still has to fetch it.
 pub fn take(app: &App, tb: &Arc<TorBox>, asked: &Value) -> Result<Result<Taken, u64>, String> {
     let hash = asked.s("hash").trim().to_ascii_lowercase();
     if hash.len() != 40 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -41,11 +41,27 @@ pub fn take(app: &App, tb: &Arc<TorBox>, asked: &Value) -> Result<Result<Taken, 
         file_name: file.short_name.clone(),
         title: title.into(),
         year: asked.n("year") as i32,
+        episode: asked.s("kind") == "show",
     };
     let tmdb_id = Some(asked.n("tmdb") as i64).filter(|&id| id > 0);
-    let media = app.choosing.looks.at(&hash).and_then(|look| look.media);
+    // Without a name the file is only a guess, maybe not the one that was looked into.
+    let named = !film.episode || !asked.s("filename").is_empty();
+    let look = app.choosing.looks.at(&hash).filter(|_| named);
+    let media = look.and_then(|look| look.media);
     let unread = media.is_none();
     tb.introduce(&film, tmdb_id, media);
+    if film.episode {
+        let others = Video::all_in(&t).into_iter();
+        for other in others.filter(|v| v.file != film.file) {
+            let of_the_show = Video {
+                title: film.title.clone(),
+                year: film.year,
+                episode: true,
+                ..other
+            };
+            tb.introduce(&of_the_show, tmdb_id, None);
+        }
+    }
     // Into the library now, so the title's page shows its poster and match straight away.
     app.sync_torbox_library();
     if unread {

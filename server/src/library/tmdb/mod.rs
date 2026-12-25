@@ -8,7 +8,7 @@ mod keeping;
 mod searching;
 
 pub use keeping::tmeta;
-pub(super) use keeping::{details_in, keep_details_in, keep_match_in, match_in};
+pub(super) use keeping::{details_in, keep_details_in, keep_match_in, match_in, of_a_show};
 
 use super::Library;
 use crate::disk::save_whole;

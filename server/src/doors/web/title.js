@@ -139,8 +139,8 @@ function seasonHtml(d) {
   const state = seasonPacks.get(relKey(d));
   const head = `<div class="heading"><h2>Season ${d.season} packs</h2>${state?.busy ? '' : btn(state ? 'Search again' : 'Find season packs', 'season:find', state ? 'muted' : 'primary')}</div>`;
   const cards = (state?.packs || []).map(x => `<div class="line"><span><strong>${esc([x.resolution, x.hdr, x.cached ? 'Instant' : 'On request'].filter(Boolean).join(' · '))}</strong>
-    <small>${esc(x.title)}</small></span>${btn('Check files', 'season:check', 'muted', '', `data-hash="${x.hash}"`)}</div>`).join('');
-  const note = state?.busy || state?.message || (cards ? 'Check files in TorBox to see the full size and download this season.' : state ? 'No season packs found. Choose an episode above to see individual releases.' : 'Look for one release covering all episodes, or choose a single episode above.');
+    <small>${esc(x.title)}</small></span><div class="buttons">${btn('Add season', 'season:add', 'primary', '', `data-hash="${x.hash}"`)}${btn('Save to server', 'season:check', 'muted', '', `data-hash="${x.hash}"`)}</div></div>`).join('');
+  const note = state?.busy || state?.message || (cards ? 'Add a season to stream it from TorBox. Nothing is downloaded to the server unless you save it there.' : state ? 'No season packs found. Choose an episode above to see individual releases.' : 'Look for one release covering all episodes, or choose a single episode above.');
   return `<section class="packs">${head}<p role="status" class="faint">${esc(note)}</p>${state?.busy ? '' : cards}</section>`;
 }
 function updateSeason(d, state) {
@@ -222,6 +222,20 @@ function seasonJob(j, d) {
   const title = d.t?.title || metaOf(d).title;
   const year = d.t?.year || metaOf(d).year;
   return j.season === d.season && (!year || !j.year || year === j.year) && norm(j.title) === norm(title) && LIVE.includes(j.state);
+}
+// Puts the whole pack in Titles, to stream like a film.
+async function addSeason(d, hash) {
+  const state = seasonPacks.get(relKey(d));
+  if (!state?.packs?.some(p => p.hash === hash) || state.busy) return;
+  const m = metaOf(d);
+  updateSeason(d, {...state, busy:'Adding the season…'});
+  try {
+    const g = await api('/api/torbox/grab', 'POST', { hash, mode:'stream', kind:'show', tmdb:d.tmdb, title:d.t?.title || m.title || '', year:d.t?.year || m.year || 0 });
+    const message = g.ready ? 'Added to Titles. Episodes stream from TorBox.' : 'TorBox is fetching this season. It appears in Titles when it is ready.';
+    updateSeason(d, {...state, message});
+    toast(message);
+    if (g.ready) await loadLibrary();
+  } catch (err) { updateSeason(d, {...state, message:err.message}); }
 }
 async function checkSeason(d, hash, add = false) {
   const state = seasonPacks.get(relKey(d));

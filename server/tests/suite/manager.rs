@@ -640,6 +640,86 @@ fn a_look_never_removes_a_torrent_that_was_there_under_another_hash() {
     assert_eq!(deleted(&s), [33, 44]);
 }
 
+/// A season of Dark at TorBox, there once it is added (`there`).
+fn a_season(there: Arc<AtomicBool>) -> Setup {
+    let file = |n: u64| {
+        format!(
+            r#"{{"id":{n},"name":"Dark.S01/Dark.S01E0{n}.mkv","short_name":"Dark.S01E0{n}.mkv","size":314572800}}"#
+        )
+    };
+    let season = format!(
+        r#"{{"id":66,"name":"Dark.S01.1080p.WEB-DL","hash":"{H_REMUX}","size":629145600,"progress":1,"download_state":"cached","cached":true,"download_finished":true,"download_present":true,"files":[{},{}]}}"#,
+        file(1),
+        file(2)
+    );
+    setup_with(Arc::new(move |method: &str, path: &str, body: &str| {
+        let ok = |data: &str| Some(format!(r#"{{"success":true,"data":{data}}}"#));
+        if path.contains("/createtorrent") {
+            there.store(true, Ordering::Relaxed);
+            return ok(r#"{"torrent_id":66,"hash":""}"#);
+        }
+        if path.contains("/mylist?id=66") {
+            return ok(&season);
+        }
+        if path.contains("/mylist") && there.load(Ordering::Relaxed) {
+            return ok(&format!("[{season}]"));
+        }
+        torbox(method, path, body)
+    }))
+}
+
+/// The page of the show Dark: its two episodes, all from TorBox, under the show's own TMDB id.
+fn assert_dark_is_there(a: SocketAddr) {
+    let show = title_named(a, "Dark");
+    assert_eq!(show.s("kind"), "show");
+    assert_eq!(show.n("tmdb_id"), 70523.0, "{}", show.to_json());
+    assert_eq!(show.n("episodes"), 2.0, "{}", show.to_json());
+}
+
+#[test]
+fn a_season_is_added_to_stream_without_saving_it() {
+    let s = a_season(Arc::default());
+    let a = s.http.addr();
+    let asked = format!(
+        r#"{{"hash":"{H_REMUX}","mode":"stream","kind":"show","title":"Dark","year":2017,"tmdb":70523}}"#
+    );
+    let r = post_json(a, "/api/torbox/grab", Some(ADMIN), &asked);
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(r.json().get("ready").and_then(Value::bool), Some(true));
+    assert!(r.json().get("job").is_none(), "{}", r.text());
+    assert_dark_is_there(a);
+    let jobs = get(a, "/api/jobs", Some(ADMIN)).json();
+    assert!(jobs.get("jobs").unwrap().arr().is_empty());
+    // TMDB numbers films and shows apart: the film with the show's number is another title.
+    let asked = s._fakes[1].seen();
+    assert!(
+        !asked.iter().any(|l| l.contains("/movie/70523")),
+        "{asked:?}"
+    );
+}
+
+#[test]
+fn an_episode_nobody_introduced_is_looked_up_as_a_show() {
+    let s = a_season(Arc::new(AtomicBool::new(true)));
+    let a = s.http.addr();
+    let known = |t: &Value| t.s("title") == "Dark" && t.n("tmdb_id") == 70523.0;
+    for _ in 0..100 {
+        get(a, "/api/torbox", Some(ADMIN));
+        get(a, "/api/v1/stream/nobody", Some(ADMIN));
+        let all = get(a, "/api/v2/library", Some(ADMIN)).json();
+        if all.get("titles").unwrap().arr().iter().any(known) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_dark_is_there(a);
+    let asked = s._fakes[1].seen();
+    assert!(
+        !asked.iter().any(|l| l.contains("/search/movie")),
+        "{asked:?}"
+    );
+}
+
 #[test]
 fn nothing_is_looked_into_while_torbox_doesnt_say_what_is_there_already() {
     let s = setup_with(Arc::new(|method: &str, path: &str, _: &str| {

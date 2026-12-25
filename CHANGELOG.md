@@ -1,6 +1,8 @@
 # Changelog
 
 ## [Unreleased]
+- Web manager: "Add season" puts a whole season in Titles to stream from TorBox, like a film. Before, a season could only be downloaded to the server. "Save to server" still does that.
+- Series from TorBox get their own name, poster and TMDB match. Before, their episodes were looked up as films, so a series could show up as an unrelated film.
 - The first two films under Continue Watching are made ready while you are on Home, so Play starts sooner from there.
 - `scripts/backup.py` also saves the key that signs the apps and your release preferences, and `--to` (or `MEDIA_CORE_BACKUP_DIR`) puts the archives on another disk.
 - Opening Home again when nothing changed costs next to nothing: the server says "same as before" in a few bytes. Lists and the web manager's page travel compressed.
