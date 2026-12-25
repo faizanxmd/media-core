@@ -6,7 +6,7 @@ name: Check
 on:
   push:
     branches: ["**"] # not tags: release.yml runs this itself
-  pull_request:
+  pull_request: # from a fork: the jobs skip our own branches, whose push has already run them
   workflow_call:
 
 concurrency:
@@ -19,6 +19,7 @@ permissions:
 jobs:
   # Which jobs what changed needs.
   changes:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
     permissions:
       contents: read
       actions: read
@@ -128,6 +129,7 @@ jobs:
       - run: player/android/build.sh --debug --abi arm64-v8a
 
   lint:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -148,6 +150,7 @@ jobs:
           scripts/check-repo-rules.sh
 
   private:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
