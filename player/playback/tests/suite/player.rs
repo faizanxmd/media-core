@@ -270,6 +270,26 @@ fn a_hole_in_the_sound_keeps_sync() {
 }
 
 #[test]
+fn unevenly_stamped_sound_leaves_the_picture_smooth() {
+    let mut r = start(UNEVEN, Options::default());
+    r.wait(10.0, "past three uneven stretches", |r| {
+        r.p().snapshot().position > Us::from_ms(5_600)
+    });
+    let w = r.world.lock().unwrap();
+    // How far each picture's time on screen is from what the one before it promised.
+    let worst = w
+        .shown
+        .windows(2)
+        .filter(|s| s[0].0 > Us::from_ms(300))
+        .map(|s| ((s[1].1 - s[0].1) / 1000 - (s[1].0 - s[0].0).0).abs())
+        .max()
+        .unwrap();
+    drop(w);
+    assert!(worst < 25_000, "a picture was {worst} us off its beat");
+    r.close();
+}
+
+#[test]
 #[ignore = "slow soak"]
 fn a_skip_forward_inside_a_long_gop_moves_forward() {
     let mut r = start(LONG_GOP, Options::default());

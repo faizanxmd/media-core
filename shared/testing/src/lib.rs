@@ -13,6 +13,8 @@ pub const CLIPS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../tests/data");
 pub const MKV: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../tests/data/clip.mkv");
 pub const MP4: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../tests/data/clip.mp4");
 pub const GAP: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../tests/data/gap.mkv");
+/// 10 s with AC-3 stamped 70 ms early for 0.8 s in every 2, no sound missing.
+pub const UNEVEN: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../tests/data/uneven.mkv");
 /// 18 s of picture with one keyframe every 12.5 s, and 20 s of sound.
 pub const LONG_GOP: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../tests/data/longgop.mkv");
 /// 20 s of picture with only 8 s of sound (AC-3).

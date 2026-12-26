@@ -21,10 +21,16 @@ use std::time::{Duration, Instant};
 
 /// Report ready once this much is written (or the input ended).
 const READY_AT: Us = Us::from_ms(120);
-/// Where the audio's timestamps have drifted this far from the sound written (a hole or overlap
-/// in the file, or dropped frames and small holes adding up), the clock moves over a gap of
+/// Where the audio's timestamps have drifted this far from the sound written (dropped frames
+/// and small holes adding up) and stay so for `DRIFT_HOLDS`, the clock moves over a gap of
 /// that size when the speakers get there.
 const DRIFT: Us = Us::from_ms(50);
+/// Some files stamp their sound unevenly: up to 75 ms off and back within a second or two,
+/// with no sound missing (a DTS track beside H.264 did it 900 times an episode). Following
+/// that would jump the picture each time, so a small drift must last this much sound first.
+const DRIFT_HOLDS: Us = Us::from_secs(5);
+/// A drift this large is a hole or an overlap in the file, and is followed at once.
+const HOLE: Us = Us::from_ms(200);
 /// How often the hardware is asked what it has played (on Android each ask is a Binder call).
 /// Promptly while the clock waits for the first word, faster while a report matters (gliding,
 /// a gap on its way, the first reports), and calmly once all runs smoothly.
@@ -187,11 +193,41 @@ fn coalesce(
     (chunk, left)
 }
 
-/// How far the next sound at `pts` is from where the sound written so far says it should be
-/// (`base`, the media time at the first byte, plus `written`): a gap to note, past `DRIFT`.
-fn drift_gap(base: Us, written: Us, pts: Us) -> Option<Us> {
-    let drift = pts - (base + written);
-    (drift.0.abs() > DRIFT.0).then_some(drift)
+/// Tells a gap in the sound from timestamps that only wobble.
+#[derive(Default)]
+struct Drift {
+    /// A small drift being watched: what was written when it began, and the least it has been
+    /// since (what is surely there, whatever the wobble on top).
+    since: Option<(Us, Us)>,
+}
+
+impl Drift {
+    /// How far the next sound at `pts` is from where the sound written so far says it should
+    /// be (`base`, the media time at the first byte, plus `written`), if that is a gap to note.
+    fn gap(&mut self, base: Us, written: Us, pts: Us) -> Option<Us> {
+        let drift = pts - (base + written);
+        let size = drift.0.abs();
+        if size <= DRIFT.0 {
+            self.since = None;
+            return None;
+        }
+        if size > HOLE.0 {
+            self.since = None;
+            return Some(drift);
+        }
+        let (from, least) = match self.since {
+            Some((from, least)) if (least.0 > 0) == (drift.0 > 0) => {
+                (from, if size < least.0.abs() { drift } else { least })
+            }
+            _ => (written, drift),
+        };
+        if written - from >= DRIFT_HOLDS {
+            self.since = None;
+            return Some(least);
+        }
+        self.since = Some((from, least));
+        None
+    }
 }
 
 struct Lane {
@@ -208,6 +244,7 @@ struct Lane {
     /// The same with every gap noted so far already in: where the next chunk's timestamp
     /// should be is this plus everything written. Drift from it is a gap.
     wbase: Option<Us>,
+    drift: Drift,
     /// Exactly how long everything written since the flush plays, in nanoseconds.
     written_ns: i64,
     /// Gaps still on their way to the speakers: (played position they are heard at, size).
@@ -275,6 +312,7 @@ pub(super) fn run(core: Arc<Core>, path: AudioPath, _hw: HwToken) {
         keep_from: None,
         anchor: None,
         wbase: None,
+        drift: Drift::default(),
         written_ns: 0,
         gaps: VecDeque::new(),
         polled_at: None,
@@ -350,6 +388,7 @@ impl Lane {
     fn forget_output(&mut self) {
         self.anchor = None;
         self.wbase = None;
+        self.drift = Drift::default();
         self.written_ns = 0;
         self.gaps.clear();
         self.played = Us::ZERO;
@@ -892,15 +931,15 @@ impl Lane {
     /// The hardware plays what it is given back to back, so a hole in the file's audio would
     /// leave the clock (anchor + played) behind the picture by the hole's size for good, and
     /// small ones (a dropped 32 ms frame, a packet the filters skipped) would add up the same
-    /// way. Where the next chunk's timestamp has drifted from everything written, a gap is
-    /// noted at the point it will be heard (everything written so far), and the anchor moves
+    /// way. Where the next chunk's timestamp has drifted from everything written (`Drift`), a
+    /// gap is noted at the point it will be heard (everything written so far), and the anchor moves
     /// when the speakers get there.
     fn note_drift(&mut self, pts: Us) {
         let Some(base) = self.wbase else {
             return;
         };
         let at = self.written();
-        if let Some(gap) = drift_gap(base, at, pts) {
+        if let Some(gap) = self.drift.gap(base, at, pts) {
             self.gaps.push_back((at, gap));
             self.wbase = Some(base + gap);
         }
@@ -925,6 +964,7 @@ impl Lane {
                 .log("sound ran dry: placing what comes next against the picture");
             self.anchor = None;
             self.wbase = None;
+            self.drift = Drift::default();
             self.gaps.clear();
         }
     }
@@ -1096,26 +1136,52 @@ mod tests {
         assert_eq!(left.unwrap().pts, Us(50_000));
     }
 
+    /// Feeds 10 ms packets for `secs`, each stamped `off(written)` away from where it belongs;
+    /// the gaps noted, as (written, size).
+    fn gaps(secs: i64, off: impl Fn(Us) -> Us) -> Vec<(Us, Us)> {
+        let (mut drift, mut base, mut noted) = (Drift::default(), Us::from_secs(10), Vec::new());
+        for i in 0..secs * 100 {
+            let at = Us::from_ms(i * 10);
+            let pts = Us::from_secs(10) + at + off(at);
+            if let Some(g) = drift.gap(base, at, pts) {
+                base += g;
+                noted.push((at, g));
+            }
+        }
+        noted
+    }
+
     #[test]
-    fn cumulative_drift_triggers_gap_once_past_threshold() {
-        let base = Us::from_secs(10);
-        // Three 20 ms holes accumulate to 60 ms (> DRIFT = 50 ms).
-        assert_eq!(
-            drift_gap(base, Us::from_ms(100), base + Us::from_ms(120)),
-            None
-        );
-        assert_eq!(
-            drift_gap(base, Us::from_ms(200), base + Us::from_ms(240)),
-            None
-        );
-        assert_eq!(
-            drift_gap(base, Us::from_ms(300), base + Us::from_ms(360)),
-            Some(Us::from_ms(60))
-        );
-        // Negative drift (overlap) triggers too.
-        assert_eq!(
-            drift_gap(base, Us::from_ms(300), base + Us::from_ms(240)),
-            Some(Us::from_ms(-60))
-        );
+    fn uneven_timestamps_are_no_gap() {
+        // As a real DTS track: 75 ms early or late for up to 2.4 s, then back.
+        let off = |at: Us| match at.0 / 1000 % 6_000 {
+            1_000..1_600 => Us::from_ms(-74),
+            2_000..4_400 => Us::from_ms(-64),
+            4_600..5_200 => Us::from_ms(75),
+            _ => Us::ZERO,
+        };
+        assert_eq!(gaps(60, off), []);
+    }
+
+    #[test]
+    fn a_drift_that_stays_is_a_gap_once() {
+        for ms in [60i64, -60] {
+            // It wobbles on top: the part that is always there is what counts.
+            let off = |at: Us| {
+                if at < Us::from_secs(2) {
+                    return Us::ZERO;
+                }
+                Us::from_ms(ms + ms.signum() * (at.0 / 10_000 % 3) * 10)
+            };
+            assert_eq!(gaps(30, off), [(Us::from_secs(7), Us::from_ms(ms))]);
+        }
+    }
+
+    #[test]
+    fn a_hole_is_a_gap_at_once() {
+        for ms in [250, -250] {
+            let off = |at: Us| Us::from_ms(if at < Us::from_secs(2) { 0 } else { ms });
+            assert_eq!(gaps(30, off), [(Us::from_secs(2), Us::from_ms(ms))]);
+        }
     }
 }
