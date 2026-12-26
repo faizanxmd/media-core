@@ -1,6 +1,6 @@
 <script lang="ts">
   import Poster from './Poster.svelte';
-  import { askTmdb, isLink, results, type Hit, type Trouble } from './search.ts';
+  import { searchTitles, isLink, results, type Hit, type Trouble } from './search.ts';
   import { useManager } from './manager.svelte.ts';
   import type { Shelf } from './shelf.svelte.ts';
 
@@ -33,7 +33,7 @@
   async function ask(text: string) {
     stop();
     const mine = (asking = new AbortController());
-    const said = await askTmdb(text, shelf.key, mine.signal);
+    const said = await searchTitles(text, shelf.key, mine.signal, earlier);
     // Typed on since: this answers a question nobody asks any more.
     if (mine.signal.aborted) return;
     if ('hits' in said) {
