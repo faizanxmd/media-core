@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- Swapping a film or episode for another copy keeps your place. Before, a copy added before the old one was deleted started from the beginning, and the title left Continue Watching. A title page still open on the deleted copy now moves on to the new one.
 - Web Manager: a title's page says which release it suggests, above the dots, with Get beside it. Before, only the colour of a row showed it, and a filter could leave no suggestion at all.
 
 ## [2.1.0] - 2026-12-26

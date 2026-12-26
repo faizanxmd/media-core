@@ -4,8 +4,8 @@
 //! it keeps its meaning: a library video has the `path_id` of its path (so a phone's offline
 //! copies still match), a show or season its folder's, a TorBox file a lasting `cloud_…` id
 //! (and its old `tb_<torrent>_<file>` id while that upload lasts). A film or episode is shown
-//! in the edition the profile played last (else the default), from its best file, with that
-//! edition's resume position.
+//! in the edition the profile played last (else the default), from its best file. How far the
+//! profile is in it is the title's: another copy goes on where the last one stopped.
 
 use super::model::{
     many, span_json, Cells, Edition, MediaFile, StorageKind, StorageLocation, Stored, Title,
@@ -151,7 +151,8 @@ fn shown(
            JOIN editions e ON e.id = c.edition
            LEFT JOIN files f ON f.id = c.file
            LEFT JOIN storage_locations l ON l.id = c.place
-           LEFT JOIN watch_state w ON w.edition_id = c.edition AND w.profile_id = ?1
+           LEFT JOIN watch_state w ON w.rowid = (SELECT rowid FROM watch_state
+             WHERE profile_id = ?1 AND title_id = c.title ORDER BY updated_at DESC LIMIT 1)
          WHERE c.n = 1
          ORDER BY t.season_num = 0, t.season_num, t.episode_num, t.sort_key, t.year, t.rowid",
         copies(per, only),
@@ -513,8 +514,9 @@ impl Library {
         Ok(out)
     }
 
-    /// One item, by id: a film or episode id shows that exact file; a show or season
-    /// comes with its seasons or episodes. `None` for an unknown id.
+    /// One item, by id: a film or episode id shows that exact file, or the title's other copy
+    /// if that file was deleted; a show or season comes with its seasons or episodes. `None`
+    /// for an unknown id, or a deleted film.
     pub fn item_for_app(&self, profile_id: Option<&str>, app_id: &str) -> Result<Option<Value>> {
         let strips = self.strips_so_far();
         let c = self.read()?;
@@ -540,6 +542,7 @@ impl Library {
                 Some(season_json(&c, profile_id, t, &show, &strips)?)
             }
             (_, show) => show_title(&c, profile_id, &t.id)?
+                .filter(|p| p.storage.is_some())
                 .map(|p| playable_json(p, show.as_ref(), As::Page, &strips)),
         })
     }

@@ -9,8 +9,8 @@
 //! elsewhere since.
 //!
 //! Titles roll up their editions: a film is watched if any edition is, and its progress is
-//! that of the edition played last. A show is worked through episode by episode the same
-//! way.
+//! that of the edition played last, whichever copy is played next. A show is worked through
+//! episode by episode the same way.
 
 use super::for_apps::{edition_shown, need_app_id, Found};
 use super::model::{many, one, Cells, Edition, Stored, Title, TitleKind};
@@ -170,7 +170,8 @@ pub struct ContinueEntry {
     pub show_id: Option<String>,
     /// Last activity, unix seconds.
     pub at: f64,
-    /// Progress in that edition, if any (none for a show's next, unstarted episode).
+    /// How far the profile is in the film or episode, perhaps in a copy that is gone since
+    /// (none for a show's next, unstarted episode).
     pub state: Option<WatchState>,
 }
 
@@ -471,21 +472,21 @@ impl Library {
                 shows.insert(show);
                 continue;
             }
-            let of_film = states_of(&states, &title_id);
-            if !of_film.first().is_some_and(WatchState::part_way) {
+            let latest = states_of(&states, &title_id).first();
+            let Some(s) = latest.filter(|s| s.part_way()) else {
                 continue;
-            }
-            for s in of_film.iter().filter(|s| s.part_way()) {
-                if edition_available(&c, &s.edition_id)? {
-                    out.push(ContinueEntry {
-                        title_id,
-                        edition_id: s.edition_id.clone(),
-                        show_id: None,
-                        at: s.updated_at,
-                        state: Some(s.clone()),
-                    });
-                    break;
-                }
+            };
+            let Some(edition_id) = edition_shown(&c, profile_id, &title_id)? else {
+                continue;
+            };
+            if edition_available(&c, &edition_id)? {
+                out.push(ContinueEntry {
+                    title_id,
+                    edition_id,
+                    show_id: None,
+                    at: s.updated_at,
+                    state: Some(s.clone()),
+                });
             }
         }
         let now = now_f64();
@@ -498,11 +499,9 @@ impl Library {
                 continue;
             }
             let title_id = eps[n].id.clone();
-            let edition = match &state {
-                Some(s) => Some(s.edition_id.clone()),
-                None => edition_shown(&c, profile_id, &title_id)?,
+            let Some(edition_id) = edition_shown(&c, profile_id, &title_id)? else {
+                continue;
             };
-            let Some(edition_id) = edition else { continue };
             out.push(ContinueEntry {
                 title_id,
                 edition_id,

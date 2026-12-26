@@ -114,7 +114,10 @@ fn page(ask: &Ask, id: &str) -> Option<Vec<(&'static str, Value)>> {
     let item_of = |id: &str| lib.item_for_app(p, id).ok().flatten();
     let page_of = |t: Title| item_of(&lib.app_id_of(p, &t.id).ok()?);
 
-    let mut out = vec![("item", item_of(id)?)];
+    let item = item_of(id)?;
+    // The copy asked for may be gone, and this another.
+    let shown = item.s("id").to_string();
+    let mut out = vec![("item", item)];
     let title = &r.title;
     match title.kind {
         TitleKind::Movie | TitleKind::Episode => {
@@ -122,7 +125,7 @@ fn page(ask: &Ask, id: &str) -> Option<Vec<(&'static str, Value)>> {
                 let next = lib.episode_after(&title.id).ok().flatten();
                 out.extend(next.and_then(page_of).map(|v| ("next", v)));
             }
-            ask.core.make_ready(id);
+            ask.core.make_ready(&shown);
         }
         TitleKind::Show | TitleKind::Season => {
             let show = title.show_id.as_ref().unwrap_or(&title.id);
