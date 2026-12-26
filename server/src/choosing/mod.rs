@@ -17,6 +17,7 @@ pub mod instructions;
 pub mod judging;
 mod known_words;
 pub mod looking;
+mod measured;
 pub mod preferences;
 pub mod wishes;
 
@@ -26,7 +27,7 @@ use std::sync::Arc;
 pub struct Choosing {
     pub index: index::Index,
     pub preferences: Arc<preferences::Store>,
-    pub looks: looking::Looks,
+    pub looks: Arc<looking::Looks>,
     pub readings: instructions::Readings,
 }
 

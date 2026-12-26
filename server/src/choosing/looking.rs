@@ -1,6 +1,7 @@
 //! Looking into a release before it is taken: what its file really holds, whatever its name
 //! says. For that it goes into the TorBox account for a moment.
 
+use super::measured::Measured;
 use crate::choosing::index::Release;
 use crate::pictures::making::black_bars_at;
 use crate::torbox::account::Account;
@@ -9,15 +10,16 @@ use shared::bytes::Who;
 use shared::container::{self, Demuxer, OPEN_CHUNK};
 use shared::json::Value;
 use shared::Us;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::Arc;
 use std::sync::{Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 /// Longest one release is looked into while its finder waits.
 const PATIENCE: Duration = Duration::from_secs(30);
-/// How long a look is remembered, so that other preferences don't mean looking again.
-const REMEMBERED: Duration = Duration::from_secs(6 * 3600);
+/// Retain ownership claims long enough to cover slow account requests.
+const CLAIM_LIFE: Duration = Duration::from_secs(6 * 3600);
 /// Longest it takes TorBox to put a release in the account and list it.
 const ADDING: Duration = Duration::from_secs(60);
 
@@ -40,10 +42,20 @@ pub struct Spot {
     pub at: u64,
 }
 
-/// The looks taken, by the release's hash.
+impl Spot {
+    pub(super) fn to_json(self) -> Value {
+        let mut spot = Value::obj();
+        spot.push("ratio", self.ratio);
+        spot.push("at", self.at as i64);
+        spot
+    }
+}
+
+/// File observations are per file. Account operations are per torrent.
 #[derive(Default)]
 pub struct Looks {
-    taken: Mutex<HashMap<String, (Look, Instant)>>,
+    taken: Measured,
+    active: Mutex<HashSet<String>>,
     /// Releases that are in the account only while they are looked into, and when it was
     /// last seen what is in there.
     borrowed: Mutex<HashMap<String, Instant>>,
@@ -67,16 +79,40 @@ impl Before {
     }
 }
 
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(super) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl Looks {
-    /// The look taken at a release before.
-    pub fn at(&self, hash: &str) -> Option<Look> {
-        let taken = lock(&self.taken);
-        let (look, at) = taken.get(hash)?;
-        (at.elapsed() < REMEMBERED).then(|| look.clone())
+    pub fn open(path: Option<std::path::PathBuf>) -> Self {
+        Self {
+            taken: Measured::open(path),
+            ..Self::default()
+        }
+    }
+
+    pub fn at(&self, hash: &str, filename: &str) -> Option<Look> {
+        self.taken.get(hash, filename)
+    }
+
+    pub fn active(&self, hash: &str) -> bool {
+        lock(&self.active).contains(hash)
+    }
+
+    /// Reserve before spawning so that a second search sees the work already underway.
+    pub(super) fn reserve(self: &Arc<Self>, release: Release) -> Option<Inspection> {
+        let mut active = lock(&self.active);
+        if !active.insert(release.hash.clone()) {
+            return None;
+        }
+        Some(Inspection {
+            looks: self.clone(),
+            release,
+        })
+    }
+
+    pub(super) fn save(&self) {
+        self.taken.save();
     }
 
     /// Whether a torrent is in the account only for a look, and so not in the library.
@@ -90,7 +126,7 @@ impl Looks {
     pub fn claim(&self, hash: &str) {
         let _none = self.leaving.write().unwrap_or_else(PoisonError::into_inner);
         let mut claimed = lock(&self.claimed);
-        claimed.retain(|_, at| at.elapsed() < REMEMBERED);
+        claimed.retain(|_, at| at.elapsed() < CLAIM_LIFE);
         claimed.insert(hash.to_ascii_lowercase(), Instant::now());
     }
 
@@ -103,17 +139,14 @@ impl Looks {
     /// Looks into a release that is ready at TorBox, and remembers what was there. What was
     /// in the account `before` stays. `measure`: look for black bars too.
     pub fn take(&self, tb: &TorBox, r: &Release, before: &Before, measure: bool) -> Look {
-        let look = self.look(tb, r, before, measure).unwrap_or_default();
-        let mut taken = lock(&self.taken);
-        taken.retain(|_, (_, at)| at.elapsed() < REMEMBERED);
-        if let Some((prior, _)) = taken.get_mut(&r.hash) {
-            if look.media.is_none() || prior.spot.is_some() {
-                prior.tried_spot |= measure;
-                return look;
-            }
-        }
-        taken.insert(r.hash.clone(), (look.clone(), Instant::now()));
-        look
+        self.look(tb, r, before, measure).unwrap_or_else(|| {
+            let failed = Look {
+                tried_spot: measure,
+                ..Look::default()
+            };
+            self.taken.put(&r.hash, &r.filename, failed.clone());
+            failed
+        })
     }
 
     /// It is opened like any film, so it waits its turn behind whoever is watching, and when
@@ -148,15 +181,32 @@ impl Looks {
         });
         let mut film = container::open_with_chunk(src.clone(), OPEN_CHUNK).ok()?;
         let media = media_of(film.as_ref(), &file.short_name, file.size);
-        let spot = measure.then(|| spot(film.as_mut(), &media)).flatten();
+        // Publish the header before seeking, decoding, or waiting for TorBox cleanup.
+        let mut look = Look {
+            media: Some(media.clone()),
+            ..Look::default()
+        };
+        self.taken.put(&r.hash, &r.filename, look.clone());
+        if measure {
+            look.spot = spot(film.as_mut(), &media);
+            look.tried_spot = true;
+            self.taken.put(&r.hash, &r.filename, look.clone());
+        }
         drop(done);
         src.cancel();
-        let media = Some(media);
-        Some(Look {
-            media,
-            spot,
-            tried_spot: measure,
-        })
+        Some(look)
+    }
+}
+
+/// Releasing the reservation also covers failed account lookups and thread startup.
+pub(super) struct Inspection {
+    pub release: Release,
+    looks: Arc<Looks>,
+}
+
+impl Drop for Inspection {
+    fn drop(&mut self) {
+        lock(&self.looks.active).remove(&self.release.hash);
     }
 }
 
@@ -221,4 +271,48 @@ fn ratio_of(said: &str) -> Option<f64> {
     let mut sides = crop.next()?.split(':').map(str::parse::<f64>);
     let (w, h) = (sides.next()?.ok()?, sides.next()?.ok()?);
     (w > 0.0 && h > 0.0).then_some(w / h)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::choosing::finding::progress;
+
+    #[test]
+    fn headers_and_samples_are_visible_while_another_file_is_still_open() {
+        let looks = Arc::new(Looks::default());
+        let one = Release::owned("one", "one.mkv", 100);
+        let first = looks.reserve(one.clone()).unwrap();
+        assert!(looks.reserve(one.clone()).is_none());
+        let other = Release::owned("two", "two.mkv", 100);
+        let second = looks.reserve(other.clone()).unwrap();
+        let files = Value::from(vec![one.to_json(), other.to_json()]);
+        let mut media = Value::obj();
+        media.push("dar", 1.778);
+        let mut look = Look {
+            media: Some(media),
+            ..Look::default()
+        };
+        looks.taken.put("one", "one.mkv", look.clone());
+        let output = progress(&looks, &files);
+        let rows = output.get("measurements").unwrap().arr();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].n("dar"), 1.778);
+        assert!(rows[0].get("spot").is_none());
+        look.spot = Some(Spot {
+            ratio: 2.39,
+            at: 200,
+        });
+        looks.taken.put("one", "one.mkv", look);
+        drop(first);
+        let output = progress(&looks, &files);
+        assert_eq!(output.get("reading").unwrap().bool(), Some(true));
+        let row = &output.get("measurements").unwrap().arr()[0];
+        assert_eq!(row.get("spot").unwrap().n("ratio"), 2.39);
+        drop(second);
+        assert_eq!(
+            progress(&looks, &files).get("reading").unwrap().bool(),
+            Some(false)
+        );
+    }
 }

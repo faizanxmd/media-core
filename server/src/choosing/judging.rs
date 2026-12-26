@@ -678,10 +678,7 @@ impl Judged {
             }
         }
         if let Some(s) = look.and_then(|l| l.spot) {
-            let mut spot = Value::obj();
-            spot.push("ratio", s.ratio);
-            spot.push("at", s.at as i64);
-            o.push("spot", spot);
+            o.push("spot", s.to_json());
         }
         o.push("probed", f.probed);
         if f.dub {

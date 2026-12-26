@@ -138,6 +138,14 @@ pub fn find(ask: &Ask) -> Answer {
     say_value(&finding::find(ask.app, tb, &ask.json()?)?)
 }
 
+pub fn progress(ask: &Ask) -> Answer {
+    let body = ask.json()?;
+    let Some(files) = body.get("files") else {
+        return refuse(400, "files required");
+    };
+    say_value(&finding::progress(&ask.app.choosing.looks, files))
+}
+
 /// Turns a written instruction into criteria. The AI reads only the instruction itself;
 /// without it (switched off, not set up or failing) a local reader does the job.
 pub fn interpret(ask: &Ask) -> Answer {

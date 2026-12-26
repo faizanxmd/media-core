@@ -125,6 +125,7 @@ pub const DOORS: &[Door] = &[
     post("/api/releases/prefs", Admin, torbox::prefs_save),
     post("/api/releases/interpret", Admin, torbox::interpret),
     post("/api/releases/find", Admin, torbox::find),
+    post("/api/releases/progress", Admin, torbox::progress),
 
     // How it is going
     get("/api/system", Admin, health::system),

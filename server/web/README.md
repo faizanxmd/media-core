@@ -6,6 +6,8 @@ Only the old one has: release preferences for one title, "Fix match", linking pr
 
 Search looks through what is here at once and asks TMDB by name once the typing rests. It never asks the server's AI (`kind=smart`). A written wish for a release goes to the server as `note` when it is sent. The server turns it into rules and chooses; the page shows what it couldn't apply.
 
+The manager asks `/api/releases/find` for a background check of up to three ready releases. It reads frame ratios and picture samples from `/api/releases/progress` as each arrives, then asks for the final ranking with `probe: false`. The server remembers up to 512 file observations for six hours in `v2/release-measurements.json`, keyed by torrent hash and filename. A sample describes one scene and can differ from other scenes.
+
 The server deletes at once and everywhere, so the page keeps a delete to itself while Undo is offered (`src/leaving.svelte.ts`). It sends it then, when the page is closed, and before anything is added.
 
 It is Svelte, TypeScript and plain CSS. `npm run build` leaves plain files in `dist`, which are kept in git and built into the server (`../src/doors/web_page.rs`), so building or running the server needs no Node.

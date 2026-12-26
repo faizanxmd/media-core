@@ -185,7 +185,7 @@
     {#if find.found?.asked?.notice}<p>{find.found.asked.notice}</p>{/if}
     {#if fitting.length < total}<p>{fitting.length} of {count(total, 'release')}</p>{/if}
     {#if !find.best && reason}<p>{reason}</p>{/if}
-    {#if find.reading}<p>Reading the best files…</p>{/if}
+    {#if find.reading}<p>Checking picture and sound…</p>{/if}
   </div>
   {#each all as row (row.kind)}
     {const x = $derived(first(row))}
@@ -210,7 +210,10 @@
           {/each}
         </span>
       </div>
-      <div class="weight">{x ? weight(x) : '—'}</div>
+      <div class="weight">
+        {x ? weight(x) : '—'}
+        {#if x && aspect(x)}<small>{aspect(x)}</small>{/if}
+      </div>
       {#if x}
         <button class="take" aria-expanded={isOpen} aria-label="{isOpen ? 'Close' : 'View'} {row.kind}" onclick={() => open(isOpen ? '' : x.hash)}>
           {isOpen ? 'Close' : 'View'}
@@ -325,6 +328,9 @@
   .best .pick b,
   .sel .pick b {
     color: var(--hot);
+  }
+  .weight small {
+    display: block;
   }
   .weight {
     font-weight: 700;

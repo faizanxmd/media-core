@@ -37,7 +37,7 @@ export interface Found {
   recommended?: number | null;
   keep_current?: boolean;
   reason?: string;
-  needs_probe?: boolean;
+  pending?: Pick<Release, 'hash' | 'filename'>[];
   /** What the server made of the written wish. */
   asked?: { unsupported?: string[]; notice?: string };
 }

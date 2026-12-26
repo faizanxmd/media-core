@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- Web Manager: each release shows its frame ratio as soon as the file header arrives. The server checks the visible picture in the background and remembers measurements for six hours, including across restarts.
 - Web Manager: a failed or empty full-title search can recover matches from earlier typing or a shorter search. An exact library title comes before its sequels.
 - Web Manager: suggested and selected releases show the aspect ratio when known. A frame ratio, a sample of the visible picture and a claim in a filename are labelled separately. Asking for IMAX after the first search can now trigger a picture measurement.
 - Web Manager: the existing layout now uses the apps’ graphite backgrounds, Mulberry accents, rounded controls and Figtree type. Title pages keep the same colours across posters.

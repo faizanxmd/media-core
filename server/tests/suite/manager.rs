@@ -666,7 +666,32 @@ fn probing_reads_the_few_best_instant_releases_once_and_removes_what_it_added() 
 
     // Asking for IMAX after a normal search can still measure the visible picture.
     let framing = r#"{"kind":"movie","tmdb":329865,"note":"Prefer IMAX"}"#;
-    assert!(find(a, framing).n("probed") > 0.0);
+    let first = find(
+        a,
+        r#"{"kind":"movie","tmdb":329865,"note":"Prefer IMAX","background":true}"#,
+    );
+    let pending = first.get("pending").unwrap();
+    assert!(!pending.arr().is_empty());
+    let body = format!(r#"{{"files":{}}}"#, pending.to_json());
+    let path = "/api/releases/progress";
+    assert_eq!(post_json(a, path, Some(PLAYER), &body).status, 403);
+    let start = std::time::Instant::now();
+    loop {
+        let response = post_json(a, path, Some(ADMIN), &body);
+        assert_eq!(response.status, 200);
+        let update = response.json();
+        assert!(update
+            .get("measurements")
+            .unwrap()
+            .arr()
+            .iter()
+            .any(|m| m.n("dar") > 0.0));
+        if update.get("reading").unwrap().bool() == Some(false) {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(60));
+        std::thread::sleep(Duration::from_millis(100));
+    }
     assert_eq!(find(a, framing).n("probed"), 0.0);
 }
 
