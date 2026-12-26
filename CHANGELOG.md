@@ -1,6 +1,8 @@
 # Changelog
 
 ## [Unreleased]
+
+## [2.1.1] - 2026-12-26
 - Mac: native macOS window chrome with a real sidebar (Home, Movies, Shows), toolbar, search field, and menu bar shortcuts; the legacy admin tabs and launch splash are gone (admins can open the Web Manager from Settings). The player runs in a native AppKit window with an in-player quality switcher, Float on Top (⌥⌘P), trackpad volume and seek gestures, isolated playback-clock redraws, and saving your place when quitting mid-film.
 - Swapping a film or episode for another copy keeps your place. Before, a copy added before the old one was deleted started from the beginning, and the title left Continue Watching. A title page still open on the deleted copy now moves on to the new one.
 - Web Manager: a title's page says which release it suggests, above the dots, with Get beside it. Before, only the colour of a row showed it, and a filter could leave no suggestion at all.
