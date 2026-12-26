@@ -5,7 +5,7 @@
   import Fetching from './Fetching.svelte';
   import { targetKey, type Target } from './finds.svelte.ts';
   import { useManager } from './manager.svelte.ts';
-  import { details, doubts, FILTERS, fits, has, hdrOf, reasonOf, rows, sizeOf, soundOf, weight, type Filter, type Release, type Row } from './releases.ts';
+  import { details, doubts, FILTERS, fits, has, hdrOf, kindOf, reasonOf, rows, sizeOf, soundOf, suggested, weight, type Filter, type Release, type Row } from './releases.ts';
   import type { Edition } from './titles.ts';
   import { count } from './words.ts';
 
@@ -38,7 +38,7 @@
   const all = $derived(rows(find.releases));
   const total = $derived(find.releases.length);
   const fitting = $derived(find.releases.filter(r => fits(r, find.filters)));
-  const best = $derived(find.best && fits(find.best, find.filters) ? find.best : undefined);
+  const best = $derived(find.found && suggested(find.found, find.filters));
   const reason = $derived(find.found && reasonOf(find.found));
   const unapplied = $derived(find.found?.asked?.unsupported);
   const chosen = $derived(find.releases.find(r => r.hash === find.open));
@@ -128,6 +128,7 @@
     }
     getting = false;
   }
+  const picture = (r: Release) => [r.facts.res || r.resolution, hdrOf(r), soundOf(r)].filter(Boolean).join(' · ') || 'Unknown picture';
   const still = matchMedia('(prefers-reduced-motion: reduce)').matches;
 </script>
 
@@ -165,6 +166,20 @@
 {/if}
 
 {#if total && !find.busy}
+  {#if best}
+    <div class="tip">
+      <p role="status">
+        <small>Suggested</small>
+        <b>{picture(best)}</b>
+        <small>{[kindOf(best), sizeOf(best), isMine(best.hash) ? 'You have this one' : best.cached ? 'Instantly available' : 'Needs fetching'].filter(Boolean).join(' · ')}</small>
+      </p>
+      {#if doubts(best).length}
+        <button class="b get" onclick={() => open(best.hash)}>View</button>
+      {:else if !isMine(best.hash)}
+        <button class="b get" disabled={getting} onclick={() => get(best)}>{getting ? 'Adding…' : owned.length ? 'Switch' : 'Get'}</button>
+      {/if}
+    </div>
+  {/if}
   <div class="status" role="status">
     {#if unapplied?.length}<p>Not applied: {unapplied.join(', ')}</p>{/if}
     {#if find.found?.asked?.notice}<p>{find.found.asked.notice}</p>{/if}
@@ -208,7 +223,7 @@
       <div class="open" transition:slide={{ duration: still ? 0 : 160 }}>
         <div class="acts">
           <p>
-            {[r.facts.res || r.resolution, hdrOf(r), soundOf(r)].filter(Boolean).join(' · ') || 'Unknown picture'}
+            {picture(r)}
             <span>{sizeOf(r)}</span>
             {#if !r.facts.probed}<small>by its name</small>{/if}
           </p>
@@ -221,7 +236,7 @@
           {/if}
         </div>
         {#each worry as text (text)}<p class="alert">{text}</p>{/each}
-        {#if r === best && reason}<p class="plain">{reason}</p>{/if}
+        {#if r === find.best && reason}<p class="plain">{reason}</p>{/if}
         {#if !r.cached && !isMine(r.hash)}<p class="plain">TorBox has to fetch this one first.</p>{/if}
         {#if more}
           <dl>
@@ -249,6 +264,28 @@
   .find > [aria-pressed='true'] {
     background: var(--l);
     color: var(--g);
+  }
+  .tip {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    margin: 12px 0;
+    padding: 18px;
+    background: var(--s2);
+  }
+  .tip p {
+    flex: 1;
+    min-width: 0;
+  }
+  .tip b {
+    display: block;
+    margin: 3px 0;
+    font-size: 22px;
+    line-height: 1.15;
+  }
+  .tip small:first-child {
+    color: var(--hot);
+    font-weight: 700;
   }
   .status {
     color: var(--d);
@@ -300,10 +337,6 @@
     background: var(--s2);
     font-size: 15px;
     text-align: center;
-  }
-  .best .take {
-    background: var(--l);
-    color: var(--g);
   }
   .sel .take {
     background: none;
