@@ -8,12 +8,13 @@ use crate::choosing::cap;
 use crate::choosing::index::Release;
 use crate::choosing::instructions::Understood;
 use crate::choosing::judging::{judge, rank, Judged, Title};
-use crate::choosing::looking::{Before, Look};
+use crate::choosing::looking::{Before, Inspection, Look, Looks};
 use crate::choosing::preferences::{valid_key, Prefs};
 use crate::choosing::wishes::{self, Order, Wish};
 use crate::refused::{Refused, Why};
 use crate::torbox::TorBox;
 use shared::json::Value;
+use std::sync::Arc;
 
 /// The most releases listed.
 const LISTED: usize = 60;
@@ -25,7 +26,6 @@ const NOT_APPLIED: usize = 70;
 /// One search: what there is, and what is wanted of it.
 struct Search<'a> {
     app: &'a App,
-    tb: &'a TorBox,
     found: Vec<Release>,
     title: Title,
     wishes: Vec<Wish>,
@@ -34,8 +34,9 @@ struct Search<'a> {
 
 /// `asked`: `kind`, `tmdb` or `imdb`, `season` and `episode`; `key` for the title's saved
 /// preferences, unsaved `prefs` and a typed `note` on top of them; `current` for the copy
-/// they have; and `probe: false` for a first quick answer that looks into nothing.
-pub fn find(app: &App, tb: &TorBox, asked: &Value) -> Result<Value, Refused> {
+/// they have. `probe: false` only ranks known facts. `background: true` returns
+/// the filenames to follow with `progress` while the files are inspected.
+pub fn find(app: &App, tb: &Arc<TorBox>, asked: &Value) -> Result<Value, Refused> {
     let show = asked.s("kind") == "show";
     let tmdb = app.tmdb.as_ref();
     let details = tmdb.and_then(|t| t.details(show, asked.n("tmdb") as i64));
@@ -67,7 +68,6 @@ pub fn find(app: &App, tb: &TorBox, asked: &Value) -> Result<Value, Refused> {
     let reading = typed.as_ref().map(|t| &t.reading);
     let search = Search {
         app,
-        tb,
         found,
         title: Title {
             language: details.s("language").into(),
@@ -78,12 +78,41 @@ pub fn find(app: &App, tb: &TorBox, asked: &Value) -> Result<Value, Refused> {
     };
 
     let mut ranked = search.ranked();
-    let to_see = worth_a_look(&ranked);
+    let background = asked.get("background").and_then(Value::bool) == Some(true);
+    let framing = background || search.wishes.iter().any(Wish::about_framing);
+    let to_see = worth_a_look(&ranked, framing);
     let may_look = asked.get("probe").and_then(Value::bool).unwrap_or(true);
-    let (mut seen, waiting) = (0, !may_look && !to_see.is_empty());
-    if may_look && !to_see.is_empty() {
-        seen = search.look_into(&to_see);
-        ranked = search.ranked();
+    let looks = &choosing.looks;
+    let waiting = !may_look && !to_see.is_empty();
+    let mut seen = 0;
+    let mut pending = Vec::new();
+    if may_look {
+        let work: Vec<_> = to_see
+            .into_iter()
+            .filter_map(|r| looks.reserve(r))
+            .collect();
+        if background {
+            for j in ranked.iter().take(LISTED) {
+                let r = &j.release;
+                if looks.active(&r.hash) {
+                    let mut item = Value::obj();
+                    item.push("hash", r.hash.as_str());
+                    item.push("filename", r.filename.as_str());
+                    pending.push(item);
+                }
+            }
+            if !work.is_empty() {
+                let (tb, looks) = (tb.clone(), looks.clone());
+                let _ = std::thread::Builder::new()
+                    .name("release-check".into())
+                    .spawn(move || {
+                        look_into(&tb, &looks, work, true);
+                    });
+            }
+        } else if !work.is_empty() {
+            seen = look_into(tb, looks, work, framing);
+            ranked = search.ranked();
+        }
     }
 
     let not_applied = typed.as_ref().and_then(not_applied);
@@ -102,6 +131,9 @@ pub fn find(app: &App, tb: &TorBox, asked: &Value) -> Result<Value, Refused> {
     o.push("imdb", imdb);
     o.push("prefs", prefs.to_json());
     o.push("needs_probe", waiting);
+    if background {
+        o.push("pending", pending);
+    }
     if let Some(typed) = &typed {
         o.push("note", note);
         o.push("asked", typed.as_asked());
@@ -125,7 +157,14 @@ fn not_applied(typed: &Understood) -> Option<String> {
 impl Search<'_> {
     fn ranked(&self) -> Vec<Judged> {
         let looks = &self.app.choosing.looks;
-        let judge = |r: &Release| judge(r.clone(), looks.at(&r.hash), &self.wishes, &self.title);
+        let judge = |r: &Release| {
+            judge(
+                r.clone(),
+                looks.at(&r.hash, &r.filename),
+                &self.wishes,
+                &self.title,
+            )
+        };
         let mut all: Vec<Judged> = self.found.iter().map(judge).collect();
         rank(&mut all, self.order);
         all
@@ -143,39 +182,81 @@ impl Search<'_> {
         let file = Release::owned(hash, said.s("filename"), size);
         let look = Look {
             media: Some(said.clone()),
-            spot: None,
+            ..Look::default()
         };
         Some(judge(file, Some(look), &self.wishes, &self.title))
     }
-
-    /// Looks into those releases, all at once. How many could be read.
-    fn look_into(&self, to_see: &[Release]) -> usize {
-        // A look removes what it added. Without knowing what was there already, it could take
-        // away one of the owner's own.
-        let Ok(before) = Before::now(&self.tb.account) else {
-            return 0;
-        };
-        let framing_matters = self.wishes.iter().any(Wish::about_framing);
-        let look = |r| {
-            let looks = &self.app.choosing.looks;
-            looks.take(self.tb, r, &before, framing_matters)
-        };
-        std::thread::scope(|threads| {
-            let looks: Vec<_> = to_see
-                .iter()
-                .map(|r| threads.spawn(move || look(r)))
-                .collect();
-            let looks = looks.into_iter().filter_map(|l| l.join().ok());
-            looks.filter(|l| l.media.is_some()).count()
-        })
-    }
 }
 
-/// The best releases that nobody looked into yet and that can be opened at once.
-fn worth_a_look(ranked: &[Judged]) -> Vec<Release> {
+/// A progress check reads only memory. It never asks the index, AI or TorBox again.
+pub fn progress(looks: &Looks, files: &Value) -> Value {
+    let mut reading = false;
+    let mut measurements = Vec::new();
+    for file in files.arr().iter().take(LISTED) {
+        let (hash, filename) = (file.s("hash"), file.s("filename"));
+        reading |= looks.active(hash);
+        let Some(look) = looks.at(hash, filename) else {
+            continue;
+        };
+        let Some(media) = look.media else { continue };
+        let mut item = Value::obj();
+        item.push("hash", hash);
+        item.push("filename", filename);
+        for name in ["w", "h", "dar"] {
+            if let Some(value) = media.get(name) {
+                item.push(name, value.clone());
+            }
+        }
+        if let Some(spot) = look.spot {
+            item.push("spot", spot.to_json());
+        }
+        measurements.push(item);
+    }
+    let mut out = Value::obj();
+    out.push("reading", reading);
+    out.push("measurements", measurements);
+    out
+}
+
+fn look_into(tb: &TorBox, looks: &Looks, work: Vec<Inspection>, framing: bool) -> usize {
+    // Never borrow a torrent unless we know which ones belong to the owner.
+    let Ok(before) = Before::now(&tb.account) else {
+        return 0;
+    };
+    let look = |job: Inspection| {
+        let read = looks.take(tb, &job.release, &before, framing);
+        if read.media.is_some() {
+            // Persist this result even if another file is still waiting on the network.
+            looks.save();
+        }
+        read.media.is_some()
+    };
+    std::thread::scope(|threads| {
+        let jobs: Vec<_> = work
+            .into_iter()
+            .map(|job| threads.spawn(move || look(job)))
+            .collect();
+        jobs.into_iter()
+            .filter_map(|j| j.join().ok())
+            .filter(|read| *read)
+            .count()
+    })
+}
+
+/// A new framing preference can need a sample that the first search didn't take.
+fn worth_a_look(ranked: &[Judged], framing: bool) -> Vec<Release> {
     let wanted = ranked
         .iter()
-        .filter(|j| j.release.cached && j.look.is_none() && !j.excluded());
+        .filter(|j| j.release.cached && !j.excluded())
+        .filter(|j| {
+            j.look.as_ref().is_none_or(|look| {
+                framing
+                    && !look.tried_spot
+                    && j.facts
+                        .frame
+                        .is_some_and(|(w, h)| w as f64 / h as f64 <= 1.86)
+            })
+        });
     wanted
         .take(LOOKED_INTO)
         .map(|j| j.release.clone())

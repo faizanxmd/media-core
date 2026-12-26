@@ -28,16 +28,13 @@
     margin: 4px 0 20px;
   }
   a {
-    color: color-mix(in srgb, var(--l) 48%, var(--g));
+    color: var(--d);
     font-size: clamp(20px, 2.3cqw, 28px);
     font-weight: 835;
-    font-stretch: 88%;
     letter-spacing: -0.035em;
   }
-  a:hover {
-    color: var(--d);
-  }
+  a:hover,
   [aria-current] {
-    color: var(--l);
+    color: var(--hot);
   }
 </style>

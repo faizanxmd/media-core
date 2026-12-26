@@ -53,10 +53,11 @@ function near(a: string, b: string): boolean {
   return Math.max(x, y) - start <= (x === y ? 2 : 1);
 }
 
-/** How well a title fits what was typed. 0: not at all, 1: but for a typo, up to 4: it begins so. */
+/** How well a title fits what was typed. 0: not at all, 1: but for a typo, 4: it begins so, 5: exact. */
 export function fit(text: string, title: string, year?: number): number {
   const asked = plain(text);
   if (!asked) return 0;
+  if (plain(title) === asked) return 5;
   const name = plain(`${title} ${year || ''}`);
   if (name.startsWith(asked)) return 4;
   const words = asked.split(' ');
@@ -122,4 +123,36 @@ export async function askTmdb(text: string, key: string, stop: AbortSignal, ask:
   if (res.status === 503) return { trouble: 'off' };
   const said = res.ok ? await res.json().catch(() => null) : null;
   return Array.isArray(said?.results) ? { hits: said.results } : { trouble: 'silent' };
+}
+
+/** Keep a matching result from earlier typing, or ask for one distinctive word and
+ * check the entire query locally. A short query alone can return unrelated films. */
+export async function searchTitles(
+  text: string,
+  key: string,
+  stop: AbortSignal,
+  earlier: ReadonlyMap<string, Hit[]>,
+  ask: typeof fetch = fetch,
+): Promise<Answer> {
+  if (isLink(text)) return { hits: [] };
+  const answer = await askTmdb(text, key, stop, ask);
+  if (stop.aborted) return answer;
+  if ('hits' in answer && answer.hits.length) return answer;
+  if ('trouble' in answer && (answer.trouble === 'refused' || answer.trouble === 'off')) return answer;
+
+  const matches = (h: Hit) => fit(text, h.title, h.year) > 0;
+  for (const hits of [...earlier.values()].reverse()) {
+    const cached = hits.filter(matches);
+    if (cached.length) return { hits: cached };
+  }
+  if ('trouble' in answer && answer.trouble === 'offline') return answer;
+
+  const words = plain(text).split(' ');
+  if (words.length < 2) return answer;
+  const term = words.filter(w => w.length >= 4 && /\p{L}/u.test(w)).sort((a, b) => b.length - a.length)[0];
+  if (!term || earlier.has(term)) return answer;
+  const shorter = await askTmdb(term, key, stop, ask);
+  if ('trouble' in shorter) return shorter.trouble === 'refused' ? shorter : answer;
+  const hits = shorter.hits.filter(matches);
+  return hits.length ? { hits } : answer;
 }

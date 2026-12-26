@@ -68,6 +68,8 @@ pub struct Facts {
     mbps_seen: bool,
     /// The frame's width and height, by the file.
     pub frame: Option<(u32, u32)>,
+    /// Display aspect ratio, accounting for non-square pixels.
+    pub dar: Option<f64>,
     pub languages: Vec<String>,
     /// The file itself says those languages, not only its name.
     languages_seen: bool,
@@ -209,6 +211,7 @@ impl Facts {
             source: source(&name),
             mbps: seen("mbps").or(by_size),
             mbps_seen: seen("mbps").is_some(),
+            dar: seen("dar"),
             frame: seen("w").zip(seen("h")).map(|(w, h)| (w as u32, h as u32)),
             dub: named_all
                 && !title.language.is_empty()
@@ -326,7 +329,10 @@ fn wanted_language<'a>(term: &'a Term, title: &'a Title) -> &'a str {
 fn framing(wanted: &Term, j: &Judged) -> Verdict {
     let name = &j.facts.name;
     let (imax, open_matte) = (name.has(&["imax"]), name.has(OPEN_MATTE));
-    let shape = j.facts.frame.map(|(w, h)| w as f64 / h as f64);
+    let shape = j
+        .facts
+        .dar
+        .or_else(|| j.facts.frame.map(|(w, h)| w as f64 / h as f64));
     let (claimed, what) = match wanted {
         Term::OriginalFraming if imax || open_matte => {
             return (State::Unmet, "Labelled expanded framing".into());
@@ -658,6 +664,9 @@ impl Judged {
             o.push("w", w as i64);
             o.push("h", h as i64);
         }
+        if let Some(dar) = f.dar {
+            o.push("dar", dar);
+        }
         if !f.languages.is_empty() {
             o.push("languages", list(&f.languages));
         }
@@ -669,10 +678,7 @@ impl Judged {
             }
         }
         if let Some(s) = look.and_then(|l| l.spot) {
-            let mut spot = Value::obj();
-            spot.push("ratio", s.ratio);
-            spot.push("at", s.at as i64);
-            o.push("spot", spot);
+            o.push("spot", s.to_json());
         }
         o.push("probed", f.probed);
         if f.dub {

@@ -5,7 +5,7 @@
   import Fetching from './Fetching.svelte';
   import { targetKey, type Target } from './finds.svelte.ts';
   import { useManager } from './manager.svelte.ts';
-  import { details, doubts, FILTERS, fits, has, hdrOf, kindOf, reasonOf, rows, sizeOf, soundOf, suggested, weight, type Filter, type Release, type Row } from './releases.ts';
+  import { aspect, details, doubts, FILTERS, fits, has, hdrOf, kindOf, reasonOf, rows, sizeOf, soundOf, suggested, weight, type Filter, type Release, type Row } from './releases.ts';
   import type { Edition } from './titles.ts';
   import { count } from './words.ts';
 
@@ -128,7 +128,7 @@
     }
     getting = false;
   }
-  const picture = (r: Release) => [r.facts.res || r.resolution, hdrOf(r), soundOf(r)].filter(Boolean).join(' · ') || 'Unknown picture';
+  const picture = (r: Release) => [r.facts.res || r.resolution, hdrOf(r), soundOf(r), aspect(r)].filter(Boolean).join(' · ') || 'Unknown picture';
   const still = matchMedia('(prefers-reduced-motion: reduce)').matches;
 </script>
 
@@ -185,7 +185,7 @@
     {#if find.found?.asked?.notice}<p>{find.found.asked.notice}</p>{/if}
     {#if fitting.length < total}<p>{fitting.length} of {count(total, 'release')}</p>{/if}
     {#if !find.best && reason}<p>{reason}</p>{/if}
-    {#if find.reading}<p>Reading the best files…</p>{/if}
+    {#if find.reading}<p>Checking picture and sound…</p>{/if}
   </div>
   {#each all as row (row.kind)}
     {const x = $derived(first(row))}
@@ -205,12 +205,15 @@
               class={{ chosen: r === x, away: !fits(r, find.filters), hollow: !r.cached }}
               tabindex={r === (x ?? row.dots[0]?.release) ? 0 : -1}
               aria-pressed={r === chosen}
-              title={weight(r)}
-              aria-label="{row.kind}, {weight(r)}{r.cached ? '' : ', needs fetching'}{fits(r, find.filters) ? '' : ', doesn’t fit'}"></button>
+              title={[weight(r), aspect(r)].filter(Boolean).join(' · ')}
+              aria-label="{row.kind}, {weight(r)}{aspect(r) ? ', ' + aspect(r) : ''}{r.cached ? '' : ', needs fetching'}{fits(r, find.filters) ? '' : ', doesn’t fit'}"></button>
           {/each}
         </span>
       </div>
-      <div class="weight">{x ? weight(x) : '—'}</div>
+      <div class="weight">
+        {x ? weight(x) : '—'}
+        {#if x && aspect(x)}<small>{aspect(x)}</small>{/if}
+      </div>
       {#if x}
         <button class="take" aria-expanded={isOpen} aria-label="{isOpen ? 'Close' : 'View'} {row.kind}" onclick={() => open(isOpen ? '' : x.hash)}>
           {isOpen ? 'Close' : 'View'}
@@ -225,7 +228,7 @@
           <p>
             {picture(r)}
             <span>{sizeOf(r)}</span>
-            {#if !r.facts.probed}<small>by its name</small>{/if}
+            {#if !r.facts.probed && !aspect(r)}<small>by its name</small>{/if}
           </p>
           <button class="b" aria-expanded={more} onclick={() => (more = !more)}>Details {more ? '−' : '＋'}</button>
           {#if !isMine(r.hash)}
@@ -240,7 +243,7 @@
         {#if !r.cached && !isMine(r.hash)}<p class="plain">TorBox has to fetch this one first.</p>{/if}
         {#if more}
           <dl>
-            {#each details(r) as [k, v], n (n)}<dt>{k}</dt><dd class={{ unknown: !v }}>{v || 'Unknown'}</dd>{/each}
+            {#each details(r) as [k, v], n (n)}<dt>{k}</dt><dd>{v}</dd>{/each}
           </dl>
         {/if}
       </div>
@@ -325,6 +328,9 @@
   .best .pick b,
   .sel .pick b {
     color: var(--hot);
+  }
+  .weight small {
+    display: block;
   }
   .weight {
     font-weight: 700;
@@ -428,10 +434,6 @@
   }
   dd {
     font-weight: 640;
-  }
-  .unknown {
-    color: var(--d);
-    font-weight: 500;
   }
   @container (max-width: 700px) {
     .find .ask {

@@ -6,7 +6,6 @@
   import { useManager } from './manager.svelte.ts';
   import Poster from './Poster.svelte';
   import Series from './Series.svelte';
-  import { tintOf, type Tint } from './tint.ts';
   import { bestFile, glance, playable, seasons, shortHdr, shortSound, type Facts, type Whole } from './titles.ts';
   import { inOld, within, type TitlePlace } from './where.ts';
   import { count, hm } from './words.ts';
@@ -104,30 +103,6 @@
     return all.filter(([, v]) => v);
   });
   const long = $derived(name.length > 34 ? 'longest' : name.length > 17 ? 'long' : '');
-
-  // The page takes its colours from the poster.
-  let colours = $state.raw<Tint>();
-  $effect(() => {
-    const poster = facts.poster;
-    if (poster) colours = tints.get(poster);
-  });
-  function onpicture(img: HTMLImageElement) {
-    colours = tintOf(img);
-    if (colours && facts.poster) tints.set(facts.poster, colours);
-  }
-  $effect(() => {
-    if (!colours) return;
-    const { style } = document.documentElement;
-    style.setProperty('--g', colours.ground);
-    style.setProperty('--hot', colours.light);
-    return () => (style.removeProperty('--g'), style.removeProperty('--hot'));
-  });
-</script>
-
-<script module lang="ts">
-  import type { Tint as T } from './tint.ts';
-  /** The colours of posters seen before, so that a page has them at once. */
-  const tints = new Map<string, T>();
 </script>
 
 <svelte:head><title>{here ? name : 'Title'} · Media Core</title></svelte:head>
@@ -137,7 +112,7 @@
     <div class={['top', { own: box.length }]}>
       {#key facts.poster}
         <div class="picture">
-          <Poster film={{ title: name, year, poster: facts.poster }} key={shelf.key} captioned sizes="(max-width: 640px) 30vw, 290px" {onpicture} />
+          <Poster film={{ title: name, year, poster: facts.poster }} key={shelf.key} captioned sizes="(max-width: 640px) 30vw, 290px" />
         </div>
       {/key}
       <div class="info">
@@ -276,6 +251,10 @@
   .byline dt {
     margin-bottom: 3px;
     font-size: 0.91em;
+  }
+  .credits,
+  .technical {
+    border-radius: 12px;
   }
   .credits {
     display: grid;

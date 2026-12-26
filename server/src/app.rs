@@ -317,7 +317,11 @@ impl App {
                 preferences: Arc::new(Store::open(
                     state.as_ref().map(|s| s.join("v2/release-prefs.json")),
                 )),
-                looks: Default::default(),
+                looks: Arc::new(crate::choosing::looking::Looks::open(
+                    state
+                        .as_ref()
+                        .map(|s| s.join("v2/release-measurements.json")),
+                )),
                 readings: Default::default(),
             },
             folder: Arc::new(folder),

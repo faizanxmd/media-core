@@ -191,7 +191,7 @@
     height: 46px;
     padding: 0 36px 0 14px;
     background: var(--s2)
-      url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%23b9afa6' stroke-width='1.6'/%3E%3C/svg%3E")
+      url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%23a6abb9' stroke-width='1.6'/%3E%3C/svg%3E")
       no-repeat right 14px center/10px;
     font-size: 16px;
     font-weight: 650;
@@ -199,12 +199,13 @@
     cursor: pointer;
   }
   option {
-    background: #1c1a18;
+    background: var(--s);
   }
   .any {
     color: var(--d);
   }
   .seg {
+    border-radius: 12px;
     display: flex;
     background: var(--s2);
   }
@@ -215,9 +216,12 @@
     font-size: 15px;
     text-align: center;
   }
-  .seg [aria-pressed='true'] {
-    background: var(--l);
-    color: var(--g);
+  .seg button:hover {
+    color: var(--l);
+  }
+  .seg button[aria-pressed='true'] {
+    background: #423346;
+    color: #f1c6e4;
   }
   @container (max-width: 760px) {
     .crit {

@@ -46,7 +46,11 @@ pub fn take(app: &App, tb: &Arc<TorBox>, asked: &Value) -> Result<Result<Taken, 
     let tmdb_id = Some(asked.n("tmdb") as i64).filter(|&id| id > 0);
     // Without a name the file is only a guess, maybe not the one that was looked into.
     let named = !film.episode || !asked.s("filename").is_empty();
-    let look = app.choosing.looks.at(&hash).filter(|_| named);
+    let look = app
+        .choosing
+        .looks
+        .at(&hash, asked.s("filename"))
+        .filter(|_| named);
     let media = look.and_then(|look| look.media);
     let unread = media.is_none();
     tb.introduce(&film, tmdb_id, media);

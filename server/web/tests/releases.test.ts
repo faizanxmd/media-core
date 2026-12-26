@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { details, doubts, fits, has, kindOf, packs, reasonOf, rows, soundOf, suggested, weight, type Release } from '../src/releases.ts';
+import { aspect, details, doubts, fits, has, kindOf, packs, reasonOf, rows, soundOf, suggested, weight, type Release } from '../src/releases.ts';
 
 let n = 0;
 const release = (title: string, more: Partial<Release> = {}): Release => ({
@@ -75,8 +75,8 @@ test('estimates are marked, and what isn’t known is empty', () => {
   assert.equal(weight(release('x')), '—');
   const known = Object.fromEntries(details(release('Low.Tide', { resolution: '4K', cached: false, seeders: 0 })));
   assert.equal(known['Frame'], '4K, by its name');
-  assert.equal(known['Frame rate'], '');
-  assert.equal(known['Visible picture'], '');
+  assert.equal(known['Frame rate'], undefined);
+  assert.equal(known['Visible picture'], undefined);
   assert.equal(known['Sharing it now'], 'Nobody known');
 });
 
@@ -106,4 +106,19 @@ test('a wish that wasn’t applied is told once, not again in the reason', () =>
   assert.equal(reasonOf({ releases: [], reason, asked: { unsupported: ['a commentary'] } }), 'The smallest that fits.');
   assert.equal(reasonOf({ releases: [], reason: 'It fits.', asked: { unsupported: [] } }), 'It fits.');
   assert.equal(reasonOf({ releases: [] }), '');
+});
+
+test('release ratios distinguish a sample, display geometry and claims in names', () => {
+  const file = release('Film.IMAX.HDR.3840x1600', { facts: { probed: true, w: 720, h: 576, dar: 1.778 } });
+  assert.equal(aspect(file), '1.78:1 frame');
+  const sample = { ...file, facts: { ...file.facts, spot: { ratio: 1.9, at: 300 } } };
+  assert.equal(aspect(sample), '1.90:1 sample');
+  const facts = Object.fromEntries(details(sample));
+  assert.equal(facts['Frame ratio'], '1.78:1');
+  assert.match(facts['Visible picture']!, /1.90:1/);
+  assert.equal(aspect(release('Film', { facts: { w: 3840, h: 1600 } })), '2.39:1 frame');
+  assert.equal(aspect(release('Film.1920x1080')), '1.78:1 by name');
+  assert.equal(aspect(release('Film.IMAX.1.90:1')), '1.90:1 by name');
+  assert.equal(aspect(release('Film.IMAX.HDR.2160p')), '');
+  assert.ok(details(release('Film')).every(([, value]) => !!value));
 });

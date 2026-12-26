@@ -1,40 +1,22 @@
-/* The look every page shares. Other shades are mixed from the page's two colours: `--g`, what it
-   stands on, and `--hot`, what stands out. A title's page takes both from its poster. */
 @font-face {
-  font-family: Archivo;
-  src: url('./archivo.woff2') format('woff2');
-  font-weight: 100 900;
-  font-stretch: 62% 125%;
+  font-family: Figtree;
+  src: url('./figtree.woff2') format('woff2');
+  font-weight: 300 900;
   font-display: block;
 }
-/* Named as colours, so that a page can fade from one to the next. */
-@property --g {
-  syntax: '<color>';
-  inherits: true;
-  initial-value: #0f0e0d;
-}
-@property --hot {
-  syntax: '<color>';
-  inherits: true;
-  initial-value: #efe6dc;
-}
+/* The apps' graphite surfaces and Mulberry accent stay the same on every page. */
 :root {
-  --l: color-mix(in srgb, var(--hot) 24%, #fff);
-  --d: color-mix(in srgb, var(--hot) 48%, #a8a29d);
-  --r: color-mix(in srgb, var(--hot) 21%, var(--g));
-  --s: color-mix(in srgb, var(--hot) 9%, var(--g));
-  --s2: color-mix(in srgb, var(--hot) 15%, var(--g));
-  --s3: color-mix(in srgb, var(--hot) 27%, var(--g));
-  --warn: color-mix(in srgb, #ffab5e 75%, var(--hot));
+  --g: #0b0c0f;
+  --hot: #ce94bc;
+  --l: #f2f4f8;
+  --d: #a6abb9;
+  --r: #2b2e38;
+  --s: #1c1f27;
+  --s2: #252933;
+  --s3: #343a47;
+  --warn: #efba85;
   background: var(--g);
-  transition:
-    --g 0.35s,
-    --hot 0.35s;
-}
-@media (prefers-reduced-motion: reduce) {
-  :root {
-    transition: none;
-  }
+  accent-color: var(--hot);
 }
 [hidden] {
   display: none !important;
@@ -47,7 +29,7 @@ body {
   background: var(--g);
   color: var(--l);
   font:
-    500 17px/1.35 Archivo,
+    500 17px/1.35 Figtree,
     sans-serif;
   font-variant-numeric: tabular-nums;
   min-height: 100vh;
@@ -56,14 +38,13 @@ a {
   color: inherit;
   text-decoration: none;
 }
-:focus-visible {
-  outline: 3px solid var(--l);
+:focus-visible:where(:not(h1[tabindex="-1"])) {
+  outline: 3px solid var(--hot);
   outline-offset: 3px;
 }
 h1,
 h2 {
-  font-weight: 835;
-  font-stretch: 88%;
+  font-weight: 720;
   letter-spacing: -0.04em;
   line-height: 0.98;
   text-wrap: balance;
@@ -74,8 +55,7 @@ h1 {
 }
 h3 {
   font-size: 20px;
-  font-weight: 760;
-  font-stretch: 94%;
+  font-weight: 680;
   letter-spacing: -0.02em;
   line-height: 1.15;
 }
@@ -83,7 +63,7 @@ button,
 input,
 select {
   border: 0;
-  border-radius: 0;
+  border-radius: 12px;
   background: none;
   color: inherit;
   font: inherit;
@@ -116,6 +96,10 @@ h2 {
 .waiting {
   animation: appear 0.3s 0.25s both;
 }
+.wall a,
+.waiting i {
+  border-radius: 10px;
+}
 .waiting i {
   aspect-ratio: 2/3;
   background: var(--s);
@@ -144,6 +128,7 @@ main {
   clip-path: inset(50%);
 }
 .b {
+  border-radius: 12px;
   display: inline-flex;
   align-items: center;
   height: 46px;
@@ -156,15 +141,15 @@ main {
 .b:hover:not(:disabled):not([aria-expanded='true']) {
   background: var(--s3);
 }
+.b.get,
 .b[aria-expanded='true'] {
-  background: var(--l);
+  background: var(--hot);
+  border-radius: 30px;
   color: var(--g);
 }
 .b.get {
   justify-content: center;
   min-width: 84px;
-  background: var(--l);
-  color: var(--g);
 }
 .b.get:hover:not(:disabled) {
   background: #fff;
@@ -268,13 +253,13 @@ section.line {
 }
 .code {
   font-weight: 835;
-  font-stretch: 88%;
   letter-spacing: 0.02em;
   line-height: 1.1;
   white-space: nowrap;
 }
 /* A field with its own arrow. */
 .ask {
+  border-radius: 12px;
   display: flex;
   flex: 1;
   min-width: 260px;

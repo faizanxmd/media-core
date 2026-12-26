@@ -39,7 +39,7 @@ fn file(ask: &Ask, name: &str) -> Answer {
             built!("index.html", "text/html; charset=utf-8"),
             built!("app.js", "text/javascript; charset=utf-8"),
             built!("index.css", "text/css; charset=utf-8"),
-            built!("archivo.woff2", "font/woff2"),
+            built!("figtree.woff2", "font/woff2"),
             built!("studio.svg", "image/svg+xml"),
         ]
     });

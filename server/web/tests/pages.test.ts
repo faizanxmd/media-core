@@ -2,7 +2,6 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { Failed, talker } from '../src/api.ts';
 import { rulesOf, whole } from '../src/prefs.ts';
-import { tint } from '../src/tint.ts';
 import { glance, kept, playable, seasons, shape, type Edition, type Whole } from '../src/titles.ts';
 import { inOld, read, within, type TitlePlace } from '../src/where.ts';
 import { bytes } from '../src/words.ts';
@@ -98,10 +97,11 @@ test('only what is known stands beside a title', () => {
     ['HDR', 'Dolby Vision'],
     ['Sound', 'Atmos'],
     ['Bitrate', '71.4 Mbps'],
-    ['Framing', '2.39:1'],
+    ['Frame ratio', '2.39:1'],
   ]);
   // A 16:9 frame may have black bars in it.
-  assert.ok(!glance({ res: '4K', w: 3840, h: 2160 }).some(([what]) => what === 'Framing'));
+  assert.deepEqual(glance({ w: 3840, h: 2160 }), [['Frame ratio', '1.78:1']]);
+  assert.deepEqual(glance({ w: 720, h: 576, dar: 1.778, ar: 2.35 }), [['Visible picture', '2.35:1']]);
   assert.equal(shape(1.9), '1.90:1');
 });
 
@@ -116,14 +116,6 @@ test('seasons here and at TMDB make one list, without specials and what was dele
       [3, 0, 's3'],
     ],
   );
-});
-
-test('a page takes the colour of its poster, and none from a grey one', () => {
-  const px = (r: number, g: number, b: number) => new Uint8ClampedArray(Array.from({ length: 60 }, () => [r, g, b, 255]).flat());
-  assert.equal(tint(px(90, 90, 90)).ground, 'oklch(0.19 0 0)');
-  const hue = (t: { ground: string }) => Number(t.ground.match(/ (\d+)\)/)![1]);
-  assert.ok(Math.abs(hue(tint(px(200, 40, 30))) - 29) < 12);
-  assert.ok(Math.abs(hue(tint(px(30, 60, 200))) - 264) < 12);
 });
 
 test('wishes are rules, and one that needs a number waits for it', () => {

@@ -171,7 +171,6 @@
     color: color-mix(in srgb, var(--l) 48%, var(--g));
     font-size: clamp(24px, 3cqw, 38px);
     font-weight: 835;
-    font-stretch: 88%;
     letter-spacing: -0.04em;
   }
   .seasons b {
@@ -196,7 +195,6 @@
     background: var(--s3);
     font-size: 23px;
     font-weight: 760;
-    font-stretch: 88%;
     letter-spacing: -0.03em;
   }
   .eps .all {
@@ -209,7 +207,7 @@
   }
   .eps a:hover,
   .eps a:focus-visible {
-    outline: 2px solid var(--l);
+    outline: 2px solid var(--hot);
     outline-offset: 2px;
   }
   .eps [aria-current] {

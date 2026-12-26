@@ -267,6 +267,8 @@
     height: 52px;
     padding: 0 18px;
     background: var(--s);
+    border-radius: 28px;
+    color: var(--d);
     cursor: text;
   }
   svg {
@@ -274,9 +276,11 @@
   }
   /* Enough to see where the typing goes, no more. */
   label:focus-within {
-    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--l) 45%, var(--g));
+    box-shadow: inset 0 0 0 1.5px var(--hot);
+    color: var(--hot);
   }
   input {
+    color: var(--l);
     flex: 1;
     min-width: 0;
     height: 100%;
@@ -299,12 +303,13 @@
   }
   nav a:hover,
   [aria-current] {
-    color: var(--l);
+    color: var(--hot);
   }
   sup {
     margin-left: 6px;
     padding: 1px 5px;
-    background: var(--l);
+    background: var(--hot);
+    border-radius: 30px;
     color: var(--g);
     font-size: 12px;
     font-weight: 800;

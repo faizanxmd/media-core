@@ -644,7 +644,9 @@ fn probing_reads_the_few_best_instant_releases_once_and_removes_what_it_added() 
     }
     // What the file says wins over its name.
     let read = releases.iter().find(|r| r.s("hash") == H_1080).unwrap();
-    assert_eq!(read.get("facts").unwrap().s("res"), "64p");
+    let facts = read.get("facts").unwrap();
+    assert_eq!(facts.s("res"), "64p");
+    assert!((facts.n("dar") - facts.n("w") / facts.n("h")).abs() < 0.001);
     reason(&found);
     // Each temporary torrent was removed again.
     let torbox_log = s._fakes[0].seen();
@@ -661,6 +663,36 @@ fn probing_reads_the_few_best_instant_releases_once_and_removes_what_it_added() 
     // Asked again, the same files aren't read twice.
     let again = find(a, r#"{"kind":"movie","tmdb":329865}"#);
     assert_eq!(again.n("probed"), 0.0);
+
+    // Asking for IMAX after a normal search can still measure the visible picture.
+    let framing = r#"{"kind":"movie","tmdb":329865,"note":"Prefer IMAX"}"#;
+    let first = find(
+        a,
+        r#"{"kind":"movie","tmdb":329865,"note":"Prefer IMAX","background":true}"#,
+    );
+    let pending = first.get("pending").unwrap();
+    assert!(!pending.arr().is_empty());
+    let body = format!(r#"{{"files":{}}}"#, pending.to_json());
+    let path = "/api/releases/progress";
+    assert_eq!(post_json(a, path, Some(PLAYER), &body).status, 403);
+    let start = std::time::Instant::now();
+    loop {
+        let response = post_json(a, path, Some(ADMIN), &body);
+        assert_eq!(response.status, 200);
+        let update = response.json();
+        assert!(update
+            .get("measurements")
+            .unwrap()
+            .arr()
+            .iter()
+            .any(|m| m.n("dar") > 0.0));
+        if update.get("reading").unwrap().bool() == Some(false) {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(60));
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(find(a, framing).n("probed"), 0.0);
 }
 
 /// A film TorBox has ready, as it lists one: big enough for the library.

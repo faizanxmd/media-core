@@ -1,4 +1,5 @@
 import { why, Failed, type Asking } from './api.ts';
+import { follow } from './measurements.ts';
 import type { Kind } from './library.ts';
 import type { Filter, Found, Release } from './releases.ts';
 import { bestFile, type Edition } from './titles.ts';
@@ -51,20 +52,17 @@ export class Find {
       const t = this.#target;
       const key = `${t.kind}:${t.tmdb}`;
       const body = { ...t, key, ...current(owned), ...(text && { note: text }) };
-      const first = await this.#ask<Found>('/api/releases/find', { ...body, probe: false }, { patience: 120_000 });
+      const first = await this.#ask<Found>('/api/releases/find', { ...body, background: true }, { patience: 120_000 });
       if (turn !== this.#turn) return;
       this.#take(first, text);
-      if (!first.needs_probe) return;
+      if (!first.pending?.length) return;
       this.reading = true;
-      const sure = await this.#ask<Found>('/api/releases/find', { ...body, probe: true }, { patience: 180_000 }).catch(() => undefined);
-      if (turn !== this.#turn) return;
-      if (sure) this.#take(sure, text);
-      this.reading = false;
+      await follow(first, body, this.#ask, () => turn === this.#turn, answer => this.#take(answer, text));
     } catch (e) {
       if (turn !== this.#turn) return;
       this.trouble = { status: e instanceof Failed ? e.status : 0, text: why(e) };
     } finally {
-      if (turn === this.#turn) this.busy = false;
+      if (turn === this.#turn) this.busy = this.reading = false;
     }
   }
 
@@ -98,6 +96,9 @@ function current(owned: Edition[]): object {
       label: owned[0].label,
       filename: f.filename,
       res: f.info?.res ?? '',
+      dar: f.info?.dar,
+      w: f.info?.w,
+      h: f.info?.h,
       hdr: f.info?.hdr ?? '',
       tracks: f.info?.tracks ?? [],
       audio: f.info?.audio ?? '',

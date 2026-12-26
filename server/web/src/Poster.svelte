@@ -8,24 +8,20 @@
     /** The name stands under the poster already. */
     captioned?: boolean;
     sizes?: string;
-    /** The picture is on the page. */
-    onpicture?: (img: HTMLImageElement) => void;
   }
   let {
     film,
     key,
     captioned = false,
     sizes = '(max-width: 640px) 31vw, (max-width: 1180px) 23vw, 202px',
-    onpicture,
   }: Props = $props();
 
   // Drawn anew for each picture (`{#key}` where it is used), so how it starts is all it needs to know.
   // svelte-ignore state_referenced_locally
   let picture = $state<'coming' | 'here' | 'missing'>(film.poster ? 'coming' : 'missing');
 
-  const onload = (e: Event) => {
+  const onload = () => {
     picture = 'here';
-    onpicture?.(e.currentTarget as HTMLImageElement);
   };
   const onerror = () => (picture = 'missing');
 
@@ -83,6 +79,7 @@
 
 <style>
   .poster {
+    border-radius: 10px;
     display: block;
     position: relative;
     aspect-ratio: 2/3;
@@ -116,7 +113,6 @@
     color: var(--l);
     font-size: max(15px, 11cqi);
     font-weight: 820;
-    font-stretch: 88%;
     letter-spacing: -0.03em;
     line-height: 1;
     overflow-wrap: anywhere;

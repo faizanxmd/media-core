@@ -1,6 +1,6 @@
 // The releases of a title (`/api/releases/find`), sorted into rows, and what fits.
 
-import { shape, shortHdr, shortSound, type Info } from './titles.ts';
+import { frameRatio, shape, shortHdr, shortSound, type Info } from './titles.ts';
 import { bytes } from './words.ts';
 
 export interface Release {
@@ -37,7 +37,7 @@ export interface Found {
   recommended?: number | null;
   keep_current?: boolean;
   reason?: string;
-  needs_probe?: boolean;
+  pending?: Pick<Release, 'hash' | 'filename'>[];
   /** What the server made of the written wish. */
   asked?: { unsupported?: string[]; notice?: string };
 }
@@ -137,7 +137,26 @@ export function doubts(r: Release): string[] {
 
 const STATE = { confirmed: 'Yes', labelled: 'Yes, by its name', unmet: 'No', unknown: 'Unknown' };
 
-/** Everything known of a release. An empty value is unknown. */
+/** A release name may give dimensions before the file can be opened. IMAX and 4K alone say nothing about its shape. */
+function namedRatio(r: Release): string {
+  if (r.facts.probed) return '';
+  const text = name(r);
+  const ratio = text.match(/\b([123]\.\d{1,3})\s*:\s*1\b/);
+  if (ratio) return shape(Number(ratio[1]));
+  const pixels = text.match(/\b(\d{3,4})\s*[×x]\s*(\d{3,4})\b/i);
+  return pixels ? frameRatio({ w: Number(pixels[1]), h: Number(pixels[2]) }) : '';
+}
+
+export function aspect(r: Release): string {
+  const f = r.facts;
+  if (f.spot && f.spot.ratio > 0) return `${shape(f.spot.ratio)} sample`;
+  const frame = frameRatio(f);
+  if (frame) return `${frame} frame`;
+  const named = namedRatio(r);
+  return named ? `${named} by name` : '';
+}
+
+/** Only list details we can report. */
 export function details(r: Release): [string, string][] {
   const f = r.facts;
   const by = f.probed ? '' : ', by its name';
@@ -146,7 +165,8 @@ export function details(r: Release): [string, string][] {
     ['Release', r.title],
     ['Bitrate', f.mbps ? `${f.mbps} Mbps, ${f.mbps_from === 'file' ? 'average' : 'worked out from its size'}` : ''],
     ['Frame', f.w && f.h ? `${f.w} × ${f.h}` : said(f.res || r.resolution)],
-    ['Visible picture', f.spot ? `${shape(f.spot.ratio)} in the one frame measured` : ''],
+    ['Frame ratio', frameRatio(f) || said(namedRatio(r))],
+    ['Visible picture', f.spot && f.spot.ratio > 0 ? `${shape(f.spot.ratio)} in the one frame measured` : ''],
     ['Frame rate', f.fps ? `${f.fps} fps` : ''],
     ['HDR', said(hdrOf(r)) || (f.probed ? 'None' : '')],
     ['Sound', f.tracks?.join(', ') || said(soundOf(r))],
@@ -155,7 +175,7 @@ export function details(r: Release): [string, string][] {
   if (!f.tracks && f.languages?.length) all.push(['Languages', said(f.languages.join(', '))]);
   for (const c of r.checks ?? []) all.push([`${c.required ? 'Required' : 'Preferred'}: ${c.label}`, STATE[c.state] + (c.note ? ` · ${c.note}` : '')]);
   if (!r.cached) all.push(['Sharing it now', r.seeders ? String(r.seeders) : 'Nobody known']);
-  return all;
+  return all.filter(([, value]) => value);
 }
 
 // Whole seasons.

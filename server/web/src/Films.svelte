@@ -35,7 +35,7 @@
   }
   a:hover,
   a:focus-visible {
-    outline: 4px solid var(--l);
+    outline: 4px solid var(--hot);
     outline-offset: 3px;
   }
   h2 {
