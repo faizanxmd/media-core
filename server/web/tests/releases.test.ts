@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { details, doubts, fits, has, kindOf, packs, reasonOf, rows, soundOf, weight, type Release } from '../src/releases.ts';
+import { details, doubts, fits, has, kindOf, packs, reasonOf, rows, soundOf, suggested, weight, type Release } from '../src/releases.ts';
 
 let n = 0;
 const release = (title: string, more: Partial<Release> = {}): Release => ({
@@ -48,6 +48,24 @@ test('what was read out of the file goes before what the name says', () => {
   assert.ok(!has(read, 'Dolby Vision') && !has(read, 'Atmos'));
   assert.equal(soundOf(read), 'DD+ 5.1');
   assert.ok(fits(byName, ['Atmos']) && !fits(read, ['Atmos']) && !fits({ ...byName, excluded: true }, []));
+});
+
+test('one is suggested, also when a filter rules out the server’s choice', () => {
+  const [remux, unsure, web, plain] = [
+    release('Low.Tide.REMUX.DV', { eligible: true }),
+    release('Low.Tide.BluRay.Atmos', { eligible: false }),
+    release('Low.Tide.WEB-DL.Atmos', { eligible: true }),
+    release('Low.Tide.WEB-DL', { eligible: true }),
+  ] as const;
+  const releases = [remux, unsure, web, plain];
+  assert.equal(suggested({ releases, recommended: 0 }, []), remux);
+  assert.equal(suggested({ releases, recommended: 0 }, ['Atmos']), web);
+  assert.equal(suggested({ releases, recommended: 0 }, ['IMAX']), undefined);
+  // Their own copy is as good, until they ask for something else.
+  assert.equal(suggested({ releases, recommended: null, keep_current: true }, []), undefined);
+  assert.equal(suggested({ releases, recommended: null, keep_current: true }, ['Atmos']), web);
+  // The server found none that will do.
+  assert.equal(suggested({ releases, recommended: null }, ['Atmos']), undefined);
 });
 
 test('estimates are marked, and what isn’t known is empty', () => {
