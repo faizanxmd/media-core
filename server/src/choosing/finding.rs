@@ -78,11 +78,12 @@ pub fn find(app: &App, tb: &TorBox, asked: &Value) -> Result<Value, Refused> {
     };
 
     let mut ranked = search.ranked();
-    let to_see = worth_a_look(&ranked);
+    let framing = search.wishes.iter().any(Wish::about_framing);
+    let to_see = worth_a_look(&ranked, framing);
     let may_look = asked.get("probe").and_then(Value::bool).unwrap_or(true);
     let (mut seen, waiting) = (0, !may_look && !to_see.is_empty());
     if may_look && !to_see.is_empty() {
-        seen = search.look_into(&to_see);
+        seen = search.look_into(&to_see, framing);
         ranked = search.ranked();
     }
 
@@ -143,19 +144,18 @@ impl Search<'_> {
         let file = Release::owned(hash, said.s("filename"), size);
         let look = Look {
             media: Some(said.clone()),
-            spot: None,
+            ..Look::default()
         };
         Some(judge(file, Some(look), &self.wishes, &self.title))
     }
 
     /// Looks into those releases, all at once. How many could be read.
-    fn look_into(&self, to_see: &[Release]) -> usize {
+    fn look_into(&self, to_see: &[Release], framing_matters: bool) -> usize {
         // A look removes what it added. Without knowing what was there already, it could take
         // away one of the owner's own.
         let Ok(before) = Before::now(&self.tb.account) else {
             return 0;
         };
-        let framing_matters = self.wishes.iter().any(Wish::about_framing);
         let look = |r| {
             let looks = &self.app.choosing.looks;
             looks.take(self.tb, r, &before, framing_matters)
@@ -171,11 +171,20 @@ impl Search<'_> {
     }
 }
 
-/// The best releases that nobody looked into yet and that can be opened at once.
-fn worth_a_look(ranked: &[Judged]) -> Vec<Release> {
+/// A new framing preference can need a sample that the first search didn't take.
+fn worth_a_look(ranked: &[Judged], framing: bool) -> Vec<Release> {
     let wanted = ranked
         .iter()
-        .filter(|j| j.release.cached && j.look.is_none() && !j.excluded());
+        .filter(|j| j.release.cached && !j.excluded())
+        .filter(|j| {
+            j.look.as_ref().is_none_or(|look| {
+                framing
+                    && !look.tried_spot
+                    && j.facts
+                        .frame
+                        .is_some_and(|(w, h)| w as f64 / h as f64 <= 1.86)
+            })
+        });
     wanted
         .take(LOOKED_INTO)
         .map(|j| j.release.clone())

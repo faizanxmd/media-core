@@ -157,6 +157,7 @@ mod tests {
     fn looked_into(name: &str, media: &str, spot: Option<f64>) -> (Release, Option<Look>) {
         let look = Look {
             media: Some(json::parse(media).unwrap()),
+            tried_spot: spot.is_some(),
             spot: spot.map(|ratio| Spot { ratio, at: 3000 }),
         };
         (release('a', name, 20.0, true).0, Some(look))
@@ -260,6 +261,9 @@ mod tests {
             ranked(vec![film], wanted).remove(0)
         };
         assert!(judged(r#"{"w":3840,"h":1600}"#, None).excluded());
+        let wide = judged(r#"{"w":1920,"h":1080,"dar":2.39}"#, None);
+        assert!(wide.excluded());
+        assert_eq!(wide.to_json().get("facts").unwrap().n("dar"), 2.39);
         let tall = judged(r#"{"w":3840,"h":2160}"#, Some(1.78));
         assert_eq!(tall.checks[0].state, State::Labelled);
         assert_eq!(tall.checks[0].note, "Labelled IMAX, one frame 1.78:1");

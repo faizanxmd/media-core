@@ -30,7 +30,7 @@
       'Picture',
       [
         ['Resolution', i.w && i.h ? `${i.w} × ${i.h}` : (i.res ?? UNKNOWN)],
-        ['Visible picture', framing(i)],
+        framing(i),
         ['HDR', i.hdr || (i.res ? 'None' : UNKNOWN)],
         ['Bitrate', i.mbps ? `${i.mbps} Mbps, sound included` : UNKNOWN],
         ['Frame rate', i.fps ? `${i.fps} fps` : UNKNOWN],
@@ -77,7 +77,7 @@
       <div class="cat">
         <h3>{what}</h3>
         <dl class="grid">
-          {#each facts as [k, v] (k)}<div><dt>{k}</dt><dd class={{ unknown: !v }}>{v || 'Unknown'}</dd></div>{/each}
+          {#each facts as [k, v] (k)}{#if v}<div><dt>{k}</dt><dd>{v}</dd></div>{/if}{/each}
         </dl>
       </div>
     {/each}

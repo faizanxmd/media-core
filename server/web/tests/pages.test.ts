@@ -97,10 +97,11 @@ test('only what is known stands beside a title', () => {
     ['HDR', 'Dolby Vision'],
     ['Sound', 'Atmos'],
     ['Bitrate', '71.4 Mbps'],
-    ['Framing', '2.39:1'],
+    ['Frame ratio', '2.39:1'],
   ]);
   // A 16:9 frame may have black bars in it.
-  assert.ok(!glance({ res: '4K', w: 3840, h: 2160 }).some(([what]) => what === 'Framing'));
+  assert.deepEqual(glance({ w: 3840, h: 2160 }), [['Frame ratio', '1.78:1']]);
+  assert.deepEqual(glance({ w: 720, h: 576, dar: 1.778, ar: 2.35 }), [['Visible picture', '2.35:1']]);
   assert.equal(shape(1.9), '1.90:1');
 });
 

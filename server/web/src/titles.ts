@@ -17,6 +17,8 @@ export interface Info {
   fps?: number;
   w?: number;
   h?: number;
+  /** Whole frame after correcting for non-square pixels. */
+  dar?: number;
   /** The visible picture, measured. */
   ar?: number;
   dur?: number;
@@ -116,10 +118,14 @@ const SHAPES: [number, string][] = [[4 / 3, '1.33:1'], [16 / 9, '1.78:1'], [1.85
 
 export const shape = (r: number) => SHAPES.find(([x]) => Math.abs(r - x) < 0.018)?.[1] ?? `${r.toFixed(2)}:1`;
 
-/** The visible picture, where it is known: measured, or a frame too wide to have bars inside. */
-export function framing(i: Info = {}): string {
-  if (i.ar) return shape(i.ar);
-  return i.w && i.h && i.w / i.h > 2 ? shape(i.w / i.h) : '';
+/** The frame may include black bars. Only a measurement describes the picture inside. */
+export function frameRatio(i: Info): string {
+  if (i.dar && i.dar > 0) return shape(i.dar);
+  return i.w && i.h && i.w > 0 && i.h > 0 ? shape(i.w / i.h) : '';
+}
+
+export function framing(i: Info): [string, string] {
+  return i.ar && i.ar > 0 ? ['Visible picture', shape(i.ar)] : ['Frame ratio', frameRatio(i)];
 }
 
 /** What the box beside a title says. Only what is known. */
@@ -129,7 +135,7 @@ export function glance(i: Info = {}): [string, string][] {
     ['HDR', i.res ? shortHdr(i.hdr) || 'None' : ''],
     ['Sound', shortSound(i.audio || i.tracks?.[0])],
     ['Bitrate', i.mbps ? `${i.mbps} Mbps` : ''],
-    ['Framing', framing(i)],
+    framing(i),
   ];
   return all.filter(([, v]) => v);
 }

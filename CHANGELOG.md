@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- Web Manager: suggested and selected releases show the aspect ratio when known. A frame ratio, a sample of the visible picture and a claim in a filename are labelled separately. Asking for IMAX after the first search can now trigger a picture measurement.
 - Web Manager: the existing layout now uses the apps’ graphite backgrounds, Mulberry accents, rounded controls and Figtree type. Title pages keep the same colours across posters.
 - Web Manager: a title's page says which release it suggests, above the dots, with Get beside it. Before, only the colour of a row showed it, and a filter could leave no suggestion at all.
 

@@ -27,6 +27,8 @@ pub struct Look {
     /// The file's picture, sound and subtitles, as the library writes them.
     pub media: Option<Value>,
     pub spot: Option<Spot>,
+    /// A framing request has already tried to measure the picture, even if it failed.
+    pub tried_spot: bool,
 }
 
 /// The shape of the picture inside its black bars, in one place of the film. Other scenes
@@ -104,6 +106,12 @@ impl Looks {
         let look = self.look(tb, r, before, measure).unwrap_or_default();
         let mut taken = lock(&self.taken);
         taken.retain(|_, (_, at)| at.elapsed() < REMEMBERED);
+        if let Some((prior, _)) = taken.get_mut(&r.hash) {
+            if look.media.is_none() || prior.spot.is_some() {
+                prior.tried_spot |= measure;
+                return look;
+            }
+        }
         taken.insert(r.hash.clone(), (look.clone(), Instant::now()));
         look
     }
@@ -144,7 +152,11 @@ impl Looks {
         drop(done);
         src.cancel();
         let media = Some(media);
-        Some(Look { media, spot })
+        Some(Look {
+            media,
+            spot,
+            tried_spot: measure,
+        })
     }
 }
 
@@ -190,12 +202,15 @@ fn spot(film: &mut dyn Demuxer, media: &Value) -> Option<Spot> {
     if w <= 0.0 || h <= 0.0 || w / h > 1.86 {
         return None;
     }
+    // The crop is measured in pixels. Convert it to the shape seen on screen.
+    let dar = media.n("dar");
+    let pixel_aspect = if dar > 0.0 { dar * h / w } else { 1.0 };
     let at = match media.n("dur") {
         long if long > 600.0 => (long / 3.0) as u64,
         _ => 300,
     };
     let said = black_bars_at(film, Us::from_secs(at as i64))?;
-    let ratio = ratio_of(&said)?;
+    let ratio = ratio_of(&said)? * pixel_aspect;
     Some(Spot { ratio, at })
 }
 
