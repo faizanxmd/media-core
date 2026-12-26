@@ -1,184 +1,84 @@
 import SwiftUI
 
-enum Route: Hashable {
-    case item(String)
-}
-
-/// The library window: full-bleed artwork with no sidebar and no opaque top bar —
-/// just a floating Liquid Glass search pill (plus compact admin/profile controls when needed).
+/// The library window: macOS's own sidebar, toolbar and search field around the pages.
 struct MainView: View {
     @EnvironmentObject private var app: AppModel
-    @State private var place: Place = .home
-    @State private var query = ""
-    @State private var path = NavigationPath()
-
-    private var searching: Bool { !query.trimmingCharacters(in: .whitespaces).isEmpty }
+    @State private var navigation = LibraryNavigation()
+    @State private var feed = LibraryFeed()
 
     var body: some View {
-        ZStack(alignment: .top) {
-            NavigationStack(path: $path) {
-                Group {
-                    if searching {
-                        SearchView(query: query)
-                            .contentMargins(.top, 56, for: .scrollContent)
-                    } else {
-                        switch place {
-                        case .home:
-                            HomeView()
-                        case .downloads:
-                            DownloadsView().contentMargins(.top, 56, for: .scrollContent)
-                        case .devices:
-                            DevicesView().contentMargins(.top, 56, for: .scrollContent)
-                        case .server:
-                            ServerView().contentMargins(.top, 56, for: .scrollContent)
-                        }
-                    }
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(Theme.background)
-                .navigationDestination(for: Route.self) { r in
-                    switch r {
-                    case .item(let id):
-                        DetailView(id: id)
-                            .navigationBarBackButtonHidden(true)
+        NavigationSplitView {
+            List(selection: $navigation.selection) {
+                Section("Library") {
+                    ForEach(Place.allCases) { place in
+                        Label(place.title, systemImage: place.symbol).tag(place)
                     }
                 }
             }
-            .ignoresSafeArea(edges: .top)
-
-            floatingTopBar
-                .ignoresSafeArea(edges: .top)
+            .navigationSplitViewColumnWidth(min: 170, ideal: 200, max: 280)
+        } detail: {
+            NavigationStack(path: $navigation.path) {
+                page
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Theme.background)
+                    .navigationDestination(for: Route.self) { route in
+                        switch route {
+                        case .item(let id): DetailView(id: id).background(Theme.background)
+                        }
+                    }
+            }
+            .toolbar { tools }
         }
-        .background(Theme.background.ignoresSafeArea())
-        .onChange(of: place) { path = NavigationPath() }
-        .onChange(of: query) { if searching, !path.isEmpty { path = NavigationPath() } }
-        .onChange(of: app.isAdmin) { if !app.isAdmin, place.adminOnly { place = .home } }
+        .searchable(text: $navigation.query, isPresented: $navigation.searching, placement: .toolbar,
+                    prompt: "Films & Shows")
+        .focusedSceneValue(navigation)
+        .onChange(of: navigation.query) { if navigation.hasQuery { navigation.path = [] } }
+        .reloading(app) {
+            guard let api = app.api else { return }
+            try await feed.load(api)
+        }
         .task(id: app.reloadToken) { await app.refreshProfiles() }
     }
 
-    /// Transparent Liquid Glass controls floating over the top of the window (clear of traffic lights).
-    private var floatingTopBar: some View {
-        HStack(spacing: 10) {
-            if !path.isEmpty {
-                Button {
-                    path.removeLast()
-                } label: {
-                    Image(systemName: "chevron.left")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(Theme.paper)
-                        .frame(width: 32, height: 32)
-                        .glassCircle()
-                }
-                .buttonStyle(.plain)
-                .help("Back")
-            } else if app.isAdmin {
-                adminSwitcher
+    @ViewBuilder
+    private var page: some View {
+        if navigation.hasQuery {
+            SearchView(query: navigation.query)
+        } else if let home = feed.home {
+            switch navigation.place {
+            case .home: HomeView(feed: home, loads: feed.loads)
+            case .movies: PosterGridView(place: .movies, items: home.movies ?? [])
+            case .shows: PosterGridView(place: .shows, items: home.shows ?? [])
             }
-
-            Spacer(minLength: 12)
-
-            if app.profiles.count > 1 {
-                profileMenu
-            }
-
-            searchPill
-
-            Button { app.reload() } label: {
-                Image(systemName: "arrow.clockwise")
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(Theme.paper)
-                    .frame(width: 32, height: 32)
-                    .glassCircle()
-            }
-            .buttonStyle(.plain)
-            .help("Refresh library (⌘R)")
+        } else if let failed = feed.failed {
+            Notice(symbol: "wifi.exclamationmark", title: "Can't Load the Library", detail: failed,
+                   action: ("Try Again", { app.reload() }))
+        } else {
+            ProgressView()
         }
-        .padding(.leading, 82)
-        .padding(.trailing, 18)
-        .padding(.top, 10)
     }
 
-    private var adminSwitcher: some View {
-        HStack(spacing: 2) {
-            ForEach([Place.home, .downloads, .devices, .server]) { p in
-                let active = !searching && place == p
-                Button {
-                    query = ""
-                    place = p
-                } label: {
-                    Text(p == .devices ? "Devices" : p.title)
-                        .font(.callout.weight(active ? .semibold : .medium))
-                        .foregroundStyle(active ? Theme.ink : Theme.paper.opacity(0.88))
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .background(active ? Theme.paper : Color.clear, in: Capsule())
-                }
-                .buttonStyle(.plain)
-            }
+    @ToolbarContentBuilder
+    private var tools: some ToolbarContent {
+        if navigation.place == .home, !navigation.hasQuery { FlexibleToolbarSpace() }
+        ToolbarItem {
+            Button { app.reload() } label: { Label("Refresh", systemImage: "arrow.clockwise") }
+                .help("Refresh the library (⌘R)")
         }
-        .padding(3)
-        .glassCapsule()
-    }
-
-    private var searchPill: some View {
-        HStack(spacing: 7) {
-            Image(systemName: "magnifyingglass")
-                .font(.system(size: 12.5, weight: .medium))
-                .foregroundStyle(Theme.paper.opacity(0.75))
-            TextField("Search films & shows", text: $query)
-                .textFieldStyle(.plain)
-                .font(.callout)
-                .foregroundStyle(Theme.paper)
-                .frame(width: 190)
-            if !query.isEmpty {
-                Button { query = "" } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 13))
-                        .foregroundStyle(Theme.secondary)
-                }
-                .buttonStyle(.plain)
-            }
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 7)
-        .glassCapsule()
-    }
-
-    private var profileMenu: some View {
-        Menu {
-            ForEach(app.profiles) { p in
-                Button {
-                    app.selectProfile(p.id)
-                } label: {
-                    if p.id == app.profileID {
-                        Label(p.name, systemImage: "checkmark")
-                    } else {
-                        Text(p.name)
+        if app.profiles.count > 1 {
+            ToolbarItem {
+                Menu {
+                    Picker("Profile", selection: Binding(get: { app.profileID }, set: { app.selectProfile($0) })) {
+                        ForEach(app.profiles) { Text($0.name).tag($0.id) }
                     }
+                    .pickerStyle(.inline)
+                } label: {
+                    Label(app.profiles.first { $0.id == app.profileID }?.name ?? "Profile",
+                          systemImage: "person.crop.circle")
                 }
+                .help("Who's watching")
             }
-        } label: {
-            HStack(spacing: 5) {
-                Image(systemName: "person.fill")
-                    .font(.system(size: 11.5))
-                Text(app.profiles.first(where: { $0.id == app.profileID })?.name ?? "Default")
-                    .font(.callout.weight(.medium))
-            }
-            .foregroundStyle(Theme.paper)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6.5)
-            .glassCapsule()
         }
-        .menuStyle(.borderlessButton)
-        .fixedSize()
-    }
-}
-
-/// Opens a player window.
-struct PlayAction {
-    let open: OpenWindowAction
-    func callAsFunction(_ id: String, from startMs: Int64? = nil) {
-        open(id: "player", value: PlayRequest(itemID: id, startMs: startMs))
     }
 }
 

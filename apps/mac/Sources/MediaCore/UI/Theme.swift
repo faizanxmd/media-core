@@ -32,8 +32,8 @@ struct PrimaryPillStyle: ButtonStyle {
     }
 }
 
-/// A secondary action: a graphite pill with white type (Details, Start Over).
-struct GraphitePillStyle: ButtonStyle {
+/// A secondary action: a glass pill with white type (Details, Start Over).
+struct GlassPillStyle: ButtonStyle {
     @Environment(\.isEnabled) private var enabled
 
     func makeBody(configuration: Configuration) -> some View {
@@ -43,9 +43,8 @@ struct GraphitePillStyle: ButtonStyle {
             .foregroundStyle(Theme.paper)
             .padding(.horizontal, 16)
             .padding(.vertical, 8)
-            .background(configuration.isPressed ? Theme.surface : Theme.raised, in: Capsule())
-            .overlay(Capsule().strokeBorder(Theme.hairline))
-            .opacity(enabled ? 1 : 0.4)
+            .glassCapsule()
+            .opacity(enabled ? (configuration.isPressed ? 0.75 : 1) : 0.4)
             .contentShape(Capsule())
     }
 }
@@ -55,8 +54,8 @@ extension ButtonStyle where Self == PrimaryPillStyle {
     static var primaryPillSmall: PrimaryPillStyle { PrimaryPillStyle(large: false) }
 }
 
-extension ButtonStyle where Self == GraphitePillStyle {
-    static var graphitePill: GraphitePillStyle { GraphitePillStyle() }
+extension ButtonStyle where Self == GlassPillStyle {
+    static var glassPill: GlassPillStyle { GlassPillStyle() }
 }
 
 extension View {
@@ -90,7 +89,7 @@ extension View {
         #endif
     }
 
-    /// A capsule glass pill (floating top search / nav pills).
+    /// A capsule of glass (secondary actions).
     @ViewBuilder
     func glassCapsule() -> some View {
         #if compiler(>=6.2)
@@ -138,7 +137,9 @@ enum BrandAccent: String, CaseIterable {
     }
 
     func image(_ name: String) -> Image {
-        return Image("\(name)_\(rawValue)", bundle: bundle).renderingMode(.original).resizable()
+        // Loose files in the app, which SwiftUI's own lookup by name doesn't find.
+        let art = bundle.image(forResource: "\(name)_\(rawValue)") ?? NSImage()
+        return Image(nsImage: art).renderingMode(.original).resizable()
     }
 }
 

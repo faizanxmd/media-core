@@ -4,7 +4,6 @@ import SwiftUI
 /// Play would start is made ready (`HeadStarts`), so the player starts at once.
 struct DetailView: View {
     @EnvironmentObject private var app: AppModel
-    @Environment(\.openWindow) private var openWindow
     let id: String
     @State private var page: ItemPage?
     @State private var failed: String?
@@ -42,9 +41,12 @@ struct DetailView: View {
             } else if let failed {
                 Notice(symbol: "exclamationmark.triangle", title: "Can't Open This", detail: failed)
             } else {
-                ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+                ProgressView()
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .backdropPage(item?.displayTitle ?? "Media Core")
+        .toolbar { FlexibleToolbarSpace() }
         .reloading(app) {
             guard let api = app.api else { return }
             do {
@@ -78,7 +80,7 @@ struct DetailView: View {
     }
 
     private func play(_ t: Item, fromStart: Bool = false) {
-        PlayAction(open: openWindow)(t.id, from: fromStart ? 0 : nil)
+        app.play(t.id, from: fromStart ? 0 : nil)
     }
 
     // ---- header ----
@@ -86,14 +88,7 @@ struct DetailView: View {
     @ViewBuilder
     private func header(_ item: Item) -> some View {
         ZStack(alignment: .bottomLeading) {
-            RemoteImage(url: app.api?.image(item.meta?.backdrop, size: "w1920"), alignment: .top)
-                .frame(height: 520)
-                .frame(maxWidth: .infinity)
-                .clipped()
-                .overlay(LinearGradient(colors: [.clear, Theme.background.opacity(0.7), Theme.background],
-                                        startPoint: .init(x: 0.5, y: 0.35), endPoint: .bottom))
-                .overlay(LinearGradient(colors: [Theme.background.opacity(0.9), .clear],
-                                        startPoint: .leading, endPoint: .init(x: 0.65, y: 0.5)))
+            Backdrop(path: item.meta?.backdrop, height: 540)
             HStack(alignment: .bottom, spacing: 28) {
                 RemoteImage(url: app.api?.image(item.meta?.poster, size: "w342"))
                     .frame(width: 180, height: 270)
@@ -120,7 +115,7 @@ struct DetailView: View {
                     actions(item)
                 }
             }
-            .padding(.horizontal, 36)
+            .padding(.horizontal, 28)
             .padding(.top, 64)
             .padding(.bottom, 24)
         }
@@ -162,17 +157,17 @@ struct DetailView: View {
                 .keyboardShortcut(.defaultAction)
                 if t.inProgress {
                     Button { play(t, fromStart: true) } label: { Label("Start Over", systemImage: "backward.end.fill") }
-                        .buttonStyle(.graphitePill)
+                        .buttonStyle(.glassPill)
                 }
             }
             Button { toggleWatched(item) } label: {
                 Label(item.watched ? "Watched" : "Mark Watched",
                       systemImage: item.watched ? "checkmark.circle.fill" : "checkmark.circle")
             }
-            .buttonStyle(.graphitePill)
+            .buttonStyle(.glassPill)
             if specsItem(item).info != nil {
                 Button { showSpecs = true } label: { Label("Technical Details", systemImage: "info.circle") }
-                    .buttonStyle(.graphitePill)
+                    .buttonStyle(.glassPill)
             }
         }
         .padding(.top, 6)
@@ -215,7 +210,7 @@ struct DetailView: View {
                 ForEach(current.episodes ?? []) { e in EpisodeRow(episode: e) { play(e) } }
             }
         }
-        .padding(.horizontal, 36)
+        .padding(.horizontal, 28)
     }
 }
 

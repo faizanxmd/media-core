@@ -46,7 +46,7 @@ struct ConnectView: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .glassPanel(cornerRadius: 12)
+                    .background(.quaternary, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 }
                 Divider().padding(.vertical, 6)
                 Text("Address").font(.headline)

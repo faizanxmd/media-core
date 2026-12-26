@@ -92,7 +92,8 @@ def generate(write):
         for prefix, image in (("horizon", raster(mark, 256)), ("studio", raster(word, 1497)),
                               ("lens", raster(lens, 840))):
             write(RES / "drawable-nodpi" / f"{prefix}_{key}.webp", image)
-            write(MAC / "Sources/MediaCore/Brand" / f"{prefix}_{key}.png", image)
+            if prefix != "lens":  # the Mac app has no opening animation
+                write(MAC / "Sources/MediaCore/Brand" / f"{prefix}_{key}.png", image)
 
         inside = mark.split(">", 1)[1].rsplit("</svg>", 1)[0]
         dock = raster(DOCK.replace("<!-- Horizon -->", inside), 1024)

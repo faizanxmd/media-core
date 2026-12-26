@@ -3,9 +3,9 @@ import SwiftUI
 /// Home: a full-bleed hero, then Continue Watching, Recently Added, Movies and Shows.
 struct HomeView: View {
     @EnvironmentObject private var app: AppModel
-    @Environment(\.openWindow) private var openWindow
-    @State private var feed: HomeFeed?
-    @State private var failed: String?
+    let feed: HomeFeed
+    /// Changes when the feed was loaded again, even to the same thing.
+    let loads: Int
     /// Whether Home is on screen: a hero warm-up that finishes after leaving is not started.
     @State private var visible = true
     /// Home's claim on the hero's head start, let go when Home leaves.
@@ -13,16 +13,16 @@ struct HomeView: View {
 
     var body: some View {
         Group {
-            if let feed {
+            if let hero = heroItem {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 26) {
-                        if let hero = heroItem(feed) { Hero(item: hero) }
+                        Hero(item: hero)
                         if let c = feed.continue, !c.isEmpty {
                             Shelf(title: "Continue Watching") {
                                 ForEach(c) { i in
-                                    Button { PlayAction(open: openWindow)(i.id) } label: { WideCard(item: i) }
+                                    Button { app.play(i.id) } label: { WideCard(item: i) }
                                         .buttonStyle(.plain)
-                                        .contextMenu { details(i) }
+                                        .contextMenu { NavigationLink("Details", value: Route.item(i.pageID)) }
                                 }
                             }
                         }
@@ -33,22 +33,17 @@ struct HomeView: View {
                     .padding(.bottom, 32)
                 }
                 .ignoresSafeArea(edges: .top)
-            } else if let failed {
-                Notice(symbol: "wifi.exclamationmark", title: "Can't Load the Library", detail: failed,
-                       action: ("Try Again", { app.reload() }))
             } else {
-                ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+                Notice(symbol: "popcorn", title: "Nothing to Watch Yet",
+                       detail: "Films and shows appear here once they are in your library.")
             }
         }
-        .reloading(app) {
-            guard let api = app.api else { return }
-            do { feed = try await api.home(); failed = nil } catch { if feed == nil { failed = error.localizedDescription }; throw error }
-            await warmHero()
-        }
+        .backdropPage("Home")
+        .task(id: loads) { await warmHero() }
         .onAppear {
             visible = true
             // Back from a film's page (which let the warm-up go): warm the hero again.
-            if let id = feed.flatMap(heroItem)?.id, let i = ItemStash.shared.get(id) {
+            if let id = heroItem?.id, let i = ItemStash.shared.get(id) {
                 PlayerModel.giveHeadStart(app: app, item: i, owner: warmOwner)
             }
         }
@@ -60,15 +55,15 @@ struct HomeView: View {
 
     /// Gets the hero ready to play, so its Play / Resume starts as fast as on the film's page.
     private func warmHero() async {
-        guard let api = app.api, let hero = feed.flatMap(heroItem), hero.isPlayable,
+        guard let api = app.api, let hero = heroItem, hero.isPlayable,
               let page = try? await api.item(hero.id) else { return }
         // Left Home while asking: starting now would cancel the next screen's own warm-up.
         guard visible, !Task.isCancelled else { return }
         PlayerModel.giveHeadStart(app: app, item: page.item, owner: warmOwner)
     }
 
-    private func heroItem(_ f: HomeFeed) -> Item? {
-        let candidates = (f.continue ?? []) + (f.recent ?? [])
+    private var heroItem: Item? {
+        let candidates = (feed.continue ?? []) + (feed.recent ?? [])
         return candidates.first { $0.meta?.backdrop?.isEmpty == false } ?? candidates.first
     }
 
@@ -83,28 +78,16 @@ struct HomeView: View {
             }
         }
     }
-
-    private func details(_ i: Item) -> some View {
-        NavigationLink("Details", value: Route.item(i.pageID))
-    }
 }
 
 /// The big picture at the top of Home.
 struct Hero: View {
     @EnvironmentObject private var app: AppModel
-    @Environment(\.openWindow) private var openWindow
     let item: Item
 
     var body: some View {
         ZStack(alignment: .bottomLeading) {
-            RemoteImage(url: app.api?.image(item.meta?.backdrop, size: "w1920"), alignment: .top)
-                .frame(height: 460)
-                .frame(maxWidth: .infinity)
-                .clipped()
-                .overlay(LinearGradient(colors: [.clear, Theme.background.opacity(0.65), Theme.background],
-                                        startPoint: .center, endPoint: .bottom))
-                .overlay(LinearGradient(colors: [Theme.background.opacity(0.85), .clear],
-                                        startPoint: .leading, endPoint: .center))
+            Backdrop(path: item.meta?.backdrop, height: 480)
             VStack(alignment: .leading, spacing: 12) {
                 if let logo = app.api?.image(item.meta?.logo, size: "w500") {
                     RemoteImage(url: logo, contentMode: .fit, placeholder: false)
@@ -119,14 +102,14 @@ struct Hero: View {
                 }
                 HStack(spacing: 12) {
                     if item.isPlayable {
-                        Button { PlayAction(open: openWindow)(item.id) } label: {
+                        Button { app.play(item.id) } label: {
                             Label(item.inProgress ? "Resume" : "Play", systemImage: "play.fill").frame(minWidth: 96)
                         }
                         .buttonStyle(.primaryPill)
                         NavigationLink(value: Route.item(item.pageID)) {
                             Label("Details", systemImage: "info.circle")
                         }
-                        .buttonStyle(.graphitePill)
+                        .buttonStyle(.glassPill)
                     } else {
                         NavigationLink(value: Route.item(item.id)) {
                             Label("Open", systemImage: "play.fill").frame(minWidth: 96)
@@ -136,7 +119,7 @@ struct Hero: View {
                 }
                 .padding(.top, 4)
             }
-            .padding(.horizontal, 36)
+            .padding(.horizontal, 28)
             .padding(.bottom, 28)
         }
     }

@@ -22,8 +22,8 @@ enum APIError: LocalizedError {
     }
 }
 
-/// The apps' API on core-engine (`/api/v1/…`, see `server/src/doors/api.rs`) and, for admin devices, its admin
-/// routes (`/api/…`). JSON in, JSON out, the device key as `Authorization: Bearer`.
+/// The apps' API on core-engine (`/api/v1/…`, see `server/src/doors/api.rs`). JSON in,
+/// JSON out, the device key as `Authorization: Bearer`.
 final class APIClient: @unchecked Sendable {
     let base: URL
     let token: String?
@@ -90,12 +90,6 @@ final class APIClient: @unchecked Sendable {
         return try JSONDecoder().decode(T.self, from: try await send(request(path, method: "POST", body: data)))
     }
 
-    /// A POST whose answer only matters for its status.
-    func post(_ path: String, _ body: [String: Any] = [:]) async throws {
-        let data = try JSONSerialization.data(withJSONObject: body)
-        _ = try await send(request(path, method: "POST", body: data))
-    }
-
     /// Fire-and-forget POST (watch progress while a window closes).
     func postDetached(_ path: String, _ body: [String: Any], profile: String? = nil) {
         guard let data = try? JSONSerialization.data(withJSONObject: body) else { return }
@@ -142,6 +136,11 @@ final class APIClient: @unchecked Sendable {
         try await get("/api/v1/item/\(escape(id))", profile: profile)
     }
 
+    /// Every copy of the film or episode `id` names, the heaviest first; the one asked for says so.
+    func copies(_ id: String, profile: String? = nil) async throws -> [Item] {
+        try await get("/api/v1/copies/\(escape(id))", as: CopyList.self, profile: profile).copies ?? []
+    }
+
     func search(_ q: String) async throws -> [Item] {
         var c = URLComponents()
         c.path = "/api/v1/search"
@@ -169,20 +168,6 @@ final class APIClient: @unchecked Sendable {
     }
 
     func subtitleURL(_ id: String, _ n: Int) -> URL { url("/api/v1/sub/\(escape(id))/\(n)") }
-
-    // ---- admin ----
-
-    func jobs() async throws -> [Job] { try await get("/api/jobs", as: JobList.self).jobs ?? [] }
-    func job(_ id: String, _ action: String) async throws { try await post("/api/jobs/\(escape(id))/\(action)") }
-    func clearJobs() async throws { try await post("/api/clear") }
-    func devices() async throws -> DeviceList { try await get("/api/devices") }
-    func approve(code: String, role: String) async throws { try await post("/api/pair/approve", ["code": code, "role": role]) }
-    func deny(code: String) async throws { try await post("/api/pair/deny", ["code": code]) }
-    func revoke(_ id: String) async throws { try await post("/api/devices/\(escape(id))/revoke") }
-    func rescan() async throws { try await post("/api/library/rescan") }
-    func tmdbSync() async throws { try await post("/api/tmdb/sync") }
-    func playing() async throws -> [Playing] { try await get("/api/playing", as: PlayingList.self).playing ?? [] }
-    func system() async throws -> SystemInfo { try await get("/api/system") }
 
     private func escape(_ s: String) -> String {
         s.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))) ?? s

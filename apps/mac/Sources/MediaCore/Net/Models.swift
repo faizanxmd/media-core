@@ -93,6 +93,11 @@ struct Item: Codable, Hashable, Identifiable {
     var watch: WatchState?
     var seasons: [Item]?
     var episodes: [Item]?
+    /// The cut this copy is of, and its name when it isn't the ordinary one.
+    var edition_id: String?
+    var edition: String?
+    /// Among a title's copies: the one that was asked for.
+    var asked: Bool?
 
     var isShow: Bool { type == "show" }
     var isEpisode: Bool { type == "episode" }
@@ -133,6 +138,29 @@ struct Item: Codable, Hashable, Identifiable {
         }
         return b
     }
+
+    /// A copy's name in the quality list: "4K · HDR10 · Extended".
+    var copyName: String {
+        let parts = [info?.res, info?.hdr, edition].compactMap { $0 }.filter { !$0.isEmpty }
+        return parts.isEmpty ? "Copy" : parts.joined(separator: " · ")
+    }
+
+    /// What else tells it from the others: "TrueHD 7.1 · 60 Mb/s · 54.2 GB".
+    var copyDetail: String {
+        var parts: [String] = []
+        if let a = info?.audio, !a.isEmpty { parts.append(a) }
+        if let r = info?.mbps, r > 0 { parts.append(String(format: "%.0f Mb/s", max(1, r))) }
+        if let s = size, s > 0 { parts.append(Format.bytes(s)) }
+        return parts.joined(separator: " · ")
+    }
+
+    /// Whether a place in this copy is the same place in `other`: one edition, or as good as
+    /// the same length.
+    func sameCut(as other: Item) -> Bool {
+        if let a = edition_id, a == other.edition_id { return true }
+        guard let a = info?.dur, let b = other.info?.dur, a > 0, b > 0 else { return false }
+        return abs(a - b) < 3
+    }
 }
 
 struct HomeFeed: Codable {
@@ -144,6 +172,10 @@ struct HomeFeed: Codable {
 
 struct ItemList: Codable {
     var items: [Item]?
+}
+
+struct CopyList: Codable {
+    var copies: [Item]?
 }
 
 struct ItemPage: Codable {
@@ -186,97 +218,6 @@ struct PairPoll: Codable {
     var name: String?
 }
 
-// ---- admin ----
-
-struct Job: Codable, Identifiable, Hashable {
-    var id: String
-    var kind: String?
-    var title: String?
-    var year: Int?
-    var season: Int?
-    var episode: Int?
-    var state: String?
-    var total_bytes: Int64?
-    var done_bytes: Int64?
-    var speed_bps: Int64?
-    var error: String?
-
-    var fraction: Double {
-        guard let t = total_bytes, t > 0 else { return 0 }
-        return min(1, Double(done_bytes ?? 0) / Double(t))
-    }
-    /// queued, downloading, paused, placing, then done, failed or cancelled.
-    var isActive: Bool { ["queued", "downloading", "placing"].contains(state ?? "") }
-    var isPaused: Bool { state == "paused" }
-    var isFinished: Bool { ["done", "failed", "cancelled"].contains(state ?? "") }
-}
-
-struct JobList: Codable {
-    var jobs: [Job]?
-}
-
-struct Device: Codable, Identifiable, Hashable {
-    var id: String
-    var name: String?
-    var kind: String?
-    var role: String?
-    var seen: Int64?
-}
-
-struct WaitingDevice: Codable, Identifiable, Hashable {
-    var code: String
-    var name: String?
-    var kind: String?
-    var address: String?
-    var id: String { code }
-}
-
-struct DeviceList: Codable {
-    var devices: [Device]?
-    var waiting: [WaitingDevice]?
-}
-
-struct Playing: Codable, Identifiable, Hashable {
-    var device: String?
-    var id: String?
-    var type: String?
-    var title: String?
-    var show: String?
-    var season: Int?
-    var episode: Int?
-    var pos: Int64?
-    var dur: Int64?
-    var rowID: String { (device ?? "") + "|" + (id ?? "") }
-}
-
-struct PlayingList: Codable {
-    var playing: [Playing]?
-}
-
-struct SystemInfo: Codable {
-    struct Disk: Codable { var total: Int64?; var free: Int64? }
-    struct Memory: Codable { var total: Int64?; var available: Int64? }
-    struct Machine: Codable {
-        var disk: Disk?
-        var memory: Memory?
-        var cpu: Double?
-        var load: Double?
-        var cpus: Int?
-    }
-    struct Update: Codable { var latest: String?; var available: Bool? }
-    var name: String?
-    var version: String?
-    var update: Update?
-    var uptime: Int64?
-    var machine: Machine?
-    var movies: Int?
-    var shows: Int?
-    var library_bytes: Int64?
-    var playing: Int?
-    var bytes_out: Int64?
-    var tmdb_ok: Bool?
-}
-
 // ---- formatting ----
 
 enum Format {
@@ -294,16 +235,5 @@ enum Format {
 
     static func bytes(_ b: Int64) -> String {
         ByteCountFormatter.string(fromByteCount: b, countStyle: .file)
-    }
-
-    static func rate(_ bps: Int64) -> String {
-        ByteCountFormatter.string(fromByteCount: bps, countStyle: .file) + "/s"
-    }
-
-    static func uptime(_ s: Int64) -> String {
-        let d = s / 86400, h = s / 3600 % 24, m = s / 60 % 60
-        if d > 0 { return "\(d) d \(h) h" }
-        if h > 0 { return "\(h) h \(m) min" }
-        return "\(m) min"
     }
 }
