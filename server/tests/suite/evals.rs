@@ -1,5 +1,5 @@
 //! Agent evals: canned playback reports and what an agent reading `core-engine diag` must
-//! (and must not) conclude from them. Cheap and deterministic: `scripts/agent-evals.sh`.
+//! (and must not) conclude from them. Cheap and deterministic.
 
 use server::journal::plays::Plays;
 use server::journal::telling::{scenario, summary};
