@@ -39,7 +39,8 @@ tmp=$(mktemp); trap 'rm -f "$tmp" "$tmp.l"' EXIT
 case "$mode" in
   --staged)
     git diff --cached --name-only --diff-filter=ACMR -z | while IFS= read -r -d '' f; do
-      git show ":$f" 2>/dev/null | grep -nI '' | sed "s|^|$f:|"
+      # grep says 1 for a binary or empty file (no lines to check): only more is a failure
+      git show ":$f" 2>/dev/null | { grep -nI '' || [ $? = 1 ]; } | sed "s|^|$f:|"
     done ;;
   --all)
     git grep -nI '' -- . ;;
