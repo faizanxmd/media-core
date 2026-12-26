@@ -13,12 +13,46 @@ use playback::platform::{AudioDecoder, AudioFormat, AudioOutput, Platform, Video
 use playback::raw_pcm::RawPcm;
 use shared::Result;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// A Choreographer sample older than this is no longer trusted (Kotlin samples every 2 s
 /// while playing).
 const VSYNC_ANCHOR_MAX_AGE_NS: i64 = 6_000_000_000;
+
+/// The display's true refresh, measured from Choreographer samples: a TV may say 60 Hz and run
+/// at 59.94, and a grid built on what it says is a tenth of a refresh off 2 s later.
+#[derive(Default)]
+struct Refresh {
+    /// What the display says (ns).
+    said: i64,
+    /// The first and last samples of the run being measured, and the refreshes between them.
+    first: i64,
+    last: i64,
+    count: i64,
+}
+
+impl Refresh {
+    /// Takes a sample; the period as well as it is known (ns).
+    fn sample(&mut self, said: i64, at: i64) -> i64 {
+        let gap = at - self.last;
+        let n = (gap as f64 / said as f64).round() as i64;
+        // Off by a quarter of a refresh, the count of them is a guess; a long gap likewise.
+        let sure = (gap - n * said).abs() <= said / 4;
+        if said != self.said || gap > VSYNC_ANCHOR_MAX_AGE_NS || n < 1 || !sure {
+            *self = Refresh {
+                said,
+                first: at,
+                last: at,
+                count: 0,
+            };
+            return said;
+        }
+        self.last = at;
+        self.count += n;
+        (at - self.first) / self.count
+    }
+}
 
 pub struct Device {
     pub caps: Caps,
@@ -30,6 +64,7 @@ pub struct Device {
     pub vsync_ns: AtomicU64,
     /// Live Choreographer vsync timestamp (`CLOCK_MONOTONIC`), 0 when unset.
     pub vsync_phase_ns: AtomicI64,
+    refresh: Mutex<Refresh>,
 }
 
 impl Device {
@@ -42,11 +77,19 @@ impl Device {
             window,
             vsync_ns,
             vsync_phase_ns: AtomicI64::new(0),
+            refresh: Mutex::default(),
         }
     }
 
     /// Updates live vsync period (> 0) and/or Choreographer phase (> 0; < 0 clears to unset).
+    /// With both, the period is the one measured from the samples so far.
     pub fn set_vsync(&self, period_ns: i64, phase_ns: i64) {
+        let period_ns = if period_ns > 0 && phase_ns > 0 {
+            let mut refresh = self.refresh.lock().unwrap_or_else(|p| p.into_inner());
+            refresh.sample(period_ns, phase_ns)
+        } else {
+            period_ns
+        };
         if period_ns > 0 {
             self.vsync_ns.store(period_ns as u64, Ordering::Release);
         }
@@ -194,6 +237,25 @@ mod tests {
     use shared::codec::Transform;
     use shared::media::{AudioParams, Codec, Kind, Track};
     use shared::Us;
+
+    #[test]
+    fn a_tv_that_says_60_hz_is_measured_at_59_94() {
+        let (said, real) = (16_666_666, 1e9 / 59.94);
+        let mut r = Refresh::default();
+        let at = |n: i64| 9_000_000_000 + (n as f64 * real) as i64;
+        assert_eq!(r.sample(said, at(0)), said);
+        for i in 1..30 {
+            // Samples come about every 2 s, a little off.
+            let got = r.sample(said, at(i * 121) + (i % 3) * 50_000);
+            assert!((got - real as i64).abs() < 1_000, "{got} after {i}");
+        }
+        // After a long pause, or on another mode, it starts over from what the display says.
+        assert_eq!(r.sample(said, at(9_000)), said);
+        assert_eq!(r.sample(41_666_666, at(9_121)), 41_666_666);
+        // A sample from nowhere near a refresh isn't measured with.
+        assert_eq!(r.sample(said, at(9_300)), said);
+        assert_eq!(r.sample(said, at(9_421) + said / 2), said);
+    }
 
     fn truehd() -> Track {
         Track {

@@ -4,7 +4,7 @@
 //! Frames are released a little ahead (`release_lead_ns`: two refreshes, at least 30 ms, plus
 //! 10 ms of slack) with their due time attached (`releaseOutputBufferAtTime`), so the display
 //! composes them on the right vsync and the lane's own timing jitter never shows. When the device
-//! samples its vsync, that time is snapped to the vsync grid as ExoPlayer does. Late frames are
+//! samples its vsync, that time is put on the vsync grid, in a steady rhythm (`Rhythm`). Late frames are
 //! dropped one by one, never "to the next keyframe": a short hiccup costs a few frames, not
 //! seconds of picture.
 
@@ -52,29 +52,57 @@ fn release_lead_ns(vsync: i64) -> i64 {
         .min(LEAD_MAX_NS)
 }
 
-/// The vsync nearest `at` on the grid through `anchor` (every `vsync` ns), less
-/// `VSYNC_OFFSET_PERCENT` of a refresh: the time to give `releaseOutputBufferAtTime` so the
-/// frame shows on that vsync, not one either side of it.
-fn snap_to_vsync(at: i64, anchor: i64, vsync: i64) -> i64 {
-    if vsync <= 0 {
-        return at;
-    }
-    let before = anchor.saturating_add(at.saturating_sub(anchor).div_euclid(vsync) * vsync);
-    let after = before.saturating_add(vsync);
-    let closest = if at - before < after - at {
-        before
-    } else {
-        after
-    };
-    closest - vsync * VSYNC_OFFSET_PERCENT / 100
+/// How far from a frame's time, in refreshes, the vsync that keeps the rhythm may be.
+const KEEP_RHYTHM: f64 = 0.6;
+
+/// Puts frames on the display's vsyncs, in a steady rhythm.
+///
+/// At 23.976 fps on 59.94 Hz a frame lasts exactly two and a half refreshes, so every other
+/// frame may fall midway between two vsyncs, and stay there for the whole film. Taking the
+/// nearest each time, the least wobble in the clock or the grid picks now one and now the
+/// other: 2-3-3-2-2-3 instead of 2-3-2-3, which is seen as stutter. So where it is that close,
+/// the frame lasts as long as the one two before it did.
+#[derive(Default)]
+struct Rhythm {
+    /// The vsync the last frame was put on (ns).
+    last: Option<i64>,
+    /// How many refreshes the last two frames lasted, older first.
+    steps: [i64; 2],
 }
 
-/// The release time for a paced frame: on the vsync grid when the device gives one, never in
-/// the past.
-fn release_time_ns(paced: i64, anchor: Option<i64>, vsync: i64, now: i64) -> i64 {
-    match anchor {
-        Some(a) if vsync > 0 => snap_to_vsync(paced, a, vsync).max(now),
-        _ => paced,
+impl Rhythm {
+    /// The vsync for a frame wanted at `at`, on the grid through `anchor` (every `vsync` ns).
+    fn vsync_for(&mut self, at: i64, anchor: i64, vsync: i64) -> i64 {
+        let on_grid = |t: i64| t.saturating_sub(anchor) as f64 / vsync as f64;
+        let want = on_grid(at);
+        let mut n = want.round() as i64;
+        if let Some(last) = self.last {
+            let last = on_grid(last).round() as i64;
+            let same = last + self.steps[0];
+            if self.steps[0] > 0 && (same as f64 - want).abs() <= KEEP_RHYTHM {
+                n = same;
+            }
+            self.steps = [self.steps[1], n - last];
+        }
+        let on = anchor.saturating_add(n.saturating_mul(vsync));
+        self.last = Some(on);
+        on
+    }
+
+    /// The time to give `releaseOutputBufferAtTime` for a paced frame: `VSYNC_OFFSET_PERCENT`
+    /// of a refresh before its vsync, so it shows on that one and not one either side of it.
+    /// Without a grid the paced time as it is; never in the past.
+    fn release_time_ns(&mut self, paced: i64, anchor: Option<i64>, vsync: i64, now: i64) -> i64 {
+        match anchor {
+            Some(a) if vsync > 0 => {
+                let on = self.vsync_for(paced, a, vsync);
+                (on - vsync * VSYNC_OFFSET_PERCENT / 100).max(now)
+            }
+            _ => {
+                *self = Rhythm::default();
+                paced
+            }
+        }
     }
 }
 
@@ -145,6 +173,7 @@ struct Lane {
     size: (u32, u32),
     /// Last clock-paced frame's `(pts, release_at_ns)` for vsync cadence stabilization.
     last_release: Option<(Us, i64)>,
+    rhythm: Rhythm,
     /// When failed decoders were replaced, recently.
     replaced: Vec<Instant>,
     /// Packets the filters couldn't read this generation (only the first is logged).
@@ -189,6 +218,7 @@ pub(super) fn run(core: Arc<Core>, setup: VideoSetup, aspect: f32, _hw: HwToken)
         lateness_n: 0,
         size: (0, 0),
         last_release: None,
+        rhythm: Rhythm::default(),
         replaced: Vec::new(),
         bad_packets: 0,
         sei_checked,
@@ -269,6 +299,7 @@ impl Lane {
         self.held.clear();
         self.pending = None;
         self.last_release = None;
+        self.rhythm = Rhythm::default();
         self.s.decoder = Box::new(Gone);
         self.s.decoder = self
             .core
@@ -293,6 +324,7 @@ impl Lane {
         self.end_sent = false;
         self.drops_in_row = 0;
         self.last_release = None;
+        self.rhythm = Rhythm::default();
         self.last_out_ns = self.core.now_ns();
         self.stall_sent = false;
         self.bad_packets = 0;
@@ -515,7 +547,7 @@ impl Lane {
             self.drops_in_row = 0;
             let gliding = self.core.clock.gliding();
             let paced = pace_release_ns(&mut self.last_release, pts, due, now, vsync, gliding);
-            let at = release_time_ns(paced, anchor, vsync, now);
+            let at = self.rhythm.release_time_ns(paced, anchor, vsync, now);
             self.s.decoder.release(index, Some(at))?;
             self.lateness_sum += late.0 as f64 / 1000.0;
             self.lateness_n += 1;
@@ -721,56 +753,83 @@ mod tests {
     }
 
     #[test]
-    fn frames_snap_to_the_vsync_grid() {
+    fn frames_go_on_the_nearest_vsync() {
         let vsync = 16_666_667i64;
         let offset = vsync * 8 / 10;
         let anchor = 5_000_000_000i64;
-        // On a vsync: that vsync, less 80 % of a refresh.
-        assert_eq!(
-            snap_to_vsync(anchor + 3 * vsync, anchor, vsync),
-            anchor + 3 * vsync - offset
-        );
-        // Just after one, or just before the next: the nearest.
-        assert_eq!(
-            snap_to_vsync(anchor + 3 * vsync + 4_000_000, anchor, vsync),
-            anchor + 3 * vsync - offset
-        );
-        assert_eq!(
-            snap_to_vsync(anchor + 4 * vsync - 4_000_000, anchor, vsync),
-            anchor + 4 * vsync - offset
-        );
-        // Times before the anchor use the same grid.
-        assert_eq!(
-            snap_to_vsync(anchor - 2 * vsync + 1_000_000, anchor, vsync),
-            anchor - 2 * vsync - offset
-        );
-        // 23.976 fps on 60 Hz: every frame lands on a grid point, 2 or 3 refreshes apart
-        // (3:2 cadence), however the raw times fall between vsyncs.
-        let frame_ns = 41_708_333i64;
-        let mut prev = None;
-        for i in 0..48i64 {
-            let at = snap_to_vsync(anchor + 7_000_000 + i * frame_ns, anchor, vsync);
-            assert_eq!((at + offset - anchor).rem_euclid(vsync), 0);
-            if let Some(p) = prev {
-                let steps = (at - p) / vsync;
-                assert!(steps == 2 || steps == 3, "frame {i}: {steps} refreshes");
-            }
-            prev = Some(at);
+        let one =
+            |at, anchor, vsync, now| Rhythm::default().release_time_ns(at, anchor, vsync, now);
+        // On a vsync: that vsync, less 80 % of a refresh. Just after one, or just before the
+        // next: the nearest. Times before the anchor use the same grid.
+        for (at, n) in [
+            (3 * vsync, 3),
+            (3 * vsync + 4_000_000, 3),
+            (4 * vsync - 4_000_000, 4),
+            (1_000_000 - 2 * vsync, -2),
+        ] {
+            assert_eq!(
+                one(anchor + at, Some(anchor), vsync, 0),
+                anchor + n * vsync - offset
+            );
         }
-        // No grid: the paced time as it is. With one: snapped, but never before `now`.
-        assert_eq!(release_time_ns(anchor + 123, None, vsync, 0), anchor + 123);
+        // No grid: the paced time as it is. With one: never before `now`.
+        assert_eq!(one(anchor + 123, None, vsync, 0), anchor + 123);
+        assert_eq!(one(anchor + 123, Some(anchor), 0, 0), anchor + 123);
         assert_eq!(
-            release_time_ns(anchor + 123, Some(anchor), 0, 0),
-            anchor + 123
-        );
-        assert_eq!(
-            release_time_ns(anchor + vsync, Some(anchor), vsync, 0),
-            anchor + vsync - offset
-        );
-        assert_eq!(
-            release_time_ns(anchor + vsync, Some(anchor), vsync, anchor + vsync),
+            one(anchor + vsync, Some(anchor), vsync, anchor + vsync),
             anchor + vsync
         );
+    }
+
+    /// Plays a minute of `fps` on a display really refreshing at `hz`, the first frame `phase`
+    /// refreshes after a vsync. The player believes it is `said` Hz, samples a vsync every 2 s,
+    /// and has the file's times in whole ms. How often a frame didn't last as long as the one
+    /// two before it, and the furthest a frame was from its time, in refreshes.
+    fn play_a_minute(fps: f64, hz: f64, said: f64, phase: f64) -> (usize, f64) {
+        let (real, vsync) = (1e9 / hz, (1e9 / said).round() as i64);
+        let start = 5_000_000_000i64;
+        let (mut rhythm, mut last_release) = (Rhythm::default(), None);
+        let (mut shown, mut worst) = (Vec::new(), 0f64);
+        for i in 0..(60.0 * fps) as i64 {
+            let secs = i as f64 / fps;
+            let pts = Us((secs * 1000.0).round() as i64 * 1000);
+            // The clock wobbles by half a ms.
+            let wobble = [0, 300_000, -500_000, 200_000, 500_000][i as usize % 5];
+            let due = start + (phase * real) as i64 + pts.0 * 1000 + wobble;
+            let anchor = start + (((secs / 2.0).floor() * 2.0 * hz).round() * real) as i64;
+            let paced = pace_release_ns(&mut last_release, pts, due, 0, vsync, false);
+            let at = rhythm.release_time_ns(paced, Some(anchor), vsync, 0);
+            // The display shows it on its first real vsync at or after that time.
+            let n = ((at - start) as f64 / real).ceil();
+            worst = worst.max((n - (due - start) as f64 / real).abs());
+            shown.push(n as i64);
+        }
+        let steps: Vec<_> = shown.windows(2).map(|w| w[1] - w[0]).collect();
+        let odd = steps.windows(3).filter(|s| s[0] != s[2]).count();
+        (odd, worst)
+    }
+
+    #[test]
+    fn films_keep_their_rhythm_wherever_they_start() {
+        let film = 24_000.0 / 1001.0;
+        // (fps, real Hz, Hz the display claims, changes of rhythm a minute can't do without)
+        for (fps, hz, said, most) in [
+            (film, 59.94, 60.0, 4), // a TV that says 60 and isn't
+            (film, 59.94, 59.94, 2),
+            (film, 60.0, 60.0, 20), // 3.6 refreshes too many a minute: each shifts the beat
+            (24.0, 60.0, 60.0, 2),
+            (30.0, 60.0, 60.0, 4),
+            (film, film, film, 2),
+        ] {
+            for p in 0..20 {
+                let phase = p as f64 / 20.0;
+                let (odd, worst) = play_a_minute(fps, hz, said, phase);
+                assert!(
+                    odd <= most && worst < 1.0,
+                    "{fps} fps on {hz} Hz (says {said}) from {phase}: {odd} breaks, {worst} off"
+                );
+            }
+        }
     }
 
     #[test]
