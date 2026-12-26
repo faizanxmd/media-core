@@ -119,9 +119,10 @@ pub fn frame_duration(f: &[u8]) -> Option<Us> {
 }
 
 /// Whether an E-AC-3 frame carries Dolby Atmos (JOC), from the extension flag at the end of its
-/// bitstream info (as ExoPlayer reads it). Atmos goes to the TV as its own encoding.
+/// bitstream info: two bytes, the flag in the first one's lowest bit and then how complex the
+/// sound is (ETSI TS 103 420, 8.3.1). Atmos goes to the TV as its own encoding.
 pub fn eac3_atmos(f: &[u8]) -> bool {
-    eac3_addbsi(f).is_some_and(|a| a == [1])
+    eac3_addbsi(f).is_some_and(|a| a.len() >= 2 && a[0] & 1 == 1)
 }
 
 /// The additional bitstream info of an E-AC-3 frame: the fields before it are skipped exactly.
@@ -315,8 +316,8 @@ mod tests {
 
     #[test]
     fn finds_atmos_in_eac3() {
-        // 5.1, 6 blocks, no metadata, then addbsi = [1]: the Atmos (JOC) flag.
-        let head = |addbsie: u64| {
+        // 5.1, 6 blocks, no metadata, then addbsi: the Atmos (JOC) flag and the complexity.
+        let head = |addbsie: u64, flag: u64| {
             let mut f = vec![0x0B, 0x77];
             f.extend(bits(&[
                 (0, 2),    // strmtyp
@@ -332,13 +333,15 @@ mod tests {
                 (0, 1),    // mixmdate
                 (0, 1),    // infomdate
                 (addbsie, 1),
-                (0, 6), // addbsil: one byte
-                (1, 8), // flag_ec3_extension_type_a
+                (1, 6),    // addbsil: two bytes
+                (flag, 8), // reserved, flag_ec3_extension_type_a
+                (16, 8),   // complexity_index_type_a
             ]));
             f
         };
-        assert!(eac3_atmos(&head(1)));
-        assert!(!eac3_atmos(&head(0)));
+        assert!(eac3_atmos(&head(1, 1)));
+        assert!(!eac3_atmos(&head(1, 0)));
+        assert!(!eac3_atmos(&head(0, 1)));
         // A real DD+ frame from ffmpeg's encoder: no Atmos.
         let plain = [
             0x0B, 0x77, 0x01, 0x7F, 0x34, 0x87, 0xC0, 0x00, 0x20, 0x84, 0, 0, 0, 0, 0, 0,
