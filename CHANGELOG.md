@@ -5,6 +5,10 @@
 - Web Manager: a failed or empty full-title search can recover matches from earlier typing or a shorter search. An exact library title comes before its sequels.
 - Web Manager: suggested and selected releases show the aspect ratio when known. A frame ratio, a sample of the visible picture and a claim in a filename are labelled separately. Asking for IMAX after the first search can now trigger a picture measurement.
 - Web Manager: the existing layout now uses the apps’ graphite backgrounds, Mulberry accents, rounded controls and Figtree type. Title pages keep the same colours across posters.
+
+## [2.1.1] - 2026-12-26
+- Mac: native macOS window chrome with a real sidebar (Home, Movies, Shows), toolbar, search field, and menu bar shortcuts; the legacy admin tabs and launch splash are gone (admins can open the Web Manager from Settings). The player runs in a native AppKit window with an in-player quality switcher, Float on Top (⌥⌘P), trackpad volume and seek gestures, isolated playback-clock redraws, and saving your place when quitting mid-film.
+- Swapping a film or episode for another copy keeps your place. Before, a copy added before the old one was deleted started from the beginning, and the title left Continue Watching. A title page still open on the deleted copy now moves on to the new one.
 - Web Manager: a title's page says which release it suggests, above the dots, with Get beside it. Before, only the colour of a row showed it, and a filter could leave no suggestion at all.
 
 ## [2.1.0] - 2026-12-26

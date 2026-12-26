@@ -1,72 +1,89 @@
 import AppKit
 import CCorePlayer
-import Combine
 import Foundation
+import Observation
 
 /// One player window: the film, its state for the HUD, and what it reports to the server.
+/// What changes with every tick lives in `clock`; everything here changes only now and then, so
+/// a view reading it isn't drawn again while the film simply plays.
 @MainActor
-final class PlayerModel: ObservableObject, RustPlayerDelegate {
-    @Published var item: Item?
-    @Published var next: Item?
-    @Published var phase = "opening"
-    @Published var playing = false
-    @Published var positionMs: Int64 = 0
-    @Published var durationMs: Int64 = 0
-    @Published var bufferedMs: Int64 = 0
-    @Published var scrubMs: Int64?
-    @Published var audioTracks: [TrackInfo] = []
-    @Published var textTracks: [TrackInfo] = []
-    @Published var audioID: Int32?
-    @Published var textID: Int32?
-    @Published var cues: [CuePiece] = []
+@Observable
+final class PlayerModel: RustPlayerDelegate {
+    let clock = PlaybackClock()
+    var item: Item?
+    var next: Item?
+    var phase = "opening"
+    var playing = false
+    var audioTracks: [TrackInfo] = []
+    var textTracks: [TrackInfo] = []
+    var audioID: Int32?
+    var textID: Int32?
+    var cues: [CuePiece] = []
     /// The picture's display shape: coded size with its pixel aspect applied (16:9 until the
     /// Rust player says).
-    @Published var videoSize = CGSize(width: 16, height: 9)
+    var videoSize = CGSize(width: 16, height: 9)
     /// True once the Rust player has said the picture's size, so the layer can be shaped to it.
-    @Published var videoSizeKnown = false
+    var videoSizeKnown = false
     /// The pixel aspect the Rust player reported (1: square pixels).
-    @Published var pixelAspect: Double = 1
+    var pixelAspect: Double = 1
     /// Non-square pixels the stream may not flag itself: the layer is stretched to `videoSize`.
     var anamorphic: Bool { videoSizeKnown && abs(pixelAspect - 1) > 0.01 }
-    @Published var error: String?
-    @Published var networkTrouble = false
+    var error: String?
+    var networkTrouble = false
     /// The server is there but waits for the film itself.
-    @Published var filmLate = false
+    var filmLate = false
     /// TorBox doesn't answer the server, but up to here (ms) the server has the film.
-    @Published var savedUntilMs: Int64?
-    @Published var volume: Float = 1
-    @Published var muted = false
-    @Published var hudVisible = true
-    @Published var showAudio = false
-    @Published var showSubtitles = false
-    @Published var showStats = false
-    @Published var stats = ""
-    @Published var upNextCountdown: Int?
-    @Published var nextError: String?
-    private var nextTask: Task<Void, Never>?
-    @Published var thumbsReady = false
+    var savedUntilMs: Int64?
+    var volume: Float = 1
+    var muted = false
+    var hudVisible = true
+    var showAudio = false
+    var showSubtitles = false
+    var showCopies = false
+    /// The same title in other qualities and cuts, this one among them.
+    private(set) var copies: [Item] = []
+    /// Which of `copies` is playing (the server may know the film by another id too).
+    private(set) var copyID: String?
+    var copyError: String?
+    var showStats = false
+    var stats = ""
+    var upNextCountdown: Int?
+    /// The intro, while it can be skipped.
+    private(set) var skipIntro: Span?
+    /// The next episode shows once the credits start (or in the last 30 s).
+    private(set) var upNextVisible = false
+    private(set) var outageNote: String?
+    /// Kept by the window, however full screen was entered or left.
+    var isFullScreen = false
+    /// Above other apps' windows; in full screen it waits until the window is back.
+    var isFloatingOnTop = false
+    var nextError: String?
+    @ObservationIgnored private var nextTask: Task<Void, Never>?
+    @ObservationIgnored private var copiesTask: Task<Void, Never>?
+    @ObservationIgnored private var switchTask: Task<Void, Never>?
+    var thumbsReady = false
 
     let app: AppModel
     let profileID: String
     private let progressAPI: APIClient?
     private let progressSession = UUID().uuidString
-    private var progressSequence: Int64 = 0
-    private var lastFinal: PendingProgress?
+    @ObservationIgnored private var progressSequence: Int64 = 0
+    @ObservationIgnored private var lastFinal: PendingProgress?
     /// Where final reports wait for the server (replaced in tests).
-    var outbox = ProgressOutbox.shared
-    var hoveringTimeline = false
-    private(set) var request: PlayRequest
-    private(set) var rustPlayer: RustPlayer!
-    weak var window: NSWindow?
-    private var thumbStrip: ThumbStrip?
-    private var thumbTask: Task<Void, Never>?
+    @ObservationIgnored var outbox = ProgressOutbox.shared
+    @ObservationIgnored var hoveringTimeline = false
+    @ObservationIgnored private(set) var request: PlayRequest
+    @ObservationIgnored private(set) var rustPlayer: RustPlayer!
+    @ObservationIgnored weak var window: NSWindow?
+    @ObservationIgnored private var thumbStrip: ThumbStrip?
+    @ObservationIgnored private var thumbTask: Task<Void, Never>?
 
-    private var ticker: Timer?
-    private var lastReport = Date.distantPast
-    private var lastActivity = Date()
-    private var upNextTimer: Timer?
-    private var activity: NSObjectProtocol?
-    private var closed = false
+    @ObservationIgnored private var ticker: Timer?
+    @ObservationIgnored private var lastReport = Date.distantPast
+    @ObservationIgnored private var lastActivity = Date()
+    @ObservationIgnored private var upNextTimer: Timer?
+    @ObservationIgnored private var activity: NSObjectProtocol?
+    @ObservationIgnored private var closed = false
     private let nowPlaying = NowPlaying()
 
     init(app: AppModel, request: PlayRequest) {
@@ -89,26 +106,37 @@ final class PlayerModel: ObservableObject, RustPlayerDelegate {
         return item.title
     }
 
-    var shownMs: Int64 { scrubMs ?? positionMs }
-
-    var outageNote: String? {
-        guard let until = savedUntilMs else { return nil }
-        let left = (until - positionMs) / 1000
-        if left <= 0 { return "TorBox isn't answering" }
-        return "TorBox isn't answering · \(left >= 60 ? "\(left / 60) min" : "\(left) s") saved"
+    var positionMs: Int64 {
+        get { clock.positionMs }
+        set { clock.positionMs = newValue }
+    }
+    var durationMs: Int64 {
+        get { clock.durationMs }
+        set { clock.durationMs = newValue }
     }
 
-    var skipIntro: Span? {
-        guard let s = item?.intro, scrubMs == nil else { return nil }
-        let p = Double(positionMs) / 1000
-        return p >= s.start && p < s.end - 1 ? s : nil
-    }
+    /// Works out what the place in the film brings up (Skip Intro, Up Next, how much is saved),
+    /// and says so only when it is different from before.
+    func updateMoments() {
+        let seconds = Double(clock.positionMs) / 1000
+        let scrubbing = clock.scrubMs != nil
 
-    /// The next episode shows once the credits start (or in the last 30 s).
-    var upNextVisible: Bool {
-        guard next != nil, durationMs > 0, scrubMs == nil else { return false }
-        if let c = item?.credits, Double(positionMs) / 1000 >= c.start { return true }
-        return durationMs - positionMs < 30_000 || phase == "ended"
+        var intro: Span?
+        if let s = item?.intro, !scrubbing, seconds >= s.start, seconds < s.end - 1 { intro = s }
+        show(\.skipIntro, intro)
+
+        var upNext = false
+        if next != nil, clock.durationMs > 0, !scrubbing {
+            upNext = item?.credits.map { seconds >= $0.start } == true
+                || clock.durationMs - clock.positionMs < 30_000 || phase == "ended"
+        }
+        show(\.upNextVisible, upNext)
+
+        show(\.outageNote, savedUntilMs.map { until in
+            let left = (until - clock.positionMs) / 1000
+            if left <= 0 { return "TorBox isn't answering" }
+            return "TorBox isn't answering · \(left >= 60 ? "\(left / 60) min" : "\(left) s") saved"
+        })
     }
 
     func thumb(atMs ms: Int64) -> NSImage? {
@@ -137,6 +165,73 @@ final class PlayerModel: ObservableObject, RustPlayerDelegate {
         }
     }
 
+    // ---- other copies of the title ----
+
+    /// Asks which copies of the title there are. No button until there is a choice.
+    private func loadCopies(_ id: String) {
+        copiesTask?.cancel()
+        setCopies([], playing: id)
+        guard let api = app.api else { return }
+        copiesTask = Task { @MainActor [weak self, profileID] in
+            let list = try? await api.copies(id, profile: profileID)
+            guard let self, let list, !self.closed, !Task.isCancelled, self.item?.id == id else { return }
+            self.setCopies(list, playing: id)
+        }
+    }
+
+    func setCopies(_ list: [Item], playing id: String) {
+        copies = list
+        copyID = list.first { $0.asked == true }?.id ?? id
+        copyError = nil
+        if list.count < 2 { showCopies = false }
+    }
+
+    func pickCopy(_ copy: Item) {
+        showCopies = false
+        guard !closed, copy.id != copyID else { return }
+        cancelAdvance()
+        poke()
+        copyError = nil
+        switchTask = Task { await switchCopy(to: copy) }
+    }
+
+    private func switchCopy(to copy: Item) async {
+        let before = item?.id
+        await app.learnPlayPort()
+        guard !closed, !Task.isCancelled, item?.id == before else { return }
+        let start = startMs(in: copy)
+        guard app.api === progressAPI, let options = Self.options(app: app, item: copy, startMs: start) else {
+            copyError = "Couldn’t switch to that copy."
+            return
+        }
+        play(copy: copy, startMs: start, options: options)
+    }
+
+    /// Where another copy carries on: the same place when it is the same cut, else where that
+    /// cut was left. A film that is over starts again.
+    func startMs(in copy: Item) -> Int64 {
+        if phase == "ended" { return 0 }
+        guard let item, item.sameCut(as: copy) else { return Self.resumeMs(copy) }
+        return positionMs
+    }
+
+    /// Puts `copy` in place of the one playing, paused if that was.
+    func play(copy: Item, startMs: Int64, options: OpenOptions) {
+        let ended = phase == "ended"
+        let goesOn = playing || ended || error != nil
+        // The end was already reported when it came.
+        if !ended { report(ended: false, final: true) }
+        // Going back to the copy left now finds its place.
+        if let i = copies.firstIndex(where: { $0.id == copyID }) {
+            copies[i].watch = WatchState(pos: ended ? 0 : positionMs, dur: durationMs, watched: ended)
+        }
+        request = PlayRequest(itemID: copy.id, startMs: startMs)
+        item = copy
+        copyID = copy.id
+        open(prepared: options, playing: goesOn)
+        loadThumbs(copy.id)
+    }
+
     // ---- opening ----
 
     func start() async {
@@ -151,6 +246,7 @@ final class PlayerModel: ObservableObject, RustPlayerDelegate {
             item = stashed
             open()
             loadThumbs(stashed.id)
+            loadCopies(stashed.id)
             began()
         }
         do {
@@ -161,6 +257,7 @@ final class PlayerModel: ObservableObject, RustPlayerDelegate {
                 item = page.item
                 open()
                 loadThumbs(page.item.id)
+                loadCopies(page.item.id)
                 began()
             } else if item?.id == page.item.id {
                 item = page.item
@@ -213,7 +310,7 @@ final class PlayerModel: ObservableObject, RustPlayerDelegate {
         HeadStarts.shared.start(key: headStartKey(item.id, ms), options: opts, owner: owner)
     }
 
-    private func open(prepared: OpenOptions? = nil) {
+    private func open(prepared: OpenOptions? = nil, playing goesOn: Bool = true) {
         guard let item, let opts = prepared ?? Self.options(app: app, item: item, startMs: startMs) else {
             error = app.api != nil && app.corePort == 0
                 ? "The server didn't say where to play from. Try again."
@@ -221,6 +318,7 @@ final class PlayerModel: ObservableObject, RustPlayerDelegate {
             return
         }
         phase = "opening"
+        clock.scrubMs = nil
         positionMs = startMs
         durationMs = item.durationMs
         cues = []
@@ -233,8 +331,9 @@ final class PlayerModel: ObservableObject, RustPlayerDelegate {
             rustPlayer.open(opts)
         }
         rustPlayer.setVolume(muted ? 0 : volume)
-        rustPlayer.play()
-        playing = true
+        // A film just opened stays paused, its first picture up, until told to play.
+        if goesOn { rustPlayer.play() }
+        playing = goesOn
         nowPlaying.update(self)
     }
 
@@ -282,6 +381,7 @@ final class PlayerModel: ObservableObject, RustPlayerDelegate {
             next = page.next
             open(prepared: options)
             loadThumbs(id)
+            loadCopies(id)
         } catch {
             guard !closed, !Task.isCancelled else { return }
             if app.api === progressAPI { app.handle(error) }
@@ -294,6 +394,8 @@ final class PlayerModel: ObservableObject, RustPlayerDelegate {
         nextTask?.cancel()
         nextTask = nil
         nextError = nil
+        switchTask?.cancel()
+        switchTask = nil
     }
 
     func close() {
@@ -301,11 +403,11 @@ final class PlayerModel: ObservableObject, RustPlayerDelegate {
         closed = true
         cancelAdvance()
         report(ended: phase == "ended", final: true)
+        copiesTask?.cancel()
         thumbTask?.cancel()
         thumbStrip = nil
         thumbsReady = false
         ticker?.invalidate()
-        NSCursor.setHiddenUntilMouseMoves(false)
         sendDiag(closing: true)
         rustPlayer.stop()
         nowPlaying.detach()
@@ -363,7 +465,7 @@ final class PlayerModel: ObservableObject, RustPlayerDelegate {
         return CGSize(width: w * par, height: h)
     }
 
-    /// Setting a published value redraws the window even when it is the same value, so it is only
+    /// Setting a value can redraw what reads it even when it is the same value, so it is only
     /// set when it differs: a paused film redraws nothing.
     private func show<T: Equatable>(_ key: ReferenceWritableKeyPath<PlayerModel, T>, _ value: T) {
         if self[keyPath: key] != value { self[keyPath: key] = value }
@@ -371,25 +473,23 @@ final class PlayerModel: ObservableObject, RustPlayerDelegate {
 
     private func tick() {
         if let s = rustPlayer.snapshot() {
-            if scrubMs == nil { show(\.positionMs, s.position_us / 1000) }
+            if clock.scrubMs == nil { show(\.positionMs, s.position_us / 1000) }
             if s.duration_us > 0 { show(\.durationMs, s.duration_us / 1000) }
-            show(\.bufferedMs, s.buffered_us / 1000)
+            show(\.clock.bufferedMs, s.buffered_us / 1000)
             show(\.playing, s.playing)
         }
+        updateMoments()
         if playing, Date().timeIntervalSince(lastReport) > 10 { report(ended: false) }
         if Date().timeIntervalSince(lastDiag) > 30 { sendDiag() }
-        if playing, hudVisible, scrubMs == nil, !hoveringTimeline, !showAudio, !showSubtitles,
+        if playing, hudVisible, clock.scrubMs == nil, !hoveringTimeline, !showsList,
            Date().timeIntervalSince(lastActivity) > 3 {
             hudVisible = false
-            if window?.isKeyWindow == true {
-                NSCursor.setHiddenUntilMouseMoves(true)
-            }
         }
         if showStats, Int(Date().timeIntervalSince1970 * 10) % 5 == 0 { stats = rustPlayer.stats() ?? "" }
         nowPlaying.position(self)
     }
 
-    private var lastDiag = Date()
+    @ObservationIgnored private var lastDiag = Date()
 
     /// This playback attempt's diagnostics for the server's admin view (`/api/v1/diag`): best
     /// effort, fire and forget, never retried.
@@ -493,17 +593,17 @@ final class PlayerModel: ObservableObject, RustPlayerDelegate {
         cancelAdvance()
         poke()
         let t = max(0, min(durationMs, ms))
-        scrubMs = t
+        clock.scrubMs = t
         rustPlayer.scrub(ms: t)
     }
 
     func endScrub() {
-        guard var t = scrubMs else { return }
+        guard var t = clock.scrubMs else { return }
         // Land on the very picture the preview shows, when the strip knows its time.
         if thumbsReady, let at = thumbStrip?.landing(atMs: t) { t = max(0, min(durationMs, at)) }
         rustPlayer.commitScrub(ms: t)
         positionMs = t
-        scrubMs = nil
+        clock.scrubMs = nil
     }
 
     func setVolume(_ v: Float) {
@@ -533,32 +633,42 @@ final class PlayerModel: ObservableObject, RustPlayerDelegate {
         if t == nil { cues = [] }
     }
 
+    /// One of the lists over the control pill is open.
+    var showsList: Bool { showAudio || showSubtitles || showCopies }
+
+    /// Opens or closes one list, closing the others.
+    private func toggleList(_ list: ReferenceWritableKeyPath<PlayerModel, Bool>) {
+        let opens = !self[keyPath: list]
+        poke()
+        closeLists()
+        self[keyPath: list] = opens
+    }
+
+    private func closeLists() {
+        showAudio = false
+        showSubtitles = false
+        showCopies = false
+    }
+
     func toggleFullScreen() { window?.toggleFullScreen(nil) }
 
-    var isFullScreen: Bool { window?.styleMask.contains(.fullScreen) == true }
-
-    /// The player's keys; true when handled.
-    func key(_ e: NSEvent) -> Bool {
-        if e.modifierFlags.intersection([.command, .control, .option]) != [] { return false }
-        switch e.keyCode {
-        case 49: togglePlay()                                   // space
-        case 123: skip(seconds: -10)                            // ←
-        case 124: skip(seconds: 10)                             // →
-        case 126: setVolume(volume + 0.1)                       // ↑
-        case 125: setVolume(volume - 0.1)                       // ↓
-        case 53:                                                // esc
-            if showAudio || showSubtitles { showAudio = false; showSubtitles = false }
+    func perform(_ command: PlayerCommand) {
+        switch command {
+        case .playPause: togglePlay()
+        case .back: skip(seconds: -10)
+        case .forward: skip(seconds: 10)
+        case .louder: setVolume(volume + 0.1)
+        case .quieter: setVolume(volume - 0.1)
+        case .mute: toggleMute()
+        case .fullScreen: toggleFullScreen()
+        case .floatOnTop: if !isFullScreen { isFloatingOnTop.toggle(); poke() }
+        case .subtitles: toggleList(\.showSubtitles)
+        case .audio: toggleList(\.showAudio)
+        case .copies: toggleList(\.showCopies)
+        case .stats: showStats.toggle(); stats = rustPlayer.stats() ?? ""
+        case .escape:
+            if showsList { closeLists() }
             else if isFullScreen { toggleFullScreen() } else { window?.close() }
-        default:
-            switch e.charactersIgnoringModifiers?.lowercased() {
-            case "m": toggleMute()
-            case "f": toggleFullScreen()
-            case "s": poke(); showSubtitles.toggle(); showAudio = false
-            case "a": poke(); showAudio.toggle(); showSubtitles = false
-            case "i": showStats.toggle(); stats = rustPlayer.stats() ?? ""
-            default: return false
-            }
         }
-        return true
     }
 }

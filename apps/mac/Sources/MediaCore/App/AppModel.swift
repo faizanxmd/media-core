@@ -12,25 +12,30 @@ enum Connection: Equatable {
     case ready
 }
 
-/// The top-bar places (Home, plus admin views when this Mac is an admin).
+/// The sidebar's places.
 enum Place: String, Hashable, CaseIterable, Identifiable {
-    case home, downloads, devices, server
+    case home, movies, shows
     var id: String { rawValue }
 
     var title: String {
         switch self {
         case .home: return "Home"
-        case .downloads: return "Downloads"
-        case .devices: return "Devices & Pairing"
-        case .server: return "Server"
+        case .movies: return "Movies"
+        case .shows: return "Shows"
         }
     }
 
-    var adminOnly: Bool { [.downloads, .devices, .server].contains(self) }
+    var symbol: String {
+        switch self {
+        case .home: return "house"
+        case .movies: return "film"
+        case .shows: return "tv"
+        }
+    }
 }
 
 /// What a player window opens.
-struct PlayRequest: Codable, Hashable {
+struct PlayRequest: Hashable {
     var itemID: String
     /// Where to begin, ms; nil resumes where it was left.
     var startMs: Int64?
@@ -48,12 +53,13 @@ final class AppModel: ObservableObject {
     /// Bumped to make every screen load again (the toolbar's refresh, a finished film).
     @Published var reloadToken = 0
     @Published var serverReachable = true
-    /// This device's id on the server (`/api/v1/me`), so it isn't offered for removal.
-    @Published var deviceID: String?
     @Published var profiles: [ProfileInfo] = []
     @Published var profileID: String = UserDefaults.standard.string(forKey: "profile") ?? "default"
     @Published var profilesLoaded = false
     @Published var profilePicked = false
+
+    /// The player window.
+    let players = PlayerCoordinator()
 
     private var pairTask: Task<Void, Never>?
     private let defaults = UserDefaults.standard
@@ -150,7 +156,6 @@ final class AppModel: ObservableObject {
         do {
             let me = try await api!.me()
             role = me.role ?? "player"
-            deviceID = me.id
             connection = .ready
             serverReachable = true
             flushProgress()
@@ -169,7 +174,6 @@ final class AppModel: ObservableObject {
         guard let api else { return }
         if let me = try? await api.me() {
             role = me.role ?? "player"
-            deviceID = me.id
         }
     }
 
@@ -284,6 +288,11 @@ final class AppModel: ObservableObject {
     }
 
     // ---- playing ----
+
+    /// Opens the player on an item: from `startMs`, else where it was left.
+    func play(_ id: String, from startMs: Int64? = nil) {
+        players.open(PlayRequest(itemID: id, startMs: startMs), app: self)
+    }
 
     /// Asks the server which port it sends films on, when it hasn't said yet.
     func learnPlayPort() async {

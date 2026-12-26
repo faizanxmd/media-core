@@ -33,9 +33,9 @@ Start on graphite. Use the actual Studio wordmark and the selected accent. The O
 | 760–1340 ms | Advance the film by four 26-unit pitches in one smooth glide. It speeds up once and settles once, with no stops between holes. |
 | 1160–1700 ms | Move through the glass. From 1240 ms the circular opening reveals the live destination. Clear the farthest corner before removing the overlay. |
 
-Prepare the next screen underneath. It may be pairing, profile selection, Home or the manager. Never wait for the network to start the motion. Skip on interaction and honour reduced motion. Android runs this on a fresh launcher start, Mac when a main window opens, and web when the manager loads in the foreground. Returning from playback should preserve the existing window.
+Prepare the next screen underneath. It may be pairing, profile selection, Home or the manager. Never wait for the network to start the motion. Skip on interaction and honour reduced motion. Android runs this on a fresh launcher start, and web when the manager loads in the foreground. The Mac app opens straight into its window. Returning from playback should preserve the existing window.
 
-The Android and Mac artwork generator removes the ten stationary holes from the moving lens. The manager does the same with the embedded SVG. Draw the perforations at their original spacing, size and colour. Test all five accents, both screen orientations, a slow connection and a return from playback.
+The Android artwork generator removes the ten stationary holes from the moving lens. The manager does the same with the embedded SVG. Draw the perforations at their original spacing, size and colour. Test all five accents, both screen orientations, a slow connection and a return from playback.
 
 ## Arc 03 · Contour
 

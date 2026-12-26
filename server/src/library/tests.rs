@@ -1155,6 +1155,64 @@ fn every_playable_copy_of_a_film_is_listed_heaviest_first() {
 }
 
 #[test]
+fn another_copy_goes_on_where_the_deleted_one_stopped() {
+    let lib = Library::open_in_memory().unwrap();
+    let release = |id, hash: &str, name: &str| torrent(id, hash, name, &[(0, name, 20 * GB)]);
+    let old = release(
+        11,
+        "1111111111111111111111111111111111111111",
+        "Iron.Meadow.2019.IMAX.2160p.WEB-DL.mkv",
+    );
+    let new = release(
+        12,
+        "2222222222222222222222222222222222222222",
+        "Iron.Meadow.2019.2160p.Remux.mkv",
+    );
+    let sync = |list: &[_]| lib.sync_torbox_torrents(list, &HashMap::new()).unwrap();
+    let pos = |v: &Value| v.get("watch").map(|w| w.n("pos") as i64);
+    sync(std::slice::from_ref(&old));
+    let film = lib.titles(TitleKind::Movie).unwrap().remove(0);
+    let old_id = lib.app_id_of(Some("pat"), &film.id).unwrap();
+    lib.report_progress("pat", &old_id, &progress(500_000, 9_000_000, 1000.0))
+        .unwrap();
+
+    // Both are there for a moment: either would go on from the same place.
+    sync(&[old, new.clone()]);
+    let copies = lib.copies_for_app(Some("pat"), &old_id).unwrap();
+    assert_eq!(copies.len(), 2);
+    assert!(copies.iter().all(|c| pos(c) == Some(500_000)));
+
+    let old_file = lib.by_app_id(&old_id).unwrap().unwrap().file.unwrap();
+    lib.prune_torbox_torrent(11).unwrap();
+    assert!(lib.get_file(&old_file.id).unwrap().is_none());
+    sync(&[new]);
+    let new_id = lib.app_id_of(Some("pat"), &film.id).unwrap();
+    assert_ne!(new_id, old_id);
+    let shelf = lib.shelf(Some("pat"), TitleKind::Movie).unwrap();
+    assert_eq!(
+        (shelf[0].s("id"), pos(&shelf[0])),
+        (&*new_id, Some(500_000))
+    );
+    let cw = lib.continue_watching_for_app("pat", 10).unwrap();
+    assert_eq!((cw[0].s("id"), pos(&cw[0])), (&*new_id, Some(500_000)));
+    // A page still open on the old copy finds the new one.
+    let page = lib.item_for_app(Some("pat"), &old_id).unwrap().unwrap();
+    assert_eq!((page.s("id"), pos(&page)), (&*new_id, Some(500_000)));
+
+    // From here on the new copy says where it is.
+    lib.report_progress("pat", &new_id, &progress(700_000, 9_000_000, 2000.0))
+        .unwrap();
+    let page = lib.item_for_app(Some("pat"), &new_id).unwrap().unwrap();
+    assert_eq!(pos(&page), Some(700_000));
+    assert!(pos(&lib.item_for_app(Some("sam"), &new_id).unwrap().unwrap()).is_none());
+
+    // With no copy left, the old id is a deleted film's.
+    lib.prune_torbox_torrent(12).unwrap();
+    assert!(lib.item_for_app(Some("pat"), &old_id).unwrap().is_none());
+    assert!(lib.continue_watching("pat", 10).unwrap().is_empty());
+}
+
+#[test]
 fn a_title_taken_off_the_list_keeps_where_people_are_in_it() {
     let lib = Library::open_in_memory().unwrap();
     let release = |id, hash: &str| {

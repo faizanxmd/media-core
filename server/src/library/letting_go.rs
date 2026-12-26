@@ -147,6 +147,11 @@ fn drop_file(c: &Connection, file_id: &str) -> Result<bool> {
     let Some((edition, title)) = its else {
         return Ok(false);
     };
+    // An app may still have its page open: the id goes on to mean the title, in another copy.
+    c.execute(
+        "UPDATE v1_aliases SET file_id = NULL, edition_id = NULL WHERE file_id = ?1",
+        [file_id],
+    )?;
     c.execute("DELETE FROM files WHERE id = ?1", [file_id])?;
     c.execute(
         "DELETE FROM editions WHERE id = ?1

@@ -819,8 +819,8 @@ fn audit_edition_resume() {
     let item = v.get("item").unwrap();
     assert_eq!(
         item.get("watch").map_or(0., |w| w.n("pos")),
-        0.,
-        "other cut inherited local resume, item={}",
+        600000.,
+        "another copy lost the title's place, item={}",
         item.to_json()
     );
 }
@@ -911,7 +911,7 @@ fn audit_v1_replay() {
 }
 
 #[test]
-fn replacement_keeps_progress_only_after_confirming_the_cut() {
+fn a_replacement_keeps_progress_before_and_after_its_cut_is_confirmed() {
     let s = setup(true, |_| {});
     let a = s.api();
     let app = s.core.app();
@@ -944,7 +944,7 @@ fn replacement_keeps_progress_only_after_confirming_the_cut() {
     let new = new.get("item").unwrap();
     assert_eq!(old.s("title_id"), new.s("title_id"));
     assert_ne!(old.s("edition_id"), new.s("edition_id"));
-    assert!(new.get("watch").is_none());
+    assert_eq!(new.get("watch").unwrap().n("pos"), 600000.0);
 
     let body = format!(
         r#"{{"keep_edition_id":"{}","absorb_edition_id":"{}"}}"#,
