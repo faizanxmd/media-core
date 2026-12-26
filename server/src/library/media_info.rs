@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 /// The version of a file's details. Raise it when they say more than before and files must be
 /// read again.
-pub const MI_VERSION: i64 = 9;
+pub const MI_VERSION: i64 = 10;
 /// Details from this older version on are still shown while the background worker reads the
 /// file again.
 pub const MI_LEGACY: i64 = 7;
