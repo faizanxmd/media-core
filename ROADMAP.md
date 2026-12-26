@@ -28,7 +28,7 @@ blamed on Wi-Fi), and bytes the server sent are never read as "watched".
 
 - [x] Failure report → simulator scenario (commands and timing; network conditions are comments only)
 - [x] Release metrics: startup, seek, server open, rebuffer ratio, failures; version regressions
-- [x] Fast targeted check script (`scripts/check-fast.sh`) and agent evals (`scripts/agent-evals.sh`)
+- [x] Fast targeted check script (`scripts/check-fast.sh`) and tests that `core-engine diag` reads failures correctly
 
 ## 4. Data-informed playback
 

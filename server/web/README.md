@@ -1,6 +1,6 @@
 # The Web Manager
 
-The manager uses the apps’ graphite and Mulberry theme with the [original layout](../src/doors/web/redesign/README.md), at `/`. The manager before it is at `/old`, with the same addresses after the `#`, and the foot of every page leads to the same page there.
+The manager uses the apps’ graphite and Mulberry theme, at `/`. The manager before it is at `/old`, with the same addresses after the `#`, and the foot of every page leads to the same page there.
 
 Only the old one has: release preferences for one title, "Fix match", linking progress between titles, and playback health.
 
