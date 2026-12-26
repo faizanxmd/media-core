@@ -1,6 +1,6 @@
 # The Web Manager
 
-The manager in its [approved design](../src/doors/web/redesign/README.md), at `/`. The manager before it is at `/old`, with the same addresses after the `#`, and the foot of every page leads to the same page there.
+The manager uses the apps’ graphite and Mulberry theme with the [original layout](../src/doors/web/redesign/README.md), at `/`. The manager before it is at `/old`, with the same addresses after the `#`, and the foot of every page leads to the same page there.
 
 Only the old one has: release preferences for one title, "Fix match", linking progress between titles, and playback health.
 
@@ -20,4 +20,4 @@ To work on it with a server running, start `MEDIA_CORE=http://10.0.0.5:8790 npm 
 
 A new file in `dist` needs a line in `web_page.rs`; the test `the_web_manager_is_there_before_pairing_and_the_old_one_beside_it` fails until it has one.
 
-Archivo is under the [SIL Open Font License](src/archivo-OFL.txt).
+Figtree is under the [SIL Open Font License](src/figtree-OFL.txt).

@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- Web Manager: the existing layout now uses the apps’ graphite backgrounds, Mulberry accents, rounded controls and Figtree type. Title pages keep the same colours across posters.
 
 ## [2.1.0] - 2026-12-26
 - The server's page is a new Web Manager. Films and series are a wall of posters, and search finds both what is here and what isn't. A title's page shows its releases as dots, by kind and bitrate, with filters and a line to write what you want. You add one with Get and delete with a few seconds to undo. Allowing devices, downloads and warnings are under Notifications, and preferences, storage, devices, connections and the system under Settings.

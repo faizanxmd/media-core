@@ -65,7 +65,6 @@
   .num {
     font-size: clamp(42px, 5.6cqw, 72px);
     font-weight: 835;
-    font-stretch: 88%;
     letter-spacing: -0.045em;
   }
   .num small {

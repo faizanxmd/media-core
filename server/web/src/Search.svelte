@@ -116,7 +116,7 @@
     outline: none;
   }
   a:not(.get):is(:hover, :focus-visible) > :global(.poster) {
-    outline: 4px solid var(--l);
+    outline: 4px solid var(--hot);
     outline-offset: 3px;
   }
   b {

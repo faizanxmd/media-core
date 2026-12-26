@@ -44,38 +44,21 @@
     align-items: center;
     margin: 12px 0;
     padding: 22px 26px;
-    background: var(--l);
-    color: var(--g);
+    background: var(--s);
+    border-radius: 16px;
   }
   h2 {
     font-size: 27px;
   }
   div > p {
     margin-top: 5px;
-    color: color-mix(in srgb, var(--g) 78%, var(--l));
+    color: var(--d);
     font-size: 16px;
   }
   .hot > .code {
     margin: 0;
-    color: var(--g);
+    color: var(--hot);
     font-size: 44px;
-  }
-  .b {
-    background: none;
-    box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--g) 45%, var(--l));
-    color: var(--g);
-  }
-  .b.get {
-    background: var(--g);
-    box-shadow: none;
-    color: var(--l);
-  }
-  .x,
-  .x:hover:enabled {
-    color: color-mix(in srgb, var(--g) 78%, var(--l));
-  }
-  button:focus-visible {
-    outline-color: var(--g);
   }
   @container (max-width: 900px) {
     .hot {
