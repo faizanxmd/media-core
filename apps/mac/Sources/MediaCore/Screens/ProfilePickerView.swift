@@ -14,14 +14,10 @@ struct ProfilePickerView: View {
                 .font(.system(size: 32, weight: .bold))
                 .foregroundStyle(Theme.paper)
 
-            LazyVGrid(columns: columns, spacing: 28) {
-                ForEach(app.profiles) { profile in
-                    ProfileTile(profile: profile, isLastUsed: profile.id == app.profileID) {
-                        withAnimation(.easeInOut(duration: 0.2)) {
-                            app.pickProfile(profile.id)
-                        }
-                    }
-                }
+            // One centred row when they fit, else as many rows as it takes.
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 28) { tiles }
+                LazyVGrid(columns: columns, spacing: 28) { tiles }
             }
             .frame(maxWidth: 720)
             .padding(.horizontal, 40)
@@ -30,7 +26,14 @@ struct ProfilePickerView: View {
             Spacer()
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Theme.background.ignoresSafeArea())
+    }
+
+    private var tiles: some View {
+        ForEach(app.profiles) { profile in
+            ProfileTile(profile: profile, isLastUsed: profile.id == app.profileID) {
+                withAnimation(.easeInOut(duration: 0.2)) { app.pickProfile(profile.id) }
+            }
+        }
     }
 }
 

@@ -48,6 +48,60 @@ struct RemoteImage: View {
     }
 }
 
+/// The wide picture at the top of Home and of a title's page, fading into the page. On macOS 26
+/// it carries on, blurred, under the sidebar.
+struct Backdrop: View {
+    @EnvironmentObject private var app: AppModel
+    let path: String?
+    let height: CGFloat
+
+    var body: some View {
+        picture
+            .overlay(LinearGradient(colors: [.clear, Theme.background.opacity(0.65), Theme.background],
+                                    startPoint: .init(x: 0.5, y: 0.4), endPoint: .bottom))
+            .overlay(LinearGradient(colors: [Theme.background.opacity(0.85), .clear],
+                                    startPoint: .leading, endPoint: .init(x: 0.6, y: 0.5)))
+    }
+
+    @ViewBuilder
+    private var picture: some View {
+        let image = RemoteImage(url: app.api?.image(path, size: "w1920"), alignment: .top)
+            .frame(height: height)
+            .frame(maxWidth: .infinity)
+            .clipped()
+        #if compiler(>=6.2)
+        if #available(macOS 26, *) { image.backgroundExtensionEffect() } else { image }
+        #else
+        image
+        #endif
+    }
+}
+
+extension View {
+    /// For pages with a `Backdrop`: the picture runs up behind the toolbar, which shows its
+    /// buttons alone. `title` still names the window.
+    func backdropPage(_ title: String) -> some View {
+        navigationTitle(title)
+            .toolbar(removing: .title)
+            .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
+    }
+}
+
+/// Keeps the toolbar buttons after it on the right, on pages with no title to push them there.
+struct FlexibleToolbarSpace: ToolbarContent {
+    var body: some ToolbarContent {
+        #if compiler(>=6.2)
+        if #available(macOS 26, *) {
+            ToolbarSpacer(.flexible)
+        } else {
+            ToolbarItem { Spacer() }
+        }
+        #else
+        ToolbarItem { Spacer() }
+        #endif
+    }
+}
+
 /// A small label on artwork: "4K", "DV", "HDR10".
 struct Badge: View {
     let text: String
@@ -78,17 +132,18 @@ struct ProgressLine: View {
     }
 }
 
-/// A poster with hover lift, badges and a progress line.
+/// A poster with hover lift, badges and a progress line; without a width it fills its column.
 struct PosterCard: View {
     @EnvironmentObject private var app: AppModel
     let item: Item
-    var width: CGFloat = 160
+    var width: CGFloat? = 160
     @State private var hover = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
             RemoteImage(url: app.api?.image(item.meta?.poster, size: "w342"))
-                .frame(width: width, height: width * 1.5)
+                .aspectRatio(2 / 3, contentMode: .fit)
+                .frame(width: width)
                 .overlay(alignment: .topLeading) {
                     HStack(spacing: 4) { ForEach(item.badges, id: \.self) { Badge(text: $0) } }.padding(7)
                 }
@@ -126,7 +181,7 @@ struct PosterCard: View {
                 .scaleEffect(hover ? 1.04 : 1)
             VStack(alignment: .leading, spacing: 1) {
                 Text(item.displayTitle).font(.callout.weight(.medium)).lineLimit(1)
-                Text(caption).font(.caption).foregroundStyle(Theme.tertiary).lineLimit(1)
+                Text(caption).font(.caption).foregroundStyle(Theme.secondary).lineLimit(1)
             }
             .frame(width: width, alignment: .leading)
         }

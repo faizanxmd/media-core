@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Search results as the floating search pill is typed in.
+/// Search results as the toolbar's search field is typed in.
 struct SearchView: View {
     @EnvironmentObject private var app: AppModel
     let query: String
@@ -11,20 +11,12 @@ struct SearchView: View {
             if let results, results.isEmpty {
                 ContentUnavailableView.search(text: query)
             } else if let results {
-                ScrollView {
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 150, maximum: 190), spacing: 22, alignment: .top)],
-                              alignment: .leading, spacing: 28) {
-                        ForEach(results) { i in
-                            NavigationLink(value: Route.item(i.id)) { PosterCard(item: i, width: 150) }
-                                .buttonStyle(.plain)
-                        }
-                    }
-                    .padding(28)
-                }
+                PosterGrid(items: results)
             } else {
-                ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+                ProgressView()
             }
         }
+        .navigationTitle("Search")
         .task(id: "\(query)|\(app.reloadToken)") {
             // Wait for typing to pause.
             try? await Task.sleep(nanoseconds: 250_000_000)

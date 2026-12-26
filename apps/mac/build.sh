@@ -47,6 +47,12 @@ if ! otool -l "$app/Contents/MacOS/Media Core" | grep -q '@executable_path/../Fr
   install_name_tool -add_rpath '@executable_path/../Frameworks' "$app/Contents/MacOS/Media Core"
 fi
 
+# macOS gives an app its current look (Liquid Glass) by the SDK it says it was built with, and
+# SwiftPM may write the oldest macOS supported there instead.
+binary="$app/Contents/MacOS/Media Core"
+vtool -set-build-version macos "$MACOSX_DEPLOYMENT_TARGET" "$(xcrun --show-sdk-version)" \
+  -replace -output "$binary" "$binary"
+
 codesign --force --sign - --timestamp=none "$app"
 codesign --verify --strict "$app"
 echo "Built $app ($version, build $build)"
