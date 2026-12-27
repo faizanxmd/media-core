@@ -8,13 +8,17 @@
     /** The name stands under the poster already. */
     captioned?: boolean;
     sizes?: string;
+    /** An episode's picture: 16:9, not a poster. */
+    wide?: boolean;
   }
   let {
     film,
     key,
     captioned = false,
     sizes = '(max-width: 640px) 31vw, (max-width: 1180px) 23vw, 202px',
+    wide = false,
   }: Props = $props();
+  const small = $derived(wide ? 300 : 342);
 
   // Drawn anew for each picture (`{#key}` where it is used), so how it starts is all it needs to know.
   // svelte-ignore state_referenced_locally
@@ -56,7 +60,7 @@
     };
 </script>
 
-<span class="poster">
+<span class={['poster', { wide }]}>
   {#if !captioned}
     <span class={picture === 'missing' ? 'name' : 'hid'}><b>{film.title}</b> {film.year || ''}</span>
   {/if}
@@ -69,8 +73,8 @@
         alt=""
         loading="lazy"
         {sizes}
-        srcset="{posterUrl(film.poster, 342)} 342w, {posterUrl(film.poster, 500)} 500w"
-        src={posterUrl(film.poster, 342)}
+        srcset="{posterUrl(film.poster, small)} {small}w, {posterUrl(film.poster, 500)} 500w"
+        src={posterUrl(film.poster, small)}
         {onload}
         {onerror} />
     {/if}
@@ -86,6 +90,9 @@
     background: var(--s);
     overflow: hidden;
     container-type: inline-size;
+  }
+  .wide {
+    aspect-ratio: 16/9;
   }
   img {
     display: block;

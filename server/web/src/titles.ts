@@ -56,7 +56,18 @@ export interface Facts {
   title?: string;
   year?: number;
   overview?: string;
+  tagline?: string;
   poster?: string;
+  /** An episode's picture. */
+  still?: string;
+  /** Out of ten. */
+  rating?: number;
+  genres?: string[];
+  cast?: { name: string; role?: string }[];
+  /** From what age it is for. */
+  cert?: string;
+  /** The day it came out, `2021-10-20`. */
+  date?: string;
   director?: string[];
   creator?: string[];
   cinematography?: string[];
@@ -136,9 +147,21 @@ export function glance(i: Info = {}): [string, string][] {
     ['Sound', shortSound(i.audio || i.tracks?.[0])],
     ['Bitrate', i.mbps ? `${i.mbps} Mbps` : ''],
     framing(i),
+    ['Codec', codec(i)],
+    ['Subtitles', some(i.subs)],
   ];
   return all.filter(([, v]) => v);
 }
+
+/** "HEVC, 10-bit" */
+export const codec = (i: Info) =>
+  [i.vcodec?.replace(/ (Main|High|Baseline)\b.*/, ''), i.vcodec && i.vbits && `${i.vbits}-bit`].filter(Boolean).join(', ');
+
+/** The first of a list, and how many more there are: "English +3". */
+const some = (all: string[] = []) => {
+  const each = [...new Set(all)];
+  return each.length > 1 ? `${each[0]} +${each.length - 1}` : (each[0] ?? '');
+};
 
 export interface Season {
   number: number;

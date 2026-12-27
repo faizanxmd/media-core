@@ -10,6 +10,12 @@ export function bytes(n = 0): string {
 /** Minutes, as "2h 05m". */
 export const hm = (min: number) => (min < 60 ? `${min} min` : `${Math.floor(min / 60)}h ${String(min % 60).padStart(2, '0')}m`);
 
+/** A day, from TMDB's `2021-10-20`. */
+export function day(date = ''): string {
+  const at = new Date(`${date}T12:00:00`);
+  return date && !isNaN(+at) ? at.toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' }) : '';
+}
+
 export const count = (n: number, what: string) => `${n} ${what}${n === 1 ? '' : 's'}`;
 
 /** How long something has been running, from seconds. */
