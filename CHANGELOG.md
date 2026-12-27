@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 - Seasons and episodes streamed from TorBox get their names, pictures, dates and descriptions from TMDB, within moments of being added. Before, only the series itself did, and its episodes were "Episode 1", "Episode 2" with the same picture. Those already in your library are filled in when the server starts.
+- A wide film in a 16:9 file at TorBox shows the shape of its picture, like 2.39, not the 1.78 of the file with its black bars. The server measures each film once, while nobody watches. The apps also show the right shape for DVDs.
 - Titles whose logo TMDB only has as an SVG show it in the apps.
 - Dolby Digital Plus with Atmos is recognised from the sound itself, so it goes to a TV or receiver that takes it as Atmos, and is labelled so when the track's name doesn't say it. The server reads each file on its disk again once for it.
 - TV and phone: films keep an even rhythm from wherever they start. On a TV that says it refreshes 60 times a second but does so 59.94 times, a film could stutter until the next skip, several times a second.

@@ -593,6 +593,18 @@ impl App {
         ))
     }
 
+    /// Measures the same of films at TorBox.
+    pub fn measure_torbox_shapes(&self, busy: &dyn Fn() -> bool) -> AspectPass {
+        let Some((tb, torrents)) = self.torbox.as_ref().zip(self.torbox_torrents()) else {
+            return AspectPass::default();
+        };
+        let pass = tb.measure_shapes(&torrents, busy);
+        if pass.done > 0 {
+            self.sync_torbox_library();
+        }
+        pass
+    }
+
     /// Looks for intros and credits in files not looked at yet (for up to `budget`, never
     /// while `busy()`).
     pub fn detect_markers(&self, busy: &dyn Fn() -> bool, budget: Duration) -> Pass {

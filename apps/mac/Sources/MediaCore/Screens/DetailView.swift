@@ -342,6 +342,8 @@ struct SpecsSheet: View {
         let ratio: Double?
         if let ar = i.ar, ar > 0 {
             ratio = ar
+        } else if let dar = i.dar, dar > 0 {
+            ratio = dar
         } else if let w = i.w, let h = i.h, w > 0, h > 0 {
             ratio = Double(w) / Double(h)
         } else {

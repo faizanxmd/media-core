@@ -2,6 +2,7 @@
 //!
 //! - `account`: what is in it, and the links to its files.
 //! - `recognizing`: which film each file is.
+//! - `measuring`: the shape of a film's picture inside its black bars.
 //! - `opening`: a film's bytes, through the Film Store.
 //! - `taking`: taking a release into the account and the library, and giving one up.
 //! - `leaving`: what the owner deleted, until TorBox has too.
@@ -10,6 +11,7 @@
 
 pub mod account;
 pub mod leaving;
+mod measuring;
 mod opening;
 pub mod recognizing;
 pub mod taking;

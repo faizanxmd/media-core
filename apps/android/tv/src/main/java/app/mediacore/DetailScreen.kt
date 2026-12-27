@@ -477,7 +477,8 @@ private fun PictureDetails(title: Item, it: Item, spec: ArtSpec, onClose: () -> 
             info?.mbps?.takeIf { m -> m > 0 }?.let { m -> Figure("Bitrate", "%.1f".format(m), "Mb/s") }
             val w = raw?.optInt("w") ?: 0
             val h = raw?.optInt("h") ?: 0
-            val ar = raw?.optDouble("ar", 0.0)?.takeIf { r -> r > 0.0 } ?: (if (w > 0 && h > 0) w.toDouble() / h else null)
+            // the picture inside its black bars, else the whole frame as shown, else as stored
+            val ar = listOf("ar", "dar").firstNotNullOfOrNull { k -> raw?.optDouble(k, 0.0)?.takeIf { r -> r > 0.0 } } ?: (if (w > 0 && h > 0) w.toDouble() / h else null)
             ar?.let { r -> Figure("Aspect ratio", "%.2f".format(r), ": 1") }
         }
         Row(Modifier.offset(LEFT.px, 470.px), horizontalArrangement = Arrangement.spacedBy(80.px)) {

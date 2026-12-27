@@ -236,6 +236,11 @@ fn look_into_films(app: &App) {
             let n = details.done;
             eprintln!("core-engine: updated mediainfo/aspect for {n} item(s)");
         }
+        let shapes = app.measure_torbox_shapes(&busy);
+        if shapes.done > 0 {
+            let n = shapes.done;
+            eprintln!("core-engine: measured the picture of {n} TorBox film(s)");
+        }
         // The film being watched gets its pictures; the rest wait until later.
         let n = make_missing(app, &|| false);
         if n > 0 {
@@ -251,7 +256,7 @@ fn look_into_films(app: &App) {
             let n = markers.done;
             eprintln!("core-engine: looked for intros and credits in {n} file(s)");
         }
-        if !markers.more && !details.more {
+        if !markers.more && !details.more && !shapes.more {
             // Until there is something new, or someone starts a film.
             for _ in 0..200 {
                 if busy() || app.markers.wait(Duration::from_secs(3)) {
