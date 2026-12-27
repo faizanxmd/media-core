@@ -19,10 +19,11 @@ mod matching;
 pub use listening::chromaprint_available;
 
 use super::{Heard, Library, LocalVideo, Result, Span, TitleKind};
+use crate::wake::Wake;
 use listening::{cues, duration, print_of, Step};
 use matching::{credits_from_cues, cue_window, season_markers, Print, NEIGHBOURS};
 use std::path::{Path, PathBuf};
-use std::sync::{Condvar, Mutex};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 /// Bumped when detection changes enough to look at every file again.
@@ -31,7 +32,7 @@ pub const VERSION: i64 = 1;
 pub struct Markers {
     state: Option<PathBuf>,
     gen_lock: Mutex<()>,
-    wake: (Mutex<bool>, Condvar),
+    wake: Wake,
 }
 
 /// What one pass did: files given markers (or found to have none), and whether files are
@@ -47,7 +48,7 @@ impl Markers {
         Markers {
             state: state.map(Path::to_path_buf),
             gen_lock: Mutex::new(()),
-            wake: (Mutex::new(false), Condvar::new()),
+            wake: Wake::default(),
         }
     }
 
@@ -64,19 +65,12 @@ impl Markers {
 
     /// Asks the worker to look at the library now (new files arrived).
     pub fn nudge(&self) {
-        *self.wake.0.lock().unwrap_or_else(|p| p.into_inner()) = true;
-        self.wake.1.notify_all();
+        self.wake.nudge();
     }
 
     /// Waits up to `t`, returning true if nudged.
     pub fn wait(&self, t: Duration) -> bool {
-        let g = self.wake.0.lock().unwrap_or_else(|p| p.into_inner());
-        let (mut g, _) = self
-            .wake
-            .1
-            .wait_timeout_while(g, t, |nudged| !*nudged)
-            .unwrap_or_else(|p| p.into_inner());
-        std::mem::take(&mut *g)
+        self.wake.wait(t)
     }
 
     /// Looks for intros and credits in episodes not looked at yet, for up to `budget`, standing

@@ -6,8 +6,10 @@
   import { targetKey } from './finds.svelte.ts';
   import { useManager } from './manager.svelte.ts';
   import Packs from './Packs.svelte';
+  import Poster from './Poster.svelte';
   import { playable, type Season, type Whole } from './titles.ts';
   import { within, type TitlePlace } from './where.ts';
+  import { day, hm } from './words.ts';
 
   // A series: its seasons, a square for each episode, and below them the season or the episode.
   interface Props {
@@ -21,7 +23,7 @@
   }
   let { t, name, year, tmdb, place, seasons }: Props = $props();
   const app = useManager();
-  const { leaving } = app;
+  const { leaving, shelf } = app;
 
   const season = $derived(seasons.find(s => s.number === place.season) ?? seasons.find(s => s.id) ?? seasons[0]);
   const seasonId = $derived(season?.id);
@@ -64,12 +66,13 @@
   const called = $derived(episode?.title && !/^episode \d+$/i.test(episode.title) ? episode.title : `Episode ${at}`);
   const full = $derived(`${name}, season ${season?.number} episode ${at}`);
 
-  let open = $state<'' | 'details' | 'packs'>('');
+  let open = $state(false);
   $effect(() => {
     void season?.number;
-    open = '';
+    open = false;
   });
-  const toggle = (what: typeof open) => () => (open = open === what ? '' : what);
+  /** "51 min · 1 Dec 2017" */
+  const aired = (e?: Whole) => [e?.meta?.runtime && hm(e.meta.runtime), day(e?.meta?.date)].filter(Boolean).join(' · ');
   const here = $derived(place.id ? place : { ...place, kind: 'show' as const });
 
   /** The page stays where it is: these are parts of one page. */
@@ -110,7 +113,18 @@
       {#key `${season.number}:${at}`}
         <div class="after">
           {#if episode && copies.length && whole}
-            <h2 class="name">{called}</h2>
+            <div class="one">
+              {#if episode.meta?.still}
+                {#key episode.meta.still}
+                  <div class="still"><Poster film={{ title: called, poster: episode.meta.still }} key={shelf.key} captioned wide sizes="240px" /></div>
+                {/key}
+              {/if}
+              <div>
+                <h2>{called}</h2>
+                <p class="m">{[`Season ${season.number}, episode ${at}`, aired(episode)].filter(Boolean).join(' · ')}</p>
+                {#if episode.meta?.overview}<p class="blurb">{episode.meta.overview}</p>{/if}
+              </div>
+            </div>
             <Copies t={whole} {copies} name={full} {year} {target} ondeleted={() => app.go(within(here, season.number), { replace: true })} />
           {:else if episode && whole?.id !== episodeId}
             <p class="hint" role="status">Loading</p>
@@ -130,27 +144,32 @@
       {#if list.length}
         <div class="bar">
           <p>{total ? `${list.length} of ${total} episodes here` : `${list.length} here`}</p>
-          <button class="b" aria-expanded={open === 'details'} onclick={toggle('details')}>Details {open === 'details' ? '−' : '＋'}</button>
           {#if target}
-            <button class="b" aria-expanded={open === 'packs'} onclick={toggle('packs')}>Season packs {open === 'packs' ? '−' : '＋'}</button>
+            <button class="b" aria-expanded={open} onclick={() => (open = !open)}>Season packs {open ? '−' : '＋'}</button>
           {/if}
         </div>
-        {#if open === 'details'}
-          <section>
-            <h2>Season {season.number}</h2>
-            <ol>
-              {#each list as e (e.id)}
-                <li value={e.episode}><a href={within(here, season.number, e.episode)} onclick={turn(within(here, season.number, e.episode))}>{e.title}</a></li>
-              {/each}
-            </ol>
-            <div class="acts">
-              <button class="b" onclick={() => leaving.remove({ id: seasonId! }, `${name}, season ${season.number}`)}>Delete season</button>
-              <button class="b" onclick={() => leaving.remove({ id: t!.id }, name, () => app.go('/'))}>Delete series</button>
-            </div>
-          </section>
-        {:else if open === 'packs' && target}
+        {#if open && target}
           <section>{#key season.number}<Packs {tmdb} {season} {seasons} {name} {year} />{/key}</section>
         {/if}
+        <ol>
+          {#each list as e (e.id)}
+            {const to = $derived(within(here, season.number, e.episode))}
+            <li>
+              <a href={to} onclick={turn(to)}>
+                {#key e.meta?.still}
+                  <Poster film={{ title: e.title, poster: e.meta?.still }} key={shelf.key} captioned wide sizes="(max-width: 640px) 45vw, 240px" />
+                {/key}
+                <b>{e.episode}. {e.title}</b>
+              </a>
+              {#if aired(e)}<p class="m">{aired(e)}</p>{/if}
+              {#if e.meta?.overview}<p class="story">{e.meta.overview}</p>{/if}
+            </li>
+          {/each}
+        </ol>
+        <div class="acts">
+          <button class="x" onclick={() => leaving.remove({ id: seasonId! }, `${name}, season ${season.number}`)}>Delete season</button>
+          <button class="x" onclick={() => leaving.remove({ id: t!.id }, name, () => app.go('/'))}>Delete series</button>
+        </div>
       {:else if target && total}
         <div class="after">{#key season.number}<Packs {tmdb} {season} {seasons} {name} {year} />{/key}</div>
       {/if}
@@ -165,13 +184,13 @@
   .seasons {
     display: flex;
     flex-wrap: wrap;
-    gap: 6px 28px;
+    gap: 4px 20px;
   }
   .seasons a {
     color: color-mix(in srgb, var(--l) 48%, var(--g));
-    font-size: clamp(24px, 3cqw, 38px);
-    font-weight: 835;
-    letter-spacing: -0.04em;
+    font-size: 19px;
+    font-weight: 720;
+    letter-spacing: -0.03em;
   }
   .seasons b {
     font-weight: inherit;
@@ -183,22 +202,19 @@
     color: var(--l);
   }
   .eps {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(76px, 1fr));
-    gap: 7px;
-    margin-top: 22px;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    margin-top: 14px;
   }
   .eps a {
     display: grid;
     place-items: center;
-    aspect-ratio: 1.12;
+    width: 42px;
+    height: 34px;
     background: var(--s3);
-    font-size: 23px;
-    font-weight: 760;
-    letter-spacing: -0.03em;
-  }
-  .eps .all {
-    font-size: 18px;
+    border-radius: 7px;
+    font-weight: 680;
   }
   .eps .miss {
     background: none;
@@ -216,41 +232,74 @@
     color: var(--g);
   }
   .after {
-    margin-top: 32px;
+    margin-top: 22px;
   }
-  .name {
-    margin-bottom: -8px;
+  .one {
+    display: flex;
+    gap: 20px;
+  }
+  .one h2 {
+    margin-bottom: 6px;
+  }
+  .still {
+    flex: 0 0 240px;
+  }
+  .blurb {
+    max-width: 78ch;
+    margin-top: 10px;
+    color: color-mix(in srgb, var(--l) 84%, var(--g));
+    line-height: 1.5;
   }
   ol {
-    margin: 16px 0 24px;
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+    gap: 22px 18px;
+    margin: 18px 0 22px;
     padding: 0;
     list-style: none;
-    columns: 2;
-    column-gap: 40px;
   }
-  li {
-    display: flex;
-    gap: 16px;
-    padding: 9px 0;
-    break-inside: avoid;
+  li b {
+    display: block;
+    margin-top: 8px;
     font-weight: 640;
+    line-height: 1.25;
   }
-  li::before {
-    content: attr(value);
-    min-width: 1.6em;
-    color: var(--d);
-    font-weight: 500;
-  }
-  li a:hover {
+  li a:hover b {
     text-decoration: underline;
     text-underline-offset: 3px;
   }
+  li p {
+    margin-top: 2px;
+    font-size: 13px;
+  }
+  .story {
+    display: -webkit-box;
+    margin-top: 5px;
+    overflow: hidden;
+    color: var(--d);
+    line-height: 1.4;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+  }
   @container (max-width: 700px) {
     .eps {
+      display: grid;
       grid-template-columns: repeat(6, 1fr);
     }
+    .eps a {
+      width: auto;
+      height: 44px;
+    }
+    .one {
+      flex-direction: column;
+    }
+    .still {
+      flex: none;
+    }
     ol {
-      columns: 1;
+      grid-template-columns: 1fr 1fr;
+      gap: 18px 12px;
     }
   }
 </style>

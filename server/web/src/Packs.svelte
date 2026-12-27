@@ -101,7 +101,7 @@
   .m {
     margin-left: 10px;
     font-weight: 500;
-    font-size: 15px;
+    font-size: 13px;
   }
   small {
     overflow-wrap: anywhere;

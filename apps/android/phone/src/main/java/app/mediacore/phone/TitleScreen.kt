@@ -534,7 +534,8 @@ private fun DetailsPage(it: Item, backdrop: String?, onClose: () -> Unit) {
                     val raw = it.raw.optJSONObject("info")
                     val w = raw?.optInt("w") ?: 0
                     val h = raw?.optInt("h") ?: 0
-                    val ar = raw?.optDouble("ar", 0.0)?.takeIf { r -> r > 0.0 } ?: (if (w > 0 && h > 0) w.toDouble() / h else null)
+                    // the picture inside its black bars, else the whole frame as shown, else as stored
+                    val ar = listOf("ar", "dar").firstNotNullOfOrNull { k -> raw?.optDouble(k, 0.0)?.takeIf { r -> r > 0.0 } } ?: (if (w > 0 && h > 0) w.toDouble() / h else null)
                     val vbits = raw?.optInt("vbits", 0) ?: 0
                     Row(Modifier.fillMaxWidth().padding(top = 24.dp)) {
                         i?.res?.ifEmpty { null }?.let { r -> KeyFigure(r, qualityName(r)) }

@@ -8,7 +8,7 @@ use crate::library::{fields, Library, LocalTitle, Result, TitleKind};
 use crate::unix_now;
 use rusqlite::{params, Connection, OptionalExtension};
 use shared::json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// How often a show still airing has its details and seasons looked up again.
 const AIRING_RECHECK: f64 = 3.0 * 86400.0;
@@ -95,6 +95,42 @@ impl Library {
         let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
+
+    /// The seasons with episodes at TorBox, by their show's TMDB id.
+    fn torbox_seasons(&self) -> Result<BTreeMap<i64, Vec<i32>>> {
+        let c = self.lock();
+        let mut st = c.prepare_cached(
+            "SELECT DISTINCT s.tmdb_id, t.season_num FROM storage_locations l
+               JOIN files f ON f.id = l.file_id
+               JOIN editions e ON e.id = f.edition_id
+               JOIN titles t ON t.id = e.title_id
+               JOIN titles s ON s.id = t.show_id
+             WHERE l.kind = 'torbox_remote' AND l.available = 1
+               AND s.tmdb_id > 0 AND t.season_num IS NOT NULL
+             ORDER BY 1, 2",
+        )?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let mut seasons: BTreeMap<i64, Vec<i32>> = BTreeMap::new();
+        for row in rows {
+            let (show, season) = row?;
+            seasons.entry(show).or_default().push(season);
+        }
+        Ok(seasons)
+    }
+
+    /// Those of them TMDB hasn't told about yet, as `<show>/<number>`.
+    pub(crate) fn seasons_to_look_up(&self) -> Result<HashSet<String>> {
+        let mut unknown = HashSet::new();
+        for (show, seasons) in self.torbox_seasons()? {
+            for n in seasons {
+                let key = format!("{show}/{n}");
+                if self.tmdb_details(TitleKind::Season, &key)?.is_none() {
+                    unknown.insert(key);
+                }
+            }
+        }
+        Ok(unknown)
+    }
 }
 
 impl Tmdb {
@@ -107,6 +143,17 @@ impl Tmdb {
                 break;
             }
             new += self.sync_title(&title, busy)?;
+        }
+        Ok(new)
+    }
+
+    /// The same for the shows with episodes at TorBox. It is a question or two for each season,
+    /// so it doesn't wait for whoever is watching.
+    pub(crate) fn sync_torbox(&self) -> Result<usize> {
+        let now = unix_now() as f64;
+        let mut new = 0;
+        for (id, seasons) in self.library.torbox_seasons()? {
+            new += self.sync_show(id, &seasons, now, &|| false)?;
         }
         Ok(new)
     }
@@ -129,20 +176,33 @@ impl Tmdb {
         if id <= 0 {
             return Ok(new);
         }
-        let key = id.to_string();
-        let known = self.library.tmdb_details(title.kind, &key)?;
         if title.kind == TitleKind::Movie {
+            let key = id.to_string();
+            let known = self.library.tmdb_details(TitleKind::Movie, &key)?;
             if known.is_none_or(|m| (m.n("v") as i64) < FILM_VERSION) {
                 new += self.keep(TitleKind::Movie, &key, self.film(id))?;
             }
             return Ok(new);
         }
+        Ok(new + self.sync_show(id, &title.seasons(), now, busy)?)
+    }
+
+    fn sync_show(
+        &self,
+        id: i64,
+        seasons: &[i32],
+        now: f64,
+        busy: &dyn Fn() -> bool,
+    ) -> Result<usize> {
+        let mut new = 0;
+        let key = id.to_string();
+        let known = self.library.tmdb_details(TitleKind::Show, &key)?;
         let airing = known.as_ref().is_some_and(still_airing);
         let old = |m: &Value| airing && now - m.n("at") > AIRING_RECHECK;
         if known.is_none_or(|m| (m.n("v") as i64) < SHOW_VERSION || old(&m)) {
             new += self.keep(TitleKind::Show, &key, self.show(id, now))?;
         }
-        for n in title.seasons() {
+        for &n in seasons {
             if busy() {
                 break;
             }

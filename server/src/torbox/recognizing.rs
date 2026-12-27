@@ -3,6 +3,7 @@
 //! picture and sound. What was found is remembered in `torbox-enrich.json`.
 
 use crate::disk::save_whole;
+use crate::library::media_info::AR_VERSION;
 use crate::library::names::guess_release;
 use crate::library::{TitleHint, TitleKind};
 use crate::torbox::account::TorrentFile;
@@ -93,6 +94,8 @@ struct Found {
     media: Option<Value>,
     /// `title`, `year` and `tmdb` are a show's.
     show: bool,
+    /// `AR_VERSION` when the shape of its picture was measured (0: not yet).
+    shape: i64,
 }
 
 /// What was found out about all of them, by `Video::id`.
@@ -156,6 +159,30 @@ impl Recognized {
         }
     }
 
+    /// The details of a film whose shape is still to be measured, when it is time to.
+    pub(super) fn unmeasured(&self, video: &Video) -> Option<Value> {
+        let film = self.of(video);
+        let due = film.shape != AR_VERSION && self.is_due(&shape_of(video));
+        film.media.filter(|_| due)
+    }
+
+    /// `ratio`: none when the whole frame is picture.
+    pub(super) fn measured(&self, video: &Video, ratio: Option<f64>) {
+        let mut film = self.of(video);
+        let Some(media) = &mut film.media else { return };
+        media.remove("ar");
+        if let Some(ratio) = ratio {
+            media.push("ar", ratio);
+        }
+        film.shape = AR_VERSION;
+        self.remember(video.id(), film);
+        self.later().remove(&shape_of(video));
+    }
+
+    pub(super) fn measure_later(&self, video: &Video) {
+        self.put_off(&shape_of(video));
+    }
+
     fn remember(&self, id: String, film: Found) {
         let mut found = self.found();
         if found.get(&id) == Some(&film) || film == Found::default() {
@@ -171,6 +198,11 @@ impl Recognized {
             let _ = save_whole(path, all.to_json().as_bytes());
         }
     }
+}
+
+/// What a film's shape is put off as: its other details have their own time.
+fn shape_of(video: &Video) -> String {
+    format!("{} shape", video.id())
 }
 
 impl TorBox {
@@ -325,6 +357,7 @@ impl Found {
             tmdb: v.get("tmdb").cloned(),
             media: v.get("media").cloned(),
             show: v.get("show").and_then(Value::bool) == Some(true),
+            shape: v.n("shape") as i64,
         }
     }
 
@@ -344,6 +377,50 @@ impl Found {
         if self.show {
             o.push("show", true);
         }
+        if self.shape > 0 {
+            o.push("shape", self.shape);
+        }
         o
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_film_is_measured_once_even_across_a_restart() {
+        let dir = std::env::temp_dir().join(format!("recognizing-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("found.json");
+        let open = || Recognized::load(Some(path.clone()));
+        let film = Video {
+            torrent: 1,
+            file: 2,
+            file_name: "Copper.Sky.2022.mkv".into(),
+            title: "Copper Sky".into(),
+            year: 2022,
+            episode: false,
+        };
+        let all = open();
+        assert!(all.unmeasured(&film).is_none(), "nothing is known of it");
+        let mut media = Value::obj();
+        media.push("w", 3840);
+        let found = Found {
+            media: Some(media),
+            ..Found::default()
+        };
+        all.remember(film.id(), found);
+        let all = open();
+        assert!(all.unmeasured(&film).is_some());
+        all.measure_later(&film);
+        assert!(all.unmeasured(&film).is_none(), "not again right away");
+        all.measured(&film, Some(2.39));
+        let all = open();
+        assert!(all.unmeasured(&film).is_none());
+        let media = all.of(&film).media.unwrap();
+        assert_eq!((media.n("w"), media.n("ar")), (3840.0, 2.39));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

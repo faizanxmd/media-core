@@ -8,7 +8,7 @@
   import Series from './Series.svelte';
   import { bestFile, glance, playable, seasons, shortHdr, shortSound, type Facts, type Whole } from './titles.ts';
   import { inOld, within, type TitlePlace } from './where.ts';
-  import { count, hm } from './words.ts';
+  import { count, day, hm } from './words.ts';
 
   let { place }: { place: TitlePlace } = $props();
   const app = useManager();
@@ -77,8 +77,15 @@
   const copies = $derived(playable(here?.t).filter(e => !e.files.every(f => leaving.gone(f.id))));
   const list = $derived(show ? seasons(here?.t, facts, leaving.gone) : []);
 
-  const date = $derived(
-    [year, show ? list.length && count(list.length, 'season') : facts.runtime && hm(facts.runtime), facts.language].filter(Boolean),
+  const line = $derived(
+    [
+      !show && facts.date ? day(facts.date) : year,
+      show ? list.length && count(list.length, 'season') : facts.runtime && hm(facts.runtime),
+      facts.cert,
+      facts.language,
+      facts.genres?.slice(0, 3).join(', '),
+      facts.rating && `TMDB ${facts.rating.toFixed(1)}`,
+    ].filter(Boolean),
   );
   const people = $derived(
     (
@@ -86,6 +93,7 @@
         [show ? 'Created by' : 'Director', (show ? facts.creator : facts.director)?.slice(0, 2).join(', ')],
         ['Cinematography', facts.cinematography?.slice(0, 2).join(', ')],
         [show ? 'Network' : 'Studio', facts.studio],
+        ['Cast', facts.cast?.slice(0, 5).map(p => p.name).join(', ')],
       ] as [string, string | undefined][]
     ).filter(([, who]) => who),
   );
@@ -102,31 +110,32 @@
     ];
     return all.filter(([, v]) => v);
   });
-  const long = $derived(name.length > 34 ? 'longest' : name.length > 17 ? 'long' : '');
 </script>
 
 <svelte:head><title>{here ? name : 'Title'} · Media Core</title></svelte:head>
 
 {#if here}
-  <article>
+  <article class="dense">
     <div class={['top', { own: box.length }]}>
       {#key facts.poster}
         <div class="picture">
-          <Poster film={{ title: name, year, poster: facts.poster }} key={shelf.key} captioned sizes="(max-width: 640px) 30vw, 290px" />
+          <Poster film={{ title: name, year, poster: facts.poster }} key={shelf.key} captioned sizes="(max-width: 640px) 30vw, 190px" />
         </div>
       {/key}
-      <div class="info">
-        <div>
-          <h1 class={long} tabindex="-1">{name}</h1>
-          <p class="date">{date.join(' · ')}</p>
-        </div>
-        {#if !box.length && facts.overview}<p class="blurb">{facts.overview}</p>{/if}
-        {#if people.length}
-          <dl class={box.length ? 'credits' : 'byline'}>
-            {#each people as [what, who] (what)}<div><dt>{what}</dt><dd>{who}</dd></div>{/each}
-          </dl>
-        {/if}
+      <div class="name">
+        <h1 class={{ long: name.length > 34 }} tabindex="-1">{name}</h1>
+        <p class="date">{line.join(' · ')}</p>
       </div>
+      {#if facts.overview || people.length}
+        <div class="about">
+          {#if facts.overview}<p class="blurb">{facts.overview}</p>{/if}
+          {#if people.length}
+            <dl class="credits">
+              {#each people as [what, who] (what)}<div><dt>{what}</dt><dd>{who}</dd></div>{/each}
+            </dl>
+          {/if}
+        </div>
+      {/if}
       {#if box.length}
         <dl class="technical">
           {#each box as [what, value] (what)}<div><dt>{what}</dt><dd>{value}</dd></div>{/each}
@@ -175,94 +184,61 @@
 
 <style>
   article {
-    padding-bottom: 60px;
+    padding-bottom: 48px;
   }
   .top {
     display: grid;
-    grid-template-columns: 22fr 74fr;
-    gap: 3cqw;
-    align-items: center;
-    padding-top: 20px;
+    grid-template: 'picture name' auto 'picture about' 1fr / 190px 1fr;
+    gap: 12px 28px;
+    padding-top: 12px;
   }
   .own {
-    grid-template-columns: 22fr 43fr 29fr;
-    align-items: stretch;
+    grid-template: 'picture name technical' auto 'picture about technical' 1fr / 190px 1fr 250px;
   }
   .picture {
-    align-self: center;
+    grid-area: picture;
   }
   .waiting i {
     display: block;
   }
-  .info {
-    display: flex;
-    flex-direction: column;
-    justify-content: center;
-    gap: 2.4cqw;
+  .name {
+    grid-area: name;
+    min-width: 0;
+  }
+  .about {
+    grid-area: about;
     min-width: 0;
   }
   h1 {
-    font-size: min(9cqw, 116px);
-    line-height: 1;
+    font-size: 38px;
+    line-height: 1.05;
     overflow-wrap: break-word;
   }
   .long {
-    font-size: min(6.6cqw, 84px);
-  }
-  .longest {
-    font-size: min(4.8cqw, 60px);
-  }
-  .own .info {
-    justify-content: space-between;
-    gap: 20px;
-  }
-  .own h1 {
-    font-size: min(6.8cqw, 90px);
-  }
-  .own .long {
-    font-size: min(5.2cqw, 66px);
-  }
-  .own .longest {
-    font-size: min(3.9cqw, 50px);
+    font-size: 30px;
   }
   .date {
-    margin-top: 12px;
+    margin-top: 8px;
     color: var(--d);
-    font-size: clamp(15px, 1.7cqw, 21px);
-    word-spacing: 0.2em;
   }
   .blurb {
-    max-width: 60ch;
+    max-width: 78ch;
     color: color-mix(in srgb, var(--l) 84%, var(--g));
-    font-size: clamp(16px, 1.65cqw, 20px);
-    line-height: 1.48;
-  }
-  .byline {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 12px 3.5cqw;
+    line-height: 1.5;
   }
   dt {
     color: var(--d);
   }
   dd {
-    font-weight: 640;
-  }
-  .byline dt {
-    margin-bottom: 3px;
-    font-size: 0.91em;
-  }
-  .credits,
-  .technical {
-    border-radius: 12px;
+    font-weight: 600;
   }
   .credits {
     display: grid;
     grid-template-columns: auto 1fr;
-    gap: 14px 20px;
-    padding: 20px;
-    background: var(--s);
-    border-left: 2px solid color-mix(in srgb, var(--hot) 55%, var(--g));
+    gap: 5px 18px;
+  }
+  .blurb + .credits {
+    margin-top: 14px;
   }
   .credits div,
   .technical div {
@@ -272,58 +248,59 @@
     align-items: baseline;
   }
   .technical {
+    grid-area: technical;
+    align-self: start;
     display: grid;
     grid-template-columns: auto 1fr;
-    align-content: space-evenly;
-    gap: 8px 14px;
-    padding: 14px 22px;
+    gap: 7px 14px;
+    padding: 14px 16px;
     background: var(--s);
     border: 1px solid var(--r);
-    font-size: clamp(15px, 1.6cqw, 20px);
+    border-radius: 12px;
   }
   .technical dd {
     text-align: right;
   }
   .match {
-    margin-top: 28px;
+    margin-top: 20px;
   }
   .stuck {
     padding: 40px 0;
   }
   .stuck h1 {
-    margin-bottom: 26px;
-    font-size: clamp(34px, 5cqw, 60px);
+    margin-bottom: 22px;
+  }
+  @container (max-width: 900px) {
+    .own {
+      grid-template: 'picture name' auto 'picture about' 1fr 'technical technical' auto / 150px 1fr;
+    }
+    /* Its facts side by side: there is width, not height. */
+    .own .technical {
+      align-self: auto;
+      grid-template-columns: repeat(auto-fill, minmax(110px, 1fr));
+    }
+    .technical div {
+      display: block;
+      grid-column: auto;
+    }
+    .technical dd {
+      text-align: left;
+    }
   }
   @container (max-width: 700px) {
     .top,
     .own {
-      grid-template-columns: 30fr 66fr;
+      grid-template: 'picture name' auto 'about about' auto 'technical technical' auto / 30fr 66fr;
       gap: 16px;
     }
-    .top:not(.own) .info {
-      display: contents;
+    .name {
+      align-self: center;
     }
-    h1,
-    .own h1 {
-      font-size: 10cqw;
+    h1 {
+      font-size: 30px;
     }
-    .long,
-    .own .long {
-      font-size: 7.6cqw;
-    }
-    .longest,
-    .own .longest {
-      font-size: 5.8cqw;
-    }
-    .blurb,
-    .byline,
-    .technical {
-      grid-column: 1/-1;
-    }
-    .credits {
-      gap: 6px 12px;
-      padding: 10px 12px;
-      font-size: 14px;
+    .long {
+      font-size: 24px;
     }
   }
 </style>

@@ -99,6 +99,10 @@ test('only what is known stands beside a title', () => {
     ['Bitrate', '71.4 Mbps'],
     ['Frame ratio', '2.39:1'],
   ]);
+  assert.deepEqual(glance({ vcodec: 'HEVC Main 10', vbits: 10, subs: ['English', 'English', 'Hindi'] }), [
+    ['Codec', 'HEVC, 10-bit'],
+    ['Subtitles', 'English +1'],
+  ]);
   // A 16:9 frame may have black bars in it.
   assert.deepEqual(glance({ w: 3840, h: 2160 }), [['Frame ratio', '1.78:1']]);
   assert.deepEqual(glance({ w: 720, h: 576, dar: 1.778, ar: 2.35 }), [['Visible picture', '2.35:1']]);

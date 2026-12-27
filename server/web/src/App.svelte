@@ -204,7 +204,7 @@
         search?.openFirst();
       }}>
       <label>
-        <svg width="20" height="20" viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="2.6" aria-hidden="true">
+        <svg width="17" height="17" viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="2.6" aria-hidden="true">
           <circle cx="9.5" cy="9.5" r="6.5" />
           <path d="m14.5 14.5 5.5 5.5" />
         </svg>
@@ -254,18 +254,19 @@
     display: flex;
     align-items: center;
     gap: 34px;
-    height: 96px;
+    height: 76px;
+    font-size: 15px;
   }
   form {
-    width: 520px;
+    width: 420px;
     margin-right: auto;
   }
   label {
     display: flex;
     align-items: center;
-    gap: 14px;
-    height: 52px;
-    padding: 0 18px;
+    gap: 12px;
+    height: 42px;
+    padding: 0 16px;
     background: var(--s);
     border-radius: 28px;
     color: var(--d);
@@ -286,7 +287,7 @@
     height: 100%;
     padding: 0;
     outline: 0;
-    font-size: 19px;
+    font-size: 16px;
     appearance: none;
   }
   input::-webkit-search-cancel-button {
@@ -294,7 +295,7 @@
   }
   nav {
     display: flex;
-    gap: 34px;
+    gap: 28px;
   }
   nav a {
     color: var(--d);
@@ -327,7 +328,7 @@
     color: var(--l);
   }
   main {
-    min-height: calc(100vh - 170px);
+    min-height: calc(100vh - 150px);
   }
   @media (max-width: 1180px) {
     header,

@@ -3,7 +3,7 @@
   import Finder from './Finder.svelte';
   import { targetKey, type Target } from './finds.svelte.ts';
   import { useManager } from './manager.svelte.ts';
-  import { bestFile, framing, hasHash, kept, shortHdr, type Edition, type Whole } from './titles.ts';
+  import { bestFile, codec, framing, hasHash, kept, shortHdr, type Edition, type Whole } from './titles.ts';
   import { bytes } from './words.ts';
 
   // A film or an episode that is here: what the file is, its other copies, and other releases of it.
@@ -34,7 +34,7 @@
         ['HDR', i.hdr || (i.res ? 'None' : UNKNOWN)],
         ['Bitrate', i.mbps ? `${i.mbps} Mbps, sound included` : UNKNOWN],
         ['Frame rate', i.fps ? `${i.fps} fps` : UNKNOWN],
-        ['Codec', [i.vcodec, i.vbits && `${i.vbits}-bit`].filter(Boolean).join(', ')],
+        ['Codec', codec(i)],
       ],
     ],
   ]);
@@ -125,18 +125,18 @@
     display: grid;
     grid-template-columns: 21% 1fr;
     gap: 3%;
-    padding: 26px 0;
+    padding: 16px 0;
     border-bottom: 1px solid var(--r);
   }
   .grid {
     display: grid;
     grid-template-columns: repeat(3, 1fr);
-    gap: 20px 22px;
+    gap: 12px 22px;
   }
   dt {
     margin-bottom: 3px;
     color: var(--d);
-    font-size: 14px;
+    font-size: 13px;
   }
   dd,
   .cat > p {
@@ -155,7 +155,7 @@
     display: grid;
     grid-template-columns: 1fr 1.2fr 1.4fr;
     gap: 4px 18px;
-    padding: 9px 0;
+    padding: 6px 0;
     border-top: 1px solid var(--r);
   }
   li:first-child {
@@ -176,8 +176,8 @@
     gap: 6px 10px;
   }
   .copy + .copy {
-    margin-top: 18px;
-    padding-top: 18px;
+    margin-top: 12px;
+    padding-top: 12px;
     border-top: 1px solid var(--r);
   }
   .copy p:first-child:not(.file) {
@@ -189,16 +189,16 @@
   small {
     display: block;
     color: var(--d);
-    font-size: 14px;
+    font-size: 13px;
   }
   .file {
     flex: 1 0 100%;
     color: var(--d);
-    font-size: 15px;
+    font-size: 13px;
     overflow-wrap: anywhere;
   }
   .end {
-    margin-top: 26px;
+    margin-top: 18px;
   }
   @container (max-width: 700px) {
     .cat {

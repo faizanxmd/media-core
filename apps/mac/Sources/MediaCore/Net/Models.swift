@@ -23,6 +23,7 @@ struct MediaInfo: Codable, Hashable {
     var w: Int?
     var h: Int?
     var ar: Double?
+    var dar: Double?
     var hdr: String?
     var mbps: Double?
     var audio: String?

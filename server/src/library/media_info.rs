@@ -595,6 +595,9 @@ pub enum Aspect {
 /// How many pictures are looked at, spread over 12%..88% of the film.
 pub const ASPECT_SAMPLES: usize = 11;
 
+/// Fewer than this say nothing.
+pub const ASPECT_SAMPLES_NEEDED: usize = 5;
+
 /// When the samples are taken (seconds), avoiding logos at the start and credits at the end.
 pub fn aspect_sample_times(dur: f64) -> Vec<f64> {
     (0..ASPECT_SAMPLES)
@@ -671,7 +674,7 @@ pub fn detect_active_aspect(
 
 /// Parses `(x1, x2, y1, y2)` from an `ffmpeg cropdetect` log line; rejects all-black or
 /// out-of-bounds frames.
-fn parse_cropdetect(log: &str, w: u32, h: u32) -> Option<(u32, u32, u32, u32)> {
+pub(crate) fn parse_cropdetect(log: &str, w: u32, h: u32) -> Option<(u32, u32, u32, u32)> {
     let field = |l: &str, key: &str| -> Option<i64> {
         let rest = &l[l.find(key)? + key.len()..];
         rest.split_whitespace().next()?.parse().ok()
@@ -702,8 +705,8 @@ const FULL_FRAME_MAX_RATIO: f64 = 1.93;
 /// The film's active ratio from its samples, or None for the container's: too few samples,
 /// all full frame, or a mix of full-frame and letterboxed samples (an IMAX film whose ratio
 /// changes from scene to scene must not be shown cropped).
-fn aspect_verdict(boxes: &[(u32, u32, u32, u32)], w: u32, h: u32) -> Option<f64> {
-    if boxes.len() < 5 || w == 0 || h == 0 {
+pub(crate) fn aspect_verdict(boxes: &[(u32, u32, u32, u32)], w: u32, h: u32) -> Option<f64> {
+    if boxes.len() < ASPECT_SAMPLES_NEEDED || w == 0 || h == 0 {
         return None;
     }
     let ratio = |b: &(u32, u32, u32, u32)| w as f64 / (b.3 - b.2 + 1) as f64;

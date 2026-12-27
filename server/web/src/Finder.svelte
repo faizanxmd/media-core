@@ -256,13 +256,14 @@
     display: flex;
     flex-wrap: wrap;
     gap: 6px;
-    margin: 20px 0 12px;
+    margin: 14px 0 8px;
   }
   .find > button {
-    min-height: 48px;
-    padding: 0 16px;
+    min-height: 36px;
+    padding: 0 12px;
     background: var(--s2);
-    font-size: 15px;
+    border-radius: 9px;
+    font-size: 13.5px;
   }
   .find > [aria-pressed='true'] {
     background: var(--l);
@@ -273,7 +274,8 @@
     align-items: center;
     gap: 16px;
     margin: 12px 0;
-    padding: 18px;
+    padding: 12px 16px;
+    border-radius: 12px;
     background: var(--s2);
   }
   .tip p {
@@ -282,8 +284,8 @@
   }
   .tip b {
     display: block;
-    margin: 3px 0;
-    font-size: 22px;
+    margin: 2px 0;
+    font-size: 17px;
     line-height: 1.15;
   }
   .tip small:first-child {
@@ -292,17 +294,17 @@
   }
   .status {
     color: var(--d);
-    font-size: 15px;
+    font-size: 13px;
   }
   .status p {
     padding: 4px 0;
   }
   .track {
     display: grid;
-    grid-template-columns: 25% 1fr 130px 76px;
+    grid-template-columns: 22% 1fr 110px 62px;
     gap: 2%;
     align-items: center;
-    min-height: 78px;
+    min-height: 54px;
     border-bottom: 1px solid var(--r);
   }
   .track:last-child,
@@ -314,11 +316,11 @@
   }
   .pick b {
     display: block;
-    font-size: 18px;
+    font-size: 15px;
   }
   small {
     color: var(--d);
-    font-size: 14px;
+    font-size: 13px;
     font-weight: 500;
   }
   .pick:hover:enabled {
@@ -338,10 +340,11 @@
     white-space: nowrap;
   }
   .take {
-    height: 40px;
+    height: 32px;
     padding: 0;
     background: var(--s2);
-    font-size: 15px;
+    border-radius: 9px;
+    font-size: 13.5px;
     text-align: center;
   }
   .sel .take {
@@ -349,7 +352,7 @@
     color: var(--l);
   }
   .rail {
-    padding: 20px 0;
+    padding: 16px 0;
     cursor: pointer;
   }
   .rail span {
@@ -400,7 +403,7 @@
     outline-offset: 3px;
   }
   .open {
-    padding: 18px;
+    padding: 14px 16px;
     background: var(--s);
     border-bottom: 1px solid var(--r);
   }
@@ -413,20 +416,18 @@
     font-weight: 560;
   }
   .plain {
-    margin-top: 12px;
+    margin-top: 10px;
     color: var(--d);
-    font-size: 16px;
   }
   dl {
     display: grid;
     grid-template-columns: 1fr 2.4fr;
-    margin-top: 16px;
-    font-size: 15px;
+    margin-top: 12px;
     overflow-wrap: anywhere;
   }
   dt,
   dd {
-    padding: 9px 12px 9px 0;
+    padding: 6px 12px 6px 0;
     border-top: 1px solid var(--r);
   }
   dt {
@@ -441,6 +442,7 @@
     }
     .find > button {
       flex: auto;
+      min-height: 46px;
       text-align: center;
     }
     .track {
@@ -455,6 +457,7 @@
     }
     .take {
       min-width: 62px;
+      height: 40px;
     }
     .open .acts p {
       flex: 1 0 100%;
