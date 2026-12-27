@@ -12,10 +12,10 @@ use super::media_info::{read_details, AR_VERSION, MI_LEGACY};
 use super::model::{MediaFile, StorageKind, Title, TitleKind};
 use super::old_files::OldFiles;
 use super::store::{
-    edition_label, ensure_episode, ensure_season, file_at_local_rel, file_by_identity, find_title,
-    get_file, get_title, insert_edition, insert_file, insert_title, need_edition, need_title,
-    set_alias, update_file_facts, update_title_text, upsert_location, FileFacts, LocationUpsert,
-    NewTitle, Timeline,
+    children_of, edition_label, ensure_episode, ensure_season, file_at_local_rel, file_by_identity,
+    find_title, get_file, get_title, insert_edition, insert_file, insert_title, need_edition,
+    need_title, set_alias, update_file_facts, update_title_text, upsert_location, FileFacts,
+    LocationUpsert, NewTitle, Timeline,
 };
 use super::tmdb::{details_in, match_in, of_a_show, tmeta};
 use super::{Library, Result};
@@ -113,8 +113,16 @@ impl Library {
                     g.torbox_video(t, &pack, f, hints)?;
                 }
             }
-            Ok(())
+            describe_episodes(g.c)
         })
+    }
+
+    /// Gives seasons and episodes what TMDB has told about them since.
+    pub(crate) fn describe_episodes(&self) -> Result<()> {
+        let mut c = self.lock();
+        let tx = c.transaction()?;
+        describe_episodes(&tx)?;
+        Ok(tx.commit()?)
     }
 
     /// Lets `fill` record all that a source has. What was stored there and isn't listed any
@@ -670,6 +678,39 @@ fn place_torbox_file(
     let season = ensure_season(c, &show, season)?;
     let title = format!("Episode {episode}");
     ensure_episode(c, &season, episode, &title).map(Some)
+}
+
+/// TMDB's names, texts and pictures for the seasons it has told about, and their episodes. A
+/// file at TorBox says only which episode it is.
+fn describe_episodes(c: &Connection) -> Result<()> {
+    let seasons: Vec<(String, String)> = {
+        let mut st = c.prepare_cached(
+            "SELECT t.id, s.tmdb_id || '/' || t.season_num
+             FROM titles t JOIN titles s ON s.id = t.show_id
+             WHERE t.kind = 'season' AND s.tmdb_id > 0",
+        )?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    for (id, key) in seasons {
+        let Some(told) = details_in(c, TitleKind::Season, &key)? else {
+            continue;
+        };
+        let season = need_title(c, &id)?;
+        let meta = tmeta(&told);
+        update_title_text(c, &id, &season.title, season.year, None, Some(&meta))?;
+        for episode in children_of(c, &id)? {
+            let Some(meta) = episode_meta(Some(&told), episode.episode_num.unwrap_or(0)) else {
+                continue;
+            };
+            let name = match meta.s("title") {
+                "" => &episode.title,
+                name => name,
+            };
+            update_title_text(c, &episode.id, name, episode.year, None, Some(&meta))?;
+        }
+    }
+    Ok(())
 }
 
 /// TMDB's id and text for a title (a film, or an episode's show) that doesn't have them yet.

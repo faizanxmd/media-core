@@ -35,6 +35,7 @@ pub mod saving;
 mod server;
 pub mod system;
 pub mod torbox;
+mod wake;
 mod web;
 
 pub use app::{App, CacheSettings};

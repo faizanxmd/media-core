@@ -111,6 +111,9 @@ fn tmdb(_: &str, path: &str, _: &str) -> Option<String> {
         "/3/movie/329865" => {
             r#"{"id":329865,"title":"Arrival","release_date":"2016-11-11","overview":"Linguist meets visitors.","poster_path":"/arr.jpg","runtime":116,"original_language":"en","genres":[{"name":"Drama"}],"credits":{"cast":[{"name":"Made Up Actor","character":"Linguist"}],"crew":[{"name":"Made Up Director","job":"Director"}]},"external_ids":{"imdb_id":"tt2543164"}}"#
         }
+        "/3/tv/70523/season/1" => {
+            r#"{"id":1,"name":"Season 1","poster_path":"/season.jpg","episodes":[{"episode_number":1,"name":"Secrets","overview":"A boy is gone.","still_path":"/one.jpg","air_date":"2017-12-01","runtime":51},{"episode_number":2,"name":"Lies","still_path":"/two.jpg"}]}"#
+        }
         "/3/tv/70523" => {
             r#"{"id":70523,"name":"Dark","first_air_date":"2017-12-01","original_language":"de","episode_run_time":[60],"seasons":[{"season_number":0,"episode_count":4},{"season_number":1,"episode_count":10,"name":"Season 1"},{"season_number":2,"episode_count":8,"name":"Season 2"}],"external_ids":{"imdb_id":"tt5753856"}}"#
         }
@@ -863,6 +866,44 @@ fn a_season_is_added_to_stream_without_saving_it() {
         !asked.iter().any(|l| l.contains("/movie/70523")),
         "{asked:?}"
     );
+}
+
+#[test]
+fn episodes_at_torbox_get_their_names_and_pictures_from_tmdb() {
+    let s = a_season(Arc::default());
+    let a = s.http.addr();
+    let asked = format!(
+        r#"{{"hash":"{H_REMUX}","mode":"stream","kind":"show","title":"Dark","year":2017,"tmdb":70523}}"#
+    );
+    let r = post_json(a, "/api/torbox/grab", Some(ADMIN), &asked);
+    assert_eq!(r.status, 200, "{}", r.text());
+    let page = |id: &str| {
+        let r = get(a, &format!("/api/v2/title/{id}"), Some(ADMIN)).json();
+        r.get("title").unwrap().clone()
+    };
+    let show = page(title_named(a, "Dark").s("id"));
+    let season = show.get("children").unwrap().arr()[0].s("id").to_string();
+    for _ in 0..2 {
+        let r = post_json(a, "/api/tmdb/sync", Some(ADMIN), "{}");
+        assert_eq!(r.status, 200, "{}", r.text());
+        let season = page(&season);
+        assert_eq!(season.s("title"), "Season 1");
+        assert_eq!(season.get("meta").unwrap().s("poster"), "/season.jpg");
+        let episodes = season.get("children").unwrap().arr();
+        let told = |e: &Value| {
+            (
+                e.s("title").to_string(),
+                e.get("meta").unwrap().s("still").to_string(),
+            )
+        };
+        let told: Vec<_> = episodes.iter().map(told).collect();
+        let one = ("Secrets".to_string(), "/one.jpg".to_string());
+        assert_eq!(told, [one, ("Lies".into(), "/two.jpg".into())]);
+    }
+    // What is known isn't asked for again.
+    let asked = s._fakes[1].seen();
+    let season = asked.iter().filter(|l| l.contains("/70523/season/1"));
+    assert_eq!(season.count(), 1, "{asked:?}");
 }
 
 #[test]

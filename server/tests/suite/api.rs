@@ -29,6 +29,7 @@ fn setup(f: impl FnOnce(&mut Config)) -> (Library, Handle, server::doors::http::
     let state = lib.dir.join("state");
     pair_device(&state, KEY, "tv");
     touch(&state, "tmdb/img/w500_abcdef.jpg", b"\xff\xd8jpeg");
+    touch(&state, "tmdb/img/w500_vector.png", b"\x89PNG");
     let mut cfg = Config::new(&lib.root);
     cfg.state = Some(state);
     cfg.name = "Test Library".into();
@@ -374,6 +375,9 @@ fn files_with_byte_ranges() {
         404
     );
 
+    // An SVG logo comes as the PNG TMDB has of it.
+    let r = get(a, "/api/v1/img/w500/vector.svg", Some(KEY));
+    assert_eq!((r.status, r.body.as_slice()), (200, &b"\x89PNG"[..]));
     let r = get(a, "/api/v1/img/w500/abcdef.jpg", Some(KEY));
     assert_eq!(
         (r.status, r.header("content-type")),

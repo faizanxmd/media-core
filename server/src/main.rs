@@ -199,14 +199,23 @@ fn main() {
     server.run();
 }
 
-/// At start, then twice a day: shows still airing get their new episodes.
+/// At start, then twice a day: shows still airing get their new episodes. A season that comes
+/// into the library is looked up at once, and again ever later while TMDB doesn't answer.
 fn look_up_titles(app: &App) {
+    const TWICE_A_DAY: Duration = Duration::from_secs(12 * 3600);
+    const SOON: Duration = Duration::from_secs(60);
+    let mut again = SOON;
     loop {
         let n = app.sync_tmdb();
         if n > 0 {
             eprintln!("core-engine: tmdb synced {n} entries");
         }
-        sleep(Duration::from_secs(12 * 3600));
+        let unknown = app.seasons_unknown();
+        let wait = if unknown { again } else { TWICE_A_DAY };
+        again = (again * 2).min(TWICE_A_DAY);
+        if app.titles_wanted.wait(wait) || !unknown {
+            again = SOON;
+        }
     }
 }
 

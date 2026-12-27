@@ -23,8 +23,9 @@ use crate::pictures::worker::ScrubPictures;
 use crate::playing::activity::ActivityGate;
 use crate::saving::jobs::{Job, Jobs};
 use crate::system::{Cpu, Updates};
-use crate::torbox::TorBox;
-use std::collections::HashMap;
+use crate::torbox::{TorBox, Torrent};
+use crate::wake::Wake;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -243,6 +244,10 @@ pub struct App {
     folder: Arc<FolderWatch>,
     aspect_lock: Mutex<()>,
     torbox_synced: Mutex<Option<Instant>>,
+    /// Wakes whoever looks titles up at TMDB.
+    pub titles_wanted: Wake,
+    /// The seasons they were last woken for.
+    seasons_wanted: Mutex<HashSet<String>>,
 }
 
 impl App {
@@ -327,6 +332,8 @@ impl App {
             folder: Arc::new(folder),
             aspect_lock: Mutex::new(()),
             torbox_synced: Mutex::new(None),
+            titles_wanted: Wake::default(),
+            seasons_wanted: Mutex::default(),
         }
     }
 
@@ -368,8 +375,7 @@ impl App {
     /// `torbox:<infohash>:<file id>:<size>` files with TMDB's match where it is known.
     pub fn sync_torbox_library(&self) -> Option<crate::library::SyncReport> {
         let tb = self.torbox.as_ref()?;
-        let mut torrents = tb.account.torrents().ok()?;
-        torrents.retain(|t| !self.choosing.looks.borrows(&t.hash));
+        let mut torrents = self.torbox_torrents()?;
         let hints = tb.title_hints();
         // Held until they are in, so that none of these is deleted meanwhile.
         let leaving = tb.leaving.now();
@@ -377,6 +383,7 @@ impl App {
         match self.library.sync_torbox_torrents(&torrents, &hints) {
             Ok(r) => {
                 wake_for_new_files(&self.markers, &r);
+                self.want_new_seasons();
                 *self.torbox_synced.lock().unwrap_or_else(|p| p.into_inner()) =
                     Some(Instant::now());
                 Some(r)
@@ -389,6 +396,35 @@ impl App {
                 None
             }
         }
+    }
+
+    /// What is in the TorBox account to stay.
+    fn torbox_torrents(&self) -> Option<Vec<Torrent>> {
+        let mut torrents = self.torbox.as_ref()?.account.torrents().ok()?;
+        torrents.retain(|t| !self.choosing.looks.borrows(&t.hash));
+        Some(torrents)
+    }
+
+    /// Has new seasons looked up at once. One TMDB didn't answer about wakes nobody again.
+    fn want_new_seasons(&self) {
+        if self.tmdb.is_none() {
+            return;
+        }
+        let now = self.library.seasons_to_look_up().unwrap_or_default();
+        let mut before = self
+            .seasons_wanted
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if now.difference(&before).next().is_some() {
+            self.titles_wanted.nudge();
+        }
+        *before = now;
+    }
+
+    /// Whether TMDB still has to tell about a season.
+    pub fn seasons_unknown(&self) -> bool {
+        let unknown = self.library.seasons_to_look_up().unwrap_or_default();
+        self.tmdb.is_some() && !unknown.is_empty()
     }
 
     /// `sync_torbox_library` unless it ran in the last half minute.
@@ -479,7 +515,8 @@ impl App {
         false
     }
 
-    /// Fetches missing TMDB metadata for the library folder, and shows it.
+    /// Fetches missing TMDB metadata for the library folder and the shows at TorBox, and shows
+    /// it.
     pub fn sync_tmdb(&self) -> usize {
         let Some(tmdb) = &self.tmdb else {
             return 0;
@@ -488,6 +525,10 @@ impl App {
         let n = self.or_say(n);
         if n > 0 {
             self.refresh(true);
+        }
+        let of_torbox = self.or_say(tmdb.sync_torbox());
+        if n + of_torbox > 0 {
+            self.or_say(self.library.describe_episodes());
         }
         let failed = tmdb.take_failures();
         if failed > 0 {
@@ -498,7 +539,7 @@ impl App {
                 ),
             );
         }
-        n
+        n + of_torbox
     }
 
     /// Background work the database wouldn't take is on the list of problems, and done later.

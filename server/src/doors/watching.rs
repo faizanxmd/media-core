@@ -348,12 +348,12 @@ const IMG_SIZES: &[&str] = &[
     "w92", "w154", "w185", "w300", "w342", "w500", "w780", "w1280", "w1920", "original",
 ];
 
-/// A TMDB image file name: `[A-Za-z0-9_-]{5,64}\.(jpg|png)`.
+/// A TMDB image file name: `[A-Za-z0-9_-]{5,64}\.(jpg|png|svg)`.
 fn img_name(f: &str) -> bool {
     let Some((stem, ext)) = f.rsplit_once('.') else {
         return false;
     };
-    (ext == "jpg" || ext == "png")
+    matches!(ext, "jpg" | "png" | "svg")
         && (5..=64).contains(&stem.len())
         && stem
             .bytes()
@@ -369,6 +369,9 @@ pub fn poster(ask: &Ask) -> Answer {
     if !IMG_SIZES.contains(&size) || !img_name(file) {
         return not_found();
     }
+    // The apps can't draw an SVG. TMDB has each of those as a PNG too, under the same name.
+    let as_png = file.strip_suffix(".svg").map(|name| format!("{name}.png"));
+    let file = as_png.as_deref().unwrap_or(file);
     let mut kept = state.join("tmdb/img").join(format!("{size}_{file}"));
     if !kept.is_file() {
         let tmdb = ask.app.tmdb.as_ref();
