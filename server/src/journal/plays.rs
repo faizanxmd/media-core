@@ -706,6 +706,7 @@ mod tests {
                 answered,
                 first_byte_ms_total: ms,
                 first_byte_ms_last: 1300,
+                connection_mbps_last: 22,
                 timeouts,
                 ..UpstreamStats::default()
             }),
@@ -729,6 +730,7 @@ mod tests {
         let up = list(&v, "engine_only")[0].get("upstream").cloned().unwrap();
         assert_eq!((up.n("requests"), up.n("first_byte_ms")), (3.0, 1400.0));
         assert_eq!((up.n("timeouts"), up.n("reconnects")), (1.0, 2.0));
+        assert_eq!(up.n("connection_mbps"), 22.0, "how fast one connection was");
         assert!(summary(&v).contains("upstream_first_byte=1400ms upstream_timeouts=1"));
         // The film is gone by the time the app tells how it ended.
         let stored = Coverage {

@@ -97,13 +97,15 @@ pub struct SourceStats {
 }
 
 /// The cloud origin as the disk cache saw it, counted from when the file opened. Every
-/// field only grows except `first_byte_ms_last`, so two snapshots give one session's share.
+/// field only grows except the `_last` ones, so two snapshots give one session's share.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct UpstreamStats {
     /// Requests answered with headers, and the waits for them (redirects included).
     pub answered: u32,
     pub first_byte_ms_total: u64,
     pub first_byte_ms_last: u32,
+    /// How fast one connection brought film lately, in Mbps.
+    pub connection_mbps_last: u32,
     /// Times the cache's stream sat silent past its allowance and was cut off.
     pub timeouts: u32,
     /// Of those, times an open-ended request was given up for bounded ranges.
