@@ -29,6 +29,8 @@ pub(crate) struct Line {
     pub(super) others_told: f64,
     /// The limit a journal last gave because replies got slower.
     pub limit_told: f64,
+    /// How many downloads at once for what is urgent, as a journal last said.
+    pub fill_told: usize,
 }
 
 impl Line {

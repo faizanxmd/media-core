@@ -162,6 +162,7 @@ fn look(shared: &Arc<Shared>, s: &mut State) {
         hands_per_film: shared.cfg.hands_per_film,
         // Two are enough while replies are quick; waiting for slow ones takes more.
         fill: 2 + (s.line.reply / 0.06).ceil() as usize,
+        per_hand: s.line.per_hand,
         room: space.free,
         closed: space.closed,
         good_bite: (bite as Piece).clamp(1, BIGGEST_BITE),
@@ -178,6 +179,20 @@ fn look(shared: &Arc<Shared>, s: &mut State) {
         .collect();
 
     s.line.keep_up = plan.keep_up;
+    if plan.fill != s.line.fill_told {
+        s.line.fill_told = plan.fill;
+        let text = format!(
+            "connections bring {:.0} Mbps each, so {} may work at once for what is urgent",
+            s.line.per_hand, plan.fill
+        );
+        let watched: Vec<u64> = (films.iter().zip(&ids))
+            .filter(|(f, _)| f.readers.iter().any(|r| r.who == Who::Watching))
+            .map(|(_, &id)| id)
+            .collect();
+        for id in watched {
+            s.note(id, Kind::Decision, text.clone());
+        }
+    }
     for (job, why) in s.jobs.iter_mut().zip(&plan.now_for) {
         job.why = why.unwrap_or(job.why);
     }

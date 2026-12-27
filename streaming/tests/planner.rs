@@ -47,6 +47,8 @@ struct Room {
     open: usize,
     /// How much of what a server may be asked in a minute it has been asked.
     asked: f64,
+    /// How fast one connection brings film (Mbps).
+    per_hand: f64,
 }
 
 impl Room {
@@ -61,6 +63,7 @@ impl Room {
             room,
             open: 4,
             asked: 0.0,
+            per_hand: 40.0,
         }
     }
 
@@ -86,6 +89,7 @@ impl Room {
             hands: 6,
             hands_per_film: 4,
             fill: 3,
+            per_hand: self.per_hand,
             room: self.room - have,
             closed: 0,
             good_bite: 1,
@@ -623,4 +627,24 @@ fn wild_evenings() {
             });
         }
     });
+}
+
+#[test]
+fn slow_connections_all_work_at_once_for_a_film_that_needs_them() {
+    let urgent_at_once = |per_hand: f64| {
+        let mut r = Room::new(vec![a_film(7, 63.0)], i64::MAX / 2);
+        r.per_hand = per_hand;
+        r.watch(0, 1000.0);
+        let p = r.ask();
+        let urgent = p.fetch.iter().filter(|o| o.why.is_urgent()).count();
+        (p.fill, urgent)
+    };
+    // Three at 40 Mbps bring more than the film needs: no change.
+    assert_eq!(urgent_at_once(40.0), (3, 3));
+    // At 20 Mbps three fall behind a 63 Mbps film, so the fourth helps at once.
+    let (fill, urgent) = urgent_at_once(20.0);
+    assert!(fill > 3, "{fill}");
+    assert_eq!(urgent, 4);
+    // Never past what the server allows for one film.
+    assert_eq!(urgent_at_once(8.0).1, 4);
 }
