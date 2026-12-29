@@ -372,6 +372,16 @@ impl Report {
         lock(&self.state).fault = part;
     }
 
+    /// A step on the way to the first picture (`start_…`), told once and only until then: the
+    /// time between two of them says what a start waited for.
+    pub fn start(&self, step: &'static str, detail: impl Into<String>) {
+        let ms = self.ms();
+        let mut st = lock(&self.state);
+        if st.first_frame_ms.is_none() && st.events.iter().all(|e| e.1 != step) {
+            st.push(ms, step, detail);
+        }
+    }
+
     /// Sound is ready to play (the first time, or after a seek).
     pub fn audio_ready(&self) {
         let ms = self.ms();
@@ -614,6 +624,16 @@ mod tests {
                 "close"
             ]
         );
+    }
+
+    #[test]
+    fn steps_of_a_start_are_told_once_and_only_until_the_first_picture() {
+        let log = log();
+        log.start("start_source", "");
+        log.start("start_source", "again");
+        happens(&log, &[Event::FirstFrame]);
+        log.start("start_fed", "");
+        assert_eq!(kinds(&log), ["start_source", "first_frame"]);
     }
 
     #[test]
