@@ -34,3 +34,4 @@ The server and the player never use each other; they meet in `shared` and `strea
 - **Don't restart or deploy against a live server** unless asked.
 - **Nothing private in git.** Run `git config core.hooksPath .githooks` once. Use `10.0.0.x`, `/srv/...`, and made-up names in code, tests, and docs.
 - **Commits:** one focused change each, with a `CHANGELOG.md` line under Unreleased when a user would notice it.
+- **Planned work & ideas:** keep bugs, maintainability items, and ideas in `BACKLOG.md` (grouped for weekly batches) so nothing is lost across threads.
