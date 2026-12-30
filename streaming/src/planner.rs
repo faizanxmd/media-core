@@ -713,7 +713,6 @@ fn long_watched(home: &Home) -> Vec<(usize, Piece)> {
     out
 }
 
-/// How fast every film being watched needs to arrive, together, until its reserve is full.
 /// How many downloads may work at once for what is urgent: enough that, at the speed one
 /// connection brings, together they keep up with what the films need.
 fn fill(home: &Home, keep_up: f64) -> usize {
@@ -724,6 +723,7 @@ fn fill(home: &Home, keep_up: f64) -> usize {
     home.fill.max(enough.min(home.hands))
 }
 
+/// How fast every film being watched needs to arrive, together, until its reserve is full.
 fn keep_up(home: &Home) -> f64 {
     let mut mbps = 0.0;
     for film in home.films {
