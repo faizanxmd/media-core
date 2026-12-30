@@ -113,6 +113,7 @@ pub(super) fn open(core: &Arc<Core>, uri: &str) -> Result<Ctl> {
 
 /// Chooses tracks and decoders for an opened film and starts the threads.
 fn open_with(core: &Arc<Core>, source: Source, demux: Box<dyn Demuxer>) -> Result<Ctl> {
+    core.report.start("start_source", "");
     *lock(&core.source) = Some(source);
     let info = Arc::new(film_info(demux.as_ref(), &core.opts));
     *lock(&core.duration) = info.duration;
@@ -126,6 +127,7 @@ fn open_with(core: &Arc<Core>, source: Source, demux: Box<dyn Demuxer>) -> Resul
     // then hands it to a player that may (ExoPlayer with its FFmpeg audio), at the same place.
     // Only a file without that kind of track at all plays without it.
     let video: Option<VideoSetup> = select::video(&info, p).transpose()?;
+    core.report.start("start_video_decoder", "");
     let mut audio_id = select::pick_audio(&info, p, prefs);
     if audio_id.is_none() && info.of_kind(Kind::Audio).next().is_some() {
         return Err(Error::unsupported("no supported audio track"));
@@ -146,6 +148,7 @@ fn open_with(core: &Arc<Core>, source: Source, demux: Box<dyn Demuxer>) -> Resul
         },
         None => None,
     };
+    core.report.start("start_audio_path", "");
     if video.is_none() && audio_path.is_none() {
         return Err(Error::unsupported("nothing in this file can play here"));
     }

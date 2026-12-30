@@ -478,6 +478,11 @@ fn the_report_tells_a_start_a_seek_and_a_failed_open() {
     let j = r.p().report();
     for want in [
         "\"outcome\":\"playing\"",
+        "\"start_source\"",
+        "\"start_video_decoder\"",
+        "\"start_audio_path\"",
+        "\"start_fed\"",
+        "\"start_decoded\",\"to_go_ms=0\"",
         "\"first_frame\"",
         "\"first_audio\"",
         "\"seeks\":1",

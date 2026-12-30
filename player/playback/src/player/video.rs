@@ -180,6 +180,9 @@ struct Lane {
     bad_packets: u32,
     /// The first keyframe has been looked at for in-band HDR10 metadata (or needn't be).
     sei_checked: bool,
+    /// The report has been told of the decoder's first packet, and of its first picture.
+    told_fed: bool,
+    told_decoded: bool,
 }
 
 /// HEVC PQ (or unmarked) video made without mastering data: its first keyframe's prefix SEI may
@@ -222,6 +225,8 @@ pub(super) fn run(core: Arc<Core>, setup: VideoSetup, aspect: f32, _hw: HwToken)
         replaced: Vec::new(),
         bad_packets: 0,
         sei_checked,
+        told_fed: false,
+        told_decoded: false,
     };
     while !lane.core.stopping() {
         if let Err(e) = lane.step() {
@@ -450,6 +455,9 @@ impl Lane {
                 }
             };
             if self.s.decoder.queue(&p.data, p.pts, p.key)? {
+                if !std::mem::replace(&mut self.told_fed, true) {
+                    self.core.report.start("start_fed", "");
+                }
                 if !self.s.filters.is_empty() {
                     if let Ok(owned) = Arc::try_unwrap(p) {
                         self.scratch = owned.data;
@@ -478,6 +486,13 @@ impl Lane {
                 Some(VideoOut::Frame { index, pts }) => {
                     got = true;
                     self.last_out_ns = self.core.now_ns();
+                    if !std::mem::replace(&mut self.told_decoded, true) {
+                        // How far the decoder has to go from the keyframe to where playing starts.
+                        let to_go = self.keep_from.map_or(0, |k| (k - pts).ms().max(0));
+                        self.core
+                            .report
+                            .start("start_decoded", format!("to_go_ms={to_go}"));
+                    }
                     if self.keep_from.is_some_and(|k| pts < k) {
                         // Decoded only to reach the target: never shown.
                         self.s.decoder.release(index, None)?;
