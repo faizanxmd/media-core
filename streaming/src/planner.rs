@@ -171,6 +171,9 @@ pub struct Home<'a> {
     /// How many of them already fill the line. For what is urgent no more than this: they
     /// would only take the line from the piece needed first.
     pub fill: usize,
+    /// How fast one connection has brought film lately (Mbps). When that few of them would bring
+    /// less than the films need, more work at once.
+    pub per_hand: f64,
     /// How many more pieces fit without dropping anything.
     pub room: i64,
     /// How many pieces films nobody has open would give back.
@@ -214,6 +217,8 @@ pub struct Plan {
     pub fetch: Vec<Order>,
     /// Polite downloading must not get slower than this, or a film falls behind (Mbps).
     pub keep_up: f64,
+    /// How many downloads may work at once for what is urgent.
+    pub fill: usize,
 }
 
 /// What now?
@@ -259,8 +264,10 @@ pub fn plan(home: &Home) -> Plan {
         .map(|&i| bringing(i).1.len() as i64)
         .sum::<i64>();
 
+    let keep_up = keep_up(home);
     let mut plan = Plan {
-        keep_up: keep_up(home),
+        keep_up,
+        fill: fill(home, keep_up),
         drop: long_watched(home),
         ..Plan::default()
     };
@@ -288,7 +295,7 @@ pub fn plan(home: &Home) -> Plan {
             let Some(run) = next_run(film.held, &busy, wish.film, within, to, bite) else {
                 continue 'wishes;
             };
-            if urgent && working >= home.fill {
+            if urgent && working >= plan.fill {
                 // Its turn comes next, before anything that can wait.
                 break 'wishes;
             }
@@ -704,6 +711,16 @@ fn long_watched(home: &Home) -> Vec<(usize, Piece)> {
         out.extend(old.take(over).map(|p| (n, p)));
     }
     out
+}
+
+/// How many downloads may work at once for what is urgent: enough that, at the speed one
+/// connection brings, together they keep up with what the films need.
+fn fill(home: &Home, keep_up: f64) -> usize {
+    if home.per_hand <= 0.0 {
+        return home.fill;
+    }
+    let enough = (keep_up / home.per_hand).ceil() as usize;
+    home.fill.max(enough.min(home.hands))
 }
 
 /// How fast every film being watched needs to arrive, together, until its reserve is full.

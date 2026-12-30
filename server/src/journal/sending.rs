@@ -234,6 +234,8 @@ fn upstream(s: &SourceStats) -> Value {
     add(&mut o, "first_byte_ms", answered.then_some(()).map(mean));
     let last = i64::from(up.first_byte_ms_last);
     add(&mut o, "first_byte_last_ms", answered.then_some(last));
+    let speed = i64::from(up.connection_mbps_last);
+    add(&mut o, "connection_mbps", (speed > 0).then_some(speed));
     o.push("timeouts", i64::from(up.timeouts));
     o.push("fallbacks", i64::from(up.fallbacks));
     o.push("reconnects", i64::from(s.reconnects));

@@ -97,6 +97,7 @@ impl Streamer {
                         router: None,
                         others_told: 0.0,
                         limit_told: 0.0,
+                        fill_told: 0,
                     },
                 }),
                 arrived: Condvar::new(),

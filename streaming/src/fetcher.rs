@@ -278,6 +278,10 @@ impl Shared {
             if secs >= SPEED_OVER {
                 let line = &mut s.line;
                 line.per_hand += (brought as f64 * 8.0 / 1e6 / secs - line.per_hand) * 0.3;
+                let per_hand = line.per_hand.round() as u32;
+                if let Some(f) = s.films.get_mut(&film) {
+                    f.upstream.connection_mbps_last = per_hand;
+                }
                 (since, brought) = (Instant::now(), 0);
             }
             let now = s.clock();
