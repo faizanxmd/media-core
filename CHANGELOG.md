@@ -9,6 +9,7 @@
 - Dolby Digital Plus with Atmos is recognised from the sound itself, so it goes to a TV or receiver that takes it as Atmos, and is labelled so when the track's name doesn't say it. The server reads each file on its disk again once for it.
 - TV and phone: films keep an even rhythm from wherever they start. On a TV that says it refreshes 60 times a second but does so 59.94 times, a film could stutter until the next skip, several times a second.
 - Films and episodes whose sound is stamped unevenly in the file play smoothly. The picture used to jump by a frame or two at each uneven spot, up to 40 times a minute in one series.
+- TV: the first card of a row on Home is no longer cut off at the left when the row is longer than the screen, as with five titles in Continue watching.
 
 ## [2.1.2] - 2026-12-26
 - Web Manager: each release shows its frame ratio as soon as the file header arrives. The server checks the visible picture in the background and remembers measurements for six hours, including across restarts.
