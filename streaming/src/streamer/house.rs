@@ -232,6 +232,22 @@ impl Streamer {
         self.open_link(key, link, http)
     }
 
+    /// Opens a film whose link can't be had just now, when its beginning is saved here: what is
+    /// saved plays, and a link is asked for (`http.renew`) until there is one. None when its
+    /// beginning isn't here.
+    pub fn open_saved(&self, key: CacheKey, http: HttpOptions) -> Result<Option<Arc<OpenFilm>>> {
+        if self.cached_bytes(&key) == 0 {
+            return Ok(None);
+        }
+        let film = self.open_link(key, Link::missing(&http)?, http)?;
+        let begins = {
+            let s = self.shared.lock();
+            let f = s.films.get(&film.id);
+            f.is_some_and(|f| f.pieces.held.has(0))
+        };
+        Ok(begins.then_some(film))
+    }
+
     pub(crate) fn open_link(
         &self,
         key: CacheKey,
@@ -256,9 +272,11 @@ impl Streamer {
             }
             if let Some((&id, f)) = s.films.iter_mut().find(|(_, f)| f.key == key) {
                 f.handles += 1;
-                f.link = link;
-                f.refused = None;
-                f.not_until = None;
+                if !link.missing {
+                    f.link = link;
+                    f.refused = None;
+                    f.not_until = None;
+                }
                 break id;
             }
             if s.room.busy.contains(&stem) {

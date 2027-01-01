@@ -100,7 +100,7 @@ impl Shared {
         let mut moves = 0;
         loop {
             // The first stretch of it that isn't here yet.
-            let (film, url, headers, from, to, connect_timeout, kept) = {
+            let (film, url, missing, headers, from, to, connect_timeout, kept) = {
                 let mut s = self.lock();
                 let kept = s.jobs.iter_mut().find(|j| j.id == id);
                 let kept = kept.and_then(|j| j.kept.take());
@@ -118,10 +118,15 @@ impl Shared {
                 let to = last as u64 * PIECE + f.pieces.len_of(last) - 1;
                 let url = f.link.url.clone();
                 let headers = f.link.headers_for(&url);
-                let timeout = f.connect_timeout;
-                (j.film, url, headers, from, to, timeout, kept)
+                let (timeout, missing) = (f.connect_timeout, f.link.missing);
+                (j.film, url, missing, headers, from, to, timeout, kept)
             };
             self.knock(film);
+            if missing {
+                let none = Error::Refused("there is no link to this film yet".into());
+                self.went_wrong(id, film, &url, none);
+                return;
+            }
             let asked = Instant::now();
             let request = Request {
                 url: &url,
@@ -353,7 +358,7 @@ impl Shared {
             }
         }
         let renewed = match e {
-            Error::Refused(_) => self.renew(film, url, "the link had expired"),
+            Error::Refused(_) => self.renew(film, url, "the link had expired or was missing"),
             _ => Renewed::No,
         };
         if renewed != Renewed::Yes {

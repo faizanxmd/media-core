@@ -596,6 +596,52 @@ fn a_link_that_expires_while_the_internet_is_out_does_not_end_the_film() {
 }
 
 #[test]
+fn what_is_saved_plays_before_there_is_a_link_and_the_rest_comes_with_it() {
+    let dir = Dir::new("no-link-yet");
+    let data = Arc::new(pattern(24 << 20));
+    let size = data.len() as u64;
+    let server = serve(data.clone(), Mood::KeepAlive);
+    let no_internet = || HttpOptions {
+        renew: Some(Renew(Arc::new(|| Err(Error::Http("no internet".into()))))),
+        ..HttpOptions::default()
+    };
+    // Nothing of it is here.
+    let streamer = dir.streamer(100);
+    assert!(streamer
+        .open_saved(key(size), no_internet())
+        .unwrap()
+        .is_none());
+    let film = open(&streamer, &server, size);
+    check(&film.reader(Who::Looking), &data, 0, 2 * MB);
+    drop(film);
+    assert!(streamer.wait_closed(&key(size), Duration::from_secs(5)));
+    drop(streamer);
+
+    let streamer = dir.streamer(100);
+    let asked = server.asked.lock().unwrap().len();
+    let (fresh, began) = (server.url.clone(), Instant::now());
+    let back = Duration::from_secs(2);
+    let http = HttpOptions {
+        renew: Some(Renew(Arc::new(move || match began.elapsed() < back {
+            true => Err(Error::Http("no internet".into())),
+            false => Ok(fresh.clone()),
+        }))),
+        ..HttpOptions::default()
+    };
+    let film = streamer.open_saved(key(size), http).unwrap().unwrap();
+    let r = film.reader(Who::Watching);
+    check(&r, &data, 0, 2 * MB);
+    assert!(began.elapsed() < back, "the saved part waited");
+    assert_eq!(server.asked.lock().unwrap().len(), asked);
+    check(&r, &data, 12 * MB, MB);
+    let took = began.elapsed();
+    assert!(took >= back && took < Duration::from_secs(6), "{took:?}");
+    // Someone else who has no link doesn't take away the one there is.
+    let again = streamer.open_saved(key(size), no_internet()).unwrap();
+    check(&again.unwrap().reader(Who::Watching), &data, 20 * MB, MB);
+}
+
+#[test]
 fn no_new_links_are_asked_for_when_nobody_wants_the_film() {
     let dir = Dir::new("nobody");
     let data = Arc::new(pattern(24 << 20));

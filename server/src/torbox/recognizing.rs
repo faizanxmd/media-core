@@ -315,7 +315,9 @@ impl TorBox {
     }
 
     fn read_header(&self, video: &Video) -> Option<Value> {
-        let bytes = self.open(video.torrent, video.file, Who::Looking).ok()?;
+        let bytes = self
+            .open(video.torrent, video.file, None, Who::Looking)
+            .ok()?;
         let film = container::open_with_chunk(bytes.src.clone(), OPEN_CHUNK);
         let size = bytes.src.len().unwrap_or_default();
         let media = film.map(|f| media_of(f.as_ref(), &video.file_name, size));

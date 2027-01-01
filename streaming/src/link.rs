@@ -13,6 +13,8 @@ pub(crate) struct Link {
     pub url: Url,
     headers: Vec<(String, String)>,
     pub renew: Option<Renew>,
+    /// There is no link yet: `url` leads nowhere, and a new link has to be asked for first.
+    pub missing: bool,
 }
 
 impl Link {
@@ -22,7 +24,17 @@ impl Link {
             url,
             headers: http.headers.clone(),
             renew: http.renew.clone(),
+            missing: false,
         }
+    }
+
+    /// Stands in for a link nobody could be asked for yet.
+    pub fn missing(http: &HttpOptions) -> Result<Link> {
+        let nowhere = Url::parse("http://no-link.invalid/")?;
+        Ok(Link {
+            missing: true,
+            ..Link::new(nowhere, http)
+        })
     }
 
     /// A fresh link to the same film, and how big the file there is.
@@ -32,6 +44,7 @@ impl Link {
         let link = Link {
             asked: url.clone(),
             url,
+            missing: false,
             ..self.clone()
         };
         link.look(http)

@@ -206,11 +206,15 @@ impl App {
                     stored: None,
                 })
             }
-            &Place::TorBox { torrent, file } => self
-                .torbox
-                .as_ref()
-                .ok_or_else(|| Error::Refused("TorBox is not configured".into()))?
-                .open(torrent, file, who),
+            &Place::TorBox { torrent, file } => {
+                let torbox = self.torbox.as_ref();
+                let torbox =
+                    torbox.ok_or_else(|| Error::Refused("TorBox is not configured".into()))?;
+                // Also known while TorBox can't be reached.
+                let known = self.library.torbox_identity(torrent, file).ok().flatten();
+                let known = known.as_deref().and_then(torbox::Identity::of);
+                torbox.open(torrent, file, known, who)
+            }
         }
     }
 

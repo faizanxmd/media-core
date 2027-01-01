@@ -61,7 +61,7 @@ impl TorBox {
         if !aspect_worth_checking(w, h, dur) {
             return Shape::Measured(None);
         }
-        let Ok(bytes) = self.open(film.torrent, film.file, Who::Looking) else {
+        let Ok(bytes) = self.open(film.torrent, film.file, None, Who::Looking) else {
             return Shape::Unclear;
         };
         let opened = container::open_with_chunk(bytes.src.clone(), OPEN_CHUNK);
