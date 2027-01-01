@@ -399,6 +399,28 @@ fn a_network_outage_mid_film_never_reaches_the_screen() {
 
 #[test]
 #[ignore = "slow soak"]
+fn a_film_goes_on_by_itself_after_the_network_was_gone_for_half_a_minute() {
+    let (s, mut opts) = trickling();
+    opts.buffer_ahead = Us::from_secs(3);
+    let mut r = start(&s.url, opts);
+    r.wait(6.0, "3 s in", |r| {
+        r.p().snapshot().position > Us::from_secs(3)
+    });
+    s.fault(Some(Mood::Hangs));
+    r.wait(10.0, "out of film", |r| r.phase() == Some(Phase::Buffering));
+    let at = r.p().snapshot().position;
+    std::thread::sleep(Duration::from_secs(25));
+    assert_eq!(r.phase(), Some(Phase::Buffering));
+    s.fault(None);
+    r.wait(15.0, "going on", |r| {
+        r.p().snapshot().position > at + Us::from_secs(2)
+    });
+    assert!(r.errors().is_empty(), "{:?}", r.errors());
+    r.close();
+}
+
+#[test]
+#[ignore = "slow soak"]
 fn a_file_gone_mid_film_plays_what_it_has_then_fails() {
     let (s, mut opts) = trickling();
     opts.buffer_ahead = Us::from_secs(5);

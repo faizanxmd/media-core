@@ -25,10 +25,22 @@ const MOST_OF_BUFFER: f64 = 0.75;
 const TELL_EVERY: Duration = Duration::from_secs(1);
 /// With the network failing and nothing left to play, give up after this long.
 const GIVE_UP: Duration = Duration::from_secs(20);
+/// But a film that was playing waits this long: a home router takes up to three minutes to
+/// restart, and the film then goes on from where it stopped.
+const GIVE_UP_MID_FILM: Duration = Duration::from_secs(300);
 /// With the file gone, a seek that can't be served from what is loaded fails after this.
 const DEAD_WAIT: Duration = Duration::from_secs(1);
 /// Running dry again within this long of the last resume counts as the same bad patch.
 const REBUFFER_WINDOW: Duration = Duration::from_secs(60);
+
+/// How long a failing network is waited for with nothing left to play.
+fn patience(was_playing: bool) -> Duration {
+    if was_playing {
+        GIVE_UP_MID_FILM
+    } else {
+        GIVE_UP
+    }
+}
 
 /// TV traces showed fast landings within 460 ms. After a slower file seek the
 /// ordinary 800 ms start leaves only 300 ms before underrun. Keep showing the
@@ -324,7 +336,7 @@ impl Ctl {
             self.fail(e);
         } else if self.trouble.is_some() {
             self.show_trouble(true, false);
-            if dry > GIVE_UP {
+            if dry > patience(self.first_frame_done) {
                 let e = self.trouble.take().unwrap();
                 self.fail(e);
             }
@@ -343,6 +355,12 @@ mod tests {
 
     fn s(x: f64) -> Us {
         Us((x * 1e6) as i64)
+    }
+
+    #[test]
+    fn a_film_that_was_playing_waits_for_a_router_to_restart() {
+        assert!(patience(true) > Duration::from_secs(180));
+        assert_eq!(patience(false), GIVE_UP);
     }
 
     #[test]
