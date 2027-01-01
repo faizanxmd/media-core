@@ -369,44 +369,6 @@ fn a_copy_on_this_disk_goes_before_torbox() {
     }
 }
 
-/// The server starts again while the internet is out: TorBox can't even say what it has.
-#[test]
-fn a_film_saved_here_plays_while_torbox_is_out_of_reach() {
-    let s = setup(true, |_| {});
-    let id = cloud_film(&s).s("id").to_string();
-    let read = |d: &mut ProtocolDemuxer| -> Vec<(shared::Us, usize)> {
-        let some = (0..50).map(|_| d.read().unwrap());
-        some.map(|p| (p.pts, p.data.len())).collect()
-    };
-    let mut d = ProtocolDemuxer::open(&s.core.url(&id), opts(KEY)).unwrap();
-    let before = read(&mut d);
-    drop(d);
-    wait_until("the film let go", 5, || {
-        s.core.app().activity.all_sessions().is_empty()
-    });
-    let key = server::torbox::cache_key(&format!("torbox:{HASH_A}:3:{CLOUD_SIZE}")).unwrap();
-    let cache = s.core.app().cache.clone().unwrap();
-    assert!(cache.wait_closed(&key, Duration::from_secs(5)));
-    s.http.shutdown();
-    s.core.shutdown();
-
-    let state = s.state.clone();
-    let nobody = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let nowhere = nobody.local_addr().unwrap();
-    drop(nobody);
-    let core = s.lib.serve_with(move |c: &mut Config| {
-        c.state = Some(state);
-        c.torbox_key = Some("made-up-torbox-key".into());
-        c.torbox_api_base = Some(format!("http://{nowhere}"));
-        c.cache = CacheSettings {
-            min_free_bytes: 0,
-            ..CacheSettings::default()
-        };
-    });
-    let mut d = ProtocolDemuxer::open(&core.url(&id), opts(KEY)).unwrap();
-    assert_eq!(read(&mut d), before);
-}
-
 /// Reads until the server says the film is gone.
 fn is_told_it_is_gone(d: &mut ProtocolDemuxer) {
     let t = Instant::now();
@@ -709,6 +671,44 @@ fn cache_switched_off_still_plays_straight_from_torbox() {
 
 /// The worker makes strips for library films and, through the cache, for indexed TorBox
 /// films; the apps get them, and the worker stands aside while anything plays.
+/// The server starts again while the internet is out: TorBox can't even say what it has.
+#[test]
+fn a_film_saved_here_plays_while_torbox_is_out_of_reach() {
+    let s = setup(true, |_| {});
+    let id = cloud_film(&s).s("id").to_string();
+    let read = |d: &mut ProtocolDemuxer| -> Vec<(shared::Us, usize)> {
+        let some = (0..50).map(|_| d.read().unwrap());
+        some.map(|p| (p.pts, p.data.len())).collect()
+    };
+    let mut d = ProtocolDemuxer::open(&s.core.url(&id), opts(KEY)).unwrap();
+    let before = read(&mut d);
+    drop(d);
+    wait_until("the film let go", 5, || {
+        s.core.app().activity.all_sessions().is_empty()
+    });
+    let key = server::torbox::cache_key(&format!("torbox:{HASH_A}:3:{CLOUD_SIZE}")).unwrap();
+    let cache = s.core.app().cache.clone().unwrap();
+    assert!(cache.wait_closed(&key, Duration::from_secs(5)));
+    s.http.shutdown();
+    s.core.shutdown();
+
+    let state = s.state.clone();
+    let nobody = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let nowhere = nobody.local_addr().unwrap();
+    drop(nobody);
+    let core = s.lib.serve_with(move |c: &mut Config| {
+        c.state = Some(state);
+        c.torbox_key = Some("made-up-torbox-key".into());
+        c.torbox_api_base = Some(format!("http://{nowhere}"));
+        c.cache = CacheSettings {
+            min_free_bytes: 0,
+            ..CacheSettings::default()
+        };
+    });
+    let mut d = ProtocolDemuxer::open(&core.url(&id), opts(KEY)).unwrap();
+    assert_eq!(read(&mut d), before);
+}
+
 #[test]
 fn scrub_strips_for_library_and_cloud_files() {
     let _ffmpeg = util::uses_ffmpeg();
