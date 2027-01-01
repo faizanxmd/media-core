@@ -84,6 +84,9 @@ struct State {
     eof: bool,
     /// The server reported this since the current seek.
     failed: Option<(ErrCode, String)>,
+    /// What the server said last, when that was an error about the whole connection: why it
+    /// closes it, if it does. A seek that crossed it on the way doesn't make it untrue.
+    last_word: Option<(ErrCode, String)>,
     /// Bumped for every new connection; reader threads of older ones stop.
     epoch: u64,
     /// The current connection broke, and why.
@@ -133,6 +136,7 @@ impl ProtocolSource {
                 seek_ok: None,
                 eof: false,
                 failed: None,
+                last_word: None,
                 epoch: 0,
                 dead: None,
                 sock: None,
@@ -236,6 +240,9 @@ impl State {
     /// The connection broke, or nothing came over it for too long.
     fn lost(&self, waiting_since: Instant, longest: Duration) -> Option<Error> {
         if let Some(why) = &self.dead {
+            if let Some((code, m)) = &self.last_word {
+                return Some(code.into_error(m.clone()));
+            }
             let e = std::io::Error::other(format!("core-stream: {why}"));
             return Some(Error::Io(e));
         }
@@ -513,6 +520,7 @@ impl ProtocolDemuxer {
             st.epoch += 1;
             st.dead = None;
             st.failed = None;
+            st.last_word = None;
             st.seek_ok = None;
             st.eof = false;
             st.queue.clear();
@@ -606,7 +614,8 @@ impl ProtocolDemuxer {
         };
         if let Err(e) = self.src.write(epoch, m) {
             self.drop_conn("write failed");
-            return Err(e);
+            let why = self.src.lock().last_word.take();
+            return Err(why.map_or(e, |(code, m)| code.into_error(m)));
         }
         Ok(())
     }
@@ -955,6 +964,14 @@ fn read_loop(
             }
         };
         st.count(n);
+        st.last_word = match &msg {
+            ServerMsg::Error {
+                gen: 0,
+                code,
+                message,
+            } => Some((*code, message.clone())),
+            _ => None,
+        };
         let mut waits_since = None;
         if let ServerMsg::Outage { saved } = msg {
             st.outage = saved;
@@ -1059,6 +1076,42 @@ mod tests {
             ],
             ..MediaInfo::default()
         }
+    }
+
+    /// The server says the film is gone and hangs up, just as the player asks for a place.
+    #[test]
+    fn a_seek_does_not_hide_why_the_server_hung_up() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("core://{}/film", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut magic = [0; 4];
+            sock.read_exact(&mut magic).unwrap();
+            protocol::read_client(&mut sock).unwrap();
+            sock.write_all(protocol::MAGIC).unwrap();
+            let manifest = ServerMsg::Manifest {
+                info: film(),
+                keyframes: Vec::new(),
+                features: 0,
+            };
+            protocol::write_server(&mut sock, &manifest).unwrap();
+            let gone = ServerMsg::Error {
+                gen: 0,
+                code: ErrCode::from_error(&Error::Refused(String::new())),
+                message: "no such file".into(),
+            };
+            protocol::write_server(&mut sock, &gone).unwrap();
+            // The seek comes after that was said, and gets no answer.
+            protocol::read_client(&mut sock).unwrap();
+        });
+        let mut film = ProtocolDemuxer::open(&url, HttpOptions::default()).unwrap();
+        while film.src.lock().failed.is_none() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let e = film.seek(Us(0)).unwrap_err();
+        assert!(matches!(e, Error::Refused(_)), "{e}");
+        assert!(e.to_string().contains("no such file"), "{e}");
+        server.join().unwrap();
     }
 
     #[test]

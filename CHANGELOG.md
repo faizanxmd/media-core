@@ -3,6 +3,7 @@
 ## [Unreleased]
 - A big film from TorBox freezes less when each connection to it is slow. All four connections TorBox allows now work at once as soon as three would bring less than the film needs, instead of only after it has fallen behind.
 - Seasons and episodes streamed from TorBox get their names, pictures, dates and descriptions from TMDB, within moments of being added. Before, only the series itself did, and its episodes were "Episode 1", "Episode 2" with the same picture. Those already in your library are filled in when the server starts.
+- A film that is deleted while you watch it says so. Now and then it said that the server had closed the connection.
 - A wide film in a 16:9 file at TorBox shows the shape of its picture, like 2.39, not the 1.78 of the file with its black bars. The server measures each film once, while nobody watches. The apps also show the right shape for DVDs.
 - Titles whose logo TMDB only has as an SVG show it in the apps.
 - Web Manager: a title's page is a size smaller and says more: what it is about, its cast, genres, age rating, TMDB score, codec and subtitles. A season shows its episodes with pictures, dates and descriptions. The bar at the top of every page is a little slimmer.
