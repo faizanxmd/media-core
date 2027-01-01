@@ -20,6 +20,11 @@ use std::ops::Range;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+/// A player with less than this many seconds of film is nearly out of it ...
+const SHORT: f64 = 5.0;
+/// ... but not in the first moments after Play or a jump: then it is only filling up.
+const SETTLED: Duration = Duration::from_secs(5);
+
 pub(crate) struct Shared {
     pub cfg: StreamerConfig,
     pub(super) state: Mutex<State>,
@@ -204,6 +209,13 @@ impl Film {
         let since = when.elapsed().as_secs_f64();
         let on_screen = on_screen + if moving { since } else { 0.0 };
         (self.map.time_at(at) - on_screen).max(0.0)
+    }
+
+    /// Whether a reader's viewer has said that hardly any film is left there, other than just
+    /// after beginning somewhere.
+    pub(super) fn runs_short(&self, r: &Seat) -> bool {
+        let said = r.viewer.is_some_and(|(_, _, when)| when >= r.began.1);
+        said && r.began.1.elapsed() >= SETTLED && self.map.has_index() && self.lead(r) < SHORT
     }
 
     pub(super) fn find(&self, at: u64, buf: &mut [u8]) -> Found {

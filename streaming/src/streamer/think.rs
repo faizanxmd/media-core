@@ -108,6 +108,7 @@ fn look(shared: &Arc<Shared>, s: &mut State) {
                     at: r.at,
                     asked: r.asked,
                     lead: f.lead(r),
+                    short: f.runs_short(r),
                 })
                 .collect()
         })
