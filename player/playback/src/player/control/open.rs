@@ -277,6 +277,7 @@ fn open_with(core: &Arc<Core>, source: Source, demux: Box<dyn Demuxer>) -> Resul
         trouble: None,
         trouble_shown: false,
         late_shown: false,
+        heavy_shown: false,
         outage_shown: None,
         told_viewer: None,
         coming: None,

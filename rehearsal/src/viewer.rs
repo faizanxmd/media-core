@@ -24,6 +24,9 @@ pub struct Viewer {
     /// Each time it began or stopped saying that TorBox is slow.
     #[cfg_attr(not(test), allow(dead_code))]
     late: Arc<Mutex<Vec<bool>>>,
+    /// Each time it began or stopped saying that the film is too heavy.
+    #[cfg_attr(not(test), allow(dead_code))]
+    heavy: Arc<Mutex<Vec<bool>>>,
     /// Up to where the film was saved during an outage, each time it said.
     #[cfg_attr(not(test), allow(dead_code))]
     saved: Arc<Mutex<Vec<Option<Us>>>>,
@@ -92,16 +95,20 @@ impl Viewer {
         let error = Arc::new(Mutex::new(None));
         let late: Arc<Mutex<Vec<bool>>> = Arc::default();
         let saved: Arc<Mutex<Vec<Option<Us>>>> = Arc::default();
+        let heavy: Arc<Mutex<Vec<bool>>> = Arc::default();
         let (heard, said, told) = (error.clone(), late.clone(), saved.clone());
+        let weighed = heavy.clone();
         let began = mono_ns();
         let player = open(Arc::new(move |e: Event| match e {
             Event::Error { message, .. } => *heard.lock().unwrap() = Some((mono_ns(), message)),
             Event::Network {
                 film_late,
+                too_heavy,
                 saved_until,
                 ..
             } => {
                 said.lock().unwrap().push(film_late);
+                weighed.lock().unwrap().push(too_heavy);
                 told.lock().unwrap().push(saved_until);
             }
             _ => {}
@@ -113,6 +120,7 @@ impl Viewer {
             error,
             began,
             late,
+            heavy,
             saved,
         }
     }
@@ -127,6 +135,13 @@ impl Viewer {
     #[cfg(test)]
     pub fn said_late(&self) -> (bool, bool) {
         let said = self.late.lock().unwrap();
+        (said.contains(&true), said.last() == Some(&true))
+    }
+
+    /// Whether it said that the film is too heavy, and whether it still does.
+    #[cfg(test)]
+    pub fn said_heavy(&self) -> (bool, bool) {
+        let said = self.heavy.lock().unwrap();
         (said.contains(&true), said.last() == Some(&true))
     }
 

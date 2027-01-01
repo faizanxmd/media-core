@@ -239,6 +239,7 @@ abstract class WatchActivity<S : Any>(
         st.playing = player.playWhenReady
         st.hasNext = player.hasNextMediaItem()
         st.buffering = waiting(now)
+        st.heavy = st.buffering && player.tooHeavy
         st.outage = if (st.mode == Mode.Full) player.outageNote(player.currentPosition) else null
         // with nothing on screen that shows it, the clock isn't written: Compose stays idle over the film
         if (st.mode != Mode.Hidden || st.skipped != 0 || st.pos == 0L) {

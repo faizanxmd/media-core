@@ -49,6 +49,10 @@ pub trait ByteSource: Send + Sync {
     fn reserve(&self, _from: Us) -> Option<Us> {
         None
     }
+    /// From `from` on, the film needs more than the network to here brings.
+    fn too_heavy(&self, _from: Us) -> bool {
+        false
+    }
     /// Whoever sends us this film is itself waiting for it.
     fn waits_upstream(&self) -> bool {
         false

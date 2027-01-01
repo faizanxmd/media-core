@@ -29,6 +29,8 @@ const TELL_EVERY: Duration = Duration::from_secs(1);
 const GIVE_UP: Duration = Duration::from_secs(20);
 /// With the file gone, a seek that can't be served from what is loaded fails after this.
 const DEAD_WAIT: Duration = Duration::from_secs(1);
+/// A film too heavy for the network is said to be once it was waited for this long.
+const SAY_HEAVY: Duration = Duration::from_secs(1);
 /// Running dry again within this long of the last resume counts as the same bad patch.
 const REBUFFER_WINDOW: Duration = Duration::from_secs(60);
 
@@ -82,6 +84,7 @@ impl Ctl {
             self.coming = None;
         } else {
             self.show_trouble(self.trouble_shown, false);
+            self.show_heavy(false);
         }
         self.phase = p;
         set_phase(&self.core, p);
@@ -138,10 +141,19 @@ impl Ctl {
         }
     }
 
+    fn show_heavy(&mut self, too_heavy: bool) {
+        if self.heavy_shown != too_heavy {
+            self.heavy_shown = too_heavy;
+            self.tell_network();
+        }
+    }
+
     fn tell_network(&self) {
         self.core.emit(Event::Network {
             trouble: self.trouble_shown,
             film_late: self.late_shown,
+            // While the film doesn't come at all, its weight isn't why.
+            too_heavy: self.heavy_shown && !self.trouble_shown && !self.late_shown,
             saved_until: self.outage_shown,
         });
     }
@@ -335,10 +347,13 @@ impl Ctl {
                 self.fail(e);
             }
         } else {
-            let late = lock(&self.core.source)
-                .as_ref()
-                .is_some_and(|s| s.waits_upstream());
+            let src = lock(&self.core.source).clone();
+            let late = src.as_ref().is_some_and(|s| s.waits_upstream());
+            // Once said, it stands until the film goes on.
+            let heavy = self.heavy_shown
+                || dry >= SAY_HEAVY && src.is_some_and(|s| s.too_heavy(self.start_at()));
             self.show_trouble(self.trouble_shown, late);
+            self.show_heavy(heavy);
         }
     }
 }
