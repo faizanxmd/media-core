@@ -192,6 +192,17 @@ fn show_title(c: &Connection, profile: Option<&str>, title: &str) -> Result<Opti
     Ok(found.into_iter().next())
 }
 
+pub(super) fn other_copy(c: &Connection, app_id: &str) -> Result<Option<String>> {
+    let Some(alias) = get_alias(c, app_id)?.filter(|a| a.file_id.is_none()) else {
+        return Ok(None);
+    };
+    if !need_title(c, &alias.title_id)?.kind.playable() {
+        return Ok(None);
+    }
+    let other = show_title(c, None, &alias.title_id)?;
+    Ok(other.filter(|p| p.storage.is_some()).map(|p| p.app_id))
+}
+
 /// What the server can play of a show or season, counted and summed.
 #[derive(Default)]
 struct Tally {
@@ -449,6 +460,12 @@ impl Library {
     /// and storage locations.
     pub fn by_app_id(&self, app_id: &str) -> Result<Option<Found>> {
         resolve(&*self.read()?, app_id)
+    }
+
+    /// For the id of a film or episode whose file was deleted: the id of the title's other
+    /// copy, when there is one to play.
+    pub fn other_copy(&self, app_id: &str) -> Result<Option<String>> {
+        other_copy(&*self.read()?, app_id)
     }
 
     /// The id a title is shown under.

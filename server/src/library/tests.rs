@@ -1199,6 +1199,14 @@ fn another_copy_goes_on_where_the_deleted_one_stopped() {
     let page = lib.item_for_app(Some("pat"), &old_id).unwrap().unwrap();
     assert_eq!((page.s("id"), pos(&page)), (&*new_id, Some(500_000)));
 
+    // A player that still has the old one open plays the new one, and its place counts.
+    assert_eq!(lib.other_copy(&old_id).unwrap(), Some(new_id.clone()));
+    assert_eq!(lib.other_copy(&new_id).unwrap(), None);
+    lib.report_progress("pat", &old_id, &progress(600_000, 9_000_000, 1500.0))
+        .unwrap();
+    let page = lib.item_for_app(Some("pat"), &new_id).unwrap().unwrap();
+    assert_eq!(pos(&page), Some(600_000));
+
     // From here on the new copy says where it is.
     lib.report_progress("pat", &new_id, &progress(700_000, 9_000_000, 2000.0))
         .unwrap();
@@ -1209,6 +1217,7 @@ fn another_copy_goes_on_where_the_deleted_one_stopped() {
     // With no copy left, the old id is a deleted film's.
     lib.prune_torbox_torrent(12).unwrap();
     assert!(lib.item_for_app(Some("pat"), &old_id).unwrap().is_none());
+    assert_eq!(lib.other_copy(&old_id).unwrap(), None);
     assert!(lib.continue_watching("pat", 10).unwrap().is_empty());
 }
 

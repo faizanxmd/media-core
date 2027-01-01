@@ -12,7 +12,7 @@
 //! that of the edition played last, whichever copy is played next. A show is worked through
 //! episode by episode the same way.
 
-use super::for_apps::{edition_shown, need_app_id, Found};
+use super::for_apps::{edition_shown, need_app_id, other_copy, Found};
 use super::model::{many, one, Cells, Edition, Stored, Title, TitleKind};
 use super::store::{
     edition_available, episodes_of, need_edition, need_title, title_available, Episode,
@@ -396,7 +396,9 @@ impl Library {
     ) -> Result<WatchState> {
         let mut c = self.lock();
         let tx = c.transaction()?;
-        let found = need_app_id(&tx, app_id)?;
+        // A player that began with a copy deleted since plays the other one (`App::place`).
+        let other = other_copy(&tx, app_id)?;
+        let found = need_app_id(&tx, other.as_deref().unwrap_or(app_id))?;
         let Some((file, edition)) = found.file.zip(found.edition) else {
             let why = format!("{app_id} is not a film or episode");
             return Err(Error::Invalid(why));
