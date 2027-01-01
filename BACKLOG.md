@@ -6,7 +6,9 @@ When a new bug, roughness, or idea comes up in any thread, add it here instead o
 
 ## Bugs
 
-- [ ] *(None open. Add new bugs here as they come up.)*
+- [ ] **A test fails now and then on a busy machine** (`a_deleted_film_stops_playing_and_takes_what_was_stored_along`): 19 of 100 runs, six at a time.
+  - Sometimes the viewer hears "the server closed the connection" before "no such file": perhaps the server hangs up before its last word is read.
+  - Sometimes the deleted film's files are still there after 10 s.
 
 ## Maintainability & diagnostics
 
