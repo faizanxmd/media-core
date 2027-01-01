@@ -111,7 +111,6 @@ enum class Sheet { Tracks, Episodes }
 class PlayerState : WatchState<Sheet>() {
     var taps by mutableIntStateOf(0) // one more on each tap: the skip mark turns once each time
     var logo by mutableStateOf<String?>(null) // title art, when there is some
-    var stallNote by mutableStateOf<String?>(null) // calm message under the spinner if buffering drags on
     var subSize by mutableIntStateOf(1) // 0 small, 1 medium, 2 large
     var focusTo: String? = null // where focus lands when the controls show: the bar unless this names an icon
     var lastKey by mutableStateOf("bar") // the icon focus was last on, to come back to after a panel
@@ -119,8 +118,6 @@ class PlayerState : WatchState<Sheet>() {
 }
 
 interface PlayerActions : WatchActions<Sheet> {
-    /** The spinner, and the note under it, came on screen or left it. */
-    fun loadingVisible(visible: Boolean, hasNote: Boolean)
     fun dismissOffer()
     fun subSize(size: Int)
     fun startOver()

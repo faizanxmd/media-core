@@ -32,7 +32,6 @@ import kotlin.math.abs
 @OptIn(UnstableApi::class)
 class PlayerActivity : WatchActivity<Sheet>("TV", BuildConfig.VERSION_NAME, controlsStayMs = 5000, skipWaitMs = 350), PlayerActions {
     override val st = PlayerState()
-    private lateinit var waiting: Waiting
     private lateinit var remote: RemoteControls
     private lateinit var shade: View // over the film until its first frame, then fades away
     private lateinit var curtain: View // over everything: leaving fades the screen to black
@@ -45,9 +44,7 @@ class PlayerActivity : WatchActivity<Sheet>("TV", BuildConfig.VERSION_NAME, cont
     }
 
     override fun buildScreen(root: FrameLayout) {
-        waiting = Waiting(player, st)
         remote = RemoteControls(this, remoteButtons)
-        player.uiTelemetryEnabled = true
         st.subSize = SubSizes.indexOf(settings.getString("subsize", null)).takeIf { it >= 0 } ?: 1
         applySubSize()
 
@@ -112,22 +109,10 @@ class PlayerActivity : WatchActivity<Sheet>("TV", BuildConfig.VERSION_NAME, cont
         remote.now(state, position(), st.hasNext)
     }
 
-    override fun busy() = super.busy() || waiting.busy(SystemClock.elapsedRealtime())
-    override fun waiting(now: Long) = waiting.look(now, retrying)
-    override fun loadingVisible(visible: Boolean, hasNote: Boolean) {
-        if (watching) waiting.shown(visible, hasNote, SystemClock.elapsedRealtime())
-    }
-
-    override fun moving(to: Long, exact: Boolean) {
-        super.moving(to, exact)
-        waiting.moved(to, SystemClock.elapsedRealtime())
-    }
-
     override fun titleChanged(j: JSONObject) {
         super.titleChanged(j)
         // an episode doesn't carry its show's title art: the page it was started from handed it over
         st.logo = Api.img(j.optJSONObject("meta")?.optString("logo"), "w500") ?: intent.getStringExtra("logo")
-        waiting.reset()
         matchRefreshRate(j.optJSONObject("info")?.optDouble("fps", 0.0) ?: 0.0)
     }
 

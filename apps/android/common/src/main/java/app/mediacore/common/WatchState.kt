@@ -28,7 +28,7 @@ open class WatchState<S : Any> {
     var sub by mutableStateOf("") // year, or "S1, E2 · Its title"
     var cover by mutableStateOf<String?>(null)
     var outage by mutableStateOf<String?>(null) // TorBox doesn't answer: how much film is saved, shown with the title
-    var heavy by mutableStateOf(false) // loading because the film is too heavy for the connection
+    var stallNote by mutableStateOf<String?>(null) // why it waits, under the ring when that drags on
     var offer by mutableStateOf<Offer?>(null)
     var nextLeft by mutableLongStateOf(0L) // ms until the next episode starts by itself
     var hasNext by mutableStateOf(false)
@@ -58,5 +58,7 @@ interface WatchActions<S : Any> {
     fun openSheet(s: S)
     fun closeSheet()
     fun retry()
+    /** The ring, and the note under it, came on screen or left it. */
+    fun loadingVisible(visible: Boolean, hasNote: Boolean)
     fun close()
 }
