@@ -683,21 +683,25 @@ fn a_film_saved_here_plays_while_torbox_is_out_of_reach() {
     let mut d = ProtocolDemuxer::open(&s.core.url(&id), opts(KEY)).unwrap();
     let before = read(&mut d);
     // Its index stands in the second piece, and only a piece that has all arrived is kept.
-    let key = server::torbox::cache_key(&format!("torbox:{HASH_A}:3:{CLOUD_SIZE}")).unwrap();
-    let cache = s.core.app().cache.clone().unwrap();
-    wait_until("its index saved", 10, || {
-        cache.cached_bytes(&key) >= 2 * (256 << 10)
-    });
+    let app = s.core.app();
+    let place = app.place(&id).unwrap();
+    let all = app.open(&place, shared::bytes::Who::Watching).unwrap();
+    let (mut at, mut buf) = (0, vec![0; 64 << 10]);
+    while at < 2 * (256 << 10) {
+        at += all.src.read_at(at, &mut buf).unwrap() as u64;
+    }
+    drop(all);
     drop(d);
     wait_until("the film let go", 5, || {
         s.core.app().activity.all_sessions().is_empty()
     });
+    let key = server::torbox::cache_key(&format!("torbox:{HASH_A}:3:{CLOUD_SIZE}")).unwrap();
+    let cache = s.core.app().cache.clone().unwrap();
     assert!(cache.wait_closed(&key, Duration::from_secs(5)));
     s.http.shutdown();
     s.core.shutdown();
 
     let state = s.state.clone();
-
     let core = s.lib.serve_with(move |c: &mut Config| {
         c.state = Some(state);
         c.torbox_key = Some("made-up-torbox-key".into());
