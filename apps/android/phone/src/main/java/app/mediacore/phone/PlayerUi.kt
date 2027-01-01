@@ -58,8 +58,10 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import app.mediacore.common.HEAVY_NOTE
 import app.mediacore.common.Mode
 import app.mediacore.common.Offer
 import app.mediacore.common.PlayError
@@ -98,7 +100,7 @@ fun PlayerOverlay(st: PlayerState, a: PlayerActions, onChrome: (Boolean) -> Unit
         }
 
         // Quiet spinner when buffering with controls hidden.
-        QuietLoading(st.firstFrame && st.buffering && st.error == null && !chrome, Modifier.align(Alignment.Center))
+        QuietLoading(st.firstFrame && st.buffering && st.error == null && !chrome, st.heavy, Modifier.align(Alignment.Center))
 
         SeekFeedback(st)
 
@@ -215,13 +217,16 @@ private fun BoxScope.SeekFeedback(st: PlayerState) {
 
 /** Shows only if buffering lasts past a brief beat. */
 @Composable
-private fun QuietLoading(on: Boolean, modifier: Modifier) {
+private fun QuietLoading(on: Boolean, heavy: Boolean, modifier: Modifier) {
     var show by remember { mutableStateOf(false) }
     LaunchedEffect(on) {
         show = false
         if (on) { delay(500); show = true }
     }
-    if (on && show) LoadingRing(modifier, size = 34.dp)
+    if (on && show) Column(modifier, horizontalAlignment = Alignment.CenterHorizontally) {
+        LoadingRing(size = 34.dp)
+        if (heavy) Text(HEAVY_NOTE, style = Type.Small, textAlign = TextAlign.Center, modifier = Modifier.padding(top = 14.dp, start = 32.dp, end = 32.dp))
+    }
 }
 
 @Composable

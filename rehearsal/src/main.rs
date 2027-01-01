@@ -637,6 +637,32 @@ mod tests {
         let landed = v.jump(600.0);
         assert!(landed.moving.is_some_and(|ms| ms > 4000.0), "{landed:?}");
         assert_eq!(v.sit(15.0).times, 0);
+        // One heavy scene doesn't make a heavy film.
+        assert_eq!(v.said_heavy(), (false, false));
+    }
+
+    #[test]
+    fn a_film_too_heavy_for_the_way_to_the_tv_says_so_while_it_waits() {
+        let clip = Path::new(env!("CARGO_MANIFEST_DIR")).join("../shared/tests/data/clip.mkv");
+        std::fs::create_dir_all(place()).unwrap();
+        let film = Arc::new(Film::new(&clip, HOURS, HEAVY));
+        let h = Home::new(vec![film], FAST_LINE, None);
+        let server = h.server.addr();
+        let tv = cable::lay(server, 40.0);
+        let url = h.server.url(&h.cloud_films()[0]);
+        let v = Viewer::play(&url.replace(&server.to_string(), &tv.to_string()), 0.0);
+        assert!(v.started(0.0).moving.is_some());
+        let began = Instant::now();
+        while !v.said_heavy().0 && began.elapsed().as_secs() < 30 {
+            wait(0.1);
+        }
+        assert_eq!(v.said_heavy(), (true, true));
+        // And no longer, once it goes on.
+        while v.said_heavy().1 && began.elapsed().as_secs() < 60 {
+            wait(0.1);
+        }
+        assert_eq!(v.said_heavy(), (true, false));
+        assert_eq!(v.gave_up(), None);
     }
 
     #[test]

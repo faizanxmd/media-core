@@ -105,6 +105,9 @@ private struct Status: View {
                 if model.networkTrouble || model.filmLate {
                     Text(model.filmLate ? "Waiting for the internet · Still trying…" : "The network is slow · Still trying…")
                         .font(.callout).foregroundStyle(Theme.secondary)
+                } else if model.tooHeavy {
+                    Text("This film is a bit heavy for your connection · Loading more so it plays smoothly")
+                        .font(.callout).foregroundStyle(Theme.secondary).multilineTextAlignment(.center).frame(maxWidth: 420)
                 }
             }
             .padding(24)

@@ -94,6 +94,10 @@ class CorePlayer(
     var filmLate = false
         private set
 
+    /** The film needs more than the network to this device brings, so it waits now and then. */
+    var tooHeavy = false
+        private set
+
     /** TorBox doesn't answer the server, but up to here (ms) the server has the film. Null while it answers. */
     private var savedUntilMs: Long? = null
 
@@ -734,6 +738,7 @@ class CorePlayer(
         s.handle = 0L
         networkTrouble = false
         filmLate = false
+        tooHeavy = false
         savedUntilMs = null
         main.removeCallbacks(diagTick)
         // The attempt's last report, saying how it ended, while the Rust player can still tell.
@@ -831,6 +836,7 @@ class CorePlayer(
             EV_NETWORK -> {
                 networkTrouble = j.optBoolean("trouble")
                 filmLate = j.optBoolean("film_late")
+                tooHeavy = j.optBoolean("too_heavy")
                 savedUntilMs = if (j.isNull("saved_until_ms")) null else j.optLong("saved_until_ms")
             }
             EV_ERROR -> s.lastError = j.optString("kind") to j.optString("message")

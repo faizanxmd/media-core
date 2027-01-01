@@ -32,6 +32,8 @@ final class PlayerModel: RustPlayerDelegate {
     var networkTrouble = false
     /// The server is there but waits for the film itself.
     var filmLate = false
+    /// The film needs more than the network to this Mac brings: it waits now and then.
+    var tooHeavy = false
     /// TorBox doesn't answer the server, but up to here (ms) the server has the film.
     var savedUntilMs: Int64?
     var volume: Float = 1
@@ -446,6 +448,7 @@ final class PlayerModel: RustPlayerDelegate {
         case Int(CORE_EVENT_NETWORK):
             networkTrouble = j["trouble"] as? Bool ?? false
             filmLate = j["film_late"] as? Bool ?? false
+            tooHeavy = j["too_heavy"] as? Bool ?? false
             savedUntilMs = (j["saved_until_ms"] as? NSNumber)?.int64Value
         case Int(CORE_EVENT_ERROR):
             error = j["message"] as? String ?? "Playback failed."
