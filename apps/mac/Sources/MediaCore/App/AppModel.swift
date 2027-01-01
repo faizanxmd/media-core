@@ -147,6 +147,7 @@ final class AppModel: ObservableObject {
             if hello.pair == false {
                 connection = .ready
                 flushProgress()
+                CrashReports.send(using: client)
                 await refreshRole()
             } else {
                 await beginPairing()
@@ -159,6 +160,7 @@ final class AppModel: ObservableObject {
             connection = .ready
             serverReachable = true
             flushProgress()
+            CrashReports.send(using: client)
         } catch APIError.pair {
             Keychain.removeKey(for: origin)
             api = APIClient(base: base, token: nil)
@@ -238,6 +240,7 @@ final class AppModel: ObservableObject {
         connection = .ready
         reloadToken += 1
         flushProgress()
+        CrashReports.send(using: client)
         Task { await refreshRole() }
     }
 

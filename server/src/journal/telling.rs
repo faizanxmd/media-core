@@ -49,6 +49,27 @@ pub fn summary(v: &Value) -> String {
     out
 }
 
+/// Every crash the apps told of, newest first, with its stack.
+pub fn crashes(v: &Value) -> String {
+    let mut out = String::new();
+    for c in list(v, "crashes") {
+        out += &format!(
+            "{} at={} {} {} ({})\n{}\n{}\n\n",
+            c.s("kind"),
+            c.n("at") as i64,
+            c.s("platform"),
+            c.s("app_version"),
+            c.s("system"),
+            c.s("message"),
+            c.s("detail")
+        );
+    }
+    if out.is_empty() {
+        out = "no crashes\n".into();
+    }
+    out
+}
+
 fn play_line(play: &Value) -> String {
     let nothing = Value::obj();
     let report = play.get("client").unwrap_or(&nothing);
@@ -137,12 +158,12 @@ pub fn scenario(v: &Value, id: &str) -> Option<String> {
 }
 
 /// Asks the server on this computer. `addr` is where its web page is.
-pub fn ask_server(addr: &str, key: Option<&str>) -> Result<Value, String> {
+pub fn ask_server(addr: &str, key: Option<&str>, what: &str) -> Result<Value, String> {
     let mut s = std::net::TcpStream::connect(addr).map_err(|e| format!("{addr}: {e}"))?;
     let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
     let key = key.map_or(String::new(), |k| format!("Authorization: Bearer {k}\r\n"));
     let ask = format!(
-        "GET /api/v2/journal/plays HTTP/1.1\r\nHost: localhost\r\n{key}Connection: close\r\n\r\n"
+        "GET /api/v2/journal/{what} HTTP/1.1\r\nHost: localhost\r\n{key}Connection: close\r\n\r\n"
     );
     let mut answer = String::new();
     s.write_all(ask.as_bytes())

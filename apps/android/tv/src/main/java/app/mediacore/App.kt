@@ -4,6 +4,7 @@ import android.content.ComponentCallbacks2
 import app.mediacore.common.MediaCoreApp
 
 class App : MediaCoreApp() {
+    override val platform = "tv"
     override val downloadsOverMetered = true
 
     @Suppress("DEPRECATION")

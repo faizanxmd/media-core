@@ -8,6 +8,7 @@
 - Web Manager: a title's page is a size smaller and says more: what it is about, its cast, genres, age rating, TMDB score, codec and subtitles. A season shows its episodes with pictures, dates and descriptions. The bar at the top of every page is a little slimmer.
 - Dolby Digital Plus with Atmos is recognised from the sound itself, so it goes to a TV or receiver that takes it as Atmos, and is labelled so when the track's name doesn't say it. The server reads each file on its disk again once for it.
 - TV and phone: films keep an even rhythm from wherever they start. On a TV that says it refreshes 60 times a second but does so 59.94 times, a film could stutter until the next skip, several times a second.
+- When the TV, phone or Mac app crashes, the server learns why the next time the app opens, and lists it under Problems. On Android 11 and later that includes freezes, running out of memory and crashes in native code. `core-engine diag --crashes` prints the stacks. Nothing leaves your server.
 - Films and episodes whose sound is stamped unevenly in the file play smoothly. The picture used to jump by a frame or two at each uneven spot, up to 40 times a minute in one series.
 
 ## [2.1.2] - 2026-12-26
