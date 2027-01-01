@@ -3,6 +3,7 @@
 //! has to be here already when it begins, or the picture stops in the middle of it.
 
 use shared::time::Us;
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 /// The speed is taken over stretches this long.
@@ -17,8 +18,13 @@ const PILED_UP: Duration = Duration::from_secs(1);
 const WARMS_UP: Duration = Duration::from_millis(500);
 /// Nothing is said before it was watched for this many seconds.
 const SURE: f64 = 2.0;
-/// What counts is about the last this many seconds of coming at full speed.
-const REMEMBER: f64 = 4.0;
+/// What counts is the last this many stretches of coming at full speed.
+const REMEMBER: usize = 12;
+/// Of those the slowest third and the fastest sixth don't count. A second or two of hardly
+/// anything is a hiccup, and what piled up in it then comes at once: neither is the network's
+/// speed. What stays slow soon fills the rest, and counts.
+const HICCUPS: usize = 3;
+const BURSTS: usize = 6;
 
 /// How far ahead heavy scenes count.
 const LOOK_AHEAD: f64 = 120.0;
@@ -28,7 +34,7 @@ const SAFE: f64 = 0.95;
 const SPARE: f64 = 1.0;
 /// Nobody waits longer than about this for it. A film that is too heavy for the network
 /// altogether stops now and then whatever we do.
-const LONGEST_WAIT: f64 = 20.0;
+const LONGEST_WAIT: f64 = 10.0;
 /// Which part of the file is sent shows after this many bytes of it.
 const ENOUGH_TO_TELL: u64 = 16 << 20;
 
@@ -37,8 +43,8 @@ struct Speed {
     /// Full speed since then; None while nothing is supposed to come.
     since: Option<Instant>,
     bytes: u64,
-    /// Bytes a second, and for how many seconds that was watched.
-    seen: f64,
+    /// Bytes a second in each of the last stretches, and how many seconds were watched in all.
+    seen: VecDeque<f64>,
     watched: f64,
 }
 
@@ -54,9 +60,10 @@ impl Speed {
         }
         if took < SILENCE {
             let secs = took.as_secs_f64();
-            let seen = self.bytes as f64 / secs;
-            let share = secs / (secs + self.watched.min(REMEMBER));
-            self.seen += (seen - self.seen) * share;
+            if self.seen.len() == REMEMBER {
+                self.seen.pop_front();
+            }
+            self.seen.push_back(self.bytes as f64 / secs);
             self.watched += secs;
         }
         self.from(Some(now));
@@ -65,6 +72,16 @@ impl Speed {
     fn from(&mut self, since: Option<Instant>) {
         self.since = since;
         self.bytes = 0;
+    }
+
+    fn known(&self) -> Option<f64> {
+        if self.watched < SURE {
+            return None;
+        }
+        let mut seen: Vec<f64> = self.seen.iter().copied().collect();
+        seen.sort_by(f64::total_cmp);
+        let counts = &seen[seen.len() / HICCUPS..seen.len() - seen.len() / BURSTS];
+        Some(counts.iter().sum::<f64>() / counts.len() as f64)
     }
 }
 
@@ -155,7 +172,7 @@ impl Default for Coming {
             speed: Speed {
                 since: None,
                 bytes: 0,
-                seen: 0.0,
+                seen: VecDeque::new(),
                 watched: 0.0,
             },
             weight: None,
@@ -204,7 +221,7 @@ impl Coming {
 
     /// Bytes a second, when nothing here holds them up.
     pub fn speed(&self) -> Option<f64> {
-        (self.speed.watched >= SURE).then_some(self.speed.seen)
+        self.speed.known()
     }
 
     /// How much film must be in hand at `from` so that what comes meanwhile is enough for the
@@ -241,7 +258,7 @@ mod tests {
         let bytes: Vec<u32> = (0..600).map(|s| (mbps(s) * MBPS) as u32).collect();
         let mut coming = Coming::default();
         coming.weighs(&keyframes, &bytes, Some(Us::from_secs(600)));
-        (coming.speed.seen, coming.speed.watched) = (speed * MBPS, 10.0);
+        (coming.speed.seen, coming.speed.watched) = ([speed * MBPS].into(), 10.0);
         coming
     }
 
@@ -311,6 +328,37 @@ mod tests {
             coming.packet(n << 20, 3 << 18);
         }
         assert_eq!(coming.reserve(Us::ZERO), Some(Us::ZERO));
+    }
+
+    /// What is known after each half second in `mbps`.
+    fn seen(mbps: &[f64]) -> Vec<f64> {
+        let begin = Instant::now();
+        let mut coming = Coming::default();
+        coming.starts(begin);
+        let mut known = Vec::new();
+        for (n, mbps) in mbps.iter().enumerate() {
+            let at = begin + WARMS_UP + STRETCH * (n as u32 + 1);
+            coming.came((mbps * MBPS / 2.0) as usize, at);
+            known.push(coming.speed().unwrap_or(0.0) / MBPS);
+        }
+        known
+    }
+
+    #[test]
+    fn a_hiccup_is_not_the_speed_but_a_slow_network_is() {
+        // Two slow seconds at the start, as one evening on a TV: forgotten three seconds later.
+        let known = seen(&[[19.0; 4].as_slice(), &[90.0; 8]].concat());
+        assert!(known[9] > 75.0, "{known:?}");
+        assert!(known[11] > 89.0, "{known:?}");
+        // In the middle, and with what piled up coming at once after it: never noticed.
+        let known = seen(&[[90.0; 12].as_slice(), &[5.0; 3], &[300.0], &[90.0; 8]].concat());
+        assert!(
+            known[3..].iter().all(|k| (89.0..91.0).contains(k)),
+            "{known:?}"
+        );
+        // Slow for good: known within five seconds.
+        let known = seen(&[[90.0; 12].as_slice(), &[40.0; 10]].concat());
+        assert!(known[21] < 41.0, "{known:?}");
     }
 
     #[test]

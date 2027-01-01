@@ -21,6 +21,8 @@ const FAST_START: Us = Us::from_ms(1200);
 /// What a heavy scene further on asks for is waited for up to this part of what may be loaded
 /// ahead: more might never come.
 const MOST_OF_BUFFER: f64 = 0.75;
+/// And never past this much: who has it plays on, whatever comes later.
+const PLENTY: Us = Us::from_secs(10);
 /// What is on screen is told this often.
 const TELL_EVERY: Duration = Duration::from_secs(1);
 /// With the network failing and nothing left to play, give up after this long.
@@ -53,6 +55,11 @@ fn rebuffer_need(streak: u32, resume_after: Us, buffer_ahead: Us) -> Us {
         _ => Us::from_secs(12),
     };
     more.min(Us(buffer_ahead.0 / 2)).max(resume_after)
+}
+
+/// The most film a heavy scene further on is waited for.
+fn most_waited_for(buffer_ahead: Us) -> Us {
+    Us((buffer_ahead.0 as f64 * MOST_OF_BUFFER) as i64).min(PLENTY)
 }
 
 /// How much is loaded ahead of `pos`: the lesser of video and active audio, so either lane
@@ -121,8 +128,7 @@ impl Ctl {
         let Some(need) = src.and_then(|src| src.reserve(self.start_at())) else {
             return true;
         };
-        let most = Us((self.core.opts.buffer_ahead.0 as f64 * MOST_OF_BUFFER) as i64);
-        self.ahead() >= need.min(most)
+        self.ahead() >= need.min(most_waited_for(self.core.opts.buffer_ahead))
     }
 
     pub(super) fn show_trouble(&mut self, trouble: bool, film_late: bool) {
@@ -387,6 +393,12 @@ mod tests {
             Us::from_secs(5)
         );
         assert_eq!(rebuffer_need(3, resume, Us::from_secs(2)), resume);
+    }
+
+    #[test]
+    fn plenty_in_hand_is_never_held_back() {
+        assert_eq!(most_waited_for(Us::from_secs(40)), PLENTY);
+        assert_eq!(most_waited_for(Us::from_secs(8)), Us::from_secs(6));
     }
 
     #[test]
