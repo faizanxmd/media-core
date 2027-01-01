@@ -369,6 +369,33 @@ fn a_copy_on_this_disk_goes_before_torbox() {
     }
 }
 
+/// An app may still have a copy open that was swapped for another since.
+#[test]
+fn a_deleted_copys_id_plays_the_other_copy() {
+    use server::playing::films::Place;
+    let s = setup(true, |_| {});
+    let app = s.core.app();
+    let film = cloud_film(&s);
+    let id = film.s("id").to_string();
+    let Place::TorBox { torrent, .. } = app.place(&id).unwrap() else {
+        panic!("only TorBox has it");
+    };
+    let name = format!("{} ({})", film.s("title"), film.n("year") as i64);
+    let rel = format!("Movies/{name}/{name}.mkv");
+    s.lib.add("clip.mkv", &rel);
+    let here = Place::Disk(s.lib.root.join(&rel).canonicalize().unwrap());
+    wait_until("both copies", 10, || {
+        assert!(app.place(&path_id(&rel)).is_ok());
+        app.library.copies_for_app(None, &id).unwrap().len() == 2
+    });
+    assert_ne!(app.place(&id).unwrap(), here);
+
+    app.library.prune_torbox_torrent(torrent).unwrap();
+    assert_eq!(app.place(&id).unwrap(), here);
+    // A download goes on with the same file or not at all.
+    assert_eq!(app.place_of_id(&id), None);
+}
+
 /// Reads until the server says the film is gone.
 fn is_told_it_is_gone(d: &mut ProtocolDemuxer) {
     let t = Instant::now();
