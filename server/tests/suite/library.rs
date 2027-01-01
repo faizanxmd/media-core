@@ -682,24 +682,26 @@ fn a_film_saved_here_plays_while_torbox_is_out_of_reach() {
     };
     let mut d = ProtocolDemuxer::open(&s.core.url(&id), opts(KEY)).unwrap();
     let before = read(&mut d);
+    // Its index stands in the second piece, and only a piece that has all arrived is kept.
+    let key = server::torbox::cache_key(&format!("torbox:{HASH_A}:3:{CLOUD_SIZE}")).unwrap();
+    let cache = s.core.app().cache.clone().unwrap();
+    wait_until("its index saved", 10, || {
+        cache.cached_bytes(&key) >= 2 * (256 << 10)
+    });
     drop(d);
     wait_until("the film let go", 5, || {
         s.core.app().activity.all_sessions().is_empty()
     });
-    let key = server::torbox::cache_key(&format!("torbox:{HASH_A}:3:{CLOUD_SIZE}")).unwrap();
-    let cache = s.core.app().cache.clone().unwrap();
     assert!(cache.wait_closed(&key, Duration::from_secs(5)));
     s.http.shutdown();
     s.core.shutdown();
 
     let state = s.state.clone();
-    let nobody = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let nowhere = nobody.local_addr().unwrap();
-    drop(nobody);
+
     let core = s.lib.serve_with(move |c: &mut Config| {
         c.state = Some(state);
         c.torbox_key = Some("made-up-torbox-key".into());
-        c.torbox_api_base = Some(format!("http://{nowhere}"));
+        c.torbox_api_base = Some("http://127.0.0.1:1".into());
         c.cache = CacheSettings {
             min_free_bytes: 0,
             ..CacheSettings::default()
