@@ -746,6 +746,16 @@ impl Library {
         titles_of_kind(&*self.read()?, kind)
     }
 
+    /// The `identity_key` of a file at TorBox.
+    pub fn torbox_identity(&self, torrent_id: u64, file_id: u64) -> Result<Option<String>> {
+        let sql = "SELECT f.identity_key FROM storage_locations l JOIN files f ON f.id = l.file_id
+                   WHERE l.kind = 'torbox_remote' AND l.torbox_torrent_id = ?1
+                     AND l.torbox_file_id = ?2 AND f.identity_key LIKE 'torbox:%'
+                   ORDER BY l.available DESC LIMIT 1";
+        let asked = params![torrent_id as i64, file_id as i64];
+        Ok(self.lock().query_row(sql, asked, |r| r.get(0)).optional()?)
+    }
+
     /// The file a TorBox `(torrent id, file id)` currently holds.
     pub fn cloud_file(&self, torrent_id: u64, file_id: u64) -> Result<Option<CloudFile>> {
         let c = self.lock();

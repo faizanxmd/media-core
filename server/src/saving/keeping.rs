@@ -160,7 +160,7 @@ impl Keeper {
     }
 
     fn open(&self, (torrent, file): (u64, u64), keep: &mut Keep) {
-        match self.torbox.open(torrent, file, Who::Keeping) {
+        match self.torbox.open(torrent, file, None, Who::Keeping) {
             Ok(Bytes {
                 src,
                 stored: Some(stored),

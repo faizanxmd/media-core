@@ -17,11 +17,26 @@ const IN_MEMORY: usize = 96 << 20;
 /// before, and may leave; the film itself carries on when TorBox does.
 const PATIENCE: Duration = Duration::from_secs(120);
 
+/// How long someone waits for TorBox to give a link to a film that is partly saved here. After
+/// that it plays from what is saved, and the link may come later.
+const LINK_PATIENCE: Duration = Duration::from_secs(3);
+
 /// What tells a film from every other, whatever its id in the account is today.
 pub struct Identity {
     /// Of its torrent, in lower case.
     pub hash: String,
     pub size: u64,
+}
+
+impl Identity {
+    /// From the library's name for the file (`torbox:<hash>:<file>:<size>`).
+    pub fn of(identity_key: &str) -> Option<Identity> {
+        let mut parts = identity_key.strip_prefix("torbox:")?.split(':');
+        let (hash, _, size) = (parts.next()?, parts.next()?, parts.next()?);
+        let size = size.parse().ok().filter(|&s| s > 0)?;
+        let hash = hash.to_string();
+        Some(Identity { hash, size })
+    }
 }
 
 impl TorBox {
@@ -39,14 +54,24 @@ impl TorBox {
         Some((Identity { hash, size: f.size }, name))
     }
 
-    pub fn open(&self, torrent: u64, file: u64, who: Who) -> Result<Bytes> {
-        let identity = self.file(torrent, file).map(|(identity, _)| identity);
+    /// `known`: its identity, when the library has it. TorBox needn't be asked for that then.
+    pub fn open(
+        &self,
+        torrent: u64,
+        file: u64,
+        known: Option<Identity>,
+        who: Who,
+    ) -> Result<Bytes> {
+        let listed = || self.file(torrent, file).map(|(identity, _)| identity);
+        let identity = known.or_else(listed);
         self.open_known(torrent, file, identity, who)
     }
 
     /// Opens a file for reading. One whose identity is known is kept in the Film Store and
     /// shared by everyone who reads it, so each byte comes once. Any other, or without a
     /// Film Store, this reader has to itself, in memory.
+    ///
+    /// While TorBox can't be reached, a film whose beginning is saved here opens all the same.
     pub fn open_known(
         &self,
         torrent: u64,
@@ -54,9 +79,6 @@ impl TorBox {
         identity: Option<Identity>,
         who: Who,
     ) -> Result<Bytes> {
-        let link = self.account.link(torrent, file);
-        let link =
-            link.map_err(|(NoLink::OutOfReach(why) | NoLink::Refused(why))| Error::Refused(why))?;
         let account = self.account.clone();
         let renew = Renew(Arc::new(move || {
             account.new_link(torrent, file).map_err(|no| match no {
@@ -72,16 +94,47 @@ impl TorBox {
         };
         let known = identity.filter(|i| !i.hash.is_empty() && i.size > 0);
         let (Some(store), Some(i)) = (&self.store, known) else {
-            let src = streaming::open(&link, how)?;
+            let src = streaming::open(&self.account.link(torrent, file)?, how)?;
             src.reads_as(who);
             return Ok(Bytes { src, stored: None });
         };
         let key = stored_as(&i.hash, file);
-        let film = store.open(CacheKey::new(key.clone(), i.size), &link, how)?;
+        let cached = CacheKey::new(key.clone(), i.size);
+        let link = match store.cached_bytes(&cached) {
+            0 => self.account.link(torrent, file),
+            _ => self.link_soon(torrent, file),
+        };
+        let film = match link {
+            Ok(link) => store.open(cached, &link, how)?,
+            Err(NoLink::OutOfReach(why)) => {
+                store.open_saved(cached, how)?.ok_or(Error::Refused(why))?
+            }
+            Err(no) => return Err(no.into()),
+        };
         Ok(Bytes {
             src: film.reader(who),
             stored: Some(Stored { file: film, key }),
         })
+    }
+
+    /// The link, if TorBox gives it within `LINK_PATIENCE`.
+    fn link_soon(&self, torrent: u64, file: u64) -> std::result::Result<String, NoLink> {
+        let (tell, answer) = std::sync::mpsc::channel();
+        let account = self.account.clone();
+        let asking = std::thread::Builder::new().name("torbox-link".into());
+        let asked = asking.spawn(move || tell.send(account.link(torrent, file)));
+        if let Err(e) = asked {
+            return Err(NoLink::OutOfReach(e.to_string()));
+        }
+        let late = |_| Err(NoLink::OutOfReach("TorBox didn't answer in time".into()));
+        answer.recv_timeout(LINK_PATIENCE).unwrap_or_else(late)
+    }
+}
+
+impl From<NoLink> for Error {
+    fn from(no: NoLink) -> Error {
+        let (NoLink::OutOfReach(why) | NoLink::Refused(why)) = no;
+        Error::Refused(why)
     }
 }
 
@@ -92,10 +145,9 @@ fn stored_as(hash: &str, file: impl std::fmt::Display) -> String {
 /// What a film's bytes are stored under, from the library's name for the file
 /// (`torbox:<hash>:<file>:<size>`).
 pub fn cache_key(identity_key: &str) -> Option<CacheKey> {
-    let mut parts = identity_key.strip_prefix("torbox:")?.split(':');
-    let (hash, file, size) = (parts.next()?, parts.next()?, parts.next()?);
-    let size = size.parse().ok().filter(|&s| s > 0)?;
-    Some(CacheKey::new(stored_as(hash, file), size))
+    let Identity { hash, size } = Identity::of(identity_key)?;
+    let file = identity_key.split(':').nth(2)?;
+    Some(CacheKey::new(stored_as(&hash, file), size))
 }
 
 /// The id a film goes by before the library knows it.

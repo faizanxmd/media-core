@@ -700,6 +700,50 @@ fn cache_switched_off_still_plays_straight_from_torbox() {
 
 /// The worker makes strips for library films and, through the cache, for indexed TorBox
 /// films; the apps get them, and the worker stands aside while anything plays.
+/// The server starts again while the internet is out: TorBox can't even say what it has.
+#[test]
+fn a_film_saved_here_plays_while_torbox_is_out_of_reach() {
+    let s = setup(true, |_| {});
+    let id = cloud_film(&s).s("id").to_string();
+    let read = |d: &mut ProtocolDemuxer| -> Vec<(shared::Us, usize)> {
+        let some = (0..50).map(|_| d.read().unwrap());
+        some.map(|p| (p.pts, p.data.len())).collect()
+    };
+    let mut d = ProtocolDemuxer::open(&s.core.url(&id), opts(KEY)).unwrap();
+    let before = read(&mut d);
+    // Its index stands in the second piece, and only a piece that has all arrived is kept.
+    let app = s.core.app();
+    let place = app.place(&id).unwrap();
+    let all = app.open(&place, shared::bytes::Who::Watching).unwrap();
+    let (mut at, mut buf) = (0, vec![0; 64 << 10]);
+    while at < 2 * (256 << 10) {
+        at += all.src.read_at(at, &mut buf).unwrap() as u64;
+    }
+    drop(all);
+    drop(d);
+    wait_until("the film let go", 5, || {
+        s.core.app().activity.all_sessions().is_empty()
+    });
+    let key = server::torbox::cache_key(&format!("torbox:{HASH_A}:3:{CLOUD_SIZE}")).unwrap();
+    let cache = s.core.app().cache.clone().unwrap();
+    assert!(cache.wait_closed(&key, Duration::from_secs(5)));
+    s.http.shutdown();
+    s.core.shutdown();
+
+    let state = s.state.clone();
+    let core = s.lib.serve_with(move |c: &mut Config| {
+        c.state = Some(state);
+        c.torbox_key = Some("made-up-torbox-key".into());
+        c.torbox_api_base = Some("http://127.0.0.1:1".into());
+        c.cache = CacheSettings {
+            min_free_bytes: 0,
+            ..CacheSettings::default()
+        };
+    });
+    let mut d = ProtocolDemuxer::open(&core.url(&id), opts(KEY)).unwrap();
+    assert_eq!(read(&mut d), before);
+}
+
 #[test]
 fn scrub_strips_for_library_and_cloud_files() {
     let _ffmpeg = util::uses_ffmpeg();
