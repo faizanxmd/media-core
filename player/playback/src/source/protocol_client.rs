@@ -489,7 +489,8 @@ impl ProtocolDemuxer {
             // The same file, or the packets' track numbers would mean something else.
             if let Some(what) = changed(&self.manifest, &info) {
                 let _ = sock.shutdown(Shutdown::Both);
-                return Err(Error::malformed(format!(
+                // Nothing is wrong with either: opened afresh, the film that is there plays.
+                return Err(Error::Refused(format!(
                     "the file changed on the server ({what})"
                 )));
             }

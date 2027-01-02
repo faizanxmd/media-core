@@ -94,9 +94,13 @@ impl Drop for StoredNote {
 }
 
 impl App {
-    /// Where the film `what` names is: an id (`place_of_id`), or a path inside the library.
+    /// Where to play the film `what` names from: an id (`place_of_id`), or a path inside the
+    /// library. The id of a deleted copy means the title's other copy: an app may have had it
+    /// open before.
     pub fn place(&self, what: &str) -> Result<Place> {
-        match self.place_of_id(what.trim_start_matches('/')) {
+        let id = what.trim_start_matches('/');
+        let other = || self.library.other_copy(id).ok().flatten();
+        match self.place_of_id(id).or_else(|| self.place_of_id(&other()?)) {
             Some(p) => Ok(p),
             None => self.in_library(what).map(Place::Disk),
         }

@@ -6,6 +6,7 @@
 - A film that is deleted while you watch it says so. Now and then it said that the server had closed the connection.
 - A wide film in a 16:9 file at TorBox shows the shape of its picture, like 2.39, not the 1.78 of the file with its black bars. The server measures each film once, while nobody watches. The apps also show the right shape for DVDs.
 - Titles whose logo TMDB only has as an SVG show it in the apps.
+- Pressing Play just after a film or episode was swapped for another copy plays the new copy. It used to say that the video couldn't be found until the page was opened again.
 - Web Manager: a title's page is a size smaller and says more: what it is about, its cast, genres, age rating, TMDB score, codec and subtitles. A season shows its episodes with pictures, dates and descriptions. The bar at the top of every page is a little slimmer.
 - Dolby Digital Plus with Atmos is recognised from the sound itself, so it goes to a TV or receiver that takes it as Atmos, and is labelled so when the track's name doesn't say it. The server reads each file on its disk again once for it.
 - A film goes on by itself after the internet or the server was away for up to five minutes, like while a router restarts. The player used to give up after 20 seconds. A film that hasn't started yet still says so after 20.
