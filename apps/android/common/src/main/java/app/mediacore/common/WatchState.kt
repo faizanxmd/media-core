@@ -28,6 +28,7 @@ open class WatchState<S : Any> {
     var sub by mutableStateOf("") // year, or "S1, E2 · Its title"
     var cover by mutableStateOf<String?>(null)
     var outage by mutableStateOf<String?>(null) // TorBox doesn't answer: how much film is saved, shown with the title
+    var heavy by mutableStateOf(false) // loading because the film is too heavy for the connection
     var offer by mutableStateOf<Offer?>(null)
     var nextLeft by mutableLongStateOf(0L) // ms until the next episode starts by itself
     var hasNext by mutableStateOf(false)
@@ -37,6 +38,9 @@ open class WatchState<S : Any> {
     var episodes by mutableStateOf<List<TrackOption>>(emptyList())
     var thumbs: ThumbStore? = null // scrub pictures
 }
+
+/** What to say while a film too heavy for the connection loads. */
+const val HEAVY_NOTE = "This film is a bit heavy for your connection · Loading more so it plays smoothly"
 
 /** The next episode starts by itself after this long on its card. */
 const val NEXT_COUNTDOWN_MS = 10_000L

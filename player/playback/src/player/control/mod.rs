@@ -90,9 +90,11 @@ struct Ctl {
     stalls: VecDeque<Instant>,
     /// The network is failing under the loader (it keeps trying): the first error.
     trouble: Option<Error>,
-    /// The app was told of network trouble, and that the film is late at the server.
+    /// The app was told of network trouble, that the film is late at the server, and that it is
+    /// too heavy for the network.
     trouble_shown: bool,
     late_shown: bool,
+    heavy_shown: bool,
     /// What the app heard last of an outage: up to where the film is saved.
     outage_shown: Option<Us>,
     /// When whoever sends the film last heard what is on screen, and whether it moved then.

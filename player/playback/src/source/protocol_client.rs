@@ -290,6 +290,9 @@ impl ByteSource for ProtocolSource {
     fn reserve(&self, from: Us) -> Option<Us> {
         self.lock().coming.reserve(from)
     }
+    fn too_heavy(&self, from: Us) -> bool {
+        self.lock().coming.too_heavy(from)
+    }
     fn viewer_at(&self, at: Us, moving: bool) {
         if self.lock().wants_viewer {
             self.advise(&ClientMsg::ViewerAt { at, moving });
