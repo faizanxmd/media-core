@@ -1,20 +1,17 @@
-package app.mediacore
+package app.mediacore.common
 
 import androidx.annotation.OptIn
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
-import app.mediacore.common.Api
-import app.mediacore.common.HEAVY_NOTE
-import app.mediacore.common.Mode
 import app.mediacore.player.CorePlayer
 
 /**
- * What the TV says while the film isn't moving: nothing at first, then a turning ring, then a calm line under it.
+ * What the TV and the phone say while the film isn't moving: nothing at first, then a turning ring, then a calm line under it.
  * It names the network only when the player knows it is the network, and the internet only on the server's word.
  * What was really shown, and for how long, goes into the player's record for the Journal.
  */
 @OptIn(UnstableApi::class)
-class Waiting(private val player: CorePlayer, private val st: PlayerState) {
+internal class Waiting(private val player: CorePlayer, private val st: WatchState<*>) {
     private var stuckSince = 0L // when loading, or a silent freeze, began
     private var movedAt = 0L // the last seek or skip: loading after it is quiet, then a ring, then a line
     private var lastPos = -1L
@@ -28,11 +25,13 @@ class Waiting(private val player: CorePlayer, private val st: PlayerState) {
     private var lineKind: String? = null
     private var freezeSince = 0L
 
-    /** Whether to show the ring now. The line goes to [PlayerState.stallNote]. */
+    /** Whether to show the ring now. The line goes to [WatchState.stallNote]. */
     fun look(now: Long, retrying: Boolean): Boolean {
         val pos = player.currentPosition
         val loading = player.playbackState == Player.STATE_BUFFERING
-        val watching = st.firstFrame && player.playWhenReady && st.mode != Mode.Scrub && st.error == null
+        // while a call or another app has the sound, the film stands still on purpose
+        val held = player.playbackSuppressionReason != Player.PLAYBACK_SUPPRESSION_REASON_NONE
+        val watching = st.firstFrame && player.playWhenReady && !held && st.mode != Mode.Scrub && st.error == null
 
         // the player says it plays, but the clock stands still (it recovers a stalled decoder by itself)
         if (!watching || player.playbackState != Player.STATE_READY || pos != lastPos) {

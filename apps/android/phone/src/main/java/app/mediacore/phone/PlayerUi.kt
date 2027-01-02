@@ -42,6 +42,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -61,7 +62,6 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import app.mediacore.common.HEAVY_NOTE
 import app.mediacore.common.Mode
 import app.mediacore.common.Offer
 import app.mediacore.common.PlayError
@@ -99,8 +99,8 @@ fun PlayerOverlay(st: PlayerState, a: PlayerActions, onChrome: (Boolean) -> Unit
             }
         }
 
-        // Quiet spinner when buffering with controls hidden.
-        QuietLoading(st.firstFrame && st.buffering && st.error == null && !chrome, st.heavy, Modifier.align(Alignment.Center))
+        // With the controls up, Play turns instead, and the note stands under the title.
+        QuietLoading(st.firstFrame && st.buffering && st.error == null && st.mode != Mode.Scrub, chrome, st.stallNote, Modifier.align(Alignment.Center), a)
 
         SeekFeedback(st)
 
@@ -215,17 +215,18 @@ private fun BoxScope.SeekFeedback(st: PlayerState) {
     }
 }
 
-/** Shows only if buffering lasts past a brief beat. */
+/** Shows only if buffering lasts past a brief beat. [chrome]: the controls show it themselves. */
 @Composable
-private fun QuietLoading(on: Boolean, heavy: Boolean, modifier: Modifier) {
+private fun QuietLoading(on: Boolean, chrome: Boolean, note: String?, modifier: Modifier, a: PlayerActions) {
     var show by remember { mutableStateOf(false) }
     LaunchedEffect(on) {
         show = false
         if (on) { delay(500); show = true }
     }
-    if (on && show) Column(modifier, horizontalAlignment = Alignment.CenterHorizontally) {
+    SideEffect { a.loadingVisible(on && show, note != null) }
+    if (on && show && !chrome) Column(modifier, horizontalAlignment = Alignment.CenterHorizontally) {
         LoadingRing(size = 34.dp)
-        if (heavy) Text(HEAVY_NOTE, style = Type.Small, textAlign = TextAlign.Center, modifier = Modifier.padding(top = 14.dp, start = 32.dp, end = 32.dp))
+        if (note != null) Text(note, style = Type.Small, textAlign = TextAlign.Center, modifier = Modifier.padding(top = 14.dp, start = 32.dp, end = 32.dp))
     }
 }
 
@@ -278,7 +279,7 @@ private fun Controls(st: PlayerState, a: PlayerActions) {
                     if (st.episodes.size > 1 && st.sub.isNotEmpty()) {
                         Text(st.sub, style = Type.Small, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
-                    st.outage?.let { Text(it, style = Type.Small, maxLines = 1) }
+                    (st.stallNote ?: st.outage)?.let { Text(it, style = Type.Small, maxLines = 2) }
                 }
                 Row(Modifier.fillMaxWidth().padding(top = 5.dp), horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.CenterVertically) {
                     if (left) ThumbPlay(st, a, dragging)

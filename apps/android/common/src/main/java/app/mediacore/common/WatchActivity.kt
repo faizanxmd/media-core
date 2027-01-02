@@ -67,6 +67,7 @@ abstract class WatchActivity<S : Any>(
 
     protected lateinit var player: CorePlayer
         private set
+    private lateinit var waiting: Waiting
     protected lateinit var film: PlayerView
         private set
     protected var released = false
@@ -135,6 +136,8 @@ abstract class WatchActivity<S : Any>(
         st.thumbs = ThumbStore(this, scope)
         player = CorePlayer(this, Opening::authLines)
         player.onDiagnostics = { report -> Api.diag(device.lowercase(), appVersion, report) }
+        player.uiTelemetryEnabled = true
+        waiting = Waiting(player, st)
         player.addListener(listener)
         val root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
         film = filmView()
@@ -229,7 +232,8 @@ abstract class WatchActivity<S : Any>(
     }
 
     /** Something on screen moves: look four times a second instead of once. */
-    protected open fun busy() = st.mode != Mode.Hidden || st.offer != null || st.buffering
+    private fun busy() =
+        st.mode != Mode.Hidden || st.offer != null || st.buffering || waiting.busy(SystemClock.elapsedRealtime())
 
     protected open fun refresh() {
         val now = SystemClock.elapsedRealtime()
@@ -238,8 +242,7 @@ abstract class WatchActivity<S : Any>(
         if (dur != st.dur) st.dur = dur
         st.playing = player.playWhenReady
         st.hasNext = player.hasNextMediaItem()
-        st.buffering = waiting(now)
-        st.heavy = st.buffering && player.tooHeavy
+        st.buffering = waiting.look(now, retrying)
         st.outage = if (st.mode == Mode.Full) player.outageNote(player.currentPosition) else null
         // with nothing on screen that shows it, the clock isn't written: Compose stays idle over the film
         if (st.mode != Mode.Hidden || st.skipped != 0 || st.pos == 0L) {
@@ -264,8 +267,9 @@ abstract class WatchActivity<S : Any>(
         else if (now - playingSince > 5_000L) retries = 0
     }
 
-    /** Whether to show that the film is loading. */
-    protected open fun waiting(now: Long): Boolean = retrying || player.playbackState == Player.STATE_BUFFERING
+    override fun loadingVisible(visible: Boolean, hasNote: Boolean) {
+        if (watching) waiting.shown(visible, hasNote, SystemClock.elapsedRealtime())
+    }
 
     protected fun duration(): Long = player.duration.takeIf { it != C.TIME_UNSET && it > 0 } ?: 0
 
@@ -297,8 +301,10 @@ abstract class WatchActivity<S : Any>(
     }
 
     /** The film is about to jump to [to]. */
-    protected open fun moving(to: Long, exact: Boolean) {
-        jump = Jump(to, exact, SystemClock.elapsedRealtime())
+    private fun moving(to: Long, exact: Boolean) {
+        val now = SystemClock.elapsedRealtime()
+        jump = Jump(to, exact, now)
+        waiting.moved(to, now)
         st.pos = to
     }
 
@@ -586,6 +592,7 @@ abstract class WatchActivity<S : Any>(
         st.title = title
         st.sub = sub
         st.cover = Api.img(j.optJSONObject("meta")?.optString("backdrop"), "w1280") ?: still(j, "w780")
+        waiting.reset()
         st.thumbs?.load(j.optString("id"), j.optInt("thumbs"), eager = !Api.away, partial = j.optBoolean("thumbs_partial"))
         buildEpisodes()
     }
@@ -618,8 +625,7 @@ abstract class WatchActivity<S : Any>(
     private var retries = 0
     private var playingSince = 0L
     /** The connection was lost, and the player is about to try again by itself. */
-    protected var retrying = false
-        private set
+    private var retrying = false
     private val retryLater = Runnable { if (watching && st.error == null) player.prepare() }
 
     private val listener = object : Player.Listener {
