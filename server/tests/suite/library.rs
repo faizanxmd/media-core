@@ -397,6 +397,8 @@ fn a_deleted_film_stops_playing_and_takes_what_was_stored_along() {
     let app = s.core.app();
     let id = cloud_film(&s).s("id").to_string();
     let film = app.library.by_app_id(&id).unwrap().unwrap().file.unwrap();
+    // The other film in the account may have been looked into: what that left stays.
+    let stored = server::torbox::cache_key(&format!("torbox:{HASH_A}:3:{CLOUD_SIZE}")).unwrap();
     let report = format!(r#"{{"id":"{id}","pos":600000,"dur":6000000}}"#);
     assert_eq!(
         post_json(s.api(), "/api/v1/progress", Some(KEY), &report).status,
@@ -409,7 +411,7 @@ fn a_deleted_film_stops_playing_and_takes_what_was_stored_along() {
     local.read().unwrap();
     // Nothing is asked of this one: it is paused, or its page is open.
     let mut idle = ProtocolDemuxer::open(&s.core.url(&id), opts(KEY)).unwrap();
-    wait_until("something stored", 10, || cache.disk_usage() > 0);
+    wait_until("something stored", 10, || cache.cached_bytes(&stored) > 0);
 
     let gone = format!(r#"{{"id":"{id}"}}"#);
     let r = post_json(s.api(), "/api/library/delete", Some(ADMIN), &gone);
@@ -417,7 +419,7 @@ fn a_deleted_film_stops_playing_and_takes_what_was_stored_along() {
     is_told_it_is_gone(&mut cloud);
     is_told_it_is_gone(&mut idle);
     // Its viewers don't have to leave for its files to go.
-    wait_until("its files gone", 10, || cache.disk_usage() == 0);
+    wait_until("its files gone", 10, || cache.cached_bytes(&stored) == 0);
     assert_eq!(app.activity.all_sessions().len(), 1, "the other plays on");
     let kept = app.library.watch_state("default", &film.edition_id);
     assert_eq!(kept.unwrap().unwrap().pos_ms, 600_000);
