@@ -28,6 +28,8 @@ const BURSTS: usize = 6;
 
 /// How far ahead heavy scenes count.
 const LOOK_AHEAD: f64 = 120.0;
+/// A film is too heavy when this many seconds of it, together, are.
+const A_WHILE: f64 = 60.0;
 /// The network won't always be as fast as it was.
 const SAFE: f64 = 0.95;
 /// In hand on top of what is needed.
@@ -244,6 +246,17 @@ impl Coming {
         let until = weight.second_at(here + most.min(speed * LONGEST_WAIT));
         Some(Us::from_secs_f64(until - from + SPARE))
     }
+
+    /// Not just a scene but the next minute needs more than the network brings: however much is
+    /// in hand, the film stops now and then. False when that isn't known.
+    pub fn too_heavy(&self, from: Us) -> bool {
+        let (Some(weight), Some(speed)) = (&self.weight, self.speed()) else {
+            return false;
+        };
+        let from = from.secs_f64();
+        let needs = weight.bytes_before(from + A_WHILE) - weight.bytes_before(from);
+        needs * self.share.known() > speed * A_WHILE
+    }
 }
 
 #[cfg(test)]
@@ -328,6 +341,20 @@ mod tests {
             coming.packet(n << 20, 3 << 18);
         }
         assert_eq!(coming.reserve(Us::ZERO), Some(Us::ZERO));
+    }
+
+    #[test]
+    fn a_film_is_too_heavy_when_more_than_a_scene_of_it_is() {
+        assert!(film(60.0, |_| 75.0).too_heavy(Us::from_secs(30)));
+        assert!(!film(90.0, |_| 75.0).too_heavy(Us::from_secs(30)));
+        // Twenty seconds are got over by waiting once.
+        let scene = |s| if (30..50).contains(&s) { 120.0 } else { 60.0 };
+        assert!(!film(90.0, scene).too_heavy(Us::from_secs(30)));
+        // The last moments, and a speed nobody knows yet.
+        assert!(!film(60.0, |_| 75.0).too_heavy(Us::from_secs(590)));
+        let mut no_speed = film(60.0, |_| 75.0);
+        no_speed.speed.watched = 1.0;
+        assert!(!no_speed.too_heavy(Us::ZERO));
     }
 
     /// What is known after each half second in `mbps`.

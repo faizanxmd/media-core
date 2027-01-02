@@ -4,6 +4,7 @@ import androidx.annotation.OptIn
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import app.mediacore.common.Api
+import app.mediacore.common.HEAVY_NOTE
 import app.mediacore.common.Mode
 import app.mediacore.player.CorePlayer
 
@@ -55,6 +56,7 @@ class Waiting(private val player: CorePlayer, private val st: PlayerState) {
                 player.networkTrouble && long -> say("unreachable", "Can't reach ${Api.name} · Retrying…")
                 player.networkTrouble -> say("reconnecting", "Reconnecting to ${Api.name}…")
                 player.filmLate -> say("film_late", "Waiting for the internet · Still trying…")
+                player.tooHeavy -> say("too_heavy", HEAVY_NOTE)
                 moving -> say(null, null) // a big 4K file can take a moment to land: no reason to blame the connection
                 frozen -> if (long) say("recovering", "Still recovering playback…") else say(null, null)
                 long -> say("loading", "Still loading…")

@@ -33,12 +33,14 @@ pub fn event(e: &Event) -> Option<(i32, String)> {
         Event::Network {
             trouble,
             film_late,
+            too_heavy,
             saved_until,
         } => (
             6,
             vec![
                 ("trouble", (*trouble).into()),
                 ("film_late", (*film_late).into()),
+                ("too_heavy", (*too_heavy).into()),
                 ("saved_until_ms", saved_until.map(|t| t.ms()).into()),
             ],
         ),
@@ -188,6 +190,7 @@ mod tests {
         let trouble = Event::Network {
             trouble: false,
             film_late: true,
+            too_heavy: false,
             saved_until: Some(Us::from_secs(90)),
         };
         let changed = Event::TracksChanged {
@@ -206,7 +209,7 @@ mod tests {
                 trouble,
                 (
                     6,
-                    r#"{"trouble":false,"film_late":true,"saved_until_ms":90000}"#,
+                    r#"{"trouble":false,"film_late":true,"too_heavy":false,"saved_until_ms":90000}"#,
                 ),
             ),
             (changed, (8, r#"{"audio":2,"text":null}"#)),
