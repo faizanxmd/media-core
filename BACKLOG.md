@@ -6,10 +6,7 @@ When a new bug, roughness, or idea comes up in any thread, add it here instead o
 
 ## Bugs
 
-- [ ] **Player buffering amplifies brief network hiccups (`Coming::reserve`)**:
-  - High-bitrate 4K streams over a 100 Mbps link can stall for 8–11s after a 1–2s opening hiccup (slow opening poisons the speed estimate used for refill).
-  - Startup can stay stuck for 15s+ with 24s+ already buffered when `Coming::reserve()` projects a heavy upcoming scene over the next 2 minutes.
-  - Fix: cap/soften `Coming::reserve()` so a healthy buffer is never held hostage, and separate brief hiccups from sustained slow delivery.
+- [ ] *(None known right now.)*
 
 ## Maintainability & diagnostics
 

@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- A big film that starts slowly for a second or two goes on sooner. The player took that moment for the speed of the network, and then waited 8 to 11 seconds for far more film than it needed. It also never waits for more than 10 seconds of film any more.
 - A big film from TorBox freezes less when each connection to it is slow. All four connections TorBox allows now work at once as soon as three would bring less than the film needs, instead of only after it has fallen behind.
 - Seasons and episodes streamed from TorBox get their names, pictures, dates and descriptions from TMDB, within moments of being added. Before, only the series itself did, and its episodes were "Episode 1", "Episode 2" with the same picture. Those already in your library are filled in when the server starts.
 - A film that is deleted while you watch it says so. Now and then it said that the server had closed the connection.
