@@ -24,8 +24,9 @@ class HomeSnapshot private constructor(val home: Home, val owner: Viewer, privat
             Offline.sync(owner)
             if (owner != Api.viewer()) return null
             val last = previous?.takeIf { it.owner == owner }?.answer
-            val answer = Api.getUnless("/api/v1/home", owner, last?.tag.orEmpty()) ?: return null
-            if (answer.text == last?.text || owner != Api.viewer()) return null
+            val answer = Api.getUnless("/api/v1/home", owner, last?.tag.orEmpty())
+            CrashReports.sendSoon()
+            if (answer == null || answer.text == last?.text || owner != Api.viewer()) return null
             return withContext(Dispatchers.IO) {
                 read(answer, owner).also { runCatching { cache.writeText(owner.sealHome(answer)) } }
             }

@@ -38,7 +38,7 @@ const USAGE: &str = "usage: core-engine --root <library> [--state <dir>] [--devi
   --open             this computer may come in without a key
   --tailnet-admin    Tailscale devices may use the management site (never the video)
   -V, --version      print version and exit
-core-engine diag [--http addr:port] [--json | --scenario <attempt>]
+core-engine diag [--http addr:port] [--json | --scenario <attempt> | --crashes]
                      recent playback attempts, a line each (CORE_ENGINE_TOKEN for a key);
                      --scenario: one attempt as a replay for player/playback/tests/scenarios
 
@@ -52,15 +52,17 @@ fn usage() -> ! {
 }
 
 /// `core-engine diag [--http addr:port] [--json]`: the playback attempts the server on this
-/// computer knows of, a line each (`CORE_ENGINE_TOKEN` when it needs a key).
+/// computer knows of, a line each, or with `--crashes` the apps' crashes (`CORE_ENGINE_TOKEN` when it needs a key).
 fn diag(mut args: impl Iterator<Item = String>) -> ! {
     let mut addr = "127.0.0.1:8790".to_string();
     let mut raw = false;
     let mut scenario = None;
+    let mut crashes = false;
     while let Some(a) = args.next() {
         match a.as_str() {
             "--http" => addr = args.next().unwrap_or_else(|| usage()),
             "--json" => raw = true,
+            "--crashes" => crashes = true,
             "--scenario" => scenario = Some(args.next().unwrap_or_else(|| usage())),
             _ => usage(),
         }
@@ -68,7 +70,8 @@ fn diag(mut args: impl Iterator<Item = String>) -> ! {
     let token = std::env::var("CORE_ENGINE_TOKEN")
         .ok()
         .filter(|t| !t.is_empty());
-    match telling::ask_server(&addr, token.as_deref()) {
+    let what = if crashes { "crashes" } else { "plays" };
+    match telling::ask_server(&addr, token.as_deref(), what) {
         Ok(v) if scenario.is_some() => {
             let id = scenario.unwrap_or_default();
             match telling::scenario(&v, &id) {
@@ -79,6 +82,7 @@ fn diag(mut args: impl Iterator<Item = String>) -> ! {
                 }
             }
         }
+        Ok(v) if crashes && !raw => print!("{}", telling::crashes(&v)),
         Ok(v) if raw => println!("{}", v.to_json()),
         Ok(v) => print!("{}", telling::summary(&v)),
         Err(e) => {

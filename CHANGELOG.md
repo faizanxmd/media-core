@@ -13,6 +13,7 @@
 - Dolby Digital Plus with Atmos is recognised from the sound itself, so it goes to a TV or receiver that takes it as Atmos, and is labelled so when the track's name doesn't say it. The server reads each file on its disk again once for it.
 - A film goes on by itself after the internet or the server was away for up to five minutes, like while a router restarts. The player used to give up after 20 seconds. A film that hasn't started yet still says so after 20.
 - TV and phone: films keep an even rhythm from wherever they start. On a TV that says it refreshes 60 times a second but does so 59.94 times, a film could stutter until the next skip, several times a second.
+- When the TV, phone or Mac app crashes, the server learns why the next time the app opens, and lists it under Problems. On Android 11 and later that includes freezes, running out of memory and crashes in native code. `core-engine diag --crashes` prints the stacks. Nothing leaves your server.
 - Films and episodes whose sound is stamped unevenly in the file play smoothly. The picture used to jump by a frame or two at each uneven spot, up to 40 times a minute in one series.
 - TV: the first card of a row on Home is no longer cut off at the left when the row is longer than the screen, as with five titles in Continue watching.
 

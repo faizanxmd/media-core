@@ -92,6 +92,7 @@ pub const DOORS: &[Door] = &[
     post("/api/v1/progress", Paired, watching::progress),
     post("/api/v1/watched", Paired, watching::watched),
     post("/api/v1/diag", Paired, watching::report),
+    post("/api/v1/crash", Paired, watching::crash),
     get("/api/v1/stream/{id}", PairedAtHome, watching::stream),
     get("/api/v1/stream/{id}/{name}", PairedAtHome, watching::stream),
     get("/api/v1/sub/{id}/{n}", PairedAtHome, watching::subtitles),
@@ -137,6 +138,7 @@ pub const DOORS: &[Door] = &[
     // What the Journal says
     get("/api/v2/journal/problems", Admin, health::problems),
     post("/api/v2/journal/problems/clear", Admin, health::problems_clear),
+    get("/api/v2/journal/crashes", Admin, health::crashes),
     get("/api/v2/journal/plays", Admin, health::plays),
     get("/api/v2/journal/health", Admin, health::plays_health),
     get("/api/v2/journal/attempts", Admin, health::attempts),

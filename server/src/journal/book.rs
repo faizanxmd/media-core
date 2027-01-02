@@ -6,7 +6,7 @@
 //! counted too. Old lines go by themselves; deleting waits for the database and says whether
 //! it worked.
 
-use super::{health, lock, problems, snapshots, today};
+use super::{crashes, health, lock, problems, snapshots, today};
 use rusqlite::{Connection, OpenFlags, Params, Row};
 use shared::json::{self, Value};
 use std::path::{Path, PathBuf};
@@ -215,7 +215,7 @@ impl Book {
         Ok(())
     }
 
-    /// Deletes every play kept, lines still queued included. Err: the database didn't say it did.
+    /// Deletes every play and crash kept, lines still queued included. Err: the database didn't say it did.
     pub fn delete_plays(&self) -> Result<(), String> {
         if !self.is_open() {
             // A database that can't be opened may well hold lines from before.
@@ -279,6 +279,7 @@ fn prepare(path: &Path) -> rusqlite::Result<Connection> {
     db.busy_timeout(Duration::from_secs(5))?;
     db.execute_batch(problems::TABLES)?;
     db.execute_batch(snapshots::TABLES)?;
+    db.execute_batch(crashes::TABLES)?;
     health::make_table(&db)?;
     // The score of a rule that was tried and never used, and the viewing history.
     for gone in ["shadow_prefetch", "intervals", "view_events", "prefs"] {
@@ -353,7 +354,7 @@ fn save(db: &Connection, lines: Vec<Line>, refused: &Refused) {
 
 fn delete_plays(db: &Connection) -> rusqlite::Result<()> {
     let tx = db.unchecked_transaction()?;
-    tx.execute_batch("DELETE FROM diagnostics; DELETE FROM attempts;")?;
+    tx.execute_batch("DELETE FROM diagnostics; DELETE FROM attempts; DELETE FROM crashes;")?;
     tx.commit()
 }
 
@@ -364,6 +365,8 @@ fn tidy(db: &Connection, s: &Settings) {
         let _ = db.execute(&sql, [before]);
     };
     old("diagnostics", "saved", s.plays_since());
+    let kept = 86_400 * i64::from(s.keep_diagnostics_days);
+    old("crashes", "saved", crate::unix_now() - kept);
     old(
         "attempts",
         "day",

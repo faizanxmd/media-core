@@ -5,6 +5,7 @@
 //! - [`quality`]: how a playing felt: waits, stalls, seeks.
 //! - [`telling`]: the plays as text, for `core-engine diag`.
 //! - [`health`]: weeks of playings, version by version.
+//! - [`crashes`]: apps that crashed or froze, as they told it afterwards.
 //! - [`snapshots`]: plays that outlive a restart.
 //! - [`book`]: the one place that writes to disk.
 //!
@@ -14,6 +15,7 @@
 //! Everything stays in the state folder; nothing is sent anywhere.
 
 pub mod book;
+pub mod crashes;
 pub mod health;
 pub mod link;
 pub mod plays;
@@ -24,6 +26,7 @@ mod snapshots;
 pub mod telling;
 
 use book::Book;
+use crashes::Crashes;
 use plays::Plays;
 use problems::Problems;
 use shared::json::Value;
@@ -34,6 +37,7 @@ use std::time::Instant;
 pub struct Journal {
     pub problems: Arc<Problems>,
     pub plays: Arc<Plays>,
+    crashes: Crashes,
     pub book: Arc<Book>,
 }
 
@@ -49,6 +53,7 @@ impl Journal {
         Journal {
             problems: Arc::new(problems),
             plays: Arc::new(Plays::kept_in(book.clone())),
+            crashes: Crashes::default(),
             book,
         }
     }
@@ -62,6 +67,11 @@ impl Journal {
         Ok(())
     }
 
+    /// An app tells why it stopped the last time. Err: the HTTP status, and why.
+    pub fn crashed(&self, body: &Value) -> Result<(), (u16, String)> {
+        self.crashes.take(&self.book, &self.problems, body)
+    }
+
     /// Writes down the playings that went quiet without saying how they ended; true if any.
     pub fn write_lost(&self, now: Instant) -> bool {
         let lost = self.plays.lost(now);
@@ -70,7 +80,7 @@ impl Journal {
         any
     }
 
-    /// Forgets the plays. Err: they may still be on disk.
+    /// Forgets the plays and the crashes. Err: they may still be on disk.
     pub fn forget_plays(&self) -> Result<(), String> {
         self.book.delete_plays()?;
         self.plays.clear_recent();

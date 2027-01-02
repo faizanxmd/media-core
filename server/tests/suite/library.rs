@@ -1401,11 +1401,14 @@ fn a_players_report_joins_the_servers_record_in_diagnostics() {
         (0.0, 0.0, 0.0)
     );
     // The local command's view of the same.
-    let v = server::journal::telling::ask_server(&s.api().to_string(), Some(ADMIN)).unwrap();
+    let v =
+        server::journal::telling::ask_server(&s.api().to_string(), Some(ADMIN), "plays").unwrap();
     let text = server::journal::telling::summary(&v);
     assert!(text.starts_with("LIVE   test d_tv playing"), "{text}");
     assert!(text.contains("| engine cloud_core"), "{text}");
-    assert!(server::journal::telling::ask_server(&s.api().to_string(), Some(KEY)).is_err());
+    assert!(
+        server::journal::telling::ask_server(&s.api().to_string(), Some(KEY), "plays").is_err()
+    );
 
     // Closing: the last report says how it ended, and the server closes its record.
     let last = report(true);
@@ -1465,6 +1468,29 @@ fn the_journal_is_admin_only_and_keeps_no_paths() {
         400
     );
     drop(s.lib);
+}
+
+#[test]
+fn an_apps_crash_is_taken_from_a_paired_device_and_read_by_an_admin() {
+    let s = setup(false, |_| {});
+    let a = s.api();
+    let crash = r#"{"id":"tv-1700000000000-42","at":1700000000,"platform":"tv","app_version":"2.1.2","system":"Made-up TV, Android 12","kind":"native_crash","message":"SIGSEGV","detail":"Thread core-video\n#00 pc 00001234 libcoreplayer.so"}"#;
+    let tell = |body: &str| post_json(a, "/api/v1/crash", Some(KEY), body).status;
+    assert_eq!((tell(crash), tell(crash)), (200, 200));
+    assert_eq!(tell(r#"{"id":"x","kind":"nonsense"}"#), 400);
+    let at = a.to_string();
+    let v = server::journal::telling::ask_server(&at, Some(ADMIN), "crashes").unwrap();
+    assert_eq!(v.get("crashes").unwrap().arr().len(), 1);
+    let text = server::journal::telling::crashes(&v);
+    assert!(
+        text.contains("SIGSEGV") && text.contains("libcoreplayer.so"),
+        "{text}"
+    );
+    let problems = get(a, "/api/v2/journal/problems", Some(ADMIN)).text();
+    assert!(
+        problems.contains("The TV app 2.1.2 crashed: SIGSEGV"),
+        "{problems}"
+    );
 }
 
 #[test]

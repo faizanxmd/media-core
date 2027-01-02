@@ -235,6 +235,15 @@ pub fn report(ask: &Ask) -> Answer {
     done()
 }
 
+/// Why an app crashed or froze the last time, told when it is opened again.
+pub fn crash(ask: &Ask) -> Answer {
+    if ask.req.body.len() > 256 << 10 {
+        return refuse(413, "report too large");
+    }
+    ask.app.journal.crashed(&ask.object()?)?;
+    done()
+}
+
 // The film and what goes with it.
 
 fn video_mime(ext: &str) -> &'static str {

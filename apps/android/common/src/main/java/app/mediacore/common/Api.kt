@@ -610,6 +610,18 @@ object Api {
         })
     }
 
+    /** Sends why the app stopped the last time, and waits: the HTTP status, or null without an answer. */
+    internal fun crash(report: JSONObject): Int? {
+        val address = base
+        if (address.isEmpty()) return null
+        return runCatching {
+            http.newCall(
+                Request.Builder().url("$address/api/v1/crash")
+                    .post(report.toString().toRequestBody("application/json".toMediaType())).build()
+            ).execute().use { it.code }
+        }.getOrNull()
+    }
+
     /**
      * Sends a position, fire-and-forget. [failed] runs (on OkHttp's thread) when it didn't get through for a reason
      * that may pass: no server yet, the network, a timeout, or the server busy or erroring (5xx, 408, 429). A refusal

@@ -37,7 +37,7 @@ android {
             // R8: smaller, faster code (Compose runs noticeably slower unoptimised on a weak TV)
             isMinifyEnabled = true
             isShrinkResources = true
-            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"))
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), rootProject.file("proguard-rules.pro"))
             signingConfig = signingConfigs.getByName("release")
             // test builds only: lets adb run-as push test media into the app
             isDebuggable = findProperty("debuggable") == "true"

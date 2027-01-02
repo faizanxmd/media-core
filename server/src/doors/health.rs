@@ -2,6 +2,7 @@
 
 use crate::app::App;
 use crate::doors::ask::{done, done_with, list, map, refuse, say, say_value, Answer, Ask};
+use crate::journal::crashes::{self, Crash};
 use crate::journal::{problems::Problem, Journal};
 use crate::library::folder::path_id;
 use crate::library::{self, Library, LocalTitle, StorageKind, Title, TitleKind};
@@ -256,6 +257,11 @@ pub fn problems(ask: &Ask) -> Answer {
 pub fn problems_clear(ask: &Ask) -> Answer {
     ask.app.journal.problems.clear();
     done()
+}
+
+pub fn crashes(ask: &Ask) -> Answer {
+    let crashes = crashes::list(&ask.app.journal.book);
+    list("crashes", &crashes, Crash::to_json)
 }
 
 pub fn plays(ask: &Ask) -> Answer {
