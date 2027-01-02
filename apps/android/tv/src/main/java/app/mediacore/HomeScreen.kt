@@ -20,9 +20,9 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.requiredWidth
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -505,7 +505,9 @@ private fun CardRow(
     val hi = (maxOf(firstShown + visibleSlots, col + 1)).coerceAtMost(row.cards.lastIndex)
     val x by animateFloatAsState(-shift * Px.screen, Move.slide(Move.Focus), label = "row-x")
     Box(
-        Modifier.padding(top = TITLE_TO_CARDS.px).requiredWidth((row.cards.size * step).px).graphicsLayer { translationX = x },
+        // wider than the screen it still starts at the left edge (requiredWidth would centre it, and cut the first card)
+        Modifier.padding(top = TITLE_TO_CARDS.px).wrapContentWidth(Alignment.Start, unbounded = true)
+            .width((row.cards.size * step).px).graphicsLayer { translationX = x },
     ) {
         for (i in lo..hi) {
             val c = row.cards[i]
