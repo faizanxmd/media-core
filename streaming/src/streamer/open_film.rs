@@ -404,9 +404,15 @@ mod tests {
         about(28.0);
         r.viewer_at(Us::from_secs(30), true);
         about(20.0);
+        // Nearly out of film, whether it moves or has stopped for more.
+        let short = || film.with(|f, _| f.runs_short(&f.readers[&r.id])).unwrap();
+        assert!(!short());
+        r.viewer_at(Us::from_secs(46), false);
+        assert!(short());
         // After a jump that is about another place.
         r.will_read(70 * MB);
         film.with(|f, _| f.moved(r.id, 70 * MB, 10 << 20));
         about(10.0);
+        assert!(!short());
     }
 }

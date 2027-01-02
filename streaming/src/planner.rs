@@ -46,6 +46,8 @@ pub struct Reader {
     pub asked: Option<Piece>,
     /// Seconds of film its viewer surely has already: the player keeps some of its own.
     pub lead: f64,
+    /// Its viewer says that the player is nearly out of film.
+    pub short: bool,
 }
 
 /// Why a piece is wanted. The order is the order of importance.
@@ -461,8 +463,20 @@ fn wishes(home: &Home) -> Vec<Wish> {
             }
         }
     }
+    if way_is_narrow(home) {
+        list.retain(|w| w.why <= Why::Ready);
+    }
     list.sort_by(|a, b| a.why.cmp(&b.why).then(a.in_hand.total_cmp(&b.in_hand)));
     list
+}
+
+/// A player is nearly out of film that is here already: the way to it carries too little. What
+/// comes in over the same network takes some of that, so whatever can wait does.
+fn way_is_narrow(home: &Home) -> bool {
+    home.films.iter().any(|film| {
+        let mut short = film.readers.iter().filter(|r| r.short);
+        short.any(|r| r.at.is_some_and(|at| in_hand_at(film, at) >= SOON))
+    })
 }
 
 /// Seconds of film in hand from `at` on, without a gap.

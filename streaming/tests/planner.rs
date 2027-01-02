@@ -175,6 +175,7 @@ impl Room {
             at: Some(byte),
             asked: Some((byte / PIECE) as Piece),
             lead: 0.0,
+            short: false,
         }];
     }
 
@@ -265,6 +266,7 @@ fn a_viewer_goes_before_a_copy_and_the_one_running_dry_goes_first() {
         at: Some(0),
         asked: Some(0),
         lead: 0.0,
+        short: false,
     }];
     assert!(r.ask().fetch.iter().all(|o| o.why >= Why::CopyALittle));
     r.watch(0, 1000.0);
@@ -287,6 +289,7 @@ fn a_viewer_with_film_in_hand_lets_a_copy_go_on() {
         at: Some(0),
         asked: Some(0),
         lead: 0.0,
+        short: false,
     }];
     r.watch(0, 1000.0);
     r.readers[0][0].lead = 12.0;
@@ -294,6 +297,32 @@ fn a_viewer_with_film_in_hand_lets_a_copy_go_on() {
     let copying = fetch.iter().filter(|o| o.film == 1).count();
     assert_eq!((copying, fetch.len()), (1, 3), "{fetch:?}");
     assert!(fetch.iter().all(|o| o.film == 1 || o.why == Why::Soon));
+}
+
+#[test]
+fn what_can_wait_does_while_a_player_runs_out_of_film_that_is_here() {
+    let mut r = Room::new(vec![a_film(3, 45.0), a_film(4, 45.0)], i64::MAX / 2);
+    r.readers[1] = vec![Reader {
+        who: Who::Copying,
+        at: Some(0),
+        asked: Some(0),
+        lead: 0.0,
+        short: false,
+    }];
+    r.watch(0, 1000.0);
+    r.readers[0][0].short = true;
+    // Little is here: that comes first, and the way to the player isn't what is short.
+    assert!(r.ask().fetch.iter().all(|o| o.why.is_urgent()));
+    while !r.coming.is_empty() {
+        r.one_arrives();
+        r.ask();
+    }
+    // Half a minute is here, and the copy has its little bit: the rest waits.
+    assert!((30.0..60.0).contains(&r.in_hand(0)), "{}", r.in_hand(0));
+    assert!(r.held[1].count() > 0);
+    r.readers[0][0].short = false;
+    let fetch = r.ask().fetch;
+    assert!(fetch.iter().any(|o| o.why > Why::Ready), "{fetch:?}");
 }
 
 #[test]
@@ -307,6 +336,7 @@ fn a_kept_film_arrives_whole_after_the_viewer_and_is_never_dropped() {
         at: None,
         asked: None,
         lead: 0.0,
+        short: false,
     }];
     r.watch(1, 1000.0);
     assert!(r.ask().fetch.iter().all(|o| o.film == 1));
@@ -421,6 +451,7 @@ fn a_glance_at_the_index_does_not_stop_the_start_of_the_film() {
         at: None,
         asked: Some(asked),
         lead: 0.0,
+        short: false,
     };
     r.readers[0] = vec![opening(0)];
     assert!(!r.ask().fetch.is_empty());
@@ -444,6 +475,7 @@ fn letting_go_of_the_scrub_bar_keeps_what_is_on_its_way() {
         at: None,
         asked,
         lead: 0.0,
+        short: false,
     };
     r.readers[0] = vec![dragging(Some(place))];
     let first = r.ask().fetch[0].clone();
